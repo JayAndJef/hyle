@@ -5,6 +5,8 @@
 //! - Mapping ECAM (Enhanced Configuration Access Mechanism) regions to virtual memory
 //! - Providing safe access to PCIe configuration space via memory-mapped I/O
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use acpi::{AcpiTables, mcfg::Mcfg};
 use alloc::vec::Vec;
 use x86_64::{
@@ -225,7 +227,7 @@ pub fn debug_ecam_region(region: &EcamRegion) {
 /// Map an entire ECAM region to virtual memory
 /// This maps the complete PCIe configuration space for all buses in the region
 pub fn map_ecam_region(region: &mut EcamRegion) -> Result<(), PciError> {
-    static mut NEXT_ECAM_VIRT: u64 = ECAM_VIRTUAL_START;
+    static NEXT_ECAM_VIRT: AtomicU64 = AtomicU64::new(ECAM_VIRTUAL_START);
 
     let mapping_size = region.mapping_size();
 
@@ -248,15 +250,14 @@ pub fn map_ecam_region(region: &mut EcamRegion) -> Result<(), PciError> {
     }
 
     unsafe {
-        let virt_base = NEXT_ECAM_VIRT;
+        let virt_base = NEXT_ECAM_VIRT.load(Ordering::SeqCst);
 
-        // Check for virtual address space overflow
-        if NEXT_ECAM_VIRT.saturating_add(pages_needed * 0x1000) < NEXT_ECAM_VIRT {
+        if virt_base.saturating_add(pages_needed * 0x1000) < virt_base {
             warn!("Virtual address space overflow when mapping ECAM region");
             return Err(PciError::EcamMappingFailed);
         }
 
-        NEXT_ECAM_VIRT += pages_needed * 0x1000;
+        NEXT_ECAM_VIRT.store(virt_base + pages_needed * 0x1000, Ordering::SeqCst);
 
         region.virtual_address = VirtAddr::new(virt_base);
 
