@@ -250,14 +250,14 @@ pub fn map_ecam_region(region: &mut EcamRegion) -> Result<(), PciError> {
     }
 
     unsafe {
-        let virt_base = NEXT_ECAM_VIRT.load(Ordering::SeqCst);
+        let virt_base = NEXT_ECAM_VIRT.load(Ordering::Acquire);
 
         if virt_base.saturating_add(pages_needed * 0x1000) < virt_base {
             warn!("Virtual address space overflow when mapping ECAM region");
             return Err(PciError::EcamMappingFailed);
         }
 
-        NEXT_ECAM_VIRT.store(virt_base + pages_needed * 0x1000, Ordering::SeqCst);
+        NEXT_ECAM_VIRT.store(virt_base + pages_needed * 0x1000, Ordering::Release);
 
         region.virtual_address = VirtAddr::new(virt_base);
 
