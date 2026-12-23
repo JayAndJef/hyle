@@ -112,3 +112,9 @@ Exactly one capability names each Untyped, so there is one `used` mark and no qu
 - Deleting a CapTable does not wait until it is empty.
 
 *Added in M1.*
+
+## 27. `proptest` for the tests of the core
+
+The tests in `crates/kcore/tests` use the crate `proptest` to make random sequences of calls and to shorten one that fails. Writing that ourselves would be more code to trust. It is a dependency of the tests only, and never part of the kernel.
+
+*Added in M1.*
