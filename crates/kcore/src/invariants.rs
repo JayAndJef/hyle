@@ -650,6 +650,51 @@ mod tests {
     }
 
     #[test]
+    fn rule_4_a_child_starts_before_its_parent() {
+        with_scene(|mut scene| {
+            // The RAM before the Untyped belongs to the window too.
+            let object = PhysAddr::new(START + 0x3000);
+            store_cap(scene.core.mem_mut(), scene.first, Cap::PageTable { object });
+            assert_eq!(scene.rule(), Some(4));
+        });
+    }
+
+    #[test]
+    fn rule_7_a_kernel_object_in_device_memory() {
+        with_scene(|mut scene| {
+            let Cap::Untyped {
+                start, size, used, ..
+            } = scene.core.cap(scene.untyped)
+            else {
+                panic!("the scene has an Untyped here");
+            };
+            let cap = Cap::Untyped {
+                start,
+                size,
+                used,
+                device: true,
+            };
+            store_cap(scene.core.mem_mut(), scene.untyped, cap);
+            assert_eq!(scene.rule(), Some(7));
+        });
+    }
+
+    #[test]
+    fn rule_7_a_copy_changes_its_kind_of_memory() {
+        with_scene(|mut scene| {
+            let (page, empty) = (scene.page, scene.empty);
+            scene.core.copy(page, empty, Rights::ALL, 0).unwrap();
+            let cap = Cap::Page {
+                object: object(&scene, page),
+                rights: Rights::ALL,
+                device: true,
+            };
+            store_cap(scene.core.mem_mut(), empty, cap);
+            assert_eq!(scene.rule(), Some(7));
+        });
+    }
+
+    #[test]
     fn rule_7_a_page_changes_its_kind_of_memory() {
         with_scene(|mut scene| {
             let cap = Cap::Page {
@@ -676,6 +721,20 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn rule_8_the_root_is_changed() {
+        with_scene(|mut scene| {
+            let (root, first) = (scene.core.root(), scene.first);
+            store_link(scene.core.mem_mut(), root, Link::Next, Some(first));
+            assert_eq!(scene.rule(), Some(8));
+            store_link(scene.core.mem_mut(), root, Link::Next, None);
+            assert_eq!(scene.rule(), None);
+            let object = PhysAddr::new(START);
+            store_cap(scene.core.mem_mut(), root, Cap::Reply { object });
+            assert_eq!(scene.rule(), Some(8));
+        });
     }
 
     #[test]
@@ -767,6 +826,52 @@ mod tests {
     }
 
     #[test]
+    fn rule_12_each_right_counts_for_each_kind() {
+        let none = Rights::NONE;
+        let single = [
+            Rights { read: true, ..none },
+            Rights {
+                write: true,
+                ..none
+            },
+            Rights {
+                extra: true,
+                ..none
+            },
+        ];
+        for gained in single {
+            let object = PhysAddr::new(0);
+            let kinds: [fn(PhysAddr, Rights) -> Cap; 3] = [
+                |object, rights| endpoint(object, rights, 0),
+                |object, rights| Cap::Notification {
+                    object,
+                    rights,
+                    badge: 0,
+                },
+                |object, rights| Cap::Page {
+                    object,
+                    rights,
+                    device: false,
+                },
+            ];
+            for cap in kinds {
+                assert!(!no_more_power(cap(object, none), cap(object, gained)));
+                assert!(no_more_power(cap(object, gained), cap(object, none)));
+                assert!(no_more_power(cap(object, gained), cap(object, gained)));
+            }
+        }
+    }
+
+    #[test]
+    fn rule_13_an_object_outside_the_ram() {
+        with_scene(|mut scene| {
+            let object = PhysAddr::new(START + 0x8000);
+            store_cap(scene.core.mem_mut(), scene.page, Cap::PageTable { object });
+            assert_eq!(scene.rule(), Some(13));
+        });
+    }
+
+    #[test]
     fn rule_13_an_object_at_an_impossible_address() {
         with_scene(|mut scene| {
             let object = PhysAddr::new(object(&scene, scene.page).raw() + 64);
@@ -844,6 +949,11 @@ mod tests {
             }
             assert_eq!(scene.rule(), None);
             store_link(scene.core.mem_mut(), headers[0], Link::Newer, None);
+            assert_eq!(scene.rule(), Some(14));
+            // The second entry is there again, but does not point back.
+            let mem = scene.core.mem_mut();
+            store_link(mem, headers[0], Link::Newer, Some(headers[1]));
+            store_link(mem, headers[1], Link::Older, None);
             assert_eq!(scene.rule(), Some(14));
         });
     }
