@@ -7,8 +7,9 @@
 
 use super::talking::Dice;
 use super::{Op, Run};
-use crate::common::device::{INTERRUPTS, Wire, Work, wire};
+use crate::common::device::Work;
 use crate::common::model::{Capability, Kind};
+use crate::common::wires::{INTERRUPTS, Wire, wire};
 use crate::common::{ACKNOWLEDGE, BIND, Call, Demand, MESSAGE_OF, NARROW, Request, WAIT};
 
 /// Few numbers, so that the steps meet each other: three lines that report changes,

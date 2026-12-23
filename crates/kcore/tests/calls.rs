@@ -17,6 +17,8 @@ mod device;
 mod machine;
 #[path = "common/mem.rs"]
 mod mem;
+#[path = "common/wires.rs"]
+mod wires;
 
 use std::num::NonZeroU32;
 
@@ -32,9 +34,10 @@ use kcore::thread::Priority;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 
-use device::{INTERRUPTS, PORTS, Wire, Work, interrupt, sources, wire};
+use device::{PORTS, Work};
 use machine::{ADDRESS, BootSpace, ODD, X86, fill_boot_tables};
 use mem::Ram;
+use wires::{INTERRUPTS, Wire, interrupt, sources, wire};
 
 const RETYPE: u64 = 1;
 const COPY: u64 = 2;

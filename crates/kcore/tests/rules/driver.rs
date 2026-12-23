@@ -13,7 +13,7 @@ use crate::common::{
     ACKNOWLEDGE, BIND, CONNECTIONS, Demand, MESSAGE_OF, NARROW, Os, PORT_IN, PORT_OUT,
 };
 
-/// Numbers for each kind of source, from `wire` in `common/device.rs`.
+/// Numbers for each kind of source, from `wire` in `common/wires.rs`.
 pub(super) const KEYBOARD: u64 = 1;
 pub(super) const SERIAL: u64 = 4;
 /// Lines that stay active until their device is served.

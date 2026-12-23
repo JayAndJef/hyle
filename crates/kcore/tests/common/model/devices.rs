@@ -10,7 +10,8 @@ use abi::Error;
 use kcore::cap::Rights;
 
 use super::{Capability, Held, Kind, Model, SLOT};
-use crate::common::device::{FIRST_MESSAGE, INTERRUPTS, PORTS, Wire, Work, fitting, wire};
+use crate::common::device::{PORTS, Work, fitting};
+use crate::common::wires::{FIRST_MESSAGE, INTERRUPTS, Wire, wire};
 
 /// What the kernel knows about interrupts besides the connections.
 #[derive(Clone, Debug, Default)]

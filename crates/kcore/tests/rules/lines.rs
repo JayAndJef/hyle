@@ -8,8 +8,9 @@ use super::driver::{
 use super::scene::{
     BADGED_BELL, BELL, CLIENT, OTHER, SPARE, bits_of, result, run, state, succeeds, wait, waits,
 };
-use crate::common::device::{INTERRUPTS as COUNT, Wire, Work, wire};
+use crate::common::device::Work;
 use crate::common::model::State;
+use crate::common::wires::{INTERRUPTS as COUNT, Wire, wire};
 use crate::common::{INTERRUPTS, Os, check_devices, own, some};
 
 /// Takes the bits that the driver has not collected, and returns them.

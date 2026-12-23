@@ -6,6 +6,7 @@ pub mod kernel;
 pub mod machine;
 pub mod mem;
 pub mod model;
+pub mod wires;
 
 use std::collections::BTreeMap;
 

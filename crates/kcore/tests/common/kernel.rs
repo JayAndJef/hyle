@@ -18,13 +18,14 @@ use kcore::ops::{BootObject, Budget, Core, Count, Progress};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
-use super::device::{Work, interrupt, sources};
+use super::device::Work;
 use super::machine::{ADDRESS, BootSpace, fill_boot_tables};
 use super::mem::Ram;
 use super::model::{
     Access, By, Capability, Entry, Found, Held, Kind, Model, Picture, Place, Priorities, SLOT,
     State, Step, Thread, Tree, entry_address,
 };
+use super::wires::{interrupt, sources};
 use super::{ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, REPLY_RECV, SIGNAL};
 
 /// The calls that the tests make. Slots are given by address, and the caller has
@@ -35,7 +36,7 @@ pub trait Kernel {
     fn boot_thread(&mut self, target: u64, object: u64);
     fn boot_space(&mut self, target: u64, space: &BootSpace);
     /// Makes the kernel's table for connections. The computer has the interrupts of
-    /// [`wire`](super::device::wire).
+    /// [`wire`](super::wires::wire).
     fn boot_interrupts(&mut self, table: u64);
     fn boot_ranges(&mut self, interrupts: u64, ports: u64);
     fn find(&self, place: Place) -> Result<u64, Error>;
