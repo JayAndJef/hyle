@@ -1,6 +1,16 @@
 //! Slots: the 64-byte places that hold capabilities.
+//!
+//! | Bytes | Hold |
+//! |---|---|
+//! | 0 to 7 | Small [`Fields`] of the capability, one byte each. Byte 7 is not used |
+//! | 8, 16, 24, 32 | The links `prev`, `next`, `first_child` and `last_child` |
+//! | 40, 48, 56 | The three words of [`Fields`], whose meaning depends on the kind |
+//!
+//! An empty slot is all zero (rule 15 of the invariants).
 
-use crate::addr::PhysAddr;
+use crate::addr::{PhysAddr, SizeBits};
+use crate::cap::{Cap, Fields};
+use crate::mem::Window;
 
 /// The address of a slot.
 ///
@@ -19,9 +29,217 @@ impl SlotAddr {
         Self(address)
     }
 
+    /// Returns slot `index` of the container at `container`. Index 0 is its
+    /// header. The caller checks that the container has such a slot.
+    pub(crate) const fn in_container(container: PhysAddr, index: u64) -> Self {
+        // A slot that exists has an address that fits. Any other address ends up
+        // at the limit, which is outside every window.
+        let offset = index.saturating_mul(Self::SIZE);
+        Self(PhysAddr::new(container.raw().saturating_add(offset)))
+    }
+
     /// Returns the address of the slot's first byte.
     #[must_use]
     pub const fn address(self) -> PhysAddr {
         self.0
+    }
+
+    /// Returns the address of the byte `offset` bytes into the slot.
+    const fn byte(self, offset: u64) -> PhysAddr {
+        // A slot is a multiple of 64, so adding less than 64 never saturates.
+        PhysAddr::new(self.0.raw().saturating_add(offset))
+    }
+}
+
+/// Where a slot is in the derivation tree. All are `None` in an empty slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Links {
+    /// The previous sibling, or the parent of a first child.
+    pub prev: Option<SlotAddr>,
+    /// The next sibling, or the parent of a last child.
+    pub next: Option<SlotAddr>,
+    /// The first child.
+    pub first_child: Option<SlotAddr>,
+    /// The last child.
+    pub last_child: Option<SlotAddr>,
+}
+
+/// Names one link of a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// The previous sibling, or the parent of a first child.
+    Prev,
+    /// The next sibling, or the parent of a last child.
+    Next,
+    /// The first child.
+    FirstChild,
+    /// The last child.
+    LastChild,
+    /// In the header of a dying container: the one before it in the list.
+    Older,
+    /// In the header of a dying container: the one after it in the list.
+    Newer,
+}
+
+impl Link {
+    /// Returns where in a slot the link is stored.
+    const fn offset(self) -> u64 {
+        match self {
+            Self::Prev => 8,
+            Self::Next => 16,
+            Self::FirstChild => 24,
+            Self::LastChild => 32,
+            // The first and the third word of `Fields`.
+            Self::Older => 40,
+            Self::Newer => 56,
+        }
+    }
+}
+
+/// Where the second word of [`Fields`] is: `used` of an Untyped, `position` of a
+/// dying container, or a badge.
+const SECOND: u64 = 48;
+
+/// Turns a link into the number that is stored for it: 0 for none, otherwise the
+/// address plus 1. Adding 1 lets a link point to a slot at address 0, which can
+/// be the header of a container.
+pub(crate) const fn encode_link(link: Option<SlotAddr>) -> u64 {
+    match link {
+        // A slot is a multiple of 64, so this never saturates.
+        Some(slot) => slot.address().raw().saturating_add(1),
+        None => 0,
+    }
+}
+
+/// Undoes [`encode_link`]. Stops the kernel if the number cannot be a link.
+pub(crate) fn decode_link(stored: u64) -> Option<SlotAddr> {
+    let address = PhysAddr::new(stored.checked_sub(1)?);
+    assert!(
+        address.is_aligned(SizeBits::SMALL_OBJECT),
+        "a link points to {address:?}, which is not a slot"
+    );
+    Some(SlotAddr::new(address))
+}
+
+/// Reads one link of a slot.
+pub(crate) fn load_link(mem: &Window, slot: SlotAddr, link: Link) -> Option<SlotAddr> {
+    decode_link(mem.read_word(slot.byte(link.offset())))
+}
+
+/// Changes one link of a slot and nothing else.
+pub(crate) fn store_link(mem: &mut Window, slot: SlotAddr, link: Link, to: Option<SlotAddr>) {
+    mem.write_word(slot.byte(link.offset()), encode_link(to));
+}
+
+/// Reads the four links that place a slot in the derivation tree.
+pub(crate) fn load_links(mem: &Window, slot: SlotAddr) -> Links {
+    Links {
+        prev: load_link(mem, slot, Link::Prev),
+        next: load_link(mem, slot, Link::Next),
+        first_child: load_link(mem, slot, Link::FirstChild),
+        last_child: load_link(mem, slot, Link::LastChild),
+    }
+}
+
+/// Reads what a slot holds. Stops the kernel if the bytes are not valid.
+pub(crate) fn load_cap(mem: &Window, slot: SlotAddr) -> Cap {
+    Cap::decode(Fields {
+        kind: mem.read_byte(slot.byte(0)),
+        size: mem.read_byte(slot.byte(1)),
+        read: mem.read_byte(slot.byte(2)),
+        write: mem.read_byte(slot.byte(3)),
+        extra: mem.read_byte(slot.byte(4)),
+        device: mem.read_byte(slot.byte(5)),
+        container: mem.read_byte(slot.byte(6)),
+        first: mem.read_word(slot.byte(40)),
+        second: mem.read_word(slot.byte(SECOND)),
+        third: mem.read_word(slot.byte(56)),
+    })
+}
+
+/// Writes what a slot holds and leaves its links alone.
+pub(crate) fn store_cap(mem: &mut Window, slot: SlotAddr, cap: Cap) {
+    let fields = cap.encode();
+    mem.write_byte(slot.byte(0), fields.kind);
+    mem.write_byte(slot.byte(1), fields.size);
+    mem.write_byte(slot.byte(2), fields.read);
+    mem.write_byte(slot.byte(3), fields.write);
+    mem.write_byte(slot.byte(4), fields.extra);
+    mem.write_byte(slot.byte(5), fields.device);
+    mem.write_byte(slot.byte(6), fields.container);
+    mem.write_word(slot.byte(40), fields.first);
+    mem.write_word(slot.byte(SECOND), fields.second);
+    mem.write_word(slot.byte(56), fields.third);
+}
+
+/// Changes how much of the Untyped in `slot` is not free, and nothing else.
+pub(crate) fn store_used(mem: &mut Window, slot: SlotAddr, used: u64) {
+    mem.write_word(slot.byte(SECOND), used);
+}
+
+/// Changes which slot of a dying container is next, and nothing else in its
+/// header.
+pub(crate) fn store_position(mem: &mut Window, header: SlotAddr, position: u64) {
+    mem.write_word(header.byte(SECOND), position);
+}
+
+/// Makes a slot empty. The caller has already taken it out of the tree.
+pub(crate) fn clear_slot(mem: &mut Window, slot: SlotAddr) {
+    mem.clear(slot.address(), SlotAddr::SIZE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::testing::with_window;
+
+    #[test]
+    fn a_link_to_address_0_differs_from_no_link() {
+        let slot = Some(SlotAddr::new(PhysAddr::new(0)));
+        assert_ne!(encode_link(slot), encode_link(None));
+        assert_eq!(decode_link(encode_link(slot)), slot);
+        assert_eq!(decode_link(0), None);
+    }
+
+    #[test]
+    fn links_and_capability_do_not_overlap() {
+        with_window(0, 1, |mut mem| {
+            let place = |index| SlotAddr::in_container(PhysAddr::new(0), index);
+            let slot = place(1);
+            clear_slot(&mut mem, slot);
+            let cap = Cap::Dying {
+                container: crate::cap::Container::Thread,
+                position: 3,
+                older: Some(place(2)),
+                newer: Some(place(3)),
+            };
+            store_cap(&mut mem, slot, cap);
+            store_link(&mut mem, slot, Link::Prev, Some(place(4)));
+            store_link(&mut mem, slot, Link::Next, Some(place(5)));
+            store_link(&mut mem, slot, Link::FirstChild, Some(place(6)));
+            store_link(&mut mem, slot, Link::LastChild, Some(place(7)));
+            assert_eq!(load_cap(&mem, slot), cap);
+            let links = Links {
+                prev: Some(place(4)),
+                next: Some(place(5)),
+                first_child: Some(place(6)),
+                last_child: Some(place(7)),
+            };
+            assert_eq!(load_links(&mem, slot), links);
+            assert_eq!(load_link(&mem, slot, Link::Older), Some(place(2)));
+            assert_eq!(load_link(&mem, slot, Link::Newer), Some(place(3)));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "not a valid capability")]
+    fn dead_ram_is_not_a_slot() {
+        with_window(0, 1, |mut mem| {
+            let slot = SlotAddr::new(PhysAddr::new(64));
+            // What `retire` writes in a debug build. Under Miri it would leave
+            // the bytes uninitialised, and reading them would end the test run.
+            mem.write_bytes(slot.address(), &[0xa5; 64]);
+            load_cap(&mem, slot);
+        });
     }
 }
