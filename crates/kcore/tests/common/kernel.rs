@@ -83,8 +83,10 @@ pub struct Real {
     known: RefCell<BTreeMap<u64, SlotAddr>>,
     /// The slot that names the first table, once there is one.
     first: Option<SlotAddr>,
-    /// The address and size of every container whose slots are in `known`.
-    learned: BTreeSet<(u64, u8)>,
+    /// The address and the number of slots of every container whose slots are in
+    /// `known`. The size is not enough: a Thread and a CapTable of the same size
+    /// can follow each other at one address.
+    learned: BTreeSet<(u64, u64)>,
     machine: Machine,
     /// The tables that boot made without a capability.
     boot_tables: Vec<u64>,
@@ -275,7 +277,7 @@ impl Real {
             if learn
                 && let Held::Cap(cap) = held
                 && cap.kind.slots(cap.bits) > 0
-                && self.learned.insert((cap.address, cap.bits))
+                && self.learned.insert((cap.address, cap.kind.slots(cap.bits)))
             {
                 for index in 1..=cap.kind.slots(cap.bits) {
                     let address = cap.address + index * SLOT;

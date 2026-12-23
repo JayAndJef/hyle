@@ -227,14 +227,40 @@ fn test() -> Result<String> {
 /// Runs the core's tests in a release build, with many more random sequences.
 /// Release builds leave out checks that the other gates run with.
 fn sequences() -> Result<String> {
-    let cases = "20000";
-    let mut test = command("cargo", &["test", "--release", "-p", "kcore"]);
-    test.env("KCORE_CASES", cases).env("CARGO_BUILD_JOBS", JOBS);
-    logged("sequences", &mut test)?;
-    match sum_before(&read_log("sequences")?, " passed") {
-        0 => Err("no test ran".to_owned()),
-        passed => Ok(format!("{passed} passed, {cases} random sequences")),
-    }
+    /// How many sequences each random test runs, in all processes together.
+    const SEQUENCES: usize = 20_000;
+    /// How many processes share them. Each starts with other random numbers.
+    const PROCESSES: usize = 10;
+
+    let base = ["test", "--release", "-p", "kcore"];
+    let run = |log: &str, arguments: &[&str]| {
+        let mut test = command("cargo", &[&base[..], arguments].concat());
+        test.env("KCORE_CASES", (SEQUENCES / PROCESSES).to_string())
+            .env("CARGO_BUILD_JOBS", JOBS);
+        logged(log, &mut test)?;
+        match sum_before(&read_log(log)?, " passed") {
+            0 => Err(format!("no test ran, see {log}.log")),
+            passed => Ok(passed),
+        }
+    };
+    // This also builds everything, so that the others do not wait for each other.
+    let passed = run("sequences", &[])?;
+    let results: Vec<Result<u32>> = thread::scope(|scope| {
+        let running: Vec<_> = (1..PROCESSES)
+            .map(|number| {
+                scope.spawn(move || {
+                    let log = format!("sequences-{number}");
+                    run(&log, &["--test", "spec", "--", "sequences::"])
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|process| process.join().unwrap_or(Err("a thread stopped".to_owned())))
+            .collect()
+    });
+    results.into_iter().collect::<Result<Vec<_>>>()?;
+    Ok(format!("{passed} passed, {SEQUENCES} random sequences"))
 }
 
 /// Adds up the numbers directly before `word` in a log.

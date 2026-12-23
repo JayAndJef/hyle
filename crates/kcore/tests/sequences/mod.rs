@@ -729,7 +729,13 @@ impl Run {
             }
         };
         if number(b, 2) == 0 {
-            return deed.with(&mut wrong).unwrap();
+            let spoiled = deed.with(&mut wrong).unwrap();
+            // `attach` stops the kernel if it is asked to copy a slot of a Thread
+            // into itself. No call can name such a slot, so that is a kernel bug.
+            let in_thread = |source: &Place| matches!(source, Place::Thread { .. });
+            let is_impossible =
+                matches!(&spoiled, Deed::Attach { source, .. } if in_thread(source));
+            return if is_impossible { deed } else { spoiled };
         }
         let far =
             [0x7fff_ffff_f000, 1 << 47, u64::MAX - 4095][usize::try_from(number(c, 3)).unwrap()];
