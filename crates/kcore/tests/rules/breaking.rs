@@ -165,11 +165,18 @@ fn a_wrong_thread_breaks_rule_16() {
             }
         };
         // "The current Thread is Running, and no other one is."
-        wrong(runs, offset::STATE, &[0, 1, 3]);
+        wrong(runs, offset::STATE, &[0, 1, 10]);
         for waits in [first, middle, last] {
-            wrong(waits, offset::STATE, &[0, 2, u64::MAX]);
+            wrong(waits, offset::STATE, &[0, 2, 10, u64::MAX]);
         }
-        wrong(stopped, offset::STATE, &[1, 2, 3]);
+        wrong(stopped, offset::STATE, &[1, 2, 10]);
+        // "The rest of a turn is at most a whole turn, and for a Ready Thread at
+        // least 1." The current one can have used all of it.
+        for thread in objects {
+            wrong(thread, offset::TURN, &[ODD.turn + 1, u64::MAX]);
+        }
+        wrong(middle, offset::TURN, &[0]);
+        is_fine(os, runs + offset::TURN, 0);
         // "A Ready Thread is in the queue of its priority". "Every priority is at
         // most 63."
         wrong(middle, offset::PRIORITY, &[4, 6, 64]);

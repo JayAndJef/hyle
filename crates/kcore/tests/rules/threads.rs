@@ -134,7 +134,7 @@ fn a_thread_can_continue_after_a_fault() {
             assert_eq!(os.start(10), Ok(()));
             assert_eq!(os.schedule(), Some(object));
             assert_eq!(os.thread(object).registers[23], entry);
-            os.stop_current();
+            os.fault_untold();
             assert_eq!(os.thread(object).state, State::Stopped);
             assert_eq!(os.current(), None);
             assert_eq!(os.schedule(), None);
@@ -232,7 +232,7 @@ fn a_thread_can_leave_its_queue_from_anywhere() {
                 assert_eq!(os.queue(9), expected);
                 for object in expected {
                     assert_eq!(os.schedule(), Some(object));
-                    os.stop_current();
+                    os.fault_untold();
                 }
                 assert_eq!(os.revoke(own(ROOMY)), Ok(()));
             }
@@ -258,7 +258,7 @@ fn a_thread_runs_until_its_last_capability_is_gone() {
         assert_eq!(os.schedule(), None);
         os.charge(5);
         os.yield_now();
-        os.stop_current();
+        os.fault_untold();
         os.save_registers(some_registers(1));
         let _ = os.sweep(PLENTY);
         assert_eq!(os.dying(), []);
