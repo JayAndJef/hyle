@@ -25,6 +25,15 @@ impl SizeBits {
     /// the limit of a 64-bit number.
     pub const MAX: Self = Self(47);
 
+    /// The size of an Endpoint, a Notification and a Reply: 64 bytes.
+    pub const SMALL_OBJECT: Self = Self(6);
+
+    /// The size of a Thread: 2,048 bytes.
+    pub const THREAD: Self = Self(11);
+
+    /// The size of a Page and a PageTable: 4,096 bytes.
+    pub const PAGE: Self = Self(12);
+
     /// Makes the size 2^`bits` bytes, or `None` if it is larger than
     /// [`SizeBits::MAX`].
     #[must_use]

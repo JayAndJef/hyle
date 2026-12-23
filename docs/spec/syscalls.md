@@ -41,6 +41,8 @@ If several apply, the call returns the first one in this order: errors in the nu
 
 `retype(source, type, size, count, target)` turns part of the Untyped in slot `source` into `count` new objects. It puts a capability for each into the slot `target` and the slots after it.
 
+`type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page.
+
 `size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0.
 
 Checks, in order:
