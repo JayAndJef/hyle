@@ -573,12 +573,12 @@ mod tests {
 
     /// Runs `test` on a scene that breaks no rule.
     fn with_scene(test: impl FnOnce(Scene)) {
-        with_window(START, 16, |mem| {
+        with_window(START, 8, |mem| {
             let mut core = Core::new(mem, PhysAddr::new(START));
-            let table = core.boot_table(PhysAddr::new(START + 0x1000), SizeBits::PAGE);
+            let table = core.boot_table(PhysAddr::new(START + 0x400), SizeBits::new(10).unwrap());
             let untyped = core.slot(table, 2).unwrap();
-            let size = SizeBits::new(15).unwrap();
-            core.boot_untyped(untyped, PhysAddr::new(START + 0x8000), size, false);
+            let size = SizeBits::new(14).unwrap();
+            core.boot_untyped(untyped, PhysAddr::new(START + 0x4000), size, false);
             let small = SizeBits::new(8).unwrap();
             retype(&mut core, table, ObjectType::Endpoint, 3, 2);
             retype(&mut core, table, ObjectType::CapTable(small), 6, 2);
@@ -634,7 +634,7 @@ mod tests {
     #[test]
     fn rule_3_free_ram_is_not_clear() {
         with_scene(|mut scene| {
-            let last = PhysAddr::new(START + 0xffff);
+            let last = PhysAddr::new(START + 0x7fff);
             scene.core.mem_mut().write_byte(last, 1);
             assert_eq!(scene.rule(), Some(3));
         });
