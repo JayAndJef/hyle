@@ -1,6 +1,6 @@
 # Decisions
 
-Each entry says what was decided, why, and what it costs. A change to a decision is a commit of its own, and the milestone report mentions it. "Owner" means the person who runs the project; "proposed" decisions were suggested by an agent and approved by the owner.
+Each entry says what was decided, why, and what it costs. A change to a decision is a commit of its own, and the milestone report mentions it. "Owner" means the person who runs the project; "proposed" decisions were suggested by an agent and approved by the owner. The [glossary](../spec/glossary.md) explains the terms.
 
 ## 1. The kernel never allocates memory after boot
 
@@ -8,7 +8,7 @@ Programs supply the RAM for every kernel object, as in seL4. The kernel cannot r
 
 ## 2. The code is written with formal verification in mind
 
-Adding proofs to finished code usually means rewriting it. The core therefore avoids Rust features that proof tools handle badly. No proof of the whole kernel is promised. *Owner.*
+Adding proofs to finished code usually means rewriting it. Two tools check proofs about Rust code here. **Kani** tries every input up to a chosen size. **Verus** proves a statement for all inputs, but needs more help and supports only part of Rust. The core therefore avoids Rust features that proof tools handle badly. No proof of the whole kernel is promised. *Owner.*
 
 ## 3. New code follows strict lint and documentation rules
 
@@ -36,27 +36,27 @@ A message is a label, four 64-bit words in registers, and at most one capability
 
 ## 9. Capability tables are flat
 
-A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server needs one slot for each 4 KiB page it hands out: about 1.6% of that RAM. *Proposed.*
+A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server keeps one capability for each 4 KiB page it hands out, so that it can take the page back. Its slots use about 1.6% of that RAM. *Proposed.*
 
 ## 10. Deleting a capability leaves its copies working
 
-An object is destroyed with its last capability. `revoke` removes everything derived from a capability. This follows seL4, so a server that dies does not take down everything it handed out. The cost is that the kernel must detect the last capability correctly. *Proposed.*
+A copy of a capability works on its own. The object is destroyed when its last capability is deleted. `revoke` deletes every copy made from a capability, and every copy of those. This follows seL4, so a server that dies does not take down everything it handed out. The cost is that the kernel must detect the last capability correctly. *Proposed.*
 
-## 11. Destruction uses a worklist
+## 11. Large objects are destroyed step by step
 
-The kernel clears the slot, queues the object, and empties it step by step. This handles tables that contain each other without recursion, which could overflow the kernel stack. *Proposed.*
+Destroying a CapTable means deleting every capability in it, which can destroy further tables. The kernel puts such an object on a list and empties it one slot at a time. This handles tables that contain each other without recursion, which could overflow the kernel stack. *Proposed.*
 
 ## 12. Replies go through Reply objects
 
-A server passes a Reply object when it receives a message. It can then answer later, or in a different order. *Proposed.*
+When a server receives a request, the kernel records the waiting caller in a Reply object that the server supplies. The server can then answer later, or answer several callers in any order. *Proposed.*
 
 ## 13. Scheduling uses 64 fixed priorities
 
-The highest priority runs first, and threads of equal priority take turns. There are no time budgets and no message timeouts at first, so a server that hangs can block its callers. Servers must have a higher priority than their clients. *Proposed.*
+The highest priority runs first, and threads of equal priority take turns. No thread has a limit on its CPU time, and messages have no timeout at first, so a server that hangs can block its callers. Servers must have a higher priority than their clients. *Proposed.*
 
 ## 14. New crates use stable Rust
 
-Proof tools each need a specific compiler. The workspace uses 1.100.1, the version Verus pins. Only Miri, which finds undefined behaviour, uses a nightly compiler. *Proposed.*
+The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use other compilers, so they test the same source but not the same compiled program: Miri, which finds undefined behaviour, needs a nightly one, and Kani brings its own beta. The old kernel keeps its own nightly. *Proposed.*
 
 ## 15. CPU-specific code lives only in `kernel/src/arch`
 
@@ -85,3 +85,19 @@ At most three run at once. The core is small and tightly connected, so more woul
 ## 21. All documentation follows one writing guide
 
 See the [writing guide](../style.md). *Owner.*
+
+## 22. RAM is cleared when an Untyped is reset, not during each retype
+
+The plan was to clear each new object during retype. Clearing a 16 MiB table that way would keep interrupts off for milliseconds. A reset can work in small steps and continue later, so retype itself stays short. seL4 also clears during the reset. *Changed during M1.*
+
+## 23. Long operations take a budget of steps
+
+`kcore` does not ask whether an interrupt is waiting. It stops when its budget is used up and can be called again. A test can therefore stop an operation at every possible point. *Added in M1.*
+
+## 24. A copy is always a child of what it was copied from
+
+seL4 allows one level of copies, plus one for badges: a copy of a copy is a sibling. Here copies can be nested to any depth, so whoever hands out a copy can also take it back. *Differs from seL4; added in M1.*
+
+## 25. An Untyped cannot be copied
+
+Exactly one capability names each Untyped, so there is one `used` mark and no question of who may retype. To share free RAM, split it with retype. *Differs from seL4, which allows a copy while the Untyped has no children; added in M1.*

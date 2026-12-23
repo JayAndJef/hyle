@@ -1,0 +1,29 @@
+# Glossary
+
+The names used in the code and in these pages. The last column gives seL4's name where it differs, for readers of its manual.
+
+| Name | Meaning | seL4 |
+|---|---|---|
+| **Kernel object** | A piece of RAM that the kernel uses for one purpose, such as a thread. Programs cannot read or write it directly, except for a Page | |
+| **Capability** | A record that names one object and says what its holder may do with it. Only the kernel can create or change one | |
+| **Slot** | A 64-byte place that holds one capability or is empty | CTE |
+| **CapTable** | An object that is an array of slots. A program names a slot by its index | CNode |
+| **Untyped** | An object that is free RAM, waiting to be turned into other objects | |
+| **Retype** | To turn part of an Untyped into new objects | |
+| **Page** | A 4 KiB object that programs can map, read and write | Frame |
+| **PageTable** | An object that holds part of the map from a program's addresses to Pages | Paging structure |
+| **Address space** | A top-level PageTable and everything below it | VSpace |
+| **Thread** | An object that runs code: saved registers, a priority and a state | TCB |
+| **Endpoint** | An object where a sending thread and a receiving thread meet | |
+| **Notification** | An object that records signals until a thread collects them | |
+| **Reply** | An object that remembers which thread is waiting for an answer | |
+| **Rights** | The part of a capability that says which uses are allowed | |
+| **Badge** | A number stored in an Endpoint or Notification capability. The kernel gives it to the receiver of each message, so a server can tell its callers apart | |
+| **Parent, child** | A capability made from another one is its child: a copy of it, or an object retyped from an Untyped | |
+| **Descendant** | A child, a child of a child, and so on | |
+| **Delete** | To empty one slot | |
+| **Revoke** | To delete all descendants of a capability, but not the capability itself | |
+| **Live object** | An object that at least one capability names | |
+| **Dying object** | An object that no capability names, which the kernel is still taking apart. Its RAM is not free yet | Zombie |
+| **Reset** | To make all of an Untyped's RAM free again, once nothing made from it is live or dying | |
+| **Address** | Without further detail, a physical address: a byte of RAM as the hardware numbers it. Programs never see these | |
