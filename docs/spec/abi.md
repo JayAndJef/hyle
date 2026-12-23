@@ -116,7 +116,7 @@ The bootloader loads the first program from the disc together with the kernel. I
 - All other registers are 0. All flags are clear, except the one that lets interrupts in, which a program cannot change.
 - **Floating point is not available.** Using x87, MMX, SSE or AVX registers is a fault, because the kernel does not save them yet. Compilers use SSE for ordinary code on x86-64, so the program must be built without it, for example for the Rust target `x86_64-unknown-none`.
 
-A fault stops the Thread that caused it, as [Threads](threads.md#faults) describes.
+What happens on a fault is in [Threads](threads.md#faults).
 
 Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two, and at least 512. It holds:
 

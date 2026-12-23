@@ -17,7 +17,7 @@ A Thread runs code. This page says when it runs, and what stops it.
 
 A Thread has a priority from 0 to 63. A new Thread has 0. **The kernel always runs a Thread with the highest priority among those that are Ready or Running.** Within one priority, they take turns:
 
-- A **turn** is 10 ms of processor time, including the time that the kernel spends on the Thread's calls. When it is used up, the Thread goes to the back of its queue and gets a new turn.
+- A **turn** is 10 ms of processor time, including the time that the kernel spends on the Thread's calls. If a call lets another Thread run, the kernel's last steps count for that one. When it is used up, the Thread goes to the back of its queue and gets a new turn.
 - `yield` does the same at once.
 - When a Thread with a higher priority is Ready, it runs immediately. The Thread it displaces goes to the *front* of its queue and keeps the rest of its turn.
 - `start` puts a Thread at the back of its queue, with a new turn.

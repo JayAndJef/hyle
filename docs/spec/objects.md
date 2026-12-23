@@ -124,7 +124,7 @@ A dying object takes the place of its last capability in the derivation tree. It
 
 1. `revoke` of the Untyped it was made from, or of one further up.
 2. `retype` of that Untyped, when the new objects do not fit in the free part.
-3. The kernel, a little at a time, once for every 10 ms that programs have run, and when no Thread can run. It takes Endpoints and Notifications first.
+3. The kernel, a little at a time, once for every 10 ms that programs have run, and when no Thread can run. It takes turns: each dying object gets one step, and then the next one. So a large CapTable does not hold up the Threads that wait at an Endpoint, and nobody can keep the objects of others from being emptied.
 
 So whoever holds the Untyped can always get the RAM back without waiting for anyone else's destruction. Nobody pays for a container made from someone else's RAM, apart from this small share.
 

@@ -71,7 +71,7 @@ The Thread waits for the answer. **If its label is 0, the Thread continues at th
 
 If slot 3 holds no Endpoint with the Write right, the Thread is Stopped, and nobody is told. The same happens if the Endpoint or the Reply dies, or if the handler receives without a Reply.
 
-If the kernel finds that a Thread would continue at an address that no program can use, it reports fault number 256. Numbers from 256 on are the kernel's own.
+After a jump to an address that no program can have, word 4 holds that address. If the Thread continues, it does so at `0x7fff_ffff_f000`, where nothing can be mapped. So it causes a page fault there.
 
 Some faults, such as breakpoints and single steps, happen *after* an instruction. Word 4 is then the address of the next one. In every case it is where the Thread continues.
 
@@ -88,7 +88,7 @@ Other programs can send a message with the label `0xfa17` too. A handler must us
 
 Apart from the result of the call, no register changes. After a fault, none does.
 
-The kernel empties [dying objects](objects.md#when-an-object-dies) bit by bit, so the waiting Threads can get their error later than the object dies. Endpoints and Notifications go before CapTables and Threads. A Reply whose last capability is in a dying CapTable has to wait for that table.
+The kernel empties [dying objects](objects.md#when-an-object-dies) bit by bit, so the waiting Threads can get their error later than the object dies. A Reply whose last capability is in a dying CapTable has to wait for that table.
 
 Deleting or revoking one capability for an Endpoint does not end the wait of a Thread that used it, as long as the Endpoint lives. **So a message with an old badge can still arrive after the capability with it is gone.** A server should never use a badge twice. For Notifications that is not possible, because each bit is a badge. There, the receiver can signal the bit itself and call `wait` to clear what is left of an old source.
 
