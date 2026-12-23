@@ -31,8 +31,11 @@ impl Window {
     ///
     /// # Safety
     /// `base` must be valid for reads and writes of `len` bytes for as long as
-    /// the window exists, aligned to 4,096 bytes, and used only through it. All
-    /// the bytes must be initialised.
+    /// the window exists, and those bytes must be used only through it. All of
+    /// them must be initialised.
+    ///
+    /// `base` and `start` should be multiples of 64. Otherwise the first access
+    /// to a slot stops the kernel, but nothing undefined happens.
     #[must_use]
     pub const unsafe fn new(base: *mut u8, start: PhysAddr, len: u64) -> Self {
         Self { base, start, len }
@@ -200,7 +203,7 @@ pub(crate) mod testing {
 
     use super::*;
 
-    /// A block of RAM with the alignment that `Window::new` asks for.
+    /// A block of RAM the size of a Page.
     #[derive(Clone, Copy)]
     #[repr(C, align(4096))]
     struct Block([u8; 4096]);
@@ -222,15 +225,15 @@ pub(crate) mod testing {
 pub(crate) mod proving {
     use super::*;
 
-    /// A block of RAM with the alignment that `Window::new` asks for.
+    /// A block of 256 bytes, aligned like a slot.
     #[repr(C, align(64))]
     pub(crate) struct Ram(pub [u64; 32]);
 
     /// Returns a window onto `ram` at the physical address `start`. Drop it before
     /// using `ram` again.
     pub(crate) fn window(ram: &mut Ram, start: PhysAddr) -> Window {
-        // SAFETY: the block is aligned, initialised and 4,096 bytes long. The
-        // proofs reach it only through the window while that exists.
+        // SAFETY: the block is initialised and 256 bytes long. The proofs reach
+        // it only through the window while that exists.
         unsafe { Window::new(ram.0.as_mut_ptr().cast(), start, 256) }
     }
 }

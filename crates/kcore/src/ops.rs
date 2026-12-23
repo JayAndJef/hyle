@@ -175,14 +175,15 @@ impl Core {
     /// The table must not overlap any other object.
     ///
     /// # Panics
-    /// If the table would have no slot, is not at a multiple of its size, or is
-    /// not inside the window.
+    /// If the table would have no slot, is not at a multiple of its size, is not
+    /// inside the window, or covers the root.
     pub fn boot_table(&mut self, object: PhysAddr, size: SizeBits) -> SlotAddr {
         let table = Container::CapTable(size);
         assert!(
             object.is_aligned(size) && table.last_slot() >= 1,
             "no CapTable fits at {object:?}"
         );
+        self.assert_apart_from_root(object, size);
         self.mem.clear(object, size.bytes());
         let slot = SlotAddr::in_container(object, 1);
         self.insert_at_boot(slot, object, Cap::CapTable { object, size });
@@ -197,7 +198,8 @@ impl Core {
     ///
     /// # Panics
     /// If `target` is not empty, if the Untyped is smaller than 64 bytes or not at
-    /// a multiple of its size, or if it is ordinary RAM outside the window.
+    /// a multiple of its size, if it is ordinary RAM outside the window, or if it
+    /// covers the root.
     pub fn boot_untyped(
         &mut self,
         target: SlotAddr,
@@ -219,6 +221,7 @@ impl Core {
             device || self.mem.contains(start, size.bytes()),
             "the RAM at {start:?} is not inside the window"
         );
+        self.assert_apart_from_root(start, size);
         let cap = Cap::Untyped {
             start,
             size,
@@ -482,6 +485,19 @@ impl Core {
         }
     }
 
+    /// Stops the kernel if an object made at boot covers the root. A program could
+    /// otherwise overwrite it, and no invariant would notice before that.
+    fn assert_apart_from_root(&self, start: PhysAddr, size: SizeBits) {
+        // Both start at a multiple of their size, so the root lies either
+        // completely inside or completely outside.
+        let root = self.root.address();
+        let is_before = root < start;
+        assert!(
+            is_before || root >= untyped::address(start, size.bytes()),
+            "the object at {start:?} covers the root of the derivation tree"
+        );
+    }
+
     /// Stores a capability made at boot in the empty slot `target`. It becomes a
     /// child of the root, in the order of the objects' addresses (rule 11).
     fn insert_at_boot(&mut self, target: SlotAddr, object: PhysAddr, cap: Cap) {
@@ -581,6 +597,9 @@ impl Core {
 
     /// Makes the objects of a retype. Their RAM is free, so it is all zero
     /// (rule 3). That is what a new object of every type looks like.
+    ///
+    /// **Not done:** in M3, Threads and PageTables need first values other than
+    /// zero.
     fn create(&mut self, source: SlotAddr, kind: ObjectType, target: Slots, room: Room) {
         store_used(&mut self.mem, source, room.used);
         let mut start = room.start;
@@ -788,6 +807,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_on_either_side_keeps_an_object_alive() {
+        // Which of the two copies goes first decides whether the other one is
+        // the next or the previous sibling.
+        for (first, last) in [(10, 11), (11, 10)] {
+            with_core(|core, table| {
+                retype(core, table, ObjectType::CapTable(bits(7)), 1, 3).unwrap();
+                let slot = |core: &Core, index| core.slot(table, index).unwrap();
+                for target in [10, 11] {
+                    let (source, target) = (slot(core, 3), slot(core, target));
+                    core.copy(source, target, Rights::ALL, 0).unwrap();
+                }
+                core.delete(slot(core, 3));
+                core.delete(slot(core, first));
+                assert_eq!(core.oldest_dying(), None);
+                core.delete(slot(core, last));
+                assert!(core.oldest_dying().is_some());
+            });
+        }
+    }
+
+    #[test]
     fn a_dying_table_can_change_its_own_neighbours() {
         with_core(|core, table| {
             // Tables A and B are neighbours in the tree. A holds the last
@@ -852,6 +892,46 @@ mod tests {
             }
             assert_eq!(next, None);
         });
+    }
+
+    /// Makes an Untyped of 4 KiB at `start`, next to a root at 0x40_1000.
+    fn boot_one(start: u64, device: bool) {
+        with_window(START, 8, |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START + 0x1000));
+            let table = core.boot_table(PhysAddr::new(RAM), bits(12));
+            let target = core.slot(table, 2).unwrap();
+            core.boot_untyped(target, PhysAddr::new(start), bits(12), device);
+        });
+    }
+
+    #[test]
+    fn boot_accepts_ram_next_to_the_root() {
+        boot_one(START, false);
+        boot_one(START + 0x2000, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "covers the root")]
+    fn boot_refuses_ram_that_covers_the_root() {
+        boot_one(START + 0x1000, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "covers the root")]
+    fn boot_refuses_device_memory_that_covers_the_root() {
+        boot_one(START + 0x1000, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "no Untyped fits")]
+    fn boot_refuses_an_untyped_that_is_not_aligned() {
+        boot_one(START + 0x2040, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "not inside the window")]
+    fn boot_refuses_ram_outside_the_window() {
+        boot_one(START + 0x8000, false);
     }
 
     #[test]

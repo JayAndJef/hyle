@@ -9,7 +9,8 @@
 /// Why the kernel refused a system call.
 ///
 /// A call that returns one of these has changed nothing a program can observe.
-/// The one exception is `revoke`, which can stop with part of its work done.
+/// There are two exceptions: `revoke` can stop with part of its work done, and
+/// `retype` can empty dying containers before it fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// A slot index is 0 or past the end of its table.

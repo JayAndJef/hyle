@@ -12,6 +12,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::panic;
 use std::sync::Once;
 
@@ -21,7 +22,7 @@ use kcore::ops::Progress;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::strategy::ValueTree;
-use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
+use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseError, TestRng, TestRunner};
 
 use crate::common::kernel::{Bug, Manner};
 use crate::common::model::{Capability, Found, Kind, Place, SLOT};
@@ -580,6 +581,14 @@ fn cases(usual: u32) -> u32 {
     std::env::var("KCORE_CASES").map_or(usual, |cases| cases.parse().unwrap())
 }
 
+/// Where the random numbers start. `KCORE_SEED` repeats an earlier run.
+fn seed() -> u64 {
+    std::env::var("KCORE_SEED").map_or_else(
+        |_| RandomState::new().build_hasher().finish(),
+        |seed| seed.parse().unwrap(),
+    )
+}
+
 fn config(cases: u32) -> Config {
     Config {
         cases,
@@ -594,13 +603,18 @@ fn config(cases: u32) -> Config {
 #[test]
 fn the_core_behaves_like_the_model() {
     let (usual, length) = if cfg!(miri) { (1, 12) } else { (150, 60) };
-    let result = TestRunner::new(config(cases(usual))).run(&ops(length), |ops| {
+    let seed = seed();
+    let config = Config {
+        rng_seed: RngSeed::Fixed(seed),
+        ..config(cases(usual))
+    };
+    let result = TestRunner::new(config).run(&ops(length), |ops| {
         attempt(&ops, Subject::Core)
             .map(drop)
             .map_err(TestCaseError::fail)
     });
     if let Err(failure) = result {
-        panic!("{failure}");
+        panic!("with KCORE_SEED={seed}: {failure}");
     }
 }
 
