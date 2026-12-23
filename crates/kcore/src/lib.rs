@@ -21,6 +21,7 @@ pub mod boot;
 pub mod calls;
 pub mod cap;
 mod container;
+pub mod elf;
 pub mod invariants;
 #[expect(
     unsafe_code,
