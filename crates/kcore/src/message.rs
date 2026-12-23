@@ -1962,3 +1962,213 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    //! Each proof has a window onto only the parts of the objects that it needs.
+    //!
+    //! **Not proved:** anything about more than three Threads at one object, and that
+    //! the calls use these functions correctly. The tests cover some of both.
+
+    use super::*;
+    use crate::machine::REGISTERS;
+    use crate::mem::proving::{Ram, window_of_three};
+
+    /// Where three Threads are.
+    const THREADS: [PhysAddr; 3] = [
+        PhysAddr::new(0x1000),
+        PhysAddr::new(0x1800),
+        PhysAddr::new(0x2000),
+    ];
+
+    /// Where the fields of a Thread begin.
+    const FIELDS: u64 = 256;
+
+    /// An Endpoint or Notification where the Threads wait. It lies in the saved
+    /// registers of the first Thread, because the window has no more room. The
+    /// functions for queues do not touch those.
+    const IN_REGISTERS: PhysAddr = PhysAddr::new(0x1140);
+
+    /// Reports whether the queue holds exactly `expected`, in this order and as a
+    /// ring.
+    fn holds(mem: &Window, expected: &[PhysAddr]) -> bool {
+        let mut holds = load_waiting(mem, IN_REGISTERS) == expected.first().copied();
+        let mut previous = expected.last().copied();
+        for (position, thread) in expected.iter().enumerate() {
+            let next = expected.get(position + 1).or(expected.first()).copied();
+            holds &= load_link(mem, *thread, PREVIOUS) == previous;
+            holds &= load_link(mem, *thread, NEXT) == next;
+            previous = Some(*thread);
+        }
+        holds
+    }
+
+    /// Three Threads join a queue, and leave it in any order. It is a ring after each
+    /// step, the others keep their order, and who has left has no links.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_ring_stays_a_ring() {
+        let mut rams = [const { Ram([0; 32]) }; 3];
+        let mut mem = window_of_three(&mut rams, THREADS.map(|thread| thread.plus(FIELDS)));
+        let [a, b, c] = THREADS;
+        join_ring(&mut mem, IN_REGISTERS, a);
+        assert!(holds(&mem, &[a]));
+        join_ring(&mut mem, IN_REGISTERS, b);
+        assert!(holds(&mem, &[a, b]));
+        join_ring(&mut mem, IN_REGISTERS, c);
+        assert!(holds(&mem, &[a, b, c]));
+
+        let (gone, rest) = match kani::any::<u8>() {
+            0 => (a, [b, c]),
+            1 => (b, [a, c]),
+            _ => (c, [a, b]),
+        };
+        leave_ring(&mut mem, IN_REGISTERS, gone);
+        assert!(holds(&mem, &rest));
+        assert!(load_link(&mem, gone, NEXT).is_none());
+        assert!(load_link(&mem, gone, PREVIOUS).is_none());
+
+        let [first, second] = rest;
+        let (gone, last) = if kani::any() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        leave_ring(&mut mem, IN_REGISTERS, gone);
+        assert!(holds(&mem, &[last]));
+        leave_ring(&mut mem, IN_REGISTERS, last);
+        assert!(holds(&mem, &[]));
+        assert!(load_link(&mem, last, NEXT).is_none());
+        assert!(load_link(&mem, last, PREVIOUS).is_none());
+    }
+
+    /// The Thread of the proofs below. Two parts of the window show its fields.
+    const THREAD: PhysAddr = THREADS[0];
+    /// The object where it waits, and its Reply, in the third part.
+    const OBJECT: PhysAddr = PhysAddr::new(0x4000);
+    const ITS_REPLY: PhysAddr = PhysAddr::new(0x4040);
+
+    /// Returns a window onto the fields of the Thread and onto the two objects.
+    fn window_of_one(rams: &mut [Ram; 3]) -> Window {
+        let starts = [THREAD.plus(FIELDS), THREAD.plus(FIELDS + 256), OBJECT];
+        window_of_three(rams, starts)
+    }
+
+    /// Returns any wait that rules 17 and 18 allow.
+    fn any_wait() -> Wait {
+        let badge = kani::any();
+        let place = Some(OBJECT);
+        let reply = Some(ITS_REPLY);
+        let (state, place, reply, badge, words) = match kani::any::<u8>() {
+            0 => (State::Sending, place, None, badge, [0; 4]),
+            1 => (State::Calling, place, None, badge, [0; 4]),
+            2 => (State::Faulting, place, None, badge, kani::any()),
+            3 => (State::Receiving, place, None, 0, [0; 4]),
+            4 => (State::Receiving, place, reply, 0, [0; 4]),
+            5 => (State::AwaitingAnswer, None, reply, 0, [0; 4]),
+            6 => (State::AwaitingFaultAnswer, None, reply, 0, [0; 4]),
+            _ => (State::AwaitingSignal, place, None, 0, [0; 4]),
+        };
+        Wait {
+            state,
+            place,
+            reply,
+            badge,
+            words,
+        }
+    }
+
+    /// Reports whether the Thread waits as `expected` says. Compares the words one by
+    /// one, because comparing the arrays goes through every byte, which takes many
+    /// more steps to prove.
+    fn waits_as(mem: &Window, expected: Wait) -> bool {
+        let wait = load_wait(mem, THREAD);
+        let [one, two, three, four] = wait.words;
+        let [first, second, third, fourth] = expected.words;
+        wait.state == expected.state
+            && wait.place == expected.place
+            && wait.reply == expected.reply
+            && wait.badge == expected.badge
+            && one == first
+            && two == second
+            && three == third
+            && four == fourth
+    }
+
+    /// Reports whether the Thread waits for nothing, is in no queue, and neither
+    /// object names it.
+    fn is_free(mem: &Window) -> bool {
+        waits_as(mem, Wait::NONE)
+            && load_link(mem, THREAD, NEXT).is_none()
+            && load_link(mem, THREAD, PREVIOUS).is_none()
+            && load_waiting(mem, OBJECT).is_none()
+            && load_waiting(mem, ITS_REPLY).is_none()
+    }
+
+    /// Ending any wait leaves no link in either direction, and the Thread Stopped.
+    /// Only the result of a call changes, and after a fault no register at all.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn ending_a_wait_leaves_nothing_behind() {
+        let mut rams = [const { Ram([0; 32]) }; 3];
+        let mut mem = window_of_one(&mut rams);
+        let (result, position): (usize, usize) = (kani::any(), kani::any());
+        // TRUST: `Machine::assert_valid` stops the kernel for any other position.
+        kani::assume(result < REGISTERS && position < REGISTERS);
+        let value = kani::any();
+        store_register(&mut mem, THREAD, position, value);
+
+        let mut threads = Scheduler::new(1000, result);
+        let wait = any_wait();
+        start_wait(&mut mem, &mut threads, THREAD, wait);
+        assert!(waits_as(&mem, wait));
+        assert!(load_waiting(&mem, OBJECT) == wait.place.and(Some(THREAD)));
+        assert!(load_waiting(&mem, ITS_REPLY) == wait.reply.and(Some(THREAD)));
+
+        let was_in_a_call = end_wait(&mut mem, THREAD, result);
+        assert!(is_free(&mem));
+        let is_fault = matches!(wait.state, State::Faulting | State::AwaitingFaultAnswer);
+        assert!(was_in_a_call != is_fault);
+        let now = load_register(&mem, THREAD, position);
+        if is_fault || position != result {
+            assert!(now == value);
+        } else if wait.state == State::AwaitingAnswer {
+            assert!(now == Error::NoReply.number());
+        } else {
+            assert!(now == Error::Cancelled.number());
+        }
+    }
+
+    /// When a Reply dies, it and its Thread forget each other. A Thread that waits to
+    /// receive stays in its queue. Any other is Ready after a call and Stopped after
+    /// a fault.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_dying_reply_lets_go_of_its_thread() {
+        let mut rams = [const { Ram([0; 32]) }; 3];
+        let mut mem = window_of_one(&mut rams);
+        let mut threads = Scheduler::new(1000, 0);
+        let wait = any_wait();
+        // TRUST: this chooses the cases that the proof is about. In the others, the
+        // Reply names no Thread, and the function returns at once.
+        kani::assume(wait.reply.is_some());
+        start_wait(&mut mem, &mut threads, THREAD, wait);
+
+        forget_reply(&mut mem, &mut threads, ITS_REPLY);
+        assert!(load_waiting(&mem, ITS_REPLY).is_none());
+        let mut expected = Wait::NONE;
+        match wait.state {
+            State::Receiving => {
+                expected = Wait {
+                    reply: None,
+                    ..wait
+                };
+                assert!(load_waiting(&mem, OBJECT) == Some(THREAD));
+                assert!(load_link(&mem, THREAD, NEXT) == Some(THREAD));
+            }
+            State::AwaitingAnswer => expected.state = State::Ready,
+            _ => assert!(is_free(&mem)),
+        }
+        assert!(waits_as(&mem, expected));
+    }
+}
