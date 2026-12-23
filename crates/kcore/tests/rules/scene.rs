@@ -211,9 +211,18 @@ pub(super) fn destroy(os: &mut Os, slot: u64) {
 
 /// Empties every dying object.
 pub(super) fn sweep_all(os: &mut Os) {
-    while os.oldest_dying().is_some() {
-        let _ = os.sweep(3);
+    sweep_in_steps(os, 3);
+}
+
+/// Empties every dying object, with this budget for each run.
+pub(super) fn sweep_in_steps(os: &mut Os, steps: u32) {
+    for _ in 0..10_000 {
+        if os.oldest_dying().is_none() {
+            return;
+        }
+        let _ = os.sweep(steps);
     }
+    panic!("the kernel never empties {:x?}", os.dying());
 }
 
 /// Gives the Thread in slot `thread` the Endpoint in slot `handler` for its faults.

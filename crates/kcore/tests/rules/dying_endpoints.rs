@@ -7,7 +7,7 @@ use kcore::ops::Progress;
 
 use super::scene::{
     CLIENT, SPARE, call, destroy, faults, message, objects, recv, result, run, send, sent,
-    set_handler, state, succeeds, wait, waits,
+    set_handler, state, succeeds, sweep_in_steps, wait, waits,
 };
 use super::threads::started;
 use super::{make, thread};
@@ -121,7 +121,7 @@ fn a_dying_object_is_emptied_with_any_budget() {
                 let threads = waiting(os, kind, 4);
                 assert_eq!(os.delete(own(OBJECT)), Ok(()));
                 match call {
-                    None => while os.sweep(steps) == Progress::Unfinished {},
+                    None => sweep_in_steps(os, steps),
                     Some(call) => assert_eq!(os.finish(call, steps), Ok(())),
                 }
                 assert_eq!(os.dying(), []);

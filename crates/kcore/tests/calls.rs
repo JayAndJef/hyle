@@ -1010,6 +1010,7 @@ fn a_long_call_does_not_outlast_the_turn() {
             os.core.charge(ODD.turn / 3 + 1);
             handle_with(&mut os, 1);
             runs += 1;
+            assert!(runs < 10, "the turn never ends");
             next = leave(&mut os);
             before[format.instruction] = 0x5000;
             if next == Some(FIRST) {
@@ -1793,10 +1794,8 @@ fn a_position_past_the_registers_stops_the_kernel_at_boot() {
         let mut machine = ODD;
         change(&mut machine.registers);
         let result = std::panic::catch_unwind(|| {
-            let (ram, window) = Ram::new(1, RAM);
-            let core = Core::new(window, PhysAddr::new(RAM), machine);
-            drop(core);
-            drop(ram);
+            let (_ram, window) = Ram::new(1, RAM);
+            let _core = Core::new(window, PhysAddr::new(RAM), machine);
         });
         assert!(result.is_err(), "position {number} is not checked");
     }
