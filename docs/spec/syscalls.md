@@ -23,7 +23,7 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 |---|---|
 | `InvalidSlot` | An index is past the end of its table, or `index` is 0. For `retype`, the same goes for every slot after `target` that it needs |
 | `EmptySlot` | The slot `table` is empty, or `table` is 0 and the caller has no CapTable |
-| `WrongKind` | The slot `table` holds something other than a CapTable |
+| `WrongKind` | The slot `table` holds something other than a CapTable, or `table` is 0 and slot 1 of the caller's Thread does |
 
 ## Errors
 
