@@ -16,6 +16,7 @@ use kcore::slot::SlotAddr;
 
 use crate::arch::x86_64::entry::Registers;
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
+use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::{cpu, stacks};
 use crate::bootloader::{self, Answers};
 
@@ -119,41 +120,57 @@ pub fn prepare() -> Result<(Core, Registers), Failure> {
     if !features.no_execute {
         return Err(Failure::Cpu("the CPU cannot forbid executing data"));
     }
+    for (present, name) in [
+        (features.smep, "SMEP"),
+        (features.smap, "SMAP"),
+        (features.umip, "UMIP"),
+        (features.machine_check, "machine checks"),
+    ] {
+        if !present {
+            report!("locOS: this CPU has no {name}, continuing without");
+        }
+    }
     cpu::allow_no_execute();
 
-    let answers = bootloader::read().map_err(Failure::Bootloader)?;
     let mut ram = FreeRam::new();
-    for (start, len) in answers.free_ram() {
-        ram.add(Block {
-            start: PhysAddr::new(start),
-            len,
-        })?;
-    }
-    // Later, parts are taken out of these blocks, but the kernel needs to reach
-    // those parts too.
-    let mut blocks = [const {
+    let mut all_blocks = [const {
         Block {
             start: PhysAddr::new(0),
             len: 0,
         }
     }; 16];
-    let count = ram.blocks().len();
-    for (copy, block) in blocks.iter_mut().zip(ram.blocks()) {
-        copy.start = block.start;
-        copy.len = block.len;
-    }
-    let blocks = &blocks[..count];
+    let (taken, count) = {
+        // The answers lie in RAM that the kernel's page tables do not map, so
+        // they must not leave this block.
+        let answers = bootloader::read().map_err(Failure::Bootloader)?;
+        for (start, len) in answers.free_ram() {
+            ram.add(Block {
+                start: PhysAddr::new(start),
+                len,
+            })?;
+        }
+        // The borrow of `ram` must end before parts are taken out of it.
+        let count = ram.blocks().len();
+        for (copy, block) in all_blocks.iter_mut().zip(ram.blocks()) {
+            copy.start = block.start;
+            copy.len = block.len;
+        }
+        let blocks = &all_blocks[..count];
 
-    // SAFETY: Limine maps all free RAM at this offset, and its page tables stay
-    // in use until `boot_ram` has been used for the last time.
-    let boot_ram = unsafe { BootRam::new(answers.ram_offset) };
-    let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
-    let taken = load_program(&answers, boot_ram, kernel, &mut ram, blocks)?;
+        // SAFETY: Limine maps all free RAM at this offset, and its page tables
+        // stay in use until this block ends.
+        let boot_ram = unsafe { BootRam::new(answers.ram_offset) };
+        let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
+        let taken = load_program(&answers, boot_ram, kernel, &mut ram, blocks)?;
+        (taken, count)
+    };
+    let blocks = &all_blocks[..count];
 
+    // This first turns off anything that keeps old mappings through the switch.
+    cpu::protect(&features);
     // SAFETY: the new tables map the kernel's code, variables and stacks where
     // they are now. Nothing from Limine is used after this.
     unsafe { cpu::set_top_table(taken.space.top().raw()) };
-    cpu::protect(&features);
 
     let core = build_core(&taken, &mut ram, blocks)?;
     let registers = Registers::for_program(taken.entry, STACK_END, INFO);
@@ -281,8 +298,10 @@ fn window(blocks: &[Block]) -> Result<Window, Failure> {
     let (first, others) = blocks.split_first().ok_or(BootError::NotEnoughRam)?;
     let at = |block: &Block| (RAM_START + block.start.raw()) as *mut u8;
     // SAFETY: `map_kernel` mapped all blocks here for reading and writing, for
-    // good. RAM always holds some value. What the kernel and the first program
-    // use of these blocks lies in no object of the core.
+    // good. RAM always holds some value. Boot takes the
+    // RAM for its own use out of `FreeRam`, so no Untyped covers it. The top
+    // PageTable is the one object that the CPU also writes to, and the contents
+    // of PageTables may change at any time.
     let mut window = unsafe { Window::new(at(first), first.start, first.len) };
     for block in others {
         // SAFETY: as above.

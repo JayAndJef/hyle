@@ -84,7 +84,7 @@ impl Window {
     /// 3. No reference to a byte of the window may be used both before and after
     ///    a function that writes to that byte.
     /// 4. Between calls, nothing else may change the root, an object of the core,
-    ///    or the RAM of an Untyped. Only the contents of a Page may change.
+    ///    or the RAM of an Untyped. Only the contents of a Page or a PageTable may change.
     ///
     /// Other data may lie in the same block, such as the kernel's own page tables.
     /// The core reads and writes only the bytes that point 4 lists.

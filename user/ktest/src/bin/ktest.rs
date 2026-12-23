@@ -96,7 +96,6 @@ fn errors(info: &BootInfo) {
 
 /// Objects can be made, shared, moved, deleted and taken back.
 fn objects() {
-    // The smallest Untyped, so that the first use has little to clear.
     let untyped = own(BootInfo::FIRST_UNTYPED);
     let block = own(FREE);
     assert_eq!(kernel::retype(untyped, UNTYPED, 16, 1, block), Ok(()));
@@ -145,33 +144,119 @@ fn long_calls() {
     assert_eq!(kernel::revoke(untyped), Ok(()));
 }
 
-/// A system call changes only the registers that it may change.
+/// How many registers a program has, with the flags as the last one.
+const REGISTERS: usize = 17;
+/// The place of `rax` in [`VALUES`].
+const RAX: usize = 0;
+/// The place of `rcx`.
+const RCX: usize = 2;
+/// The place of `r11`.
+const R11: usize = 11;
+
+/// The registers before and after [`call_with_values`]: `rax`, `rbx`, `rcx`,
+/// `rdx`, `rsi`, `rdi`, `rbp`, `rsp`, `r8` to `r15`, and the flags.
+static mut VALUES: [u64; REGISTERS] = [0; REGISTERS];
+
+/// Holds the real stack pointer while [`call_with_values`] uses another one.
+static mut STACK: u64 = 0;
+
+/// Loads all registers from [`VALUES`], makes a system call, and stores them
+/// there again.
+#[unsafe(naked)]
+extern "C" fn call_with_values() {
+    core::arch::naked_asm!(
+        "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
+        "mov [rip + {stack}], rsp",
+        "mov rax, [rip + {values}]",
+        "mov rbx, [rip + {values} + 8]",
+        "mov rcx, [rip + {values} + 16]",
+        "mov rdx, [rip + {values} + 24]",
+        "mov rsi, [rip + {values} + 32]",
+        "mov rdi, [rip + {values} + 40]",
+        "mov rbp, [rip + {values} + 48]",
+        "mov r8, [rip + {values} + 64]",
+        "mov r9, [rip + {values} + 72]",
+        "mov r10, [rip + {values} + 80]",
+        "mov r11, [rip + {values} + 88]",
+        "mov r12, [rip + {values} + 96]",
+        "mov r13, [rip + {values} + 104]",
+        "mov r14, [rip + {values} + 112]",
+        "mov r15, [rip + {values} + 120]",
+        "push qword ptr [rip + {values} + 128]",
+        "popfq",
+        "mov rsp, [rip + {values} + 56]",
+        "syscall",
+        "mov [rip + {values}], rax",
+        "mov [rip + {values} + 8], rbx",
+        "mov [rip + {values} + 16], rcx",
+        "mov [rip + {values} + 24], rdx",
+        "mov [rip + {values} + 32], rsi",
+        "mov [rip + {values} + 40], rdi",
+        "mov [rip + {values} + 48], rbp",
+        "mov [rip + {values} + 56], rsp",
+        "mov [rip + {values} + 64], r8",
+        "mov [rip + {values} + 72], r9",
+        "mov [rip + {values} + 80], r10",
+        "mov [rip + {values} + 88], r11",
+        "mov [rip + {values} + 96], r12",
+        "mov [rip + {values} + 104], r13",
+        "mov [rip + {values} + 112], r14",
+        "mov [rip + {values} + 120], r15",
+        "mov rsp, [rip + {stack}]",
+        "pushfq",
+        "pop qword ptr [rip + {values} + 128]",
+        // Ordinary flags again.
+        "push 2",
+        "popfq",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
+        "ret",
+        values = sym VALUES,
+        stack = sym STACK,
+    )
+}
+
+/// Makes a system call with the given values in the registers, and checks that
+/// only the specified ones change. Returns `rax`.
+fn check_registers(before: [u64; REGISTERS]) -> u64 {
+    let values = &raw mut VALUES;
+    // SAFETY: the program has one thread, and no reference to this exists.
+    unsafe { values.write(before) };
+    call_with_values();
+    // SAFETY: as above.
+    let after = unsafe { values.read() };
+    for (index, (before, after)) in before.iter().zip(&after).enumerate() {
+        if ![RAX, RCX, R11].contains(&index) {
+            assert_eq!(before, after, "register {index} of `VALUES`");
+        }
+    }
+    after[RAX]
+}
+
+/// A system call changes only the registers that it may change, whatever they
+/// hold.
 fn registers() {
-    let mut values: [u64; 6] = [11, 12, 13, 14, 15, 16];
-    // SAFETY: the kernel has no call 0, so this only enters and leaves it. The
-    // assembly code gives `rbx` and `rbp` their old values back.
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "push rbp",
-            "mov rbx, 21",
-            "mov rbp, 22",
-            "xor eax, eax",
-            "syscall",
-            "mov r8, rbx",
-            "mov r9, rbp",
-            "pop rbp",
-            "pop rbx",
-            inout("r12") values[0],
-            inout("r13") values[1],
-            inout("r14") values[2],
-            inout("r15") values[3],
-            inout("r8") values[4],
-            inout("r9") values[5],
-            out("rax") _,
-            out("rcx") _,
-            out("r11") _,
-        );
-    };
-    assert_eq!(values, [11, 12, 13, 14, 21, 22]);
+    // Carry, parity, direction, nested task and alignment check. The
+    // last three would confuse a kernel that kept them.
+    let flags = 1 | 1 << 1 | 1 << 2 | 1 << 10 | 1 << 14 | 1 << 18;
+    let mut values = [0; REGISTERS];
+    for (index, value) in (0x1111_u64..).zip(&mut values) {
+        *value = index << 40 | index;
+    }
+    // No call has the number 0. The stack pointer is not a valid address.
+    values[RAX] = 0;
+    values[7] = 1 << 63;
+    values[REGISTERS - 1] = flags;
+    assert_eq!(check_registers(values), Error::InvalidCall.number());
+
+    // A successful call that the kernel must split into several runs.
+    let table = own(FREE);
+    let untyped = own(BootInfo::FIRST_UNTYPED);
+    values[RAX] = abi::number::RETYPE;
+    values[5] = untyped.raw();
+    values[4] = CAP_TABLE;
+    values[3] = 20;
+    values[10] = 1;
+    values[8] = table.raw();
+    assert_eq!(check_registers(values), 0);
+    assert_eq!(kernel::revoke(untyped), Ok(()));
 }

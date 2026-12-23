@@ -1,6 +1,6 @@
 # Status
 
-**M0 and M1 are finished, and M2 is nearly so.** The kernel boots in QEMU, sets up its own memory protection and starts one test program with all free RAM. That program creates, shares and takes back objects through system calls. What is left of M2 is a review and repeated boots.
+**M0 to M2 are finished.** The kernel boots in QEMU, sets up its own memory protection and starts one test program with all free RAM. That program creates, shares and takes back objects through system calls. Next is M3.
 
 | Milestone | Adds |
 |---|---|
@@ -24,6 +24,8 @@
 - **The random tests are small:** 28 KiB of RAM and at most 60 calls in a row. Under Miri there is one sequence of up to 12 calls.
 - **Use of an object after its end** shows only in debug builds and under Miri, not in release builds.
 - **`check_all` runs once in the kernel,** at boot. Only the tests of the core run it after every step.
+- **The kernel's own fault handling has no automatic test:** overflowing a kernel stack, a fault while reporting one, and hardware errors. The first two worked when tried by hand at the end of M2.
+- **Only the debug build of the kernel is booted,** with 512 MiB of RAM, in QEMU without hardware virtualisation. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **A finished PageTable is not marked as dead,** so its later use would go unnoticed.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 

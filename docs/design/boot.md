@@ -11,10 +11,10 @@ Limine, the bootloader, loads the kernel and the first program into RAM and swit
 ## Steps
 
 1. Set up the serial port, so that errors can be reported.
-2. Read what Limine left: the list of RAM, where the kernel is, and the file of the first program.
-3. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS).
-4. Take RAM for the kernel's own page tables, build them, and switch to them.
-5. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages.
+2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
+3. Read what Limine left: the list of RAM, where the kernel is, and the file of the first program.
+4. Take RAM for the kernel's own page tables, and build them.
+5. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Then switch to its page tables.
 6. Split what is left into Untypeds.
 7. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
 8. Fill in the boot information and jump to the program.
@@ -33,17 +33,21 @@ Step 5 still reaches RAM through Limine's page tables. The kernel switches to th
 | After the code | Constants | Read |
 | After the constants | Variables and stacks | Read and write |
 
-Nothing is both writable and executable. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
+No mapping is both writable and executable. The kernel can still write to a program's code, through its mapping of all RAM. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
 
 The upper half is the same in every address space and never changes after boot. The top table of each address space points to the same lower tables for it. So a change to one address space never has to be copied into another.
 
-Two processor features back this up. **SMEP** stops the kernel from executing a program's memory, and **SMAP** from reading or writing it. The kernel never has a reason to do either.
+Two processor features back this up. **SMEP** stops the kernel from executing a program's memory, and **SMAP** from reading or writing it. The kernel never has a reason to do either. If the processor lacks one of them, the kernel says so on the serial port and continues.
+
+The kernel sets the control registers `cr0` and `cr4` completely, clears the register for extra segments (LDT), and turns `sysenter` off. What the firmware left in them could otherwise open a way into the kernel.
+
+**No defence:** the kernel maps all RAM in every address space. On processors with the Meltdown flaw, a program can read it. Newer ones do not have this flaw.
 
 ## RAM with holes
 
 The free RAM of a computer is not one block. A 16 GiB machine typically has one below 3 GiB and one above 4 GiB, and device registers in between. So a `Window` covers up to 16 blocks, and an address in a hole is outside it. If there are more than 16 blocks, the kernel uses the 16 largest. The others are usually a few pages each, and stay unused.
 
-RAM that Limine used for itself also stays unused. It is a few MiB.
+RAM that Limine used for itself also stays unused. It is a few MiB. The QEMU gate boots once with half of the RAM above 4 GiB.
 
 ## Entering the kernel
 

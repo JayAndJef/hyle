@@ -75,8 +75,9 @@ fn call(registers: &mut Registers) {
             _ => {}
         }
     }
-    // SAFETY: the kernel is entered only from a program, and cannot be entered
-    // again before this function returns. So this is the only reference.
+    // SAFETY: only a system call uses `CORE`, and none can start before this one
+    // ends. A fault can still enter the kernel, but its report leaves `CORE`
+    // alone. So this is the only reference.
     let core = unsafe { &mut *CORE.get() };
     let Some(core) = core else {
         report!("ERROR system call before the end of boot");

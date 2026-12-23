@@ -7,6 +7,8 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub enum Msr {
+    /// The code segment for `sysenter`, an older way to call the kernel.
+    SysenterCs = 0x174,
     /// Which optional features are on.
     Efer = 0xc000_0080,
     /// The segments that `syscall` uses.
@@ -68,6 +70,8 @@ pub struct Features {
     pub smep: bool,
     /// The kernel can be kept from reading and writing a program's pages.
     pub smap: bool,
+    /// The CPU can report hardware errors.
+    pub machine_check: bool,
     /// Programs can be kept from reading where the CPU's tables are.
     pub umip: bool,
 }
@@ -75,6 +79,7 @@ pub struct Features {
 /// Asks the CPU which features it has.
 pub fn features() -> Features {
     let has_leaf_7 = __cpuid(0).eax >= 7;
+    let basic = __cpuid(1);
     let extended = __cpuid(0x8000_0001);
     let (b, c) = if has_leaf_7 {
         let leaf = __cpuid_count(7, 0);
@@ -84,6 +89,7 @@ pub fn features() -> Features {
     };
     Features {
         no_execute: extended.edx & 1 << 20 != 0,
+        machine_check: basic.edx & 1 << 7 != 0,
         smep: b & 1 << 7 != 0,
         smap: b & 1 << 20 != 0,
         umip: c & 1 << 2 != 0,
@@ -98,19 +104,17 @@ pub fn allow_no_execute() {
     unsafe { write_msr(Msr::Efer, value) };
 }
 
-/// Turns on the protections of the kernel against itself and programs. Call this
-/// when the kernel's own page tables are in use.
+/// Turns on the protections of the kernel against itself and programs. Whatever
+/// else the bootloader or the firmware had turned on is off afterwards.
 pub fn protect(features: &Features) {
-    let (mut cr0, mut cr4): (u64, u64);
-    // SAFETY: reading these registers has no side effect.
-    unsafe {
-        asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4,
-            options(nomem, nostack, preserves_flags));
-    };
-    // The kernel obeys read-only pages, and a program that uses floating point
-    // causes a fault, because nothing saves those registers yet.
-    cr0 |= 1 << 16 | 1 << 3 | 1 << 1;
+    // 64-bit mode and paging, which are on already. The kernel obeys read-only
+    // pages. A program that uses floating point causes a fault, because nothing
+    // saves those registers yet.
+    let cr0: u64 = 1 << 31 | 1 << 16 | 1 << 5 | 1 << 4 | 1 << 3 | 1 << 1 | 1;
+    // Page tables with 64-bit entries, which are on already.
+    let mut cr4: u64 = 1 << 5;
     for (wanted, bit) in [
+        (features.machine_check, 6),
         (features.umip, 11),
         (features.smep, 20),
         (features.smap, 21),
@@ -121,7 +125,8 @@ pub fn protect(features: &Features) {
     }
     // SAFETY: the CPU has these features. The kernel's own pages are not marked
     // as a program's, it writes only to writable ones, and it uses no floating
-    // point.
+    // point. Limine uses page tables of four levels unless asked for five, so
+    // the bit for five was off before.
     unsafe {
         asm!("mov cr0, {}", "mov cr4, {}", in(reg) cr0, in(reg) cr4,
             options(nostack, preserves_flags));

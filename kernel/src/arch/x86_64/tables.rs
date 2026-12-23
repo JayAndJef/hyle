@@ -158,6 +158,9 @@ pub fn load() {
             "mov gs, {scratch:e}",
             "ltr {state:x}",
             "lidt [{interrupts}]",
+            // No table of extra segments. An old one could lie where a program can
+            // write to it.
+            "lldt {scratch:x}",
             segments = in(reg) &raw const segments,
             interrupts = in(reg) &raw const interrupts,
             code = const KERNEL_CODE as u64,
@@ -166,6 +169,8 @@ pub fn load() {
             scratch = out(reg) _,
         );
     }
+    // SAFETY: 0 makes `sysenter` a fault. The kernel has no entry for it.
+    unsafe { cpu::write_msr(Msr::SysenterCs, 0) };
     enable_syscall();
 }
 

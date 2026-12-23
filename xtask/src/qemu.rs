@@ -1,5 +1,6 @@
 //! Builds a bootable disc image and runs it in QEMU.
 
+use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,50 +36,108 @@ const PASSED: i32 = 33;
 /// QEMU's exit code when the kernel reports failure.
 const FAILED: i32 = 35;
 
-/// A program to boot, and what must happen.
-struct Test {
-    /// The name of the program in `user/ktest/src/bin`.
-    program: &'static str,
+/// An ordinary PC.
+const PC: &str = "q35";
+
+/// A PC with half of its RAM above 4 GiB and a large hole below that.
+const PC_WITH_HOLE: &str = "q35,max-ram-below-4g=256M";
+
+/// What must happen when a program is booted.
+struct Expected {
     /// QEMU's exit code.
     code: i32,
-    /// What the serial port must print. An exit code alone could come from
-    /// something else.
-    text: &'static str,
+    /// The start of a line that the serial port must print. An exit code alone
+    /// could come from something else.
+    start: &'static str,
+    /// The end of the same line.
+    end: String,
 }
 
 /// The program that tests the kernel.
-const KTEST: Test = Test {
-    program: "ktest",
-    code: PASSED,
-    text: "ktest: passed",
-};
+const KTEST: &str = "ktest";
 
-/// Programs that do something forbidden, which the kernel must stop.
-const FORBIDDEN: [Test; 4] = [
-    Test {
+/// A program that does something forbidden, which the kernel must stop.
+struct Forbidden {
+    /// The name of the program in `user/ktest/src/bin`.
+    program: &'static str,
+    /// The fault that the kernel must report.
+    fault: &'static str,
+    /// The error code of the processor. For a page fault, bit 0 says that the
+    /// page is mapped but the access was not allowed.
+    code: &'static str,
+}
+
+/// All programs that do something forbidden.
+const FORBIDDEN: [Forbidden; 13] = [
+    Forbidden {
         program: "read_null",
-        code: FAILED,
-        text: "ERROR program stopped: page fault (14) at 0x0,",
+        fault: "ERROR program stopped: page fault (14) at 0x0,",
+        code: "0x4",
     },
-    Test {
+    Forbidden {
         program: "read_kernel",
-        code: FAILED,
-        text: "ERROR program stopped: page fault (14) at 0xffffffff80000000,",
+        fault: "ERROR program stopped: page fault (14) at 0xffffffff80000000,",
+        code: "0x5",
     },
-    Test {
+    Forbidden {
+        program: "read_ram",
+        fault: "ERROR program stopped: page fault (14) at 0xffff800000100000,",
+        code: "0x5",
+    },
+    Forbidden {
         program: "write_code",
-        code: FAILED,
-        text: "ERROR program stopped: page fault (14) at 0x400000,",
+        fault: "ERROR program stopped: page fault (14) at 0x400000,",
+        code: "0x7",
     },
-    Test {
+    Forbidden {
+        program: "write_info",
+        fault: "ERROR program stopped: page fault (14) at 0x7fff80000000,",
+        code: "0x7",
+    },
+    Forbidden {
         program: "run_stack",
-        code: FAILED,
-        text: "ERROR program stopped: page fault (14) at 0x7fff3fff",
+        fault: "ERROR program stopped: page fault (14) at 0x7fff3fff",
+        code: "0x15",
+    },
+    Forbidden {
+        program: "overflow_stack",
+        fault: "ERROR program stopped: page fault (14) at 0x7fff3ffeffff,",
+        code: "0x6",
+    },
+    Forbidden {
+        program: "stop_interrupts",
+        fault: "ERROR program stopped: general protection fault (13)",
+        code: "0x0",
+    },
+    Forbidden {
+        program: "use_port",
+        fault: "ERROR program stopped: general protection fault (13)",
+        code: "0x0",
+    },
+    Forbidden {
+        program: "fake_fault",
+        fault: "ERROR program stopped: general protection fault (13)",
+        code: "0x42",
+    },
+    Forbidden {
+        program: "use_x87",
+        fault: "ERROR program stopped: use of floating point (7)",
+        code: "0x0",
+    },
+    Forbidden {
+        program: "use_sse",
+        fault: "ERROR program stopped: invalid instruction (6)",
+        code: "0x0",
+    },
+    Forbidden {
+        program: "trace_call",
+        fault: "ERROR program stopped: debug exception (1)",
+        code: "0x0",
     },
 ];
 
-/// Boots the test program through BIOS and through UEFI, and then each program
-/// that does something forbidden.
+/// Boots the test program in several ways, and then each program that the kernel
+/// must stop.
 ///
 /// # Errors
 /// Fails if any boot does not end as it should.
@@ -86,19 +145,48 @@ pub fn boot_all() -> Result<String> {
     boot(1, Firmware::Bios)?;
     boot(1, Firmware::Uefi)?;
     let _lock = lock()?;
+    let iso = build_iso(KTEST)?;
+    boot_once(&iso, Firmware::Bios, PC_WITH_HOLE, &ktest_passes())
+        .map_err(|reason| format!("RAM with a hole: {reason}"))?;
+
+    let stopped = |program: &str, start, end| {
+        let expected = Expected {
+            code: FAILED,
+            start,
+            end,
+        };
+        boot_once(&build_iso(program)?, Firmware::Bios, PC, &expected)
+            .map_err(|reason| format!("{program}: {reason}"))
+    };
+    let ended = "ERROR the last program ended itself";
+    stopped("end_self", ended, String::new())?;
     for test in &FORBIDDEN {
-        let iso = build_iso(test.program)?;
-        boot_once(&iso, Firmware::Bios, test)
-            .map_err(|reason| format!("{}: {reason}", test.program))?;
+        let end = format!(", error code {}", test.code);
+        stopped(test.program, test.fault, end)?;
     }
     let count = FORBIDDEN.len();
-    Ok(format!("BIOS and UEFI, {count} forbidden programs stopped"))
+    Ok(format!(
+        "BIOS, UEFI, RAM with a hole, {count} forbidden programs stopped"
+    ))
+}
+
+/// Returns what must happen when the test program is booted.
+fn ktest_passes() -> Expected {
+    Expected {
+        code: PASSED,
+        start: "ktest: passed",
+        end: String::new(),
+    }
 }
 
 /// Makes sure that no other VM of ours runs until the returned file is closed.
 /// Several at once have been linked to a crash of the development laptop.
+///
+/// The file lies outside the repository, because each git worktree has a target
+/// folder of its own.
 fn lock() -> Result<File> {
-    let path = work_dir()?.join("qemu.lock");
+    let folder = env::var_os("XDG_RUNTIME_DIR").map_or_else(env::temp_dir, PathBuf::from);
+    let path = folder.join("locos-qemu.lock");
     let lock = File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     lock.try_lock()
         .map_err(|_| "another locOS VM is running; only one may run at a time".to_owned())?;
@@ -115,10 +203,10 @@ pub fn boot(times: u32, firmware: Firmware) -> Result<String> {
         return Err("asked for 0 boots, which would prove nothing".to_owned());
     }
     let _lock = lock()?;
-    let iso = build_iso(KTEST.program)?;
+    let iso = build_iso(KTEST)?;
     let start = Instant::now();
     for run in 1..=times {
-        boot_once(&iso, firmware, &KTEST)
+        boot_once(&iso, firmware, PC, &ktest_passes())
             .map_err(|reason| format!("boot {run} of {times}: {reason}"))?;
     }
     let average =
@@ -127,14 +215,14 @@ pub fn boot(times: u32, firmware: Firmware) -> Result<String> {
 }
 
 /// Boots the image once with 512 MB of RAM and no hardware virtualisation.
-fn boot_once(iso: &Path, firmware: Firmware, test: &Test) -> Result {
+fn boot_once(iso: &Path, firmware: Firmware, machine: &str, expected: &Expected) -> Result {
     let serial = work_dir()?.join("serial.log");
     // An old log must not be mistaken for output of this boot.
     let _ = fs::remove_file(&serial);
     let mut qemu = memory_limited("qemu-system-x86_64");
     qemu.args([
         "-M",
-        "q35",
+        machine,
         "-cpu",
         "max",
         "-m",
@@ -177,13 +265,15 @@ fn boot_once(iso: &Path, firmware: Firmware, test: &Test) -> Result {
     };
     let text = fs::read(&serial).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
-    if status.code() == Some(test.code) && text.contains(test.text) {
+    let is_expected =
+        |line: &str| line.starts_with(expected.start) && line.ends_with(&expected.end);
+    if status.code() == Some(expected.code) && text.lines().any(is_expected) {
         return Ok(());
     }
     let clue = text.lines().rfind(|line| line.contains("ERROR"));
     Err(format!(
         "{}, QEMU {status} (serial log: {})",
-        clue.map_or_else(|| format!("missing: {}", test.text), str::to_owned),
+        clue.map_or_else(|| format!("missing: {}", expected.start), str::to_owned),
         serial.display()
     ))
 }

@@ -255,6 +255,7 @@ The tests against the reference model cover the first and the last. For the seco
 - **The kernel must learn what died.** `delete`, `revoke`, `retype` and `sweep` can each end the running Thread, the address space it uses, or an Endpoint that threads wait on. Today they report none of this. The places to add it are `start_dying` and `finish_object`, before the RAM is marked as dead.
 - **New Threads and PageTables need first values.** All zero is not enough: a Thread needs valid saved registers, and the top PageTable needs the kernel's own mappings.
 - **A Thread's slots accept any kind of capability,** so the kernel checks the kind when it uses one.
+- **No program may run code in the last Page below `0x8000_0000_0000`.** After a `syscall` at its very end, the next address is not valid, and returning there is a fault in the kernel. Mapping must refuse that Page.
 - **Deleting the last capability for a mapped Page must unmap it first.** Otherwise the program could turn its RAM into a CapTable and still write to it. In M2 this cannot happen: no call maps a Page, and the first program's own Pages come from no Untyped.
 - **A finished PageTable that a processor uses** must be taken out of use, and then marked like other objects.
 
