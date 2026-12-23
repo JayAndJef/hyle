@@ -5,9 +5,10 @@
 //! calls succeed, and a sequence stays meaningful when proptest shortens it. One
 //! in twelve has an argument spoiled on purpose.
 //!
-//! There are two scenes. [`SMALL`] has 28 KiB of RAM and almost no address space
+//! There are three scenes. [`SMALL`] has 28 KiB of RAM and almost no address space
 //! fits in it, so the calls of M2 do most of the work. [`LARGE`] has 256 KiB and a
-//! first program, and maps Pages and runs Threads too.
+//! first program, and maps Pages and runs Threads too. In [`TALK`], most operations
+//! are about messages and signals. `talking` has those operations.
 //!
 //! After every call, the harness marks all entries as used that the processor may
 //! still remember. So RAM that the core clears too early does not stay clear, and
@@ -17,6 +18,8 @@
 //! during a reset and the `position` in a dying container are only checked for
 //! sense, as `Os::follow_unfinished` explains. Everything else is compared after
 //! every run. The invariants are checked after every run too.
+
+mod talking;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -37,7 +40,8 @@ use crate::common::kernel::{Bug, Manner};
 use crate::common::machine::{BootSpace, ODD, X86};
 use crate::common::model::{Capability, Found, Kind, Place, SLOT, State};
 use crate::common::{
-    BootUntyped, Call, Deed, Layout, MODEL_ONLY, MODELS, Os, PLENTY, RAM, Subject, Watch,
+    BootUntyped, CALL, Call, Deed, Layout, MODEL_ONLY, MODELS, Os, PLENTY, RAM, RECV, REPLY,
+    REPLY_RECV, SEND, SIGNAL, Subject, WAIT, Watch,
 };
 
 /// Little RAM and small tables, so that sequences run out of both.
@@ -116,14 +120,61 @@ const LARGE: Layout = Layout {
     }),
 };
 
+/// Little RAM that is no Page, so that Threads, Endpoints and Replies come and go.
+/// The first program has only one Page, and the format is that of x86-64, where the
+/// parts of a message share registers with the arguments.
+const TALK: Layout = Layout {
+    machine: &X86,
+    blocks: 24,
+    table: RAM + 0x1000,
+    table_bits: 11,
+    untypeds: &[
+        BootUntyped {
+            slot: 2,
+            start: RAM + 0xc000,
+            bits: 13,
+            device: false,
+        },
+        BootUntyped {
+            slot: 3,
+            start: RAM + 0x1_0000,
+            bits: 14,
+            device: false,
+        },
+        BootUntyped {
+            slot: 4,
+            start: 0xfee0_0000,
+            bits: 13,
+            device: true,
+        },
+        BootUntyped {
+            slot: 5,
+            start: RAM + 0x1_4000,
+            bits: 14,
+            device: false,
+        },
+    ],
+    thread: Some((6, RAM + 0x800)),
+    space: Some(BootSpace {
+        slot: 7,
+        tables: [RAM + 0x2000, RAM + 0x4000, RAM + 0x6000, RAM + 0x8000],
+        pages: &[(0x1000, RAM + 0xa000, 2)],
+    }),
+};
+
 /// The slot of the first table that names the table itself.
 fn own_table(os: &Os) -> u64 {
     os.layout.table + SLOT
 }
 
-/// Reports whether the scene has room for address spaces.
-fn is_large(os: &Os) -> bool {
+/// Reports whether the scene has a first program, and so an address space.
+fn has_program(os: &Os) -> bool {
     os.layout.space.is_some()
+}
+
+/// Reports whether the scene is about messages.
+fn is_talk(layout: &Layout) -> bool {
+    layout.blocks == TALK.blocks
 }
 
 /// The addresses that sequences map: two in each table of every level, so that
@@ -175,9 +226,17 @@ enum What {
     Start,
     Stop,
     Yield,
-    StopCurrent,
+    Fault,
     Charge,
     Save,
+    /// The current Thread makes this call, with registers that probably fit.
+    Ask(u64),
+    /// A client and a server pass a message.
+    Meet,
+    /// Several Threads wait in one place.
+    Gather,
+    /// A wait ends early.
+    EndWait,
 }
 
 /// One call, as random numbers.
@@ -200,9 +259,9 @@ struct Op {
 
 /// Makes sequences of at most `length` calls, and at least half as many.
 ///
-/// Only `large` sequences have the calls of M3. In the other scene they would
-/// mostly fail.
-fn ops(length: usize, large: bool) -> impl Strategy<Value = Vec<Op>> {
+/// Only scenes with a first program have the calls of M3 and M4. In the other one
+/// they would mostly fail.
+fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
     let old = prop_oneof![
         9 => Just(What::Retype),
         6 => Just(What::Copy),
@@ -226,12 +285,27 @@ fn ops(length: usize, large: bool) -> impl Strategy<Value = Vec<Op>> {
         2 => Just(What::Start),
         2 => Just(What::Stop),
         2 => Just(What::Yield),
-        1 => Just(What::StopCurrent),
+        1 => Just(What::Fault),
         4 => Just(What::Charge),
         1 => Just(What::Save),
     ];
-    let what = if large {
-        prop_oneof![old, new].boxed()
+    let messages = prop_oneof![
+        3 => Just(What::Ask(SEND)),
+        3 => Just(What::Ask(CALL)),
+        3 => Just(What::Ask(RECV)),
+        5 => Just(What::Ask(REPLY)),
+        4 => Just(What::Ask(REPLY_RECV)),
+        5 => Just(What::Ask(SIGNAL)),
+        4 => Just(What::Ask(WAIT)),
+        3 => Just(What::Fault),
+        11 => Just(What::Meet),
+        6 => Just(What::Gather),
+        9 => Just(What::EndWait),
+    ];
+    let what = if is_talk(scene) {
+        prop_oneof![3 => old, 2 => new, 9 => messages].boxed()
+    } else if scene.space.is_some() {
+        prop_oneof![3 => old, 3 => new, 1 => messages].boxed()
     } else {
         old.boxed()
     };
@@ -337,7 +411,7 @@ fn full_slot(
 ) -> Option<Place> {
     let own = own_table(os);
     // Boot has filled slot 1, one for each Untyped, and two for a program.
-    let others = os.layout.untypeds.len() + if is_large(os) { 2 } else { 0 };
+    let others = os.layout.untypeds.len() + if has_program(os) { 2 } else { 0 };
     let spared = if any {
         own..=own
     } else {
@@ -388,7 +462,7 @@ impl Run {
             os: Os::boot(scene, subject, Watch::Closely),
             waiting: Vec::new(),
         };
-        if is_large(&run.os) {
+        if has_program(&run.os) {
             run.clear_all_ram();
         }
         run
@@ -540,6 +614,11 @@ impl Run {
                 }
             }
             What::Build => self.build(op),
+            What::Fault => self.cause_fault(op),
+            What::Ask(call) => self.ask_alone(call, op),
+            What::Meet => self.meet(op),
+            What::Gather => self.gather(op),
+            What::EndWait => self.end_something(op),
             What::Equip => self.equip(op),
             _ => {
                 let deed = self.deed(what, op);
@@ -665,12 +744,16 @@ impl Run {
                 }
             }
             What::Attach => {
-                let index = 1 + number(e, 2);
-                let kind = [Kind::CapTable, Kind::AddressSpace][usize::from(index == 2)];
+                let index = 1 + number(e, 3);
+                let kinds = [Kind::CapTable, Kind::AddressSpace, Kind::Endpoint];
                 Deed::Attach {
                     thread: any_thread(),
                     index,
-                    source: self.slot_of(kind, [c, d], |_, _| true),
+                    // Sometimes one that must not be used.
+                    source: self.slot_of(*e.get(&kinds), [c, d], |_, cap| {
+                        let is_weak = cap.rights.is_some_and(|rights| !rights.write);
+                        is_weak == (number(f, 3) == 0)
+                    }),
                 }
             }
             What::SetRegisters => Deed::SetRegisters {
@@ -695,7 +778,6 @@ impl Run {
                 }),
             },
             What::Yield => Deed::Yield,
-            What::StopCurrent => Deed::StopCurrent,
             What::Save => Deed::Save([u64::MAX - number(a, 1000); REGISTERS]),
             _ => {
                 let current = model.current().and_then(|thread| model.thread(thread));
@@ -703,7 +785,7 @@ impl Run {
                 let used = [
                     0,
                     1,
-                    left - 1,
+                    left.saturating_sub(1),
                     left,
                     left + 1,
                     number(b, self.os.layout.machine.turn),
@@ -758,7 +840,7 @@ impl Run {
             },
             Deed::Attach { thread, source, .. } => Deed::Attach {
                 thread,
-                index: 3 * skipped,
+                index: 4 * skipped,
                 source,
             },
             Deed::SetRegisters {
@@ -946,7 +1028,10 @@ impl Run {
             kinds.extend([(Kind::Endpoint, 6), (Kind::Endpoint, 6)]);
             kinds.extend([(Kind::Notification, 6), (Kind::Reply, 6)]);
             kinds.extend([(Kind::PageTable, 13), (Kind::AddressSpace, 13)]);
-            if is_large(&self.os) {
+            if is_talk(self.os.layout) {
+                kinds.retain(|(kind, _)| !matches!(kind, Kind::PageTable | Kind::AddressSpace));
+                kinds.extend([(Kind::Endpoint, 6), (Kind::Reply, 6), (Kind::Thread, 11)]);
+            } else if has_program(&self.os) {
                 kinds.extend([(Kind::PageTable, 13); 5]);
                 kinds.extend([(Kind::Page, 12), (Kind::Thread, 11), (Kind::Thread, 11)]);
             }
@@ -1110,7 +1195,7 @@ fn compare_with_the_model(scene: &'static Layout, usual: u32, length: usize) {
         rng_seed: RngSeed::Fixed(seed),
         ..config(cases(usual))
     };
-    let ops = ops(length, scene.space.is_some());
+    let ops = ops(length, scene);
     let result = TestRunner::new(config).run(&ops, |ops| {
         attempt(&ops, scene, Subject::Core)
             .map(drop)
@@ -1136,16 +1221,25 @@ fn the_core_behaves_like_the_model_with_threads_and_address_spaces() {
     compare_with_the_model(&LARGE, 150, 80);
 }
 
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "one comparison reads all entries of all tables, which takes Miri minutes"
+)]
+fn the_core_behaves_like_the_model_with_messages() {
+    compare_with_the_model(&TALK, 150, 80);
+}
+
 /// Runs sequences on the model alone and counts what happened, because a
 /// generator that only causes errors tests nothing. Fails if the model breaks an
 /// invariant.
-fn count_on_the_model(scene: &'static Layout, length: usize) -> BTreeMap<String, u32> {
+fn count_on_the_model(scene: &'static Layout, least: u32, length: usize) -> BTreeMap<String, u32> {
     let mut tally = BTreeMap::new();
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     // Fewer would not reach every case.
-    let sequences = cases(150).max(150);
+    let sequences = cases(least).max(least);
     let mut runner = TestRunner::new_with_rng(config(sequences), rng);
-    let ops = ops(length, scene.space.is_some());
+    let ops = ops(length, scene);
     for number in 0..sequences {
         let ops = ops.new_tree(&mut runner).unwrap().current();
         let subject = MODELS[usize::from(number % 3 == 0)];
@@ -1170,7 +1264,8 @@ fn mostly_succeed(tally: &BTreeMap<String, u32>, times: u32, calls: &[&str]) {
             let ours = tally
                 .iter()
                 .filter(|(what, _)| what.split(':').next() == Some(call));
-            ours.filter(|(what, _)| (what.ends_with("()") || what.ends_with("Done")) == good)
+            let ends = ["()", "Done", "Waits"];
+            ours.filter(|(what, _)| ends.iter().any(|end| what.ends_with(end)) == good)
                 .filter(|(what, _)| !what.ends_with("Unfinished"))
                 .map(|(_, count)| count)
                 .sum()
@@ -1183,9 +1278,9 @@ fn mostly_succeed(tally: &BTreeMap<String, u32>, times: u32, calls: &[&str]) {
 /// Fails unless each of these errors and events came up.
 fn all_seen(tally: &BTreeMap<String, u32>, errors: &[(&str, Error)], events: &[&str]) {
     let errors = errors.iter().map(|(call, e)| format!("{call}: {e:?}"));
-    for what in errors.chain(events.iter().map(|what| (*what).to_owned())) {
-        assert!(tally.contains_key(&what), "never seen: {what}");
-    }
+    let wanted = errors.chain(events.iter().map(|what| (*what).to_owned()));
+    let missing: Vec<String> = wanted.filter(|what| !tally.contains_key(what)).collect();
+    assert_eq!(missing, [""; 0], "never seen");
 }
 
 /// The model keeps the rules in `invariants.md` in random sequences, and they
@@ -1193,7 +1288,7 @@ fn all_seen(tally: &BTreeMap<String, u32>, errors: &[(&str, Error)], events: &[&
 #[test]
 #[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
 fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
-    let tally = count_on_the_model(&SMALL, 60);
+    let tally = count_on_the_model(&SMALL, 150, 60);
     mostly_succeed(&tally, 2, &["retype", "copy", "move", "delete", "revoke"]);
     let errors = [
         ("retype", Error::InvalidSlot),
@@ -1228,7 +1323,7 @@ fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
 #[test]
 #[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
 fn the_sequences_with_threads_and_address_spaces_reach_every_case() {
-    let tally = count_on_the_model(&LARGE, 80);
+    let tally = count_on_the_model(&LARGE, 500, 80);
     let calls = [
         "retype",
         "copy",
@@ -1282,20 +1377,138 @@ fn the_sequences_with_threads_and_address_spaces_reach_every_case() {
     all_seen(&tally, &errors, &events);
 }
 
+/// The same for the calls of M4, faults, and every way a wait can end.
+#[test]
+#[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
+fn the_sequences_with_messages_reach_every_case() {
+    let tally = count_on_the_model(&TALK, 400, 80);
+    let calls = [
+        "send",
+        "call",
+        "recv",
+        "reply",
+        "reply_recv",
+        "signal",
+        "wait",
+    ];
+    mostly_succeed(&tally, 1, &calls);
+    let slots = [Error::InvalidSlot, Error::EmptySlot, Error::WrongKind];
+    let mut errors = Vec::new();
+    for call in calls {
+        errors.extend(slots.map(|error| (call, error)));
+    }
+    errors.extend([
+        ("send", Error::MissingRight),
+        ("send", Error::CannotCopy),
+        ("call", Error::MissingRight),
+        ("call", Error::CannotCopy),
+        ("call", Error::NoReply),
+        ("recv", Error::MissingRight),
+        ("recv", Error::ReplyInUse),
+        ("reply", Error::CannotCopy),
+        ("reply", Error::NoCaller),
+        ("reply_recv", Error::MissingRight),
+        ("reply_recv", Error::CannotCopy),
+        ("reply_recv", Error::ReplyInUse),
+        ("signal", Error::MissingRight),
+        ("wait", Error::MissingRight),
+        ("attach", Error::MissingRight),
+    ]);
+    all_seen(&tally, &errors, &[]);
+
+    // Every pairing.
+    let mut events = Vec::new();
+    for first in ["sender", "receiver"] {
+        for reply in ["a", "no"] {
+            for (kind, capability) in [
+                ("send", "a capability"),
+                ("send", "no capability"),
+                ("call", "a capability"),
+                ("call", "no capability"),
+                ("fault", "no capability"),
+            ] {
+                events.push(format!(
+                    "{kind}: {first} first, {reply} Reply, {capability}"
+                ));
+            }
+        }
+    }
+    // Every way in which a wait ends early.
+    for state in [
+        "Sending",
+        "Calling",
+        "Faulting",
+        "Receiving",
+        "AwaitingSignal",
+    ] {
+        events.push(format!("{state}: its object dies"));
+    }
+    for state in ["Receiving", "AwaitingAnswer", "AwaitingFaultAnswer"] {
+        events.push(format!("{state}: its Reply dies"));
+    }
+    for state in [
+        "Sending",
+        "Calling",
+        "Faulting",
+        "Receiving",
+        "AwaitingAnswer",
+        "AwaitingFaultAnswer",
+        "AwaitingSignal",
+    ] {
+        events.push(format!("{state}: is stopped"));
+        events.push(format!("{state}: dies"));
+    }
+    let others = [
+        "answer to a call: a capability",
+        "answer to a call: no capability",
+        "answer to a call: no slot for the capability",
+        "answer to a fault: goes on",
+        "answer to a fault: stops",
+        "reply_recv without a caller",
+        "signal wakes a Thread",
+        "signal sets bits",
+        "wait finds bits",
+        "woken with nothing left",
+        "woken with some of its turn left",
+        "fault: true",
+        "fault: false",
+        "step of revoke: ended a wait",
+        "step of revoke: finished an Endpoint or Notification",
+        "step of retype: ended a wait",
+        "step of retype: finished an Endpoint or Notification",
+        "step of sweep: ended a wait",
+        "step of sweep: finished an Endpoint or Notification",
+    ];
+    events.extend(others.map(str::to_owned));
+    // What became of a capability whose slots changed while a Thread waited.
+    for lost in [
+        "its slot is gone",
+        "it cannot be copied any more",
+        "a wrong slot for the capability",
+        "a full slot for the capability",
+        "no slot for the capability",
+    ] {
+        let mut seen = tally.keys();
+        assert!(seen.any(|what| what.ends_with(lost)), "never seen: {lost}");
+    }
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+    all_seen(&tally, &[], &events);
+}
+
 /// Every planted mistake is found, so the comparison and the sequences are
 /// strong enough to see such a mistake in the core.
 #[test]
 #[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
 fn the_sequences_find_planted_bugs() {
     for bug in Bug::ALL {
-        let scene = if bug.needs_address_spaces() {
-            &LARGE
-        } else {
-            &SMALL
+        let scene = match bug.milestone() {
+            2 => &SMALL,
+            3 => &LARGE,
+            _ => &TALK,
         };
         let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
         let mut runner = TestRunner::new_with_rng(config(1), rng);
-        let ops = ops(60, scene.space.is_some());
+        let ops = ops(80, scene);
         let found = (1..=150).find(|_| {
             let ops = ops.new_tree(&mut runner).unwrap().current();
             attempt(&ops, scene, Subject::Model(Manner::Buggy(bug))).is_err()
