@@ -75,8 +75,8 @@ start            start + used                 start + size
 ```
 
 - New objects are placed at the first suitable address at or after `start + used`. The `used` mark then moves to the end of the last one.
-- `used` goes back to 0 only by a **reset**. This happens during a retype, when the new objects do not fit in the free part and the Untyped has no children.
-- A reset clears the RAM up to `used`, in steps of at most 4,096 bytes, starting from the end. After each step it lowers `used`, so it can stop halfway and continue later.
+- `used` goes back to 0 only by a **reset**. This happens during a retype, when the Untyped has no children.
+- A reset clears the RAM up to `used`, in steps of at most 4,096 bytes, starting from the end. After each step it lowers `used`, so it can stop halfway and continue later. A reset that was started is always completed before new objects are placed.
 - An Untyped may cover device memory instead of RAM. It can only become Pages and smaller Untypeds, which are device memory too. The kernel never reads, writes or clears device memory, so resetting it only sets `used` to 0.
 
 An Untyped made by retype starts with `used` 0. At boot every Untyped has `used` equal to its size, because the kernel does not know what the RAM contains. The first retype resets it.
@@ -95,7 +95,7 @@ after:   slot 90   Untyped at 0x4a2000, size 8 KiB, used 8 KiB
            slot 51   Page at 0x4a3000
 ```
 
-Another retype of slot 90 now fails, because nothing is free. If the program revokes slot 90, slots 50 and 51 become empty. The next retype of slot 90 finds nothing free and no children. It clears the 8 KiB, lowers `used` to 0, and can use the RAM again.
+Another retype of slot 90 now fails, because nothing is free. If the program revokes slot 90, slots 50 and 51 become empty. The next retype of slot 90 finds no children. It clears the 8 KiB, lowers `used` to 0, and can use the RAM again.
 
 ### Lending free RAM
 
@@ -114,7 +114,7 @@ An object is live as long as at least one capability names it. What happens when
 A dying container takes the place of its last capability in the derivation tree. It therefore still counts as a child of the Untyped it was made from, and that Untyped cannot be reset. Three things empty it:
 
 1. `revoke` of the Untyped it was made from, or of one further up.
-2. `retype` of that Untyped, when it needs to reset it.
+2. `retype` of that Untyped, when the new objects do not fit in the free part.
 3. The kernel, a little at a time, on timer ticks and when no thread wants to run.
 
 So whoever owns the RAM can always get it back without waiting for anyone else's destruction. Nobody pays for a container made from someone else's RAM, apart from the small share on timer ticks.

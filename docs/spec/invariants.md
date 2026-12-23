@@ -17,9 +17,9 @@ These rules hold before and after every kernel operation, including an operation
 8. **Links agree.** The links between slots form one tree below the root. If a slot names another as its neighbour, parent or child, that slot names it back.
 9. **The tree is complete.** Besides the root, the tree holds exactly the non-empty slots of live and dying containers and the headers of dying containers, each once.
 10. **Copies stay together.** A child of a capability that is neither an Untyped nor the root names the same object as its parent.
-11. **Children are in address order.** Two neighbouring children of one parent either name the same object, or the first one's object ends at or before the start of the second one's.
+11. **Children are in address order.** Two neighbouring children of one parent either name the same object, which two Untypeds never do, or the first one's object ends at or before the start of the second one's.
 12. **A copy never gains power.** A child that names the same object as its parent has no right that the parent lacks. If the parent has a badge, the child has the same badge.
-13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished. At most one capability names each Untyped.
+13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished. 
 14. **Dying containers are listed.** The kernel's list of dying containers holds exactly the containers that no capability names and that are not finished, each once.
 15. **An empty slot is all zero.** So is the header of a live container.
 

@@ -17,7 +17,7 @@ So `0:5` is the caller's slot 5, and `8:5` is slot 5 of the table that the calle
 
 | Error | When |
 |---|---|
-| `InvalidSlot` | An index is past the end of its table, or `index` is 0 |
+| `InvalidSlot` | An index is past the end of its table, or `index` is 0. For `retype`, the same goes for every slot after `target` that it needs |
 | `EmptySlot` | The slot `table` is empty, or `table` is 0 and the caller has no CapTable |
 | `WrongKind` | The slot `table` holds something other than a CapTable |
 
@@ -35,7 +35,7 @@ So `0:5` is the caller's slot 5, and `8:5` is slot 5 of the table that the calle
 | `CannotCopy` | This kind of capability cannot be copied |
 | `InvalidBadge` | A badge was given for a capability that has one, or that cannot have one |
 
-If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The one exception is a `revoke` that was interrupted.
+If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The one exception is `revoke`, which can stop with part of its work done.
 
 ## retype
 
@@ -48,10 +48,18 @@ Checks, in order:
 1. `type` exists, `size` is allowed for it, and `count` is from 1 to 256: `InvalidType`, `InvalidSize`, `InvalidCount`.
 2. `source` holds an Untyped: `EmptySlot`, `WrongKind`.
 3. For device memory, `type` is Page or Untyped: `DeviceMemory`.
-4. The table of `target` has `count` slots from `target` on, and all are empty: `InvalidSlot`, `SlotInUse`.
+4. All `count` slots from `target` on are empty: `SlotInUse`.
 5. The objects fit: `NotEnoughRam`.
 
-The objects are placed one after another at multiples of their size, starting in the free part. If they do not fit there, and the Untyped has no live children, the kernel empties its dying children, resets it, and starts from the beginning. So check 5 fails only if the objects do not fit in the free part, and either live children prevent a reset or the whole Untyped is too small.
+The objects are placed one after another at multiples of their size. Where they start depends on the Untyped's children:
+
+| Children | What happens |
+|---|---|
+| None | The kernel resets the Untyped, unless `used` is already 0. The objects start at its beginning |
+| Some, and the objects fit in the free part | The objects start there |
+| Some, and the objects do not fit in the free part | The kernel empties dying children, from the first child on, until it meets a live one. If none is left, it continues as in the first row. Otherwise check 5 fails |
+
+If the objects are too large for the whole Untyped, check 5 fails at once. A call that fails later may have emptied some dying children. The kernel would have done that anyway.
 
 The new capabilities are children of the Untyped, after its existing children.
 
@@ -90,7 +98,7 @@ Deleting an empty slot succeeds. The only errors are those of finding the slot.
 
 When the call succeeds, nothing made from the capability is left. After revoking an Untyped, all its RAM can be used again.
 
-**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay, as children of the capability's parent. If the calling thread is a descendant, the call stops as soon as the thread dies. seL4 has the same limits. To avoid them, revoke from a thread and a table that do not descend from the capability.
+**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay. If the calling thread is a descendant, the call stops as soon as the thread dies. seL4 has the same limits. To avoid them, revoke from a thread and a table that do not descend from the capability.
 
 **Revoke is sure to finish only if it is faster than the copying.** Another thread that holds a descendant can copy it or retype it between two steps. A caller with a higher priority than those threads always finishes.
 

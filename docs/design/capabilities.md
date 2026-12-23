@@ -2,7 +2,7 @@
 
 This page says how `kcore` implements [retype, copy, move, delete and revoke](../spec/syscalls.md). It fixes the types and function signatures, so that the code and its tests can be written separately.
 
-**Status:** under review. Nothing here is written yet.
+**Status:** reviewed by comparison with the seL4 manual and by a prototype that ran over 100,000 random sequences. The code is being written.
 
 ## The derivation tree
 
@@ -47,7 +47,7 @@ after:   U: A, X, Y, C
 
 1. Check whether this is the last capability for its object: compare it with `prev`, `next` and `first_child`.
 2. If it is the last one for a container, **move its place in the tree to the container's header**. The header becomes a slot of kind Dying, and the container goes onto the list of dying containers.
-3. Otherwise splice the slot out of the tree. If it was the last one, finish the object.
+3. Otherwise splice the slot out of the tree. If it was the last one for another kind of object, finish the object. An Untyped is never finished this way: its RAM still holds live objects.
 4. Make the slot empty.
 
 ```text
@@ -58,16 +58,20 @@ after:   U: A, D, C        D is the header at 0x4000, of kind Dying
 
 A header is 64 bytes, the same as a slot, so it needs no extra RAM. Since the header has the address of its object, the children of U stay in address order. While D is there, U has a child and cannot be reset.
 
-**The list of dying containers** lets the kernel find them on a timer tick. A dying container has no children, so its header's two child links are free, and they hold the list's links. New entries go to the end.
+**The list of dying containers** lets the kernel find them on a timer tick. The header holds the list's links in two fields of its own. Its child links stay empty, because a dying container has no children. Mixing the two kinds of link would break the test for a last child. New entries go to the end.
 
-**Emptying** a dying container deletes the capability in its next slot, as `delete` does. The header remembers which slot is next. When no slot is left, the kernel takes the header out of the tree and the list, and the container is finished. There is no recursion: a container that dies on the way gets its own place in the tree and the list.
+**Emptying** a dying container deletes the capability in its next slot, as `delete` does. The header remembers which slot is next. The step that empties the last slot also takes the header out of the tree and the list, and the container is finished. Deleting a capability can change the links of the very header being worked on, so the kernel stores the new position first and never writes the whole header back.
+
+There is no recursion: a container that dies on the way gets its own place in the tree and the list.
 
 `revoke(slot)` repeats this until the capability has no children:
 
 - If the first child is a dying container, empty one of its slots.
 - Otherwise delete the first child.
 
-`retype` does the same with dying children only, and stops at the first live one.
+Emptying a dying container can delete the capability being revoked. So after every step `revoke` checks that its slot still holds one, and fails with `EmptySlot` if not. An empty slot also has no children, and must not be mistaken for a finished revoke.
+
+`retype` empties dying children in the same way when it needs room, and stops at the first live child.
 
 ## Stopping halfway
 
@@ -75,10 +79,12 @@ Interrupts are off while the kernel runs, so no call may take long. `retype`, `r
 
 `retype` and `revoke` return `Progress::Unfinished` when they must run again. The kernel then lets a waiting interrupt in, **looks up all slots again**, and repeats the call. Two rules make this safe:
 
-- **A run ends when it finishes a container.** That container may have held the slots the call was given, so their addresses must not be used any more.
-- **A run of `retype` either prepares or creates.** If it had to empty a container or clear RAM, it returns `Unfinished`, even if budget is left. Only a run that needed no preparation creates the objects, all at once.
+- **A run of `retype` or `revoke` ends when it finishes a container,** and returns `Unfinished`. That container may have held the slots the call was given, so their addresses must not be used any more. `sweep` is given no slots, so it continues.
+- **A run of `retype` either prepares or creates.** If it had to empty a container or clear RAM, it returns `Unfinished`, even if budget is left. Only a run that needed no preparation creates the objects, all at once. That costs no budget, because there are at most 256 and each takes a fixed number of steps.
 
 Every run makes progress if its budget is at least 1. A budget of 0 is not allowed.
+
+**For M3:** a run can also finish the calling Thread. The kernel must then not touch that Thread again, so `Core` will have to tell it.
 
 ## RAM
 
@@ -132,12 +138,16 @@ pub enum ObjectType {
     Thread, Endpoint, Notification, Reply, PageTable, Page,
 }
 
+/// An object with slots inside.
+pub enum Container { CapTable(SizeBits), Thread }
+
 pub enum Cap {
     Empty,
     Root,
-    /// The header of a dying container with `slots` slots. `next` is the first
-    /// that may still hold a capability.
-    Dying { object: PhysAddr, slots: u64, next: u64 },
+    /// The header of a dying container. Slots before `position` are empty.
+    /// `newer` and `older` are its neighbours in the list of dying containers.
+    Dying { container: Container, position: u64,
+        older: Option<SlotAddr>, newer: Option<SlotAddr> },
     Untyped { start: PhysAddr, size: SizeBits, used: u64, device: bool },
     CapTable { object: PhysAddr, size: SizeBits },
     Thread { object: PhysAddr },
@@ -150,7 +160,7 @@ pub enum Cap {
 
 // kcore::ops
 pub struct Budget { /* steps left */ }
-impl Budget { pub const fn new(steps: NonZeroU32) -> Self; }
+impl Budget { pub const fn new(steps: NonZeroU32) -> Self; pub const fn left(&self) -> u32; }
 
 pub enum Progress { Done, Unfinished }
 
@@ -166,8 +176,21 @@ impl Core {
 
     /// Finds slot `index` of the table that the capability in `table` names.
     pub fn slot(&self, table: SlotAddr, index: u64) -> Result<SlotAddr, Error>;
+    /// Finds slot 1, 2 or 3 of the Thread that the capability in `thread` names.
+    pub fn thread_slot(&self, thread: SlotAddr, index: u64) -> Result<SlotAddr, Error>;
     /// Returns the capability in a slot.
     pub fn cap(&self, slot: SlotAddr) -> Cap;
+
+    // Reading the tree and the list, for checks and tests.
+    pub fn root(&self) -> SlotAddr;
+    pub fn first_child(&self, slot: SlotAddr) -> Option<SlotAddr>;
+    pub fn next_sibling(&self, slot: SlotAddr) -> Option<SlotAddr>;
+    pub fn oldest_dying(&self) -> Option<SlotAddr>;
+
+    // The contents of a Page in ordinary RAM. The kernel uses these in M2 to
+    // load the first program.
+    pub fn read_page(&self, page: SlotAddr, offset: u64, bytes: &mut [u8]) -> Result<(), Error>;
+    pub fn write_page(&mut self, page: SlotAddr, offset: u64, bytes: &[u8]) -> Result<(), Error>;
 
     /// Finds `count` neighbouring slots, starting at `first`.
     pub fn slots(&self, table: SlotAddr, first: u64, count: Count) -> Result<Slots, Error>;
@@ -196,15 +219,24 @@ Two more small types keep wrong values out. `Count` is a number from 1 to 256. `
 
 **A `SlotAddr` goes stale.** It is the address of a slot, not a capability. Every `SlotAddr` passed in must lie in a live container. After a call that takes a budget, the table it was in may be gone, so the caller looks the slot up again.
 
-**A Thread's slots.** `Core::thread_slot(thread: SlotAddr, index: u64)` finds slot 1 to 3 of the Thread that a capability names, as `slot` does for a CapTable. In M3 the thread calls use it. Until then only tests do.
+**A Thread's slots** are filled with `copy` and `move_cap`, like any others. Until M3 adds the thread calls, only tests use `thread_slot`.
+
+**Reading or writing a Page** fails with `EmptySlot` or `WrongKind` for a wrong slot, `DeviceMemory` for a device Page, and `InvalidSize` if the bytes do not lie inside the Page.
 
 ## How check_all works
 
-It needs no extra memory, so a debug kernel can run it too, on a small system.
+It needs no extra memory. It is slow, because step 2 takes time that grows with the square of the number of siblings: about 1.5 seconds for 16,000 in a prototype. So it is for tests and for small systems, and the kernel does not run it routinely.
 
 1. It walks the whole tree from the root, following the links. At each slot it checks rules 1, 4, 7, 8, 10, 11, 12 and 13 against the parent and the neighbours. Because siblings are in address order and children lie inside their parent, comparing neighbours is enough to find any overlap.
-2. For each container it meets, live or dying, it checks that every non-empty slot can reach the root by following the links upwards. It also counts those slots. The total must equal the number of slots the walk visited (rule 9).
-3. It checks that the list of dying containers and the Dying headers in the tree match (rule 14), and that empty slots and live headers are zero (rule 15).
-4. It checks that the free part of every Untyped is zero (rule 3).
+2. For each container it meets, live or dying, it follows the links upwards from every non-empty slot. It must reach the root, and at every link on the way the other slot must point back. A limit on the number of links stops it if they form a loop. It looks into a live container only at the topmost and first of its capabilities, so that each is visited once.
+3. It compares two totals: the slots the walk visited, and the slots found in step 2 plus the Dying headers plus the root. They must be equal (rule 9).
+4. It follows the list of dying containers. Every entry must be a Dying header whose neighbours in the list point back, and there must be as many entries as Dying headers in the tree (rule 14).
+5. It checks that empty slots and the headers of live containers are zero (rule 15), and that the free part of every Untyped is zero (rule 3).
 
-Rule 2 is about a change, not a state, so `check_all` cannot see it. The tests against the reference model cover its effects.
+**What it cannot see:**
+
+- Rule 2 is about a change, not a state.
+- A capability for an Endpoint or Page that was finished too early still looks valid.
+- A copy that became a sibling of its source instead of a child looks like an ordinary tree.
+
+The tests against the reference model cover these three.

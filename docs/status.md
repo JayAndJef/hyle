@@ -1,6 +1,6 @@
 # Status
 
-**M0 is finished. M1 is in progress:** its specification is written and under review. The kernel prints one line in QEMU and stops.
+**M0 is finished. M1 is in progress:** its specification is written and reviewed, and the code is being written. The kernel prints one line in QEMU and stops.
 
 | Milestone | Adds |
 |---|---|
