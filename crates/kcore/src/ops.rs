@@ -1250,6 +1250,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "checks many slots, and Miri is slow")]
+    fn the_blocks_together_limit_the_number_of_slots() {
+        // The last block has room for 64 slots. The tree has 67.
+        with_blocks(&[(START, 1), (0x4000, 1), (0x8000, 1)], |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START));
+            let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
+            let thread = core.slot(table, 2).unwrap();
+            core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x800));
+            for index in 3..=63 {
+                let target = core.slot(table, index).unwrap();
+                core.copy(table, target, Rights::ALL, 0).unwrap();
+            }
+            for index in 1..=3 {
+                let target = core.thread_slot(thread, index).unwrap();
+                core.copy(table, target, Rights::ALL, 0).unwrap();
+            }
+            assert_eq!(check_all(&core), Ok(()));
+        });
+    }
+
+    #[test]
     #[should_panic(expected = "not inside the window")]
     fn boot_refuses_ram_with_a_hole() {
         with_blocks(&[(START, 1), (START + 0x2000, 1)], |mem| {

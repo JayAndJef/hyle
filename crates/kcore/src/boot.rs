@@ -571,6 +571,12 @@ mod tests {
         assert_eq!(ram.take(bits(6)), Ok(PhysAddr::new(0x1800)));
         assert_eq!(ram.take(bits(12)), Ok(PhysAddr::new(0x2000)));
         assert_eq!(untypeds(&mut ram), [(0x3000, 12)]);
+
+        // The rest of the last page is good enough for a small object.
+        let mut ram = self::ram(&[(0x1000, 0x1000)]);
+        assert_eq!(ram.take(bits(11)), Ok(PhysAddr::new(0x1000)));
+        assert_eq!(ram.take(bits(11)), Ok(PhysAddr::new(0x1800)));
+        assert_eq!(ram.take(bits(0)), Err(BootError::NotEnoughRam));
     }
 
     #[test]

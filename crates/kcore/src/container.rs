@@ -141,7 +141,8 @@ fn start_dying(
         mem.is_zero(header.address(), SlotAddr::SIZE),
         "the header of the live container at {object:?} is not zero"
     );
-    if matches!(container, Container::Thread) && watched.current == Some(object) {
+    // No other container starts at the address of a live Thread (rule 1).
+    if watched.current == Some(object) {
         watched.current = None;
     }
     let dying = &mut watched.dying;
