@@ -242,11 +242,11 @@ The tests against the reference model cover the first and the last. For the seco
 
 ## What later milestones have to add
 
-**M2, before the first program runs:**
+**M2, before the first program runs** ([Booting](boot.md) says how):
 
 - **No Untyped may cover RAM that is in use:** the kernel's code, stack and page tables, and the registers of the interrupt controller. `Core` checks only that no Untyped covers the root. The same goes for the `Window` itself, whose safety contract demands it.
-- **RAM may have holes.** One `Window` covers one range, and all of it must be mapped. So M2 maps the whole range or gives `Core` several windows.
-- **The first program must not free its own Pages.** Nothing unmaps a Page yet when its last capability is deleted. The program could turn that RAM into a CapTable and still write to it.
+- **RAM may have holes,** so a `Window` must cover several blocks.
+- **The first program's own Pages must come from no Untyped.** Nothing unmaps a Page yet when its last capability is deleted. If an Untyped covered that RAM, the program could turn it into a CapTable and still write to it.
 - **The first retype of an Untyped made at boot clears all of it:** 262,144 steps for 1 GiB. Whoever starts it must repeat the call.
 
 **M3 and M4, for threads, address spaces and messages:**

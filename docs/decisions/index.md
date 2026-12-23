@@ -126,3 +126,21 @@ As a trial, Verus proved that new objects lie in free RAM, start at a multiple o
 **This does not protect the code.** The proof was about a copy of `untyped.rs`, made with Verus 0.2026.12.20, and no check runs it. Kani checks the same claims on the real functions in every full check. Moving Verus into the repository is worth it when a proof is needed that Kani cannot do, such as one about trees of any size.
 
 *Added in M1.*
+
+## 29. A slot name is one 64-bit number
+
+The upper 32 bits name a table and the lower 32 bits a slot in it. All calls then fit into five registers. The cost is a limit of 2^32 slots that can be named in one table, which would need a table of 256 GiB.
+
+*Added in M2.*
+
+## 30. The kernel returns to programs with `iretq`
+
+`sysretq` is faster, but faults in kernel mode on the program's stack if the return address is invalid. Several operating systems had security holes because of this. `iretq` has no such case. It can change once there are measurements.
+
+*Added in M2.*
+
+## 31. The first program's own objects come from no Untyped
+
+Its CapTable, Thread, page tables and Pages are children of the root and lie outside every Untyped. So their RAM can never be turned into something else while the program still uses it. The cost is that this RAM, a few MiB plus 1/64 of all RAM for the CapTable, can never be reused.
+
+*Added in M2.*

@@ -1,6 +1,6 @@
 # Status
 
-**M0 and M1 are finished.** The core can turn RAM into objects, share them and take them back, but only in tests: the kernel does not use it yet. It prints one line in QEMU and stops.
+**M0 and M1 are finished, and M2 has begun.** The core can turn RAM into objects, share them and take them back, but only in tests: the kernel does not use it yet. It prints one line in QEMU and stops.
 
 | Milestone | Adds |
 |---|---|
