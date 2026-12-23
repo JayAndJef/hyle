@@ -8,8 +8,9 @@ use super::{object, small_table};
 use crate::common::model::{Held, Kind, SLOT};
 use crate::common::{LARGE, LARGE_START, ROOT, SMALL, SMALL_START, at, check, inside, own};
 
-/// "Its parent, children, rights and badge stay the same. The source becomes
-/// empty." It also keeps its place among its siblings, or rule 11 would break.
+/// "Its parent, children, rights, badge and mapping stay the same. The source
+/// becomes empty." It also keeps its place among its siblings, or rule 11 would
+/// break. `mapping_ends` tests the mapping.
 #[test]
 fn a_moved_capability_keeps_its_relatives_rights_and_badge() {
     check(|os| {
@@ -110,8 +111,8 @@ fn deleting_an_empty_slot_succeeds() {
     });
 }
 
-/// objects.md, "When an object dies": an Endpoint, Notification, Reply, Page or
-/// PageTable is "finished at once", so the next retype can reset.
+/// objects.md, "When an object dies": an Endpoint, Notification, Reply, Page,
+/// PageTable or AddressSpace is "finished at once", so the next retype can reset.
 #[test]
 fn objects_without_slots_are_finished_at_once() {
     check(|os| {
@@ -120,10 +121,18 @@ fn objects_without_slots_are_finished_at_once() {
             Kind::Notification,
             Kind::Reply,
             Kind::Page,
+            Kind::AddressSpace,
             Kind::PageTable,
         ] {
             object(os, kind, 10);
             assert_eq!(os.cap(at(10)).address, SMALL_START);
+            if kind == Kind::PageTable {
+                // It has only this one capability.
+                assert_eq!(os.delete(own(10)), Ok(()));
+                assert_eq!(os.children(at(SMALL)), []);
+                assert_eq!(os.dying(), []);
+                continue;
+            }
             assert_eq!(os.copy(own(10), own(11), Rights::NONE, 0), Ok(()));
             // Not while a copy is left.
             assert_eq!(os.delete(own(10)), Ok(()));

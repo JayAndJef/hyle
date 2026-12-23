@@ -6,12 +6,25 @@
 //!
 //! Long calls are cut into the steps that `docs/design/capabilities.md` lists
 //! under "Stopping halfway", so that a test can compare a call that stopped.
+//!
+//! - `mappings` has the page tables: what each entry leads to, and which
+//!   capability it belongs to. A capability's own record is found by searching.
+//! - `threads` has the Threads, and one list for each queue.
+
+mod mappings;
+mod threads;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::rc::Rc;
 
 use abi::Error;
 use kcore::cap::Rights;
+use kcore::machine::Machine;
+
+pub use mappings::{Access, By, Entry, entry_address, indices};
+use threads::Rules;
+pub use threads::{Priorities, State, Thread};
 
 /// The size of a slot, and of the smallest object.
 pub const SLOT: u64 = 64;
@@ -30,11 +43,12 @@ pub enum Kind {
     Reply,
     PageTable,
     Page,
+    AddressSpace,
 }
 
 impl Kind {
     /// Every type. The position of each is its number.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Untyped,
         Self::CapTable,
         Self::Thread,
@@ -43,6 +57,7 @@ impl Kind {
         Self::Reply,
         Self::PageTable,
         Self::Page,
+        Self::AddressSpace,
     ];
 
     /// Returns the number that a retype call uses for this type.
@@ -58,7 +73,8 @@ impl Kind {
             Self::Untyped | Self::CapTable => None,
             Self::Thread => Some(11),
             Self::Endpoint | Self::Notification | Self::Reply => Some(6),
-            Self::PageTable | Self::Page => Some(12),
+            Self::PageTable | Self::AddressSpace => Some(13),
+            Self::Page => Some(12),
         }
     }
 
@@ -93,6 +109,8 @@ pub struct Capability {
     pub badge: u64,
     pub used: u64,
     pub device: bool,
+    /// The address of the table entry where a Page or PageTable is mapped.
+    pub mapped: Option<u64>,
 }
 
 impl Capability {
@@ -106,6 +124,7 @@ impl Capability {
             badge: 0,
             used: 0,
             device,
+            mapped: None,
         }
     }
 
@@ -141,6 +160,9 @@ impl fmt::Debug for Capability {
         }
         if self.device {
             write!(f, " device")?;
+        }
+        if let Some(entry) = self.mapped {
+            write!(f, " mapped at {entry:#x}")?;
         }
         Ok(())
     }
@@ -181,6 +203,18 @@ pub struct Picture {
     pub slots: BTreeMap<u64, Held>,
     /// The headers of the dying containers.
     pub dying: BTreeSet<u64>,
+    /// For every live PageTable and AddressSpace, and every table that boot made:
+    /// the entries for programs that are not empty, by index.
+    pub tables: BTreeMap<u64, BTreeMap<u64, Entry>>,
+    /// Every live Thread.
+    pub threads: BTreeMap<u64, Thread>,
+    /// For every priority with Ready Threads, their order.
+    pub queues: BTreeMap<u64, Vec<u64>>,
+    pub current: Option<u64>,
+    /// The top table of the current Thread.
+    pub top: Option<u64>,
+    /// What the kernel has in RAM that cannot be right. The model has nothing.
+    pub nonsense: Vec<String>,
 }
 
 /// The derivation tree from the root down. Each entry comes after its parent and
@@ -205,7 +239,16 @@ impl fmt::Display for Picture {
         for (depth, slot, held) in &self.tree {
             writeln!(f, "{:1$}{slot:#x}: {held:?}", "", depth * 2)?;
         }
-        write!(f, "dying: {:x?}", self.dying)
+        writeln!(f, "dying: {:x?}", self.dying)?;
+        for (table, entries) in &self.tables {
+            writeln!(f, "table {table:#x}: {entries:x?}")?;
+        }
+        for (address, thread) in &self.threads {
+            writeln!(f, "Thread {address:#x}: {thread:x?}")?;
+        }
+        writeln!(f, "queues: {:x?}", self.queues)?;
+        writeln!(f, "current: {:x?}, on {:x?}", self.current, self.top)?;
+        write!(f, "nonsense: {:#?}", self.nonsense)
     }
 }
 
@@ -283,6 +326,9 @@ pub enum Step {
         before: u64,
         device: bool,
     },
+    /// It did nothing. A retype may not clear RAM before `take_flush`, so its run
+    /// ends here.
+    Waits,
     /// Nothing was left to prepare. A retype has now made its objects.
     Done,
     /// The call fails and this step changed nothing.
@@ -309,14 +355,30 @@ pub struct Model {
     /// The dying containers, oldest first.
     dying: Vec<u64>,
     /// What every live Page in ordinary RAM contains.
-    pages: BTreeMap<u64, Vec<u8>>,
+    pages: Rc<BTreeMap<u64, Vec<u8>>>,
     /// Every 64 bytes of ordinary RAM that may differ from zero.
-    dirty: BTreeSet<u64>,
+    dirty: Rc<BTreeSet<u64>>,
+    /// Every entry for programs that is not empty, by its table and index.
+    entries: BTreeMap<(u64, u64), Entry>,
+    /// The tables that boot made without a capability.
+    boot_tables: BTreeSet<u64>,
+    /// Whether the processor may remember an entry that was cleared.
+    flush: bool,
+    /// How many entries the last `delete` cleared in a table that it finished.
+    /// `None` if it finished no table.
+    emptied: Option<usize>,
+    /// Every live Thread.
+    threads: BTreeMap<u64, Thread>,
+    /// The Ready Threads of each priority, in the order of their turns.
+    queues: BTreeMap<u64, Vec<u64>>,
+    current: Option<u64>,
+    /// What the kernel was told about turns and registers.
+    rules: Rules,
 }
 
 impl Model {
     /// Starts with nothing but the root.
-    pub fn new(root: u64) -> Self {
+    pub fn new(root: u64, machine: &Machine) -> Self {
         let node = Node {
             held: Held::Root,
             parent: None,
@@ -327,8 +389,16 @@ impl Model {
             nodes: BTreeMap::from([(root, node)]),
             containers: BTreeMap::new(),
             dying: Vec::new(),
-            pages: BTreeMap::new(),
-            dirty: BTreeSet::new(),
+            pages: Rc::default(),
+            dirty: Rc::default(),
+            entries: BTreeMap::new(),
+            boot_tables: BTreeSet::new(),
+            flush: false,
+            emptied: None,
+            threads: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            current: None,
+            rules: Rules::new(machine),
         }
     }
 
@@ -347,7 +417,7 @@ impl Model {
         let mut cap = Capability::first(Kind::Untyped, start, bits, device);
         cap.used = cap.size();
         if !device {
-            self.dirty.extend(granules(cap.address, cap.end()));
+            Rc::make_mut(&mut self.dirty).extend(granules(cap.address, cap.end()));
         }
         self.boot_cap(target, cap);
     }
@@ -411,7 +481,7 @@ impl Model {
         badge: u64,
     ) -> Result<(), Error> {
         let mut cap = self.cap(source).ok_or(Error::EmptySlot)?;
-        if cap.kind == Kind::Untyped {
+        if matches!(cap.kind, Kind::Untyped | Kind::PageTable) {
             return Err(Error::CannotCopy);
         }
         if badge != 0 && (!cap.kind.has_badge() || cap.badge != 0) {
@@ -426,6 +496,8 @@ impl Model {
         if badge != 0 {
             cap.badge = badge;
         }
+        // "A copy of a Page capability starts unmapped."
+        cap.mapped = None;
         self.insert(target, cap, source, 0);
         Ok(())
     }
@@ -439,11 +511,15 @@ impl Model {
         }
         self.replace_child(node.parent.unwrap(), source, &[target]);
         self.nodes.insert(target, node);
+        // "Moving a capability keeps its mapping."
+        self.hand_over_mapping(source, target);
         Ok(())
     }
 
     pub fn delete(&mut self, slot: u64) {
+        self.emptied = None;
         let Some(cap) = self.cap(slot) else { return };
+        self.clear_mapping_of(slot);
         let node = self.nodes.remove(&slot).unwrap();
         let parent = node.parent.unwrap();
         let mut heirs = node.children;
@@ -462,8 +538,11 @@ impl Model {
             self.nodes.insert(cap.address, dying);
             self.dying.push(cap.address);
             heirs = vec![cap.address];
+            self.forget_thread(cap.address);
         } else if last && cap.kind == Kind::Page {
-            self.pages.remove(&cap.address);
+            Rc::make_mut(&mut self.pages).remove(&cap.address);
+        } else if last && matches!(cap.kind, Kind::PageTable | Kind::AddressSpace) {
+            self.finish_table(&cap);
         }
         for heir in &heirs {
             self.node_mut(*heir).parent = Some(parent);
@@ -496,6 +575,7 @@ impl Model {
 
     /// Does the next step of a long call.
     pub fn step(&mut self, call: &Found) -> Step {
+        self.emptied = None;
         match call {
             Found::Retype { source, order } => self.retype_step(*source, order),
             Found::Revoke { slot } if self.cap(*slot).is_none() => Step::Failed(Error::EmptySlot),
@@ -552,6 +632,9 @@ impl Model {
         // The table "Where they start depends on the Untyped's children".
         let children = &self.node(source).children;
         if children.is_empty() && untyped.used > 0 {
+            if self.flush && !untyped.device {
+                return Step::Waits;
+            }
             return self.reset_step(source, untyped);
         }
         let start = (untyped.address + untyped.used).next_multiple_of(size);
@@ -574,11 +657,15 @@ impl Model {
             if order.kind == Kind::Page && !untyped.device {
                 // Nothing here says that a new Page is zero because it was
                 // cleared. `check` proves that its RAM was clean.
-                self.pages.insert(address, vec![0; 4096]);
+                Rc::make_mut(&mut self.pages).insert(address, vec![0; 4096]);
+            }
+            if order.kind == Kind::Thread {
+                self.threads.insert(address, self.rules.new_thread());
             }
             if order.kind != Kind::Untyped && !untyped.device {
+                let dirty = Rc::make_mut(&mut self.dirty);
                 for granule in granules(address, address + size) {
-                    assert!(self.dirty.insert(granule), "{granule:#x} was not clear");
+                    assert!(dirty.insert(granule), "{granule:#x} was not clear");
                 }
             }
             let last = self.node(source).children.len();
@@ -613,7 +700,7 @@ impl Model {
         let cap = self.cap_mut(source);
         cap.used = used;
         let cap = *cap;
-        self.dirty
+        Rc::make_mut(&mut self.dirty)
             .retain(|granule| !(cap.address + used..cap.end()).contains(granule));
     }
 
@@ -662,7 +749,7 @@ impl Model {
 
     pub fn write_page(&mut self, page: u64, offset: u64, bytes: &[u8]) -> Result<(), Error> {
         let (address, offset) = self.page_bytes(page, offset, bytes.len())?;
-        let contents = self.pages.get_mut(&address).unwrap();
+        let contents = Rc::make_mut(&mut self.pages).get_mut(&address).unwrap();
         contents[offset..offset + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
@@ -671,7 +758,16 @@ impl Model {
 
     /// Returns what a slot or header holds.
     pub fn held(&self, slot: u64) -> Held {
-        self.nodes.get(&slot).map_or(Held::Empty, |node| node.held)
+        match self.nodes.get(&slot).map(|node| node.held) {
+            None => Held::Empty,
+            Some(Held::Cap(cap)) if matches!(cap.kind, Kind::Page | Kind::PageTable) => {
+                Held::Cap(Capability {
+                    mapped: self.mapping_of(slot),
+                    ..cap
+                })
+            }
+            Some(other) => other,
+        }
     }
 
     /// Returns the capability in a slot, if there is one.
@@ -682,8 +778,8 @@ impl Model {
     /// Returns every full slot with its capability.
     pub fn caps(&self) -> impl Iterator<Item = (u64, Capability)> {
         self.nodes
-            .iter()
-            .filter_map(|(slot, node)| Some((*slot, node.held.cap()?)))
+            .keys()
+            .filter_map(|slot| Some((*slot, self.cap(*slot)?)))
     }
 
     /// Reports whether `slot` lies in a container that some capability names.
@@ -732,12 +828,18 @@ impl Model {
             tree,
             slots,
             dying: self.dying.iter().copied().collect(),
+            tables: self.tables(),
+            threads: self.threads.clone(),
+            queues: self.queues.clone(),
+            current: self.current,
+            top: self.top_table(),
+            nonsense: Vec::new(),
         }
     }
 
     fn walk(&self, slot: u64, depth: usize, tree: &mut Tree) {
         let node = self.node(slot);
-        tree.push((depth, slot, node.held));
+        tree.push((depth, slot, self.held(slot)));
         for child in &node.children {
             self.walk(*child, depth + 1, tree);
         }
@@ -805,17 +907,20 @@ impl Model {
             let (kind, bits) = self.containers[header];
             objects.push((*header, Capability::first(kind, *header, bits, false)));
         }
-        for (slot, object) in &objects {
+        for (at, (slot, object)) in objects.iter().enumerate() {
             if object.address % object.size() != 0 {
                 return broken(13, *slot);
             }
-            for (other_slot, other) in &objects {
+            for (other_slot, other) in &objects[at + 1..] {
                 let apart = object.end() <= other.address || other.end() <= object.address;
+                if apart {
+                    continue;
+                }
                 let nested = (object.kind == Kind::Untyped
                     && ancestors(*other_slot).any(|above| above == *slot))
                     || (other.kind == Kind::Untyped
                         && ancestors(*slot).any(|above| above == *other_slot));
-                if slot != other_slot && !apart && !nested && !object.same_object(other) {
+                if !nested && !object.same_object(other) {
                     return broken(1, *slot);
                 }
             }
@@ -894,14 +999,13 @@ impl Model {
 
         // Rule 3.
         for (slot, cap) in self.caps() {
-            if cap.kind == Kind::Untyped
-                && !cap.device
-                && granules(cap.address + cap.used, cap.end()).any(|g| self.dirty.contains(&g))
-            {
+            let free = cap.address + cap.used..cap.end();
+            if cap.kind == Kind::Untyped && !cap.device && self.dirty.range(free).next().is_some() {
                 return broken(3, slot);
             }
         }
-        Ok(())
+        self.check_threads()?;
+        self.check_mappings()
     }
 }
 
@@ -967,5 +1071,30 @@ impl Sabotage<'_> {
     /// Makes the youngest dying container the first to be swept.
     pub fn reverse_dying(&mut self) {
         self.0.dying.reverse();
+    }
+
+    /// Gives the entry of the capability in `slot` back to the empty slot `old`.
+    pub fn leave_back_link(&mut self, slot: u64, old: u64) {
+        self.0.hand_over_mapping(slot, old);
+    }
+
+    /// Puts entries back that an operation cleared.
+    pub fn restore_entries(&mut self, before: &Model) {
+        self.0.entries.clone_from(&before.entries);
+    }
+
+    /// Forgets that the processor may remember old entries.
+    pub fn drop_flush(&mut self) {
+        self.0.flush = false;
+    }
+
+    /// Changes the order in the queue of a priority.
+    pub fn queue(&mut self, priority: u64) -> &mut Vec<u64> {
+        self.0.queues.entry(priority).or_default()
+    }
+
+    /// Changes a Thread.
+    pub fn thread(&mut self, address: u64) -> &mut Thread {
+        self.0.threads.get_mut(&address).unwrap()
     }
 }

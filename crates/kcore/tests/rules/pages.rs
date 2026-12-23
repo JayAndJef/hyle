@@ -18,7 +18,8 @@ fn a_new_page_is_zero_whatever_was_there_before() {
             (Kind::CapTable, 13, 1),
             (Kind::Thread, 0, 4),
             (Kind::Endpoint, 0, 60),
-            (Kind::PageTable, 0, 2),
+            (Kind::PageTable, 0, 1),
+            (Kind::AddressSpace, 0, 1),
         ];
         for (kind, size, count) in before {
             assert_eq!(os.retype(own(SMALL), kind, size, count, own(10)), Ok(()));
@@ -83,7 +84,8 @@ fn copies_of_a_page_share_its_contents() {
 fn wrong_reads_and_writes_fail() {
     check(|os| {
         object(os, Kind::Page, 10);
-        object(os, Kind::PageTable, 11);
+        let table = os.retype(own(LARGE), Kind::PageTable, 0, 1, own(11));
+        assert_eq!(table, Ok(()));
         assert_eq!(os.retype(own(DEVICE), Kind::Page, 0, 1, own(12)), Ok(()));
         let cases = [
             (9, 0, 1, Err(Error::EmptySlot)),
