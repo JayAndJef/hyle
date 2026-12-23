@@ -288,3 +288,51 @@ fn read_u64(from: &[u8], offset: usize) -> Result<u64, BootError> {
 fn read_offset(from: &[u8], offset: usize) -> Result<usize, BootError> {
     Ok(usize::try_from(read_u64(from, offset)?).unwrap_or(usize::MAX))
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Reading an entry never panics, wherever the header says that the table is
+    /// and whatever the entry contains. A segment never has more bytes in the file
+    /// than in RAM.
+    #[kani::proof]
+    fn any_entry_can_be_read() {
+        let file: [u8; HEADER + ENTRY] = kani::any();
+        let len: usize = kani::any();
+        let program = Program {
+            file: file.get(..len).unwrap_or(&file),
+            entry: 0,
+            table: kani::any(),
+            entries: 1,
+        };
+        if let Ok(Some(segment)) = program.load_entry(kani::any()) {
+            assert!(segment.size >= 1);
+            assert!(segment.bytes.len() as u64 <= segment.size);
+        }
+    }
+
+    /// Two segments that pass the checks and share no page have no address in
+    /// common, not even within a page.
+    #[kani::proof]
+    fn separate_segments_have_no_page_in_common() {
+        let any_segment = || Segment {
+            address: kani::any(),
+            bytes: &[],
+            size: kani::any(),
+            writable: kani::any(),
+            executable: kani::any(),
+        };
+        let (a, b) = (any_segment(), any_segment());
+        let (in_a, in_b): (u64, u64) = (kani::any(), kani::any());
+        if a.check().is_ok()
+            && b.check().is_ok()
+            && !a.shares_page_with(&b)
+            && in_a < a.size
+            && in_b < b.size
+        {
+            assert!((a.address + in_a) >> 12 != (b.address + in_b) >> 12);
+            assert!(a.address + in_a >= LOWEST && a.address + in_a < LIMIT);
+        }
+    }
+}
