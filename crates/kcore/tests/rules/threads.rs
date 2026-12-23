@@ -11,7 +11,7 @@ use crate::common::kernel::offset;
 use crate::common::machine::ODD;
 use crate::common::model::{Kind, State};
 use crate::common::{
-    LARGE, Os, PLENTY, ROOMY, SMALL, SMALL_START, SPACE, THREAD, THREAD_START, at, check_spaces,
+    LARGE, Os, PLENTY, ROOMY, SMALL, SMALL_START, SPACE, THREAD, THREAD_START, check_spaces,
     inside, own, revoke, some,
 };
 
