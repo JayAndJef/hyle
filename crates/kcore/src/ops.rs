@@ -1,4 +1,5 @@
-//! The operations on capabilities, as `docs/spec/syscalls.md` specifies them.
+//! The operations on objects and capabilities, as `docs/spec/syscalls.md`
+//! specifies them, and what the kernel asks the core on every entry.
 
 use core::num::NonZeroU32;
 
@@ -7,8 +8,11 @@ use abi::{Error, SlotName};
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Rights};
 use crate::container::{self, Watched};
+use crate::machine::{Machine, REGISTERS};
 use crate::mem::Window;
+use crate::paging::{self, ENTRIES};
 use crate::slot::{Links, SlotAddr, clear_slot, load_cap, load_links, store_cap, store_used};
+use crate::thread::{self, Priority, Scheduler, State};
 use crate::tree;
 use crate::untyped;
 
@@ -17,6 +21,11 @@ use crate::untyped;
 pub struct Budget(u32);
 
 impl Budget {
+    /// How many more steps finishing a PageTable or AddressSpace uses up. The
+    /// kernel looks at up to 512 entries, which takes about as long as this many
+    /// other steps.
+    const FOR_TABLE: u32 = 32;
+
     /// Allows `steps` steps.
     #[must_use]
     pub const fn new(steps: NonZeroU32) -> Self {
@@ -38,6 +47,12 @@ impl Budget {
             }
             None => false,
         }
+    }
+
+    /// Uses up the steps for finishing a table, or what is left. The table is
+    /// finished already, so this cannot fail.
+    const fn take_for_table(&mut self) {
+        self.0 = self.0.saturating_sub(Self::FOR_TABLE);
     }
 }
 
@@ -137,8 +152,8 @@ struct Room {
 pub enum BootObject {
     /// A Thread with empty slots.
     Thread,
-    /// A PageTable that the kernel has already filled.
-    PageTable,
+    /// An AddressSpace whose entries for programs the kernel has already filled.
+    AddressSpace,
 }
 
 /// All kernel objects and the capabilities for them.
@@ -152,8 +167,11 @@ pub struct Core {
     mem: Window,
     /// The top of the derivation tree.
     root: SlotAddr,
-    /// The dying containers and the current Thread.
+    /// The dying containers, the Threads that run or wait, and whether old
+    /// translations must go.
     watched: Watched,
+    /// What the processor wants its tables and registers to look like.
+    machine: Machine,
 }
 
 impl Core {
@@ -161,9 +179,12 @@ impl Core {
     /// the derivation tree.
     ///
     /// # Panics
-    /// If `root` is not a multiple of 64, or not inside `mem`.
+    /// If `root` is not a multiple of 64, or not inside `mem`. If a position in
+    /// `machine` is out of range, one of its formats uses bits of the address, or
+    /// a turn has no length.
     #[must_use]
-    pub fn new(mut mem: Window, root: PhysAddr) -> Self {
+    pub fn new(mut mem: Window, root: PhysAddr, machine: Machine) -> Self {
+        machine.assert_valid();
         assert!(
             root.is_aligned(SizeBits::SMALL_OBJECT),
             "{root:?} is not a slot"
@@ -174,7 +195,8 @@ impl Core {
         Self {
             mem,
             root,
-            watched: Watched::NONE,
+            watched: Watched::new(machine.turn),
+            machine,
         }
     }
 
@@ -240,18 +262,25 @@ impl Core {
         self.insert_at_boot(target, start, cap);
     }
 
-    /// Makes a Thread or PageTable by hand at `object`, and puts a capability for
-    /// it into the empty slot `target`.
+    /// Makes a Thread or AddressSpace by hand at `object`, and puts a capability
+    /// for it into the empty slot `target`.
     ///
-    /// Clears the 2,048 bytes of a Thread first. Leaves the 4,096 bytes of a
-    /// PageTable as they are, because the kernel has already filled that table
-    /// and may be running on it.
+    /// Clears the 2,048 bytes of a Thread first, and gives it the same registers
+    /// as a Thread made by `retype`.
     ///
-    /// The object must not overlap any other object.
+    /// Leaves the entries for programs in an AddressSpace as they are, because
+    /// the kernel has already filled them and may be running on this table. The
+    /// tables below take 8,192 bytes each, and the kernel must have cleared all of
+    /// them before it filled any entry. This call writes the back links of all
+    /// these tables, and the kernel's half of the AddressSpace.
+    ///
+    /// Neither the object nor the tables and Pages below it may overlap any other
+    /// object.
     ///
     /// # Panics
-    /// If `target` is not empty, or if the object is not at a multiple of its
-    /// size, is not inside the window, or covers the root.
+    /// If `target` is not empty. If the object or a table below it is not at a
+    /// multiple of its size or not inside the window. If the object covers the
+    /// root.
     pub fn boot_object(&mut self, target: SlotAddr, kind: BootObject, object: PhysAddr) {
         assert!(
             self.cap(target) == Cap::Empty,
@@ -259,7 +288,7 @@ impl Core {
         );
         let (size, cap) = match kind {
             BootObject::Thread => (SizeBits::THREAD, Cap::Thread { object }),
-            BootObject::PageTable => (SizeBits::PAGE, Cap::PageTable { object }),
+            BootObject::AddressSpace => (SizeBits::TABLE, Cap::AddressSpace { object }),
         };
         assert!(object.is_aligned(size), "no {kind:?} fits at {object:?}");
         assert!(
@@ -267,40 +296,39 @@ impl Core {
             "the RAM at {object:?} is not inside the window"
         );
         self.assert_apart_from_root(object, size);
-        if kind == BootObject::Thread {
-            self.mem.clear(object, size.bytes());
+        match kind {
+            BootObject::Thread => self.mem.clear(object, size.bytes()),
+            BootObject::AddressSpace => paging::mark_boot_tables(&mut self.mem, object),
         }
+        self.write_first_values(cap);
         self.insert_at_boot(target, object, cap);
     }
 
-    /// Makes the Thread that the capability in `thread` names the current one.
+    /// Boot only. Gives a Thread this priority and starts it. The kernel calls
+    /// [`Core::attach`] and [`Core::set_registers`] before, and
+    /// [`Core::schedule`] after.
     ///
     /// The core remembers the Thread, not the slot. So the capability can be moved
     /// or deleted as long as another one for the Thread exists.
     ///
     /// # Errors
-    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread. The current
-    /// Thread then stays the same.
-    pub fn set_current(&mut self, thread: SlotAddr) -> Result<(), Error> {
-        match self.cap(thread) {
-            Cap::Empty => Err(Error::EmptySlot),
-            Cap::Thread { object } => {
-                self.watched.current = Some(object);
-                Ok(())
-            }
-            _ => Err(Error::WrongKind),
-        }
+    /// As [`Core::start`]. The priority then stays the same.
+    pub fn boot_start(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error> {
+        self.ensure_can_start(self.thread(thread)?)?;
+        self.set_priority(thread, priority)?;
+        self.start(thread)
     }
 
-    /// Returns the address of the current Thread, or `None` if it has died or
-    /// none was set.
+    /// Returns the address of the Thread that is Running, or `None` if there is
+    /// none.
     ///
-    /// A Thread dies in the step that deletes its last capability. Every method
-    /// that can delete one can therefore change this: `delete`, `revoke`,
-    /// `retype` and `sweep`.
+    /// Only [`Core::schedule`] chooses a Thread. The current one stops being
+    /// current when it dies, in the step that deletes its last capability, which
+    /// `delete`, `revoke`, `retype` and `sweep` can do. The same goes for the end
+    /// of its turn, and for `stop`, `stop_current` and `yield_now`.
     #[must_use]
     pub const fn current(&self) -> Option<PhysAddr> {
-        self.watched.current
+        self.watched.threads.current()
     }
 
     /// Finds the slot that the current Thread calls `name`.
@@ -389,6 +417,16 @@ impl Core {
         &self.mem
     }
 
+    /// Returns the formats of the processor.
+    pub(crate) const fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    /// Returns which Threads run and wait.
+    pub(crate) const fn threads(&self) -> &Scheduler {
+        &self.watched.threads
+    }
+
     /// Returns the RAM for tests that break a rule on purpose.
     #[cfg(test)]
     pub(crate) const fn mem_mut(&mut self) -> &mut Window {
@@ -447,6 +485,10 @@ impl Core {
     /// Turns part of the Untyped in `source` into new objects and puts a
     /// capability for each into the slots `target`, which must be empty.
     ///
+    /// No RAM is cleared while old translations must go. So whoever repeats an
+    /// unfinished call must call [`Core::take_flush`] before that, or the call
+    /// never gets further.
+    ///
     /// # Errors
     /// In this order: `InvalidSize` for a size that [`ObjectType::new`] refuses,
     /// `EmptySlot` or `WrongKind` if `source` does not hold an Untyped,
@@ -485,7 +527,7 @@ impl Core {
 
     /// Puts a second capability for the same object into the empty slot
     /// `target`, with at most the given rights. A `badge` of 0 keeps the
-    /// source's badge.
+    /// source's badge. The copy of a Page is not mapped.
     ///
     /// # Errors
     /// In this order: `EmptySlot`, `CannotCopy`, `InvalidBadge`, `SlotInUse`.
@@ -498,10 +540,10 @@ impl Core {
     ) -> Result<(), Error> {
         let cap = match self.cap(source) {
             Cap::Empty => return Err(Error::EmptySlot),
-            Cap::Untyped { .. } | Cap::Root | Cap::Dying { .. } => {
+            Cap::Untyped { .. } | Cap::PageTable { .. } | Cap::Root | Cap::Dying { .. } => {
                 return Err(Error::CannotCopy);
             }
-            cap => cap.with_at_most(rights),
+            cap => cap.copy_with_at_most(rights),
         };
         let cap = if badge == 0 {
             cap
@@ -516,7 +558,7 @@ impl Core {
         Ok(())
     }
 
-    /// Moves a capability to the empty slot `target`.
+    /// Moves a capability to the empty slot `target`. It keeps its mapping.
     ///
     /// # Errors
     /// In this order: `EmptySlot`, `SlotInUse`.
@@ -537,19 +579,23 @@ impl Core {
             return Err(Error::SlotInUse);
         }
         store_cap(&mut self.mem, target, cap);
+        if let Some(entry) = cap.mapped() {
+            paging::follow_move(&mut self.mem, entry, target);
+        }
         tree::replace(&mut self.mem, source, target);
         clear_slot(&mut self.mem, source);
         Ok(())
     }
 
-    /// Empties a slot. If it held the last capability for its object, the object
-    /// dies.
+    /// Empties a slot. A mapping of the capability goes with it. If it was the last
+    /// capability for its object, the object dies.
     ///
     /// # Panics
     /// If `slot` is the root or the header of a dying container, which no program
     /// can name.
     pub fn delete(&mut self, slot: SlotAddr) {
-        container::delete(&mut self.mem, &mut self.watched, slot);
+        // One table is short enough for a call without a budget.
+        let _table_finished = container::delete(&mut self.mem, &mut self.watched, slot);
     }
 
     /// Deletes everything made from the capability in `slot`.
@@ -571,8 +617,10 @@ impl Core {
                 return Ok(Progress::Unfinished);
             }
             if !self.is_dying(child) {
-                self.delete(child);
-            } else if self.empty_next_slot(child) {
+                if container::delete(&mut self.mem, &mut self.watched, child) {
+                    budget.take_for_table();
+                }
+            } else if self.empty_next_slot(child, budget) {
                 // `slot` may have been in the container that is now gone.
                 return Ok(Progress::Unfinished);
             }
@@ -588,7 +636,319 @@ impl Core {
             if !budget.take() {
                 return Progress::Unfinished;
             }
-            self.empty_next_slot(header);
+            self.empty_next_slot(header, budget);
+        }
+    }
+
+    /// Makes the Page in `page` visible at `address` in the AddressSpace in
+    /// `space`. `access` includes Read: `calls` checks that, and that no bit is
+    /// unknown.
+    ///
+    /// # Errors
+    /// In this order: `InvalidAddress`, `InvalidAccess` without Read, `EmptySlot`
+    /// or `WrongKind` for `page` and then for `space`, `DeviceMemory`,
+    /// `InvalidAccess` for a right that the capability lacks, `AlreadyMapped`,
+    /// `NoPageTable`, `AddressInUse`.
+    pub fn map_page(
+        &mut self,
+        page: SlotAddr,
+        space: SlotAddr,
+        address: u64,
+        access: Rights,
+    ) -> Result<(), Error> {
+        paging::check_page_address(address)?;
+        if !access.read {
+            return Err(Error::InvalidAccess);
+        }
+        let (object, rights, device, mapped) = match self.cap(page) {
+            Cap::Empty => return Err(Error::EmptySlot),
+            Cap::Page {
+                object,
+                rights,
+                device,
+                mapped,
+            } => (object, rights, device, mapped),
+            _ => return Err(Error::WrongKind),
+        };
+        let top = self.address_space(space)?;
+        if device {
+            return Err(Error::DeviceMemory);
+        }
+        if !rights.include(access) {
+            return Err(Error::InvalidAccess);
+        }
+        if mapped.is_some() {
+            return Err(Error::AlreadyMapped);
+        }
+        let entry = paging::place_for_page(&self.mem, top, address)?;
+        let value = self.machine.tables.page_entry(object, access);
+        paging::connect(&mut self.mem, page, entry, value);
+        Ok(())
+    }
+
+    /// Puts the PageTable in `table` into the highest level that is missing on the
+    /// way to `address` in the AddressSpace in `space`.
+    ///
+    /// # Errors
+    /// In this order: `InvalidAddress`, `EmptySlot` or `WrongKind` for `table` and
+    /// then for `space`, `AlreadyMapped`, `TableNotEmpty`, `AddressInUse` if no
+    /// level is missing.
+    pub fn map_table(
+        &mut self,
+        table: SlotAddr,
+        space: SlotAddr,
+        address: u64,
+    ) -> Result<(), Error> {
+        paging::check_address(address)?;
+        let (object, mapped) = match self.cap(table) {
+            Cap::Empty => return Err(Error::EmptySlot),
+            Cap::PageTable { object, mapped } => (object, mapped),
+            _ => return Err(Error::WrongKind),
+        };
+        let top = self.address_space(space)?;
+        if mapped.is_some() {
+            return Err(Error::AlreadyMapped);
+        }
+        if !paging::is_table_empty(&self.mem, object) {
+            return Err(Error::TableNotEmpty);
+        }
+        let entry = paging::place_for_table(&self.mem, top, address)?;
+        let value = self.machine.tables.table_entry(object);
+        paging::connect(&mut self.mem, table, entry, value);
+        Ok(())
+    }
+
+    /// Removes the mapping of a Page or PageTable, if it has one. For a PageTable,
+    /// also unmaps everything that is mapped directly in it.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if `slot` holds neither of the two.
+    pub fn unmap(&mut self, slot: SlotAddr) -> Result<(), Error> {
+        let cap = self.cap(slot);
+        match cap {
+            Cap::Empty => return Err(Error::EmptySlot),
+            Cap::Page { .. } => {}
+            Cap::PageTable { object, .. } => {
+                container::empty_table(&mut self.mem, &mut self.watched, object, ENTRIES);
+            }
+            _ => return Err(Error::WrongKind),
+        }
+        container::unmap(&mut self.mem, &mut self.watched, slot, cap);
+        Ok(())
+    }
+
+    /// Puts a copy of the capability in `source` into slot `index` of a Thread.
+    /// Deletes what the slot held before.
+    ///
+    /// # Errors
+    /// In this order: `InvalidSlot` if `index` is neither 1 nor 2, `EmptySlot` or
+    /// `WrongKind` if `thread` does not hold a Thread, then if `source` does not
+    /// hold a CapTable for 1 or an AddressSpace for 2.
+    ///
+    /// # Panics
+    /// If `source` is the slot to be filled, which no program can name.
+    pub fn attach(&mut self, thread: SlotAddr, index: u64, source: SlotAddr) -> Result<(), Error> {
+        check_attach_index(index)?;
+        let target = self.thread_slot(thread, index)?;
+        let is_right_kind = match self.cap(source) {
+            Cap::Empty => return Err(Error::EmptySlot),
+            Cap::CapTable { .. } => index == 1,
+            Cap::AddressSpace { .. } => index == 2,
+            _ => false,
+        };
+        if !is_right_kind {
+            return Err(Error::WrongKind);
+        }
+        assert!(source != target, "{source:?} would be copied into itself");
+        // This can make a container dying, but it empties no other slot. So
+        // `source` still holds its capability afterwards.
+        self.delete(target);
+        self.copy(source, target, Rights::ALL, 0)
+    }
+
+    /// Prepares a Stopped Thread to run from the address `entry`, with `stack` as
+    /// its stack pointer and `argument` as its first argument. All its other
+    /// registers become those of a new Thread.
+    ///
+    /// # Errors
+    /// In this order: `InvalidAddress` if programs cannot use `entry`, `EmptySlot`
+    /// or `WrongKind` if `thread` does not hold a Thread, `NotStopped`.
+    pub fn set_registers(
+        &mut self,
+        thread: SlotAddr,
+        entry: u64,
+        stack: u64,
+        argument: u64,
+    ) -> Result<(), Error> {
+        paging::check_address(entry)?;
+        let thread = self.thread(thread)?;
+        if thread::load_state(&self.mem, thread) != State::Stopped {
+            return Err(Error::NotStopped);
+        }
+        let format = &self.machine.registers;
+        thread::store_first_registers(&mut self.mem, thread, format, entry, stack, argument);
+        Ok(())
+    }
+
+    /// Changes the priority of a Thread. A Ready one goes to the back of its new
+    /// queue. Does not compare with the caller's priority: `calls` does that.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread.
+    pub fn set_priority(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error> {
+        let thread = self.thread(thread)?;
+        let threads = &mut self.watched.threads;
+        threads.set_priority(&mut self.mem, thread, priority);
+        Ok(())
+    }
+
+    /// Makes a Stopped Thread Ready, at the back of its queue and with a new turn.
+    /// Does nothing for any other Thread.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread, then
+    /// `NotConfigured` if a Stopped Thread lacks a CapTable in slot 1 or an
+    /// AddressSpace in slot 2.
+    pub fn start(&mut self, thread: SlotAddr) -> Result<(), Error> {
+        let thread = self.thread(thread)?;
+        self.ensure_can_start(thread)?;
+        self.watched.threads.start(&mut self.mem, thread);
+        Ok(())
+    }
+
+    /// Makes a Thread Stopped. Its registers stay as they are.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread.
+    pub fn stop(&mut self, thread: SlotAddr) -> Result<(), Error> {
+        let thread = self.thread(thread)?;
+        self.watched.threads.stop(&mut self.mem, thread);
+        Ok(())
+    }
+
+    /// Lets the next Thread of the same priority run: the current one goes to the
+    /// back of its queue with a new turn, and no Thread is current.
+    pub fn yield_now(&mut self) {
+        self.watched.threads.end_turn(&mut self.mem);
+    }
+
+    /// Stores the registers in the current Thread. Does nothing without one.
+    pub fn save_registers(&mut self, registers: &[u64; REGISTERS]) {
+        if let Some(thread) = self.current() {
+            thread::store_registers(&mut self.mem, thread, registers);
+        }
+    }
+
+    /// Changes one saved register of the current Thread. Does nothing without one.
+    pub(crate) fn save_register(&mut self, position: usize, value: u64) {
+        if let Some(thread) = self.current() {
+            thread::store_register(&mut self.mem, thread, position, value);
+        }
+    }
+
+    /// Returns the registers of the current Thread.
+    #[must_use]
+    pub fn registers(&self) -> Option<[u64; REGISTERS]> {
+        Some(thread::load_registers(&self.mem, self.current()?))
+    }
+
+    /// Records that the current Thread has used this much time, in units of the
+    /// timer. If its turn is over, it goes to the back of its queue with a new
+    /// one, and no Thread is current.
+    pub fn charge(&mut self, used: u64) {
+        self.watched.threads.charge(&mut self.mem, used);
+    }
+
+    /// Returns the rest of the current Thread's turn. Never 0.
+    #[must_use]
+    pub fn time_left(&self) -> Option<u64> {
+        self.watched.threads.time_left(&self.mem)
+    }
+
+    /// Stops the current Thread, because it caused a fault. No Thread is current
+    /// then.
+    pub fn stop_current(&mut self) {
+        if let Some(thread) = self.current() {
+            self.watched.threads.stop(&mut self.mem, thread);
+        }
+    }
+
+    /// Chooses who runs now, and makes it the current Thread. The one that is
+    /// current stays, unless a Thread with a higher priority is Ready. Returns
+    /// `None` if no Thread can run.
+    pub fn schedule(&mut self) -> Option<PhysAddr> {
+        self.watched.threads.schedule(&mut self.mem)
+    }
+
+    /// Returns the top table of the current Thread, if it has an address space.
+    #[must_use]
+    pub fn top_table(&self) -> Option<PhysAddr> {
+        let space = SlotAddr::in_container(self.current()?, 2);
+        self.address_space(space).ok()
+    }
+
+    /// Reports whether old translations must go, and forgets it. If this returns
+    /// `true`, the processor must forget all translations before the next call of
+    /// any method, and before a program runs.
+    #[must_use]
+    pub const fn take_flush(&mut self) -> bool {
+        let flush = self.watched.flush;
+        self.watched.flush = false;
+        flush
+    }
+
+    /// Returns the priority of the current Thread.
+    pub(crate) fn current_priority(&self) -> Option<Priority> {
+        Some(thread::load_priority(&self.mem, self.current()?))
+    }
+
+    /// Returns the Thread that the capability in `slot` names, or `EmptySlot` or
+    /// `WrongKind`.
+    fn thread(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
+        match self.cap(slot) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::Thread { object } => Ok(object),
+            _ => Err(Error::WrongKind),
+        }
+    }
+
+    /// Returns the AddressSpace that the capability in `slot` names, or
+    /// `EmptySlot` or `WrongKind`.
+    fn address_space(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
+        match self.cap(slot) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::AddressSpace { object } => Ok(object),
+            _ => Err(Error::WrongKind),
+        }
+    }
+
+    /// Fails with `NotConfigured` if a Stopped Thread lacks a CapTable or an
+    /// AddressSpace. Any other Thread was started already.
+    fn ensure_can_start(&self, thread: PhysAddr) -> Result<(), Error> {
+        let table = self.cap(SlotAddr::in_container(thread, 1));
+        let space = self.cap(SlotAddr::in_container(thread, 2));
+        let is_configured =
+            matches!(table, Cap::CapTable { .. }) && matches!(space, Cap::AddressSpace { .. });
+        if is_configured || thread::load_state(&self.mem, thread) != State::Stopped {
+            Ok(())
+        } else {
+            Err(Error::NotConfigured)
+        }
+    }
+
+    /// Writes what a new object needs besides zeros: the registers of a Thread,
+    /// so that the kernel can always return to it, and the entries for the kernel
+    /// of an AddressSpace (rule 20).
+    fn write_first_values(&mut self, cap: Cap) {
+        match cap {
+            Cap::Thread { object } => {
+                let initial = &self.machine.registers.initial;
+                thread::store_registers(&mut self.mem, object, initial);
+            }
+            Cap::AddressSpace { object } => {
+                paging::fill_kernel_half(&mut self.mem, object, &self.machine.tables);
+            }
+            _ => {}
         }
     }
 
@@ -648,9 +1008,9 @@ impl Core {
     /// Finds room for `count` objects of size `object` in the Untyped in
     /// `source`.
     ///
-    /// Returns `None` if it had to empty a slot or clear RAM, or needs to and has
-    /// no budget. The call must then run again, because the slots it was given
-    /// may be gone.
+    /// Returns `None` if it had to empty a slot or clear RAM, or if it needs to
+    /// and cannot: without budget, or because old translations must go first. The
+    /// call must then run again, because the slots it was given may be gone.
     fn prepare(
         &mut self,
         source: SlotAddr,
@@ -672,7 +1032,9 @@ impl Core {
                     let room = untyped.room_from(0, object, count);
                     return Ok(if prepared { None } else { room });
                 }
-                if !budget.take() {
+                // The processor may still write to a table that it remembers, to
+                // mark an entry as used (rule 22).
+                if self.watched.flush || !budget.take() {
                     return Ok(None);
                 }
                 self.reset_step(source, untyped);
@@ -686,7 +1048,7 @@ impl Core {
             if !self.is_dying(child) {
                 return Err(Error::NotEnoughRam);
             }
-            if !budget.take() || self.empty_next_slot(child) {
+            if !budget.take() || self.empty_next_slot(child, budget) {
                 return Ok(None);
             }
             prepared = true;
@@ -705,10 +1067,8 @@ impl Core {
     }
 
     /// Makes the objects of a retype. Their RAM is free, so it is all zero
-    /// (rule 3). That is what a new object of every type looks like.
-    ///
-    /// **Not done:** in M3, Threads and PageTables need first values other than
-    /// zero.
+    /// (rule 3). That is what most new objects look like, and
+    /// [`Core::write_first_values`] writes the rest.
     fn create(&mut self, source: SlotAddr, kind: ObjectType, target: Slots, room: Room) {
         store_used(&mut self.mem, source, room.used);
         let mut start = room.start;
@@ -716,6 +1076,7 @@ impl Core {
         while index < target.count.get() {
             let slot = target.get(index);
             let cap = Cap::for_new_object(kind, start, room.device);
+            self.write_first_values(cap);
             store_cap(&mut self.mem, slot, cap);
             tree::insert_last(&mut self.mem, source, slot);
             start = untyped::address(start, kind.size().bytes());
@@ -728,10 +1089,15 @@ impl Core {
         matches!(self.cap(slot), Cap::Dying { .. })
     }
 
-    /// Empties one slot of a dying container. Returns `true` if that finished the
-    /// container, whose slots must then not be used any more.
-    fn empty_next_slot(&mut self, header: SlotAddr) -> bool {
-        container::empty_next_slot(&mut self.mem, &mut self.watched, header)
+    /// Empties one slot of a dying container, for which the caller has taken a
+    /// step. Takes more steps if that finished a table. Returns `true` if it
+    /// finished the container, whose slots must then not be used any more.
+    fn empty_next_slot(&mut self, header: SlotAddr, budget: &mut Budget) -> bool {
+        let emptied = container::empty_next_slot(&mut self.mem, &mut self.watched, header);
+        if emptied.table_finished {
+            budget.take_for_table();
+        }
+        emptied.container_finished
     }
 
     /// Returns the address of byte `offset` of the Page in `page`, if `len` bytes
@@ -751,6 +1117,18 @@ impl Core {
     }
 }
 
+/// Checks the number of the slot that `attach` fills.
+///
+/// # Errors
+/// `InvalidSlot` if it is neither 1 nor 2. M4 adds 3.
+pub(crate) const fn check_attach_index(index: u64) -> Result<(), Error> {
+    if index == 1 || index == 2 {
+        Ok(())
+    } else {
+        Err(Error::InvalidSlot)
+    }
+}
+
 /// Returns slot `index` of a container, or `InvalidSlot` if there is none.
 const fn slot_in(object: PhysAddr, container: Container, index: u64) -> Result<SlotAddr, Error> {
     if index >= 1 && index <= container.last_slot() {
@@ -765,6 +1143,7 @@ mod tests {
     use super::*;
     use crate::invariants::check_all;
     use crate::mem::testing::{with_blocks, with_window};
+    use crate::testing::{MACHINE, Program, steps, with_program};
 
     /// Where the window starts in most tests: a multiple of 64 KiB.
     const START: u64 = 0x40_0000;
@@ -775,15 +1154,11 @@ mod tests {
         SizeBits::new(bits).unwrap()
     }
 
-    fn steps(steps: u32) -> Budget {
-        Budget::new(NonZeroU32::new(steps).unwrap())
-    }
-
     /// Runs `test` with a table of 63 slots, whose slot 1 names itself and whose
     /// slot 2 holds an Untyped of 16 KiB at `RAM` that is not clear.
     fn with_core(test: impl FnOnce(&mut Core, SlotAddr)) {
         with_window(START, 8, |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START));
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
             let table = core.boot_table(PhysAddr::new(START + 0x1000), bits(12));
             let source = core.slot(table, 2).unwrap();
             core.boot_untyped(source, PhysAddr::new(RAM), bits(14), false);
@@ -805,6 +1180,8 @@ mod tests {
             if core.retype(source, kind, target, &mut steps(1))? == Progress::Done {
                 return Ok(());
             }
+            // As the kernel does between two runs.
+            let _ = core.take_flush();
         }
     }
 
@@ -1016,7 +1393,7 @@ mod tests {
     #[test]
     fn boot_capabilities_are_in_address_order() {
         with_window(0, 8, |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(0x1000));
+            let mut core = Core::new(mem, PhysAddr::new(0x1000), MACHINE);
             let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
             for (index, start) in [(2, 0x6000), (3, 0x0), (4, 0x5000)] {
                 let target = core.slot(table, index).unwrap();
@@ -1031,20 +1408,26 @@ mod tests {
         });
     }
 
-    /// Boots a Thread in slot 3 and a PageTable in slot 4 of the table, and gives
-    /// the Thread the table as its own.
+    /// Boots a Thread in slot 3 and an AddressSpace in slot 4 of the table, gives
+    /// both and the table to the Thread, and makes it the current one.
     fn with_thread(test: impl FnOnce(&mut Core, SlotAddr)) {
-        with_core(|core, table| {
-            let slot = |core: &Core, index| core.slot(table, index).unwrap();
-            let thread = slot(core, 3);
+        with_window(START, 8, |mut mem| {
+            let space = PhysAddr::new(START + 0x2000);
+            mem.clear(space, 0x2000);
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
+            let table = core.boot_table(PhysAddr::new(START + 0x1000), bits(12));
+            let [source, thread, space_slot] =
+                [2, 3, 4].map(|index| core.slot(table, index).unwrap());
+            core.boot_untyped(source, PhysAddr::new(RAM), bits(14), false);
             // Between the root and the table.
             core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x800));
-            let page_table = PhysAddr::new(START + 0x3000);
-            core.boot_object(slot(core, 4), BootObject::PageTable, page_table);
-            let own = core.thread_slot(thread, 1).unwrap();
-            core.copy(table, own, Rights::ALL, 0).unwrap();
-            core.set_current(thread).unwrap();
-            test(core, table);
+            core.boot_object(space_slot, BootObject::AddressSpace, space);
+            core.attach(thread, 1, table).unwrap();
+            core.attach(thread, 2, space_slot).unwrap();
+            core.boot_start(thread, Priority::HIGHEST).unwrap();
+            assert_eq!(core.current(), None);
+            assert_eq!(core.schedule(), Some(PhysAddr::new(START + 0x800)));
+            test(&mut core, table);
         });
     }
 
@@ -1053,7 +1436,7 @@ mod tests {
         with_thread(|core, table| {
             assert_eq!(check_all(core), Ok(()));
             let mut next = core.first_child(core.root());
-            // The Thread, the table, the PageTable, the Untyped.
+            // The Thread, the table, the AddressSpace, the Untyped.
             for index in [3, 1, 4, 2] {
                 assert_eq!(next, core.slot(table, index).ok());
                 next = core.next_sibling(next.unwrap());
@@ -1063,22 +1446,27 @@ mod tests {
     }
 
     #[test]
-    fn boot_clears_a_thread_and_keeps_a_page_table() {
-        with_thread(|core, _| {
+    fn boot_gives_a_thread_its_first_registers_and_clears_the_rest() {
+        with_window(START, 8, |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
+            let table = core.boot_table(PhysAddr::new(START + 0x1000), bits(12));
+            let slot = core.slot(table, 3).unwrap();
+            let thread = PhysAddr::new(START + 0x800);
+            core.boot_object(slot, BootObject::Thread, thread);
+            let registers = thread::load_registers(core.mem(), thread);
+            assert_eq!(registers, MACHINE.registers.initial);
             // The window starts with 0xee everywhere.
-            let state = PhysAddr::new(START + 0x800 + 256);
-            assert!(core.mem().is_zero(state, 2048 - 256));
-            for offset in [0, 4095] {
-                let at = PhysAddr::new(START + 0x3000 + offset);
-                assert_eq!(core.mem().read_byte(at), 0xee);
-            }
+            assert!(core.mem().is_zero(thread, 288));
+            assert!(core.mem().is_zero(thread.plus(480), 2048 - 480));
         });
     }
 
     /// Makes an object at `start`, next to a root at 0x40_1000.
     fn boot_one_object(kind: BootObject, start: u64) {
-        with_window(START, 8, |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START + 0x1000));
+        with_window(START, 8, |mut mem| {
+            // Boot clears its tables.
+            mem.clear(PhysAddr::new(START), 0x8000);
+            let mut core = Core::new(mem, PhysAddr::new(START + 0x1000), MACHINE);
             let table = core.boot_table(PhysAddr::new(RAM), bits(12));
             let target = core.slot(table, 2).unwrap();
             core.boot_object(target, kind, PhysAddr::new(start));
@@ -1089,7 +1477,7 @@ mod tests {
     fn boot_accepts_objects_next_to_the_root() {
         boot_one_object(BootObject::Thread, START + 0x800);
         boot_one_object(BootObject::Thread, START + 0x1800);
-        boot_one_object(BootObject::PageTable, START + 0x2000);
+        boot_one_object(BootObject::AddressSpace, START + 0x2000);
     }
 
     #[test]
@@ -1100,8 +1488,8 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "covers the root")]
-    fn boot_refuses_a_page_table_that_covers_the_root() {
-        boot_one_object(BootObject::PageTable, START + 0x1000);
+    fn boot_refuses_an_address_space_that_covers_the_root() {
+        boot_one_object(BootObject::AddressSpace, START);
     }
 
     #[test]
@@ -1111,15 +1499,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "no PageTable fits")]
-    fn boot_refuses_a_page_table_that_is_not_aligned() {
-        boot_one_object(BootObject::PageTable, START + 0x2800);
+    #[should_panic(expected = "no AddressSpace fits")]
+    fn boot_refuses_an_address_space_that_is_not_aligned() {
+        boot_one_object(BootObject::AddressSpace, START + 0x3000);
     }
 
     #[test]
     #[should_panic(expected = "not inside the window")]
     fn boot_refuses_an_object_outside_the_window() {
-        boot_one_object(BootObject::PageTable, START + 0x8000);
+        boot_one_object(BootObject::AddressSpace, START + 0x8000);
     }
 
     #[test]
@@ -1131,17 +1519,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_thread_can_become_the_current_one() {
-        with_core(|core, table| {
-            assert_eq!(core.current(), None);
-            assert_eq!(core.find(SlotName::own(1)), Err(Error::EmptySlot));
-            retype(core, table, ObjectType::Thread, 1, 5).unwrap();
+    fn only_a_thread_with_all_it_needs_can_be_started_at_boot() {
+        with_thread(|core, table| {
             let slot = |core: &Core, index| core.slot(table, index).unwrap();
-            core.set_current(slot(core, 5)).unwrap();
-            assert_eq!(core.current(), Some(PhysAddr::new(RAM)));
-            assert_eq!(core.set_current(slot(core, 6)), Err(Error::EmptySlot));
-            assert_eq!(core.set_current(table), Err(Error::WrongKind));
-            assert_eq!(core.current(), Some(PhysAddr::new(RAM)));
+            retype(core, table, ObjectType::Thread, 1, 5).unwrap();
+            let low = Priority::new(3).unwrap();
+            for (index, error) in [
+                (6, Error::EmptySlot),
+                (1, Error::WrongKind),
+                (5, Error::NotConfigured),
+            ] {
+                assert_eq!(core.boot_start(slot(core, index), low), Err(error));
+            }
+            let thread = PhysAddr::new(RAM);
+            let priority = thread::load_priority(core.mem(), thread);
+            assert_eq!(priority.get(), 0, "a failed start changes nothing");
+        });
+    }
+
+    #[test]
+    fn nobody_is_current_before_the_first_choice() {
+        with_core(|core, _| {
+            assert_eq!(core.current(), None);
+            assert_eq!(core.schedule(), None);
+            assert_eq!(core.find(SlotName::own(1)), Err(Error::EmptySlot));
+            assert_eq!((core.registers(), core.top_table()), (None, None));
+            assert_eq!(core.time_left(), None);
+            core.save_registers(&[1; REGISTERS]);
+            core.charge(u64::MAX);
+            core.yield_now();
+            core.stop_current();
+            assert_eq!(check_all(core), Ok(()));
         });
     }
 
@@ -1236,7 +1644,7 @@ mod tests {
     #[test]
     fn objects_can_lie_in_different_blocks() {
         with_blocks(&[(START, 2), (0x4000, 2), (START + 0x4000, 4)], |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START));
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
             let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
             let thread = core.slot(table, 3).unwrap();
             core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x1000));
@@ -1254,7 +1662,7 @@ mod tests {
     fn the_blocks_together_limit_the_number_of_slots() {
         // The last block has room for 64 slots. The tree has 67.
         with_blocks(&[(START, 1), (0x4000, 1), (0x8000, 1)], |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START));
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
             let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
             let thread = core.slot(table, 2).unwrap();
             core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x800));
@@ -1274,7 +1682,7 @@ mod tests {
     #[should_panic(expected = "not inside the window")]
     fn boot_refuses_ram_with_a_hole() {
         with_blocks(&[(START, 1), (START + 0x2000, 1)], |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START));
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
             let table = core.boot_table(PhysAddr::new(START + 0x800), bits(11));
             let target = core.slot(table, 2).unwrap();
             core.boot_untyped(target, PhysAddr::new(START + 0x2000), bits(13), false);
@@ -1284,7 +1692,7 @@ mod tests {
     /// Makes an Untyped of 4 KiB at `start`, next to a root at 0x40_1000.
     fn boot_one(start: u64, device: bool) {
         with_window(START, 8, |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START + 0x1000));
+            let mut core = Core::new(mem, PhysAddr::new(START + 0x1000), MACHINE);
             let table = core.boot_table(PhysAddr::new(RAM), bits(12));
             let target = core.slot(table, 2).unwrap();
             core.boot_untyped(target, PhysAddr::new(start), bits(12), device);
@@ -1324,7 +1732,7 @@ mod tests {
     #[test]
     fn a_container_at_address_0_can_die() {
         with_window(0, 8, |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(0x1000));
+            let mut core = Core::new(mem, PhysAddr::new(0x1000), MACHINE);
             let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
             let source = core.slot(table, 2).unwrap();
             core.boot_untyped(source, PhysAddr::new(0), bits(12), false);
@@ -1352,6 +1760,196 @@ mod tests {
             let far = core.read_page(page, u64::MAX, &mut bytes);
             assert_eq!(far, Err(Error::InvalidSize));
             assert_eq!(core.write_page(table, 0, &[1]), Err(Error::WrongKind));
+        });
+    }
+
+    #[test]
+    fn retype_clears_no_ram_before_old_translations_are_gone() {
+        with_program(|mut program| {
+            program.retype(ObjectType::AddressSpace, 1, 10);
+            program.core.delete(program.slot(10));
+            let untyped = program.slot(4);
+            let target = program
+                .core
+                .slots(program.table, 10, Count::new(1).unwrap());
+            let target = target.unwrap();
+            let mut budget = steps(100);
+            for _ in 0..3 {
+                let run = program
+                    .core
+                    .retype(untyped, ObjectType::Page, target, &mut budget);
+                assert_eq!((run, budget.left()), (Ok(Progress::Unfinished), 100));
+                assert_eq!(used(&program.core, untyped), 0x2000);
+            }
+            assert!(program.core.take_flush());
+            let run = program
+                .core
+                .retype(untyped, ObjectType::Page, target, &mut budget);
+            assert_eq!((run, budget.left()), (Ok(Progress::Unfinished), 98));
+            let run = program
+                .core
+                .retype(untyped, ObjectType::Page, target, &mut budget);
+            assert_eq!(run, Ok(Progress::Done));
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn retype_uses_free_ram_while_old_translations_exist() {
+        with_program(|mut program| {
+            program.retype(ObjectType::AddressSpace, 2, 10);
+            program.core.delete(program.slot(10));
+            let target = program
+                .core
+                .slots(program.table, 10, Count::new(1).unwrap());
+            let source = program.slot(4);
+            let page = ObjectType::Page;
+            let run = program
+                .core
+                .retype(source, page, target.unwrap(), &mut steps(1));
+            assert_eq!(run, Ok(Progress::Done));
+            assert!(program.core.take_flush(), "the flag is still set");
+        });
+    }
+
+    #[test]
+    fn retype_that_ends_a_mapping_waits_before_it_clears() {
+        with_program(|mut program| {
+            // The one child of the Untyped is a table that holds the last
+            // capability for a Page of another Untyped.
+            let size = ObjectType::Untyped(bits(13));
+            program.retype(size, 1, 10);
+            program.retype(ObjectType::Page, 1, 11);
+            let table_type = ObjectType::CapTable(bits(13));
+            let inner = program.slot(10);
+            let one = |program: &Program| {
+                let one = Count::new(1).unwrap();
+                program.core.slots(program.table, 12, one).unwrap()
+            };
+            let run = program
+                .core
+                .retype(inner, table_type, one(&program), &mut steps(9));
+            assert_eq!(run, Ok(Progress::Done));
+            let (page, space) = (program.slot(11), program.slot(3));
+            program
+                .core
+                .map_page(page, space, 0x5000, Rights::ALL)
+                .unwrap();
+            let inside = program.core.slot(program.slot(12), 1).unwrap();
+            program.core.move_cap(page, inside).unwrap();
+            program.core.delete(program.slot(12));
+
+            // 127 slots, the first of which held the Page.
+            let run = program
+                .core
+                .retype(inner, table_type, one(&program), &mut steps(200));
+            assert_eq!(run, Ok(Progress::Unfinished));
+            let run = program
+                .core
+                .retype(inner, table_type, one(&program), &mut steps(200));
+            assert_eq!(run, Ok(Progress::Unfinished));
+            assert_eq!(used(&program.core, inner), 0x2000, "nothing was cleared");
+            assert!(program.core.take_flush());
+            let run = program
+                .core
+                .retype(inner, table_type, one(&program), &mut steps(200));
+            assert_eq!(run, Ok(Progress::Unfinished));
+            assert_eq!(used(&program.core, inner), 0);
+            let run = program
+                .core
+                .retype(inner, table_type, one(&program), &mut steps(1));
+            assert_eq!(run, Ok(Progress::Done));
+        });
+    }
+
+    #[test]
+    fn finishing_a_table_uses_up_more_steps() {
+        with_program(|mut program| {
+            program.retype(ObjectType::PageTable, 2, 10);
+            program.retype(ObjectType::AddressSpace, 1, 12);
+            program.retype(ObjectType::Page, 1, 13);
+            let untyped = program.slot(4);
+            let mut budget = steps(50);
+            let run = program.core.revoke(untyped, &mut budget);
+            // One table takes 33 steps. The next one takes what is left.
+            assert_eq!((run, budget.left()), (Ok(Progress::Unfinished), 0));
+            assert_eq!(program.core.cap(program.slot(11)), Cap::Empty);
+            assert_ne!(program.core.cap(program.slot(12)), Cap::Empty);
+            let mut budget = steps(50);
+            let run = program.core.revoke(untyped, &mut budget);
+            assert_eq!((run, budget.left()), (Ok(Progress::Done), 16));
+        });
+    }
+
+    #[test]
+    fn sweep_and_retype_count_tables_in_dying_containers() {
+        for is_sweep in [true, false] {
+            with_program(|mut program| {
+                program.retype(ObjectType::PageTable, 1, 10);
+                program.retype(ObjectType::Untyped(bits(8)), 1, 11);
+                let outer = program.slot(11);
+                let one = Count::new(1).unwrap();
+                let target = program.core.slots(program.table, 12, one).unwrap();
+                let kind = ObjectType::CapTable(bits(8));
+                let run = program.core.retype(outer, kind, target, &mut steps(1));
+                assert_eq!(run, Ok(Progress::Done));
+                let inside = program.core.slot(program.slot(12), 2).unwrap();
+                program.core.move_cap(program.slot(10), inside).unwrap();
+                program.core.delete(program.slot(12));
+
+                // Three slots, of which the second held the table.
+                let mut budget = steps(100);
+                if is_sweep {
+                    assert_eq!(program.core.sweep(&mut budget), Progress::Done);
+                } else {
+                    let run = program.core.retype(outer, kind, target, &mut budget);
+                    assert_eq!(run, Ok(Progress::Unfinished));
+                }
+                assert_eq!(budget.left(), 100 - 3 - 32);
+                program.check_rules();
+            });
+        }
+    }
+
+    #[test]
+    fn map_calls_check_what_they_are_given() {
+        with_program(|mut program| {
+            program.retype(ObjectType::Page, 1, 10);
+            let device = program.slot(11);
+            let start = PhysAddr::new(1 << 40);
+            program.core.boot_untyped(device, start, bits(20), true);
+            let one = Count::new(1).unwrap();
+            let target = program.core.slots(program.table, 12, one).unwrap();
+            let run = program
+                .core
+                .retype(device, ObjectType::Page, target, &mut steps(1));
+            assert_eq!(run, Ok(Progress::Done));
+            let [space, page, device, empty] = [3, 10, 12, 50].map(|index| program.slot(index));
+            for (page, space, address, access, error) in [
+                (empty, empty, 1, Rights::NONE, Error::InvalidAddress),
+                (empty, empty, 0x5000, Rights::NONE, Error::InvalidAccess),
+                (empty, page, 0x5000, Rights::ALL, Error::EmptySlot),
+                (space, empty, 0x5000, Rights::ALL, Error::WrongKind),
+                (device, empty, 0x5000, Rights::ALL, Error::EmptySlot),
+                (device, page, 0x5000, Rights::ALL, Error::WrongKind),
+                (device, space, 0x5000, Rights::ALL, Error::DeviceMemory),
+                (page, space, 1 << 30, Rights::ALL, Error::NoPageTable),
+                (page, space, 0x1000, Rights::ALL, Error::AddressInUse),
+            ] {
+                let result = program.core.map_page(page, space, address, access);
+                assert_eq!(result, Err(error));
+            }
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "would be copied into itself")]
+    fn a_slot_cannot_be_attached_to_itself() {
+        with_program(|mut program| {
+            let thread = program.slot(2);
+            let own = program.core.thread_slot(thread, 1).unwrap();
+            let _ = program.core.attach(thread, 1, own);
         });
     }
 }

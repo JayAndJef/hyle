@@ -31,8 +31,15 @@ impl SizeBits {
     /// The size of a Thread: 2,048 bytes.
     pub const THREAD: Self = Self(11);
 
-    /// The size of a Page and a PageTable: 4,096 bytes.
+    /// The size of a Page: 4,096 bytes.
     pub const PAGE: Self = Self(12);
+
+    /// The size of a PageTable and an AddressSpace: 4,096 bytes of entries, and
+    /// as many that say which slot each entry belongs to.
+    pub const TABLE: Self = Self(13);
+
+    /// The size of one entry of a PageTable: 8 bytes.
+    pub(crate) const ENTRY: Self = Self(3);
 
     /// Makes the size 2^`bits` bytes, or `None` if it is larger than
     /// [`SizeBits::MAX`].
@@ -92,6 +99,14 @@ impl PhysAddr {
             Some(raw) => Some(Self(raw)),
             None => None,
         }
+    }
+
+    /// Returns the address of the byte `offset` bytes into an object that starts
+    /// here. Every object ends before the last 64-bit address, so this is exact
+    /// for any offset inside one. Any other result stops at the limit, which is
+    /// outside every window.
+    pub(crate) const fn plus(self, offset: u64) -> Self {
+        Self(self.0.saturating_add(offset))
     }
 
     /// Reports whether the address is a multiple of `size`.

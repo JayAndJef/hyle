@@ -1,0 +1,209 @@
+//! What the core knows about the processor: plain numbers that the `kernel`
+//! crate hands over at boot.
+//!
+//! The core writes page table entries and saved registers, but contains no
+//! format of its own. So it stays the same for every kind of processor, and
+//! tests can use any format.
+
+use crate::addr::PhysAddr;
+use crate::cap::Rights;
+
+/// How many words of registers a Thread holds.
+pub const REGISTERS: usize = 24;
+
+/// The first address that programs cannot use.
+///
+/// The last Page below `0x8000_0000_0000` is left out, because a `syscall`
+/// instruction at its very end would make the processor return to an address
+/// that does not exist.
+pub const PROGRAM_END: u64 = 0x7fff_ffff_f000;
+
+/// The bits of an entry that hold the address of a Page or PageTable.
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// What the processor wants its tables and registers to look like.
+#[derive(Clone, Copy, Debug)]
+pub struct Machine {
+    /// How page table entries look.
+    pub tables: TableFormat,
+    /// Where the kernel saves which register.
+    pub registers: RegisterFormat,
+    /// The length of a turn, in units of the timer.
+    pub turn: u64,
+}
+
+/// The bits of page table entries besides the address, which uses bits 12 to 51.
+#[derive(Clone, Copy, Debug)]
+pub struct TableFormat {
+    /// For an entry that leads to a PageTable.
+    pub table: u64,
+    /// For an entry that maps a Page: readable, plus 1 for writable, plus 2 for
+    /// executable.
+    pub pages: [u64; 4],
+    /// Bits that the processor sets by itself.
+    pub set_by_processor: u64,
+    /// The entries for the kernel that every AddressSpace gets: position, from
+    /// 256 to 511, and value. A value of 0 marks an unused place in this list.
+    pub kernel: [(usize, u64); 8],
+}
+
+/// Where the kernel puts which register.
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterFormat {
+    /// The registers of a new Thread.
+    pub initial: [u64; REGISTERS],
+    /// The position of the address of the next instruction.
+    pub instruction: usize,
+    /// The position of the stack pointer.
+    pub stack: usize,
+    /// The position of the number of a call, which also takes its result.
+    pub number: usize,
+    /// The positions of the five arguments of a call. The first is also the
+    /// argument of `set_registers`.
+    pub arguments: [usize; 5],
+    /// The length of the instruction that makes a call.
+    pub call_length: u64,
+}
+
+impl Machine {
+    /// Stops the kernel if a number cannot be right.
+    ///
+    /// # Panics
+    /// If a position is out of range, if a format uses bits of the address, or if
+    /// a turn has no length.
+    pub(crate) fn assert_valid(&self) {
+        let registers = &self.registers;
+        for position in [registers.instruction, registers.stack, registers.number] {
+            assert!(position < REGISTERS, "no register has position {position}");
+        }
+        for position in registers.arguments {
+            assert!(position < REGISTERS, "no register has position {position}");
+        }
+        let tables = &self.tables;
+        for (position, value) in tables.kernel {
+            assert!(
+                value == 0 || (256..512).contains(&position),
+                "entry {position} is not one for the kernel"
+            );
+        }
+        let [read, write, execute, both] = tables.pages;
+        let bits = tables.table | tables.set_by_processor | read | write | execute | both;
+        assert!(bits & ADDRESS == 0, "{bits:#x} overlaps the address");
+        assert!(self.turn > 0, "a turn needs a length");
+    }
+}
+
+impl TableFormat {
+    /// Returns the entry that leads to the PageTable at `table`.
+    pub(crate) const fn table_entry(&self, table: PhysAddr) -> u64 {
+        table.raw() | self.table
+    }
+
+    /// Returns the entry that maps the Page at `page` with this access. Reading
+    /// is always allowed, because the processor has no Pages without it.
+    pub(crate) const fn page_entry(&self, page: PhysAddr, access: Rights) -> u64 {
+        let [read, write, execute, both] = self.pages;
+        let bits = match (access.write, access.extra) {
+            (false, false) => read,
+            (true, false) => write,
+            (false, true) => execute,
+            (true, true) => both,
+        };
+        page.raw() | bits
+    }
+
+    /// Reports whether two entries are equal, apart from the bits that the
+    /// processor sets by itself.
+    pub(crate) const fn same_entry(&self, one: u64, other: u64) -> bool {
+        (one ^ other) & !self.set_by_processor == 0
+    }
+
+    /// Returns what entry `index` of the kernel's half of every AddressSpace
+    /// must hold, or 0 if it is not in the list.
+    pub(crate) fn kernel_entry(&self, index: usize) -> u64 {
+        let mut found = 0;
+        for (position, value) in self.kernel {
+            if position == index && value != 0 {
+                found = value;
+            }
+        }
+        found
+    }
+}
+
+/// Returns the address of the Page or PageTable that an entry leads to.
+pub(crate) const fn target(entry: u64) -> PhysAddr {
+    PhysAddr::new(entry & ADDRESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::MACHINE;
+
+    /// Checks `MACHINE` after `change`.
+    fn check(change: impl FnOnce(&mut Machine)) {
+        let mut machine = MACHINE;
+        change(&mut machine);
+        machine.assert_valid();
+    }
+
+    #[test]
+    fn unused_places_in_the_list_can_have_any_position() {
+        check(|machine| machine.tables.kernel[7] = (3, 0));
+        check(|machine| machine.tables.kernel[7] = (511, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "no register has position 24")]
+    fn a_position_past_the_registers_is_refused() {
+        check(|machine| machine.registers.stack = 24);
+    }
+
+    #[test]
+    #[should_panic(expected = "no register has position 99")]
+    fn an_argument_past_the_registers_is_refused() {
+        check(|machine| machine.registers.arguments[4] = 99);
+    }
+
+    #[test]
+    #[should_panic(expected = "entry 255 is not one for the kernel")]
+    fn an_entry_of_the_programs_half_is_refused() {
+        check(|machine| machine.tables.kernel[7] = (255, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "entry 512 is not one for the kernel")]
+    fn an_entry_past_the_table_is_refused() {
+        check(|machine| machine.tables.kernel[7] = (512, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps the address")]
+    fn a_format_that_changes_the_address_is_refused() {
+        check(|machine| machine.tables.pages[2] = 1 << 12);
+    }
+
+    #[test]
+    #[should_panic(expected = "a turn needs a length")]
+    fn a_turn_without_length_is_refused() {
+        check(|machine| machine.turn = 0);
+    }
+
+    #[test]
+    fn each_access_has_its_own_format() {
+        let page = PhysAddr::new(0x5000);
+        let entry = |write, extra| {
+            let read = true;
+            MACHINE
+                .tables
+                .page_entry(page, Rights { read, write, extra })
+        };
+        let [read, write, execute, both] = MACHINE.tables.pages;
+        assert_eq!(entry(false, false), 0x5000 | read);
+        assert_eq!(entry(true, false), 0x5000 | write);
+        assert_eq!(entry(false, true), 0x5000 | execute);
+        assert_eq!(entry(true, true), 0x5000 | both);
+        assert_eq!(target(entry(true, false)), page);
+    }
+}

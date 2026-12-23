@@ -23,12 +23,17 @@ pub mod cap;
 mod container;
 pub mod elf;
 pub mod invariants;
+pub mod machine;
 #[expect(
     unsafe_code,
     reason = "the one place that turns addresses into memory accesses"
 )]
 pub mod mem;
 pub mod ops;
+mod paging;
 pub mod slot;
+#[cfg(test)]
+mod testing;
+pub mod thread;
 mod tree;
 mod untyped;

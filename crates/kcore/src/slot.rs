@@ -46,8 +46,7 @@ impl SlotAddr {
 
     /// Returns the address of the byte `offset` bytes into the slot.
     const fn byte(self, offset: u64) -> PhysAddr {
-        // A slot is a multiple of 64, so adding less than 64 never saturates.
-        PhysAddr::new(self.0.raw().saturating_add(offset))
+        self.0.plus(offset)
     }
 }
 
@@ -91,7 +90,7 @@ impl Link {
             Self::LastChild => 32,
             // The first and the third word of `Fields`.
             Self::Older => 40,
-            Self::Newer => 56,
+            Self::Newer => THIRD,
         }
     }
 }
@@ -100,24 +99,43 @@ impl Link {
 /// dying container, or a badge.
 const SECOND: u64 = 48;
 
-/// Turns a link into the number that is stored for it: 0 for none, otherwise the
-/// address plus 1. Adding 1 lets a link point to a slot at address 0, which can
-/// be the header of a container.
+/// Where the third word of [`Fields`] is: where a Page or PageTable is mapped, or
+/// the link `newer` of a dying container.
+const THIRD: u64 = 56;
+
+/// Turns the address of something that may not exist into the number that is
+/// stored for it: 0 for none, otherwise the address plus 1. Adding 1 allows
+/// something at address 0, such as the header of a container.
+pub(crate) const fn encode_address(address: Option<PhysAddr>) -> u64 {
+    match address {
+        // The address is a multiple of 8 or more, so this never saturates.
+        Some(address) => address.raw().saturating_add(1),
+        None => 0,
+    }
+}
+
+/// Undoes [`encode_address`] for something that starts at a multiple of `size`.
+/// Stops the kernel if it does not.
+pub(crate) fn decode_address(stored: u64, size: SizeBits) -> Option<PhysAddr> {
+    let address = PhysAddr::new(stored.checked_sub(1)?);
+    assert!(
+        address.is_aligned(size),
+        "a link points to {address:?}, where nothing can start"
+    );
+    Some(address)
+}
+
+/// Turns a link into the number that is stored for it.
 pub(crate) const fn encode_link(link: Option<SlotAddr>) -> u64 {
     match link {
-        // A slot is a multiple of 64, so this never saturates.
-        Some(slot) => slot.address().raw().saturating_add(1),
+        Some(slot) => encode_address(Some(slot.address())),
         None => 0,
     }
 }
 
 /// Undoes [`encode_link`]. Stops the kernel if the number cannot be a link.
 pub(crate) fn decode_link(stored: u64) -> Option<SlotAddr> {
-    let address = PhysAddr::new(stored.checked_sub(1)?);
-    assert!(
-        address.is_aligned(SizeBits::SMALL_OBJECT),
-        "a link points to {address:?}, which is not a slot"
-    );
+    let address = decode_address(stored, SizeBits::SMALL_OBJECT)?;
     Some(SlotAddr::new(address))
 }
 
@@ -153,7 +171,7 @@ pub(crate) fn load_cap(mem: &Window, slot: SlotAddr) -> Cap {
         container: mem.read_byte(slot.byte(6)),
         first: mem.read_word(slot.byte(40)),
         second: mem.read_word(slot.byte(SECOND)),
-        third: mem.read_word(slot.byte(56)),
+        third: mem.read_word(slot.byte(THIRD)),
     })
 }
 
@@ -169,12 +187,17 @@ pub(crate) fn store_cap(mem: &mut Window, slot: SlotAddr, cap: Cap) {
     mem.write_byte(slot.byte(6), fields.container);
     mem.write_word(slot.byte(40), fields.first);
     mem.write_word(slot.byte(SECOND), fields.second);
-    mem.write_word(slot.byte(56), fields.third);
+    mem.write_word(slot.byte(THIRD), fields.third);
 }
 
 /// Changes how much of the Untyped in `slot` is not free, and nothing else.
 pub(crate) fn store_used(mem: &mut Window, slot: SlotAddr, used: u64) {
     mem.write_word(slot.byte(SECOND), used);
+}
+
+/// Changes where the Page or PageTable in `slot` is mapped, and nothing else.
+pub(crate) fn store_mapped(mem: &mut Window, slot: SlotAddr, entry: Option<PhysAddr>) {
+    mem.write_word(slot.byte(THIRD), encode_address(entry));
 }
 
 /// Changes which slot of a dying container is next, and nothing else in its

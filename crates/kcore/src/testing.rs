@@ -1,0 +1,204 @@
+//! What the unit tests of several modules share.
+
+use core::num::NonZeroU32;
+
+use abi::Error;
+
+use crate::addr::{PhysAddr, SizeBits};
+use crate::cap::{ObjectType, Rights};
+use crate::machine::{Machine, REGISTERS, RegisterFormat, TableFormat};
+use crate::mem::Window;
+use crate::mem::testing::with_window;
+use crate::ops::{BootObject, Budget, Core, Count, Progress};
+use crate::slot::SlotAddr;
+use crate::thread::Priority;
+
+/// A processor with the table format of x86-64 and an order of registers that no
+/// real kernel would choose, so that no position is right by accident.
+pub(crate) const MACHINE: Machine = Machine {
+    tables: TableFormat {
+        table: 0b111,
+        pages: [
+            (1 << 63) | 0b101,
+            (1 << 63) | 0b111,
+            0b101,
+            // Bit 9 is free for the kernel. It keeps this one apart from `table`.
+            (1 << 9) | 0b111,
+        ],
+        set_by_processor: 0b110_0000,
+        kernel: [
+            (256, 0x7000_0003),
+            (511, 0x7000_2003),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ],
+    },
+    registers: RegisterFormat {
+        initial: {
+            let mut initial = [0; REGISTERS];
+            initial[20] = 0x202;
+            initial[21] = 0x2b;
+            initial
+        },
+        instruction: 17,
+        stack: 3,
+        number: 9,
+        arguments: [5, 1, 8, 2, 23],
+        call_length: 2,
+    },
+    turn: 1000,
+};
+
+/// Where the window of [`with_program`] starts: a multiple of 512 KiB.
+pub(crate) const START: u64 = 0x40_0000;
+
+/// The start of the Untyped of 256 KiB that a program made by [`with_program`]
+/// holds.
+pub(crate) const RAM: u64 = START + 0x4_0000;
+
+pub(crate) fn steps(steps: u32) -> Budget {
+    Budget::new(NonZeroU32::new(steps).unwrap())
+}
+
+/// A first program with priority 40: its table of 63 slots, in the slots 1 to 3
+/// what `docs/spec/abi.md` says, and in slot 4 an Untyped that is not clear.
+pub(crate) struct Program {
+    pub core: Core,
+    pub table: SlotAddr,
+}
+
+/// The tables of the first program, from the AddressSpace down to level 1.
+pub(crate) const BOOT_TABLES: [u64; 4] = [
+    START + 0x2000,
+    START + 0x4000,
+    START + 0x6000,
+    START + 0x8000,
+];
+
+/// The two Pages that boot mapped for the first program, at the addresses 0x1000
+/// and 0x2000.
+pub(crate) const BOOT_PAGES: [u64; 2] = [START + 0xa000, START + 0xb000];
+
+/// Fills the tables of the first program, as the `kernel` crate does: only the
+/// entries, in clear RAM.
+fn build_boot_tables(mem: &mut Window) {
+    let [top, three, two, one] = BOOT_TABLES;
+    let format = MACHINE.tables;
+    mem.clear(PhysAddr::new(top), 0x8000);
+    // The back link of an entry for the kernel. `boot_object` has to clear it.
+    mem.write_word(PhysAddr::new(top + 4096 + 8 * 300), 0x40);
+    for (table, below) in [(top, three), (three, two), (two, one)] {
+        let value = format.table_entry(PhysAddr::new(below));
+        mem.write_entry(PhysAddr::new(table), value);
+    }
+    for (index, page) in (1..).zip(BOOT_PAGES) {
+        let value = format.page_entry(PhysAddr::new(page), Rights::ALL);
+        mem.write_entry(PhysAddr::new(one + 8 * index), value);
+    }
+}
+
+/// Runs `test` with a first program that is the current Thread. Boot mapped two
+/// Pages for it, so there is a PageTable of every level for the first 2 MiB.
+pub(crate) fn with_program(test: impl FnOnce(Program)) {
+    with_window(START, 128, |mut mem| {
+        build_boot_tables(&mut mem);
+        let space = PhysAddr::new(BOOT_TABLES[0]);
+        let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
+        let size = SizeBits::new(12).unwrap();
+        let table = core.boot_table(PhysAddr::new(START + 0x1000), size);
+        let mut program = Program { core, table };
+        let [thread, space_slot, untyped] = [2, 3, 4].map(|index| program.slot(index));
+        let core = &mut program.core;
+        core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x800));
+        core.boot_object(space_slot, BootObject::AddressSpace, space);
+        core.attach(thread, 1, table).unwrap();
+        core.attach(thread, 2, space_slot).unwrap();
+        core.set_registers(thread, 0x1000, 0x2000, 7).unwrap();
+        let size = SizeBits::new(18).unwrap();
+        core.boot_untyped(untyped, PhysAddr::new(RAM), size, false);
+        core.boot_start(thread, Priority::new(40).unwrap()).unwrap();
+        assert_eq!(core.schedule(), Some(PhysAddr::new(START + 0x800)));
+        test(program);
+    });
+}
+
+impl Program {
+    /// Returns slot `index` of the program's table.
+    pub(crate) fn slot(&self, index: u64) -> SlotAddr {
+        self.core.slot(self.table, index).unwrap()
+    }
+
+    /// Makes `count` objects from slot 4 and puts them into the slots from
+    /// `first` on. Removes old translations between two runs.
+    pub(crate) fn retype(&mut self, kind: ObjectType, count: u64, first: u64) {
+        assert_eq!(self.try_retype(kind, count, first), Ok(()));
+    }
+
+    /// Like [`Program::retype`], but returns the error.
+    pub(crate) fn try_retype(
+        &mut self,
+        kind: ObjectType,
+        count: u64,
+        first: u64,
+    ) -> Result<(), Error> {
+        loop {
+            let count = Count::new(count)?;
+            let target = self.core.slots(self.table, first, count)?;
+            let run = self
+                .core
+                .retype(self.slot(4), kind, target, &mut steps(100))?;
+            if run == Progress::Done {
+                return Ok(());
+            }
+            // As the kernel does between two runs.
+            let _ = self.core.take_flush();
+        }
+    }
+
+    /// Makes three PageTables in the slots from `first` on, and maps them on the
+    /// way to `address`, where none may be yet.
+    pub(crate) fn map_three_tables(&mut self, address: u64, first: u64) {
+        self.retype(ObjectType::PageTable, 3, first);
+        for index in first..first + 3 {
+            let (table, space) = (self.slot(index), self.slot(3));
+            self.core.map_table(table, space, address).unwrap();
+        }
+    }
+
+    /// Makes a Thread in slot `index` that can be started, with this priority.
+    /// Returns where it is.
+    pub(crate) fn make_thread(&mut self, index: u64, priority: u64) -> PhysAddr {
+        self.retype(ObjectType::Thread, 1, index);
+        let thread = self.slot(index);
+        let space = self.slot(3);
+        let priority = Priority::new(priority).unwrap();
+        self.core.attach(thread, 1, self.table).unwrap();
+        self.core.attach(thread, 2, space).unwrap();
+        self.core.set_priority(thread, priority).unwrap();
+        self.object(index)
+    }
+
+    /// Returns where the object of the capability in slot `index` starts.
+    pub(crate) fn object(&self, index: u64) -> PhysAddr {
+        self.core.cap(self.slot(index)).object().unwrap().0
+    }
+
+    /// Checks the invariants, except under Miri, which takes seconds for it. There
+    /// the tests of `invariants` run the same code.
+    pub(crate) fn check_rules(&self) {
+        if !cfg!(miri) {
+            assert_eq!(self.broken_rule(), None);
+        }
+    }
+
+    /// Returns the rule that does not hold, if there is one.
+    pub(crate) fn broken_rule(&self) -> Option<u8> {
+        crate::invariants::check_all(&self.core)
+            .err()
+            .map(|violation| violation.rule)
+    }
+}

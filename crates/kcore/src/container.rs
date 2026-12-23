@@ -4,13 +4,19 @@
 //! there can be billions. So its header takes the place of that capability in
 //! the derivation tree and joins a list, and each later step empties one slot. A
 //! container that dies on the way gets its own place, so there is no recursion.
+//!
+//! A PageTable or AddressSpace is finished at once. That unmaps what is mapped
+//! directly in it, at most 512 short steps. The functions here report it, so that
+//! long calls can count them.
 
 use crate::addr::PhysAddr;
 use crate::cap::{Cap, Container};
 use crate::mem::Window;
+use crate::paging::{self, ENTRIES, LINKS, PROGRAM_ENTRIES};
 use crate::slot::{
     Link, SlotAddr, clear_slot, load_cap, load_link, store_cap, store_link, store_position,
 };
+use crate::thread::Scheduler;
 use crate::tree;
 
 /// The two ends of the list of dying containers. The headers hold the links
@@ -50,30 +56,38 @@ impl DyingList {
     }
 }
 
-/// What the kernel remembers about containers outside their own RAM, and must
-/// change when one dies.
-#[derive(Clone, Copy, Debug)]
+/// What the kernel remembers about objects outside their own RAM, and must change
+/// when one dies.
+#[derive(Debug)]
 pub(crate) struct Watched {
     /// The containers that are being emptied.
     pub dying: DyingList,
-    /// The Thread that runs, or `None` if there is none or it has died.
-    pub current: Option<PhysAddr>,
+    /// Which Thread runs, and which ones wait.
+    pub threads: Scheduler,
+    /// Whether the processor may remember an entry that was cleared, or a table
+    /// that is finished (rule 22 of the invariants).
+    pub flush: bool,
 }
 
 impl Watched {
-    /// No container is dying and no Thread runs.
-    pub(crate) const NONE: Self = Self {
-        dying: DyingList::EMPTY,
-        current: None,
-    };
+    /// No container is dying, no Thread runs, and no table has been used. A turn
+    /// has `turn` units of the timer.
+    pub(crate) const fn new(turn: u64) -> Self {
+        Self {
+            dying: DyingList::EMPTY,
+            threads: Scheduler::new(turn),
+            flush: false,
+        }
+    }
 }
 
-/// Empties `slot`, as [`Core::delete`](crate::ops::Core::delete) describes. Takes
-/// a fixed number of steps, whatever dies.
-pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) {
+/// Empties `slot`, as [`Core::delete`](crate::ops::Core::delete) describes.
+/// Returns `true` if that finished a PageTable or AddressSpace, which takes up to
+/// 512 short steps. Anything else takes a few.
+pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) -> bool {
     let cap = load_cap(mem, slot);
     if cap == Cap::Empty {
-        return;
+        return false;
     }
     assert!(
         !matches!(cap, Cap::Root | Cap::Dying { .. }),
@@ -85,12 +99,27 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) {
     {
         start_dying(mem, watched, slot, object, container);
         clear_slot(mem, slot);
-        return;
+        return false;
     }
+    unmap(mem, watched, slot, cap);
     tree::remove(mem, slot);
     clear_slot(mem, slot);
-    if is_last {
-        finish_object(mem, cap);
+    is_last && finish_object(mem, watched, cap)
+}
+
+/// Removes the mapping of `cap`, which is in `slot`, if it has one.
+pub(crate) fn unmap(mem: &mut Window, watched: &mut Watched, slot: SlotAddr, cap: Cap) {
+    if let Some(entry) = cap.mapped() {
+        paging::disconnect(mem, slot, entry);
+        watched.flush = true;
+    }
+}
+
+/// Unmaps everything that is mapped directly in the first `entries` entries of a
+/// table.
+pub(crate) fn empty_table(mem: &mut Window, watched: &mut Watched, table: PhysAddr, entries: u64) {
+    if paging::empty_table(mem, table, entries) {
+        watched.flush = true;
     }
 }
 
@@ -111,29 +140,46 @@ fn names_object_of(mem: &Window, slot: Option<SlotAddr>, cap: Cap) -> bool {
     }
 }
 
-/// Marks the RAM of an object without slots as dead, after its last capability
-/// is gone. The RAM of an Untyped can still hold live objects, and device memory
-/// is never touched, so those stay as they are.
-fn finish_object(mem: &mut Window, cap: Cap) {
-    if matches!(cap, Cap::Untyped { .. } | Cap::Page { device: true, .. }) {
-        return;
+/// Finishes an object without slots, after its last capability is gone, and marks
+/// its RAM as dead. Returns `true` if it was a PageTable or AddressSpace. The RAM
+/// of an Untyped can still hold live objects, and device memory is never touched,
+/// so those stay as they are.
+fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
+    match cap {
+        Cap::Untyped { .. } | Cap::Page { device: true, .. } => false,
+        Cap::PageTable { object, .. } => {
+            empty_table(mem, watched, object, ENTRIES);
+            retire_table(mem, object);
+            true
+        }
+        Cap::AddressSpace { object } => {
+            empty_table(mem, watched, object, PROGRAM_ENTRIES);
+            // The processor may be using this very table, even an empty one.
+            watched.flush = true;
+            retire_table(mem, object);
+            true
+        }
+        _ => {
+            if let Some((start, size)) = cap.object() {
+                mem.retire(start, size.bytes());
+            }
+            false
+        }
     }
-    // **Not done:** the CPU can still be using this table, so marking its RAM
-    // would damage a running address space. M3 must stop that use first.
-    if matches!(cap, Cap::PageTable { .. }) {
-        return;
-    }
-    if let Some((start, size)) = cap.object() {
-        mem.retire(start, size.bytes());
-    }
+}
+
+/// Marks the RAM of a table as dead. Only the back links get the mark. The
+/// processor may still read the entries, where it would look like a mapping.
+fn retire_table(mem: &mut Window, table: PhysAddr) {
+    mem.retire(table.plus(LINKS), LINKS);
 }
 
 /// Lets the header of the container at `object` take the place of `slot`, which
 /// holds the last capability for it, and adds the container to the end of the
 /// list. The caller clears `slot`.
 ///
-/// If the container is the current Thread, the kernel forgets it here. Its
-/// address could name another object later.
+/// A Thread stops here for good, and leaves the queue it is in. So the kernel
+/// remembers it nowhere, and its address can name another object later.
 fn start_dying(
     mem: &mut Window,
     watched: &mut Watched,
@@ -146,9 +192,8 @@ fn start_dying(
         mem.is_zero(header.address(), SlotAddr::SIZE),
         "the header of the live container at {object:?} is not zero"
     );
-    // No other container starts at the address of a live Thread (rule 1).
-    if watched.current == Some(object) {
-        watched.current = None;
+    if container == Container::Thread {
+        watched.threads.stop(mem, object);
     }
     let dying = &mut watched.dying;
     let older = dying.newest;
@@ -167,10 +212,24 @@ fn start_dying(
     dying.newest = Some(header);
 }
 
+/// What emptying one slot of a dying container has done.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Emptied {
+    /// It was the last slot, so the container is finished. Its slots, and
+    /// everything that was in them, must not be used any more.
+    pub container_finished: bool,
+    /// The slot held the last capability for a PageTable or AddressSpace. See
+    /// [`delete`].
+    pub table_finished: bool,
+}
+
 /// Empties the next slot of the dying container with this header. If it was the
-/// last slot, finishes the container and returns `true`. Its slots, and
-/// everything that was in them, must then not be used any more.
-pub(crate) fn empty_next_slot(mem: &mut Window, watched: &mut Watched, header: SlotAddr) -> bool {
+/// last slot, finishes the container.
+pub(crate) fn empty_next_slot(
+    mem: &mut Window,
+    watched: &mut Watched,
+    header: SlotAddr,
+) -> Emptied {
     let cap = load_cap(mem, header);
     assert!(
         matches!(cap, Cap::Dying { .. }),
@@ -182,19 +241,25 @@ pub(crate) fn empty_next_slot(mem: &mut Window, watched: &mut Watched, header: S
         ..
     } = cap
     else {
-        return false;
+        return Emptied {
+            container_finished: false,
+            table_finished: false,
+        };
     };
     // Deleting the capability can change the links in this very header. So the
     // new position is stored before that, and the header is never written back as
     // a whole.
     store_position(mem, header, position.saturating_add(1));
     let object = header.address();
-    delete(mem, watched, SlotAddr::in_container(object, position));
-    if position < container.last_slot() {
-        return false;
+    let table_finished = delete(mem, watched, SlotAddr::in_container(object, position));
+    let container_finished = position >= container.last_slot();
+    if container_finished {
+        tree::remove(mem, header);
+        watched.dying.remove(mem, header);
+        mem.retire(object, container.size().bytes());
     }
-    tree::remove(mem, header);
-    watched.dying.remove(mem, header);
-    mem.retire(object, container.size().bytes());
-    true
+    Emptied {
+        container_finished,
+        table_finished,
+    }
 }

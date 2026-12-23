@@ -4,7 +4,7 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
-use crate::slot::{SlotAddr, decode_link, encode_link};
+use crate::slot::{SlotAddr, decode_address, decode_link, encode_address, encode_link};
 
 /// What the holder of a capability may do with the object. The meaning depends
 /// on the kind of object.
@@ -50,6 +50,27 @@ impl Rights {
         }
     }
 
+    /// Decodes the `access` argument of a `map_page` call.
+    ///
+    /// # Errors
+    /// `InvalidAccess` if Read is missing, or if a bit stands for no right. A
+    /// program that did not get what it asked for would only notice when it
+    /// faults.
+    pub const fn for_mapping(bits: u64) -> Result<Self, Error> {
+        let known = abi::rights::READ | abi::rights::WRITE | abi::rights::EXTRA;
+        let rights = Self::from_bits(bits);
+        if rights.read && bits & !known == 0 {
+            Ok(rights)
+        } else {
+            Err(Error::InvalidAccess)
+        }
+    }
+
+    /// Reports whether every right in `other` is in this set too.
+    pub(crate) const fn include(self, other: Self) -> bool {
+        (self.read || !other.read) && (self.write || !other.write) && (self.extra || !other.extra)
+    }
+
     /// Returns the rights that are in both sets.
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
@@ -80,6 +101,8 @@ pub enum ObjectType {
     PageTable,
     /// 4 KiB of RAM for a program to use.
     Page,
+    /// The top of the map from a program's addresses to Pages.
+    AddressSpace,
 }
 
 impl ObjectType {
@@ -92,8 +115,8 @@ impl ObjectType {
     /// Decodes the `type` and `size` arguments of a retype call.
     ///
     /// The type numbers are, from 0: Untyped, CapTable, Thread, Endpoint,
-    /// Notification, Reply, PageTable, Page. `size` is a power of two for the
-    /// first two and must be 0 for the others.
+    /// Notification, Reply, PageTable, Page, AddressSpace. `size` is a power of
+    /// two for the first two and must be 0 for the others.
     ///
     /// # Errors
     /// `InvalidType` for any other type number, then `InvalidSize` for a size
@@ -115,6 +138,7 @@ impl ObjectType {
             5 => Self::Reply,
             6 => Self::PageTable,
             7 => Self::Page,
+            8 => Self::AddressSpace,
             _ => return Err(Error::InvalidType),
         };
         if size == 0 {
@@ -140,7 +164,8 @@ impl ObjectType {
             Self::Untyped(size) | Self::CapTable(size) => size,
             Self::Thread => SizeBits::THREAD,
             Self::Endpoint | Self::Notification | Self::Reply => SizeBits::SMALL_OBJECT,
-            Self::PageTable | Self::Page => SizeBits::PAGE,
+            Self::PageTable | Self::AddressSpace => SizeBits::TABLE,
+            Self::Page => SizeBits::PAGE,
         }
     }
 }
@@ -239,8 +264,15 @@ pub enum Cap {
         /// Its first byte.
         object: PhysAddr,
     },
-    /// Part of an address space.
+    /// Part of an address space, below the top. It has exactly one capability.
     PageTable {
+        /// Its first byte.
+        object: PhysAddr,
+        /// The address of the entry that leads to it, if it is mapped.
+        mapped: Option<PhysAddr>,
+    },
+    /// The top of an address space.
+    AddressSpace {
         /// Its first byte.
         object: PhysAddr,
     },
@@ -252,6 +284,8 @@ pub enum Cap {
         rights: Rights,
         /// Whether it is device memory instead of ordinary RAM.
         device: bool,
+        /// The address of the entry where this capability is mapped, if it is.
+        mapped: Option<PhysAddr>,
     },
 }
 
@@ -263,6 +297,7 @@ pub enum Cap {
 /// | Dying | `older` | `position` | `newer` |
 /// | Untyped | `start` | `used` | 0 |
 /// | Endpoint, Notification | `object` | `badge` | 0 |
+/// | PageTable, Page | `object` | 0 | `mapped` |
 /// | Other objects | `object` | 0 | 0 |
 /// | Empty, Root | 0 | 0 | 0 |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,11 +395,16 @@ impl Cap {
                 badge: 0,
             },
             ObjectType::Reply => Self::Reply { object },
-            ObjectType::PageTable => Self::PageTable { object },
+            ObjectType::PageTable => Self::PageTable {
+                object,
+                mapped: None,
+            },
+            ObjectType::AddressSpace => Self::AddressSpace { object },
             ObjectType::Page => Self::Page {
                 object,
                 rights: Rights::ALL,
                 device,
+                mapped: None,
             },
         }
     }
@@ -380,9 +420,18 @@ impl Cap {
             Self::Endpoint { object, .. }
             | Self::Notification { object, .. }
             | Self::Reply { object } => Some((object, SizeBits::SMALL_OBJECT)),
-            Self::PageTable { object } | Self::Page { object, .. } => {
-                Some((object, SizeBits::PAGE))
+            Self::PageTable { object, .. } | Self::AddressSpace { object } => {
+                Some((object, SizeBits::TABLE))
             }
+            Self::Page { object, .. } => Some((object, SizeBits::PAGE)),
+        }
+    }
+
+    /// Returns the address of the table entry where this capability is mapped.
+    pub(crate) const fn mapped(self) -> Option<PhysAddr> {
+        match self {
+            Self::PageTable { mapped, .. } | Self::Page { mapped, .. } => mapped,
+            _ => None,
         }
     }
 
@@ -405,15 +454,17 @@ impl Cap {
             | (Self::Endpoint { object: a, .. }, Self::Endpoint { object: b, .. })
             | (Self::Notification { object: a, .. }, Self::Notification { object: b, .. })
             | (Self::Reply { object: a }, Self::Reply { object: b })
-            | (Self::PageTable { object: a }, Self::PageTable { object: b })
+            | (Self::PageTable { object: a, .. }, Self::PageTable { object: b, .. })
+            | (Self::AddressSpace { object: a }, Self::AddressSpace { object: b })
             | (Self::Page { object: a, .. }, Self::Page { object: b, .. }) => a == b,
             _ => false,
         }
     }
 
-    /// Returns this capability with only those rights that are also in `rights`.
-    /// Kinds without rights stay as they are.
-    pub(crate) const fn with_at_most(self, rights: Rights) -> Self {
+    /// Returns a copy of this capability with only those rights that are also in
+    /// `rights`. Kinds without rights keep everything. The copy is not mapped,
+    /// because each capability has a mapping of its own.
+    pub(crate) const fn copy_with_at_most(self, rights: Rights) -> Self {
         let most = rights;
         match self {
             Self::Endpoint {
@@ -438,10 +489,12 @@ impl Cap {
                 object,
                 rights,
                 device,
+                mapped: _,
             } => Self::Page {
                 object,
                 rights: rights.intersect(most),
                 device,
+                mapped: None,
             },
             other => other,
         }
@@ -534,15 +587,21 @@ impl Cap {
                 ..Fields::object(7, object).with_rights(rights)
             },
             Self::Reply { object } => Fields::object(8, object),
-            Self::PageTable { object } => Fields::object(9, object),
+            Self::PageTable { object, mapped } => Fields {
+                third: encode_address(mapped),
+                ..Fields::object(9, object)
+            },
             Self::Page {
                 object,
                 rights,
                 device,
+                mapped,
             } => Fields {
                 device: u8::from(device),
+                third: encode_address(mapped),
                 ..Fields::object(10, object).with_rights(rights)
             },
+            Self::AddressSpace { object } => Fields::object(11, object),
         }
     }
 
@@ -584,12 +643,17 @@ impl Cap {
                 badge: fields.second,
             },
             8 => Self::Reply { object },
-            9 => Self::PageTable { object },
+            9 => Self::PageTable {
+                object,
+                mapped: decode_address(fields.third, SizeBits::ENTRY),
+            },
             10 => Self::Page {
                 object,
                 rights: fields.rights(),
                 device: fields.device == 1,
+                mapped: decode_address(fields.third, SizeBits::ENTRY),
             },
+            11 => Self::AddressSpace { object },
             _ => Self::Empty,
         };
         // This one comparison finds every unknown kind, impossible size, byte
@@ -632,11 +696,16 @@ mod tests {
                     badge: 0,
                 },
                 Cap::Reply { object },
-                Cap::PageTable { object },
+                Cap::PageTable {
+                    object,
+                    mapped: None,
+                },
+                Cap::AddressSpace { object },
                 Cap::Page {
                     object,
                     rights,
                     device: false,
+                    mapped: None,
                 },
             ]
         };
@@ -697,11 +766,27 @@ mod tests {
                 badge: 1,
             },
             Cap::Reply { object },
-            Cap::PageTable { object },
+            Cap::PageTable {
+                object,
+                mapped: None,
+            },
+            Cap::PageTable {
+                object,
+                // An entry of a table at address 0.
+                mapped: Some(PhysAddr::new(0)),
+            },
+            Cap::AddressSpace { object },
             Cap::Page {
                 object,
                 rights: SOME,
                 device: true,
+                mapped: None,
+            },
+            Cap::Page {
+                object,
+                rights: SOME,
+                device: false,
+                mapped: Some(PhysAddr::new(0x8a018)),
             },
         ];
         for cap in caps {
@@ -735,6 +820,36 @@ mod tests {
         assert!(page.same_object(page));
         assert!(!page.same_object(untyped));
         assert!(!untyped.same_object(untyped));
+    }
+
+    #[test]
+    #[should_panic(expected = "where nothing can start")]
+    fn a_mapping_names_a_whole_entry() {
+        Cap::decode(Fields {
+            third: 0x8a01c + 1,
+            ..Cap::for_new_object(ObjectType::Page, OBJECT, false).encode()
+        });
+    }
+
+    #[test]
+    fn a_copy_of_a_mapped_page_is_not_mapped() {
+        let page = |rights, mapped| Cap::Page {
+            object: OBJECT,
+            rights,
+            device: false,
+            mapped,
+        };
+        let mapped = page(Rights::ALL, Some(PhysAddr::new(0x8a018)));
+        assert_eq!(mapped.copy_with_at_most(SOME), page(SOME, None));
+    }
+
+    #[test]
+    fn an_access_needs_read_and_no_unknown_bit() {
+        assert_eq!(Rights::for_mapping(5), Ok(SOME));
+        assert_eq!(Rights::for_mapping(7), Ok(Rights::ALL));
+        for bits in [0, 2, 4, 6, 8, 9, 1 | 1 << 63] {
+            assert_eq!(Rights::for_mapping(bits), Err(Error::InvalidAccess));
+        }
     }
 
     #[test]
@@ -776,6 +891,15 @@ mod proofs {
         kani::any::<bool>().then(|| SlotAddr::new(address))
     }
 
+    /// Returns any table entry where a capability can be mapped.
+    fn any_mapping() -> Option<PhysAddr> {
+        let address = PhysAddr::new(kani::any());
+        // TRUST: entries are 8 bytes and start at multiples of 8.
+        // `decode_address` stops the kernel for any other address.
+        kani::assume(address.is_aligned(SizeBits::ENTRY));
+        kani::any::<bool>().then_some(address)
+    }
+
     /// Returns any value of `Cap`.
     fn any_cap() -> Cap {
         let object = PhysAddr::new(kani::any());
@@ -814,12 +938,17 @@ mod proofs {
                 badge,
             },
             7 => Cap::Reply { object },
-            8 => Cap::PageTable { object },
+            8 => Cap::PageTable {
+                object,
+                mapped: any_mapping(),
+            },
             9 => Cap::Page {
                 object,
                 rights,
                 device,
+                mapped: any_mapping(),
             },
+            10 => Cap::AddressSpace { object },
             _ => Cap::Empty,
         }
     }
@@ -851,13 +980,14 @@ mod proofs {
     }
 
     /// A copy names the same object, has only rights that both its source and the
-    /// caller's choice have, and never replaces a badge (rule 12).
+    /// caller's choice have, and never replaces a badge (rule 12). A copy of a
+    /// Page is not mapped.
     #[kani::proof]
     fn a_copy_never_gains_power() {
         let source = any_cap();
         let chosen = any_rights();
         let badge: u64 = kani::any();
-        let copy = source.with_at_most(chosen);
+        let copy = source.copy_with_at_most(chosen);
         let copy = if badge == 0 {
             copy
         } else {
@@ -875,5 +1005,6 @@ mod proofs {
         assert!(source.object() == copy.object());
         assert!(core::mem::discriminant(&source) == core::mem::discriminant(&copy));
         assert!(is_device(source) == is_device(copy));
+        assert!(!matches!(copy, Cap::Page { .. }) || copy.mapped().is_none());
     }
 }
