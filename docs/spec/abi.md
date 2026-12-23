@@ -56,11 +56,14 @@ The two debug calls need no capability, so they exist only in debug builds of th
 
 ## The first program
 
-The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses below `0x8000_0000_0000`. The kernel builds one Thread for it. When it starts:
+The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it. When it starts:
 
 - `rdi` holds the address of the **boot information**, one Page that the program can only read.
 - `rsp` points to the end of a stack of 64 KiB. The Page below the stack is not mapped, so using too much stack is a fault.
-- All other registers are 0.
+- All other registers are 0. All flags are clear.
+- **Floating point is not available.** Using x87, MMX, SSE or AVX registers is a fault, because the kernel does not save them yet. Compilers use SSE for ordinary code on x86-64, so the program must be built without it, for example for the Rust target `x86_64-unknown-none`.
+
+A fault ends the program, and with it the computer, until M4 adds a way to handle it.
 
 Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two, and at least 512. It holds:
 
@@ -69,7 +72,7 @@ Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two
 | 1 | The CapTable itself |
 | 2 | Its Thread |
 | 3 | The top PageTable of its address space |
-| 4 and up | One Untyped for each block of free RAM, largest first |
+| 4 and up | One Untyped for each block of free RAM, largest first. At most 500, and the smallest are left out |
 
 The remaining slots are empty.
 
