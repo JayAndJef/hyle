@@ -1,18 +1,14 @@
-# Added by cargo
-
-**/target
-build
-limine
-ovmf
-locos.iso
-locos-test.iso
+# Build output
+target/
+/build/
+/legacy/build/
+*.iso
 nvme-disk.img
+iso_root*/
 
-/docs
+# Downloaded boot files
+/legacy/limine/
+/vendor/
 
-
-# Added by cargo
-#
-# already existing elements were commented out
-
-#/target
+# Generated documentation site
+/docs/book/

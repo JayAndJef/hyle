@@ -13,6 +13,9 @@ override NVME_SIZE := 4G
 
 override IMAGE_NAME := locos
 
+# v9.x-binary, pinned so the build does not change underneath us.
+override LIMINE_COMMIT := ee5d29cd0a8034612dcd1df3f00052480db785c5
+
 override BUILD_DIR := build
 override INPUT := kernel.elf
 
@@ -20,20 +23,16 @@ override INPUT := kernel.elf
 all: $(IMAGE_NAME).iso
 
 .PHONY: run
-run: ovmf/ovmf-code-x86_64.fd ovmf/ovmf-vars-x86_64.fd $(IMAGE_NAME).iso $(NVME_IMG)
+run: $(IMAGE_NAME).iso $(NVME_IMG)
 	qemu-system-x86_64 \
-		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-x86_64.fd,readonly=on \
-		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-x86_64.fd \
 		-cdrom $(IMAGE_NAME).iso \
 		-drive file=$(NVME_IMG),if=none,format=raw,id=nvme0 \
 		-device nvme,serial=deadbeef,drive=nvme0 \
 		$(QEMUFLAGS)
 
 .PHONY: test
-test: ovmf/ovmf-code-x86_64.fd ovmf/ovmf-vars-x86_64.fd $(IMAGE_NAME)-test.iso $(NVME_IMG)
+test: $(IMAGE_NAME)-test.iso $(NVME_IMG)
 	@qemu-system-x86_64 \
-		-drive if=pflash,unit=0,format=raw,file=ovmf/ovmf-code-x86_64.fd,readonly=on \
-		-drive if=pflash,unit=1,format=raw,file=ovmf/ovmf-vars-x86_64.fd \
 		-cdrom $(IMAGE_NAME)-test.iso \
 		-drive file=$(NVME_IMG),if=none,format=raw,id=nvme0 \
 		-device nvme,serial=deadbeef,drive=nvme0 \
@@ -50,20 +49,14 @@ test: ovmf/ovmf-code-x86_64.fd ovmf/ovmf-vars-x86_64.fd $(IMAGE_NAME)-test.iso $
 	fi
 
 
-ovmf/ovmf-code-x86_64.fd:
-	mkdir -p ovmf
-	curl -Lo $@ https://github.com/osdev0/edk2-ovmf-nightly/releases/latest/download/ovmf-code-x86_64.fd
-
-ovmf/ovmf-vars-x86_64.fd:
-	mkdir -p ovmf
-	curl -Lo $@ https://github.com/osdev0/edk2-ovmf-nightly/releases/latest/download/ovmf-vars-x86_64.fd
-
 $(NVME_IMG):
 	qemu-img create -f raw $@ $(NVME_SIZE)
 
 limine/limine:
 	rm -rf limine
-	git clone https://github.com/limine-bootloader/limine.git --branch=v9.x-binary --depth=1
+	git init -q limine
+	git -C limine fetch -q --depth=1 https://github.com/limine-bootloader/limine.git $(LIMINE_COMMIT)
+	git -C limine checkout -q FETCH_HEAD
 	$(MAKE) -C limine
 
 .PHONY: kernel
@@ -122,4 +115,4 @@ clean-nvme:
 .PHONY: distclean
 distclean: clean clean-nvme
 	$(MAKE) -C kernel distclean
-	rm -rf limine ovmf
+	rm -rf limine

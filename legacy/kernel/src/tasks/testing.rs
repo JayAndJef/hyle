@@ -3,6 +3,9 @@ use crate::{
     tasks::scheduler::exit_task,
 };
 
+#[cfg(test)]
+use crate::tasks::scheduler::kcreate_task;
+
 #[test_case]
 fn test_multitasking() {
     for _ in 0..5 {

@@ -16,10 +16,7 @@ pub mod msi;
 pub mod vmm;
 pub mod dma;
 
-pub mod usb;
 pub mod nvme;
-
-pub use usb::init;
 
 #[cfg(test)]
 pub mod tests;
