@@ -1833,7 +1833,6 @@ mod tests {
             let [first, second] = [10, 11].map(|index| program.object(index));
             let current = program.core.current().unwrap();
             let (state, priority, next, previous) = (256, 264, 272, 280);
-            let link = |to| encode_address(Some(to));
             for (thread, field, value) in [
                 (first, state, 10),
                 (first, state, 0),
@@ -1844,6 +1843,10 @@ mod tests {
                 (current, previous, link(first)),
                 (current, priority, 64),
                 (first, priority, 8),
+                // A Ready Thread without a turn, and turns that are too long.
+                (first, REST, 0),
+                (first, REST, MACHINE.turn + 1),
+                (current, REST, MACHINE.turn + 1),
                 (first, next, 0),
                 (first, next, link(first)),
                 (first, next, link(current)),
@@ -1858,6 +1861,231 @@ mod tests {
         });
     }
 
+    /// Where a Thread has the rest of its turn, the object where it waits, its Reply,
+    /// the badge of its message, and the words about its fault.
+    const REST: u64 = 480;
+    const PLACE: u64 = 488;
+    const REPLY: u64 = 496;
+    const BADGE: u64 = 504;
+    const WORDS: u64 = 512;
+    /// Where an Endpoint, Notification or Reply names a Thread, and where a
+    /// Notification has its bits.
+    const WAITING: u64 = 48;
+    const BITS: u64 = 56;
+
+    /// A program with these Threads and objects. The first program's Thread is
+    /// current, and two other Threads are Ready.
+    ///
+    /// | Slot | Holds |
+    /// |---|---|
+    /// | 10, 11 | Threads that wait in `send` at the Endpoint in slot 20 |
+    /// | 12 | One that waits to receive at the Endpoint in slot 21, with the Reply in slot 24 |
+    /// | 13 | One that waits for the answer of the Reply in slot 25 |
+    /// | 14 | One that waits for a signal of the Notification in slot 22 |
+    /// | 15 | One that caused a fault, at the Endpoint in slot 20 |
+    /// | 23, 26 | A Notification and a Reply that nobody uses |
+    fn with_waiting(test: impl FnOnce(Program)) {
+        with_program(|mut program| {
+            for index in 10..16 {
+                program.make_thread(index, 50);
+            }
+            program.retype(ObjectType::Endpoint, 2, 20);
+            program.retype(ObjectType::Notification, 2, 22);
+            program.retype(ObjectType::Reply, 3, 24);
+            let at = |program: &Program, index| program.slot(index);
+            // The caller whose message the first program receives.
+            let handler = at(&program, 20);
+            let faulting = at(&program, 15);
+            program.core.attach(faulting, 3, handler).unwrap();
+            run(&mut program, 13);
+            program.core.call(handler, None).unwrap();
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+            let reply = at(&program, 25);
+            program.core.recv(handler, Some(reply)).unwrap();
+            for index in [10, 11] {
+                run(&mut program, index);
+                program.core.send(handler, None).unwrap();
+            }
+            run(&mut program, 15);
+            assert!(program.core.fault([14, 0, 0, 0]));
+            run(&mut program, 12);
+            let (endpoint, reply) = (at(&program, 21), at(&program, 24));
+            program.core.recv(endpoint, Some(reply)).unwrap();
+            run(&mut program, 14);
+            program.core.wait(at(&program, 22)).unwrap();
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+            assert_eq!(program.broken_rule(), None);
+            test(program);
+        });
+    }
+
+    /// Starts a Thread of a higher priority, and makes it the current one. Its
+    /// registers name no slots.
+    fn run(program: &mut Program, index: u64) {
+        program.core.start(program.slot(index)).unwrap();
+        assert_eq!(program.core.schedule(), Some(program.object(index)));
+        program.core.save_registers(&[0; crate::machine::REGISTERS]);
+    }
+
+    fn link(to: PhysAddr) -> u64 {
+        encode_address(Some(to))
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_15_a_small_object_is_not_clear() {
+        with_waiting(|mut program| {
+            for index in 20..27 {
+                let object = program.object(index);
+                for offset in [0, 40] {
+                    breaks(&mut program, object.plus(offset), 1, 15);
+                }
+            }
+            // Only a Notification uses the last word.
+            for index in [20, 21, 24, 26] {
+                let last = program.object(index).plus(BITS);
+                breaks(&mut program, last, 1, 15);
+            }
+            let bits = program.object(23).plus(BITS);
+            changes_nothing(&mut program, bits, 5);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_17_a_field_does_not_belong_to_the_state() {
+        with_waiting(|mut program| {
+            let [sender, receiver, caller, waiter, faulting, runs] =
+                [10, 12, 13, 14, 15, 2].map(|index| program.object(index));
+            let endpoint = link(program.object(20));
+            for (thread, field, value) in [
+                (sender, PLACE, 0),
+                (caller, PLACE, endpoint),
+                (runs, PLACE, endpoint),
+                (receiver, BADGE, 1),
+                (caller, BADGE, 1),
+                (waiter, BADGE, 1),
+                (runs, BADGE, 1),
+                (sender, WORDS, 1),
+                (caller, WORDS + 8, 1),
+                (runs, WORDS + 24, 1),
+            ] {
+                breaks(&mut program, thread.plus(field), value, 17);
+            }
+            changes_nothing(&mut program, sender.plus(BADGE), 1);
+            changes_nothing(&mut program, faulting.plus(BADGE), 1);
+            changes_nothing(&mut program, faulting.plus(WORDS + 24), 1);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_17_a_thread_is_not_where_it_says() {
+        with_waiting(|mut program| {
+            let [first, second, receiver, waiter, last, runs] =
+                [10, 11, 12, 14, 15, 2].map(|index| program.object(index));
+            let [senders, receivers, signals, unused] =
+                [20, 21, 22, 23].map(|index| program.object(index));
+            let (state, next, previous) = (256, 272, 280);
+            for (at, value) in [
+                // Threads that name another object of the right or the wrong kind.
+                (first.plus(PLACE), link(receivers)),
+                (first.plus(PLACE), link(signals)),
+                (receiver.plus(PLACE), link(senders)),
+                (waiter.plus(PLACE), link(unused)),
+                // Objects that name no Thread, another one, or none at all.
+                (senders.plus(WAITING), 0),
+                (senders.plus(WAITING), link(receiver)),
+                (senders.plus(WAITING), link(runs)),
+                (senders.plus(WAITING), link(first.plus(64))),
+                (senders.plus(WAITING), 0x40 + 1),
+                (unused.plus(WAITING), link(waiter)),
+                // Rings that are open, too short, or run in a smaller circle.
+                (first.plus(next), 0),
+                (first.plus(next), link(first)),
+                (first.plus(next), link(last)),
+                (last.plus(next), link(second)),
+                (last.plus(next), link(last)),
+                (last.plus(next), link(receiver)),
+                (first.plus(previous), 0),
+                (first.plus(previous), link(second)),
+                (second.plus(previous), 0),
+                (second.plus(previous), link(last)),
+                (waiter.plus(previous), 0),
+                // A receiver between senders, and Threads that wait for something
+                // that this kind of object does not have.
+                (second.plus(state), 6),
+                (second.plus(state), 9),
+                (waiter.plus(state), 3),
+                (waiter.plus(state), 6),
+                // Bits that somebody waits for.
+                (signals.plus(BITS), 1),
+            ] {
+                breaks(&mut program, at, value, 17);
+            }
+            // Which Thread is the first one says only who is next.
+            changes_nothing(&mut program, senders.plus(WAITING), link(second));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_17_holds_for_dying_objects_too() {
+        with_waiting(|mut program| {
+            let (first, second) = (program.object(10), program.object(11));
+            let endpoint = program.object(20);
+            let faulting = program.core.thread_slot(program.slot(15), 3).unwrap();
+            program.core.delete(faulting);
+            program.core.delete(program.slot(20));
+            assert!(program.core.oldest_dying().is_some());
+            assert_eq!(program.broken_rule(), None);
+            breaks(&mut program, endpoint.plus(WAITING), 0, 17);
+            breaks(&mut program, second.plus(PLACE), link(first), 17);
+            breaks(&mut program, first.plus(272), link(first), 17);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_18_a_reply_and_its_thread_disagree() {
+        with_waiting(|mut program| {
+            let [sender, receiver, caller, runs] =
+                [10, 12, 13, 2].map(|index| program.object(index));
+            let [to_receive, to_answer, unused] = [24, 25, 26].map(|index| program.object(index));
+            for (at, value) in [
+                (caller.plus(REPLY), 0),
+                (caller.plus(REPLY), link(unused)),
+                (caller.plus(REPLY), link(to_receive)),
+                (receiver.plus(REPLY), 0),
+                (receiver.plus(REPLY), link(unused)),
+                (sender.plus(REPLY), link(unused)),
+                (runs.plus(REPLY), link(unused)),
+                (to_answer.plus(WAITING), 0),
+                (to_answer.plus(WAITING), link(receiver)),
+                (to_receive.plus(WAITING), 0),
+                (unused.plus(WAITING), link(caller)),
+                (unused.plus(WAITING), link(runs)),
+                (unused.plus(WAITING), link(to_answer)),
+                (unused.plus(WAITING), 0x40 + 1),
+            ] {
+                breaks(&mut program, at, value, 18);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_14_a_dying_endpoint_is_not_in_the_list() {
+        with_waiting(|mut program| {
+            // A Thread joins the list behind the Notification.
+            let notification = program.object(22);
+            program.core.delete(program.slot(22));
+            program.core.delete(program.slot(10));
+            assert_eq!(program.broken_rule(), None);
+            breaks(&mut program, notification.plus(56), 0, 14);
+        });
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
     fn rule_16_a_dying_thread_is_not_stopped() {
@@ -1866,6 +2094,8 @@ mod tests {
             program.core.delete(program.slot(10));
             breaks(&mut program, thread.plus(256), 1, 16);
             breaks(&mut program, thread.plus(272), 1, 16);
+            breaks(&mut program, thread.plus(256), 6, 16);
+            breaks(&mut program, thread.plus(PLACE), 1, 17);
         });
     }
 
