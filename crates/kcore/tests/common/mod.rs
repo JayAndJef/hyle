@@ -2,6 +2,7 @@
 //! the two after each one.
 
 pub mod kernel;
+pub mod machine;
 pub mod mem;
 pub mod model;
 
@@ -9,12 +10,15 @@ use std::collections::BTreeMap;
 
 use abi::Error;
 use kcore::cap::{ObjectType, Rights};
+use kcore::machine::{Machine, REGISTERS};
 use kcore::ops::{Count, Progress};
 
 use kernel::{Kernel, Manner, Pretend, Real};
+use machine::{BootSpace, ODD, X86};
+use mem::Ram;
 use model::{
-    Capability, Found, Held, Kind, Model, Order, PAGE, Picture, Place, SLOT, Step, Tree,
-    children_in,
+    Capability, Entry, Found, Held, Kind, Model, Order, PAGE, Picture, Place, SLOT, Step, Thread,
+    Tree, children_in,
 };
 
 /// Where RAM starts. It is not 0, so mixing up a physical address and an offset
@@ -43,8 +47,10 @@ pub struct BootUntyped {
 }
 
 /// What exists when a test starts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Layout {
+    /// The formats that the core is told.
+    pub machine: &'static Machine,
     /// The size of RAM in blocks of 4 KiB.
     pub blocks: usize,
     /// The address and size of the first table.
@@ -52,6 +58,11 @@ pub struct Layout {
     pub table_bits: u8,
     /// In the order in which they are added.
     pub untypeds: &'static [BootUntyped],
+    /// The slot and the address of the first program's Thread. It is Stopped and
+    /// its slots are empty.
+    pub thread: Option<(u64, u64)>,
+    /// The address space of the first program.
+    pub space: Option<BootSpace>,
 }
 
 /// What a test runs against.
@@ -82,6 +93,145 @@ pub enum Call {
     },
 }
 
+/// A short call of M3, or something that the kernel does on every entry. `S` is a
+/// [`Place`] when a test names a slot, and an address once it is found.
+#[derive(Clone, Copy, Debug)]
+pub enum Deed<S> {
+    MapPage {
+        page: S,
+        space: S,
+        address: u64,
+        access: Rights,
+    },
+    MapTable {
+        table: S,
+        space: S,
+        address: u64,
+    },
+    Unmap {
+        slot: S,
+    },
+    Attach {
+        thread: S,
+        index: u64,
+        source: S,
+    },
+    SetRegisters {
+        thread: S,
+        entry: u64,
+        stack: u64,
+        argument: u64,
+    },
+    SetPriority {
+        thread: S,
+        priority: u64,
+    },
+    BootStart {
+        thread: S,
+        priority: u64,
+    },
+    Start {
+        thread: S,
+    },
+    Stop {
+        thread: S,
+    },
+    /// `yield_now`.
+    Yield,
+    StopCurrent,
+    /// The current Thread has used this much time.
+    Charge(u64),
+    /// `save_registers`.
+    Save([u64; REGISTERS]),
+}
+
+impl<S: Copy> Deed<S> {
+    /// Replaces each slot by what `find` makes of it, in the order in which the
+    /// specification lists the arguments.
+    pub fn with<T, E>(&self, mut find: impl FnMut(S) -> Result<T, E>) -> Result<Deed<T>, E> {
+        Ok(match *self {
+            Self::MapPage {
+                page,
+                space,
+                address,
+                access,
+            } => Deed::MapPage {
+                page: find(page)?,
+                space: find(space)?,
+                address,
+                access,
+            },
+            Self::MapTable {
+                table,
+                space,
+                address,
+            } => Deed::MapTable {
+                table: find(table)?,
+                space: find(space)?,
+                address,
+            },
+            Self::Unmap { slot } => Deed::Unmap { slot: find(slot)? },
+            Self::Attach {
+                thread,
+                index,
+                source,
+            } => Deed::Attach {
+                thread: find(thread)?,
+                index,
+                source: find(source)?,
+            },
+            Self::SetRegisters {
+                thread,
+                entry,
+                stack,
+                argument,
+            } => Deed::SetRegisters {
+                thread: find(thread)?,
+                entry,
+                stack,
+                argument,
+            },
+            Self::SetPriority { thread, priority } => Deed::SetPriority {
+                thread: find(thread)?,
+                priority,
+            },
+            Self::BootStart { thread, priority } => Deed::BootStart {
+                thread: find(thread)?,
+                priority,
+            },
+            Self::Start { thread } => Deed::Start {
+                thread: find(thread)?,
+            },
+            Self::Stop { thread } => Deed::Stop {
+                thread: find(thread)?,
+            },
+            Self::Yield => Deed::Yield,
+            Self::StopCurrent => Deed::StopCurrent,
+            Self::Charge(used) => Deed::Charge(used),
+            Self::Save(registers) => Deed::Save(registers),
+        })
+    }
+
+    /// Returns the name for the tally.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::MapPage { .. } => "map_page",
+            Self::MapTable { .. } => "map_table",
+            Self::Unmap { .. } => "unmap",
+            Self::Attach { .. } => "attach",
+            Self::SetRegisters { .. } => "set_registers",
+            Self::SetPriority { .. } => "set_priority",
+            Self::BootStart { .. } => "boot_start",
+            Self::Start { .. } => "start",
+            Self::Stop { .. } => "stop",
+            Self::Yield => "yield",
+            Self::StopCurrent => "stop_current",
+            Self::Charge(_) => "charge",
+            Self::Save(_) => "save_registers",
+        }
+    }
+}
+
 /// How closely the harness watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watch {
@@ -95,6 +245,8 @@ pub enum Watch {
 
 /// A kernel and the model beside it.
 pub struct Os {
+    /// What it was booted with.
+    pub layout: &'static Layout,
     kernel: Box<dyn Kernel>,
     /// Not kept up to date when watching loosely.
     model: Model,
@@ -109,15 +261,16 @@ pub struct Os {
 
 impl Os {
     /// Boots with the given layout.
-    pub fn boot(layout: &Layout, subject: Subject, watch: Watch) -> Self {
+    pub fn boot(layout: &'static Layout, subject: Subject, watch: Watch) -> Self {
         let mut kernel: Box<dyn Kernel> = match subject {
-            Subject::Core => Box::new(Real::new(RAM, layout.blocks, ROOT)),
-            Subject::Model(manner) => Box::new(Pretend::new(ROOT, manner)),
+            Subject::Core => Box::new(Real::new(RAM, layout.blocks, ROOT, *layout.machine)),
+            Subject::Model(manner) => Box::new(Pretend::new(ROOT, layout.machine, manner)),
         };
-        let mut model = Model::new(ROOT);
+        let mut model = Model::new(ROOT, layout.machine);
         let slot = kernel.boot_table(layout.table, layout.table_bits);
         assert_eq!(slot, model.boot_table(layout.table, layout.table_bits));
         let mut os = Self {
+            layout,
             kernel,
             model,
             watch,
@@ -138,6 +291,25 @@ impl Os {
                 os.compare();
             }
         }
+        if let Some((slot, object)) = layout.thread {
+            let target = layout.table + slot * SLOT;
+            os.kernel.boot_thread(target, object);
+            if os.closely() {
+                os.model.boot_thread(target, object);
+            }
+        }
+        if let Some(space) = &layout.space {
+            let target = layout.table + space.slot * SLOT;
+            os.kernel.boot_space(target, space);
+            if os.closely() {
+                os.model.boot_space(target, space);
+            }
+        }
+        // The design does not say what the flag is after boot. The kernel asks for
+        // it before the first program runs.
+        os.kernel.take_flush();
+        os.look();
+        os.compare();
         os
     }
 
@@ -155,6 +327,7 @@ impl Os {
     fn look(&mut self) {
         if self.closely() {
             self.seen = self.kernel.picture();
+            self.kernel.mark_entries_as_used();
         }
     }
 
@@ -227,6 +400,68 @@ impl Os {
         result
     }
 
+    /// Makes a short call of M3.
+    pub fn act(&mut self, deed: &Deed<Place>) -> Result<(), Error> {
+        self.log(format!("{deed:x?}"));
+        let numbers = Model::numbers(deed);
+        let found = deed.with(|slot| self.find(slot));
+        let result = match (numbers, found) {
+            // Wrong numbers come before slots that are not found.
+            (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
+            (_, Ok(found)) => {
+                let actual = self.kernel.act(&found);
+                self.look();
+                if self.closely() {
+                    let expected = self.model.act(&found);
+                    self.same(deed.name(), &actual, &expected);
+                }
+                actual
+            }
+        };
+        self.settle(deed.name(), &result);
+        result
+    }
+
+    /// Lets the kernel choose who runs now.
+    pub fn schedule(&mut self) -> Option<u64> {
+        self.log("schedule()".to_owned());
+        let actual = self.kernel.schedule();
+        self.look();
+        if self.closely() {
+            let before = self.model.current();
+            let expected = self.model.schedule();
+            self.same("schedule", &actual, &expected);
+            if before.is_some() && before != expected {
+                self.count("a Thread was displaced".to_owned());
+            }
+            if self.seen.queues.values().any(|queue| queue.len() > 1) {
+                self.count("two Threads wait in one queue".to_owned());
+            }
+            if actual.is_some() && self.seen.top.is_none() {
+                self.count("the current Thread lost its address space".to_owned());
+            }
+        }
+        self.settle("schedule", &Ok(actual.is_some()));
+        actual
+    }
+
+    /// Asks whether old translations must go, as the kernel does before it returns
+    /// to a program. Then the processor has forgotten them.
+    ///
+    /// The design says when the flag is set: "whenever it clears an entry, or
+    /// finishes an AddressSpace". So this also fails if it is set without need.
+    pub fn take_flush(&mut self) -> bool {
+        self.log("take_flush()".to_owned());
+        let actual = self.kernel.take_flush();
+        self.look();
+        if self.closely() {
+            let expected = self.model.take_flush();
+            self.same("take_flush", &actual, &expected);
+        }
+        self.settle("take_flush", &Ok(actual));
+        actual
+    }
+
     // Long calls.
 
     /// Runs a long call once, with a budget of `steps`, and compares.
@@ -243,13 +478,15 @@ impl Os {
         result
     }
 
-    /// Repeats a long call until it ends, as the kernel would: it looks up all
-    /// slots again before each run.
+    /// Repeats a long call until it ends, as the kernel would: it makes the
+    /// processor forget old translations and looks up all slots again before each
+    /// run.
     pub fn finish(&mut self, call: &Call, steps: u32) -> Result<(), Error> {
         for _ in 0..100_000 {
             if self.run(call, steps)? == Progress::Done {
                 return Ok(());
             }
+            self.take_flush();
         }
         self.fail("the call never ends")
     }
@@ -321,7 +558,7 @@ impl Os {
         }
         match result {
             Err(error) => self.follow_error(call, error, steps - left),
-            Ok(Progress::Done) => self.follow_done(call, steps - left),
+            Ok(Progress::Done) => self.follow_done(call, steps - left, left),
             Ok(Progress::Unfinished) => self.follow_unfinished(call, steps - left, left),
         }
         result
@@ -330,16 +567,16 @@ impl Os {
     /// Follows a run that failed. A retype fails without doing anything in that
     /// run. A revoke can delete its own capability first.
     fn follow_error(&mut self, call: &Found, error: Error, spent: u32) {
-        let mut worked = 0;
+        let mut cost = 0;
         loop {
             match self.step(call) {
                 Step::Failed(expected) => {
                     return self.same("the error", &error, &expected);
                 }
                 Step::Emptied | Step::Finished
-                    if matches!(call, Found::Revoke { .. }) && worked < spent =>
+                    if matches!(call, Found::Revoke { .. }) && cost < spent =>
                 {
-                    worked += 1;
+                    self.pay(&mut cost, spent, true);
                 }
                 other => self.fail(&format!("got {error:?}, but the next step is {other:?}")),
             }
@@ -348,8 +585,8 @@ impl Os {
 
     /// Follows a run that finished the call. A retype that is done did no other
     /// work in that run. Only `sweep` works on after finishing a container.
-    fn follow_done(&mut self, call: &Found, spent: u32) {
-        let mut worked = 0;
+    fn follow_done(&mut self, call: &Found, spent: u32, left: u32) {
+        let mut cost = 0;
         loop {
             match (self.step(call), call) {
                 (Step::Done, Found::Retype { .. }) if spent > 0 => {
@@ -360,9 +597,9 @@ impl Os {
                 (Step::Reset { device: true, .. }, _) => {}
                 (Step::Emptied, Found::Revoke { .. })
                 | (Step::Emptied | Step::Finished, Found::Sweep)
-                    if worked < spent =>
+                    if cost < spent =>
                 {
-                    worked += 1;
+                    self.pay(&mut cost, spent, left == 0);
                 }
                 (other, _) => self.fail(&format!("got Done, but the next step is {other:?}")),
             }
@@ -377,7 +614,7 @@ impl Os {
     /// only checked for sense: `used` during a reset, because a step may clear
     /// fewer than 4,096 bytes, and `position` in a dying container.
     fn follow_unfinished(&mut self, call: &Found, spent: u32, left: u32) {
-        let mut worked = 0;
+        let mut cost = 0;
         let mut finished = false;
         loop {
             // A run ends early only when it finished a container, and `sweep`
@@ -389,13 +626,18 @@ impl Os {
             if finished && *call != Found::Sweep {
                 self.fail("the run went on after it finished a container");
             }
-            if worked == spent && spent > 0 {
+            if cost == spent && spent > 0 {
                 self.fail("no number of steps leads to this state");
             }
-            worked += 1;
+            let pending = self.model.needs_flush();
             match self.step(call) {
-                Step::Emptied => {}
-                Step::Finished => finished = true,
+                Step::Emptied => self.pay(&mut cost, spent, left == 0),
+                Step::Finished => {
+                    self.pay(&mut cost, spent, left == 0);
+                    finished = true;
+                }
+                // Before `take_flush`, no run clears RAM, whatever its budget.
+                Step::Waits if self.model.picture() == self.seen => return,
                 Step::Reset {
                     source,
                     before,
@@ -404,7 +646,8 @@ impl Os {
                     let cap = self.seen.slots.get(&source).and_then(|held| held.cap());
                     let used = cap.map_or(before, |cap| cap.used);
                     let sensible = if device {
-                        used == 0
+                        // Whether this waits for `take_flush` is left open.
+                        used == 0 || (pending && used == before)
                     } else {
                         used < before
                             && before - used <= PAGE * u64::from(spent)
@@ -422,6 +665,23 @@ impl Os {
         }
     }
 
+    /// Adds the least that the last step of the model can have cost the kernel. A
+    /// step that emptied a table uses up 32 more steps, "or what is left".
+    fn pay(&self, cost: &mut u32, spent: u32, used_up: bool) {
+        *cost += 1;
+        if self.model.emptied().is_some_and(|entries| entries > 0) {
+            *cost += 32;
+            if used_up {
+                *cost = (*cost).min(spent);
+            }
+        }
+        if *cost > spent {
+            self.fail(&format!(
+                "{spent} steps cannot do this, which costs {cost} or more"
+            ));
+        }
+    }
+
     /// Lets the model take a step.
     fn step(&mut self, call: &Found) -> Step {
         let step = self.model.step(call);
@@ -434,9 +694,15 @@ impl Os {
             Step::Emptied => "emptied a slot",
             Step::Finished => "finished a container",
             Step::Reset { .. } => "reset",
+            Step::Waits => "waits for take_flush",
             Step::Done | Step::Failed(_) => return step,
         };
         self.count(format!("step of {call}: {did}"));
+        if self.model.emptied().is_some_and(|entries| entries > 0)
+            && matches!(step, Step::Emptied | Step::Finished)
+        {
+            self.count(format!("step of {call}: emptied a table"));
+        }
         step
     }
 
@@ -532,6 +798,41 @@ impl Os {
         self.kernel.oldest_dying()
     }
 
+    /// Returns an entry of a table, or `None` if it is empty.
+    pub fn entry(&self, table: u64, index: u64) -> Option<Entry> {
+        self.kernel.entry(table, index)
+    }
+
+    /// Returns the live Thread at an address.
+    pub fn thread(&self, address: u64) -> Thread {
+        self.kernel.thread(address)
+    }
+
+    /// Returns the Ready Threads with this priority, the next one first.
+    pub fn queue(&mut self, priority: u64) -> Vec<u64> {
+        self.kernel.queues().remove(&priority).unwrap_or_default()
+    }
+
+    /// Returns the Thread that runs.
+    pub fn current(&self) -> Option<u64> {
+        self.kernel.current()
+    }
+
+    /// Returns the top table of the Thread that runs.
+    pub fn top_table(&self) -> Option<u64> {
+        self.kernel.top_table()
+    }
+
+    /// Checks the invariants of the kernel.
+    pub fn check_all(&self) -> Result<(), String> {
+        self.kernel.check()
+    }
+
+    /// Returns the RAM of the core, or `None` if this runs on the model.
+    pub fn ram(&self) -> Option<&Ram> {
+        self.kernel.ram()
+    }
+
     /// Returns the whole state of the kernel.
     pub fn picture(&mut self) -> Picture {
         self.kernel.picture()
@@ -591,11 +892,18 @@ impl Os {
                 format!("\n  {slot:#x}: got {actual:?}, expected {held:?}")
             })
             .collect();
+        let tables: Vec<String> = expected
+            .tables
+            .iter()
+            .filter(|(table, entries)| self.seen.tables.get(table) != Some(entries))
+            .map(|(table, _)| format!("\n  table {table:#x}"))
+            .collect();
         panic!(
-            "{problem}\n\ncalls:\n{}\n\ngot:\n{}\n\nexpected:\n{expected}\n\nslots that differ:{}",
+            "{problem}\n\ncalls:\n{}\n\ngot:\n{}\n\nexpected:\n{expected}\n\nwhat differs:{}{}",
             self.log.join("\n"),
             self.seen,
             slots.concat(),
+            tables.concat(),
         )
     }
 }
@@ -626,6 +934,7 @@ pub const HUGE_START: u64 = 1 << 47;
 /// What the directed tests start with. The Untypeds are not added in address
 /// order, so that the tree has to sort them.
 const LAYOUT: Layout = Layout {
+    machine: &X86,
     blocks: 16,
     table: TABLE,
     table_bits: 13,
@@ -655,6 +964,67 @@ const LAYOUT: Layout = Layout {
             device: false,
         },
     ],
+    thread: None,
+    space: None,
+};
+
+/// The first program's Thread, in slot 2.
+pub const THREAD: u64 = 2;
+pub const THREAD_START: u64 = 0x4a_0800;
+
+/// Its AddressSpace, in slot 3.
+pub const SPACE: u64 = 3;
+
+/// The tables of that AddressSpace, from level 4 down to level 1.
+pub const BOOT_TABLES: [u64; 4] = [0x4b_0000, 0x4b_2000, 0x4b_4000, 0x4b_6000];
+
+/// A 128 KiB Untyped at 0x4c0000: enough for 16 tables.
+pub const ROOMY: u64 = 94;
+pub const ROOMY_START: u64 = 0x4c_0000;
+
+/// What the tests of threads and address spaces start with: as `LAYOUT`, but with
+/// a first program, more RAM, and a format of tables that no processor has.
+const SPACES: Layout = Layout {
+    machine: &ODD,
+    blocks: 64,
+    table: TABLE,
+    table_bits: 13,
+    untypeds: &[
+        BootUntyped {
+            slot: ROOMY,
+            start: ROOMY_START,
+            bits: 17,
+            device: false,
+        },
+        BootUntyped {
+            slot: SMALL,
+            start: SMALL_START,
+            bits: 13,
+            device: false,
+        },
+        BootUntyped {
+            slot: DEVICE,
+            start: DEVICE_START,
+            bits: 14,
+            device: true,
+        },
+        BootUntyped {
+            slot: LARGE,
+            start: LARGE_START,
+            bits: 15,
+            device: false,
+        },
+    ],
+    thread: Some((THREAD, THREAD_START)),
+    space: Some(BootSpace {
+        slot: SPACE,
+        tables: BOOT_TABLES,
+        pages: &[
+            // Code, which can be read and executed, and data.
+            (0x1000, 0x4b_8000, 2),
+            (0x2000, 0x4b_9000, 1),
+        ],
+    }),
 };
 
 /// Runs a directed test against the model, then against the core.
@@ -663,6 +1033,23 @@ const LAYOUT: Layout = Layout {
 /// the same way: the test states results by hand, and the model computes them. All
 /// are also watched loosely, because that is how Miri runs the tests.
 pub fn check(test: impl Fn(&mut Os)) {
+    check_in(&LAYOUT, test);
+}
+
+/// As [`check`], for a test that needs Threads or address spaces.
+pub fn check_spaces(test: impl Fn(&mut Os)) {
+    check_in(&SPACES, test);
+}
+
+/// Runs a test only on the core, and does not compare anything. This is for tests
+/// that break the RAM of the core on purpose.
+pub fn on_core(test: impl Fn(&mut Os)) {
+    if std::env::var_os(MODEL_ONLY).is_none() {
+        test(&mut Os::boot(&SPACES, Subject::Core, Watch::Loosely));
+    }
+}
+
+fn check_in(layout: &'static Layout, test: impl Fn(&mut Os)) {
     let model_only = std::env::var_os(MODEL_ONLY).is_some();
     let subjects: &[Subject] = match (cfg!(miri), model_only) {
         (true, false) => &[Subject::Core],
@@ -671,11 +1058,11 @@ pub fn check(test: impl Fn(&mut Os)) {
     };
     for subject in subjects {
         if !cfg!(miri) {
-            let mut os = Os::boot(&LAYOUT, *subject, Watch::Closely);
+            let mut os = Os::boot(layout, *subject, Watch::Closely);
             test(&mut os);
             os.compare_pages();
         }
-        test(&mut Os::boot(&LAYOUT, *subject, Watch::Loosely));
+        test(&mut Os::boot(layout, *subject, Watch::Loosely));
     }
 }
 
@@ -750,5 +1137,100 @@ impl Os {
     /// Reports whether the program's own slot `index` is empty.
     pub fn is_empty(&mut self, index: u64) -> bool {
         self.held(at(index)) == Held::Empty
+    }
+}
+
+/// The short calls of M3. Each number is a slot of the program's own table.
+impl Os {
+    pub fn map_page(
+        &mut self,
+        page: u64,
+        space: u64,
+        address: u64,
+        access: Rights,
+    ) -> Result<(), Error> {
+        self.act(&Deed::MapPage {
+            page: own(page),
+            space: own(space),
+            address,
+            access,
+        })
+    }
+
+    pub fn map_table(&mut self, table: u64, space: u64, address: u64) -> Result<(), Error> {
+        self.act(&Deed::MapTable {
+            table: own(table),
+            space: own(space),
+            address,
+        })
+    }
+
+    pub fn unmap(&mut self, slot: u64) -> Result<(), Error> {
+        self.act(&Deed::Unmap { slot: own(slot) })
+    }
+
+    pub fn attach(&mut self, thread: u64, index: u64, source: u64) -> Result<(), Error> {
+        self.act(&Deed::Attach {
+            thread: own(thread),
+            index,
+            source: own(source),
+        })
+    }
+
+    pub fn set_registers(
+        &mut self,
+        thread: u64,
+        entry: u64,
+        stack: u64,
+        argument: u64,
+    ) -> Result<(), Error> {
+        self.act(&Deed::SetRegisters {
+            thread: own(thread),
+            entry,
+            stack,
+            argument,
+        })
+    }
+
+    pub fn set_priority(&mut self, thread: u64, priority: u64) -> Result<(), Error> {
+        self.act(&Deed::SetPriority {
+            thread: own(thread),
+            priority,
+        })
+    }
+
+    pub fn boot_start(&mut self, thread: u64, priority: u64) -> Result<(), Error> {
+        self.act(&Deed::BootStart {
+            thread: own(thread),
+            priority,
+        })
+    }
+
+    pub fn start(&mut self, thread: u64) -> Result<(), Error> {
+        self.act(&Deed::Start {
+            thread: own(thread),
+        })
+    }
+
+    pub fn stop(&mut self, thread: u64) -> Result<(), Error> {
+        self.act(&Deed::Stop {
+            thread: own(thread),
+        })
+    }
+
+    pub fn yield_now(&mut self) {
+        assert_eq!(self.act(&Deed::Yield), Ok(()));
+    }
+
+    pub fn stop_current(&mut self) {
+        assert_eq!(self.act(&Deed::StopCurrent), Ok(()));
+    }
+
+    pub fn charge(&mut self, used: u64) {
+        assert_eq!(self.act(&Deed::Charge(used)), Ok(()));
+    }
+
+    pub fn save_registers(&mut self, registers: [u64; REGISTERS]) {
+        assert_eq!(self.act(&Deed::Save(registers)), Ok(()));
     }
 }
