@@ -211,7 +211,7 @@ Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start
 
 Here `capability` is the slot of a capability to send along, `target` the slot for one that arrives, and `reply` the slot of a Reply. Each of these can be 0 for none. `call` has a `target` too, for a capability that comes with the answer.
 
-As for every call, all slots are looked up first, `endpoint` before `capability` and `reply`. Only then come the checks of what they hold.
+As for every call, all slots are looked up first, in the order `endpoint`, `reply`, `capability`. Only then come the checks of what they hold.
 
 Checks of `send` and `call`, in order:
 

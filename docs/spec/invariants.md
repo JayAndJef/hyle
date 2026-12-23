@@ -20,7 +20,7 @@ These rules hold before and after every kernel operation, including an operation
 11. **Children are in address order.** Two neighbouring children of one parent either name the same object, which two Untypeds or two PageTables never do, or the first one's object ends at or before the start of the second one's.
 12. **A copy never gains power.** A child that names the same object as its parent has no right that the parent lacks. If the parent has a badge, the child has the same badge.
 13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished.
-14. **Dying objects are listed.** The kernel's list of dying objects holds exactly the containers, and the Endpoints and Notifications where a Thread waits, that no capability names and that are not finished, each once.
+14. **Dying objects are listed.** The kernel's list of dying objects holds exactly the containers, and the Endpoints and Notifications where a Thread waited when their last capability was deleted, that no capability names and that are not finished, each once.
 15. **An empty slot is all zero.** So is the header of a live container, and every live Endpoint, Notification and Reply apart from the fields that rules 17 and 18 describe.
 
 ## Threads and messages
