@@ -195,9 +195,20 @@ fn even_the_shortest_entry_costs_something() {
         super::make(os, crate::common::model::Kind::Notification, 1, 30);
         let mut entries = 0;
         let mut signalled = [false; 2];
+        for thread in [one, two] {
+            run(os, thread);
+            // `run` lets only others yield, so each has 10 units left.
+            os.charge(turn(os) - 10);
+            assert_eq!(os.ask(&wait(if thread == one { BELL } else { 30 })), None);
+        }
+        for thread in [one, two] {
+            let slot = if thread == one { BELL } else { 30 };
+            succeeds(os, third, signal(slot));
+        }
+        os.yield_now();
         while os.schedule() != Some(third) {
             entries += 1;
-            assert!(entries <= 2 * turn(os) + 2, "the third one never runs");
+            assert!(entries <= 2 * 10 + 2, "the third one never runs");
             let current = os.current().unwrap();
             let at = usize::from(current == two);
             let bells = [BELL, 30];

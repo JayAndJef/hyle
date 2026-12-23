@@ -39,6 +39,28 @@ fn a_server_can_answer_in_any_order() {
     });
 }
 
+/// The label of an answer means what the programs want, also if it is not 0: only for a
+/// fault does the kernel look at it.
+#[test]
+fn an_answer_can_have_any_label() {
+    check_messages(|os| {
+        let [server, client, _] = scene(os);
+        for label in [1, 0xfa17, u64::MAX] {
+            waits(os, client, call(ENDPOINT, 1));
+            succeeds(os, server, recv(ENDPOINT, REPLIES[0]));
+            let answer = Request {
+                label,
+                ..reply(REPLIES[0], 2)
+            };
+            succeeds(os, server, answer);
+            let mut expected = answered(2);
+            expected.label = label;
+            assert_eq!(message(os, client), expected);
+            assert_eq!(state(os, client), State::Ready);
+        }
+    });
+}
+
 /// "A Reply is connected to at most one Thread. `recv` refuses one that is still
 /// connected to a caller." Even if nobody would have to wait.
 #[test]

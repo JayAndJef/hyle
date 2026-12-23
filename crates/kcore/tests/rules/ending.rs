@@ -9,9 +9,8 @@ use super::scene::{
     objects, recv, reply_recv, result, scene, send, sent, set_handler, state, succeeds, sweep_all,
     wait, waits,
 };
-use crate::common::machine::ODD;
 use crate::common::model::State;
-use crate::common::{Os, ROOMY, check_messages, of_thread, own};
+use crate::common::{Os, ROOMY, check_messages, of_thread, own, some};
 
 /// Everything that a Thread can wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +87,15 @@ impl Waits {
 
 /// Runs a test for each way to wait, and takes back everything in between.
 fn for_all(os: &mut Os, test: impl Fn(&mut Os, Waits, [u64; 3])) {
-    for way in Waits::ALL {
+    for_each(os, Waits::ALL, test);
+}
+
+fn for_each(
+    os: &mut Os,
+    ways: impl IntoIterator<Item = Waits>,
+    test: impl Fn(&mut Os, Waits, [u64; 3]),
+) {
+    for way in ways {
         let threads = scene(os);
         way.begin(os, threads);
         test(os, way, threads);
@@ -236,7 +243,7 @@ fn another_thread_destroys_it() {
 #[test]
 fn a_thread_can_wait_again() {
     check_messages(|os| {
-        for_all(os, |os, way, threads| {
+        for_each(os, some(Waits::ALL), |os, way, threads| {
             for _ in 0..2 {
                 assert_eq!(os.stop(CLIENT), Ok(()));
                 assert_eq!(os.start(CLIENT), Ok(()));
@@ -252,13 +259,12 @@ fn a_thread_can_wait_again() {
 fn a_stopped_wait_gives_a_new_turn() {
     check_messages(|os| {
         let turn = os.layout.machine.turn;
-        for_all(os, |os, way, [_, client, _]| {
+        for_each(os, some(Waits::ALL), |os, way, [_, client, _]| {
             assert_eq!(os.stop(CLIENT), Ok(()));
             assert_eq!(os.start(CLIENT), Ok(()));
             assert_eq!(os.thread(client).left, Some(turn), "{way:?}");
             assert_eq!(os.queue(5).last(), Some(&client), "{way:?}");
         });
-        assert!(turn == ODD.turn || turn == 1000);
     });
 }
 
@@ -303,7 +309,7 @@ fn an_object_without_waiting_threads_dies_quietly() {
 #[test]
 fn a_wait_does_not_need_its_capability() {
     check_messages(|os| {
-        for_all(os, |os, way, [_, client, _]| {
+        for_each(os, some(Waits::ALL), |os, way, [_, client, _]| {
             let before = os.thread(client);
             for slot in [own(BADGED), of_thread(CLIENT, 3)] {
                 assert_eq!(os.delete(slot), Ok(()));

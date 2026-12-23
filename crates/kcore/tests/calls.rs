@@ -22,7 +22,7 @@ use kcore::addr::{PhysAddr, SizeBits};
 use kcore::calls::{Outcome, call, handle};
 use kcore::cap::{Cap, Rights};
 use kcore::invariants::check_all;
-use kcore::machine::{Machine, REGISTERS};
+use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 use kcore::ops::{BootObject, Budget, Core, Progress};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
@@ -1714,6 +1714,91 @@ fn each_thread_uses_its_own_names() {
     ] {
         assert_eq!(os.core.find_for(client, name(raw)), Err(error));
         assert!(os.core.find(name(5)).is_ok());
+    }
+}
+
+/// The signatures in the design: the operations take slots that were looked up, and
+/// read the rest from the registers of the current Thread.
+#[test]
+fn the_operations_read_the_message_from_the_registers() {
+    let mut os = Os::boot();
+    let client = make_client(&mut os);
+    let slot = |os: &Os, index| os.core.slot(os.table, index).unwrap();
+    let [endpoint, reply, badged, bell] = [10, 11, 12, 13].map(|index| slot(&os, index));
+    let parts = Parts {
+        label: 3,
+        words: [4, 5, 6, 7],
+        capability: 13,
+        target: 25,
+        reply: 11,
+    };
+    let format = os.machine.registers;
+    let words = |os: &Os, thread| format.words.map(|place| register(os, thread, place));
+
+    prepare_message(&mut os, RECV, 10, parts);
+    assert_eq!(os.core.recv(endpoint, Some(reply)), Ok(()));
+    assert_eq!(os.core.current(), None);
+    assert_eq!(leave(&mut os), Some(client));
+    prepare_message(&mut os, CALL, 12, parts);
+    assert_eq!(os.core.call(badged, Some(bell)), Ok(()));
+    assert_eq!(os.core.current(), None);
+    assert_eq!(register(&os, FIRST, format.badge), 42);
+    assert_eq!(words(&os, FIRST), [4, 5, 6, 7]);
+    assert!(matches!(os.cap(25), Cap::Notification { .. }));
+    os.check();
+
+    assert_eq!(leave(&mut os), Some(FIRST));
+    let answers = Parts {
+        capability: 0,
+        words: [8, 9, 0, 0],
+        ..parts
+    };
+    prepare_message(&mut os, REPLY, 11, answers);
+    assert_eq!(os.core.reply(reply, None), Ok(()));
+    assert_eq!(words(&os, client), [8, 9, 0, 0]);
+    assert_eq!(os.core.reply(reply, None), Err(abi::Error::NoCaller));
+    assert_eq!(os.core.reply_recv(endpoint, reply, None), Ok(()));
+    assert_eq!(os.core.current(), None);
+    os.check();
+
+    assert_eq!(leave(&mut os), Some(client));
+    prepare_message(&mut os, SEND, 10, answers);
+    assert_eq!(os.core.send(endpoint, None), Ok(()));
+    assert_eq!(os.core.current(), Some(PhysAddr::new(client)));
+    assert_eq!(os.core.signal(bell), Ok(()));
+    assert_eq!(os.core.wait(bell), Ok(()));
+    assert_eq!(register(&os, client, format.badge), 1);
+    assert_eq!(os.core.wait(bell), Ok(()));
+    assert_eq!(os.core.current(), None);
+    os.check();
+}
+
+/// The design: "`assert_valid` checks them too", which means the positions of the parts
+/// of a message.
+#[test]
+fn a_position_past_the_registers_stops_the_kernel_at_boot() {
+    let changes: [fn(&mut RegisterFormat); 10] = [
+        |format| format.badge = REGISTERS,
+        |format| format.label = REGISTERS,
+        |format| format.words[0] = REGISTERS,
+        |format| format.words[1] = REGISTERS,
+        |format| format.words[2] = usize::MAX,
+        |format| format.words[3] = REGISTERS,
+        |format| format.capability = REGISTERS,
+        |format| format.target = REGISTERS,
+        |format| format.reply = REGISTERS,
+        |format| format.arrived = REGISTERS,
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        let mut machine = ODD;
+        change(&mut machine.registers);
+        let result = std::panic::catch_unwind(|| {
+            let (ram, window) = Ram::new(1, RAM);
+            let core = Core::new(window, PhysAddr::new(RAM), machine);
+            drop(core);
+            drop(ram);
+        });
+        assert!(result.is_err(), "position {number} is not checked");
     }
 }
 
