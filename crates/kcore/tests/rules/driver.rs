@@ -133,8 +133,8 @@ pub(super) fn connection(os: &mut Os, number: u64) -> Option<Capability> {
     os.held(connection_slot(number)).cap()
 }
 
-/// Takes the bits that are set in the Notification in the program's own slot, without
-/// a call: only tests that watch what comes next use this.
+/// Returns the bits that are set in the Notification in the program's own slot. They stay
+/// set, because this is no call.
 pub(super) fn bits_in(os: &mut Os, slot: u64) -> u64 {
     let bell = object_in(os, slot);
     os.bits(bell)

@@ -365,8 +365,11 @@ fn acknowledge_and_message_of_check_in_order() {
 
 /// "`message_of(interrupts, number)` returns the address and the value that a device must
 /// write to send this interrupt as a message": "the address in `rdi` and the value in
-/// `rsi`". It needs no connection. The registers are those of x86-64, because only for
-/// them the text says where the two numbers go.
+/// `rsi`". It needs no connection.
+///
+/// AMBIGUOUS: `RegisterFormat` has two names for `rdi` and for `rsi`: the first two
+/// arguments, or the badge and the label. On x86-64 they are the same, so this test uses
+/// only that format.
 #[test]
 fn message_of_says_what_a_device_must_write() {
     check_devices_x86(|os| {
