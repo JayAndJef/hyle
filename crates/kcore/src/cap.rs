@@ -4,7 +4,7 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
-use crate::slot::SlotAddr;
+use crate::slot::{SlotAddr, decode_link, encode_link};
 
 /// What the holder of a capability may do with the object. The meaning depends
 /// on the kind of object.
@@ -134,6 +134,25 @@ pub enum Container {
     Thread,
 }
 
+impl Container {
+    /// Returns the size of the whole object.
+    pub(crate) const fn size(self) -> SizeBits {
+        match self {
+            Self::CapTable(size) => size,
+            Self::Thread => SizeBits::THREAD,
+        }
+    }
+
+    /// Returns the index of the last slot. The first one has index 1.
+    pub(crate) const fn last_slot(self) -> u64 {
+        match self {
+            // One place is taken by the header.
+            Self::CapTable(size) => (size.bytes() / SlotAddr::SIZE).saturating_sub(1),
+            Self::Thread => 3,
+        }
+    }
+}
+
 /// What a slot holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cap {
@@ -214,4 +233,450 @@ pub enum Cap {
         /// Whether it is device memory instead of ordinary RAM.
         device: bool,
     },
+}
+
+/// A capability as a slot stores it: one byte or one 64-bit word per field. A
+/// field that a kind does not use is 0.
+///
+/// | Kind | `first` | `second` | `third` |
+/// |---|---|---|---|
+/// | Dying | `older` | `position` | `newer` |
+/// | Untyped | `start` | `used` | 0 |
+/// | Endpoint, Notification | `object` | `badge` | 0 |
+/// | Other objects | `object` | 0 | 0 |
+/// | Empty, Root | 0 | 0 | 0 |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fields {
+    /// Which variant of [`Cap`] this is.
+    pub kind: u8,
+    /// The power of two that is the size of an Untyped or a CapTable, or of a
+    /// CapTable that is dying.
+    pub size: u8,
+    /// The right `read`: 0 or 1.
+    pub read: u8,
+    /// The right `write`: 0 or 1.
+    pub write: u8,
+    /// The right `extra`: 0 or 1.
+    pub extra: u8,
+    /// Whether this is device memory: 0 or 1.
+    pub device: u8,
+    /// For a dying container: 1 for a CapTable, 2 for a Thread.
+    pub container: u8,
+    /// See the table above.
+    pub first: u64,
+    /// See the table above.
+    pub second: u64,
+    /// See the table above.
+    pub third: u64,
+}
+
+impl Fields {
+    /// An empty slot.
+    const ZERO: Self = Self {
+        kind: 0,
+        size: 0,
+        read: 0,
+        write: 0,
+        extra: 0,
+        device: 0,
+        container: 0,
+        first: 0,
+        second: 0,
+        third: 0,
+    };
+
+    /// Starts the fields of a capability of kind `kind` for the object at
+    /// `object`.
+    const fn object(kind: u8, object: PhysAddr) -> Self {
+        Self {
+            kind,
+            first: object.raw(),
+            ..Self::ZERO
+        }
+    }
+
+    /// Adds rights to the fields.
+    fn with_rights(self, rights: Rights) -> Self {
+        Self {
+            read: u8::from(rights.read),
+            write: u8::from(rights.write),
+            extra: u8::from(rights.extra),
+            ..self
+        }
+    }
+
+    /// Reads the rights back.
+    const fn rights(self) -> Rights {
+        Rights {
+            read: self.read == 1,
+            write: self.write == 1,
+            extra: self.extra == 1,
+        }
+    }
+}
+
+impl Cap {
+    /// Returns the first capability for a new object at `start`: with every right
+    /// and without a badge. `device` says which kind of memory it is made from.
+    pub(crate) const fn for_new_object(kind: ObjectType, start: PhysAddr, device: bool) -> Self {
+        let object = start;
+        match kind {
+            ObjectType::Untyped(size) => Self::Untyped {
+                start,
+                size,
+                used: 0,
+                device,
+            },
+            ObjectType::CapTable(size) => Self::CapTable { object, size },
+            ObjectType::Thread => Self::Thread { object },
+            ObjectType::Endpoint => Self::Endpoint {
+                object,
+                rights: Rights::ALL,
+                badge: 0,
+            },
+            ObjectType::Notification => Self::Notification {
+                object,
+                rights: Rights::ALL,
+                badge: 0,
+            },
+            ObjectType::Reply => Self::Reply { object },
+            ObjectType::PageTable => Self::PageTable { object },
+            ObjectType::Page => Self::Page {
+                object,
+                rights: Rights::ALL,
+                device,
+            },
+        }
+    }
+
+    /// Returns where the object starts and how large it is, or `None` if this is
+    /// not a capability for an object.
+    pub(crate) const fn object(self) -> Option<(PhysAddr, SizeBits)> {
+        match self {
+            Self::Empty | Self::Root | Self::Dying { .. } => None,
+            Self::Untyped { start, size, .. } => Some((start, size)),
+            Self::CapTable { object, size } => Some((object, size)),
+            Self::Thread { object } => Some((object, SizeBits::THREAD)),
+            Self::Endpoint { object, .. }
+            | Self::Notification { object, .. }
+            | Self::Reply { object } => Some((object, SizeBits::SMALL_OBJECT)),
+            Self::PageTable { object } | Self::Page { object, .. } => {
+                Some((object, SizeBits::PAGE))
+            }
+        }
+    }
+
+    /// Returns the address and the shape of the container that a live capability
+    /// names, or `None` if it names something without slots.
+    pub(crate) const fn container(self) -> Option<(PhysAddr, Container)> {
+        match self {
+            Self::CapTable { object, size } => Some((object, Container::CapTable(size))),
+            Self::Thread { object } => Some((object, Container::Thread)),
+            _ => None,
+        }
+    }
+
+    /// Reports whether two capabilities name the same object: their kind and
+    /// their address are equal. Two Untypeds never do.
+    pub(crate) fn same_object(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::CapTable { object: a, .. }, Self::CapTable { object: b, .. })
+            | (Self::Thread { object: a }, Self::Thread { object: b })
+            | (Self::Endpoint { object: a, .. }, Self::Endpoint { object: b, .. })
+            | (Self::Notification { object: a, .. }, Self::Notification { object: b, .. })
+            | (Self::Reply { object: a }, Self::Reply { object: b })
+            | (Self::PageTable { object: a }, Self::PageTable { object: b })
+            | (Self::Page { object: a, .. }, Self::Page { object: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Returns this capability with only those rights that are also in `rights`.
+    /// Kinds without rights stay as they are.
+    pub(crate) const fn with_at_most(self, rights: Rights) -> Self {
+        let most = rights;
+        match self {
+            Self::Endpoint {
+                object,
+                rights,
+                badge,
+            } => Self::Endpoint {
+                object,
+                rights: rights.intersect(most),
+                badge,
+            },
+            Self::Notification {
+                object,
+                rights,
+                badge,
+            } => Self::Notification {
+                object,
+                rights: rights.intersect(most),
+                badge,
+            },
+            Self::Page {
+                object,
+                rights,
+                device,
+            } => Self::Page {
+                object,
+                rights: rights.intersect(most),
+                device,
+            },
+            other => other,
+        }
+    }
+
+    /// Returns this capability with a badge, or `InvalidBadge` if it already has
+    /// one or cannot have one.
+    pub(crate) const fn with_badge(self, badge: u64) -> Result<Self, Error> {
+        match self {
+            Self::Endpoint {
+                object,
+                rights,
+                badge: 0,
+            } => Ok(Self::Endpoint {
+                object,
+                rights,
+                badge,
+            }),
+            Self::Notification {
+                object,
+                rights,
+                badge: 0,
+            } => Ok(Self::Notification {
+                object,
+                rights,
+                badge,
+            }),
+            _ => Err(Error::InvalidBadge),
+        }
+    }
+
+    /// Returns the fields that a slot stores for this capability.
+    pub(crate) fn encode(self) -> Fields {
+        match self {
+            Self::Empty => Fields::ZERO,
+            Self::Root => Fields {
+                kind: 1,
+                ..Fields::ZERO
+            },
+            Self::Dying {
+                container,
+                position,
+                older,
+                newer,
+            } => {
+                let (container, size) = match container {
+                    Container::CapTable(size) => (1, size.bits()),
+                    Container::Thread => (2, 0),
+                };
+                Fields {
+                    kind: 2,
+                    size,
+                    container,
+                    first: encode_link(older),
+                    second: position,
+                    third: encode_link(newer),
+                    ..Fields::ZERO
+                }
+            }
+            Self::Untyped {
+                start,
+                size,
+                used,
+                device,
+            } => Fields {
+                size: size.bits(),
+                device: u8::from(device),
+                second: used,
+                ..Fields::object(3, start)
+            },
+            Self::CapTable { object, size } => Fields {
+                size: size.bits(),
+                ..Fields::object(4, object)
+            },
+            Self::Thread { object } => Fields::object(5, object),
+            Self::Endpoint {
+                object,
+                rights,
+                badge,
+            } => Fields {
+                second: badge,
+                ..Fields::object(6, object).with_rights(rights)
+            },
+            Self::Notification {
+                object,
+                rights,
+                badge,
+            } => Fields {
+                second: badge,
+                ..Fields::object(7, object).with_rights(rights)
+            },
+            Self::Reply { object } => Fields::object(8, object),
+            Self::PageTable { object } => Fields::object(9, object),
+            Self::Page {
+                object,
+                rights,
+                device,
+            } => Fields {
+                device: u8::from(device),
+                ..Fields::object(10, object).with_rights(rights)
+            },
+        }
+    }
+
+    /// Undoes [`Cap::encode`]. Stops the kernel if no capability is stored this
+    /// way.
+    pub(crate) fn decode(fields: Fields) -> Self {
+        let object = PhysAddr::new(fields.first);
+        // Any fallback here differs from what was stored, so the check at the end
+        // finds it.
+        let size = SizeBits::new(fields.size).unwrap_or(SizeBits::MAX);
+        let cap = match fields.kind {
+            1 => Self::Root,
+            2 => Self::Dying {
+                container: if fields.container == 1 {
+                    Container::CapTable(size)
+                } else {
+                    Container::Thread
+                },
+                position: fields.second,
+                older: decode_link(fields.first),
+                newer: decode_link(fields.third),
+            },
+            3 => Self::Untyped {
+                start: object,
+                size,
+                used: fields.second,
+                device: fields.device == 1,
+            },
+            4 => Self::CapTable { object, size },
+            5 => Self::Thread { object },
+            6 => Self::Endpoint {
+                object,
+                rights: fields.rights(),
+                badge: fields.second,
+            },
+            7 => Self::Notification {
+                object,
+                rights: fields.rights(),
+                badge: fields.second,
+            },
+            8 => Self::Reply { object },
+            9 => Self::PageTable { object },
+            10 => Self::Page {
+                object,
+                rights: fields.rights(),
+                device: fields.device == 1,
+            },
+            _ => Self::Empty,
+        };
+        // This one comparison finds every unknown kind, impossible size, byte
+        // that is neither 0 nor 1, and unused field that is not 0.
+        assert!(
+            cap.encode() == fields,
+            "not a valid capability in a slot: {fields:?}"
+        );
+        cap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OBJECT: PhysAddr = PhysAddr::new(0x4000);
+    const SOME: Rights = Rights {
+        read: true,
+        write: false,
+        extra: true,
+    };
+
+    #[test]
+    fn every_kind_survives_storing() {
+        let size = SizeBits::new(9).unwrap();
+        let slot = Some(SlotAddr::new(OBJECT));
+        let object = OBJECT;
+        let caps = [
+            Cap::Empty,
+            Cap::Root,
+            Cap::Dying {
+                container: Container::CapTable(size),
+                position: 5,
+                older: slot,
+                newer: None,
+            },
+            Cap::Dying {
+                container: Container::Thread,
+                position: 1,
+                older: None,
+                newer: slot,
+            },
+            Cap::Untyped {
+                start: OBJECT,
+                size,
+                used: 128,
+                device: true,
+            },
+            Cap::CapTable { object, size },
+            Cap::Thread { object },
+            Cap::Endpoint {
+                object,
+                rights: SOME,
+                badge: u64::MAX,
+            },
+            Cap::Notification {
+                object,
+                rights: Rights::NONE,
+                badge: 1,
+            },
+            Cap::Reply { object },
+            Cap::PageTable { object },
+            Cap::Page {
+                object,
+                rights: SOME,
+                device: true,
+            },
+        ];
+        for cap in caps {
+            assert_eq!(Cap::decode(cap.encode()), cap);
+        }
+        assert_eq!(Cap::Empty.encode(), Fields::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a valid capability")]
+    fn an_unused_field_must_be_zero() {
+        Cap::decode(Fields {
+            second: 1,
+            ..Cap::Reply { object: OBJECT }.encode()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "not a valid capability")]
+    fn a_flag_is_0_or_1() {
+        Cap::decode(Fields {
+            read: 2,
+            ..Cap::for_new_object(ObjectType::Page, OBJECT, false).encode()
+        });
+    }
+
+    #[test]
+    fn the_same_address_is_not_enough_for_the_same_object() {
+        let page = Cap::for_new_object(ObjectType::Page, OBJECT, false);
+        let untyped = Cap::for_new_object(ObjectType::Untyped(SizeBits::PAGE), OBJECT, false);
+        assert!(page.same_object(page));
+        assert!(!page.same_object(untyped));
+        assert!(!untyped.same_object(untyped));
+    }
+
+    #[test]
+    fn containers_count_their_header() {
+        let least = SizeBits::new(ObjectType::MIN_CAP_TABLE_BITS).unwrap();
+        assert_eq!(Container::CapTable(least).last_slot(), 1);
+        assert_eq!(Container::CapTable(SizeBits::PAGE).last_slot(), 63);
+        assert_eq!(Container::Thread.last_slot(), 3);
+    }
 }
