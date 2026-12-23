@@ -10,6 +10,8 @@ mod boot_tables;
 mod breaking;
 mod copy;
 mod dying;
+mod dying_endpoints;
+mod ending;
 mod faults;
 mod finding;
 mod flushing;
@@ -28,6 +30,7 @@ mod signals;
 mod start;
 mod threads;
 mod turns;
+mod waking;
 
 use abi::Error;
 use kcore::cap::Rights;
