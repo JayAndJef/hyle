@@ -59,7 +59,9 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
     let threads = check_threads(core)?;
     check_queues(core, threads.ready)?;
     check_waiting(core, threads)?;
-    check_tables(core)
+    check_tables(core)?;
+    check_device_memory(core)?;
+    check_connections(core)
 }
 
 /// Fails with `rule` at `slot` if `holds` is false.
@@ -93,10 +95,10 @@ impl Extent {
 }
 
 /// Returns what a capability or a dying header covers, or `None` for an empty
-/// slot and the root.
+/// slot, the root, and a range of interrupts or ports.
 const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
     let (start, size, device) = match cap {
-        Cap::Empty | Cap::Root => return None,
+        Cap::Empty | Cap::Root | Cap::Interrupts { .. } | Cap::Ports { .. } => return None,
         // The header is where the object itself starts.
         Cap::Dying { container, .. } => (slot.address(), container_size(container), None),
         Cap::Untyped {
@@ -120,6 +122,11 @@ const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
         size,
         device,
     })
+}
+
+/// Reports whether a capability is for interrupts or ports, which are no objects.
+const fn is_range(cap: Cap) -> bool {
+    matches!(cap, Cap::Interrupts { .. } | Cap::Ports { .. })
 }
 
 /// Returns the size of a container in bytes.
@@ -352,6 +359,15 @@ fn check_links(core: &Core, at: Position) -> Result<(), Violation> {
 /// Checks what can be said about one capability alone (rules 3, 9 and 13).
 fn check_object(core: &Core, slot: SlotAddr) -> Result<(), Violation> {
     let cap = core.cap(slot);
+    match cap {
+        Cap::Interrupts { first, count } => {
+            return ensure(is_range_within(first, count, 0, 176), 13, slot);
+        }
+        Cap::Ports { first, count } => {
+            return ensure(is_range_within(first, count, 0, 65_536), 13, slot);
+        }
+        _ => {}
+    }
     // The tree has one root and no empty slots.
     let Some(object) = extent(cap, slot) else {
         return ensure(false, 9, slot);
@@ -386,11 +402,49 @@ fn check_object(core: &Core, slot: SlotAddr) -> Result<(), Violation> {
     }
 }
 
-/// Checks a slot against its parent (rules 4, 7, 10, 12 and 13).
+/// Reports whether a range has at least one number, and all its numbers are in the
+/// one that starts at `outer` and has `outer_count` numbers.
+fn is_range_within(first: u64, count: u64, outer: u64, outer_count: u64) -> bool {
+    let (Some(end), Some(outer_end)) = (first.checked_add(count), outer.checked_add(outer_count))
+    else {
+        return false;
+    };
+    count > 0 && first >= outer && end <= outer_end
+}
+
+/// Checks a range of interrupts or ports against its parent (rules 10 and 11).
+fn check_range_below_parent(cap: Cap, parent: Cap, slot: SlotAddr) -> Result<(), Violation> {
+    match (parent, cap) {
+        // `check_neighbours` checks that it comes after all objects.
+        (Cap::Root, _) => Ok(()),
+        // Nothing makes a range from RAM. It would also stand between objects.
+        (Cap::Untyped { .. }, _) => ensure(false, 11, slot),
+        (
+            Cap::Interrupts {
+                first: outer,
+                count: outer_count,
+            },
+            Cap::Interrupts { first, count },
+        )
+        | (
+            Cap::Ports {
+                first: outer,
+                count: outer_count,
+            },
+            Cap::Ports { first, count },
+        ) => ensure(is_range_within(first, count, outer, outer_count), 10, slot),
+        _ => ensure(false, 10, slot),
+    }
+}
+
+/// Checks a slot against its parent (rules 4, 7, 10, 11, 12 and 13).
 fn check_below_parent(core: &Core, at: Position) -> Result<(), Violation> {
     let slot = at.slot;
     let child_cap = core.cap(slot);
     let parent_cap = core.cap(at.parent);
+    if is_range(child_cap) {
+        return check_range_below_parent(child_cap, parent_cap, slot);
+    }
     let Some(child) = extent(child_cap, slot) else {
         return ensure(false, 9, slot);
     };
@@ -423,6 +477,11 @@ fn check_below_parent(core: &Core, at: Position) -> Result<(), Violation> {
 fn check_neighbours(core: &Core, previous: SlotAddr, slot: SlotAddr) -> Result<(), Violation> {
     let before_cap = core.cap(previous);
     let after_cap = core.cap(slot);
+    if is_range(after_cap) {
+        // Ranges have no order, and come after all objects.
+        return Ok(());
+    }
+    ensure(!is_range(before_cap), 11, slot)?;
     if same_object(before_cap, after_cap) {
         return check_same_object(core, previous, slot);
     }
@@ -472,7 +531,17 @@ const fn power(cap: Cap) -> (Rights, u64) {
             (rights, badge)
         }
         Cap::Page { rights, .. } => (rights, 0),
-        _ => (Rights::NONE, 0),
+        Cap::Empty
+        | Cap::Root
+        | Cap::Dying { .. }
+        | Cap::Untyped { .. }
+        | Cap::CapTable { .. }
+        | Cap::Thread { .. }
+        | Cap::Reply { .. }
+        | Cap::PageTable { .. }
+        | Cap::AddressSpace { .. }
+        | Cap::Interrupts { .. }
+        | Cap::Ports { .. } => (Rights::NONE, 0),
     }
 }
 
@@ -966,8 +1035,13 @@ fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
     let cap = core.cap(slot);
     ensure(cap.mapped() == Some(entry), 6, place)?;
     match cap {
-        Cap::Page { object, rights, .. } => {
-            ensure(maps_page(core, value, object, rights), 6, place)?;
+        Cap::Page {
+            object,
+            rights,
+            device,
+            ..
+        } => {
+            ensure(maps_page(core, value, object, rights, device), 6, place)?;
             Ok(Target::Page)
         }
         Cap::PageTable { object, .. } => {
@@ -982,9 +1056,9 @@ fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
     }
 }
 
-/// Reports whether an entry maps the Page at `page` and allows no more than
-/// `rights`.
-fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights) -> bool {
+/// Reports whether an entry maps the Page at `page` in the way for its kind of
+/// memory, and allows no more than `rights`.
+fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights, device: bool) -> bool {
     let format = &core.machine().tables;
     let mut found = false;
     for (write, extra) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -993,7 +1067,7 @@ fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights) -> bool {
         let is_allowed = (rights.read || !access.read)
             && (rights.write || !access.write)
             && (rights.extra || !access.extra);
-        found |= is_allowed && format.same_entry(value, format.page_entry(page, access));
+        found |= is_allowed && format.same_entry(value, format.page_entry(page, access, device));
     }
     found
 }
@@ -1138,6 +1212,59 @@ fn check_mapping(core: &Core, slot: SlotAddr, entry: PhysAddr) -> Result<(), Vio
     Ok(())
 }
 
+/// Checks that no device memory overlaps RAM that the kernel can reach (rule 24).
+fn check_device_memory(core: &Core) -> Result<(), Violation> {
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        if let Some(object) = extent(core.cap(at.slot), at.slot)
+            && object.device == Some(true)
+        {
+            let mut index = 0;
+            while let Some((ram, ram_len)) = core.mem().block_range(index) {
+                let ram_end = ram.raw().saturating_add(ram_len);
+                let is_apart = object.end() <= ram.raw() || ram_end <= object.start;
+                ensure(is_apart, 24, at.slot)?;
+                index = index.saturating_add(1);
+            }
+        }
+        place = next_position(core, at)?;
+    }
+    Ok(())
+}
+
+/// Checks the kernel's table for the connections of interrupts, if boot has made
+/// one (rule 25).
+fn check_connections(core: &Core) -> Result<(), Violation> {
+    let Some(table) = core.devices().table() else {
+        return Ok(());
+    };
+    let own = SlotAddr::in_container(table, 1);
+    let expected = Cap::CapTable {
+        object: table,
+        size: SizeBits::CONNECTIONS,
+    };
+    let is_whole = in_ram(core, table.raw(), SizeBits::CONNECTIONS.bytes());
+    ensure(is_whole && core.cap(own) == expected, 25, own)?;
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let names_table = same_object(core.cap(at.slot), expected);
+        ensure(!names_table || at.slot == own, 25, at.slot)?;
+        place = next_position(core, at)?;
+    }
+    let mut index = 2;
+    while index <= slot_count(Container::CapTable(SizeBits::CONNECTIONS)) {
+        let slot = SlotAddr::in_container(table, index);
+        let can_signal = match core.cap(slot) {
+            Cap::Empty => true,
+            Cap::Notification { rights, .. } => rights.write,
+            _ => false,
+        };
+        ensure(can_signal, 25, slot)?;
+        index = index.saturating_add(1);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     //! Each test breaks one rule on purpose, because a checker that never
@@ -1150,7 +1277,7 @@ mod tests {
     use crate::mem::testing::{with_blocks, with_window};
     use crate::ops::{Budget, Count, Progress};
     use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
-    use crate::testing::{BOOT_TABLES, MACHINE, Program, RAM, with_program};
+    use crate::testing::{BOOT_TABLES, INTERRUPTS, MACHINE, PORTS, Program, RAM, with_program};
 
     const START: u64 = 0x10_0000;
 
@@ -1709,7 +1836,7 @@ mod tests {
             let entry = mapped(&program, 15);
             let format = MACHINE.tables;
             let (page, other) = (program.object(15), program.object(16));
-            let entry_for = |page| format.page_entry(page, Rights::ALL);
+            let entry_for = |page| format.page_entry(page, Rights::ALL, false);
             // Another Page, a wrong format, and nothing.
             breaks(&mut program, entry, entry_for(other), 6);
             breaks(&mut program, entry, page.raw() | 1, 6);
@@ -2126,7 +2253,9 @@ mod tests {
             // This table is mapped nowhere, so only its capability leads to it.
             program.retype(ObjectType::PageTable, 1, 20);
             let entry = program.object(20).plus(8 * 5);
-            let value = MACHINE.tables.page_entry(program.object(16), Rights::ALL);
+            let value = MACHINE
+                .tables
+                .page_entry(program.object(16), Rights::ALL, false);
             program.core.mem_mut().write_word(entry, value);
             breaks_anyway(&mut program, entry.plus(LINKS), MADE_AT_BOOT, 6);
         });
@@ -2156,7 +2285,7 @@ mod tests {
             program.retype(ObjectType::PageTable, 1, 20);
             let format = MACHINE.tables;
             let (page, table) = (program.slot(16), program.slot(20));
-            let page_entry = format.page_entry(program.object(16), Rights::ALL);
+            let page_entry = format.page_entry(program.object(16), Rights::ALL, false);
             let table_entry = format.table_entry(program.object(20));
             // An empty entry in each table: the top one, one of level 2, and one
             // of level 1.
@@ -2233,7 +2362,7 @@ mod tests {
                 PhysAddr::new(RAM + 0x3_0000),
                 program.object(1),
             ] {
-                let value = format.page_entry(object, Rights::ALL);
+                let value = format.page_entry(object, Rights::ALL, false);
                 breaks(&mut program, one.plus(8), value, 21);
             }
             // A table with a capability, one that is not aligned, and one outside
@@ -2246,6 +2375,237 @@ mod tests {
             ] {
                 breaks(&mut program, three, format.table_entry(table), 21);
             }
+        });
+    }
+
+    /// A program with all interrupts and ports. Slots 10 to 12 hold interrupts 8 to
+    /// 17, 10 to 11 and a copy of the latter, and slot 13 the ports 0x60 to 0x64.
+    /// Interrupt 1 is connected with the Notification in slot 14.
+    fn with_ranges(test: impl FnOnce(Program)) {
+        with_program(|mut program| {
+            program.add_devices();
+            for (source, target, first, count) in [
+                (INTERRUPTS, 10, 8, 10),
+                (10, 11, 10, 2),
+                (11, 12, 10, 2),
+                (PORTS, 13, 0x60, 5),
+            ] {
+                let (source, target) = (program.slot(source), program.slot(target));
+                program.core.narrow(source, target, first, count).unwrap();
+            }
+            program.retype(ObjectType::Notification, 1, 14);
+            let (interrupts, notification) = (program.slot(INTERRUPTS), program.slot(14));
+            let bound = program.core.bind(interrupts, 1, Some(notification));
+            assert!(bound.is_ok());
+            assert_eq!(program.broken_rule(), None);
+            test(program);
+        });
+    }
+
+    /// Replaces a capability, checks that this breaks `rule`, and undoes it.
+    fn breaks_with(program: &mut Program, slot: SlotAddr, cap: Cap, rule: u8) {
+        let old = program.core.cap(slot);
+        store_cap(program.core.mem_mut(), slot, cap);
+        assert_eq!(program.broken_rule(), Some(rule), "{cap:?} in {slot:?}");
+        store_cap(program.core.mem_mut(), slot, old);
+        assert_eq!(program.broken_rule(), None);
+    }
+
+    /// Puts a capability into an empty slot, as a child of `parent` after `after`.
+    /// Checks that this breaks `rule`, and undoes it.
+    fn breaks_as_child(
+        program: &mut Program,
+        cap: Cap,
+        parent: SlotAddr,
+        after: Option<SlotAddr>,
+        rule: u8,
+    ) {
+        let slot = program.slot(50);
+        let mem = program.core.mem_mut();
+        store_cap(mem, slot, cap);
+        crate::tree::insert(mem, parent, after, slot);
+        assert_eq!(
+            program.broken_rule(),
+            Some(rule),
+            "{cap:?} below {parent:?}"
+        );
+        let mem = program.core.mem_mut();
+        crate::tree::remove(mem, slot);
+        clear_slot(mem, slot);
+        assert_eq!(program.broken_rule(), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_10_a_range_leaves_the_one_above() {
+        with_ranges(|mut program| {
+            let [below, ports] = [11, 13].map(|index| program.slot(index));
+            for (first, count) in [(7, 2), (17, 2), (8, 11), (18, 1), (0, 176)] {
+                let cap = Cap::Interrupts { first, count };
+                breaks_with(&mut program, below, cap, 10);
+            }
+            let other_kind = Cap::Ports {
+                first: 10,
+                count: 2,
+            };
+            breaks_with(&mut program, below, other_kind, 10);
+            let other_kind = Cap::Interrupts {
+                first: 0x60,
+                count: 5,
+            };
+            breaks_with(&mut program, ports, other_kind, 10);
+            // An object below a range, and a range below an object.
+            let endpoint = Cap::Endpoint {
+                object: PhysAddr::new(RAM),
+                rights: Rights::ALL,
+                badge: 0,
+            };
+            breaks_as_child(&mut program, endpoint, ports, None, 10);
+            let cap = program.core.cap(below);
+            let notification = program.slot(14);
+            breaks_as_child(&mut program, cap, notification, None, 10);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_11_a_range_between_objects() {
+        with_ranges(|mut program| {
+            let cap = Cap::Ports { first: 5, count: 1 };
+            let (root, first) = (program.core.root(), program.slot(1));
+            breaks_as_child(&mut program, cap, root, None, 11);
+            breaks_as_child(&mut program, cap, root, Some(first), 11);
+            let untyped = program.slot(4);
+            breaks_as_child(&mut program, cap, untyped, None, 11);
+            // An object behind the ranges.
+            let object = Cap::Untyped {
+                start: PhysAddr::new(1 << 40),
+                size: SizeBits::PAGE,
+                used: 0,
+                device: true,
+            };
+            let last = program.slot(PORTS);
+            breaks_as_child(&mut program, object, root, Some(last), 11);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_13_a_range_that_is_empty_or_too_long() {
+        with_ranges(|mut program| {
+            let (interrupts, ports) = (program.slot(12), program.slot(PORTS));
+            for (first, count) in [(10, 0), (175, 2), (176, 1), (1, u64::MAX), (u64::MAX, 1)] {
+                let cap = Cap::Interrupts { first, count };
+                breaks_with(&mut program, interrupts, cap, 13);
+            }
+            for (first, count) in [(0, 0), (0, 65_537), (65_536, 1), (u64::MAX, u64::MAX)] {
+                let cap = Cap::Ports { first, count };
+                breaks_with(&mut program, ports, cap, 13);
+            }
+        });
+    }
+
+    #[test]
+    fn rule_6_device_memory_is_mapped_like_ram() {
+        with_program(|mut program| {
+            let (untyped, page, space) = (program.slot(10), program.slot(11), program.slot(3));
+            let start = PhysAddr::new(1 << 40);
+            program
+                .core
+                .boot_untyped(untyped, start, SizeBits::PAGE, true);
+            let one = Count::new(1).unwrap();
+            let target = program.core.slots(program.table, 11, one).unwrap();
+            let mut budget = Budget::new(NonZeroU32::MIN);
+            let run = program
+                .core
+                .retype(untyped, ObjectType::Page, target, &mut budget);
+            assert_eq!(run, Ok(Progress::Done));
+            program
+                .core
+                .map_page(page, space, 0x5000, Rights::ALL)
+                .unwrap();
+            assert_eq!(program.broken_rule(), None);
+            let entry = mapped(&program, 11);
+            let as_ram = MACHINE.tables.page_entry(start, Rights::ALL, false);
+            breaks_anyway(&mut program, entry, as_ram, 6);
+        });
+    }
+
+    #[test]
+    fn rule_24_device_memory_overlaps_the_ram() {
+        with_program(|mut program| {
+            // The kernel can reach this RAM, but nothing uses it.
+            let unused = crate::testing::CONNECTIONS;
+            let untyped = program.slot(10);
+            let start = PhysAddr::new(1 << 40);
+            program
+                .core
+                .boot_untyped(untyped, start, SizeBits::PAGE, true);
+            assert_eq!(program.broken_rule(), None);
+            let mem = program.core.mem_mut();
+            crate::tree::remove(mem, untyped);
+            clear_slot(mem, untyped);
+            let cap = Cap::Untyped {
+                start: PhysAddr::new(unused),
+                size: SizeBits::PAGE,
+                used: 0,
+                device: true,
+            };
+            store_cap(mem, untyped, cap);
+            let (root, before) = (program.core.root(), program.slot(3));
+            crate::tree::insert(program.core.mem_mut(), root, Some(before), untyped);
+            assert_eq!(program.broken_rule(), Some(24));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_25_a_connection_that_is_no_signal() {
+        with_ranges(|mut program| {
+            let connection = |number: u64| {
+                let table = PhysAddr::new(crate::testing::CONNECTIONS);
+                SlotAddr::in_container(table, 2 + number)
+            };
+            let notification = program.slot(14);
+            let read_only = Rights {
+                read: true,
+                ..Rights::NONE
+            };
+            let object = program.object(14);
+            let cap = Cap::Notification {
+                object,
+                rights: read_only,
+                badge: 0,
+            };
+            breaks_with(&mut program, connection(1), cap, 25);
+            // A slot that no interrupt uses counts too.
+            for number in [2, 253] {
+                let source = program.slot(13);
+                let mem = program.core.mem_mut();
+                let cap = Cap::Ports {
+                    first: 0x60,
+                    count: 5,
+                };
+                store_cap(mem, connection(number), cap);
+                crate::tree::insert(mem, source, None, connection(number));
+                assert_eq!(program.broken_rule(), Some(25));
+                program.core.delete(connection(number));
+                assert_eq!(program.broken_rule(), None);
+            }
+            // A program that can name the table.
+            let table = SlotAddr::in_container(PhysAddr::new(crate::testing::CONNECTIONS), 1);
+            let copy = program.slot(51);
+            program.core.copy(table, copy, Rights::ALL, 0).unwrap();
+            assert_eq!(program.broken_rule(), Some(25));
+            program.core.delete(copy);
+            assert_eq!(program.broken_rule(), None);
+            // Slot 1 names another table.
+            program.core.delete(connection(1));
+            program.core.move_cap(table, copy).unwrap();
+            assert_eq!(program.broken_rule(), Some(25));
+            program.core.move_cap(copy, table).unwrap();
+            assert_eq!(program.broken_rule(), None);
+            assert_ne!(program.core.cap(notification), Cap::Empty);
         });
     }
 }
