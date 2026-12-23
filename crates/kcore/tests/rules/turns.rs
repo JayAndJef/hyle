@@ -67,7 +67,7 @@ fn the_highest_priority_runs() {
             assert_eq!(os.schedule(), Some(objects[place]));
             os.charge(TURN);
             assert_eq!(os.schedule(), Some(objects[place]));
-            os.stop_current();
+            os.fault_untold();
         }
         assert_eq!(os.schedule(), None);
     });
@@ -80,22 +80,28 @@ fn a_turn_ends_when_it_is_used_up() {
     check_spaces(|os| {
         let (a, b) = (started(os, 10, 5), started(os, 11, 5));
         assert_eq!(os.schedule(), Some(a));
-        for (used, rest) in [(0, TURN), (1, TURN - 1), (TURN - 2, 1), (0, 1)] {
+        // The design: `charge` "only subtracts, at least 1 and never below 0".
+        for (used, rest) in [(0, TURN - 1), (1, TURN - 2), (TURN - 4, 2), (0, 1)] {
             os.charge(used);
             assert_eq!(os.schedule(), Some(a));
             assert_eq!(left(os, a), rest);
         }
-        os.charge(1);
-        assert_eq!(os.current(), None);
-        assert_eq!(os.queue(5), [b, a]);
-        assert_eq!(left(os, a), TURN);
+        for used in [1, 0, 5] {
+            os.charge(used);
+            assert_eq!(left(os, a), 0);
+            assert_eq!((os.current(), os.queue(5)), (Some(a), vec![b]));
+        }
+        // Only `schedule` ends the turn.
         assert_eq!(os.schedule(), Some(b));
+        assert_eq!(os.queue(5), [a]);
+        assert_eq!(left(os, a), TURN);
         // Far too much. The surplus is not taken from the next turn.
         for used in [TURN + 1, u64::MAX] {
             let current = os.current().unwrap();
             os.charge(used);
-            assert_eq!(left(os, current), TURN);
+            assert_eq!(left(os, current), 0);
             assert_ne!(os.schedule(), Some(current));
+            assert_eq!(left(os, current), TURN);
         }
     });
 }
@@ -172,7 +178,7 @@ fn hiding_behind_a_higher_priority_gains_nothing() {
             assert_eq!(os.queue(5), [attacker, victim]);
             assert_eq!(left(os, attacker), TURN - used);
             os.charge(5);
-            os.stop_current();
+            os.fault_untold();
             assert_eq!(os.schedule(), Some(attacker));
         }
         os.charge(TURN - used);
@@ -321,7 +327,7 @@ fn nothing_happens_without_a_current_thread() {
         let waits = started(os, 10, 5);
         for _ in 0..2 {
             os.yield_now();
-            os.stop_current();
+            os.fault_untold();
             os.charge(TURN);
             os.save_registers([7; _]);
             assert_eq!(os.queue(5), [waits]);
@@ -342,7 +348,7 @@ fn a_displaced_thread_can_die() {
             let high = started(os, 12, 6);
             assert_eq!(os.schedule(), Some(high));
             assert_eq!(os.delete(own(slot)), Ok(()));
-            os.stop_current();
+            os.fault_untold();
             let stays = if slot == 10 { b } else { a };
             assert_eq!(os.schedule(), Some(stays));
             assert_eq!(os.queue(5), []);

@@ -113,7 +113,7 @@ fn a_running_thread_can_lose_what_it_has() {
         }
         assert_eq!(os.top_table(), None);
         assert_eq!(os.schedule(), Some(runs));
-        os.stop_current();
+        os.fault_untold();
         assert_eq!(os.schedule(), None);
         // It is not configured any more.
         assert_eq!(os.start(10), Err(Error::NotConfigured));
@@ -155,7 +155,7 @@ fn attach_checks_in_order() {
         make(os, Kind::Thread, 1, 10);
         let mut fails = |thread, index, source| os.attach(thread, index, source).unwrap_err();
         // 1, before slots that are not found (128 does not exist).
-        for index in [0, 3, 4, u64::MAX] {
+        for index in [0, 4, u64::MAX] {
             assert_eq!(fails(128, index, 128), Error::InvalidSlot);
             assert_eq!(fails(9, index, 9), Error::InvalidSlot);
             assert_eq!(fails(10, index, 1), Error::InvalidSlot);
@@ -165,12 +165,13 @@ fn attach_checks_in_order() {
         assert_eq!(fails(1, 1, 9), Error::WrongKind);
         assert_eq!(fails(SPACE, 2, 9), Error::WrongKind);
         // 3. Each index wants its own kind.
-        for index in [1, 2] {
+        for index in [1, 2, 3] {
             assert_eq!(fails(10, index, 9), Error::EmptySlot);
             assert_eq!(fails(10, index, THREAD), Error::WrongKind);
         }
         assert_eq!(fails(10, 1, SPACE), Error::WrongKind);
         assert_eq!(fails(10, 2, 1), Error::WrongKind);
+        assert_eq!(fails(10, 3, 1), Error::WrongKind);
     });
 }
 

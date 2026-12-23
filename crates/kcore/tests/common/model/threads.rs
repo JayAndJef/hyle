@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use abi::Error;
 use kcore::cap::Rights;
-use kcore::machine::{Machine, REGISTERS};
+use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 
 use super::{Capability, Held, Kind, Model, PAGE, SLOT};
 use crate::common::Deed;
@@ -20,6 +20,84 @@ pub enum State {
     Stopped,
     Ready,
     Running,
+    /// In `send`, at the Endpoint `at`. The kernel must remember the badge of the
+    /// capability, because the capability can go away.
+    Sending {
+        at: u64,
+        badge: u64,
+    },
+    /// In `call`, and nobody has received the message.
+    Calling {
+        at: u64,
+        badge: u64,
+    },
+    /// After a fault, and nobody has received the message with these words.
+    Faulting {
+        at: u64,
+        badge: u64,
+        words: [u64; 4],
+    },
+    /// In `recv` or `reply_recv`.
+    Receiving {
+        at: u64,
+        reply: Option<u64>,
+    },
+    /// In `call`, after the message has arrived.
+    AwaitingAnswer {
+        reply: u64,
+    },
+    /// After a fault, once the message has arrived.
+    AwaitingFaultAnswer {
+        reply: u64,
+    },
+    /// In `wait`, at the Notification `at`.
+    AwaitingSignal {
+        at: u64,
+    },
+}
+
+impl State {
+    /// Returns the Endpoint or Notification where the Thread is in a list.
+    pub fn at(self) -> Option<u64> {
+        match self {
+            Self::Sending { at, .. }
+            | Self::Calling { at, .. }
+            | Self::Faulting { at, .. }
+            | Self::Receiving { at, .. }
+            | Self::AwaitingSignal { at } => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Returns the Reply that the Thread names.
+    pub fn reply(self) -> Option<u64> {
+        match self {
+            Self::Receiving { reply, .. } => reply,
+            Self::AwaitingAnswer { reply } | Self::AwaitingFaultAnswer { reply } => Some(reply),
+            _ => None,
+        }
+    }
+
+    /// Returns the name without the details.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stopped => "Stopped",
+            Self::Ready => "Ready",
+            Self::Running => "Running",
+            Self::Sending { .. } => "Sending",
+            Self::Calling { .. } => "Calling",
+            Self::Faulting { .. } => "Faulting",
+            Self::Receiving { .. } => "Receiving",
+            Self::AwaitingAnswer { .. } => "AwaitingAnswer",
+            Self::AwaitingFaultAnswer { .. } => "AwaitingFaultAnswer",
+            Self::AwaitingSignal { .. } => "AwaitingSignal",
+        }
+    }
+
+    /// Reports whether the Thread waits for a message, an answer or a signal.
+    pub fn waits(self) -> bool {
+        self.at().is_some() || self.reply().is_some()
+    }
 }
 
 /// What the tests compare of a live Thread.
@@ -28,7 +106,8 @@ pub struct Thread {
     pub state: State,
     pub priority: u64,
     /// The rest of its turn. `None` for a Stopped Thread, which gets a new turn
-    /// before it runs again.
+    /// before it runs again. 0 is possible while it waits, and for the current
+    /// Thread until the kernel chooses again.
     pub left: Option<u64>,
     pub registers: [u64; REGISTERS],
 }
@@ -37,20 +116,14 @@ pub struct Thread {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rules {
     turn: u64,
-    initial: [u64; REGISTERS],
-    instruction: usize,
-    stack: usize,
-    argument: usize,
+    pub(super) format: RegisterFormat,
 }
 
 impl Rules {
     pub(super) fn new(machine: &Machine) -> Self {
         Self {
             turn: machine.turn,
-            initial: machine.registers.initial,
-            instruction: machine.registers.instruction,
-            stack: machine.registers.stack,
-            argument: machine.registers.arguments[0],
+            format: machine.registers,
         }
     }
 
@@ -60,7 +133,7 @@ impl Rules {
             state: State::Stopped,
             priority: 0,
             left: None,
-            registers: self.initial,
+            registers: self.format.initial,
         }
     }
 }
@@ -82,7 +155,7 @@ impl Model {
                 Self::check_address(*address)
             }
             Deed::SetRegisters { entry, .. } => Self::check_address(*entry),
-            Deed::Attach { index, .. } if !(1..=2).contains(index) => Err(Error::InvalidSlot),
+            Deed::Attach { index, .. } if !(1..=3).contains(index) => Err(Error::InvalidSlot),
             Deed::SetPriority { priority, .. } if *priority > HIGHEST => {
                 Err(Error::InvalidPriority)
             }
@@ -117,15 +190,15 @@ impl Model {
                 stack,
                 argument,
             } => {
-                let rules = self.rules;
+                let format = self.rules.format;
                 let (_, thread) = self.thread_in(thread)?;
                 if thread.state != State::Stopped {
                     return Err(Error::NotStopped);
                 }
-                thread.registers = rules.initial;
-                thread.registers[rules.instruction] = entry;
-                thread.registers[rules.stack] = stack;
-                thread.registers[rules.argument] = argument;
+                thread.registers = format.initial;
+                thread.registers[format.instruction] = entry;
+                thread.registers[format.stack] = stack;
+                thread.registers[format.arguments[0]] = argument;
                 Ok(())
             }
             Deed::SetPriority { thread, priority } => self.set_priority(thread, priority),
@@ -143,7 +216,7 @@ impl Model {
             Deed::Start { thread } => self.start(thread),
             Deed::Stop { thread } => {
                 let (address, _) = self.thread_in(thread)?;
-                self.halt(address);
+                self.halt(address, "is stopped");
                 Ok(())
             }
             Deed::Yield => {
@@ -152,21 +225,12 @@ impl Model {
                 }
                 Ok(())
             }
-            Deed::StopCurrent => {
-                if let Some(address) = self.current {
-                    self.halt(address);
-                }
-                Ok(())
-            }
+            // The design: "It only subtracts, at least 1 and never below 0."
             Deed::Charge(used) => {
                 if let Some(address) = self.current {
-                    let left = self.threads[&address].left.unwrap();
-                    if used < left {
-                        self.threads.get_mut(&address).unwrap().left = Some(left - used);
-                    } else {
-                        self.current = None;
-                        self.join_back_with_new_turn(address);
-                    }
+                    let thread = self.threads.get_mut(&address).unwrap();
+                    let left = thread.left.unwrap();
+                    thread.left = Some(left.saturating_sub(used.max(1)));
                 }
                 Ok(())
             }
@@ -187,8 +251,15 @@ impl Model {
 
     fn attach(&mut self, thread: u64, index: u64, source: u64) -> Result<(), Error> {
         let (address, _) = self.thread_in(thread)?;
-        let kind = [Kind::CapTable, Kind::AddressSpace][usize::from(index == 2)];
-        self.cap_of(source, kind)?;
+        let kind = match index {
+            1 => Kind::CapTable,
+            2 => Kind::AddressSpace,
+            _ => Kind::Endpoint,
+        };
+        let cap = self.cap_of(source, kind)?;
+        if kind == Kind::Endpoint && !cap.rights.unwrap().write {
+            return Err(Error::MissingRight);
+        }
         let slot = address + index * SLOT;
         self.delete(slot);
         self.copy(source, slot, Rights::ALL, 0)
@@ -220,9 +291,9 @@ impl Model {
     }
 
     /// Puts a Thread that is in no queue at the back of the one of its priority.
-    fn join_back_with_new_turn(&mut self, address: u64) {
+    pub(super) fn join_back_with_new_turn(&mut self, address: u64) {
+        self.set_state(address, State::Ready);
         let thread = self.threads.get_mut(&address).unwrap();
-        thread.state = State::Ready;
         thread.left = Some(self.rules.turn);
         let queue = self.queues.entry(thread.priority).or_default();
         queue.push(address);
@@ -235,20 +306,31 @@ impl Model {
         self.queues.retain(|_, queue| !queue.is_empty());
     }
 
-    /// Makes a Thread Stopped, whatever its state.
-    fn halt(&mut self, address: u64) {
+    /// Makes a Thread Stopped, whatever its state. If it waits, the wait ends, and
+    /// `why` says for the tally what has happened.
+    pub(super) fn halt(&mut self, address: u64, why: &str) {
+        self.end_wait(address, why);
         self.leave_queue(address);
-        self.current = self.current.filter(|current| *current != address);
+        self.set_state(address, State::Stopped);
+    }
+
+    /// Changes the state of a Thread, which has left every list it was in.
+    pub(super) fn set_state(&mut self, address: u64, state: State) {
+        if state != State::Running {
+            self.current = self.current.filter(|current| *current != address);
+        }
         let thread = self.threads.get_mut(&address).unwrap();
-        thread.state = State::Stopped;
-        thread.left = None;
+        thread.state = state;
+        if state == State::Stopped {
+            thread.left = None;
+        }
     }
 
     /// "A dying Thread never runs again, from the moment its last capability is
     /// deleted." Does nothing for a CapTable.
     pub(super) fn forget_thread(&mut self, address: u64) {
         if self.threads.contains_key(&address) {
-            self.halt(address);
+            self.halt(address, "dies");
             self.threads.remove(&address);
         }
     }
@@ -256,6 +338,14 @@ impl Model {
     /// "The kernel always runs a Thread with the highest priority among those
     /// that are Ready or Running."
     pub fn schedule(&mut self) -> Option<u64> {
+        // "When it is used up, the Thread goes to the back of its queue and gets a
+        // new turn."
+        if let Some(current) = self.current
+            && self.threads[&current].left == Some(0)
+        {
+            self.current = None;
+            self.join_back_with_new_turn(current);
+        }
         let Some((priority, queue)) = self.queues.last_key_value() else {
             return self.current;
         };
@@ -278,6 +368,13 @@ impl Model {
 
     pub fn current(&self) -> Option<u64> {
         self.current
+    }
+
+    /// Returns every live Thread with its address.
+    pub fn threads(&self) -> impl Iterator<Item = (u64, Thread)> {
+        self.threads
+            .iter()
+            .map(|(address, thread)| (*address, *thread))
     }
 
     pub fn thread(&self, address: u64) -> Option<Thread> {
@@ -311,11 +408,14 @@ impl Model {
                 _ => Vec::new(),
             };
             let runs = self.current == Some(*address);
-            let has_turn = thread.left.is_some_and(|left| left > 0);
+            let has_turn = thread.left.is_some();
+            let is_too_short = thread.state == State::Ready && thread.left == Some(0);
             if !live
                 || queued != expected
                 || runs != (thread.state == State::Running)
                 || has_turn != (thread.state != State::Stopped)
+                || is_too_short
+                || thread.left.is_some_and(|left| left > self.rules.turn)
                 || thread.priority > HIGHEST
             {
                 return broken(*address);

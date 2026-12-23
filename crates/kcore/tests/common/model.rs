@@ -10,8 +10,11 @@
 //! - `mappings` has the page tables: what each entry leads to, and which
 //!   capability it belongs to. A capability's own record is found by searching.
 //! - `threads` has the Threads, and one list for each queue.
+//! - `messages` has the calls that pass messages and signals, faults, and the ends
+//!   of all waits.
 
 mod mappings;
+mod messages;
 mod threads;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,7 +176,7 @@ impl fmt::Debug for Capability {
 pub enum Held {
     Empty,
     Root,
-    /// The header of a dying container.
+    /// The header of a dying object.
     Dying {
         kind: Kind,
         bits: u8,
@@ -194,14 +197,14 @@ impl Held {
 /// Everything about a state that the tests compare.
 ///
 /// Not in here: the `position` of a dying container and the order of the list of
-/// dying containers. The specification leaves the first one open, and the order
-/// shows in which container `sweep` empties first.
+/// dying objects. The specification leaves the first one open, and the order
+/// shows in which object `sweep` empties first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Picture {
     pub tree: Tree,
     /// Every slot of every live or dying container, also the empty ones.
     pub slots: BTreeMap<u64, Held>,
-    /// The headers of the dying containers.
+    /// The headers of the dying objects.
     pub dying: BTreeSet<u64>,
     /// For every live PageTable and AddressSpace, and every table that boot made:
     /// the entries for programs that are not empty, by index.
@@ -210,6 +213,13 @@ pub struct Picture {
     pub threads: BTreeMap<u64, Thread>,
     /// For every priority with Ready Threads, their order.
     pub queues: BTreeMap<u64, Vec<u64>>,
+    /// For every live or dying Endpoint and Notification where Threads wait, their
+    /// order.
+    pub waiting: BTreeMap<u64, Vec<u64>>,
+    /// The bits of every live Notification where some are set.
+    pub bits: BTreeMap<u64, u64>,
+    /// For every live Reply that a Thread uses, that Thread.
+    pub replies: BTreeMap<u64, u64>,
     pub current: Option<u64>,
     /// The top table of the current Thread.
     pub top: Option<u64>,
@@ -247,6 +257,8 @@ impl fmt::Display for Picture {
             writeln!(f, "Thread {address:#x}: {thread:x?}")?;
         }
         writeln!(f, "queues: {:x?}", self.queues)?;
+        writeln!(f, "waiting: {:x?}", self.waiting)?;
+        writeln!(f, "bits: {:x?}, Replies: {:x?}", self.bits, self.replies)?;
         writeln!(f, "current: {:x?}, on {:x?}", self.current, self.top)?;
         write!(f, "nonsense: {:#?}", self.nonsense)
     }
@@ -319,6 +331,11 @@ pub enum Step {
     Emptied,
     /// It finished a container, after emptying its last slot if that was full.
     Finished,
+    /// It ended one wait at a dying Endpoint or Notification.
+    Cancelled,
+    /// It finished a dying Endpoint or Notification, after ending the last wait if
+    /// there was one.
+    Dissolved,
     /// It cleared at most 4,096 bytes of the Untyped in the slot `source`, whose
     /// `used` was `before`.
     Reset {
@@ -350,9 +367,10 @@ pub struct Model {
     root: u64,
     /// The root, every full slot, and the header of every dying container.
     nodes: BTreeMap<u64, Node>,
-    /// The type and size of every live or dying container.
+    /// The type and size of every live or dying container, and of every dying
+    /// Endpoint and Notification.
     containers: BTreeMap<u64, (Kind, u8)>,
-    /// The dying containers, oldest first.
+    /// The dying objects, in the order in which `sweep` takes them.
     dying: Vec<u64>,
     /// What every live Page in ordinary RAM contains.
     pages: Rc<BTreeMap<u64, Vec<u8>>>,
@@ -372,8 +390,15 @@ pub struct Model {
     /// The Ready Threads of each priority, in the order of their turns.
     queues: BTreeMap<u64, Vec<u64>>,
     current: Option<u64>,
+    /// The Threads that wait at each Endpoint and Notification, in the order in
+    /// which they came.
+    waiting: BTreeMap<u64, Vec<u64>>,
+    /// The bits of every Notification where some are set.
+    bits: BTreeMap<u64, u64>,
     /// What the kernel was told about turns and registers.
     rules: Rules,
+    /// What has happened, for the tally.
+    events: Vec<String>,
 }
 
 impl Model {
@@ -398,7 +423,10 @@ impl Model {
             threads: BTreeMap::new(),
             queues: BTreeMap::new(),
             current: None,
+            waiting: BTreeMap::new(),
+            bits: BTreeMap::new(),
             rules: Rules::new(machine),
+            events: Vec::new(),
         }
     }
 
@@ -524,9 +552,11 @@ impl Model {
         let parent = node.parent.unwrap();
         let mut heirs = node.children;
         let last = !self.caps().any(|(_, other)| other.same_object(&cap));
-        if last && self.containers.contains_key(&cap.address) && cap.kind.slots(cap.bits) > 0 {
-            assert!(heirs.is_empty(), "a child would name the same container");
-            // The container takes the place of its last capability.
+        let is_waited_for = matches!(cap.kind, Kind::Endpoint | Kind::Notification)
+            && self.waiting.contains_key(&cap.address);
+        if last && (cap.kind.slots(cap.bits) > 0 || is_waited_for) {
+            assert!(heirs.is_empty(), "a child would name the same object");
+            // "A dying object takes the place of its last capability".
             let dying = Node {
                 held: Held::Dying {
                     kind: cap.kind,
@@ -536,13 +566,24 @@ impl Model {
                 children: Vec::new(),
             };
             self.nodes.insert(cap.address, dying);
-            self.dying.push(cap.address);
+            if is_waited_for {
+                self.containers.insert(cap.address, (cap.kind, cap.bits));
+                // "It takes Endpoints and Notifications first." The design: "They
+                // join the list at its oldest end".
+                self.dying.insert(0, cap.address);
+            } else {
+                self.dying.push(cap.address);
+            }
             heirs = vec![cap.address];
             self.forget_thread(cap.address);
         } else if last && cap.kind == Kind::Page {
             Rc::make_mut(&mut self.pages).remove(&cap.address);
         } else if last && matches!(cap.kind, Kind::PageTable | Kind::AddressSpace) {
             self.finish_table(&cap);
+        } else if last && cap.kind == Kind::Notification {
+            self.bits.remove(&cap.address);
+        } else if last && cap.kind == Kind::Reply {
+            self.end_reply(&cap);
         }
         for heir in &heirs {
             self.node_mut(*heir).parent = Some(parent);
@@ -596,7 +637,7 @@ impl Model {
         }
     }
 
-    /// Returns the dying container that the next step of a call works on.
+    /// Returns the dying object that the next step of a call works on.
     pub fn next_container(&self, call: &Found) -> Option<u64> {
         let next = match call {
             Found::Retype { source: slot, .. } | Found::Revoke { slot } => {
@@ -706,7 +747,19 @@ impl Model {
 
     /// Empties the next full slot of a dying container. Finishes the container
     /// if that was its last slot, or if no slot is full.
+    ///
+    /// "Emptying an Endpoint or Notification means to end the waits there."
     fn empty_one_slot(&mut self, header: u64) -> Step {
+        if matches!(
+            self.containers[&header].0,
+            Kind::Endpoint | Kind::Notification
+        ) {
+            if !self.cancel_first(header) {
+                return Step::Cancelled;
+            }
+            self.finish(header);
+            return Step::Dissolved;
+        }
         let slots = self.slots_of(header);
         let full = slots.iter().find(|slot| self.nodes.contains_key(slot));
         if let Some(slot) = full {
@@ -715,11 +768,16 @@ impl Model {
         if full.is_some() && full != slots.last() {
             return Step::Emptied;
         }
+        self.finish(header);
+        Step::Finished
+    }
+
+    /// Takes a dying object that is empty out of the tree.
+    fn finish(&mut self, header: u64) {
         let parent = self.nodes.remove(&header).unwrap().parent.unwrap();
         self.replace_child(parent, header, &[]);
         self.containers.remove(&header);
         self.dying.retain(|other| *other != header);
-        Step::Finished
     }
 
     // Pages.
@@ -831,6 +889,13 @@ impl Model {
             tables: self.tables(),
             threads: self.threads.clone(),
             queues: self.queues.clone(),
+            waiting: self.waiting.clone(),
+            bits: self.bits.clone(),
+            replies: self
+                .threads
+                .iter()
+                .filter_map(|(address, thread)| Some((thread.state.reply()?, *address)))
+                .collect(),
             current: self.current,
             top: self.top_table(),
             nonsense: Vec::new(),
@@ -901,7 +966,7 @@ impl Model {
             std::iter::successors(self.node(slot).parent, |above| self.node(*above).parent)
         };
 
-        // The objects that caps name, and the dying containers.
+        // The objects that caps name, and the dying ones.
         let mut objects: Vec<(u64, Capability)> = self.caps().collect();
         for header in &self.dying {
             let (kind, bits) = self.containers[header];
@@ -1005,6 +1070,7 @@ impl Model {
             }
         }
         self.check_threads()?;
+        self.check_messages()?;
         self.check_mappings()
     }
 }
@@ -1096,5 +1162,38 @@ impl Sabotage<'_> {
     /// Changes a Thread.
     pub fn thread(&mut self, address: u64) -> &mut Thread {
         self.0.threads.get_mut(&address).unwrap()
+    }
+
+    /// Makes a Stopped Thread Ready, whatever it lacks.
+    pub fn start(&mut self, address: u64) {
+        self.0.join_back_with_new_turn(address);
+    }
+
+    /// Lets every Thread that has begun to wait since `before` be the first where
+    /// it waits.
+    pub fn serve_newcomers_first(&mut self, before: &Model) {
+        for (at, list) in &mut self.0.waiting {
+            if list.len() > before.waiting_at(*at).len() {
+                list.rotate_right(1);
+            }
+        }
+    }
+
+    /// Clears bits that a Notification had.
+    pub fn forget_bits(&mut self, notification: u64, bits: u64) {
+        let left = self.0.bits(notification) & !bits;
+        self.0.bits.retain(|at, _| *at != notification);
+        if left != 0 {
+            self.0.bits.insert(notification, left);
+        }
+    }
+
+    /// Puts the dying object that is first in the list at its end, if it is an
+    /// Endpoint or Notification.
+    pub fn move_endpoint_back(&mut self) {
+        let first = self.0.dying.first();
+        if first.is_some_and(|first| self.0.slots_of(*first).is_empty()) {
+            self.0.dying.rotate_left(1);
+        }
     }
 }

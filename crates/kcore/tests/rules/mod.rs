@@ -4,24 +4,34 @@
 //! state with the model after every call, so "nothing else changed" needs no
 //! line of its own.
 
+mod answers;
 mod attaching;
 mod boot_tables;
 mod breaking;
+mod breaking_waits;
 mod copy;
 mod dying;
+mod dying_endpoints;
+mod ending;
+mod faults;
 mod finding;
 mod flushing;
 mod mapping;
 mod mapping_ends;
+mod messages;
 mod moving;
 mod pages;
 mod placement;
 mod reset;
 mod retype;
 mod revoke;
+mod scene;
+mod sending;
+mod signals;
 mod start;
 mod threads;
 mod turns;
+mod waking;
 
 use abi::Error;
 use kcore::cap::Rights;

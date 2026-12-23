@@ -123,7 +123,7 @@ fn device_memory_is_reset_without_clearing() {
     });
 }
 
-/// "Who empties a dying container": a dying table counts as a child, "and that
+/// "Who empties a dying object": a dying table counts as a child, "and that
 /// Untyped cannot be reset". An object that fits goes after it.
 #[test]
 fn an_untyped_with_a_dying_child_is_not_reset() {

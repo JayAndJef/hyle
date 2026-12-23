@@ -12,7 +12,7 @@ use crate::common::{BOOT_TABLES, Os, SMALL_START, SPACE, TABLE, THREAD_START, at
 /// Changes one word, expects that `check_all` reports one of the `rules`, and
 /// changes the word back.
 #[track_caller]
-fn breaks(os: &Os, at: u64, value: u64, rules: &[u8]) {
+pub(super) fn breaks(os: &Os, at: u64, value: u64, rules: &[u8]) {
     assert_eq!(os.check_all(), Ok(()), "before the change");
     let ram = os.ram().unwrap();
     let old = ram.read(at);
@@ -35,7 +35,7 @@ fn breaks(os: &Os, at: u64, value: u64, rules: &[u8]) {
 
 /// Changes one word in a way that breaks nothing.
 #[track_caller]
-fn is_fine(os: &Os, at: u64, value: u64) {
+pub(super) fn is_fine(os: &Os, at: u64, value: u64) {
     let ram = os.ram().unwrap();
     let old = ram.read(at);
     ram.write(at, value);
@@ -165,11 +165,18 @@ fn a_wrong_thread_breaks_rule_16() {
             }
         };
         // "The current Thread is Running, and no other one is."
-        wrong(runs, offset::STATE, &[0, 1, 3]);
+        wrong(runs, offset::STATE, &[0, 1, 10]);
         for waits in [first, middle, last] {
-            wrong(waits, offset::STATE, &[0, 2, u64::MAX]);
+            wrong(waits, offset::STATE, &[0, 2, 10, u64::MAX]);
         }
-        wrong(stopped, offset::STATE, &[1, 2, 3]);
+        wrong(stopped, offset::STATE, &[1, 2, 10]);
+        // "The rest of a turn is at most a whole turn, and for a Ready Thread at
+        // least 1." The current one can have used all of it.
+        for thread in objects {
+            wrong(thread, offset::TURN, &[ODD.turn + 1, u64::MAX]);
+        }
+        wrong(middle, offset::TURN, &[0]);
+        is_fine(os, runs + offset::TURN, 0);
         // "A Ready Thread is in the queue of its priority". "Every priority is at
         // most 63."
         wrong(middle, offset::PRIORITY, &[4, 6, 64]);
@@ -197,7 +204,7 @@ fn a_wrong_thread_breaks_rule_16() {
     });
 }
 
-/// "no dying one, is in any queue […]. A dying Thread is Stopped."
+/// "no dying one, is in the queue of a priority. […] A dying Thread is Stopped."
 #[test]
 #[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_dying_thread_that_is_not_stopped_breaks_rule_16() {
