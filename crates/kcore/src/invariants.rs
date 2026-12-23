@@ -761,12 +761,13 @@ fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
     let link = paging::load_back_link(core.mem(), entry);
     let place = SlotAddr::new(entry);
     let Some(slot) = link.checked_sub(1) else {
-        // The processor sets no bits in an empty entry, so not even those may be left.
-        ensure(value == 0, 6, place)?;
+        // The processor can still set its bits in an entry that was cleared a
+        // moment ago. They mean nothing there.
+        ensure(format.same_entry(value, 0), 6, place)?;
         return Ok(Target::Nothing);
     };
     if link == MADE_AT_BOOT {
-        ensure(value != 0, 6, place)?;
+        ensure(!format.same_entry(value, 0), 6, place)?;
         return Ok(Target::MadeAtBoot);
     }
     let slot = SlotAddr::new(PhysAddr::new(slot));
@@ -844,8 +845,7 @@ fn check_kernel_half(core: &Core, top: PhysAddr) -> Result<(), Violation> {
         let entry = paging::entry_at(top, index);
         let value = core.mem().read_entry(entry);
         let expected = format.kernel_entry(position);
-        // The processor sets no bits in an empty entry.
-        let is_equal = format.same_entry(value, expected) && (value == 0) == (expected == 0);
+        let is_equal = format.same_entry(value, expected);
         let is_right = is_equal && paging::load_back_link(core.mem(), entry) == 0;
         ensure(is_right, 20, SlotAddr::new(entry))?;
     }
@@ -1496,6 +1496,16 @@ mod tests {
         assert_eq!(program.broken_rule(), None);
     }
 
+    /// Changes one word of RAM, checks that no rule is broken, and undoes it.
+    fn changes_nothing(program: &mut Program, at: PhysAddr, value: u64) {
+        let mem = program.core.mem_mut();
+        let old = mem.read_word(at);
+        assert_ne!(old, value, "the test would change nothing");
+        mem.write_word(at, value);
+        assert_eq!(program.broken_rule(), None, "{value:#x} at {at:?}");
+        program.core.mem_mut().write_word(at, old);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
     fn rule_6_an_entry_does_not_match_its_capability() {
@@ -1511,14 +1521,12 @@ mod tests {
             // A PageTable that is not where the entry leads.
             let table = mapped(&program, 13);
             breaks(&mut program, table, format.table_entry(other), 6);
-            // Only a bit that the processor sets, and an entry without a back link in
-            // both kinds of table.
-            breaks(
-                &mut program,
-                entry.plus(8),
-                MACHINE.tables.set_by_processor,
-                6,
-            );
+            // The bits that the processor sets mean nothing in an empty entry. Any
+            // other bit does.
+            let used = MACHINE.tables.set_by_processor;
+            changes_nothing(&mut program, entry.plus(8), used);
+            breaks(&mut program, entry.plus(8), used | 1, 6);
+            // An entry without a back link in both kinds of table.
             breaks(&mut program, entry.plus(8), entry_for(page), 6);
             let top = program.object(3);
             breaks(&mut program, top.plus(8 * 9), format.table_entry(page), 6);
@@ -1753,15 +1761,10 @@ mod tests {
             program.retype(ObjectType::AddressSpace, 1, 20);
             for index in [3, 20] {
                 let top = program.object(index);
-                for (position, value) in [
-                    (256, 0),
-                    (256, 0x7000_1003),
-                    (257, 1),
-                    (257, 0x20),
-                    (511, 0),
-                ] {
+                for (position, value) in [(256, 0), (256, 0x7000_1003), (257, 1), (511, 0)] {
                     breaks(&mut program, top.plus(8 * position), value, 20);
                 }
+                changes_nothing(&mut program, top.plus(8 * 257), 0x20);
                 breaks(&mut program, top.plus(LINKS + 8 * 256), MADE_AT_BOOT, 20);
             }
         });
