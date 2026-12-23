@@ -5,6 +5,14 @@
 //! calls succeed, and a sequence stays meaningful when proptest shortens it. One
 //! in twelve has an argument spoiled on purpose.
 //!
+//! There are two scenes. [`SMALL`] has 28 KiB of RAM and almost no address space
+//! fits in it, so the calls of M2 do most of the work. [`LARGE`] has 256 KiB and a
+//! first program, and maps Pages and runs Threads too.
+//!
+//! After every call, the harness marks all entries as used that the processor may
+//! still remember. So RAM that the core clears too early does not stay clear, and
+//! an entry that is compared without care differs.
+//!
 //! **Not compared between two runs of an unfinished call:** `used` of an Untyped
 //! during a reset and the `position` in a dying container are only checked for
 //! sense, as `Os::follow_unfinished` explains. Everything else is compared after
@@ -18,6 +26,7 @@ use std::sync::Once;
 
 use abi::Error;
 use kcore::cap::Rights;
+use kcore::machine::REGISTERS;
 use kcore::ops::Progress;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -25,11 +34,15 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseError, TestRng, TestRunner};
 
 use crate::common::kernel::{Bug, Manner};
-use crate::common::model::{Capability, Found, Kind, Place, SLOT};
-use crate::common::{BootUntyped, Call, Layout, MODEL_ONLY, MODELS, Os, RAM, Subject, Watch};
+use crate::common::machine::{BootSpace, ODD, X86};
+use crate::common::model::{Capability, Found, Kind, Place, SLOT, State};
+use crate::common::{
+    BootUntyped, Call, Deed, Layout, MODEL_ONLY, MODELS, Os, PLENTY, RAM, Subject, Watch,
+};
 
 /// Little RAM and small tables, so that sequences run out of both.
-const LAYOUT: Layout = Layout {
+const SMALL: Layout = Layout {
+    machine: &X86,
     blocks: 7,
     table: RAM + 0x800,
     table_bits: 11,
@@ -59,10 +72,77 @@ const LAYOUT: Layout = Layout {
             device: false,
         },
     ],
+    thread: None,
+    space: None,
+};
+
+/// Enough RAM for several address spaces: one mapping takes four tables of 8 KiB.
+const LARGE: Layout = Layout {
+    machine: &ODD,
+    blocks: 64,
+    table: RAM + 0x1000,
+    table_bits: 12,
+    untypeds: &[
+        BootUntyped {
+            slot: 2,
+            start: RAM + 0xc000,
+            bits: 14,
+            device: false,
+        },
+        BootUntyped {
+            slot: 3,
+            start: RAM + 0x1_0000,
+            bits: 16,
+            device: false,
+        },
+        BootUntyped {
+            slot: 4,
+            start: 0xfee0_0000,
+            bits: 13,
+            device: true,
+        },
+        BootUntyped {
+            slot: 5,
+            start: RAM + 0x2_0000,
+            bits: 17,
+            device: false,
+        },
+    ],
+    thread: Some((6, RAM + 0x800)),
+    space: Some(BootSpace {
+        slot: 7,
+        tables: [RAM + 0x2000, RAM + 0x4000, RAM + 0x6000, RAM + 0x8000],
+        pages: &[(0x1000, RAM + 0xa000, 2), (0x3000, RAM + 0xb000, 1)],
+    }),
 };
 
 /// The slot of the first table that names the table itself.
-const SELF: u64 = LAYOUT.table + SLOT;
+fn own_table(os: &Os) -> u64 {
+    os.layout.table + SLOT
+}
+
+/// Reports whether the scene has room for address spaces.
+fn is_large(os: &Os) -> bool {
+    os.layout.space.is_some()
+}
+
+/// The addresses that sequences map: two in each table of every level, so that
+/// they meet each other, and those that boot has used.
+fn addresses() -> Vec<u64> {
+    let mut all = Vec::new();
+    for four in [0, 255] {
+        for three in [0, 5] {
+            for two in [0, 510] {
+                for one in [1, 2, 511] {
+                    all.push(four << 39 | three << 30 | two << 21 | one << 12);
+                }
+            }
+        }
+    }
+    // The very last one is not allowed.
+    all.push(0x7fff_ffff_e000);
+    all
+}
 
 /// How many unfinished calls can wait at the same time.
 const MOST_WAITING: usize = 4;
@@ -82,6 +162,22 @@ enum What {
     /// Runs an unfinished call again.
     Resume,
     Write,
+    MapPage,
+    MapTable,
+    /// Adds every PageTable that an address needs, then maps a Page there.
+    Build,
+    Unmap,
+    Attach,
+    /// Gives a Thread what it needs and starts it.
+    Equip,
+    SetRegisters,
+    SetPriority,
+    Start,
+    Stop,
+    Yield,
+    StopCurrent,
+    Charge,
+    Save,
 }
 
 /// One call, as random numbers.
@@ -95,11 +191,19 @@ struct Op {
     interrupted: bool,
     /// Whether to spoil an argument.
     spoiled: bool,
+    /// Whether the kernel then chooses who runs, and whether it asks if old
+    /// translations must go. The kernel does both after every call. Leaving them
+    /// out tests the states in between.
+    schedules: bool,
+    flushes: bool,
 }
 
 /// Makes sequences of at most `length` calls, and at least half as many.
-fn ops(length: usize) -> impl Strategy<Value = Vec<Op>> {
-    let what = prop_oneof![
+///
+/// Only `large` sequences have the calls of M3. In the other scene they would
+/// mostly fail.
+fn ops(length: usize, large: bool) -> impl Strategy<Value = Vec<Op>> {
+    let old = prop_oneof![
         9 => Just(What::Retype),
         6 => Just(What::Copy),
         4 => Just(What::Move),
@@ -110,6 +214,27 @@ fn ops(length: usize) -> impl Strategy<Value = Vec<Op>> {
         4 => Just(What::Resume),
         1 => Just(What::Write),
     ];
+    let new = prop_oneof![
+        3 => Just(What::MapPage),
+        2 => Just(What::MapTable),
+        4 => Just(What::Build),
+        3 => Just(What::Unmap),
+        2 => Just(What::Attach),
+        5 => Just(What::Equip),
+        2 => Just(What::SetRegisters),
+        3 => Just(What::SetPriority),
+        2 => Just(What::Start),
+        2 => Just(What::Stop),
+        2 => Just(What::Yield),
+        1 => Just(What::StopCurrent),
+        4 => Just(What::Charge),
+        1 => Just(What::Save),
+    ];
+    let what = if large {
+        prop_oneof![old, new].boxed()
+    } else {
+        old.boxed()
+    };
     let steps = prop_oneof![
         4 => Just(1),
         3 => 2..5_u32,
@@ -122,14 +247,20 @@ fn ops(length: usize) -> impl Strategy<Value = Vec<Op>> {
         steps,
         any::<bool>(),
         prop::bool::weighted(1.0 / 12.0),
+        any::<bool>(),
+        any::<bool>(),
     );
-    let op = op.prop_map(|(what, picks, steps, interrupted, spoiled)| Op {
-        what,
-        picks,
-        steps,
-        interrupted,
-        spoiled,
-    });
+    let op = op.prop_map(
+        |(what, picks, steps, interrupted, spoiled, schedules, flushes)| Op {
+            what,
+            picks,
+            steps,
+            interrupted,
+            spoiled,
+            schedules,
+            flushes,
+        },
+    );
     prop::collection::vec(op, length / 2..=length)
 }
 
@@ -204,10 +335,13 @@ fn full_slot(
     any: bool,
     better: impl Fn(u64, Capability) -> bool,
 ) -> Option<Place> {
+    let own = own_table(os);
+    // Boot has filled slot 1, one for each Untyped, and two for a program.
+    let others = os.layout.untypeds.len() + if is_large(os) { 2 } else { 0 };
     let spared = if any {
-        SELF..=SELF
+        own..=own
     } else {
-        SELF..=SELF + 4 * SLOT
+        own..=own + u64::try_from(others).unwrap() * SLOT
     };
     let usable = |slot: u64, cap: Option<Capability>| cap.filter(|_| !spared.contains(&slot));
     slot_where(os, picks, |slot, cap| {
@@ -231,7 +365,7 @@ fn spoil(place: Place, os: &Os, how: Index, picks: [Index; 2]) -> Place {
         // Goes through a slot that may be empty or hold anything.
         _ => {
             let index = number(picks[1], 5);
-            let slots = LAYOUT.table + SLOT..LAYOUT.table + 2048;
+            let slots = own_table(os)..os.layout.table + (1 << os.layout.table_bits);
             let via = slots.start + SLOT * number(picks[0], (slots.end - slots.start) / SLOT);
             match place {
                 Place::Table { .. } => Place::Table { via, index },
@@ -249,20 +383,37 @@ struct Run {
 }
 
 impl Run {
-    fn new(subject: Subject) -> Self {
-        Self {
-            os: Os::boot(&LAYOUT, subject, Watch::Closely),
+    fn new(scene: &'static Layout, subject: Subject) -> Self {
+        let mut run = Self {
+            os: Os::boot(scene, subject, Watch::Closely),
             waiting: Vec::new(),
+        };
+        if is_large(&run.os) {
+            run.clear_all_ram();
+        }
+        run
+    }
+
+    /// Resets each Untyped once. A large one takes many runs of a small budget,
+    /// and the small scene tests those.
+    fn clear_all_ram(&mut self) {
+        for index in [2, 3, 5] {
+            let call = Call::Retype {
+                source: self.own(index),
+                kind: Kind::Reply.number(),
+                size: 0,
+                count: 1,
+                target: self.own(20),
+            };
+            assert_eq!(self.os.finish(&call, PLENTY), Ok(()));
+            assert_eq!(self.os.delete(self.own(20)), Ok(()));
         }
     }
 
     /// Makes the call that `op` stands for.
     fn apply(&mut self, op: &Op) {
         let [a, b, c, d, e, f, g] = op.picks;
-        let fallback = Place::Table {
-            via: SELF,
-            index: 1,
-        };
+        let fallback = self.own(1);
         let spoil_first = op.spoiled && number(g, 2) == 0;
         let spoil_second = op.spoiled && !spoil_first;
         // Without objects, there is little for the other calls to work on.
@@ -276,12 +427,15 @@ impl Run {
             What::Copy | What::Move | What::Delete | What::Revoke if made < 4 => What::Retype,
             what => what,
         };
+        if let Some(kind) = self.missing(what, op) {
+            self.retype(op, Some(kind));
+        }
         match what {
-            What::Retype => self.retype(op),
+            What::Retype => self.retype(op, None),
             What::Copy => {
                 let containers_first = number(e, 2) == 0;
                 let source = full_slot(&self.os, [a, b], false, |_, cap| match cap.kind {
-                    Kind::Untyped => false,
+                    Kind::Untyped | Kind::PageTable => false,
                     Kind::CapTable | Kind::Thread => true,
                     _ => !containers_first,
                 });
@@ -369,6 +523,9 @@ impl Run {
             }
             What::Resume => {
                 if !self.waiting.is_empty() {
+                    // "whoever repeats an unfinished call must call `take_flush`
+                    // in between"
+                    self.os.take_flush();
                     let call = self.waiting.remove(a.index(self.waiting.len()));
                     self.start(call, op);
                 }
@@ -382,7 +539,303 @@ impl Run {
                     let _ = self.os.write_page(slot, 0, &[byte; 4096]);
                 }
             }
+            What::Build => self.build(op),
+            What::Equip => self.equip(op),
+            _ => {
+                let deed = self.deed(what, op);
+                let deed = if op.spoiled {
+                    self.spoil_deed(deed, op)
+                } else {
+                    deed
+                };
+                let _ = self.os.act(&deed);
+            }
         }
+        if op.schedules {
+            self.os.schedule();
+        }
+        if op.flushes {
+            self.os.take_flush();
+        }
+    }
+
+    /// Names slot `index` of the first table.
+    fn own(&self, index: u64) -> Place {
+        let via = own_table(&self.os);
+        Place::Table { via, index }
+    }
+
+    /// Picks a slot of a CapTable with a capability of this kind that `suits`. No
+    /// call can name a slot of a Thread.
+    fn find_of(
+        &self,
+        kind: Kind,
+        picks: [Index; 2],
+        suits: impl Fn(u64, Capability) -> bool,
+    ) -> Option<Place> {
+        let in_table = |slot: u64| {
+            let tables = self.os.model().caps();
+            { tables }.any(|(_, table)| {
+                table.kind == Kind::CapTable && (table.address..table.end()).contains(&slot)
+            })
+        };
+        slot_where(&self.os, picks, |slot, cap| {
+            cap.is_some_and(|cap| cap.kind == kind && suits(slot, cap)) && in_table(slot)
+        })
+    }
+
+    /// As [`Run::find_of`], but falls back to any capability of this kind.
+    fn slot_of(
+        &self,
+        kind: Kind,
+        picks: [Index; 2],
+        better: impl Fn(u64, Capability) -> bool,
+    ) -> Place {
+        self.find_of(kind, picks, better)
+            .or_else(|| self.find_of(kind, picks, |_, _| true))
+            .unwrap_or(self.own(1))
+    }
+
+    /// Returns the address of the object that `place` names, or 0.
+    fn object(&self, place: Place) -> u64 {
+        let model = self.os.model();
+        let slot = model.find(place).ok();
+        slot.and_then(|slot| model.cap(slot))
+            .map_or(0, |cap| cap.address)
+    }
+
+    /// Picks an address where nothing is mapped, preferring those with `missing` PageTables on the way.
+    fn address(&self, space: Place, missing: impl Fn(usize) -> bool, index: Index) -> u64 {
+        let space = self.object(space);
+        let all = addresses();
+        let good: Vec<u64> = all
+            .iter()
+            .copied()
+            .filter(|address| !self.os.model().is_used(space, *address))
+            .filter(|address| missing(self.os.model().missing_tables(space, *address)))
+            .collect();
+        pick(&good, index).unwrap_or(*index.get(&all))
+    }
+
+    /// Chooses the arguments of a short call of M3 so that it probably succeeds.
+    fn deed(&self, what: What, op: &Op) -> Deed<Place> {
+        let [a, b, c, d, e, f, g] = op.picks;
+        let model = self.os.model();
+        let state = |cap: Capability| model.thread(cap.address).map(|thread| thread.state);
+        let any_thread = || self.slot_of(Kind::Thread, [a, b], |_, _| true);
+        let stopped = || {
+            self.slot_of(Kind::Thread, [a, b], |_, c| {
+                state(c) == Some(State::Stopped)
+            })
+        };
+        let space = self.slot_of(Kind::AddressSpace, [c, d], |_, _| true);
+        match what {
+            What::MapPage => Deed::MapPage {
+                page: self
+                    .free_page([a, b])
+                    .unwrap_or_else(|| self.slot_of(Kind::Page, [a, b], |_, _| true)),
+                space,
+                address: self.address(space, |missing| missing == 0, e),
+                access: Rights {
+                    read: true,
+                    write: number(f, 3) == 0,
+                    extra: number(g, 3) == 0,
+                },
+            },
+            What::MapTable => Deed::MapTable {
+                // Sometimes one that still holds something.
+                table: self
+                    .empty_table([a, b])
+                    .filter(|_| number(f, 4) > 0)
+                    .or_else(|| {
+                        self.find_of(Kind::PageTable, [a, b], |_, cap| cap.mapped.is_none())
+                    })
+                    .unwrap_or_else(|| self.slot_of(Kind::PageTable, [a, b], |_, _| true)),
+                space,
+                // Sometimes one that needs no PageTable.
+                address: self.address(space, |missing| missing > 0 || number(g, 4) == 0, e),
+            },
+            What::Unmap => {
+                let kind = [Kind::Page, Kind::PageTable][usize::from(number(c, 2) == 0)];
+                let filled = number(d, 2) == 0;
+                Deed::Unmap {
+                    slot: self.slot_of(kind, [a, b], |_, cap| {
+                        cap.mapped.is_some() || (filled && !model.is_empty_table(cap.address))
+                    }),
+                }
+            }
+            What::Attach => {
+                let index = 1 + number(e, 2);
+                let kind = [Kind::CapTable, Kind::AddressSpace][usize::from(index == 2)];
+                Deed::Attach {
+                    thread: any_thread(),
+                    index,
+                    source: self.slot_of(kind, [c, d], |_, _| true),
+                }
+            }
+            What::SetRegisters => Deed::SetRegisters {
+                thread: stopped(),
+                entry: number(c, 1 << 20),
+                stack: u64::MAX - number(d, 100),
+                argument: number(e, 1 << 40),
+            },
+            What::SetPriority => Deed::SetPriority {
+                thread: any_thread(),
+                priority: [0, 1, 1, 2, 63][usize::try_from(number(c, 5)).unwrap()],
+            },
+            What::Start => Deed::Start {
+                thread: self.slot_of(Kind::Thread, [a, b], |_, cap| {
+                    let full = |index| model.cap(cap.address + index * SLOT).is_some();
+                    state(cap) == Some(State::Stopped) && full(1) && full(2)
+                }),
+            },
+            What::Stop => Deed::Stop {
+                thread: self.slot_of(Kind::Thread, [a, b], |_, c| {
+                    state(c) != Some(State::Stopped)
+                }),
+            },
+            What::Yield => Deed::Yield,
+            What::StopCurrent => Deed::StopCurrent,
+            What::Save => Deed::Save([u64::MAX - number(a, 1000); REGISTERS]),
+            _ => {
+                let current = model.current().and_then(|thread| model.thread(thread));
+                let left = current.and_then(|thread| thread.left).unwrap_or(1);
+                let used = [
+                    0,
+                    1,
+                    left - 1,
+                    left,
+                    left + 1,
+                    number(b, self.os.layout.machine.turn),
+                    u64::MAX,
+                ];
+                Deed::Charge(*a.get(&used))
+            }
+        }
+    }
+
+    /// Makes one argument of a call wrong, if it has any.
+    fn spoil_deed(&self, deed: Deed<Place>, op: &Op) -> Deed<Place> {
+        let [a, b, c, d, ..] = op.picks;
+        // A wrong slot. The second one half of the time, if there are two.
+        let skipped = number(d, 2);
+        let mut seen = 0;
+        let mut wrong = |slot| {
+            seen += 1;
+            if seen - 1 == skipped {
+                Ok::<_, Error>(spoil(slot, &self.os, a, [b, c]))
+            } else {
+                Ok(slot)
+            }
+        };
+        if number(b, 2) == 0 {
+            return deed.with(&mut wrong).unwrap();
+        }
+        let far =
+            [0x7fff_ffff_f000, 1 << 47, u64::MAX - 4095][usize::try_from(number(c, 3)).unwrap()];
+        match deed {
+            Deed::MapPage {
+                page,
+                space,
+                address,
+                access,
+            } => Deed::MapPage {
+                page,
+                space,
+                address: if skipped == 0 { address + 8 } else { far },
+                access,
+            },
+            Deed::MapTable { table, space, .. } => Deed::MapTable {
+                table,
+                space,
+                address: far,
+            },
+            Deed::Attach { thread, source, .. } => Deed::Attach {
+                thread,
+                index: 3 * skipped,
+                source,
+            },
+            Deed::SetRegisters {
+                thread,
+                stack,
+                argument,
+                ..
+            } => Deed::SetRegisters {
+                thread,
+                entry: far,
+                stack,
+                argument,
+            },
+            Deed::SetPriority { thread, .. } => Deed::SetPriority {
+                thread,
+                priority: 64 + skipped,
+            },
+            other => other.with(&mut wrong).unwrap(),
+        }
+    }
+
+    /// Makes an address usable, one PageTable after another, and maps a Page.
+    fn build(&mut self, op: &Op) {
+        let [a, b, c, d, e, ..] = op.picks;
+        let space = self.slot_of(Kind::AddressSpace, [c, d], |_, _| true);
+        let address = self.address(space, |_| true, e);
+        while self.os.model().missing_tables(self.object(space), address) > 0 {
+            if self.empty_table([a, b]).is_none() {
+                self.retype(op, Some(Kind::PageTable));
+            }
+            let Some(table) = self.empty_table([a, b]) else {
+                return;
+            };
+            let deed = Deed::MapTable {
+                table,
+                space,
+                address,
+            };
+            if self.os.act(&deed).is_err() {
+                return;
+            }
+        }
+        let Some(page) = self.free_page([a, b]) else {
+            return;
+        };
+        let access = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        let _ = self.os.act(&Deed::MapPage {
+            page,
+            space,
+            address,
+            access,
+        });
+    }
+
+    /// Gives a Thread a table, an address space and a priority, and starts it.
+    fn equip(&mut self, op: &Op) {
+        let [a, b, c, d, e, f, _] = op.picks;
+        let Deed::Start { thread } = self.deed(What::Start, op) else {
+            return;
+        };
+        for (index, kind) in [(1, Kind::CapTable), (2, Kind::AddressSpace)] {
+            let source = self.slot_of(kind, [c, d], |_, _| true);
+            let _ = self.os.act(&Deed::Attach {
+                thread,
+                index,
+                source,
+            });
+        }
+        let priority = number(e, 3);
+        let _ = self.os.act(&if number(f, 3) == 0 {
+            Deed::BootStart { thread, priority }
+        } else {
+            Deed::Start { thread }
+        });
+        // Sometimes a second one, so that Threads meet in a queue.
+        let other = self.slot_of(Kind::Thread, [b, a], |_, _| true);
+        let _ = self.os.act(&Deed::SetPriority {
+            thread: other,
+            priority,
+        });
     }
 
     /// Finds an Untyped and an empty slot of a table that was made from it.
@@ -404,8 +857,46 @@ impl Run {
         pick(&traps, picks[0])
     }
 
-    /// Makes a retype call that fits in what is free, unless it is spoiled.
-    fn retype(&mut self, op: &Op) {
+    /// Returns a kind of object that a call needs and that does not exist in a
+    /// state in which it could be used.
+    fn missing(&self, what: What, op: &Op) -> Option<Kind> {
+        let all = [op.picks[0], op.picks[1]];
+        let page = self.free_page(all);
+        let table = self.empty_table(all);
+        let space = self.find_of(Kind::AddressSpace, all, |_, _| true);
+        let thread = self.find_of(Kind::Thread, all, |_, cap| {
+            let thread = self.os.model().thread(cap.address);
+            thread.is_some_and(|thread| thread.state == State::Stopped)
+        });
+        match what {
+            What::MapPage | What::MapTable | What::Build | What::Equip if space.is_none() => {
+                Some(Kind::AddressSpace)
+            }
+            What::MapTable if table.is_none() => Some(Kind::PageTable),
+            What::MapPage | What::Build if page.is_none() => Some(Kind::Page),
+            What::Equip if thread.is_none() => Some(Kind::Thread),
+            _ => None,
+        }
+    }
+
+    /// Finds a Page that `map_page` accepts.
+    fn free_page(&self, picks: [Index; 2]) -> Option<Place> {
+        self.find_of(Kind::Page, picks, |_, cap| {
+            let readable = cap.rights.is_some_and(|rights| rights.read);
+            cap.mapped.is_none() && !cap.device && readable
+        })
+    }
+
+    /// Finds a PageTable that `map_table` accepts.
+    fn empty_table(&self, picks: [Index; 2]) -> Option<Place> {
+        self.find_of(Kind::PageTable, picks, |_, cap| {
+            cap.mapped.is_none() && self.os.model().is_empty_table(cap.address)
+        })
+    }
+
+    /// Makes a retype call that fits in what is free, unless it is spoiled. Makes
+    /// objects of the kind `wanted` if there is one.
+    fn retype(&mut self, op: &Op, wanted: Option<Kind>) {
         let [a, b, c, d, e, f, g] = op.picks;
         let model = self.os.model();
         // A retype without children resets, so the whole Untyped is free. If the
@@ -425,15 +916,15 @@ impl Run {
                 cap.is_some_and(|cap| cap.kind == Kind::Untyped) && dying(slot)
             })
         });
+        let least = wanted.map_or(1, |kind| 1 << kind.fixed_bits().unwrap());
         let source = blocked.flatten().or_else(|| {
             full_slot(&self.os, [a, b], true, |slot, cap| {
-                cap.kind == Kind::Untyped && room(slot, cap) > 0
+                cap.kind == Kind::Untyped
+                    && room(slot, cap) >= least
+                    && !(wanted.is_some() && cap.device)
             })
         });
-        let mut source = source.unwrap_or(Place::Table {
-            via: SELF,
-            index: 2,
-        });
+        let mut source = source.unwrap_or(self.own(2));
         let slot = model.find(source).ok();
         let cap = slot.and_then(|slot| Some((slot, model.cap(slot)?)));
         let (room, device) = cap.map_or((0, false), |(slot, cap)| (room(slot, cap), cap.device));
@@ -448,7 +939,14 @@ impl Run {
             kinds.extend([(Kind::Thread, 11), (Kind::Thread, 11)]);
             kinds.extend([(Kind::Endpoint, 6), (Kind::Endpoint, 6)]);
             kinds.extend([(Kind::Notification, 6), (Kind::Reply, 6)]);
-            kinds.push((Kind::PageTable, 12));
+            kinds.extend([(Kind::PageTable, 13), (Kind::AddressSpace, 13)]);
+            if is_large(&self.os) {
+                kinds.extend([(Kind::PageTable, 13); 5]);
+                kinds.extend([(Kind::Page, 12), (Kind::Thread, 11), (Kind::Thread, 11)]);
+            }
+        }
+        if let Some(kind) = wanted {
+            kinds = vec![(kind, u64::from(kind.fixed_bits().unwrap()))];
         }
         let fitting: Vec<_> = kinds.into_iter().filter(|k| 1 << k.1 <= room).collect();
         let large: Vec<_> = fitting
@@ -475,16 +973,13 @@ impl Run {
             // The first few are enough. More would favour the largest table.
             starts.extend(runs.take(3).map(|(_, index)| with_index(first, index)));
         }
-        let mut target = pick(&starts, f).unwrap_or(Place::Table {
-            via: SELF,
-            index: 1,
-        });
+        let mut target = pick(&starts, f).unwrap_or(self.own(1));
 
         let mut size = if kind.fixed_bits().is_some() { 0 } else { bits };
         let mut kind = kind.number();
         if op.spoiled {
             match number(g, 6) {
-                0 => kind = number(c, 10),
+                0 => kind = number(c, 11),
                 1 => size = number(d, 50),
                 2 => count = number(e, 300),
                 3 => source = spoil(source, &self.os, a, [d, e]),
@@ -515,6 +1010,7 @@ impl Run {
                 self.waiting.push(call);
             }
             Ok(Progress::Unfinished) => {
+                self.os.take_flush();
                 let _ = self.os.finish(&call, op.steps);
             }
             Ok(Progress::Done) | Err(_) => {}
@@ -524,6 +1020,7 @@ impl Run {
     /// Finishes everything that is unfinished, then takes back all RAM.
     fn end(mut self) -> Os {
         for call in std::mem::take(&mut self.waiting) {
+            self.os.take_flush();
             let _ = self.os.finish(&call, 3);
         }
         while self.os.sweep(7) == Progress::Unfinished {}
@@ -531,7 +1028,7 @@ impl Run {
         self.os.compare_pages();
 
         for index in 2..=5 {
-            let slot = Place::Table { via: SELF, index };
+            let slot = self.own(index);
             if self.os.model().find(slot).is_ok() {
                 let _ = self.os.finish(&Call::Revoke { slot }, 50);
             }
@@ -541,8 +1038,8 @@ impl Run {
 }
 
 /// Runs one whole sequence and returns the kernel at its end.
-fn run(ops: &[Op], subject: Subject) -> Os {
-    let mut run = Run::new(subject);
+fn run(ops: &[Op], scene: &'static Layout, subject: Subject) -> Os {
+    let mut run = Run::new(scene, subject);
     for op in ops {
         run.apply(op);
     }
@@ -556,7 +1053,7 @@ thread_local! {
 
 /// Runs a sequence and turns a panic into an error. The message is printed once,
 /// for the shortest sequence, and not for each attempt to shorten it.
-fn attempt(ops: &[Op], subject: Subject) -> Result<Os, String> {
+fn attempt(ops: &[Op], scene: &'static Layout, subject: Subject) -> Result<Os, String> {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let usual = panic::take_hook();
@@ -567,7 +1064,7 @@ fn attempt(ops: &[Op], subject: Subject) -> Result<Os, String> {
         }));
     });
     QUIET.set(true);
-    let result = panic::catch_unwind(|| run(ops, subject));
+    let result = panic::catch_unwind(|| run(ops, scene, subject));
     QUIET.set(false);
     result.map_err(|problem| {
         let text = problem.downcast_ref::<String>().cloned();
@@ -594,22 +1091,22 @@ fn config(cases: u32) -> Config {
         cases,
         failure_persistence: None,
         max_shrink_iters: 3000,
+        max_shrink_time: 20_000,
         ..Config::default()
     }
 }
 
 /// Runs random sequences on the core and on the model. See the top of this file
 /// for what is compared.
-#[test]
-fn the_core_behaves_like_the_model() {
-    let (usual, length) = if cfg!(miri) { (1, 12) } else { (150, 60) };
+fn compare_with_the_model(scene: &'static Layout, usual: u32, length: usize) {
     let seed = seed();
     let config = Config {
         rng_seed: RngSeed::Fixed(seed),
         ..config(cases(usual))
     };
-    let result = TestRunner::new(config).run(&ops(length), |ops| {
-        attempt(&ops, Subject::Core)
+    let ops = ops(length, scene.space.is_some());
+    let result = TestRunner::new(config).run(&ops, |ops| {
+        attempt(&ops, scene, Subject::Core)
             .map(drop)
             .map_err(TestCaseError::fail)
     });
@@ -618,21 +1115,35 @@ fn the_core_behaves_like_the_model() {
     }
 }
 
-/// The model keeps the rules in `invariants.md` in random sequences. Also counts
-/// what happened, because a generator that only causes errors tests nothing.
 #[test]
-#[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
-fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
+fn the_core_behaves_like_the_model() {
+    let (usual, length) = if cfg!(miri) { (1, 12) } else { (150, 60) };
+    compare_with_the_model(&SMALL, usual, length);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "one comparison reads all entries of all tables, which takes Miri minutes"
+)]
+fn the_core_behaves_like_the_model_with_threads_and_address_spaces() {
+    compare_with_the_model(&LARGE, 150, 80);
+}
+
+/// Runs sequences on the model alone and counts what happened, because a
+/// generator that only causes errors tests nothing. Fails if the model breaks an
+/// invariant.
+fn count_on_the_model(scene: &'static Layout, length: usize) -> BTreeMap<String, u32> {
     let mut tally = BTreeMap::new();
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     // Fewer would not reach every case.
     let sequences = cases(150).max(150);
     let mut runner = TestRunner::new_with_rng(config(sequences), rng);
-    let ops = ops(60);
+    let ops = ops(length, scene.space.is_some());
     for number in 0..sequences {
         let ops = ops.new_tree(&mut runner).unwrap().current();
         let subject = MODELS[usize::from(number % 3 == 0)];
-        match attempt(&ops, subject) {
+        match attempt(&ops, scene, subject) {
             Ok(os) => {
                 for (what, times) in os.tally {
                     *tally.entry(what).or_insert(0) += times;
@@ -641,19 +1152,43 @@ fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
             Err(problem) => panic!("{problem}"),
         }
     }
-
     println!("{tally:#?}");
-    for call in ["retype", "copy", "move", "delete", "revoke"] {
+    tally
+}
+
+/// Fails unless each of these calls succeeds more than `times` as often as it
+/// fails.
+fn mostly_succeed(tally: &BTreeMap<String, u32>, times: u32, calls: &[&str]) {
+    for call in calls {
         let count = |good: bool| -> u32 {
-            let ours = tally.iter().filter(|(what, _)| what.starts_with(call));
+            let ours = tally
+                .iter()
+                .filter(|(what, _)| what.split(':').next() == Some(call));
             ours.filter(|(what, _)| (what.ends_with("()") || what.ends_with("Done")) == good)
                 .filter(|(what, _)| !what.ends_with("Unfinished"))
-                .map(|(_, times)| times)
+                .map(|(_, count)| count)
                 .sum()
         };
         let (good, bad) = (count(true), count(false));
-        assert!(good > 2 * bad, "{call}: {good} succeed and {bad} fail");
+        assert!(good > times * bad, "{call}: {good} succeed and {bad} fail");
     }
+}
+
+/// Fails unless each of these errors and events came up.
+fn all_seen(tally: &BTreeMap<String, u32>, errors: &[(&str, Error)], events: &[&str]) {
+    let errors = errors.iter().map(|(call, e)| format!("{call}: {e:?}"));
+    for what in errors.chain(events.iter().map(|what| (*what).to_owned())) {
+        assert!(tally.contains_key(&what), "never seen: {what}");
+    }
+}
+
+/// The model keeps the rules in `invariants.md` in random sequences, and they
+/// reach every case.
+#[test]
+#[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
+fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
+    let tally = count_on_the_model(&SMALL, 60);
+    mostly_succeed(&tally, 2, &["retype", "copy", "move", "delete", "revoke"]);
     let errors = [
         ("retype", Error::InvalidSlot),
         ("retype", Error::EmptySlot),
@@ -670,23 +1205,75 @@ fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
         ("delete", Error::InvalidSlot),
         ("revoke", Error::EmptySlot),
     ];
-    let mut wanted: Vec<String> = errors.map(|(call, e)| format!("{call}: {e:?}")).into();
-    wanted.extend(
-        [
-            "retype: Unfinished",
-            "revoke: Unfinished",
-            "sweep: Unfinished",
-            "step of retype: reset",
-            "step of retype: emptied a slot",
-            "step of retype: finished a container",
-            "step of revoke: finished a container",
-            "step of sweep: finished a container",
-        ]
-        .map(str::to_owned),
-    );
-    for what in wanted {
-        assert!(tally.contains_key(&what), "never seen: {what}");
-    }
+    let events = [
+        "retype: Unfinished",
+        "revoke: Unfinished",
+        "sweep: Unfinished",
+        "step of retype: reset",
+        "step of retype: emptied a slot",
+        "step of retype: finished a container",
+        "step of revoke: finished a container",
+        "step of sweep: finished a container",
+    ];
+    all_seen(&tally, &errors, &events);
+}
+
+/// The same for the calls of M3.
+#[test]
+#[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
+fn the_sequences_with_threads_and_address_spaces_reach_every_case() {
+    let tally = count_on_the_model(&LARGE, 80);
+    let calls = [
+        "retype",
+        "copy",
+        "move",
+        "delete",
+        "revoke",
+        "map_page",
+        "map_table",
+        "unmap",
+        "attach",
+        "set_registers",
+        "set_priority",
+        "boot_start",
+        "start",
+        "stop",
+    ];
+    // Threads and mapped Pages are fewer than slots, so more calls miss.
+    mostly_succeed(&tally, 1, &calls);
+    let errors = [
+        ("copy", Error::CannotCopy),
+        ("map_page", Error::InvalidAddress),
+        ("map_page", Error::InvalidAccess),
+        ("map_page", Error::DeviceMemory),
+        ("map_page", Error::AlreadyMapped),
+        ("map_page", Error::AddressInUse),
+        ("map_page", Error::NoPageTable),
+        ("map_table", Error::InvalidAddress),
+        ("map_table", Error::AlreadyMapped),
+        ("map_table", Error::TableNotEmpty),
+        ("map_table", Error::AddressInUse),
+        ("unmap", Error::WrongKind),
+        ("attach", Error::InvalidSlot),
+        ("attach", Error::WrongKind),
+        ("set_registers", Error::InvalidAddress),
+        ("set_registers", Error::NotStopped),
+        ("set_priority", Error::InvalidPriority),
+        ("start", Error::NotConfigured),
+    ];
+    let events = [
+        "schedule: true",
+        "schedule: false",
+        "take_flush: true",
+        "take_flush: false",
+        "step of retype: waits for take_flush",
+        "step of revoke: emptied a table",
+        "step of sweep: emptied a table",
+        "a Thread was displaced",
+        "two Threads wait in one queue",
+        "the current Thread lost its address space",
+    ];
+    all_seen(&tally, &errors, &events);
 }
 
 /// Every planted mistake is found, so the comparison and the sequences are
@@ -695,12 +1282,17 @@ fn the_model_keeps_the_invariants_and_the_sequences_reach_every_case() {
 #[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
 fn the_sequences_find_planted_bugs() {
     for bug in Bug::ALL {
+        let scene = if bug.needs_address_spaces() {
+            &LARGE
+        } else {
+            &SMALL
+        };
         let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
         let mut runner = TestRunner::new_with_rng(config(1), rng);
-        let ops = ops(60);
+        let ops = ops(60, scene.space.is_some());
         let found = (1..=150).find(|_| {
             let ops = ops.new_tree(&mut runner).unwrap().current();
-            attempt(&ops, Subject::Model(Manner::Buggy(bug))).is_err()
+            attempt(&ops, scene, Subject::Model(Manner::Buggy(bug))).is_err()
         });
         println!("{bug:?}: found by sequence {found:?}");
         assert!(found.is_some(), "no sequence noticed {bug:?}");
