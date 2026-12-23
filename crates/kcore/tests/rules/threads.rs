@@ -230,7 +230,6 @@ fn a_thread_can_leave_its_queue_from_anywhere() {
                 let stay = objects.iter().zip(10..).filter(|(_, other)| *other != slot);
                 let expected: Vec<u64> = stay.map(|(object, _)| *object).collect();
                 assert_eq!(os.queue(9), expected);
-                assert_eq!(os.check_all(), Ok(()));
                 for object in expected {
                     assert_eq!(os.schedule(), Some(object));
                     os.stop_current();

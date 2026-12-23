@@ -98,6 +98,8 @@ fn unmapping_a_table_empties_that_table_only() {
 }
 
 /// `unmap` empties a PageTable "even if the PageTable itself is not mapped".
+/// Rule 19 allows such a table to hold entries, here because the one above it was
+/// emptied by `unmap`.
 #[test]
 fn an_unmapped_table_can_be_emptied() {
     check_spaces(|os| {

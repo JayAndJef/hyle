@@ -58,6 +58,7 @@ fn whole_map(os: &mut Os) -> [u64; 4] {
 /// "The back link of the entry names the capability's slot", and "An entry is
 /// empty exactly if its back link is 0, and then the entry itself is 0 too."
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_wrong_back_link_breaks_rule_6() {
     on_core(|os| {
         let entries = whole_map(os);
@@ -88,6 +89,7 @@ fn a_wrong_back_link_breaks_rule_6() {
 /// "The entry points to the capability's object and allows no more than its
 /// rights."
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_wrong_entry_breaks_rule_6() {
     on_core(|os| {
         let entries = whole_map(os);
@@ -116,6 +118,7 @@ fn a_wrong_entry_breaks_rule_6() {
 /// "every capability that records a mapping names an entry for programs, in a
 /// live PageTable or AddressSpace". The third word of a slot is the entry, plus 1.
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_wrong_mapping_in_a_capability_breaks_rule_6() {
     on_core(|os| {
         let entries = whole_map(os);
@@ -146,6 +149,7 @@ fn a_wrong_mapping_in_a_capability_breaks_rule_6() {
 /// Rule 16, one word of a Thread after another: its state, its priority and its
 /// links.
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_wrong_thread_breaks_rule_16() {
     on_core(|os| {
         let objects = [10, 11, 12, 13, 14].map(|slot| thread(os, slot, 5));
@@ -195,6 +199,7 @@ fn a_wrong_thread_breaks_rule_16() {
 
 /// "no dying one, is in any queue […]. A dying Thread is Stopped."
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_dying_thread_that_is_not_stopped_breaks_rule_16() {
     on_core(|os| {
         let object = thread(os, 10, 5);
@@ -211,6 +216,7 @@ fn a_dying_thread_that_is_not_stopped_breaks_rule_16() {
 /// level 1 only to Pages." Swaps what two capabilities are mapped to, with all
 /// links right, so that only the level is wrong.
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_page_in_the_wrong_level_breaks_rule_19() {
     on_core(|os| {
         make(os, Kind::PageTable, 4, 10);
@@ -254,6 +260,7 @@ fn a_page_in_the_wrong_level_breaks_rule_19() {
 /// Rule 20: "The entries for the kernel in each AddressSpace are equal to those
 /// that boot made, and their back links are 0."
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_changed_kernel_entry_breaks_rule_20() {
     on_core(|os| {
         make(os, Kind::AddressSpace, 1, 9);
@@ -278,6 +285,7 @@ fn a_changed_kernel_entry_breaks_rule_20() {
 /// Rule 21: "The Pages and PageTables that boot made without a capability overlap
 /// no object that a capability names, and no Untyped."
 #[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn boot_ram_in_an_untyped_breaks_rule_21() {
     on_core(|os| {
         make(os, Kind::Page, 1, 10);
