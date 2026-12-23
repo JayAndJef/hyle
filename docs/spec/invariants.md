@@ -8,16 +8,16 @@ These rules hold before and after every kernel operation, including an operation
 2. **RAM in use is never reset.** `used` of an Untyped goes down only when the Untyped has no children.
 3. **Free RAM is clear.** In an Untyped of ordinary RAM, every byte from `start + used` to its end is zero.
 4. **A child lies inside its parent.** If a capability's parent is an Untyped, the object lies between that Untyped's `start` and `start + used`.
-5. **Kernel objects are never mapped.** No program can read or write RAM that holds an object, other than a Page and the Untypeds around it. This follows from rules 1 and 6.
-6. **Mappings match capabilities.** Each entry for programs in a PageTable or AddressSpace is empty, was made at boot, or belongs to exactly one capability. That capability records the entry, and the back link of the entry names the capability's slot. The entry points to the capability's object and allows no more than its rights. An empty entry has no back link.
+5. **Kernel objects are never mapped.** No program can read or write RAM that holds an object, other than a Page and the Untypeds around it. This follows from rules 1, 6, 13, 19 and 21.
+6. **Mappings match capabilities.** Each entry for programs in a PageTable or AddressSpace is empty, was made at boot, or belongs to exactly one capability. That capability records the entry, and the back link of the entry names the capability's slot. The entry points to the capability's object and allows no more than its rights. The other way round, every capability that records a mapping names an entry for programs, in a live PageTable or AddressSpace or in a table made at boot, and the back link of that entry names the capability's slot. An entry is empty exactly if its back link is 0, and then the entry itself is 0 too.
 7. **Device memory stays device memory.** A child has the same `device` value as its parent, if both kinds have one. Only Untypeds and Pages lie in device memory.
 
 ## Capabilities
 
 8. **Links agree.** The links between slots form one tree below the root. If a slot names another as its neighbour, parent or child, that slot names it back.
 9. **The tree is complete.** Besides the root, the tree holds exactly the non-empty slots of live and dying containers and the headers of dying containers, each once.
-10. **Copies stay together.** A child of a capability that is neither an Untyped nor the root names the same object as its parent.
-11. **Children are in address order.** Two neighbouring children of one parent either name the same object, which two Untypeds never do, or the first one's object ends at or before the start of the second one's.
+10. **Copies stay together.** A child of a capability that is neither an Untyped nor the root names the same object as its parent. A PageTable has no children, because it cannot be copied.
+11. **Children are in address order.** Two neighbouring children of one parent either name the same object, which two Untypeds or two PageTables never do, or the first one's object ends at or before the start of the second one's.
 12. **A copy never gains power.** A child that names the same object as its parent has no right that the parent lacks. If the parent has a badge, the child has the same badge.
 13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished.
 14. **Dying containers are listed.** The kernel's list of dying containers holds exactly the containers that no capability names and that are not finished, each once.
@@ -25,21 +25,29 @@ These rules hold before and after every kernel operation, including an operation
 
 ## Threads and messages
 
-16. **A thread is in the queue its state says,** or in none. A Ready Thread is in the queue of its priority, exactly once. No other Thread, and no dying one, is in any queue. The links of a queue agree in both directions. Exactly the current Thread is Running.
+16. **A thread is in the queue its state says,** or in none. A Ready Thread is in the queue of its priority, exactly once. No other Thread, and no dying one, is in any queue. The links of a queue agree in both directions, its ends are the ones the kernel remembers, and the kernel's mark for "not empty" is right. A Thread in no queue has no links. The current Thread is Running, and no other one is. A dying Thread is Stopped. Every priority is at most 63.
 17. **An Endpoint's queue holds only senders or only receivers.** *(M4)*
 18. **A Reply names at most one thread,** and that thread is waiting for a reply. *(M4)*
 
 ## Address spaces
 
-19. **Tables have one level.** An entry of an AddressSpace leads to a PageTable. Going down from there, PageTables of levels 3 and 2 lead only to PageTables, and those of level 1 only to Pages. The same holds within a chain of PageTables that is not mapped in any AddressSpace: no table holds both Pages and PageTables.
-20. **The kernel's half is the same everywhere.** The entries for the kernel in each AddressSpace are equal to those that boot made.
+19. **Tables have one level.** An entry of an AddressSpace leads to a PageTable. Going down from there, PageTables of levels 3 and 2 lead only to PageTables, and those of level 1 only to Pages. A PageTable that is not mapped can still hold entries, if the table above it was finished. It then holds only Pages or only PageTables, and it cannot be mapped again before it is empty.
+20. **The kernel's half is the same everywhere.** The entries for the kernel in each AddressSpace are equal to those that boot made, and their back links are 0.
+21. **Boot's RAM is apart.** The Pages and PageTables that boot made without a capability overlap no object that a capability names, and no Untyped.
+
+The processor sets some bits of an entry by itself, to record that it was used. Rules 6 and 20 ignore those bits.
+
+## Rules that `check_all` cannot see
+
+22. **Old translations are announced.** If the processor may remember an entry that was cleared, the kernel's flag for that is set, and it is set until the processor has forgotten them. No RAM is reset while it is set.
+23. **Every Thread can be returned to.** The saved registers of a Thread have the segments of a program and only flags that a program can set, besides the one that lets interrupts in.
 
 ## What follows from them
 
 - **Finding the last capability takes three comparisons.** Compare a capability with its previous neighbour, its next neighbour and its first child. If none names the same object, it is the last one. A copy further away would break rule 10 or 11. If the parent names the object, so do all siblings, and an only child has its parent as its neighbour.
 - **An Untyped without children contains nothing.** Every live object has a capability in the tree (rule 9), and every dying container has its header there. By rules 4 and 11 they are below the Untyped they were made from. So it is safe to reset.
 - **No old mapping survives.** A Page is finished only with its last capability, and deleting a capability removes its mapping (rule 6). So when RAM is reused, no entry points to it.
-- **No old reference to a table survives.** When a table is finished, its back links lead to every capability that names one of its entries. Those capabilities then forget the entry.
+- **No old reference to a table survives.** When a table is finished, its back links lead to every capability that names one of its entries. Entries made at boot have no capability and are skipped. Those capabilities then forget the entry.
 - **Revoke is complete.** By rule 8 every descendant can be reached from the capability, so removing children until none is left removes them all.
 
 ## Example of a broken rule

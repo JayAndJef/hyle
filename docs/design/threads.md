@@ -2,7 +2,9 @@
 
 This page says how the kernel does what [Threads](../spec/threads.md) and [Address spaces](../spec/address-spaces.md) specify: where it keeps what, and which part of the code decides.
 
-**Status:** design for milestone M3. No code yet.
+**Status:** design for milestone M3, checked by two reviewers. No code yet.
+
+**Assumed:** the bootloader has masked the I/O APIC, so no device interrupts the processor. The kernel masks everything it can reach without the I/O APIC itself.
 
 ## Who does what
 
@@ -12,14 +14,28 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 
 1. The assembly code saves the program's registers on the kernel stack.
 2. The kernel copies them into the current Thread: `save_registers`.
-3. It handles the cause: a system call, a fault or the timer.
-4. It asks who runs now: `schedule`. Without an answer, it reports that no Thread is left and stops.
-5. It loads that Thread's address space, if it is not the loaded one or `take_flush` says that old translations must go.
-6. It copies the Thread's registers to the stack and returns to the program.
+3. It handles the cause, as the table below says.
+4. It tells `kcore` how much time has passed since the program ran last: `charge`.
+5. It asks who runs now: `schedule`. Without an answer, it reports that no Thread is left and stops.
+6. If the saved instruction address is not one that programs can have, it treats that as a fault of the Thread and goes back to step 5. `iretq` would fault in the kernel otherwise.
+7. It always calls `take_flush`. If the answer is yes, or if the Thread has another address space than the loaded one, it loads the Thread's.
+8. It sets the timer to the rest of the Thread's turn, unless the same Thread continues.
+9. It clears `ds`, `es`, `fs` and `gs`, copies the Thread's registers to the stack, and returns to the program.
 
-Between steps 2 and 6 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 176 bytes twice.
+| Cause | From a program | From the kernel |
+|---|---|---|
+| System call | `calls::handle` | Cannot happen |
+| Non-maskable interrupt, double fault, machine check | Report and stop the computer | The same |
+| Any other fault, also a debug exception | Report in debug builds, then `stop_current` | Report and stop the computer |
+| Timer | Acknowledge, then `sweep` for one budget of steps | Cannot happen: interrupts are off |
+| Spurious interrupt of the controller | Nothing. It must not be acknowledged | The same |
+| Any other interrupt | Acknowledge, and report in debug builds | The same |
 
-**The loaded address space can die** in step 3. The kernel then still runs on its table, and `kcore` marks its RAM as dead. This is harmless until the RAM is used for something else, because the kernel's half is still in place. Step 5 loads the kernel's own table if the next Thread has no address space, so the dead one is never loaded when the kernel leaves step 5.
+An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The two debug calls do not reach step 2 either: they answer at once and return.
+
+Between steps 2 and 9 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 192 bytes twice.
+
+**The loaded address space can die** in step 3. The kernel then still runs on its table, and `kcore` marks its RAM as dead. For a PageTable or AddressSpace the mark goes into the back links, so it never looks like an entry. The kernel's half stays in place until the RAM is used for something else, and that cannot happen before step 7. If the next Thread has no address space, step 7 loads the kernel's own table.
 
 ## Restarting a call
 
@@ -35,15 +51,18 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 264 | Priority |
 | 272, 280 | The next and the previous Thread in the queue, stored like the links of a slot |
 | 288 to 479 | 24 words of saved registers. x86-64 uses 22 |
-| 480 to 2,047 | Not used, all zero |
+| 480 | The rest of its turn, in units of the timer |
+| 488 to 2,047 | Not used, all zero |
 
-A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` writes the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel.
+A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel.
 
 ## Queues
 
 `Core` holds the first and last Thread of each of the 64 queues, and one 64-bit number with a bit for each queue that is not empty. The highest set bit is found in one instruction. The links are in the Threads, so queues need no RAM of their own.
 
-The current Thread is in no queue. When a Thread dies, `start_dying` takes it out of its queue, in the same step in which it leaves the derivation tree. So no queue ever names a dying Thread.
+The current Thread is in no queue. When a Thread dies, `start_dying` takes it out of its queue, in the same step in which it leaves the derivation tree, and sets its state to Stopped. So no queue ever names a dying Thread.
+
+`start`, `set_registers`, `set_priority`, `stop` and `attach` also work on Threads that other programs use. That needs no care: there is one processor, so every Thread except the current one is outside the kernel.
 
 ## Tables
 
@@ -60,20 +79,24 @@ slot 60: Page 0x5000, mapped at 0x8a018 ----> 0x8a018: 0x5000 + access bits
 | Operation | What it does to the links |
 |---|---|
 | `map_page`, `map_table` | Sets entry, back link and mapping |
-| `unmap`, `delete` | Clears all three |
+| `unmap`, `delete` | Clears all three. For a PageTable, also those of everything mapped in it |
 | `move` | Points the back link to the new slot |
 | `copy` | Leaves the copy unmapped |
-| A table is finished | For each back link, clears the mapping of that capability |
+| The last capability for an AddressSpace is deleted | Clears the links of everything mapped in it |
 
-**No recursion:** finishing a table does not finish what is mapped in it. A PageTable has 512 entries, so finishing one takes at most 512 short steps. That would make a `revoke` of many tables too long for one run, so finishing a table uses up 32 steps of the `Budget`, or what is left of it.
+**No recursion:** emptying a table does not finish or empty what is mapped in it. It has 512 entries, so this takes at most 512 short steps. That would make a `revoke` of many tables too long for one run. So `container::delete` and `empty_next_slot` report whether they emptied a table, and `revoke`, `retype` and `sweep` then use up 32 more steps of the `Budget`, or what is left of it.
 
-**Boot's tables:** boot makes the first program's PageTables by hand, with the same 8 KiB layout. No capability names them, so they are never finished.
+**Boot's tables:** boot takes and clears 8 KiB for each table of the first program and fills only the entries. `boot_object` then walks through the program's half and writes the all-ones back links. No capability names the lower tables, so they are never finished. When the AddressSpace is finished, its all-ones entries are skipped.
+
+**The kernel's half** has few entries: one for each 512 GiB of RAM, and one for the kernel itself. `Core` keeps a list of them and writes them into each new AddressSpace. So creating 256 AddressSpaces at once stays cheap.
+
+**The processor writes to entries too.** It sets bits that say that an entry was used, at any moment, also while the kernel runs. So `mem.rs` gets `read_entry` and `write_entry`, which use atomic accesses. Every comparison ignores the bits in `set_by_processor`. An entry is empty if its back link is 0.
 
 ## Old translations
 
-The processor remembers translations it has used (in its TLB), and also tables on the way to them. `kcore` sets a flag whenever it clears an entry, or finishes an AddressSpace. The kernel asks for it with `take_flush` before it returns to any program, and then loads the address space again, which forgets all translations of programs. Filling an empty entry needs nothing, because the processor does not remember that an entry was empty.
+The processor remembers translations it has used (in its TLB), and also tables on the way to them. `kcore` sets a flag whenever it clears an entry, or finishes an AddressSpace. The kernel asks for it with `take_flush` before it returns to any program, and then loads the address space again. That forgets all translations, because the kernel uses neither global pages nor address space numbers (PCID). Filling an empty entry needs nothing, because the processor does not remember that an entry was empty.
 
-**RAM is not reused before that.** The processor may write to a table it still remembers, to mark an entry as used. So a run of `retype` does not clear RAM while the flag is set. It ends with `Unfinished`, the kernel removes the old translations, and the next run continues.
+**RAM is not reused before that.** The processor may write to a table it still remembers, to mark an entry as used. So a run of `retype` does not clear RAM while the flag is set. It ends with `Unfinished`, the kernel removes the old translations, and the next run continues. So whoever repeats an unfinished call must call `take_flush` in between, or a `retype` never gets further. Tests must do the same.
 
 ## Types and signatures
 
@@ -86,7 +109,12 @@ pub const PROGRAM_END: u64 = 0x7fff_ffff_f000;
 
 /// What the processor wants its tables and registers to look like.
 #[derive(Clone, Copy)]
-pub struct Machine { pub tables: TableFormat, pub registers: RegisterFormat }
+pub struct Machine {
+    pub tables: TableFormat,
+    pub registers: RegisterFormat,
+    /// The length of a turn, in units of the timer.
+    pub turn: u64,
+}
 
 /// The bits of page table entries besides the address, which uses bits 12 to 51.
 #[derive(Clone, Copy)]
@@ -98,8 +126,9 @@ pub struct TableFormat {
     pub pages: [u64; 4],
     /// Bits that the processor sets by itself.
     pub set_by_processor: u64,
-    /// The table whose upper 256 entries every AddressSpace gets.
-    pub kernel_table: PhysAddr,
+    /// The entries for the kernel that every AddressSpace gets: position, from
+    /// 256 to 511, and value. A value of 0 marks an unused place in this list.
+    pub kernel: [(usize, u64); 8],
 }
 
 /// Where the kernel puts which register.
@@ -132,13 +161,16 @@ pub enum State { Stopped, Ready, Running }
 
 // kcore::ops
 impl Core {
-    /// Now also takes the formats.
+    /// Now also takes the formats. Stops the kernel if a position in them is out
+    /// of range.
     pub fn new(mem: Window, root: PhysAddr, machine: Machine) -> Self;
-    /// Boot only. Makes the Thread in `thread` Ready with this priority. Replaces
-    /// `set_current` in the kernel, which then calls `schedule`.
+    /// Boot only. Gives a Thread this priority and starts it. The kernel calls
+    /// `attach` and `set_registers` before, and `schedule` after. Replaces
+    /// `set_current`.
     pub fn boot_start(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error>;
 
     // The calls, on slots that were looked up already.
+    /// `access` includes Read: `calls` checks that, and that no bit is unknown.
     pub fn map_page(&mut self, page: SlotAddr, space: SlotAddr, address: u64, access: Rights) -> Result<(), Error>;
     pub fn map_table(&mut self, table: SlotAddr, space: SlotAddr, address: u64) -> Result<(), Error>;
     pub fn unmap(&mut self, slot: SlotAddr) -> Result<(), Error>;
@@ -153,11 +185,15 @@ impl Core {
     // For the kernel, on every entry.
     /// Stores the registers in the current Thread. Does nothing without one.
     pub fn save_registers(&mut self, registers: &[u64; REGISTERS]);
-    /// The timer fired: the current Thread goes to the back of its queue.
-    pub fn tick(&mut self);
-    /// The current Thread caused a fault: it stops.
+    /// The current Thread has used this much time. If its turn is over, it goes to
+    /// the back of its queue with a new one, and no Thread is current.
+    pub fn charge(&mut self, used: u64);
+    /// Returns the rest of the current Thread's turn. Never 0.
+    pub fn time_left(&self) -> Option<u64>;
+    /// The current Thread caused a fault: it stops, and no Thread is current.
     pub fn stop_current(&mut self);
-    /// Chooses who runs now, and makes it the current Thread.
+    /// Chooses who runs now, and makes it the current Thread. The one that is
+    /// current stays, unless a Thread with a higher priority is Ready.
     pub fn schedule(&mut self) -> Option<PhysAddr>;
     /// Returns the registers of the current Thread.
     pub fn registers(&self) -> Option<[u64; REGISTERS]>;
@@ -174,7 +210,13 @@ pub enum BootObject { Thread, AddressSpace }
 pub fn handle(core: &mut Core, budget: &mut Budget);
 ```
 
-`calls::call` stays as it is and gets the new numbers. `handle` is built on it: it writes the result 0 before the call, because a Thread that stops itself is not current any more afterwards.
+`calls::call` gets the new numbers. Its outcome `CallerDied` becomes `NotCurrent`, because `stop` and `yield` also leave no current Thread. `handle` is built on it:
+
+1. Read the call's number and arguments from the current Thread.
+2. Store the result 0. A Thread that stops itself is not current any more afterwards, but must find a result when it is started again.
+3. Make the call.
+4. If it returned an error, store that. The caller is still current then, because a call that fails changes nothing. The two exceptions, `retype` and `revoke`, can kill the caller, and then the outcome is `NotCurrent`.
+5. If it must be repeated, store the number again and move the instruction address back.
 
 | File | Holds |
 |---|---|
@@ -184,8 +226,20 @@ pub fn handle(core: &mut Core, budget: &mut Budget);
 
 ## The timer
 
-The kernel uses the timer in the processor's own interrupt controller, through its x2APIC registers. At boot it measures the speed of that timer against the old PC timer (PIT), whose speed is fixed, and sets it to fire every 10 ms.
+The kernel uses the timer in the processor's own interrupt controller (APIC), through its x2APIC registers. It fires once, when the turn of the running Thread is over. A repeating timer could fire again before the program had executed anything.
 
-On each tick the kernel acknowledges the interrupt, calls `tick`, and then empties dying containers with `sweep` for one budget of steps.
+The kernel remembers what the timer showed when it last looked. Step 4 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
 
-Interrupts are on while a program runs and off in the kernel. The old interrupt controller (PIC) is turned off, and no device interrupt is routed anywhere before M5.
+**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
+
+**Turning the controller on**, in this order, because the processor refuses or ignores other orders:
+
+1. Stop with an error if the processor has no x2APIC.
+2. In `IA32_APIC_BASE`, set the bit that enables the APIC, and only then the one for x2APIC. Keep all other bits.
+3. Set the bit that enables it in software, together with the number of the spurious interrupt, 255.
+4. Set the task priority to 0. Otherwise the timer may never get through.
+5. Mask all local interrupt sources.
+6. Acknowledge interrupts that the firmware left unfinished, because they block others.
+7. Set up the timer.
+
+The old interrupt controller (PIC) is moved to the numbers 32 to 47, away from those of faults, and then masked. The timer uses number 48. All 256 numbers get a handler, so that an unexpected interrupt is not mistaken for a fault of the running Thread. The debug registers are cleared, so that no old breakpoint can hit in the kernel.

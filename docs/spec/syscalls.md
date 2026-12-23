@@ -1,8 +1,8 @@
 # System calls
 
-A system call is how a program asks the kernel to do something. This page specifies the five calls that work on capabilities.
+A system call is how a program asks the kernel to do something. This page specifies the calls for capabilities, address spaces and Threads.
 
-**Not specified yet:** thread control and mapping (M3), messages and signals (M4), interrupts and I/O ports (M5).
+**Not specified yet:** messages and signals (M4), interrupts and I/O ports (M5).
 
 ## Naming a slot
 
@@ -117,7 +117,11 @@ Deleting an empty slot succeeds. The only errors are those of finding the slot.
 
 When the call succeeds, nothing made from the capability is left. After revoking an Untyped, all its RAM can be used again.
 
-**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay. If the calling thread is a descendant, the call stops as soon as the thread dies. seL4 has the same limits. To avoid them, revoke from a thread and a table that do not descend from the capability. If the capability was for an Untyped made at boot, its RAM is lost for good, as [Objects](objects.md#losing-ram-for-good) explains.
+**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay. If the calling thread is a descendant, the call stops as soon as the thread dies.
+
+The call also cannot finish if it takes away something else that the caller needs. The capabilities in slots 1 and 2 of its Thread are copies, so revoking their originals leaves it without a CapTable or address space. Revoking an Untyped that its code Pages or PageTables came from makes its next instruction a fault.
+
+To avoid all this, the calling Thread, its CapTable, its AddressSpace, and the PageTables and Pages of its code must not descend from the capability. If the capability was for an Untyped made at boot, its RAM is lost for good, as [Objects](objects.md#losing-ram-for-good) explains.
 
 **Revoke is sure to finish only if it is faster than the copying.** Another thread that holds a descendant can copy it or retype it between two steps. A caller with a higher priority than those threads always finishes.
 
@@ -127,10 +131,10 @@ When the call succeeds, nothing made from the capability is left. After revoking
 
 Checks, in order:
 
-1. `address` is a multiple of 4,096 below `0x7fff_ffff_f000`: `InvalidAddress`.
+1. `address` is a multiple of 4,096 below `0x7fff_ffff_f000` (`InvalidAddress`), and `access` has the bit for Read and no unknown one (`InvalidAccess`).
 2. `page` holds a Page, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `page`.
 3. The Page is not device memory: `DeviceMemory`. M5 lifts this.
-4. `access` is allowed: `InvalidAccess`.
+4. The capability has every right in `access`: `InvalidAccess`.
 5. The capability is not mapped: `AlreadyMapped`.
 6. All three PageTables on the way exist: `NoPageTable`.
 7. Nothing is mapped at the address: `AddressInUse`.
@@ -149,9 +153,7 @@ Checks, in order:
 
 ## unmap
 
-`unmap(slot)` removes the mapping of a Page or PageTable capability. When it returns, no program can use the mapping. If there is none, the call succeeds and does nothing.
-
-What is mapped in a PageTable stays in it, but no address leads there any more.
+`unmap(slot)` removes the mapping of a Page or PageTable capability, if it has one. For a PageTable, it also unmaps everything that is mapped directly in it, even if the PageTable itself is not mapped. When the call returns, no program can use the old mappings.
 
 Check: `slot` holds a Page or a PageTable: `EmptySlot`, `WrongKind`.
 
@@ -179,9 +181,11 @@ Checks, in order: `entry` is below `0x7fff_ffff_f000` (`InvalidAddress`), `threa
 
 Checks, in order: `priority` is at most 63 and at most the caller's own (`InvalidPriority`), `thread` holds a Thread (`EmptySlot`, `WrongKind`).
 
+A Thread that lowers its own priority cannot raise it again by itself. If a Ready Thread then has a higher priority, that one runs, and the caller goes to the front of its new queue.
+
 ## start and stop
 
-`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority. It continues with the registers it has. For a Ready or Running Thread, the call does nothing.
+`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. For a Ready or Running Thread, the call does nothing.
 
 `stop(thread)` makes a Thread Stopped. Its registers stay as they are. If the caller stops itself, its call returns 0 after somebody starts it again.
 
@@ -197,7 +201,7 @@ Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start
 
 Other threads can run in between. If one of them deletes the capability being revoked, the next run fails with `EmptySlot`, and the remaining descendants stay. If it also puts another capability into the slot, the next run revokes that one. Threads that share a CapTable must agree on who uses which slot.
 
-All other calls always finish in one run. The longest is deleting a PageTable, or the last capability for an AddressSpace, because the kernel looks at up to 512 entries.
+All other calls always finish in one run. The longest is deleting or unmapping a PageTable, or deleting the last capability for an AddressSpace, because the kernel looks at up to 512 entries.
 
 ## Example: taking memory back
 

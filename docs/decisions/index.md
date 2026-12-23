@@ -135,7 +135,7 @@ The upper 32 bits name a table and the lower 32 bits a slot in it. All calls the
 
 ## 30. The kernel returns to programs with `iretq`
 
-`sysretq` is faster, but faults in kernel mode on the program's stack if the return address is invalid. Several operating systems had security holes because of this. `iretq` has no such case. It can change once there are measurements.
+`sysretq` is faster, but faults in kernel mode on the program's stack if the return address is invalid. Several operating systems had security holes because of this. `iretq` can fault too if the return address is invalid, but it does so on the kernel's own stack. The kernel also checks the address before it returns. The choice can change once there are measurements.
 
 *Added in M2.*
 
@@ -174,5 +174,12 @@ This is the newer way to talk to the interrupt controller inside the processor, 
 ## 36. The core gets the formats of the processor as numbers
 
 `kcore` decides what is mapped and which Thread runs, so it must write page table entries and saved registers. It contains no format of its own. The `kernel` crate hands it a structure of plain numbers at boot, such as the bits of an entry that can be written. So `kcore` stays the same for ARM, and tests can use any format.
+
+*Added in M3.*
+
+## 37. Smaller differences from seL4 in mapping
+
+- `map_page` fails if it asks for a right that the capability lacks. seL4 maps with fewer rights instead, and the program notices only when it faults.
+- To change the access of a mapping, a program unmaps and maps again. seL4 can do it in one call. A second call can come when something needs it.
 
 *Added in M3.*

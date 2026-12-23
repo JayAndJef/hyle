@@ -13,6 +13,7 @@ A program puts numbers into registers and executes the `syscall` instruction.
 | `rax` | Number of the call | 0 for success, otherwise the number of the error |
 | `rdi`, `rsi`, `rdx`, `r10`, `r8` | Arguments 1 to 5 | Unchanged |
 | `rcx`, `r11` | Anything | Changed by the processor |
+| `ds`, `es`, `fs`, `gs` | Anything | 0. The kernel clears them whenever it returns to a program, also after an interrupt |
 | All others | Anything | Unchanged |
 
 Arguments a call does not use are ignored.
