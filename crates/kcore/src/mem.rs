@@ -143,12 +143,6 @@ impl Window {
         Some((block.start, block.len))
     }
 
-    /// Returns the address of the first byte of the first block and its number of
-    /// bytes.
-    pub const fn range(&self) -> (PhysAddr, u64) {
-        (self.first.start, self.first.len)
-    }
-
     /// Returns where `len` bytes from `start` on can be reached, or `None` if
     /// they are not all inside one block.
     fn find(&self, start: PhysAddr, len: u64) -> Option<*mut u8> {
