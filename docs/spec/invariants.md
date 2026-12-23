@@ -1,6 +1,6 @@
 # Invariants
 
-These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked yet:** rules marked M3 or M4, whose objects do not exist yet.
+These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules marked M3 or M4, whose objects do nothing yet.
 
 ## Memory
 

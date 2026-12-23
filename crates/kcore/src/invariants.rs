@@ -781,6 +781,61 @@ mod tests {
     }
 
     #[test]
+    fn rule_13_more_ram_used_than_there_is() {
+        with_scene(|mut scene| {
+            let untyped = scene.untyped;
+            store_used(scene.core.mem_mut(), untyped, 0x4040);
+            assert_eq!(scene.rule(), Some(13));
+        });
+    }
+
+    #[test]
+    fn rule_13_an_untyped_that_is_too_small() {
+        with_scene(|mut scene| {
+            let cap = Cap::Untyped {
+                start: object(&scene, scene.first),
+                size: SizeBits::new(5).unwrap(),
+                used: 0,
+                device: false,
+            };
+            store_cap(scene.core.mem_mut(), scene.first, cap);
+            assert_eq!(scene.rule(), Some(13));
+        });
+    }
+
+    #[test]
+    fn rule_13_two_sizes_for_one_table() {
+        with_scene(|mut scene| {
+            let source = scene.tables[0];
+            let empty = scene.empty;
+            scene.core.copy(source, empty, Rights::ALL, 0).unwrap();
+            assert_eq!(scene.rule(), None);
+            let cap = Cap::CapTable {
+                object: object(&scene, source),
+                size: SizeBits::new(7).unwrap(),
+            };
+            store_cap(scene.core.mem_mut(), empty, cap);
+            assert_eq!(scene.rule(), Some(13));
+        });
+    }
+
+    #[test]
+    fn rule_13_a_root_or_a_dying_header_in_an_ordinary_slot() {
+        let dying = Cap::Dying {
+            container: Container::Thread,
+            position: 1,
+            older: None,
+            newer: None,
+        };
+        for wrong in [Cap::Root, dying] {
+            with_scene(|mut scene| {
+                store_cap(scene.core.mem_mut(), scene.empty, wrong);
+                assert_eq!(scene.rule(), Some(13));
+            });
+        }
+    }
+
+    #[test]
     fn rule_14_a_dying_container_missing_from_the_list() {
         with_scene(|mut scene| {
             let headers = scene.tables.map(|slot| SlotAddr::new(object(&scene, slot)));
