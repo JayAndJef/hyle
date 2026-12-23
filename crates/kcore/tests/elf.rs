@@ -220,6 +220,7 @@ fn a_file_that_ends_early_is_refused() {
 /// Damages each field of the header. A field that the kernel does not use may
 /// have any value.
 #[test]
+#[cfg_attr(miri, ignore = "many files, and `elf.rs` has no unsafe code")]
 fn each_field_of_the_header_is_checked_or_not_used() {
     let refused: [(usize, &[u8], BootError); 21] = [
         (0, &[0], BootError::NotElf),
@@ -271,6 +272,7 @@ fn each_field_of_the_header_is_checked_or_not_used() {
 
 /// Damages each field of the entry for the variables, which is the last one.
 #[test]
+#[cfg_attr(miri, ignore = "many files, and `elf.rs` has no unsafe code")]
 fn each_field_of_a_segment_is_checked_or_not_used() {
     let entry = HEADER + 2 * ENTRY;
     let number = |at: usize, value: u64| damaged(entry + at, &value.to_le_bytes());
@@ -447,7 +449,7 @@ fn read(file: &[u8]) {
 
 proptest! {
     #![proptest_config(Config {
-        cases: if cfg!(miri) { 4 } else { 4000 },
+        cases: if cfg!(miri) { 1 } else { 4000 },
         failure_persistence: None,
         ..Config::default()
     })]
