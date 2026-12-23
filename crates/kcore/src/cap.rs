@@ -680,3 +680,125 @@ mod tests {
         assert_eq!(Container::Thread.last_slot(), 3);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Returns any size.
+    fn any_size() -> SizeBits {
+        let size = SizeBits::new(kani::any());
+        // TRUST: these are all sizes there are.
+        kani::assume(size.is_some());
+        size.unwrap_or(SizeBits::MAX)
+    }
+
+    /// Returns any rights.
+    fn any_rights() -> Rights {
+        Rights {
+            read: kani::any(),
+            write: kani::any(),
+            extra: kani::any(),
+        }
+    }
+
+    /// Returns any link that can be stored.
+    fn any_link() -> Option<SlotAddr> {
+        let address = PhysAddr::new(kani::any());
+        // TRUST: slots start at multiples of 64. `decode_link` stops the kernel
+        // for any other address.
+        kani::assume(address.is_aligned(SizeBits::SMALL_OBJECT));
+        kani::any::<bool>().then(|| SlotAddr::new(address))
+    }
+
+    /// Returns any value of `Cap`.
+    fn any_cap() -> Cap {
+        let object = PhysAddr::new(kani::any());
+        let rights = any_rights();
+        let badge = kani::any();
+        let device = kani::any();
+        let size = any_size();
+        match kani::any::<u8>() {
+            0 => Cap::Root,
+            1 => Cap::Dying {
+                container: if kani::any() {
+                    Container::CapTable(size)
+                } else {
+                    Container::Thread
+                },
+                position: kani::any(),
+                older: any_link(),
+                newer: any_link(),
+            },
+            2 => Cap::Untyped {
+                start: object,
+                size,
+                used: kani::any(),
+                device,
+            },
+            3 => Cap::CapTable { object, size },
+            4 => Cap::Thread { object },
+            5 => Cap::Endpoint {
+                object,
+                rights,
+                badge,
+            },
+            6 => Cap::Notification {
+                object,
+                rights,
+                badge,
+            },
+            7 => Cap::Reply { object },
+            8 => Cap::PageTable { object },
+            9 => Cap::Page {
+                object,
+                rights,
+                device,
+            },
+            _ => Cap::Empty,
+        }
+    }
+
+    /// Returns the rights and the badge of a capability that has them.
+    fn power(cap: Cap) -> (Rights, u64) {
+        match cap {
+            Cap::Endpoint { rights, badge, .. } | Cap::Notification { rights, badge, .. } => {
+                (rights, badge)
+            }
+            Cap::Page { rights, .. } => (rights, 0),
+            _ => (Rights::NONE, 0),
+        }
+    }
+
+    /// Storing a capability and loading it again changes nothing.
+    #[kani::proof]
+    fn decode_undoes_encode() {
+        let cap = any_cap();
+        assert!(Cap::decode(cap.encode()) == cap);
+    }
+
+    /// A copy names the same object, has only rights that both its source and the
+    /// caller's choice have, and never replaces a badge (rule 12).
+    #[kani::proof]
+    fn a_copy_never_gains_power() {
+        let source = any_cap();
+        let chosen = any_rights();
+        let badge: u64 = kani::any();
+        let copy = source.with_at_most(chosen);
+        let copy = if badge == 0 {
+            copy
+        } else {
+            match copy.with_badge(badge) {
+                Ok(copy) => copy,
+                Err(_) => return,
+            }
+        };
+        let (had, old_badge) = power(source);
+        let (has, new_badge) = power(copy);
+        assert!(!has.read || (had.read && chosen.read));
+        assert!(!has.write || (had.write && chosen.write));
+        assert!(!has.extra || (had.extra && chosen.extra));
+        assert!(old_badge == 0 || new_badge == old_badge);
+        assert!(source.object() == copy.object());
+    }
+}

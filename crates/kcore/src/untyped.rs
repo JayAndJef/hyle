@@ -99,3 +99,75 @@ mod tests {
         assert_eq!(after_reset_step(12288), 8192);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any size, or none if the proof does not need to look at this case.
+    fn any_size() -> SizeBits {
+        let size = SizeBits::new(kani::any());
+        // TRUST: these are all sizes there are.
+        kani::assume(size.is_some());
+        size.unwrap_or(SizeBits::MAX)
+    }
+
+    /// Returns any `used` that an Untyped of this size can have.
+    fn any_used(untyped: SizeBits) -> u64 {
+        let used = kani::any();
+        // TRUST: `check_all` tests this for every Untyped (rule 13).
+        kani::assume(used <= untyped.bytes());
+        used
+    }
+
+    /// Returns any number of objects that `Count` allows.
+    fn any_count() -> u64 {
+        let count = kani::any();
+        // TRUST: `Count::new` refuses every other number.
+        kani::assume(count >= 1 && count <= 256);
+        count
+    }
+
+    /// New objects never overlap anything made before, never reach past the end
+    /// of the Untyped, and start at a multiple of their size.
+    #[kani::proof]
+    fn new_objects_lie_in_the_free_part() {
+        let untyped = any_size();
+        let object = any_size();
+        let used = any_used(untyped);
+        let count = any_count();
+        if let Some(room) = place(used, untyped, object, count) {
+            assert!(room.first >= used);
+            assert!(room.end <= untyped.bytes());
+            assert!(room.first % object.bytes() == 0);
+            assert!(room.end - room.first == object.bytes() * count);
+        }
+    }
+
+    /// `place` fails only if there is no room at any offset.
+    #[kani::proof]
+    fn room_is_found_if_there_is_any() {
+        let untyped = any_size();
+        let object = any_size();
+        let used = any_used(untyped);
+        let count = any_count();
+        if place(used, untyped, object, count).is_none() {
+            let first: u64 = kani::any();
+            let is_candidate = first >= used
+                && first <= untyped.bytes()
+                && PhysAddr::new(first).is_aligned(object);
+            if is_candidate {
+                assert!(object.bytes() * count > untyped.bytes() - first);
+            }
+        }
+    }
+
+    /// Each step of a reset frees at least 1 and at most 4,096 bytes.
+    #[kani::proof]
+    fn a_reset_step_makes_progress() {
+        let used: u64 = kani::any();
+        let next = after_reset_step(used);
+        assert!(used == 0 || next < used);
+        assert!(used - next <= RESET_STEP);
+    }
+}

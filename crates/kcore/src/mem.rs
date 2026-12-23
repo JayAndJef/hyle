@@ -217,6 +217,24 @@ pub(crate) mod testing {
     }
 }
 
+/// Makes windows for the proofs of this crate.
+#[cfg(kani)]
+pub(crate) mod proving {
+    use super::*;
+
+    /// A block of RAM with the alignment that `Window::new` asks for.
+    #[repr(C, align(64))]
+    pub(crate) struct Ram(pub [u64; 32]);
+
+    /// Returns a window onto `ram` at the physical address `start`. Drop it before
+    /// using `ram` again.
+    pub(crate) fn window(ram: &mut Ram, start: PhysAddr) -> Window {
+        // SAFETY: the block is aligned, initialised and 4,096 bytes long. The
+        // proofs reach it only through the window while that exists.
+        unsafe { Window::new(ram.0.as_mut_ptr().cast(), start, 256) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::testing::with_window;

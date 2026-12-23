@@ -229,7 +229,9 @@ fn arm() -> Result<String> {
 /// Runs the bounded proofs. Kani uses its own compiler, not the one that builds
 /// the kernel.
 fn kani() -> Result<String> {
-    cargo("kani", &["kani", "-p", "kcore"])?;
+    // Three at a time, because one proof can need more than a gigabyte.
+    let arguments = ["kani", "-p", "kcore", "-j", "3", "--output-format", "terse"];
+    cargo("kani", &arguments)?;
     match sum_before(&read_log("kani")?, " successfully verified harnesses") {
         0 => Err("no proof ran".to_owned()),
         proofs => Ok(format!("{proofs} proofs")),
