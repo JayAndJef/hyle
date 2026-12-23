@@ -248,6 +248,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri makes the bytes unreadable instead")]
+    #[cfg_attr(not(debug_assertions), ignore = "release builds mark nothing")]
     fn a_dead_object_is_marked_and_its_neighbours_are_not() {
         with_window(START.raw(), 1, |mut mem| {
             let object = PhysAddr::new(START.raw() + 64);
