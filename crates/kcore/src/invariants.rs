@@ -527,3 +527,295 @@ fn check_dying_list(core: &Core, expected: u64) -> Result<(), Violation> {
     }
     ensure(found == expected, 14, core.root())
 }
+
+#[cfg(test)]
+mod tests {
+    //! Each test breaks one rule on purpose, because a checker that never
+    //! complains would go unnoticed.
+
+    use core::num::NonZeroU32;
+
+    use super::*;
+    use crate::mem::testing::with_window;
+    use crate::ops::{Budget, Count, Progress};
+    use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
+
+    const START: u64 = 0x10_0000;
+
+    /// Two Endpoints, a copy of the second one, two CapTables and a Page, all
+    /// made from one Untyped.
+    struct Scene {
+        core: Core,
+        table: SlotAddr,
+        untyped: SlotAddr,
+        first: SlotAddr,
+        second: SlotAddr,
+        copy: SlotAddr,
+        tables: [SlotAddr; 2],
+        page: SlotAddr,
+        empty: SlotAddr,
+    }
+
+    impl Scene {
+        fn rule(&self) -> Option<u8> {
+            check_all(&self.core).err().map(|violation| violation.rule)
+        }
+    }
+
+    fn retype(core: &mut Core, table: SlotAddr, kind: ObjectType, first: u64, count: u64) {
+        let source = core.slot(table, 2).unwrap();
+        let target = core
+            .slots(table, first, Count::new(count).unwrap())
+            .unwrap();
+        let mut budget = Budget::new(NonZeroU32::MAX);
+        while core.retype(source, kind, target, &mut budget) != Ok(Progress::Done) {}
+    }
+
+    /// Runs `test` on a scene that breaks no rule.
+    fn with_scene(test: impl FnOnce(Scene)) {
+        with_window(START, 16, |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START));
+            let table = core.boot_table(PhysAddr::new(START + 0x1000), SizeBits::PAGE);
+            let untyped = core.slot(table, 2).unwrap();
+            let size = SizeBits::new(15).unwrap();
+            core.boot_untyped(untyped, PhysAddr::new(START + 0x8000), size, false);
+            let small = SizeBits::new(8).unwrap();
+            retype(&mut core, table, ObjectType::Endpoint, 3, 2);
+            retype(&mut core, table, ObjectType::CapTable(small), 6, 2);
+            retype(&mut core, table, ObjectType::Page, 8, 1);
+            let at = |index| core.slot(table, index).unwrap();
+            let (second, copy) = (at(4), at(5));
+            let scene = Scene {
+                table,
+                untyped,
+                first: at(3),
+                second,
+                copy,
+                tables: [at(6), at(7)],
+                page: at(8),
+                empty: at(9),
+                core,
+            };
+            let mut scene = scene;
+            let read_only = Rights {
+                read: true,
+                ..Rights::NONE
+            };
+            scene.core.copy(second, copy, read_only, 0).unwrap();
+            assert_eq!(scene.rule(), None);
+            test(scene);
+        });
+    }
+
+    fn endpoint(object: PhysAddr, rights: Rights, badge: u64) -> Cap {
+        Cap::Endpoint {
+            object,
+            rights,
+            badge,
+        }
+    }
+
+    fn object(scene: &Scene, slot: SlotAddr) -> PhysAddr {
+        scene.core.cap(slot).object().unwrap().0
+    }
+
+    #[test]
+    fn rule_1_two_objects_in_one_place() {
+        with_scene(|mut scene| {
+            let object = object(&scene, scene.first);
+            store_cap(scene.core.mem_mut(), scene.second, Cap::Reply { object });
+            // The copy still names the old object, so remove it first.
+            let copy = scene.copy;
+            scene.core.delete(copy);
+            assert_eq!(scene.rule(), Some(1));
+        });
+    }
+
+    #[test]
+    fn rule_3_free_ram_is_not_clear() {
+        with_scene(|mut scene| {
+            let last = PhysAddr::new(START + 0xffff);
+            scene.core.mem_mut().write_byte(last, 1);
+            assert_eq!(scene.rule(), Some(3));
+        });
+    }
+
+    #[test]
+    fn rule_4_used_ends_before_a_child() {
+        with_scene(|mut scene| {
+            let untyped = scene.untyped;
+            store_used(scene.core.mem_mut(), untyped, 64);
+            assert_eq!(scene.rule(), Some(4));
+        });
+    }
+
+    #[test]
+    fn rule_7_a_page_changes_its_kind_of_memory() {
+        with_scene(|mut scene| {
+            let cap = Cap::Page {
+                object: object(&scene, scene.page),
+                rights: Rights::ALL,
+                device: true,
+            };
+            store_cap(scene.core.mem_mut(), scene.page, cap);
+            assert_eq!(scene.rule(), Some(7));
+        });
+    }
+
+    #[test]
+    fn rule_8_any_single_wrong_link() {
+        for link in [Link::Prev, Link::Next, Link::FirstChild, Link::LastChild] {
+            for wrong in [0, 1, 2] {
+                with_scene(|mut scene| {
+                    let to = [None, Some(scene.first), Some(scene.page)][wrong];
+                    let slot = scene.second;
+                    if crate::slot::load_link(scene.core.mem(), slot, link) != to {
+                        store_link(scene.core.mem_mut(), slot, link, to);
+                        assert_eq!(scene.rule(), Some(8), "{link:?} {to:?}");
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn rule_8_a_link_out_of_the_ram() {
+        with_scene(|mut scene| {
+            let outside = SlotAddr::new(PhysAddr::new(0x40));
+            store_link(
+                scene.core.mem_mut(),
+                scene.copy,
+                Link::FirstChild,
+                Some(outside),
+            );
+            store_link(
+                scene.core.mem_mut(),
+                scene.copy,
+                Link::LastChild,
+                Some(outside),
+            );
+            assert_eq!(scene.rule(), Some(8));
+        });
+    }
+
+    #[test]
+    fn rule_9_a_capability_outside_the_tree() {
+        with_scene(|mut scene| {
+            let cap = scene.core.cap(scene.first);
+            store_cap(scene.core.mem_mut(), scene.empty, cap);
+            assert_eq!(scene.rule(), Some(9));
+        });
+    }
+
+    #[test]
+    fn rule_9_a_slot_in_the_tree_that_no_container_holds() {
+        with_scene(|mut scene| {
+            // The Page becomes a place for a slot, which replaces a real one.
+            let rogue = SlotAddr::new(object(&scene, scene.page));
+            let cap = scene.core.cap(scene.first);
+            let first = scene.first;
+            let mem = scene.core.mem_mut();
+            store_cap(mem, rogue, cap);
+            crate::tree::replace(mem, first, rogue);
+            clear_slot(mem, first);
+            assert_eq!(scene.rule(), Some(9));
+        });
+    }
+
+    #[test]
+    fn rule_10_a_copy_names_another_object() {
+        with_scene(|mut scene| {
+            let other = endpoint(object(&scene, scene.first), Rights::NONE, 0);
+            store_cap(scene.core.mem_mut(), scene.copy, other);
+            assert_eq!(scene.rule(), Some(10));
+        });
+    }
+
+    #[test]
+    fn rule_11_children_out_of_order() {
+        with_scene(|mut scene| {
+            let copy = scene.copy;
+            scene.core.delete(copy);
+            let first = scene.core.cap(scene.first);
+            let second = scene.core.cap(scene.second);
+            store_cap(scene.core.mem_mut(), scene.first, second);
+            store_cap(scene.core.mem_mut(), scene.second, first);
+            assert_eq!(scene.rule(), Some(11));
+        });
+    }
+
+    #[test]
+    fn rule_12_a_copy_gains_a_right_or_changes_a_badge() {
+        with_scene(|mut scene| {
+            let object = object(&scene, scene.second);
+            let source = endpoint(object, Rights::NONE, 7);
+            store_cap(scene.core.mem_mut(), scene.second, source);
+            store_cap(scene.core.mem_mut(), scene.copy, source);
+            assert_eq!(scene.rule(), None);
+
+            let write = Rights {
+                write: true,
+                ..Rights::NONE
+            };
+            store_cap(scene.core.mem_mut(), scene.copy, endpoint(object, write, 7));
+            assert_eq!(scene.rule(), Some(12));
+
+            let other_badge = endpoint(object, Rights::NONE, 8);
+            store_cap(scene.core.mem_mut(), scene.copy, other_badge);
+            assert_eq!(scene.rule(), Some(12));
+        });
+    }
+
+    #[test]
+    fn rule_13_an_object_at_an_impossible_address() {
+        with_scene(|mut scene| {
+            let object = PhysAddr::new(object(&scene, scene.page).raw() + 64);
+            let cap = Cap::Page {
+                object,
+                rights: Rights::ALL,
+                device: false,
+            };
+            store_cap(scene.core.mem_mut(), scene.page, cap);
+            assert_eq!(scene.rule(), Some(13));
+        });
+    }
+
+    #[test]
+    fn rule_14_a_dying_container_missing_from_the_list() {
+        with_scene(|mut scene| {
+            let headers = scene.tables.map(|slot| SlotAddr::new(object(&scene, slot)));
+            for slot in scene.tables {
+                scene.core.delete(slot);
+            }
+            assert_eq!(scene.rule(), None);
+            store_link(scene.core.mem_mut(), headers[0], Link::Newer, None);
+            assert_eq!(scene.rule(), Some(14));
+        });
+    }
+
+    #[test]
+    fn rule_14_a_list_that_runs_in_a_circle() {
+        with_scene(|mut scene| {
+            let header = SlotAddr::new(object(&scene, scene.tables[0]));
+            let slot = scene.tables[0];
+            scene.core.delete(slot);
+            store_link(scene.core.mem_mut(), header, Link::Newer, Some(header));
+            assert_eq!(scene.rule(), Some(14));
+        });
+    }
+
+    #[test]
+    fn rule_15_an_empty_slot_or_a_live_header_is_not_clear() {
+        with_scene(|mut scene| {
+            let (empty, table) = (scene.empty, scene.table);
+            store_link(scene.core.mem_mut(), empty, Link::Next, Some(table));
+            assert_eq!(scene.rule(), Some(15));
+            store_link(scene.core.mem_mut(), empty, Link::Next, None);
+            assert_eq!(scene.rule(), None);
+
+            let header = object(&scene, table);
+            scene.core.mem_mut().write_byte(header, 1);
+            assert_eq!(scene.rule(), Some(15));
+        });
+    }
+}

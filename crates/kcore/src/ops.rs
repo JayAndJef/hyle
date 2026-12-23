@@ -286,6 +286,12 @@ impl Core {
         &self.mem
     }
 
+    /// Returns the RAM for tests that break a rule on purpose.
+    #[cfg(test)]
+    pub(crate) const fn mem_mut(&mut self) -> &mut Window {
+        &mut self.mem
+    }
+
     /// Returns the top of the derivation tree.
     #[must_use]
     pub const fn root(&self) -> SlotAddr {
