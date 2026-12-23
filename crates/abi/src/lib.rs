@@ -3,7 +3,7 @@
 //!
 //! `docs/spec/abi.md` specifies all of it.
 //!
-//! **Not done:** calls for threads, mapping and messages. M3 to M5 add them.
+//! **Not done:** calls for messages, interrupts and I/O ports. M4 and M5 add them.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -19,13 +19,54 @@ pub mod number {
     pub const DELETE: u64 = 4;
     /// Deletes everything made from a capability.
     pub const REVOKE: u64 = 5;
+    /// Makes a Page visible in an address space.
+    pub const MAP_PAGE: u64 = 6;
+    /// Adds a PageTable to an address space.
+    pub const MAP_TABLE: u64 = 7;
+    /// Removes the mapping of a Page or PageTable.
+    pub const UNMAP: u64 = 8;
+    /// Gives a Thread its CapTable or AddressSpace.
+    pub const ATTACH: u64 = 9;
+    /// Prepares a Stopped Thread to run from an address.
+    pub const SET_REGISTERS: u64 = 10;
+    /// Changes the priority of a Thread.
+    pub const SET_PRIORITY: u64 = 11;
+    /// Makes a Stopped Thread Ready.
+    pub const START: u64 = 12;
+    /// Makes a Thread Stopped.
+    pub const STOP: u64 = 13;
+    /// Lets the next Thread of the same priority run.
+    pub const YIELD: u64 = 14;
     /// Sends one byte to the serial port. Only in debug builds of the kernel.
     pub const DEBUG_WRITE: u64 = 0xd000;
     /// Ends QEMU and reports a result. Only in debug builds of the kernel.
     pub const DEBUG_EXIT: u64 = 0xd001;
 }
 
-/// The bits of the `rights` argument of `copy`.
+/// The numbers of object types, as the `type` argument of `retype`.
+pub mod object {
+    /// Free RAM.
+    pub const UNTYPED: u64 = 0;
+    /// An array of slots.
+    pub const CAP_TABLE: u64 = 1;
+    /// Something that runs code.
+    pub const THREAD: u64 = 2;
+    /// A meeting point for messages.
+    pub const ENDPOINT: u64 = 3;
+    /// A record of signals.
+    pub const NOTIFICATION: u64 = 4;
+    /// A record of who waits for an answer.
+    pub const REPLY: u64 = 5;
+    /// Part of the map from addresses to Pages.
+    pub const PAGE_TABLE: u64 = 6;
+    /// 4 KiB of RAM for a program to use.
+    pub const PAGE: u64 = 7;
+    /// The top of the map from addresses to Pages.
+    pub const ADDRESS_SPACE: u64 = 8;
+}
+
+/// The bits of the `rights` argument of `copy` and of the `access` argument of
+/// `map_page`.
 pub mod rights {
     /// Receive, wait or read.
     pub const READ: u64 = 1;
@@ -110,8 +151,8 @@ impl BootInfo {
     pub const TABLE: u32 = 1;
     /// The slot with the capability for the program's Thread.
     pub const THREAD: u32 = 2;
-    /// The slot with the capability for its top PageTable.
-    pub const PAGE_TABLE: u32 = 3;
+    /// The slot with the capability for its AddressSpace.
+    pub const ADDRESS_SPACE: u32 = 3;
     /// The slot with the largest Untyped.
     pub const FIRST_UNTYPED: u32 = 4;
     /// The most Untypeds that fit into the list.
@@ -151,11 +192,30 @@ pub enum Error {
     /// A badge was given for a capability that already has one, or that cannot
     /// have one.
     InvalidBadge,
+    /// Programs cannot use this address, or it is not a multiple of 4,096.
+    InvalidAddress,
+    /// The access lacks Read, has an unknown bit, or asks for a right that the
+    /// capability lacks.
+    InvalidAccess,
+    /// The capability is mapped already.
+    AlreadyMapped,
+    /// Something is mapped at this address already.
+    AddressInUse,
+    /// A PageTable is missing on the way to this address.
+    NoPageTable,
+    /// Something is still mapped in the PageTable.
+    TableNotEmpty,
+    /// The priority is above 63 or above the caller's own.
+    InvalidPriority,
+    /// The Thread must be Stopped for this.
+    NotStopped,
+    /// The Thread has no CapTable or no AddressSpace.
+    NotConfigured,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 21] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -168,6 +228,15 @@ impl Error {
         Self::DeviceMemory,
         Self::CannotCopy,
         Self::InvalidBadge,
+        Self::InvalidAddress,
+        Self::InvalidAccess,
+        Self::AlreadyMapped,
+        Self::AddressInUse,
+        Self::NoPageTable,
+        Self::TableNotEmpty,
+        Self::InvalidPriority,
+        Self::NotStopped,
+        Self::NotConfigured,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -198,7 +267,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(13), None);
+        assert_eq!(Error::from_number(22), None);
     }
 
     #[test]

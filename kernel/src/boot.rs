@@ -325,7 +325,7 @@ fn build_core(taken: &Taken, ram: &mut FreeRam, blocks: &[Block]) -> Result<Core
 
     let thread = slot(&core, BootInfo::THREAD)?;
     core.boot_object(thread, BootObject::Thread, taken.thread);
-    let space = slot(&core, BootInfo::PAGE_TABLE)?;
+    let space = slot(&core, BootInfo::ADDRESS_SPACE)?;
     core.boot_object(space, BootObject::PageTable, taken.space.top());
     for (index, source) in [(1, table), (2, space)] {
         let target = core.thread_slot(thread, index)?;

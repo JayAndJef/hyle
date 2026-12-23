@@ -6,19 +6,10 @@
 #![no_main]
 #![expect(clippy::missing_panics_doc, reason = "a test fails by panicking")]
 
-use abi::{BootInfo, Error, SlotName, rights};
+use abi::{BootInfo, Error, SlotName, object, rights};
 use ktest::{kernel, program, say};
 
 program!(main);
-
-/// The numbers of object types, from the specification of `retype`.
-const UNTYPED: u64 = 0;
-/// A CapTable.
-const CAP_TABLE: u64 = 1;
-/// An Endpoint.
-const ENDPOINT: u64 = 3;
-/// A Page.
-const PAGE: u64 = 7;
 
 /// A slot far behind the ones in use at the start.
 const FREE: u32 = 600;
@@ -85,10 +76,16 @@ fn errors(info: &BootInfo) {
     assert_eq!(kernel::delete(own(0)), Err(Error::InvalidSlot));
     let retype = |kind, size, count, target| kernel::retype(untyped, kind, size, count, target);
     assert_eq!(retype(8, 0, 1, own(FREE)), Err(Error::InvalidType));
-    assert_eq!(retype(PAGE, 12, 1, own(FREE)), Err(Error::InvalidSize));
-    assert_eq!(retype(PAGE, 0, 257, own(FREE)), Err(Error::InvalidCount));
-    assert_eq!(retype(PAGE, 0, 1, own(1)), Err(Error::SlotInUse));
-    let too_large = retype(UNTYPED, 47, 1, own(FREE));
+    assert_eq!(
+        retype(object::PAGE, 12, 1, own(FREE)),
+        Err(Error::InvalidSize)
+    );
+    assert_eq!(
+        retype(object::PAGE, 0, 257, own(FREE)),
+        Err(Error::InvalidCount)
+    );
+    assert_eq!(retype(object::PAGE, 0, 1, own(1)), Err(Error::SlotInUse));
+    let too_large = retype(object::UNTYPED, 47, 1, own(FREE));
     assert_eq!(too_large, Err(Error::NotEnoughRam));
     let copy = kernel::copy(untyped, own(FREE), rights::READ, 0);
     assert_eq!(copy, Err(Error::CannotCopy));
@@ -98,9 +95,12 @@ fn errors(info: &BootInfo) {
 fn objects() {
     let untyped = own(BootInfo::FIRST_UNTYPED);
     let block = own(FREE);
-    assert_eq!(kernel::retype(untyped, UNTYPED, 16, 1, block), Ok(()));
+    assert_eq!(
+        kernel::retype(untyped, object::UNTYPED, 16, 1, block),
+        Ok(())
+    );
     let [a, b, c, moved] = [1, 2, 3, 4].map(|offset| own(FREE + offset));
-    assert_eq!(kernel::retype(block, ENDPOINT, 0, 2, a), Ok(()));
+    assert_eq!(kernel::retype(block, object::ENDPOINT, 0, 2, a), Ok(()));
     assert_eq!(kernel::copy(a, c, rights::WRITE, 42), Ok(()));
     assert_eq!(kernel::copy(c, moved, 0, 43), Err(Error::InvalidBadge));
     assert_eq!(kernel::move_cap(c, moved), Ok(()));
@@ -118,10 +118,16 @@ fn objects() {
 fn tables() {
     let untyped = own(BootInfo::FIRST_UNTYPED);
     let table = own(FREE);
-    assert_eq!(kernel::retype(untyped, CAP_TABLE, 10, 1, table), Ok(()));
+    assert_eq!(
+        kernel::retype(untyped, object::CAP_TABLE, 10, 1, table),
+        Ok(())
+    );
     let inside = |index| SlotName::new(FREE, index);
-    assert_eq!(kernel::retype(untyped, PAGE, 0, 3, inside(13)), Ok(()));
-    let past_end = kernel::retype(untyped, PAGE, 0, 3, inside(14));
+    assert_eq!(
+        kernel::retype(untyped, object::PAGE, 0, 3, inside(13)),
+        Ok(())
+    );
+    let past_end = kernel::retype(untyped, object::PAGE, 0, 3, inside(14));
     assert_eq!(past_end, Err(Error::InvalidSlot));
     assert_eq!(kernel::move_cap(inside(13), own(FREE + 1)), Ok(()));
     assert_eq!(kernel::delete(table), Ok(()));
@@ -134,13 +140,19 @@ fn long_calls() {
     let untyped = own(BootInfo::FIRST_UNTYPED);
     let table = own(FREE);
     // 2^20 bytes hold 16,383 slots, far more than one run may empty.
-    assert_eq!(kernel::retype(untyped, CAP_TABLE, 20, 1, table), Ok(()));
+    assert_eq!(
+        kernel::retype(untyped, object::CAP_TABLE, 20, 1, table),
+        Ok(())
+    );
     let inside = SlotName::new(FREE, 16_000);
-    assert_eq!(kernel::retype(untyped, ENDPOINT, 0, 256, inside), Ok(()));
+    assert_eq!(
+        kernel::retype(untyped, object::ENDPOINT, 0, 256, inside),
+        Ok(())
+    );
     assert_eq!(kernel::delete(table), Ok(()));
     assert_eq!(kernel::revoke(untyped), Ok(()));
     // Nothing is left, so the whole RAM can become one object again.
-    assert_eq!(kernel::retype(untyped, PAGE, 0, 1, table), Ok(()));
+    assert_eq!(kernel::retype(untyped, object::PAGE, 0, 1, table), Ok(()));
     assert_eq!(kernel::revoke(untyped), Ok(()));
 }
 
@@ -253,7 +265,7 @@ fn registers() {
     let untyped = own(BootInfo::FIRST_UNTYPED);
     values[RAX] = abi::number::RETYPE;
     values[5] = untyped.raw();
-    values[4] = CAP_TABLE;
+    values[4] = object::CAP_TABLE;
     values[3] = 20;
     values[10] = 1;
     values[8] = table.raw();
