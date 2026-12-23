@@ -86,7 +86,7 @@ Every run makes progress if its budget is at least 1. A budget of 0 is not allow
 
 ## RAM
 
-`Window` is the only way to reach RAM that holds kernel objects. It knows where a range of physical addresses is visible: through the kernel's own mapping on a real computer, or in a buffer in a test. Every access is checked against the range. An access outside it is a kernel bug, and the kernel stops.
+`Window` is the only way to reach RAM that holds kernel objects. It covers only RAM that nothing else uses. It knows where a range of physical addresses is visible: through the kernel's own mapping on a real computer, or in a buffer in a test. Every access is checked against the range. An access outside it is a kernel bug, and the kernel stops.
 
 When an object in ordinary RAM is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot contains. Device memory is never touched, even where the window happens to cover it.
 
@@ -235,16 +235,16 @@ It needs no extra memory. It is slow, because step 2 takes time that grows with 
 **What it cannot see:**
 
 - Rule 2 is about a change, not a state.
-- A capability for an Endpoint or Page that was finished too early still looks valid.
+- A capability for an object without slots, such as an Endpoint, still looks valid if the object was finished too early.
 - A copy that became a sibling of its source instead of a child looks like an ordinary tree.
 
-The tests against the reference model cover these three.
+The tests against the reference model cover the first and the last. For the second they notice only Pages, whose contents they compare. A unit test checks the comparison that decides it, for every kind of object.
 
 ## What later milestones have to add
 
 **M2, before the first program runs:**
 
-- **No Untyped may cover RAM that is in use:** the kernel's code, stack and page tables, and the registers of the interrupt controller. `Core` checks only that no Untyped covers the root.
+- **No Untyped may cover RAM that is in use:** the kernel's code, stack and page tables, and the registers of the interrupt controller. `Core` checks only that no Untyped covers the root. The same goes for the `Window` itself, whose safety contract demands it.
 - **RAM may have holes.** One `Window` covers one range, and all of it must be mapped. So M2 maps the whole range or gives `Core` several windows.
 - **The first program must not free its own Pages.** Nothing unmaps a Page yet when its last capability is deleted. The program could turn that RAM into a CapTable and still write to it.
 - **The first retype of an Untyped made at boot clears all of it:** 262,144 steps for 1 GiB. Whoever starts it must repeat the call.

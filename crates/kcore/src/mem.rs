@@ -10,7 +10,8 @@ use crate::addr::PhysAddr;
 
 /// A range of RAM and where it can be reached.
 ///
-/// In the kernel that is its own mapping of all RAM. In a test it is a buffer.
+/// In the kernel that is its own mapping of the RAM that nothing else uses: not
+/// the kernel's code, stack and page tables. In a test it is a buffer.
 #[derive(Debug)]
 pub struct Window {
     /// Where the first byte can be reached.
@@ -244,6 +245,20 @@ mod tests {
     use super::*;
 
     const START: PhysAddr = PhysAddr::new(0x10_0000);
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri makes the bytes unreadable instead")]
+    fn a_dead_object_is_marked_and_its_neighbours_are_not() {
+        with_window(START.raw(), 1, |mut mem| {
+            let object = PhysAddr::new(START.raw() + 64);
+            mem.clear(START, 4096);
+            mem.retire(object, 64);
+            assert_eq!(mem.read_byte(object), 0xa5);
+            assert_eq!(mem.read_byte(PhysAddr::new(object.raw() + 63)), 0xa5);
+            assert!(mem.is_zero(START, 64));
+            assert!(mem.is_zero(PhysAddr::new(object.raw() + 64), 64));
+        });
+    }
 
     #[test]
     fn clear_and_is_zero_respect_their_ends() {

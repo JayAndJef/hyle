@@ -146,15 +146,15 @@ pub(crate) fn replace(mem: &mut Window, old: SlotAddr, new: SlotAddr) {
 
 #[cfg(kani)]
 mod proofs {
-    //! Each proof starts from any links between [`SLOTS`] slots that agree, does
-    //! one operation, and shows that the links agree again. So they agree after
-    //! any number of operations.
+    //! Each proof starts from any tree of [`SLOTS`] slots, some of which may be
+    //! outside it, does one operation, and shows that the result is a tree again.
+    //! So every tree of this size stays one after any number of operations.
     //!
-    //! With 4 slots, the assumptions in `Shape::any` leave exactly the 46 trees
-    //! there are, counted by a separate program.
+    //! `Shape::is_tree` holds for exactly the 46 trees that 4 slots can form,
+    //! counted by a separate program.
     //!
-    //! **Not proved:** that the result is what the caller wanted, and that the
-    //! links form no loop. The tests against the reference model cover both.
+    //! **Not proved:** that each slot ends up in the right place, and anything
+    //! about larger trees. The tests against the reference model cover both.
 
     use super::*;
     use crate::addr::PhysAddr;
@@ -276,8 +276,55 @@ mod proofs {
             agrees
         }
 
-        /// Returns any links that agree, in which a child is one level below its
-        /// parent and no row of siblings runs in a circle.
+        /// Returns the parent of a slot in the tree, found by following `side`
+        /// to the end of the row of siblings. `ends` has the slot at that end for
+        /// every parent. Returns `NONE` if the row has no end.
+        fn parent(side: &[usize; SLOTS], ends: &[usize; SLOTS], slot: usize) -> usize {
+            let mut at = slot;
+            let mut parent = NONE;
+            // A row has at most 3 slots, because the root is in none.
+            for _ in 1..SLOTS {
+                if parent == NONE {
+                    let next = side[at];
+                    if ends[next] == at {
+                        parent = next;
+                    }
+                    at = next;
+                }
+            }
+            parent
+        }
+
+        /// Reports whether the links agree and form one tree: each slot finds the
+        /// same parent in both directions, and going from parent to parent leads
+        /// to the root.
+        fn is_tree(&self) -> bool {
+            if !self.agrees() {
+                return false;
+            }
+            let mut parents = [0; SLOTS];
+            for slot in 1..SLOTS {
+                if self.holds(slot) {
+                    let parent = Self::parent(&self.next, &self.last_child, slot);
+                    let same = Self::parent(&self.prev, &self.first_child, slot);
+                    if parent == NONE || parent != same {
+                        return false;
+                    }
+                    parents[slot] = parent;
+                }
+            }
+            let mut is_tree = true;
+            for slot in 1..SLOTS {
+                let mut at = slot;
+                for _ in 1..SLOTS {
+                    at = parents[at];
+                }
+                is_tree &= at == 0;
+            }
+            is_tree
+        }
+
+        /// Returns any tree.
         fn any() -> Self {
             let shape = Self {
                 prev: kani::any(),
@@ -285,37 +332,17 @@ mod proofs {
                 first_child: kani::any(),
                 last_child: kani::any(),
             };
-            let depth: [u8; SLOTS] = kani::any();
-            let place: [u8; SLOTS] = kani::any();
             for index in 0..SLOTS {
                 // TRUST: the bound of these proofs.
                 kani::assume(
                     shape.prev[index] <= NONE
                         && shape.next[index] <= NONE
                         && shape.first_child[index] <= NONE
-                        && shape.last_child[index] <= NONE
-                        && depth[index] < 4,
+                        && shape.last_child[index] <= NONE,
                 );
             }
             // TRUST: the starting point of the proof by induction.
-            kani::assume(shape.agrees());
-            for index in 0..SLOTS {
-                let first = shape.first_child[index];
-                let last = shape.last_child[index];
-                if first != NONE {
-                    // TRUST: every tree has levels, so this leaves out no tree.
-                    kani::assume(
-                        depth[first] == depth[index] + 1 && depth[last] == depth[index] + 1,
-                    );
-                }
-                let next = shape.next[index];
-                if next != NONE && shape.last_child[next] != index {
-                    // TRUST: siblings are on one level, and every row of them has
-                    // an end. So this leaves out no tree either, only rows that
-                    // run in a circle.
-                    kani::assume(depth[next] == depth[index] && place[next] > place[index]);
-                }
-            }
+            kani::assume(shape.is_tree());
             shape
         }
     }
@@ -331,7 +358,7 @@ mod proofs {
     #[kani::proof]
     #[kani::solver(kissat)]
     #[kani::unwind(5)]
-    fn insert_keeps_links_in_agreement() {
+    fn insert_keeps_the_tree_whole() {
         let mut ram = Ram([0; 32]);
         let mut mem = window(&mut ram, START);
         let before = Shape::any();
@@ -355,14 +382,14 @@ mod proofs {
             insert(&mut mem, slot(parent), Some(slot(near)), slot(new));
         }
         let after = Shape::load(&mem);
-        assert!(after.agrees());
+        assert!(after.is_tree());
         assert!(after.holds(new));
     }
 
     #[kani::proof]
     #[kani::solver(kissat)]
     #[kani::unwind(5)]
-    fn remove_keeps_links_in_agreement() {
+    fn remove_keeps_the_tree_whole() {
         let mut ram = Ram([0; 32]);
         let mut mem = window(&mut ram, START);
         let before = Shape::any();
@@ -372,13 +399,13 @@ mod proofs {
         kani::assume(old != 0 && before.holds(old));
         remove(&mut mem, slot(old));
         unlink(&mut mem, slot(old));
-        assert!(Shape::load(&mem).agrees());
+        assert!(Shape::load(&mem).is_tree());
     }
 
     #[kani::proof]
     #[kani::solver(kissat)]
     #[kani::unwind(5)]
-    fn replace_keeps_links_in_agreement() {
+    fn replace_keeps_the_tree_whole() {
         let mut ram = Ram([0; 32]);
         let mut mem = window(&mut ram, START);
         let before = Shape::any();
@@ -390,7 +417,7 @@ mod proofs {
         replace(&mut mem, slot(old), slot(new));
         unlink(&mut mem, slot(old));
         let after = Shape::load(&mem);
-        assert!(after.agrees());
+        assert!(after.is_tree());
         assert!(after.holds(new));
     }
 }

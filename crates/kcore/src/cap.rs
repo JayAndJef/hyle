@@ -113,6 +113,15 @@ impl ObjectType {
         }
     }
 
+    /// Reports whether [`ObjectType::new`] would accept this size.
+    pub(crate) const fn has_allowed_size(self) -> bool {
+        match self {
+            Self::Untyped(size) => size.bits() >= Self::MIN_UNTYPED_BITS,
+            Self::CapTable(size) => size.bits() >= Self::MIN_CAP_TABLE_BITS,
+            _ => true,
+        }
+    }
+
     /// Returns the size of one object of this type.
     #[must_use]
     pub const fn size(self) -> SizeBits {
@@ -594,6 +603,51 @@ mod tests {
     };
 
     #[test]
+    fn two_capabilities_name_the_same_object_by_kind_and_address() {
+        let of_every_kind = |object| {
+            let rights = Rights::ALL;
+            let size = SizeBits::PAGE;
+            [
+                Cap::CapTable { object, size },
+                Cap::Thread { object },
+                Cap::Endpoint {
+                    object,
+                    rights,
+                    badge: 0,
+                },
+                Cap::Notification {
+                    object,
+                    rights,
+                    badge: 0,
+                },
+                Cap::Reply { object },
+                Cap::PageTable { object },
+                Cap::Page {
+                    object,
+                    rights,
+                    device: false,
+                },
+            ]
+        };
+        let here = of_every_kind(OBJECT);
+        let there = of_every_kind(PhysAddr::new(0x8000));
+        for (i, cap) in here.into_iter().enumerate() {
+            for (j, other) in here.into_iter().enumerate() {
+                assert_eq!(cap.same_object(other), i == j, "{cap:?} {other:?}");
+            }
+            assert!(!cap.same_object(there[i]), "{cap:?}");
+            assert!(!Cap::Empty.same_object(cap), "{cap:?}");
+        }
+        let untyped = Cap::Untyped {
+            start: OBJECT,
+            size: SizeBits::PAGE,
+            used: 0,
+            device: false,
+        };
+        assert!(!untyped.same_object(untyped));
+    }
+
+    #[test]
     fn every_kind_survives_storing() {
         let size = SizeBits::new(9).unwrap();
         let slot = Some(SlotAddr::new(OBJECT));
@@ -770,6 +824,14 @@ mod proofs {
         }
     }
 
+    /// Reports whether a capability is marked as one for device memory.
+    fn is_device(cap: Cap) -> bool {
+        matches!(
+            cap,
+            Cap::Untyped { device: true, .. } | Cap::Page { device: true, .. }
+        )
+    }
+
     /// Storing a capability and loading it again changes nothing.
     #[kani::proof]
     fn decode_undoes_encode() {
@@ -800,5 +862,7 @@ mod proofs {
         assert!(!has.extra || (had.extra && chosen.extra));
         assert!(old_badge == 0 || new_badge == old_badge);
         assert!(source.object() == copy.object());
+        assert!(core::mem::discriminant(&source) == core::mem::discriminant(&copy));
+        assert!(is_device(source) == is_device(copy));
     }
 }

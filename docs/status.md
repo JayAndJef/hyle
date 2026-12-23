@@ -18,7 +18,7 @@
 
 ## What the checks do not cover
 
-- **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, how a capability is stored, and that the links agree in every tree of four slots. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
+- **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, how a capability is stored, and that every tree of four slots stays a tree. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
 - **The random tests are small:** 28 KiB of RAM and at most 60 calls in a row. Under Miri there is one sequence of up to 12 calls.
 - **Use of an object after its end** shows only in debug builds and under Miri, not in release builds.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.

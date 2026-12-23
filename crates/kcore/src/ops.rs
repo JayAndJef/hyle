@@ -197,8 +197,8 @@ impl Core {
     /// the kernel never touches it.
     ///
     /// # Panics
-    /// If `target` is not empty, if the Untyped is smaller than 64 bytes or not at
-    /// a multiple of its size, if it is ordinary RAM outside the window, or if it
+    /// If `target` is not empty, if the Untyped is smaller than 64 bytes, not at
+    /// a multiple of its size or reaches past the last 64-bit address, if it is ordinary RAM outside the window, or if it
     /// covers the root.
     pub fn boot_untyped(
         &mut self,
@@ -320,7 +320,8 @@ impl Core {
         self.dying.oldest()
     }
 
-    /// Copies bytes out of a Page.
+    /// Copies bytes out of a Page. This is for the kernel itself, so it does not
+    /// look at the rights of the capability.
     ///
     /// # Errors
     /// `EmptySlot` or `WrongKind` if the slot does not hold a Page,
@@ -332,7 +333,8 @@ impl Core {
         Ok(())
     }
 
-    /// Copies bytes into a Page.
+    /// Copies bytes into a Page. Like [`Core::read_page`], it does not look at the
+    /// rights.
     ///
     /// # Errors
     /// As [`Core::read_page`].
@@ -346,8 +348,9 @@ impl Core {
     /// capability for each into the slots `target`, which must be empty.
     ///
     /// # Errors
-    /// In this order: `EmptySlot` or `WrongKind` if `source` does not hold an
-    /// Untyped, `DeviceMemory`, `SlotInUse`, `NotEnoughRam`.
+    /// In this order: `InvalidSize` for a size that [`ObjectType::new`] refuses,
+    /// `EmptySlot` or `WrongKind` if `source` does not hold an Untyped,
+    /// `DeviceMemory`, `SlotInUse`, `NotEnoughRam`.
     pub fn retype(
         &mut self,
         source: SlotAddr,
@@ -355,6 +358,10 @@ impl Core {
         target: Slots,
         budget: &mut Budget,
     ) -> Result<Progress, Error> {
+        // A CapTable without slots would be emptied past its own end.
+        if !kind.has_allowed_size() {
+            return Err(Error::InvalidSize);
+        }
         let untyped = self.untyped(source)?;
         let allowed = matches!(kind, ObjectType::Untyped(_) | ObjectType::Page);
         if untyped.device && !allowed {
@@ -591,7 +598,9 @@ impl Core {
     fn reset_step(&mut self, source: SlotAddr, untyped: Untyped) {
         let used = untyped::after_reset_step(untyped.used);
         let from = untyped::address(untyped.start, used);
-        self.mem.clear(from, untyped.used.saturating_sub(used));
+        let len = untyped.used.saturating_sub(used);
+        assert!(len <= untyped::RESET_STEP, "a step would clear {len} bytes");
+        self.mem.clear(from, len);
         store_used(&mut self.mem, source, used);
     }
 
@@ -803,6 +812,33 @@ mod tests {
             assert_eq!(core.next_sibling(slot(core, 12)), Some(slot(core, 11)));
             assert_eq!(core.next_sibling(slot(core, 11)), Some(slot(core, 5)));
             assert_eq!(core.next_sibling(slot(core, 5)), None);
+        });
+    }
+
+    #[test]
+    fn retype_refuses_a_table_without_slots() {
+        with_core(|core, table| {
+            let source = core.slot(table, 2).unwrap();
+            let target = core.slots(table, 3, Count::new(1).unwrap()).unwrap();
+            for kind in [ObjectType::CapTable(bits(6)), ObjectType::Untyped(bits(5))] {
+                let run = core.retype(source, kind, target, &mut steps(1));
+                assert_eq!(run, Err(Error::InvalidSize));
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "holds no capability that can be deleted")]
+    fn the_root_cannot_be_deleted() {
+        with_core(|core, _| core.delete(core.root()));
+    }
+
+    #[test]
+    #[should_panic(expected = "holds no capability that can be moved")]
+    fn the_root_cannot_be_moved() {
+        with_core(|core, table| {
+            let target = core.slot(table, 9).unwrap();
+            let _ = core.move_cap(core.root(), target);
         });
     }
 
