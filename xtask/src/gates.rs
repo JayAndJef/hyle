@@ -35,7 +35,7 @@ struct Gate {
 }
 
 /// Every gate.
-const GATES: [Gate; 12] = [
+const GATES: [Gate; 13] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -90,6 +90,11 @@ const GATES: [Gate; 12] = [
         name: "qemu",
         stage: Stage::Last,
         run: qemu::boot_both_ways,
+    },
+    Gate {
+        name: "sequences",
+        stage: Stage::Slow,
+        run: sequences,
     },
     Gate {
         name: "legacy",
@@ -195,6 +200,19 @@ fn test() -> Result<String> {
         return Err("no test ran".to_owned());
     }
     Ok(format!("{passed} passed, {ignored} ignored"))
+}
+
+/// Runs the core's tests in a release build, with many more random sequences.
+/// Release builds leave out checks that the other gates run with.
+fn sequences() -> Result<String> {
+    let cases = "20000";
+    let mut test = command("cargo", &["test", "--release", "-p", "kcore"]);
+    test.env("KCORE_CASES", cases).env("CARGO_BUILD_JOBS", JOBS);
+    logged("sequences", &mut test)?;
+    match sum_before(&read_log("sequences")?, " passed") {
+        0 => Err("no test ran".to_owned()),
+        passed => Ok(format!("{passed} passed, {cases} random sequences")),
+    }
 }
 
 /// Adds up the numbers directly before `word` in a log.
