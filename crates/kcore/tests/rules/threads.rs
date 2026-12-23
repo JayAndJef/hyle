@@ -142,8 +142,8 @@ fn a_thread_can_continue_after_a_fault() {
     });
 }
 
-/// "`start(thread)` makes a Stopped Thread Ready […]. For a Ready or Running
-/// Thread, the call does nothing."
+/// "`start(thread)` makes a Stopped Thread Ready […]. For a Thread in
+/// any other state, the call does nothing."
 #[test]
 fn start_changes_only_a_stopped_thread() {
     check_spaces(|os| {

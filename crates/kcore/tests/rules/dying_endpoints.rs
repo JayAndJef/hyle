@@ -138,9 +138,9 @@ fn a_dying_object_is_emptied_with_any_budget() {
     });
 }
 
-/// "It takes the place of its last capability in the derivation tree. It therefore
-/// still counts as a child of the Untyped it was made from, and that Untyped cannot be
-/// reset."
+/// "A dying object takes the place of its last capability in the derivation tree. It
+/// therefore still counts as a child of the Untyped it was made from, and that Untyped
+/// cannot be reset."
 #[test]
 fn a_dying_endpoint_keeps_its_place_and_its_ram() {
     check_messages(|os| {
@@ -230,8 +230,8 @@ fn waiting_threads_do_not_wait_for_a_large_table() {
     });
 }
 
-/// "messages.md: the waiting Threads can get their error later than the object dies",
-/// if its last capability is in a dying CapTable. Then the kernel must first come to it.
+/// messages.md: "the waiting Threads can get their error later than the object dies". If
+/// its last capability is in a dying CapTable, the kernel must first come to it.
 #[test]
 fn an_endpoint_in_a_dying_table_dies_later() {
     check_messages(|os| {

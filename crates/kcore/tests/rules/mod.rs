@@ -8,6 +8,7 @@ mod answers;
 mod attaching;
 mod boot_tables;
 mod breaking;
+mod breaking_waits;
 mod copy;
 mod dying;
 mod dying_endpoints;

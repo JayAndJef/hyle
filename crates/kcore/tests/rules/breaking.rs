@@ -12,7 +12,7 @@ use crate::common::{BOOT_TABLES, Os, SMALL_START, SPACE, TABLE, THREAD_START, at
 /// Changes one word, expects that `check_all` reports one of the `rules`, and
 /// changes the word back.
 #[track_caller]
-fn breaks(os: &Os, at: u64, value: u64, rules: &[u8]) {
+pub(super) fn breaks(os: &Os, at: u64, value: u64, rules: &[u8]) {
     assert_eq!(os.check_all(), Ok(()), "before the change");
     let ram = os.ram().unwrap();
     let old = ram.read(at);
@@ -35,7 +35,7 @@ fn breaks(os: &Os, at: u64, value: u64, rules: &[u8]) {
 
 /// Changes one word in a way that breaks nothing.
 #[track_caller]
-fn is_fine(os: &Os, at: u64, value: u64) {
+pub(super) fn is_fine(os: &Os, at: u64, value: u64) {
     let ram = os.ram().unwrap();
     let old = ram.read(at);
     ram.write(at, value);
@@ -204,7 +204,7 @@ fn a_wrong_thread_breaks_rule_16() {
     });
 }
 
-/// "no dying one, is in any queue […]. A dying Thread is Stopped."
+/// "no dying one, is in the queue of a priority. […] A dying Thread is Stopped."
 #[test]
 #[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_dying_thread_that_is_not_stopped_breaks_rule_16() {

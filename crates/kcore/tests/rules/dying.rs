@@ -34,8 +34,8 @@ fn a_container_dies_with_its_last_capability_only() {
     });
 }
 
-/// "A dying container takes the place of its last capability in the derivation
-/// tree." The design draws the same example.
+/// "A dying object takes the place of its last capability in the derivation tree." The
+/// design draws the same example.
 #[test]
 fn a_dying_container_takes_the_place_of_its_capability() {
     check(|os| {

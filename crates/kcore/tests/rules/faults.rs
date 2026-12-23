@@ -210,7 +210,7 @@ fn a_fault_nobody_can_answer_stops_the_thread() {
     });
 }
 
-/// "Badge: That of the capability in slot 3. The handler gives each Thread its own."
+/// The badge is "That of the capability in slot 3. The handler gives each Thread its own."
 #[test]
 fn each_thread_has_its_own_badge() {
     check_messages(|os| {
