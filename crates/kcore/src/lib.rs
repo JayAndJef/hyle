@@ -18,6 +18,7 @@
 
 pub mod addr;
 pub mod cap;
+mod container;
 pub mod invariants;
 #[expect(
     unsafe_code,
