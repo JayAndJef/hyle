@@ -49,7 +49,7 @@ fn a_copy_has_the_rights_in_both_sets() {
 #[test]
 fn kinds_without_rights_ignore_them() {
     check(|os| {
-        for kind in [Kind::Thread, Kind::Reply, Kind::PageTable] {
+        for kind in [Kind::Thread, Kind::Reply, Kind::AddressSpace] {
             object(os, kind, 10);
             assert_eq!(os.copy(own(10), own(11), Rights::NONE, 0), Ok(()));
             assert_eq!(os.cap(at(11)), os.cap(at(10)));
@@ -92,18 +92,40 @@ fn a_badge_cannot_be_changed_or_given_to_other_kinds() {
             assert_eq!(copied, Err(Error::InvalidBadge));
         }
         assert_eq!(os.revoke(own(SMALL)), Ok(()));
-        for kind in [Kind::Thread, Kind::Reply, Kind::Page] {
+        for kind in [Kind::Thread, Kind::Reply, Kind::Page, Kind::AddressSpace] {
             object(os, kind, 10);
             let copied = os.copy(own(10), own(12), Rights::ALL, 5);
             assert_eq!(copied, Err(Error::InvalidBadge));
             assert_eq!(os.revoke(own(SMALL)), Ok(()));
         }
-        object(os, Kind::PageTable, 10);
         small_table(os, 11);
-        for source in [1, 10, 11] {
+        for source in [1, 11] {
             let copied = os.copy(own(source), own(12), Rights::ALL, 5);
             assert_eq!(copied, Err(Error::InvalidBadge));
         }
+    });
+}
+
+/// Check 2: "It is not an Untyped or a PageTable." address-spaces.md: "A PageTable
+/// has exactly one capability", but "An AddressSpace can be copied".
+#[test]
+fn a_page_table_cannot_be_copied_but_an_address_space_can() {
+    check(|os| {
+        object(os, Kind::PageTable, 10);
+        for badge in [0, 5] {
+            let copied = os.copy(own(10), own(11), Rights::ALL, badge);
+            assert_eq!(copied, Err(Error::CannotCopy));
+        }
+        // It comes before "`target` is empty".
+        let copied = os.copy(own(10), own(1), Rights::ALL, 0);
+        assert_eq!(copied, Err(Error::CannotCopy));
+        assert_eq!(os.revoke(own(SMALL)), Ok(()));
+
+        object(os, Kind::AddressSpace, 10);
+        assert_eq!(os.copy(own(10), own(11), Rights::ALL, 0), Ok(()));
+        assert_eq!(os.copy(own(11), own(12), Rights::ALL, 0), Ok(()));
+        assert_eq!(os.children(at(11)), [at(12)]);
+        assert_eq!(os.cap(at(12)).address, SMALL_START);
     });
 }
 
