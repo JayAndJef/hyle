@@ -26,6 +26,7 @@ pub fn run() {
     pager();
     server_goes_away();
     nobody_starves();
+    kernel_time_counts();
     everybody_waits();
 }
 
@@ -258,18 +259,21 @@ fn pager() {
     }
     assert_eq!(NUMBER.load(Ordering::SeqCst), 1234);
 
-    // The handler can also give up. Asked to go on, this Thread has the same
-    // problem again.
+    // The handler can also give up. Asked to go on, this Thread has a problem again.
     let lost = kit.thread(HIGHEST, jump_nowhere, 0);
     assert_eq!(kernel::attach(lost, 3, faults), Ok(()));
     assert_eq!(kernel::start(lost), Ok(()));
     let first = kernel::recv(endpoint, reply.raw(), 0).unwrap_or_else(fail);
     let again = kernel::reply_recv(endpoint, reply, Message::default(), 0);
     let again = again.unwrap_or_else(fail);
-    for fault in [first, again] {
-        assert_eq!((fault.label, fault.words[3]), (FAULT, 1 << 63));
-    }
-    assert_eq!(again.words[0], abi::FAULT_INVALID_ADDRESS);
+    assert_eq!((first.label, first.words[3]), (FAULT, 1 << 63));
+    // The kernel does not go back to an address that cannot exist. It chooses one
+    // where nothing can be mapped.
+    let nowhere = 0x7fff_ffff_f000;
+    assert_eq!(
+        (again.label, again.words),
+        (FAULT, [14, nowhere, 0x14, nowhere])
+    );
     assert_eq!(kernel::reply(reply, Message::new(1, &[])), Ok(()));
     assert!(is_stopped(lost));
     kit.finish();
@@ -318,6 +322,59 @@ fn server_goes_away() {
     results.sort_unstable();
     let expected = [Error::Cancelled.number(), Error::NoReply.number()];
     assert_eq!(results, expected);
+    kit.finish();
+}
+
+/// Computes for ever.
+extern "C" fn compute(_: u64) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Calls the server for ever, without doing anything else.
+extern "C" fn only_ask(endpoint: u64) -> ! {
+    let endpoint = SlotName::from_raw(endpoint);
+    let question = Message::new(request::COUNT_UP, &[]);
+    loop {
+        let answer = kernel::call_endpoint(endpoint, question, 0);
+        assert!(answer.is_ok(), "the server is gone");
+    }
+}
+
+/// Returns how many processor cycles pass while this Thread gives up 5 turns.
+fn five_turns() -> u64 {
+    kernel::yield_now();
+    // SAFETY: every processor with 64-bit mode has this counter.
+    let start = unsafe { _rdtsc() };
+    for _ in 0..5 {
+        kernel::yield_now();
+    }
+    // SAFETY: as above.
+    let end = unsafe { _rdtsc() };
+    end - start
+}
+
+/// The time that the kernel needs for calls counts too. A client and a server that
+/// do nothing but pass messages keep the processor no longer than two Threads that
+/// compute.
+fn kernel_time_counts() {
+    let mut kit = Kit::new();
+    for _ in 0..2 {
+        let thread = kit.thread(HIGHEST, compute, 0);
+        assert_eq!(kernel::start(thread), Ok(()));
+    }
+    let computing = five_turns();
+    kit.finish();
+
+    let mut kit = Kit::new();
+    let world = World::new(&mut kit);
+    let client = kit.thread(HIGHEST, only_ask, world.client.raw());
+    assert_eq!(kernel::start(client), Ok(()));
+    let passing = five_turns();
+    let percent = passing * 100 / computing;
+    say!("ktest: two Threads that only pass messages take {percent} % of the usual time");
+    assert!(percent < 150, "the kernel's time is for free");
     kit.finish();
 }
 

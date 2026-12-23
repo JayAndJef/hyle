@@ -308,17 +308,15 @@ fn only_the_badge_shows_a_real_fault() {
     });
 }
 
-/// "If the kernel finds that a Thread would continue at an address that no program can
-/// use, it reports fault number 256." The design: "If the handler answers 0 without
-/// changing anything, the fault comes back at once. The two take turns like other
-/// Threads that wake each other."
+/// "If the handler answers 0 without changing anything, the same fault comes back at
+/// once." The two take turns like other Threads that wake each other.
 #[test]
 fn a_fault_that_comes_back_does_not_stop_the_others() {
     check_messages(|os| {
         let [server, client, other] = scene(os);
         set_handler(os, CLIENT, BADGED);
         let end = 0x7fff_ffff_f000;
-        let words = [256, end, 0, end];
+        let words = [14, end, 0x14, end];
         waits(os, server, recv(ENDPOINT, REPLIES[0]));
         faults(os, client, words);
         let mut entries = 0;

@@ -203,8 +203,8 @@ fn threads_can_leave_a_dying_object() {
     });
 }
 
-/// "It takes Endpoints and Notifications first." The design: "So waiting Threads do not
-/// wait for a large table too."
+/// "It takes turns: each dying object gets one step, and then the next one. So a large
+/// CapTable does not hold up the Threads that wait at an Endpoint."
 #[test]
 fn waiting_threads_do_not_wait_for_a_large_table() {
     check_messages(|os| {
@@ -219,8 +219,9 @@ fn waiting_threads_do_not_wait_for_a_large_table() {
             }
             let table = os.oldest_dying().unwrap();
             assert_eq!(os.delete(own(OBJECT)), Ok(()));
-            assert_eq!(os.oldest_dying(), Some(SMALL_START));
-            let _ = os.sweep(2);
+            assert_eq!(os.oldest_dying(), Some(table));
+            // One step for the table before each of the two waits.
+            let _ = os.sweep(4);
             assert_eq!(cancelled(os, &threads), 2);
             assert_eq!(os.dying(), [table]);
             assert_eq!(os.oldest_dying(), Some(table));
@@ -243,12 +244,30 @@ fn an_endpoint_in_a_dying_table_dies_later() {
         let _ = os.sweep(2);
         assert_eq!(os.dying(), [table]);
         let _ = os.sweep(1);
-        // Now it is dying too, and it comes before the rest of the table.
+        // Now it is dying too, and takes turns with the rest of the table.
         assert_eq!(os.oldest_dying(), Some(SMALL_START));
         assert_eq!(cancelled(os, &threads), 0);
-        let _ = os.sweep(2);
+        let _ = os.sweep(3);
         assert_eq!(cancelled(os, &threads), 2);
         assert_eq!(os.dying(), [table]);
+    });
+}
+
+/// A program that lets its own Endpoints die all the time cannot keep others from
+/// being emptied.
+#[test]
+fn nobody_can_postpone_the_cleaning_up_of_others() {
+    check_messages(|os| {
+        let victims = waiting(os, Kind::Endpoint, 1);
+        assert_eq!(os.delete(own(OBJECT)), Ok(()));
+        for slot in 0..3 {
+            // Each of these tables is dying, too, and joins after the Endpoint.
+            let made = os.retype(own(LARGE), Kind::CapTable, 9, 1, own(30 + slot));
+            assert_eq!(made, Ok(()));
+            assert_eq!(os.delete(own(30 + slot)), Ok(()));
+        }
+        let _ = os.sweep(1);
+        assert_eq!(cancelled(os, &victims), 1);
     });
 }
 

@@ -198,7 +198,7 @@ After a server has revoked the capability of a client, a message that the client
 
 ## 40. Dying Endpoints use the list of dying containers
 
-Waking all Threads that wait at an Endpoint can take any number of steps, so it must be possible to interrupt it. Emptying a CapTable has the same problem, and its solution fits: the object keeps its place in the tree until it is empty, so its RAM cannot be reused too early. They go to the front of the list, so that a large CapTable that somebody else has dropped does not hold up the waiting Threads.
+Waking all Threads that wait at an Endpoint can take any number of steps, so it must be possible to interrupt it. Emptying a CapTable has the same problem, and its solution fits: the object keeps its place in the tree until it is empty, so its RAM cannot be reused too early. The objects on the list take turns, so that a large CapTable that somebody else has dropped does not hold up the waiting Threads.
 
 *Added in M4.*
 

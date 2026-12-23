@@ -191,6 +191,19 @@ pub fn set_timer(count: u64) {
     unsafe { LAST.get().write(count) };
 }
 
+/// Sets the timer for the next Thread, without losing the time that has passed
+/// since the kernel last looked. The next [`elapsed`] includes it.
+///
+/// This is the kernel's own time during a call that lets another Thread run. If
+/// nobody paid for it, two Threads that do nothing but wake each other would have
+/// most of their time for free.
+pub fn set_timer_again(count: u64) {
+    let late = elapsed();
+    set_timer(count);
+    // SAFETY: as in `set_timer`.
+    unsafe { LAST.get().write(count.saturating_add(late)) };
+}
+
 /// Returns what the timer showed at the last [`set_timer`] or [`elapsed`].
 pub fn last_shown() -> u64 {
     // SAFETY: as in `set_timer`.

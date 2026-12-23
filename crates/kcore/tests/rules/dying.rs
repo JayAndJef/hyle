@@ -76,8 +76,9 @@ fn a_capability_in_a_dying_table_counts_until_its_turn() {
         assert_eq!(os.sweep(1), Progress::Unfinished);
         assert_eq!(os.held(slot), Held::Empty);
         assert_eq!(os.dying(), [SMALL_START, LARGE_START]);
-        // The Thread is the younger one, and has its own place in the tree.
-        assert_eq!(os.oldest_dying(), Some(SMALL_START));
+        // The Thread has its own place in the tree. Its turn comes next, because the
+        // table has had one.
+        assert_eq!(os.oldest_dying(), Some(LARGE_START));
         assert_eq!(os.children(at(LARGE)), [LARGE_START]);
         assert_eq!(os.sweep(PLENTY), Progress::Done);
         assert_eq!(os.dying(), []);
@@ -85,10 +86,11 @@ fn a_capability_in_a_dying_table_counts_until_its_turn() {
     });
 }
 
-/// The design: "Empties dying containers, oldest first." And: "`sweep` is given
-/// no slots, so it continues" after it finished a container.
+/// "It takes turns: each dying object gets one step, and then the next one." And the
+/// design: "`sweep` is given no slots, so it continues" after it finished a
+/// container.
 #[test]
-fn sweep_empties_the_oldest_container_first() {
+fn sweep_gives_every_dying_container_a_turn() {
     check(|os| {
         for slot in [10, 11, 12] {
             small_table(os, slot);
@@ -98,13 +100,17 @@ fn sweep_empties_the_oldest_container_first() {
             assert_eq!(os.delete(own(slot)), Ok(()));
         }
         assert_eq!(os.oldest_dying(), Some(table(11)));
-        // Seven empty slots, one step each. The last step finishes the table.
-        assert_eq!(os.sweep(6), Progress::Unfinished);
+        for next in [10, 12, 11, 10] {
+            assert_eq!(os.sweep(1), Progress::Unfinished);
+            assert_eq!(os.oldest_dying(), Some(table(next)));
+        }
+        // Seven empty slots each, one step for each slot. The last step finishes a
+        // table. Four steps are done, and after 14 more each table has had six.
+        assert_eq!(os.sweep(14), Progress::Unfinished);
         assert_eq!(os.dying().len(), 3);
         assert_eq!(os.sweep(1), Progress::Unfinished);
         assert_eq!(os.dying(), [table(10), table(12)]);
-        assert_eq!(os.oldest_dying(), Some(table(10)));
-        assert_eq!(os.sweep(8), Progress::Unfinished);
+        assert_eq!(os.sweep(1), Progress::Unfinished);
         assert_eq!(os.dying(), [table(12)]);
         assert_eq!(os.sweep(100), Progress::Done);
         assert_eq!(os.oldest_dying(), None);

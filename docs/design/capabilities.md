@@ -214,7 +214,7 @@ impl Core {
     pub fn move_cap(&mut self, source: SlotAddr, target: SlotAddr) -> Result<(), Error>;
     pub fn delete(&mut self, slot: SlotAddr);
     pub fn revoke(&mut self, slot: SlotAddr, budget: &mut Budget) -> Result<Progress, Error>;
-    /// Empties dying containers, oldest first. The kernel calls this once per
+    /// Empties dying objects in turns, one step each. The kernel calls this once per
     /// turn. `Done` means none is left.
     pub fn sweep(&mut self, budget: &mut Budget) -> Progress;
 }

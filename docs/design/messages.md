@@ -47,7 +47,7 @@ Any number of Threads can wait at one Endpoint, so ending all waits takes any nu
 - `delete` decides: if this was the last capability and byte 48 is not 0, the object starts dying. Otherwise it is finished at once.
 - The header takes the place of the last capability in the tree, as for a CapTable. Bytes 0 to 47 and 56 to 63 are written. **Byte 48 is left alone.** For these two kinds, `position` in `Cap::Dying` is that word: the first Thread, plus 1.
 - So a Thread that leaves the queue on its own changes the same word, whether the object is live or dying.
-- They join the list at its *oldest* end, and CapTables and Threads at the other. So waiting Threads do not wait for a large table too.
+- They join the list like CapTables and Threads. `sweep` does one step of the oldest object, which then becomes the newest. So everybody gets a turn: a large table does not hold up waiting Threads, and a program that lets many of its own objects die cannot keep those of others from being emptied.
 - **One step** ends the wait of the first Thread, if there is one. If the queue is empty after that, the same step finishes the object. If all Threads have left on their own, the next step only finishes it.
 - A woken Thread goes to the front of its queue. So Threads of one priority run in the reverse of the order in which they waited.
 
@@ -110,7 +110,7 @@ If `schedule` finds no Thread, the kernel calls `sweep`, one budget at a time, u
 
 The kernel calls `fault(words)` instead of `stop_current`. It returns `false` if nobody is told, so that debug builds can print a line. `kcore` looks at slot 3 of the current Thread. If it holds an Endpoint with the Write right, the Thread becomes a sender there, in state 5, or its message is delivered at once. Otherwise it is Stopped.
 
-An invalid address in the saved registers, which the kernel finds before it returns, takes the same way as fault number 256, with that address in words 2 and 4. If the handler answers 0 without changing anything, the fault comes back at once. The two take turns like other Threads that wake each other.
+If the handler answers 0 without changing anything, the same fault comes back at once. The two take turns like other Threads that wake each other.
 
 ## Signatures
 
@@ -118,8 +118,6 @@ An invalid address in the saved registers, which the kernel finds before it retu
 // abi
 /// The label of a message that the kernel sends about a fault.
 pub const FAULT: u64 = 0xfa17;
-/// The number of the fault for an address that no program can use.
-pub const FAULT_INVALID_ADDRESS: u64 = 256;
 /// Bits of the register that says what has arrived.
 pub mod arrived { pub const CAPABILITY: u64 = 1; }
 

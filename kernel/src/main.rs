@@ -1,7 +1,7 @@
 //! The locOS microkernel binary: boot, hardware access and the wiring around
 //! `kcore`.
 //!
-//! **Not done:** messages between programs (M4), and interrupts of devices (M5).
+//! **Not done:** interrupts of devices (M5).
 #![no_std]
 #![no_main]
 #![deny(clippy::missing_docs_in_private_items)]

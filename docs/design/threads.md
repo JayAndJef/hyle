@@ -11,14 +11,13 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 ## Every entry into the kernel
 
 1. The assembly code saves the program's registers on the kernel stack.
-2. The kernel copies them into the current Thread: `save_registers`.
+2. The kernel copies them into the current Thread: `save_registers`. If the instruction address is not one that programs can have, it stores one that is never mapped instead. `iretq` would fault in the kernel otherwise.
 3. It tells `kcore` how much time has passed since the program ran last: `charge`. This only subtracts from the turn. It comes before the next step, because a Thread that starts to wait there would get its time for nothing.
 4. It handles the cause, as the table below says. Whenever a whole turn of 10 ms has passed since the last time, it then calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
 5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it reports that no Thread is left and stops.
-6. If the saved instruction address is not one that programs can have, it treats that as a fault of the Thread and goes back to step 5. `iretq` would fault in the kernel otherwise.
-7. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
-8. It sets the timer to the rest of the Thread's turn, unless it already shows that.
-9. It clears `ds`, `es`, `fs` and `gs`, copies the Thread's registers to the stack, and returns to the program.
+6. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
+7. It sets the timer to the rest of the Thread's turn, unless it already shows that. The time that the kernel has taken since step 3 is kept and charged at the next entry. Otherwise two Threads that only wake each other would get most of their time for nothing.
+8. It clears `ds`, `es`, `fs` and `gs`, copies the Thread's registers to the stack, and returns to the program.
 
 | Cause | From a program | From the kernel |
 |---|---|---|
@@ -31,9 +30,9 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 
 An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The two debug calls do not reach step 2 either: they answer at once and return.
 
-Between steps 2 and 9 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 192 bytes twice.
+Between steps 2 and 8 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 192 bytes twice.
 
-**The loaded address space can die** in step 4. The kernel then still runs on its table, and `kcore` marks its RAM as dead. For a PageTable or AddressSpace the mark goes into the back links, so it never looks like an entry. The kernel's half stays in place until the RAM is used for something else, and that cannot happen before step 7. If the next Thread has no address space, step 7 loads the kernel's own table.
+**The loaded address space can die** in step 4. The kernel then still runs on its table, and `kcore` marks its RAM as dead. For a PageTable or AddressSpace the mark goes into the back links, so it never looks like an entry. The kernel's half stays in place until the RAM is used for something else, and that cannot happen before step 6. If the next Thread has no address space, step 6 loads the kernel's own table.
 
 ## Restarting a call
 
@@ -45,7 +44,7 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 |---|---|
 | 0 to 63 | The header, all zero while the Thread lives |
 | 64 to 255 | Slots 1 to 3 |
-| 256 | State: 0 Stopped, 1 Ready, 2 Running |
+| 256 | State: 0 Stopped, 1 Ready, 2 Running, and [seven for waiting](messages.md#one-waiting-place-per-thread) |
 | 264 | Priority |
 | 272, 280 | The next and the previous Thread in the queue, stored like the links of a slot |
 | 288 to 479 | 24 words of saved registers. x86-64 uses 22 |

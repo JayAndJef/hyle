@@ -666,9 +666,8 @@ impl Core {
         }
     }
 
-    /// Empties dying objects: first Endpoints and Notifications, by ending the waits
-    /// there, then CapTables and Threads, oldest first. `Done` means that none is
-    /// left.
+    /// Empties dying objects in turns, one step each: a slot of a CapTable or Thread,
+    /// or one wait at an Endpoint or Notification. `Done` means that none is left.
     ///
     /// This can make Threads Ready. So the kernel also calls it when no Thread can
     /// run.
@@ -680,7 +679,9 @@ impl Core {
             if !budget.take() {
                 return Progress::Unfinished;
             }
-            self.empty_one_step(header, budget);
+            if !self.empty_one_step(header, budget) {
+                self.watched.dying.postpone(&mut self.mem, header);
+            }
         }
     }
 

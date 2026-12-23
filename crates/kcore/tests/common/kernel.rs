@@ -1011,8 +1011,6 @@ impl Bug {
 /// the tests compare with does not.
 pub struct Pretend {
     model: Model,
-    /// How many slots of each dying container it has passed.
-    positions: BTreeMap<u64, usize>,
     manner: Manner,
     format: RegisterFormat,
     turn: u64,
@@ -1040,7 +1038,6 @@ impl Pretend {
     pub fn new(root: u64, machine: &Machine, manner: Manner) -> Self {
         Self {
             model: Model::new(root, machine),
-            positions: BTreeMap::new(),
             manner,
             format: machine.registers,
             turn: machine.turn,
@@ -1108,15 +1105,6 @@ impl Pretend {
         }
     }
 
-    /// Passes an empty slot of a dying container, unless it is the last one.
-    fn skip(&mut self, header: u64) -> bool {
-        let slots = self.model.slots_of(header);
-        let position = self.positions.entry(header).or_insert(0);
-        let skips = *position + 1 < slots.len() && self.model.held(slots[*position]) == Held::Empty;
-        *position += 1;
-        skips
-    }
-
     fn run_steps(&mut self, call: &Found, left: &mut u32) -> Result<Progress, Error> {
         let cautious = self.manner == Manner::Cautious;
         let budget = *left;
@@ -1150,23 +1138,9 @@ impl Pretend {
                 _ if *left == 0 => return Ok(Progress::Unfinished),
                 _ => *left -= 1,
             }
-            if let (Step::Emptied | Step::Finished, Some(header)) =
-                (step, self.model.next_container(call))
-            {
-                if self.skip(header) {
-                    continue;
-                }
-                if step == Step::Finished {
-                    self.positions.remove(&header);
-                }
-            }
             self.model = after;
-            let table = match self.model.emptied() {
-                Some(entries) => {
-                    matches!(step, Step::Emptied | Step::Finished) && (entries > 0 || cautious)
-                }
-                None => false,
-            };
+            let table =
+                self.model.emptied().is_some() && matches!(step, Step::Emptied | Step::Finished);
             if table && !self.has(Bug::TablesCostNothing) {
                 *left = left.saturating_sub(32);
             }

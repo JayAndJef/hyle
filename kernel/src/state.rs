@@ -4,9 +4,10 @@
 
 use core::num::NonZeroU32;
 
-use abi::{FAULT_INVALID_ADDRESS, number};
+use abi::number;
 use kcore::addr::PhysAddr;
 use kcore::calls;
+use kcore::machine::PROGRAM_END;
 use kcore::ops::{Budget, Core, Progress};
 
 use crate::arch::x86_64::debug_exit::{self, exit};
@@ -19,10 +20,6 @@ use crate::cell::KernelCell;
 /// How many steps a call takes before the kernel lets interrupts in. A step
 /// clears at most 4 KiB, so this is at most 256 KiB.
 const STEPS: NonZeroU32 = NonZeroU32::new(64).unwrap();
-
-/// The first address that is not valid for a program. `iretq` could fault in the
-/// kernel if it returned to an address from here on.
-const FIRST_INVALID: u64 = 0x8000_0000_0000;
 
 /// What the kernel keeps while programs run.
 struct State {
@@ -86,7 +83,9 @@ pub extern "C" fn enter(registers: &mut Registers) {
         report!("ERROR a program ran before the end of boot");
         exit(debug_exit::Outcome::Failure);
     };
-    state.core.save_registers(&registers.to_words());
+    state
+        .core
+        .save_registers(&returnable(*registers).to_words());
     let used = apic::elapsed();
     // Before the cause is handled: a Thread that starts to wait is not the
     // current one any more, and would get its time for nothing.
@@ -137,35 +136,30 @@ impl State {
     /// Chooses which Thread runs now, and prepares the CPU for it. Returns its
     /// registers.
     fn choose(&mut self) -> Registers {
-        let registers = loop {
-            if self.core.schedule().is_none() {
-                self.wake_somebody();
-                continue;
+        let words = loop {
+            // `registers` finds the Thread that `schedule` has chosen.
+            if self.core.schedule().is_some()
+                && let Some(words) = self.core.registers()
+            {
+                break words;
             }
-            let Some(words) = self.core.registers() else {
-                continue;
-            };
-            let registers = Registers::from_words(&words);
-            if registers.rip < FIRST_INVALID {
-                break registers;
-            }
-            let address = registers.rip;
-            let words = [FAULT_INVALID_ADDRESS, address, 0, address];
-            let is_told = self.core.fault(words);
-            if cfg!(debug_assertions) && !is_told {
-                report!("ERROR program stopped: jump to the invalid address {address:#x}");
-            }
+            self.wake_somebody();
         };
         self.load_address_space();
+        self.set_timer();
+        cpu::clear_segments();
+        Registers::from_words(&words)
+    }
+
+    /// Makes the timer fire at the end of the current Thread's turn.
+    fn set_timer(&self) {
         // The timer goes on by itself if the same Thread continues. Setting it
         // again each time would lose a part of a unit.
         if let Some(time) = self.core.time_left()
             && time != apic::last_shown()
         {
-            apic::set_timer(time);
+            apic::set_timer_again(time);
         }
-        cpu::clear_segments();
-        registers
     }
 
     /// Empties dying objects while no Thread can run, because that can wake one.
@@ -192,6 +186,18 @@ impl State {
             self.loaded = table;
         }
     }
+}
+
+/// Replaces the address of the next instruction if no program can have it.
+///
+/// A jump to such an address is a fault, and some CPUs then save it. If the Thread
+/// went on, `iretq` would fault in the kernel. The replacement is an address that is
+/// never mapped, so the Thread causes a fault of its own instead.
+const fn returnable(mut registers: Registers) -> Registers {
+    if registers.rip > PROGRAM_END {
+        registers.rip = PROGRAM_END;
+    }
+    registers
 }
 
 /// Reports a fault that is not a program's, and stops the computer.

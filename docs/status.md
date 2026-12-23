@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M3 are finished, and M4 is nearly so.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. What is left of M4 is a review and repeated boots.
+**M0 to M4 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. Next is M5, the last one.
 
 | Milestone | Adds |
 |---|---|
@@ -26,7 +26,7 @@
 - **Use of an object after its end** shows only in debug builds and under Miri, not in release builds.
 - **`check_all` runs once in the kernel,** at boot. It cannot see whether the processor has forgotten old translations (rule 22). Tests in QEMU cover that. Only the tests of the core run it after every step.
 - **The kernel's own fault handling has no automatic test:** overflowing a kernel stack, a fault while reporting one, and hardware errors. The first two worked when tried by hand at the end of M2.
-- **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not, so the tests only look for the message of the check that prevents it.
+- **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Only the debug build of the kernel is booted,** with 512 MiB of RAM, in QEMU without hardware virtualisation. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 

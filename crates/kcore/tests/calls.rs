@@ -1801,18 +1801,17 @@ fn a_position_past_the_registers_stops_the_kernel_at_boot() {
     }
 }
 
-/// The label and the numbers of faults that `abi` names.
+/// The label that `abi` names, and the words that the kernel gives.
 #[test]
-fn the_kernel_reports_a_fault_with_the_numbers_of_the_abi() {
+fn the_kernel_reports_a_fault_with_the_label_of_the_abi() {
     assert_eq!(abi::FAULT, 0xfa17);
-    assert_eq!(abi::FAULT_INVALID_ADDRESS, 256);
     let mut os = Os::boot();
     let client = make_client(&mut os);
     os.succeeds(ATTACH, &[20, 3, 12]);
     let next = enter_message(&mut os, RECV, 10, Parts::default());
     assert_eq!(next, Some(client));
     let end = 0x7fff_ffff_f000;
-    assert!(os.core.fault([abi::FAULT_INVALID_ADDRESS, end, 0, end]));
+    assert!(os.core.fault([14, end, 0x14, end]));
     os.check();
     assert_eq!(leave(&mut os), Some(FIRST));
     let format = os.machine.registers;
@@ -1821,7 +1820,7 @@ fn the_kernel_reports_a_fault_with_the_numbers_of_the_abi() {
     assert_eq!(registers[format.badge], 42);
     assert_eq!(
         format.words.map(|place| registers[place]),
-        [256, end, 0, end]
+        [14, end, 0x14, end]
     );
 }
 

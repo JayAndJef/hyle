@@ -327,7 +327,7 @@ pub enum Found {
 /// What one step of a long call did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// It emptied a slot.
+    /// It emptied a slot, or found it empty.
     Emptied,
     /// It finished a container, after emptying its last slot if that was full.
     Finished,
@@ -372,6 +372,8 @@ pub struct Model {
     containers: BTreeMap<u64, (Kind, u8)>,
     /// The dying objects, in the order in which `sweep` takes them.
     dying: Vec<u64>,
+    /// The next slot of each dying container, counted from 1.
+    positions: BTreeMap<u64, u64>,
     /// What every live Page in ordinary RAM contains.
     pages: Rc<BTreeMap<u64, Vec<u8>>>,
     /// Every 64 bytes of ordinary RAM that may differ from zero.
@@ -414,6 +416,7 @@ impl Model {
             nodes: BTreeMap::from([(root, node)]),
             containers: BTreeMap::new(),
             dying: Vec::new(),
+            positions: BTreeMap::new(),
             pages: Rc::default(),
             dirty: Rc::default(),
             entries: BTreeMap::new(),
@@ -568,12 +571,10 @@ impl Model {
             self.nodes.insert(cap.address, dying);
             if is_waited_for {
                 self.containers.insert(cap.address, (cap.kind, cap.bits));
-                // "It takes Endpoints and Notifications first." The design: "They
-                // join the list at its oldest end".
-                self.dying.insert(0, cap.address);
             } else {
-                self.dying.push(cap.address);
+                self.positions.insert(cap.address, 1);
             }
+            self.dying.push(cap.address);
             heirs = vec![cap.address];
             self.forget_thread(cap.address);
         } else if last && cap.kind == Kind::Page {
@@ -631,7 +632,15 @@ impl Model {
                 },
             },
             Found::Sweep => match self.next_container(call) {
-                Some(dying) => self.empty_one_slot(dying),
+                Some(dying) => {
+                    let step = self.empty_one_slot(dying);
+                    // "It takes turns": the others come first now.
+                    if self.dying.contains(&dying) {
+                        self.dying.retain(|other| *other != dying);
+                        self.dying.push(dying);
+                    }
+                    step
+                }
                 None => Step::Done,
             },
         }
@@ -760,12 +769,12 @@ impl Model {
             self.finish(header);
             return Step::Dissolved;
         }
-        let slots = self.slots_of(header);
-        let full = slots.iter().find(|slot| self.nodes.contains_key(slot));
-        if let Some(slot) = full {
-            self.delete(*slot);
-        }
-        if full.is_some() && full != slots.last() {
+        // "One step empties one slot", also if there is nothing in it.
+        let position = self.positions[&header];
+        self.positions.insert(header, position + 1);
+        self.delete(header + position * SLOT);
+        let (kind, bits) = self.containers[&header];
+        if position < kind.slots(bits) {
             return Step::Emptied;
         }
         self.finish(header);
@@ -778,6 +787,7 @@ impl Model {
         self.replace_child(parent, header, &[]);
         self.containers.remove(&header);
         self.dying.retain(|other| *other != header);
+        self.positions.remove(&header);
     }
 
     // Pages.

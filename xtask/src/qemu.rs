@@ -51,8 +51,6 @@ struct Expected {
     start: &'static str,
     /// The end of the same line.
     end: String,
-    /// Another line that the serial port must print, or nothing.
-    also: &'static str,
 }
 
 /// The program that tests the kernel.
@@ -156,7 +154,6 @@ pub fn boot_all() -> Result<String> {
             code: FAILED,
             start,
             end,
-            also: "",
         };
         boot_once(&build_iso(program)?, Firmware::Bios, PC, &expected)
             .map_err(|reason| format!("{program}: {reason}"))
@@ -179,9 +176,6 @@ fn ktest_passes() -> Expected {
         code: PASSED,
         start: "ktest: passed",
         end: String::new(),
-        // The test program cannot see this by itself. QEMU, unlike a real
-        // processor, would survive without the check that prints it.
-        also: "ERROR program stopped: jump to the invalid address 0x8000000000000000",
     }
 }
 
@@ -273,8 +267,7 @@ fn boot_once(iso: &Path, firmware: Firmware, machine: &str, expected: &Expected)
     let text = String::from_utf8_lossy(&text);
     let is_expected =
         |line: &str| line.starts_with(expected.start) && line.ends_with(&expected.end);
-    let has_other = expected.also.is_empty() || text.lines().any(|line| line == expected.also);
-    if status.code() == Some(expected.code) && has_other && text.lines().any(is_expected) {
+    if status.code() == Some(expected.code) && text.lines().any(is_expected) {
         return Ok(());
     }
     let clue = text.lines().rfind(|line| line.contains("ERROR"));

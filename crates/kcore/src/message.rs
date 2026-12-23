@@ -1522,6 +1522,9 @@ mod tests {
             );
             program.core.delete(endpoint);
             program.check_rules();
+            // The table has its turn first.
+            assert_ne!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
+            let _ = program.core.sweep(&mut steps(1));
             assert_eq!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
             assert_eq!(load_raw_waiting(program.core.mem(), object), first);
             assert_eq!(state(&program, CLIENT), State::Sending, "nothing ended yet");
@@ -1533,8 +1536,7 @@ mod tests {
             // One Thread leaves by itself, also the first one.
             program.core.stop(program.slot(OTHER)).unwrap();
             program.check_rules();
-            assert_eq!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
-            let _ = program.core.sweep(&mut steps(1));
+            let _ = program.core.sweep(&mut steps(2));
             assert_eq!(state(&program, 2), State::Ready);
             assert_ne!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
             program.check_rules();

@@ -671,6 +671,8 @@ impl Os {
             Ok(Progress::Done) => self.follow_done(call, steps - left, left),
             Ok(Progress::Unfinished) => self.follow_unfinished(call, steps - left, left),
         }
+        let next = self.model.next_container(&Found::Sweep);
+        self.same("the next dying object", &self.kernel.oldest_dying(), &next);
         result
     }
 
@@ -707,7 +709,10 @@ impl Os {
                 (Step::Done, Found::Retype { .. }) if spent > 0 => {
                     self.fail("making objects must cost no steps");
                 }
-                (Step::Done, _) => return,
+                (Step::Done, _) if cost == spent => return,
+                (Step::Done, _) => {
+                    self.fail(&format!("the run took {spent} steps for work of {cost}"));
+                }
                 // The kernel never clears device memory, so this is no work.
                 (Step::Reset { device: true, .. }, _) => {}
                 // The design does not say whether a run ends when it has finished an
@@ -726,11 +731,9 @@ impl Os {
 
     /// Follows a run that stopped halfway.
     ///
-    /// How many slots the kernel emptied is not known, because skipping an empty
-    /// one is a step too. So this takes steps until the states agree, and at
-    /// most as many as the kernel did. Two details are taken from the kernel and
-    /// only checked for sense: `used` during a reset, because a step may clear
-    /// fewer than 4,096 bytes, and `position` in a dying container.
+    /// The model takes as many steps as the kernel did, and then the states must
+    /// agree. One detail is taken from the kernel and only checked for sense: `used`
+    /// during a reset, because a step may clear fewer than 4,096 bytes.
     fn follow_unfinished(&mut self, call: &Found, spent: u32, left: u32) {
         let mut cost = 0;
         let mut finished = false;
@@ -739,14 +742,14 @@ impl Os {
             // A run ends early only when it finished a container, and `sweep`
             // does not even then. After an Endpoint or Notification, it may go on.
             let ends = left == 0 || ((finished || dissolved) && *call != Found::Sweep);
-            if ends && spent > 0 && self.model.picture() == self.seen {
+            if ends && spent > 0 && cost == spent && self.model.picture() == self.seen {
                 return;
             }
             if finished && *call != Found::Sweep {
                 self.fail("the run went on after it finished a container");
             }
             if cost == spent && spent > 0 {
-                self.fail("no number of steps leads to this state");
+                self.fail(&format!("{spent} steps do not lead to this state"));
             }
             let pending = self.model.needs_flush();
             match self.step(call) {
@@ -788,20 +791,18 @@ impl Os {
         }
     }
 
-    /// Adds the least that the last step of the model can have cost the kernel. A
-    /// step that emptied a table uses up 32 more steps, "or what is left".
+    /// Adds what the last step of the model costs. A step that finished a table uses
+    /// up 32 more steps, "or what is left".
     fn pay(&self, cost: &mut u32, spent: u32, used_up: bool) {
         *cost += 1;
-        if self.model.emptied().is_some_and(|entries| entries > 0) {
+        if self.model.emptied().is_some() {
             *cost += 32;
             if used_up {
                 *cost = (*cost).min(spent);
             }
         }
         if *cost > spent {
-            self.fail(&format!(
-                "{spent} steps cannot do this, which costs {cost} or more"
-            ));
+            self.fail(&format!("{spent} steps cannot do this, which costs {cost}"));
         }
     }
 

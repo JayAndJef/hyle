@@ -27,14 +27,16 @@ use crate::tree;
 /// The two ends of the list of dying objects. The headers hold the links between
 /// them (rule 14 of the invariants).
 ///
-/// The kernel empties them from the oldest on. CapTables and Threads join as the
-/// newest. Endpoints and Notifications join as the oldest, so that a large CapTable
-/// does not hold up the Threads that wait there.
+/// The kernel empties them in turns: it does one step of the oldest, which then
+/// becomes the newest. So a large CapTable does not hold up the Threads that wait
+/// at a dying Endpoint, and nobody can keep the others from being emptied by adding
+/// more.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DyingList {
-    /// The one that is emptied first.
+    /// The one whose next step comes first. All others have joined, or had a step,
+    /// more recently.
     oldest: Option<SlotAddr>,
-    /// The one that is emptied last.
+    /// The one that joined last or had the last step.
     newest: Option<SlotAddr>,
 }
 
@@ -45,7 +47,7 @@ impl DyingList {
         newest: None,
     };
 
-    /// Returns the header of the object that is emptied first.
+    /// Returns the header of the object whose next step comes first.
     pub(crate) const fn oldest(&self) -> Option<SlotAddr> {
         self.oldest
     }
@@ -61,6 +63,17 @@ impl DyingList {
             Some(newer) => store_link(mem, newer, Link::Older, Some(header)),
             None => self.newest = Some(header),
         }
+    }
+
+    /// Makes a header in the list the newest, after it had its step.
+    pub(crate) fn postpone(&mut self, mem: &mut Window, header: SlotAddr) {
+        if self.newest == Some(header) {
+            return;
+        }
+        self.remove(mem, header);
+        store_link(mem, header, Link::Older, self.newest);
+        store_link(mem, header, Link::Newer, None);
+        self.connect(mem, header);
     }
 
     /// Takes a header out of the list.
@@ -224,14 +237,12 @@ fn start_dying(
     container: Container,
 ) {
     let header = SlotAddr::in_container(object, 0);
-    let dying = &mut watched.dying;
-    let (position, older, newer) = match container {
-        Container::CapTable(_) | Container::Thread => (1, dying.newest, None),
+    let position = match container {
+        Container::CapTable(_) | Container::Thread => 1,
         // The first waiting Thread stays where it is, because this is the word that
         // changes when a Thread leaves the queue.
         Container::Endpoint | Container::Notification => {
-            let first = message::load_waiting(mem, object);
-            (encode_address(first), None, dying.oldest)
+            encode_address(message::load_waiting(mem, object))
         }
     };
     let header_was_zero = match container {
@@ -251,8 +262,8 @@ fn start_dying(
     let cap = Cap::Dying {
         container,
         position,
-        older,
-        newer,
+        older: watched.dying.newest,
+        newer: None,
     };
     store_cap(mem, header, cap);
     tree::replace(mem, slot, header);

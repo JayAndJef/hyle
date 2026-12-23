@@ -93,10 +93,6 @@ pub mod rights {
 /// The label of a message that the kernel sends about a fault.
 pub const FAULT: u64 = 0xfa17;
 
-/// The number of the fault when a Thread would continue at an address that no
-/// program can use. Numbers below 256 are those of the processor.
-pub const FAULT_INVALID_ADDRESS: u64 = 256;
-
 /// The bits of the register that says what has arrived with a message. The others
 /// are 0 and may get a meaning later.
 pub mod arrived {
