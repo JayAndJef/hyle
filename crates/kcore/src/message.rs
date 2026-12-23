@@ -403,6 +403,14 @@ impl Core {
         if !rights.write {
             return Err(Error::MissingRight);
         }
+        self.raise(object, badge);
+        Ok(())
+    }
+
+    /// Sets the bits of `badge` in a live Notification, or gives them to the first
+    /// Thread that waits there. Interrupts signal in this way too, so it needs
+    /// neither a current Thread nor a slot of a program.
+    pub(crate) fn raise(&mut self, object: PhysAddr, badge: u64) {
         let bits = if badge == 0 { 1 } else { badge };
         let format = self.machine().registers;
         let (mem, watched) = self.parts();
@@ -415,7 +423,6 @@ impl Core {
             let old = load_bits(mem, object);
             store_bits(mem, object, old | bits);
         }
-        Ok(())
     }
 
     /// Takes all bits that are set in a Notification, or waits until some are.
@@ -729,7 +736,7 @@ impl Core {
 
     /// Returns the Notification that the capability in `slot` names, its rights and
     /// its badge, or `EmptySlot` or `WrongKind`.
-    fn notification(&self, slot: SlotAddr) -> Result<(PhysAddr, Rights, u64), Error> {
+    pub(crate) fn notification(&self, slot: SlotAddr) -> Result<(PhysAddr, Rights, u64), Error> {
         match self.cap(slot) {
             Cap::Empty => Err(Error::EmptySlot),
             Cap::Notification {
