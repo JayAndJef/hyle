@@ -131,21 +131,34 @@ fn same_object(a: Cap, b: Cap) -> bool {
 
 /// Returns the most slots the RAM can hold. A walk that visits more is in a
 /// loop.
-const fn slot_limit(core: &Core) -> u64 {
-    core.mem().range().1 / SlotAddr::SIZE
+fn slot_limit(core: &Core) -> u64 {
+    let mut limit: u64 = 0;
+    let mut index = 0;
+    while let Some((_, ram_len)) = core.mem().block_range(index) {
+        limit = limit.saturating_add(ram_len / SlotAddr::SIZE);
+        index = index.saturating_add(1);
+    }
+    limit
 }
 
-/// Reports whether `len` bytes from `start` on lie in the RAM the core manages.
-const fn in_ram(core: &Core, start: u64, len: u64) -> bool {
-    let (ram, ram_len) = core.mem().range();
-    match (start.checked_add(len), ram.raw().checked_add(ram_len)) {
-        (Some(end), Some(ram_end)) => start >= ram.raw() && end <= ram_end,
-        _ => false,
+/// Reports whether `len` bytes from `start` on lie in one block of the RAM the
+/// core manages.
+fn in_ram(core: &Core, start: u64, len: u64) -> bool {
+    let mut index = 0;
+    while let Some((ram, ram_len)) = core.mem().block_range(index) {
+        if let (Some(end), Some(ram_end)) = (start.checked_add(len), ram.raw().checked_add(ram_len))
+            && start >= ram.raw()
+            && end <= ram_end
+        {
+            return true;
+        }
+        index = index.saturating_add(1);
     }
+    false
 }
 
 /// Fails with rule 8 at `from` unless the slot it links to can be read.
-const fn ensure_readable(core: &Core, slot: SlotAddr, from: SlotAddr) -> Result<(), Violation> {
+fn ensure_readable(core: &Core, slot: SlotAddr, from: SlotAddr) -> Result<(), Violation> {
     let address = slot.address();
     ensure(
         address.is_aligned(SizeBits::SMALL_OBJECT) && in_ram(core, address.raw(), SlotAddr::SIZE),
@@ -536,7 +549,8 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
-    use crate::mem::testing::with_window;
+    use crate::mem::Window;
+    use crate::mem::testing::{with_blocks, with_window};
     use crate::ops::{Budget, Count, Progress};
     use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
 
@@ -573,38 +587,54 @@ mod tests {
 
     /// Runs `test` on a scene that breaks no rule.
     fn with_scene(test: impl FnOnce(Scene)) {
-        with_window(START, 8, |mem| {
-            let mut core = Core::new(mem, PhysAddr::new(START));
-            let table = core.boot_table(PhysAddr::new(START + 0x400), SizeBits::new(10).unwrap());
-            let untyped = core.slot(table, 2).unwrap();
-            let size = SizeBits::new(14).unwrap();
-            core.boot_untyped(untyped, PhysAddr::new(START + 0x4000), size, false);
-            let small = SizeBits::new(8).unwrap();
-            retype(&mut core, table, ObjectType::Endpoint, 3, 2);
-            retype(&mut core, table, ObjectType::CapTable(small), 6, 2);
-            retype(&mut core, table, ObjectType::Page, 8, 1);
-            let at = |index| core.slot(table, index).unwrap();
-            let (second, copy) = (at(4), at(5));
-            let scene = Scene {
-                table,
-                untyped,
-                first: at(3),
-                second,
-                copy,
-                tables: [at(6), at(7)],
-                page: at(8),
-                empty: at(9),
-                core,
-            };
-            let mut scene = scene;
-            let read_only = Rights {
-                read: true,
-                ..Rights::NONE
-            };
-            scene.core.copy(second, copy, read_only, 0).unwrap();
-            assert_eq!(scene.rule(), None);
-            test(scene);
-        });
+        with_window(START, 8, |mem| with_scene_in(mem, test));
+    }
+
+    /// Runs `test` on a scene whose Untyped lies in another block of RAM than the
+    /// table. Between them are a hole of 4 KiB and two blocks that touch.
+    fn with_scattered_scene(test: impl FnOnce(Scene)) {
+        let layout = [
+            (START, 1),
+            (START + 0x4000, 4),
+            (START + 0x2000, 1),
+            (START + 0x3000, 1),
+        ];
+        with_blocks(&layout, |mem| with_scene_in(mem, test));
+    }
+
+    /// Runs `test` on a scene in `mem`, which covers the first 4 KiB from `START`
+    /// on and the 16 KiB from `START + 0x4000` on.
+    fn with_scene_in(mem: Window, test: impl FnOnce(Scene)) {
+        let mut core = Core::new(mem, PhysAddr::new(START));
+        let table = core.boot_table(PhysAddr::new(START + 0x400), SizeBits::new(10).unwrap());
+        let untyped = core.slot(table, 2).unwrap();
+        let size = SizeBits::new(14).unwrap();
+        core.boot_untyped(untyped, PhysAddr::new(START + 0x4000), size, false);
+        let small = SizeBits::new(8).unwrap();
+        retype(&mut core, table, ObjectType::Endpoint, 3, 2);
+        retype(&mut core, table, ObjectType::CapTable(small), 6, 2);
+        retype(&mut core, table, ObjectType::Page, 8, 1);
+        let at = |index| core.slot(table, index).unwrap();
+        let (second, copy) = (at(4), at(5));
+        let scene = Scene {
+            table,
+            untyped,
+            first: at(3),
+            second,
+            copy,
+            tables: [at(6), at(7)],
+            page: at(8),
+            empty: at(9),
+            core,
+        };
+        let mut scene = scene;
+        let read_only = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        scene.core.copy(second, copy, read_only, 0).unwrap();
+        assert_eq!(scene.rule(), None);
+        test(scene);
     }
 
     fn endpoint(object: PhysAddr, rights: Rights, badge: u64) -> Cap {
@@ -868,6 +898,31 @@ mod tests {
             let object = PhysAddr::new(START + 0x8000);
             store_cap(scene.core.mem_mut(), scene.page, Cap::PageTable { object });
             assert_eq!(scene.rule(), Some(13));
+        });
+    }
+
+    #[test]
+    fn rule_13_an_object_in_a_hole_or_in_two_blocks() {
+        // In the hole, half in the hole, and in the two blocks that touch.
+        for (offset, bits) in [(0x1000, 12), (0, 13), (0x2000, 13)] {
+            with_scattered_scene(|mut scene| {
+                let cap = Cap::CapTable {
+                    object: PhysAddr::new(START + offset),
+                    size: SizeBits::new(bits).unwrap(),
+                };
+                store_cap(scene.core.mem_mut(), scene.page, cap);
+                assert_eq!(scene.rule(), Some(13));
+            });
+        }
+    }
+
+    #[test]
+    fn rule_8_a_link_into_a_hole() {
+        with_scattered_scene(|mut scene| {
+            let hole = Some(SlotAddr::new(PhysAddr::new(START + 0x1000)));
+            store_link(scene.core.mem_mut(), scene.copy, Link::FirstChild, hole);
+            store_link(scene.core.mem_mut(), scene.copy, Link::LastChild, hole);
+            assert_eq!(scene.rule(), Some(8));
         });
     }
 
