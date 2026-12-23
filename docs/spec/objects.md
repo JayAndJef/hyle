@@ -117,10 +117,14 @@ A dying container takes the place of its last capability in the derivation tree.
 2. `retype` of that Untyped, when the new objects do not fit in the free part.
 3. The kernel, a little at a time, on timer ticks and when no thread wants to run.
 
-So whoever owns the RAM can always get it back without waiting for anyone else's destruction. Nobody pays for a container made from someone else's RAM, apart from the small share on timer ticks.
+So whoever holds the Untyped can always get the RAM back without waiting for anyone else's destruction. Nobody pays for a container made from someone else's RAM, apart from the small share on timer ticks.
 
 **Until its turn comes, a capability in a dying container still counts.** A Thread whose only capability is in a dying CapTable keeps running until the kernel reaches that slot. To be sure that something is gone, revoke the Untyped it was made from.
 
 ### Cycles
 
 If a CapTable holds the only capability to itself, it is live although no program can reach it. The same goes for two tables that name each other. Revoking the Untyped they came from destroys them.
+
+### Losing RAM for good
+
+Only the capability for an Untyped, or for one further up, gives its RAM back. An Untyped made at boot has nothing further up. If its capability is deleted, no program can use the free part of that RAM again, or reclaim the rest, until the computer restarts. The kernel does not prevent this. So the first program must keep those capabilities, and hand out only Untypeds made from them.

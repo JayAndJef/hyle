@@ -8,10 +8,14 @@ A system call is how a program asks the kernel to do something. This page specif
 
 A call names a slot by two numbers, written `table:index`.
 
-- `table` is the index of a slot in the caller's own CapTable that holds a CapTable capability. The value 0 means the caller's own CapTable.
+- `table` is the index of a slot in the caller's own CapTable that holds a CapTable capability. The value 0 means the caller's own CapTable, which slot 1 of its Thread names.
 - `index` is the slot in that table.
 
 So `0:5` is the caller's slot 5, and `8:5` is slot 5 of the table that the caller's slot 8 names.
+
+No call can name a slot of a Thread this way. M3 adds calls that fill them.
+
+The kernel looks at `table` first: whether that index exists, then what the slot holds. Only then does it look at `index`. So `9:0` fails with `EmptySlot` if slot 9 is empty.
 
 **Finding a slot can fail**, in every call, with:
 
@@ -63,7 +67,7 @@ The objects are placed one after another at multiples of their size. Where they 
 
 If the objects are too large for the whole Untyped, check 5 fails at once. A call that fails later may have emptied some dying children. The kernel would have done that anyway.
 
-One of those dying children can hold the capability in `source` itself. Once it is gone, the call fails with `EmptySlot`, like a `revoke` from inside.
+One of those dying children can hold the last capability for the calling Thread. The Thread then dies, and the call never returns to it.
 
 The new capabilities are children of the Untyped, after its existing children.
 
@@ -74,6 +78,8 @@ The new capabilities are children of the Untyped, after its existing children.
 - The copy has the rights that are in both the source and `rights`. Asking for a right the source lacks is not an error: the copy does not get it. For kinds without rights, `rights` is ignored.
 - `badge` 0 means the copy gets the source's badge. Any other value sets the copy's badge. This works only for an Endpoint or Notification capability without a badge.
 - A copy of a Page capability starts unmapped.
+
+The badge tells a receiver which copy a message came through. Whoever has a copy *without* a badge can make copies with any badge, and so pose as someone else. Give programs only copies that already have one.
 
 Checks, in order:
 
@@ -102,7 +108,7 @@ Deleting an empty slot succeeds. The only errors are those of finding the slot.
 
 When the call succeeds, nothing made from the capability is left. After revoking an Untyped, all its RAM can be used again.
 
-**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay. If the calling thread is a descendant, the call stops as soon as the thread dies. seL4 has the same limits. To avoid them, revoke from a thread and a table that do not descend from the capability.
+**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay. If the calling thread is a descendant, the call stops as soon as the thread dies. seL4 has the same limits. To avoid them, revoke from a thread and a table that do not descend from the capability. If the capability was for an Untyped made at boot, its RAM is lost for good, as [Objects](objects.md#losing-ram-for-good) explains.
 
 **Revoke is sure to finish only if it is faster than the copying.** Another thread that holds a descendant can copy it or retype it between two steps. A caller with a higher priority than those threads always finishes.
 
