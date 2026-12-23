@@ -41,13 +41,22 @@ pub const X86: Machine = Machine {
         number: 0,
         arguments: [5, 4, 3, 9, 7],
         call_length: 2,
+        // rdi, rsi, then rdx, r10, r8 and r9, then r12 to r15.
+        badge: 5,
+        label: 4,
+        words: [3, 9, 7, 8],
+        capability: 11,
+        target: 12,
+        reply: 13,
+        arrived: 14,
     },
     turn: 1000,
 };
 
 /// No processor works like this. It has no bit that says that an entry is
 /// present, every register starts with another value, and the list of kernel
-/// entries is not sorted and has holes.
+/// entries is not sorted and has holes. No part of a message shares a register
+/// with an argument, as some do on x86-64.
 pub const ODD: Machine = Machine {
     tables: TableFormat {
         table: 1 << 52 | 0x800,
@@ -82,6 +91,13 @@ pub const ODD: Machine = Machine {
         number: 7,
         arguments: [3, 19, 1, 12, 5],
         call_length: 4,
+        badge: 22,
+        label: 2,
+        words: [17, 4, 16, 9],
+        capability: 20,
+        target: 6,
+        reply: 14,
+        arrived: 11,
     },
     turn: 97,
 };

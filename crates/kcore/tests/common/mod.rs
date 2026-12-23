@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use abi::Error;
 use kcore::cap::{ObjectType, Rights};
-use kcore::machine::{Machine, REGISTERS};
+use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 use kcore::ops::{Count, Progress};
 
 use kernel::{Kernel, Manner, Pretend, Real};
@@ -138,7 +138,6 @@ pub enum Deed<S> {
     },
     /// `yield_now`.
     Yield,
-    StopCurrent,
     /// The current Thread has used this much time.
     Charge(u64),
     /// `save_registers`.
@@ -206,7 +205,6 @@ impl<S: Copy> Deed<S> {
                 thread: find(thread)?,
             },
             Self::Yield => Deed::Yield,
-            Self::StopCurrent => Deed::StopCurrent,
             Self::Charge(used) => Deed::Charge(used),
             Self::Save(registers) => Deed::Save(registers),
         })
@@ -225,12 +223,86 @@ impl<S: Copy> Deed<S> {
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
             Self::Yield => "yield",
-            Self::StopCurrent => "stop_current",
             Self::Charge(_) => "charge",
             Self::Save(_) => "save_registers",
         }
     }
 }
+
+/// What a program puts into its registers to pass a message or a signal.
+///
+/// Slots are named as a program names them: `table << 32 | index`, or 0 for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    /// The number of the call.
+    pub number: u64,
+    /// The slot of the Endpoint or Notification, or of the Reply for `reply`.
+    pub first: u64,
+    pub label: u64,
+    pub words: [u64; 4],
+    /// The slot of a capability to send.
+    pub capability: u64,
+    /// The slot for a capability that arrives.
+    pub target: u64,
+    /// The slot of the Reply for `recv` and `reply_recv`.
+    pub reply: u64,
+}
+
+pub const SEND: u64 = 15;
+pub const CALL: u64 = 16;
+pub const RECV: u64 = 17;
+pub const REPLY: u64 = 18;
+pub const REPLY_RECV: u64 = 19;
+pub const SIGNAL: u64 = 20;
+pub const WAIT: u64 = 21;
+
+impl Request {
+    /// A call without anything but its first argument.
+    pub fn new(number: u64, first: u64) -> Self {
+        Self {
+            number,
+            first,
+            ..Self::default()
+        }
+    }
+
+    /// Returns all registers. Those that the call does not use hold rubbish that is
+    /// different in each of them, so a test sees when one changes.
+    pub fn registers(&self, format: &RegisterFormat) -> [u64; REGISTERS] {
+        let mut registers = [0; REGISTERS];
+        for (value, index) in registers.iter_mut().zip(1..) {
+            *value = 0xbad0_0000_0000_0000 | index << 32 | self.number << 8 | self.first;
+        }
+        for (place, word) in format.words.into_iter().zip(self.words) {
+            registers[place] = word;
+        }
+        registers[format.label] = self.label;
+        registers[format.capability] = self.capability;
+        registers[format.target] = self.target;
+        registers[format.reply] = self.reply;
+        registers[format.arguments[0]] = self.first;
+        registers[format.number] = self.number;
+        registers
+    }
+
+    /// Returns the name for the tally.
+    fn name(&self) -> &'static str {
+        match self.number {
+            SEND => "send",
+            CALL => "call",
+            RECV => "recv",
+            REPLY => "reply",
+            REPLY_RECV => "reply_recv",
+            SIGNAL => "signal",
+            WAIT => "wait",
+            other => panic!("{other} is no call that passes messages"),
+        }
+    }
+}
+
+/// The outcome of a call whose Thread waits, for the tally.
+#[derive(Debug)]
+struct Waits;
 
 /// How closely the harness watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,6 +494,44 @@ impl Os {
         result
     }
 
+    /// Makes a call of M4 as the current Thread, through its registers and `handle`.
+    /// Returns the result, or `None` if the Thread waits now.
+    pub fn ask(&mut self, request: &Request) -> Option<Result<(), Error>> {
+        self.log(format!("{:x?} asks {request:x?}", self.kernel.current()));
+        let caller = self.kernel.current();
+        let format = &self.layout.machine.registers;
+        let registers = request.registers(format);
+        self.kernel.enter(&registers);
+        self.look();
+        if self.closely() {
+            self.model.act(&Deed::Save(registers)).unwrap();
+            self.model.handle();
+        }
+        let result = self.kernel.current().filter(|now| Some(*now) == caller);
+        let result = result.map(|caller| {
+            let number = self.kernel.thread(caller).registers[format.number];
+            Error::from_number(number).map_or(Ok(()), Err)
+        });
+        match &result {
+            Some(result) => self.settle(request.name(), result),
+            None => self.settle(request.name(), &Ok(Waits)),
+        }
+        result
+    }
+
+    /// The current Thread causes a fault. Returns whether anybody is told.
+    pub fn fault(&mut self, words: [u64; 4]) -> bool {
+        self.log(format!("{:x?} faults: {words:x?}", self.kernel.current()));
+        let told = self.kernel.fault(words);
+        self.look();
+        if self.closely() {
+            let expected = self.model.fault(words);
+            self.same("whether anybody is told", &told, &expected);
+        }
+        self.settle("fault", &Ok(told));
+        told
+    }
+
     /// Lets the kernel choose who runs now.
     pub fn schedule(&mut self) -> Option<u64> {
         self.log("schedule()".to_owned());
@@ -565,7 +675,8 @@ impl Os {
     }
 
     /// Follows a run that failed. A retype fails without doing anything in that
-    /// run. A revoke can delete its own capability first.
+    /// run, except that it may finish an Endpoint first. A revoke can delete its own
+    /// capability first.
     fn follow_error(&mut self, call: &Found, error: Error, spent: u32) {
         let mut cost = 0;
         loop {
@@ -573,9 +684,13 @@ impl Os {
                 Step::Failed(expected) => {
                     return self.same("the error", &error, &expected);
                 }
-                Step::Emptied | Step::Finished
+                Step::Emptied | Step::Finished | Step::Cancelled | Step::Dissolved
                     if matches!(call, Found::Revoke { .. }) && cost < spent =>
                 {
+                    self.pay(&mut cost, spent, true);
+                }
+                // See `follow_done`.
+                Step::Cancelled | Step::Dissolved if cost < spent => {
                     self.pay(&mut cost, spent, true);
                 }
                 other => self.fail(&format!("got {error:?}, but the next step is {other:?}")),
@@ -595,10 +710,13 @@ impl Os {
                 (Step::Done, _) => return,
                 // The kernel never clears device memory, so this is no work.
                 (Step::Reset { device: true, .. }, _) => {}
-                (Step::Emptied, Found::Revoke { .. })
-                | (Step::Emptied | Step::Finished, Found::Sweep)
-                    if cost < spent =>
-                {
+                // The design does not say whether a run ends when it has finished an
+                // Endpoint. It held no slots, so nothing the run needs can be gone.
+                (Step::Emptied | Step::Cancelled | Step::Dissolved, Found::Revoke { .. })
+                | (
+                    Step::Emptied | Step::Finished | Step::Cancelled | Step::Dissolved,
+                    Found::Sweep,
+                ) if cost < spent => {
                     self.pay(&mut cost, spent, left == 0);
                 }
                 (other, _) => self.fail(&format!("got Done, but the next step is {other:?}")),
@@ -616,10 +734,11 @@ impl Os {
     fn follow_unfinished(&mut self, call: &Found, spent: u32, left: u32) {
         let mut cost = 0;
         let mut finished = false;
+        let mut dissolved = false;
         loop {
             // A run ends early only when it finished a container, and `sweep`
-            // does not even then.
-            let ends = left == 0 || (finished && *call != Found::Sweep);
+            // does not even then. After an Endpoint or Notification, it may go on.
+            let ends = left == 0 || ((finished || dissolved) && *call != Found::Sweep);
             if ends && spent > 0 && self.model.picture() == self.seen {
                 return;
             }
@@ -631,7 +750,11 @@ impl Os {
             }
             let pending = self.model.needs_flush();
             match self.step(call) {
-                Step::Emptied => self.pay(&mut cost, spent, left == 0),
+                Step::Emptied | Step::Cancelled => self.pay(&mut cost, spent, left == 0),
+                Step::Dissolved => {
+                    self.pay(&mut cost, spent, left == 0);
+                    dissolved = true;
+                }
                 Step::Finished => {
                     self.pay(&mut cost, spent, left == 0);
                     finished = true;
@@ -693,6 +816,8 @@ impl Os {
         let did = match step {
             Step::Emptied => "emptied a slot",
             Step::Finished => "finished a container",
+            Step::Cancelled => "ended a wait",
+            Step::Dissolved => "finished an Endpoint or Notification",
             Step::Reset { .. } => "reset",
             Step::Waits => "waits for take_flush",
             Step::Done | Step::Failed(_) => return step,
@@ -782,7 +907,7 @@ impl Os {
         self.kernel.tree()
     }
 
-    /// Returns the headers of the kernel's dying containers, by address.
+    /// Returns the headers of the kernel's dying objects, by address.
     pub fn dying(&mut self) -> Vec<u64> {
         let tree = self.kernel.tree();
         let dying = tree
@@ -793,7 +918,7 @@ impl Os {
         headers
     }
 
-    /// Returns the header of the container that has been dying the longest.
+    /// Returns the header of the dying object that `sweep` takes next.
     pub fn oldest_dying(&self) -> Option<u64> {
         self.kernel.oldest_dying()
     }
@@ -811,6 +936,22 @@ impl Os {
     /// Returns the Ready Threads with this priority, the next one first.
     pub fn queue(&mut self, priority: u64) -> Vec<u64> {
         self.kernel.queues().remove(&priority).unwrap_or_default()
+    }
+
+    /// Returns the Threads that wait at an Endpoint or Notification, the one that is
+    /// served next first.
+    pub fn waiting_at(&mut self, object: u64) -> Vec<u64> {
+        self.kernel.waiting_at(object)
+    }
+
+    /// Returns the bits that are set in the Notification at this address.
+    pub fn bits(&self, notification: u64) -> u64 {
+        self.kernel.bits(notification)
+    }
+
+    /// Returns the Thread that the Reply at this address names.
+    pub fn user_of(&self, reply: u64) -> Option<u64> {
+        self.kernel.user_of(reply)
     }
 
     /// Returns the Thread that runs.
@@ -848,6 +989,10 @@ impl Os {
         };
         self.log(format!("    {outcome}"));
         self.count(outcome);
+        for event in self.model.take_events() {
+            self.log(format!("    ({event})"));
+            self.count(event);
+        }
         self.compare();
     }
 
@@ -1222,8 +1367,9 @@ impl Os {
         assert_eq!(self.act(&Deed::Yield), Ok(()));
     }
 
-    pub fn stop_current(&mut self) {
-        assert_eq!(self.act(&Deed::StopCurrent), Ok(()));
+    /// Ends the current Thread's run with a fault that nobody is told about.
+    pub fn fault_untold(&mut self) {
+        assert!(!self.fault([14, 0x5000, 4, 0x1000]), "somebody was told");
     }
 
     pub fn charge(&mut self, used: u64) {

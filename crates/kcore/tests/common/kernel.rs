@@ -10,20 +10,21 @@ use std::num::NonZeroU32;
 
 use abi::Error;
 use kcore::addr::{PhysAddr, SizeBits};
+use kcore::calls::handle;
 use kcore::cap::{Cap, Container, ObjectType, Rights};
 use kcore::invariants::check_all;
-use kcore::machine::{Machine, REGISTERS};
+use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 use kcore::ops::{BootObject, Budget, Core, Count, Progress};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
-use super::Deed;
 use super::machine::{ADDRESS, BootSpace, fill_boot_tables};
 use super::mem::Ram;
 use super::model::{
     Access, By, Capability, Entry, Found, Held, Kind, Model, Picture, Place, Priorities, SLOT,
     State, Step, Thread, Tree, entry_address,
 };
+use super::{Deed, REPLY_RECV, SIGNAL};
 
 /// The calls that the tests make. Slots are given by address, and the caller has
 /// found them with `find` first.
@@ -41,13 +42,18 @@ pub trait Kernel {
     fn delete(&mut self, slot: u64);
     /// Makes one of the short calls of M3.
     fn act(&mut self, deed: &Deed<u64>) -> Result<(), Error>;
+    /// Enters the kernel for a call that finishes in one run: saves the registers
+    /// in the current Thread and handles the call that they ask for.
+    fn enter(&mut self, registers: &[u64; REGISTERS]);
+    /// The current Thread caused a fault. Returns whether anybody is told.
+    fn fault(&mut self, words: [u64; 4]) -> bool;
     fn schedule(&mut self) -> Option<u64>;
     fn take_flush(&mut self) -> bool;
     /// Runs a long call once. Also returns how many steps are left.
     fn run(&mut self, call: &Found, steps: u32) -> (Result<Progress, Error>, u32);
     fn read_page(&self, page: u64, offset: u64, bytes: &mut [u8]) -> Result<(), Error>;
     fn write_page(&mut self, page: u64, offset: u64, bytes: &[u8]) -> Result<(), Error>;
-    /// Returns the header of the container that has been dying the longest.
+    /// Returns the header of the dying object that `sweep` takes next.
     fn oldest_dying(&self) -> Option<u64>;
     /// Returns what a slot of a live or dying container holds.
     fn held(&mut self, slot: u64) -> Held;
@@ -60,6 +66,13 @@ pub trait Kernel {
     fn thread(&self, address: u64) -> Thread;
     /// Returns the Ready Threads of each priority in their order.
     fn queues(&mut self) -> Priorities;
+    /// Returns the Threads that wait at an Endpoint or Notification, in their
+    /// order.
+    fn waiting_at(&mut self, object: u64) -> Vec<u64>;
+    /// Returns the bits of a live Notification.
+    fn bits(&self, notification: u64) -> u64;
+    /// Returns the Thread that a live Reply names.
+    fn user_of(&self, reply: u64) -> Option<u64>;
     fn current(&self) -> Option<u64>;
     fn top_table(&self) -> Option<u64>;
     /// Sets the bits that the processor may set by itself at any moment, in every
@@ -99,7 +112,8 @@ pub struct Real {
 }
 
 /// Where a Thread keeps what, from "A Thread's 2,048 bytes" in
-/// `docs/design/threads.md`.
+/// `docs/design/threads.md` and "One waiting place per Thread" in
+/// `docs/design/messages.md`.
 pub mod offset {
     pub const STATE: u64 = 256;
     pub const PRIORITY: u64 = 264;
@@ -107,8 +121,20 @@ pub mod offset {
     pub const PREVIOUS: u64 = 280;
     pub const REGISTERS: u64 = 288;
     pub const TURN: u64 = 480;
-    pub const UNUSED: u64 = 488;
+    /// The object where it waits, plus 1.
+    pub const AT: u64 = 488;
+    /// Its Reply, plus 1.
+    pub const REPLY: u64 = 496;
+    pub const BADGE: u64 = 504;
+    /// Four words about a fault.
+    pub const WORDS: u64 = 512;
+    pub const UNUSED: u64 = 544;
     pub const END: u64 = 2048;
+    /// In an Endpoint or Notification: the first Thread that waits, plus 1. In a
+    /// Reply: its Thread, plus 1.
+    pub const FIRST: u64 = 48;
+    /// In a Notification: the bits.
+    pub const BITS: u64 = 56;
     /// Where the back link of an entry is, counted from the entry.
     pub const BACK_LINK: u64 = 4096;
 }
@@ -157,8 +183,17 @@ impl Real {
         };
         let bits = raw & !ADDRESS;
         let page = format.pages.iter().position(|page| *page == bits);
+        // On x86-64, a Page with every access has the same bits as a table. What the
+        // capability names tells them apart.
+        let maps_page = match by {
+            By::Slot(slot) => {
+                let slot = self.known.borrow().get(&slot).copied();
+                slot.is_some_and(|slot| matches!(self.core.cap(slot), Cap::Page { .. }))
+            }
+            By::Boot => false,
+        };
         let access = match page {
-            _ if bits == format.table => Access::Table,
+            _ if bits == format.table && !maps_page => Access::Table,
             Some(access) => Access::Page {
                 write: access % 2 == 1,
                 execute: access / 2 == 1,
@@ -213,8 +248,12 @@ impl Real {
             let link = |thread: u64, link| self.ram.read(thread + link).checked_sub(1);
             let state = self.ram.read(first + offset::STATE);
             if state != 1 || link(*first, offset::PREVIOUS).is_some() {
-                if state != 1 && self.ram.read(first + offset::NEXT) != 0 {
-                    nonsense.push(format!("{first:#x} has a link and is not Ready"));
+                let next = self.ram.read(first + offset::NEXT);
+                let is_linked = next != 0 || link(*first, offset::PREVIOUS).is_some();
+                // Those that wait at an object are in its ring.
+                let in_ring = self.ram.read(first + offset::AT) != 0;
+                if state != 1 && !in_ring && is_linked {
+                    nonsense.push(format!("{first:#x} has a link and is in no queue"));
                 }
                 continue;
             }
@@ -237,6 +276,102 @@ impl Real {
             }
         }
         queues
+    }
+
+    /// Follows the ring of Threads that wait at an Endpoint or Notification. "The
+    /// last Thread's `next` is the first one, and the first one's `previous` is the
+    /// last."
+    fn read_ring(
+        &self,
+        object: u64,
+        threads: &BTreeSet<u64>,
+        nonsense: &mut Vec<String>,
+    ) -> Vec<u64> {
+        let mut ring = Vec::new();
+        let mut next = self.ram.read(object + offset::FIRST).checked_sub(1);
+        while let Some(thread) = next {
+            if !threads.contains(&thread) || ring.contains(&thread) {
+                nonsense.push(format!("the ring of {object:#x} leads to {thread:#x}"));
+                break;
+            }
+            ring.push(thread);
+            next = self.ram.read(thread + offset::NEXT).checked_sub(1);
+            match next {
+                None => nonsense.push(format!("the ring of {object:#x} ends at {thread:#x}")),
+                Some(after) if threads.contains(&after) => {
+                    if self.ram.read(after + offset::PREVIOUS) != thread + 1 {
+                        nonsense.push(format!("{after:#x} has a wrong link to {thread:#x}"));
+                    }
+                }
+                Some(_) => {}
+            }
+            if next == ring.first().copied() {
+                break;
+            }
+        }
+        ring
+    }
+
+    /// Reads who waits where, what Notifications hold and whom Replies name.
+    fn read_small_objects(&self, tree: &Tree, seen: &mut Picture) {
+        let threads: BTreeSet<u64> = seen.threads.keys().copied().collect();
+        let mut nonsense = Vec::new();
+        for kind in [Kind::Endpoint, Kind::Notification, Kind::Reply] {
+            for object in Self::named(tree, kind) {
+                let first = self.ram.read(object + offset::FIRST);
+                let bits = self.ram.read(object + offset::BITS);
+                match kind {
+                    Kind::Reply if first != 0 => {
+                        seen.replies.insert(object, first - 1);
+                    }
+                    Kind::Notification if bits != 0 => {
+                        seen.bits.insert(object, bits);
+                    }
+                    _ => {}
+                }
+                // Rule 15.
+                let is_zero = |byte| self.ram.read(object + byte) == 0;
+                if !(0..offset::FIRST).step_by(8).all(is_zero)
+                    || (kind != Kind::Notification && bits != 0)
+                {
+                    nonsense.push(format!("the {kind:?} {object:#x} is not zero"));
+                }
+            }
+        }
+        let live = [Kind::Endpoint, Kind::Notification].map(|kind| Self::named(tree, kind));
+        let dying = tree.iter().filter_map(|(_, header, held)| match held {
+            Held::Dying {
+                kind: Kind::Endpoint | Kind::Notification,
+                ..
+            } => Some(*header),
+            _ => None,
+        });
+        for object in live.into_iter().flatten().chain(dying) {
+            let ring = self.read_ring(object, &threads, &mut nonsense);
+            if !ring.is_empty() {
+                seen.waiting.insert(object, ring);
+            }
+        }
+        seen.nonsense.append(&mut nonsense);
+    }
+
+    /// Checks that the fields for waiting hold what the state needs and nothing
+    /// else, as the table in "One waiting place per Thread" says.
+    fn unused_fields(&self, thread: u64, state: State) -> Option<String> {
+        let (badge, words) = match state {
+            State::Sending { badge, .. } | State::Calling { badge, .. } => (badge, [0; 4]),
+            State::Faulting { badge, words, .. } => (badge, words),
+            _ => (0, [0; 4]),
+        };
+        let stored = |object: Option<u64>| object.map_or(0, |object| object + 1);
+        let [one, two, three, four] = words;
+        let (at, reply) = (stored(state.at()), stored(state.reply()));
+        let expected = [at, reply, badge, one, two, three, four];
+        let mut found = (offset::AT..offset::UNUSED).step_by(8);
+        let wrong = expected
+            .into_iter()
+            .any(|value| Some(value) != found.next().map(|byte| self.ram.read(thread + byte)));
+        wrong.then(|| format!("Thread {thread:#x} is {state:x?} and has other fields set"))
     }
 
     fn slot(&self, address: u64) -> SlotAddr {
@@ -309,6 +444,8 @@ fn held(cap: Cap) -> Held {
             let (kind, bits) = match container {
                 Container::CapTable(size) => (Kind::CapTable, size.bits()),
                 Container::Thread => (Kind::Thread, 11),
+                Container::Endpoint => (Kind::Endpoint, 6),
+                Container::Notification => (Kind::Notification, 6),
             };
             return Held::Dying { kind, bits };
         }
@@ -459,10 +596,6 @@ impl Kernel for Real {
                 core.yield_now();
                 Ok(())
             }
-            Deed::StopCurrent => {
-                core.stop_current();
-                Ok(())
-            }
             Deed::Charge(used) => {
                 core.charge(used);
                 Ok(())
@@ -472,6 +605,15 @@ impl Kernel for Real {
                 Ok(())
             }
         }
+    }
+
+    fn enter(&mut self, registers: &[u64; REGISTERS]) {
+        self.core.save_registers(registers);
+        handle(&mut self.core, &mut Budget::new(NonZeroU32::MIN));
+    }
+
+    fn fault(&mut self, words: [u64; 4]) -> bool {
+        self.core.fault(words)
     }
 
     fn schedule(&mut self) -> Option<u64> {
@@ -554,7 +696,11 @@ impl Kernel for Real {
         }
 
         let named = Self::named(&tree, Kind::Thread);
-        let threads = named.iter().map(|at| (*at, self.thread(*at))).collect();
+        let threads: BTreeMap<u64, Thread> =
+            named.iter().map(|at| (*at, self.thread(*at))).collect();
+        for (at, thread) in &threads {
+            nonsense.extend(self.unused_fields(*at, thread.state));
+        }
         for at in &named {
             let rest = (offset::UNUSED..offset::END).step_by(8);
             if rest.into_iter().any(|byte| self.ram.read(at + byte) != 0) {
@@ -580,23 +726,32 @@ impl Kernel for Real {
                 position, newer, ..
             } = self.core.cap(header)
             else {
-                panic!("{at:#x} is on the list of dying containers, but is not dying");
+                panic!("{at:#x} is on the list of dying objects, but is not dying");
             };
-            let is_thread = tree.iter().any(|(_, header, held)| {
-                let kind = Kind::Thread;
-                *header == at && *held == Held::Dying { kind, bits: 11 }
-            });
-            if is_thread && self.ram.read(at + offset::STATE) != 0 {
-                nonsense.push(format!("the dying Thread {at:#x} is not Stopped"));
+            let held = tree.iter().find(|(_, header, _)| *header == at);
+            let Some((_, _, Held::Dying { kind, .. })) = held else {
+                panic!("{at:#x} is dying and not in the tree");
+            };
+            if *kind == Kind::Thread {
+                let fields = (offset::AT..offset::UNUSED).step_by(8);
+                let mut fields = fields.chain([offset::STATE, offset::NEXT, offset::PREVIOUS]);
+                if fields.any(|byte| self.ram.read(at + byte) != 0) {
+                    nonsense.push(format!("the dying Thread {at:#x} is not Stopped"));
+                }
             }
-            // `Cap::Dying` promises this about `position`.
-            for index in 1..position {
-                assert_eq!(slots[&(at + index * SLOT)], Held::Empty);
+            // `Cap::Dying` promises this about `position`. For an Endpoint or
+            // Notification it is "the first Thread, plus 1".
+            if matches!(kind, Kind::CapTable | Kind::Thread) {
+                for index in 1..position {
+                    assert_eq!(slots[&(at + index * SLOT)], Held::Empty);
+                }
+            } else {
+                assert_eq!(position, self.ram.read(at + offset::FIRST));
             }
             next = newer;
         }
-        Picture {
-            tree,
+        let mut seen = Picture {
+            tree: Tree::new(),
             slots,
             dying,
             tables,
@@ -605,7 +760,11 @@ impl Kernel for Real {
             current,
             top: self.top_table(),
             nonsense,
-        }
+            ..Picture::default()
+        };
+        self.read_small_objects(&tree, &mut seen);
+        seen.tree = tree;
+        seen
     }
 
     fn entry(&self, table: u64, index: u64) -> Option<Entry> {
@@ -614,10 +773,32 @@ impl Kernel for Real {
 
     fn thread(&self, address: u64) -> Thread {
         let word = |at| self.ram.read(address + at);
+        // Addresses are stored plus 1. One that is missing shows as a strange
+        // number.
+        let named = |field| word(field).wrapping_sub(1);
+        let (at, badge) = (named(offset::AT), word(offset::BADGE));
         let state = match word(offset::STATE) {
             0 => State::Stopped,
             1 => State::Ready,
             2 => State::Running,
+            3 => State::Sending { at, badge },
+            4 => State::Calling { at, badge },
+            5 => State::Faulting {
+                at,
+                badge,
+                words: [0, 8, 16, 24].map(|byte| word(offset::WORDS + byte)),
+            },
+            6 => State::Receiving {
+                at,
+                reply: word(offset::REPLY).checked_sub(1),
+            },
+            7 => State::AwaitingAnswer {
+                reply: named(offset::REPLY),
+            },
+            8 => State::AwaitingFaultAnswer {
+                reply: named(offset::REPLY),
+            },
+            9 => State::AwaitingSignal { at },
             other => panic!("Thread {address:#x} has the state {other}"),
         };
         let mut registers = [0; REGISTERS];
@@ -638,6 +819,22 @@ impl Kernel for Real {
         let queues = self.read_queues(&threads, &mut nonsense);
         assert_eq!(nonsense, [""; 0]);
         queues
+    }
+
+    fn waiting_at(&mut self, object: u64) -> Vec<u64> {
+        let threads = Self::named(&self.walk(false), Kind::Thread);
+        let mut nonsense = Vec::new();
+        let ring = self.read_ring(object, &threads, &mut nonsense);
+        assert_eq!(nonsense, [""; 0]);
+        ring
+    }
+
+    fn bits(&self, notification: u64) -> u64 {
+        self.ram.read(notification + offset::BITS)
+    }
+
+    fn user_of(&self, reply: u64) -> Option<u64> {
+        self.ram.read(reply + offset::FIRST).checked_sub(1)
     }
 
     fn current(&self) -> Option<u64> {
@@ -724,11 +921,39 @@ pub enum Bug {
     PriorityGoesToFront,
     /// `attach` leaves an old capability in the slot where it is.
     AttachKeepsOld,
+    /// The Thread that came last to an Endpoint or Notification is served first.
+    LastIsServedFirst,
+    /// A Thread that is woken goes to the back of its queue.
+    WokenGoesToBack,
+    /// A Thread that is woken gets a new turn.
+    WokenGetsNewTurn,
+    /// A Thread that has used up its turn goes on running.
+    TurnNeverEnds,
+    /// The receiver does not see the badge.
+    MessageHasNoBadge,
+    /// The receiver is told that no capability has arrived, although one has.
+    ArrivalIsNotReported,
+    /// The register for a capability to send keeps its value.
+    CapabilityIsNamedAgain,
+    /// `signal` forgets the bits that were set before.
+    SignalReplacesBits,
+    /// `reply_recv` fails if the caller is gone.
+    AnswerNeedsCaller,
+    /// A Thread that is stopped while it waits finds the result 0.
+    StopHidesCancel,
+    /// Stopping a Thread after a fault puts an error into its registers.
+    StopChangesFault,
+    /// A caller whose Reply dies is told that no message has passed.
+    LostReplySaysCancelled,
+    /// A Thread whose fault nobody will answer goes on.
+    LostFaultGoesOn,
+    /// `sweep` takes a dying Endpoint only after older containers.
+    EndpointsWaitBehindTables,
 }
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 36] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -751,14 +976,32 @@ impl Bug {
         Self::YieldKeepsTurn,
         Self::PriorityGoesToFront,
         Self::AttachKeepsOld,
+        Self::LastIsServedFirst,
+        Self::WokenGoesToBack,
+        Self::WokenGetsNewTurn,
+        Self::TurnNeverEnds,
+        Self::MessageHasNoBadge,
+        Self::ArrivalIsNotReported,
+        Self::CapabilityIsNamedAgain,
+        Self::SignalReplacesBits,
+        Self::AnswerNeedsCaller,
+        Self::StopHidesCancel,
+        Self::StopChangesFault,
+        Self::LostReplySaysCancelled,
+        Self::LostFaultGoesOn,
+        Self::EndpointsWaitBehindTables,
     ];
 
-    /// Reports whether only the calls of M3 can show the bug.
-    pub fn needs_address_spaces(self) -> bool {
-        let at = Self::ALL.iter().position(|bug| *bug == self);
-        at >= Self::ALL
-            .iter()
-            .position(|bug| *bug == Self::MoveForgetsBackLink)
+    /// Returns the milestone whose calls can show the bug: 2, 3 or 4.
+    pub fn milestone(self) -> u32 {
+        let place = |bug| Self::ALL.iter().position(|other| *other == bug);
+        if place(self) >= place(Self::LastIsServedFirst) {
+            4
+        } else if place(self) >= place(Self::MoveForgetsBackLink) {
+            3
+        } else {
+            2
+        }
     }
 }
 
@@ -771,6 +1014,8 @@ pub struct Pretend {
     /// How many slots of each dying container it has passed.
     positions: BTreeMap<u64, usize>,
     manner: Manner,
+    format: RegisterFormat,
+    turn: u64,
 }
 
 /// How a stand-in behaves.
@@ -785,6 +1030,7 @@ pub enum Manner {
     /// - Resetting device memory ends a run, and waits for `take_flush`.
     /// - Finishing a table costs 32 more steps even if it was empty.
     /// - A run whose last step finished the work returns `Unfinished`.
+    /// - A run of `revoke` ends when it has finished an Endpoint or Notification.
     Cautious,
     /// Wrong in one way.
     Buggy(Bug),
@@ -796,11 +1042,70 @@ impl Pretend {
             model: Model::new(root, machine),
             positions: BTreeMap::new(),
             manner,
+            format: machine.registers,
+            turn: machine.turn,
         }
     }
 
     fn has(&self, bug: Bug) -> bool {
         self.manner == Manner::Buggy(bug)
+    }
+
+    /// Repeats an operation of M4 wrongly, if this stand-in has a bug there. The
+    /// model has just done it right, and `before` is the state from before.
+    fn spoil_messages(&mut self, before: &Model) {
+        let Manner::Buggy(bug) = self.manner else {
+            return;
+        };
+        let format = self.format;
+        let after = self.model.clone();
+        let mut change = self.model.sabotage();
+        for (address, now) in after.threads() {
+            let Some(then) = before.thread(address) else {
+                continue;
+            };
+            let received = matches!(then.state, State::Receiving { .. }) && !now.state.waits();
+            let is_woken = then.state.waits() && now.state == State::Ready;
+            let has_failed = now.registers[format.number] != 0;
+            let registers = &mut change.thread(address).registers;
+            match bug {
+                Bug::MessageHasNoBadge if received && !has_failed => registers[format.badge] = 0,
+                Bug::ArrivalIsNotReported if received && !has_failed => {
+                    registers[format.arrived] = 0;
+                }
+                Bug::CapabilityIsNamedAgain if received => {
+                    registers[format.capability] = then.registers[format.capability];
+                }
+                Bug::StopHidesCancel if then.state.waits() && now.state == State::Stopped => {
+                    registers[format.number] = 0;
+                }
+                Bug::StopChangesFault
+                    if matches!(
+                        then.state,
+                        State::Faulting { .. } | State::AwaitingFaultAnswer { .. }
+                    ) && now.state == State::Stopped =>
+                {
+                    registers[format.number] = Error::Cancelled.number();
+                }
+                Bug::LostReplySaysCancelled
+                    if registers[format.number] == Error::NoReply.number() =>
+                {
+                    registers[format.number] = Error::Cancelled.number();
+                }
+                Bug::WokenGetsNewTurn if is_woken => {
+                    change.thread(address).left = Some(self.turn);
+                }
+                Bug::WokenGoesToBack if is_woken => {
+                    let queue = change.queue(now.priority);
+                    queue.retain(|other| *other != address);
+                    queue.push(address);
+                }
+                _ => {}
+            }
+        }
+        if bug == Bug::LastIsServedFirst {
+            change.serve_newcomers_first(before);
+        }
     }
 
     /// Passes an empty slot of a dying container, unless it is the last one.
@@ -867,6 +1172,11 @@ impl Pretend {
             }
             let ends = match step {
                 Step::Finished => *call != Found::Sweep && !self.has(Bug::RunsOnAfterFinish),
+                Step::Dissolved => match call {
+                    Found::Retype { .. } => true,
+                    Found::Revoke { .. } => cautious,
+                    Found::Sweep => false,
+                },
                 Step::Reset { source, before, .. } => {
                     if cautious {
                         self.model.set_used(source, before.saturating_sub(1024));
@@ -936,7 +1246,20 @@ impl Kernel for Pretend {
     fn delete(&mut self, slot: u64) {
         let parent = self.model.parent(slot);
         let flush = self.model.needs_flush();
+        let before = self.model.clone();
         self.model.delete(slot);
+        self.spoil_messages(&before);
+        if self.has(Bug::EndpointsWaitBehindTables) {
+            self.model.sabotage().move_endpoint_back();
+        }
+        if self.has(Bug::LostFaultGoesOn) {
+            for (address, now) in self.model.clone().threads() {
+                let then = before.thread(address).unwrap().state;
+                if matches!(then, State::AwaitingFaultAnswer { .. }) && now.state != then {
+                    self.model.sabotage().start(address);
+                }
+            }
+        }
         if self.has(Bug::DeleteForgetsFlush) && !flush {
             self.model.sabotage().drop_flush();
         }
@@ -953,6 +1276,7 @@ impl Kernel for Pretend {
         let current = before.current();
         let result = self.model.act(deed);
         result?;
+        self.spoil_messages(&before);
         let bug = |bug| self.manner == Manner::Buggy(bug);
         match *deed {
             Deed::Unmap { slot } if bug(Bug::UnmapKeepsContents) => {
@@ -984,8 +1308,55 @@ impl Kernel for Pretend {
         Ok(())
     }
 
+    fn enter(&mut self, registers: &[u64; REGISTERS]) {
+        let before = self.model.clone();
+        let caller = before.current();
+        self.model.act(&Deed::Save(*registers)).unwrap();
+        self.model.handle();
+        self.spoil_messages(&before);
+        let number = registers[self.format.number];
+        let (Some(caller), Manner::Buggy(bug)) = (caller, self.manner) else {
+            return;
+        };
+        let called = self
+            .model
+            .named(caller, registers[self.format.arguments[0]]);
+        let object = called.ok().and_then(|slot| before.cap(slot));
+        let result = self.model.thread(caller).unwrap().registers[self.format.number];
+        if bug == Bug::SignalReplacesBits && number == SIGNAL && result == 0 {
+            let at = object.unwrap().address;
+            if before.bits(at) != 0 {
+                self.model.sabotage().forget_bits(at, before.bits(at));
+            }
+        }
+        if bug == Bug::AnswerNeedsCaller && number == REPLY_RECV && result == 0 {
+            let reply = before.named(caller, registers[self.format.reply]);
+            let reply = before.cap(reply.unwrap()).unwrap().address;
+            if before.user_of(reply).is_none() {
+                self.model = before;
+                self.model.act(&Deed::Save(*registers)).unwrap();
+                let mut change = self.model.sabotage();
+                change.thread(caller).registers[self.format.number] = Error::NoCaller.number();
+            }
+        }
+    }
+
+    fn fault(&mut self, words: [u64; 4]) -> bool {
+        let before = self.model.clone();
+        let told = self.model.fault(words);
+        self.spoil_messages(&before);
+        told
+    }
+
     fn schedule(&mut self) -> Option<u64> {
         let before = self.model.current();
+        if self.has(Bug::TurnNeverEnds)
+            && let Some(current) = before
+        {
+            let mut change = self.model.sabotage();
+            let thread = change.thread(current);
+            thread.left = thread.left.map(|left| left.max(1));
+        }
         let now = self.model.schedule();
         if let Some(old) = before.filter(|_| before != now) {
             let priority = self.model.thread(old).unwrap().priority;
@@ -1066,6 +1437,8 @@ impl Kernel for Pretend {
     }
 
     fn picture(&mut self) -> Picture {
+        // Only the model that the harness compares with counts what happens.
+        drop(self.model.take_events());
         self.model.picture()
     }
 
@@ -1079,6 +1452,18 @@ impl Kernel for Pretend {
 
     fn queues(&mut self) -> Priorities {
         self.model.picture().queues
+    }
+
+    fn waiting_at(&mut self, object: u64) -> Vec<u64> {
+        self.model.waiting_at(object).to_vec()
+    }
+
+    fn bits(&self, notification: u64) -> u64 {
+        self.model.bits(notification)
+    }
+
+    fn user_of(&self, reply: u64) -> Option<u64> {
+        self.model.user_of(reply)
     }
 
     fn current(&self) -> Option<u64> {
