@@ -31,7 +31,7 @@ These rules hold before and after every kernel operation, including an operation
 
 ## Address spaces
 
-19. **Tables have one level.** An entry of an AddressSpace leads to a PageTable. Going down from there, PageTables of levels 3 and 2 lead only to PageTables, and those of level 1 only to Pages. A PageTable that is not mapped can still hold entries, if the table above it was finished. It then holds only Pages or only PageTables, and it cannot be mapped again before it is empty.
+19. **Tables have one level.** An entry of an AddressSpace leads to a PageTable. Going down from there, PageTables of levels 3 and 2 lead only to PageTables, and those of level 1 only to Pages. A PageTable that is not mapped can still hold entries, if the table above it was unmapped or finished. It then holds only Pages or only PageTables, and it cannot be mapped again before it is empty.
 20. **The kernel's half is the same everywhere.** The entries for the kernel in each AddressSpace are equal to those that boot made, and their back links are 0.
 21. **Boot's RAM is apart.** The Pages and PageTables that boot made without a capability overlap no object that a capability names, and no Untyped.
 
