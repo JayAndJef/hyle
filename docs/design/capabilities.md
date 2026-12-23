@@ -2,7 +2,7 @@
 
 This page says how `kcore` implements [retype, copy, move, delete and revoke](../spec/syscalls.md). It fixes the types and function signatures, so that the code and its tests can be written separately.
 
-**Status:** reviewed by comparison with the seL4 manual and by a prototype that ran over 100,000 random sequences. The code is being written.
+**Status:** implemented in `kcore`. The tests compare it with a model written separately from the specification. What later milestones still have to add is at the end of this page.
 
 ## The derivation tree
 
@@ -84,11 +84,9 @@ Interrupts are off while the kernel runs, so no call may take long. `retype`, `r
 
 Every run makes progress if its budget is at least 1. A budget of 0 is not allowed.
 
-**For M3:** a run can also finish the calling Thread. The kernel must then not touch that Thread again, so `Core` will have to tell it.
-
 ## RAM
 
-`Window` is the only way to reach RAM that holds kernel objects. It knows where a range of physical addresses is visible: through the kernel's own mapping on a real computer, or in a buffer in a test. Every access is checked against the range. An access outside it is a kernel bug, and the kernel stops.
+`Window` is the only way to reach RAM that holds kernel objects. It covers only RAM that nothing else uses. It knows where a range of physical addresses is visible: through the kernel's own mapping on a real computer, or in a buffer in a test. Every access is checked against the range. An access outside it is a kernel bug, and the kernel stops.
 
 When an object in ordinary RAM is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot contains. Device memory is never touched, even where the window happens to cover it.
 
@@ -121,7 +119,8 @@ pub enum Error {
 impl Window {
     /// # Safety
     /// `base` must be valid for reads and writes of `len` bytes for as long as
-    /// the window exists, aligned to 4,096 bytes, and used only through it.
+    /// the window exists, and those bytes must be used only through it. All of
+    /// them must be initialised.
     pub const unsafe fn new(base: *mut u8, start: PhysAddr, len: u64) -> Self;
 }
 
@@ -236,7 +235,26 @@ It needs no extra memory. It is slow, because step 2 takes time that grows with 
 **What it cannot see:**
 
 - Rule 2 is about a change, not a state.
-- A capability for an Endpoint or Page that was finished too early still looks valid.
+- A capability for an object without slots, such as an Endpoint, still looks valid if the object was finished too early.
 - A copy that became a sibling of its source instead of a child looks like an ordinary tree.
 
-The tests against the reference model cover these three.
+The tests against the reference model cover the first and the last. For the second they notice only Pages, whose contents they compare. A unit test checks the comparison that decides it, for every kind of object.
+
+## What later milestones have to add
+
+**M2, before the first program runs:**
+
+- **No Untyped may cover RAM that is in use:** the kernel's code, stack and page tables, and the registers of the interrupt controller. `Core` checks only that no Untyped covers the root. The same goes for the `Window` itself, whose safety contract demands it.
+- **RAM may have holes.** One `Window` covers one range, and all of it must be mapped. So M2 maps the whole range or gives `Core` several windows.
+- **The first program must not free its own Pages.** Nothing unmaps a Page yet when its last capability is deleted. The program could turn that RAM into a CapTable and still write to it.
+- **The first retype of an Untyped made at boot clears all of it:** 262,144 steps for 1 GiB. Whoever starts it must repeat the call.
+
+**M3 and M4, for threads, address spaces and messages:**
+
+- **The kernel must learn what died.** `delete`, `revoke`, `retype` and `sweep` can each end the running Thread, the address space it uses, or an Endpoint that threads wait on. Today they report none of this. The places to add it are `start_dying` and `finish_object`, before the RAM is marked as dead.
+- **New Threads and PageTables need first values.** All zero is not enough: a Thread needs valid saved registers, and the top PageTable needs the kernel's own mappings.
+- **Finding slots from a Thread.** `thread_slot` starts from a capability for a Thread. At a system call the kernel knows only which Thread is running.
+- **A Thread's slots accept any kind of capability,** so the kernel checks the kind when it uses one.
+- **RAM that programs or the processor also write to,** such as mapped Pages, breaks the promise that `Window::new` asks for. That promise needs new words then.
+
+**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state. The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.

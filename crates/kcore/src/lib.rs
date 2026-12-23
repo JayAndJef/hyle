@@ -17,3 +17,15 @@
 )]
 
 pub mod addr;
+pub mod cap;
+mod container;
+pub mod invariants;
+#[expect(
+    unsafe_code,
+    reason = "the one place that turns addresses into memory accesses"
+)]
+pub mod mem;
+pub mod ops;
+pub mod slot;
+mod tree;
+mod untyped;

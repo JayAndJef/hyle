@@ -35,7 +35,7 @@ struct Gate {
 }
 
 /// Every gate.
-const GATES: [Gate; 12] = [
+const GATES: [Gate; 13] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -90,6 +90,11 @@ const GATES: [Gate; 12] = [
         name: "qemu",
         stage: Stage::Last,
         run: qemu::boot_both_ways,
+    },
+    Gate {
+        name: "sequences",
+        stage: Stage::Slow,
+        run: sequences,
     },
     Gate {
         name: "legacy",
@@ -197,6 +202,19 @@ fn test() -> Result<String> {
     Ok(format!("{passed} passed, {ignored} ignored"))
 }
 
+/// Runs the core's tests in a release build, with many more random sequences.
+/// Release builds leave out checks that the other gates run with.
+fn sequences() -> Result<String> {
+    let cases = "20000";
+    let mut test = command("cargo", &["test", "--release", "-p", "kcore"]);
+    test.env("KCORE_CASES", cases).env("CARGO_BUILD_JOBS", JOBS);
+    logged("sequences", &mut test)?;
+    match sum_before(&read_log("sequences")?, " passed") {
+        0 => Err("no test ran".to_owned()),
+        passed => Ok(format!("{passed} passed, {cases} random sequences")),
+    }
+}
+
 /// Adds up the numbers directly before `word` in a log.
 fn sum_before(log: &str, word: &str) -> u32 {
     log.match_indices(word)
@@ -204,17 +222,61 @@ fn sum_before(log: &str, word: &str) -> u32 {
         .sum()
 }
 
+/// The slowest groups of tests under Miri. Each gets a process of its own,
+/// because Miri uses one processor.
+const MIRI_GROUPS: [&str; 8] = [
+    "invariants::",
+    "rules::copy",
+    "rules::dying",
+    "rules::moving",
+    "rules::reset",
+    "rules::retype",
+    "rules::revoke",
+    "sequences::",
+];
+
 /// Runs the core's tests in an interpreter that reports undefined behaviour,
 /// including pointers made from plain numbers.
 fn miri() -> Result<String> {
-    let mut miri = command(
-        "cargo",
-        &[MIRI_TOOLCHAIN, "miri", "test", "-p", "kcore", "-p", "abi"],
-    );
+    // Builds everything first, so that the processes below do not wait for each
+    // other.
+    miri_tests("miri", &["--no-run"])?;
+    let mut parts: Vec<Vec<&str>> = MIRI_GROUPS.map(|group| vec!["--", group]).into();
+    // The last process runs every test that is in none of the groups.
+    let mut others = vec!["--"];
+    others.extend(MIRI_GROUPS.iter().flat_map(|group| ["--skip", group]));
+    parts.push(others);
+    let passed: Vec<Result<u32>> = thread::scope(|scope| {
+        let running: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(number, part)| {
+                scope.spawn(move || {
+                    let log = format!("miri-{number}");
+                    miri_tests(&log, part)?;
+                    match sum_before(&read_log(&log)?, " passed") {
+                        0 => Err(format!("no test ran with {part:?}")),
+                        passed => Ok(passed),
+                    }
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|part| part.join().unwrap_or(Err("a thread stopped".to_owned())))
+            .collect()
+    });
+    let passed = passed.into_iter().sum::<Result<u32>>()?;
+    Ok(format!("{passed} passed"))
+}
+
+/// Runs `cargo miri test` on the portable crates with more arguments.
+fn miri_tests(log: &str, arguments: &[&str]) -> Result {
+    let start = [MIRI_TOOLCHAIN, "miri", "test", "-p", "kcore", "-p", "abi"];
+    let mut miri = command("cargo", &[&start[..], arguments].concat());
     miri.env("MIRIFLAGS", "-Zmiri-strict-provenance")
         .env("CARGO_BUILD_JOBS", JOBS);
-    logged("miri", &mut miri)?;
-    Ok(String::new())
+    logged(log, &mut miri)
 }
 
 /// Checks that the portable crates also compile for ARM.
@@ -229,7 +291,9 @@ fn arm() -> Result<String> {
 /// Runs the bounded proofs. Kani uses its own compiler, not the one that builds
 /// the kernel.
 fn kani() -> Result<String> {
-    cargo("kani", &["kani", "-p", "kcore"])?;
+    // Three at a time, because one proof can need more than a gigabyte.
+    let arguments = ["kani", "-p", "kcore", "-j", "3", "--output-format", "terse"];
+    cargo("kani", &arguments)?;
     match sum_before(&read_log("kani")?, " successfully verified harnesses") {
         0 => Err("no proof ran".to_owned()),
         proofs => Ok(format!("{proofs} proofs")),
