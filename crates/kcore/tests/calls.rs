@@ -46,6 +46,13 @@ const SET_PRIORITY: u64 = 11;
 const START: u64 = 12;
 const STOP: u64 = 13;
 const YIELD: u64 = 14;
+const SEND: u64 = 15;
+const CALL: u64 = 16;
+const RECV: u64 = 17;
+const REPLY: u64 = 18;
+const REPLY_RECV: u64 = 19;
+const SIGNAL: u64 = 20;
+const WAIT: u64 = 21;
 
 const SUCCESS: Outcome = Outcome::Return(0);
 const INVALID_CALL: Outcome = Outcome::Return(1);
@@ -69,12 +76,18 @@ const TABLE_NOT_EMPTY: Outcome = Outcome::Return(18);
 const INVALID_PRIORITY: Outcome = Outcome::Return(19);
 const NOT_STOPPED: Outcome = Outcome::Return(20);
 const NOT_CONFIGURED: Outcome = Outcome::Return(21);
+const MISSING_RIGHT: Outcome = Outcome::Return(22);
+const REPLY_IN_USE: Outcome = Outcome::Return(23);
+const NO_CALLER: Outcome = Outcome::Return(24);
+const NO_REPLY: Outcome = Outcome::Return(26);
 
 // The types of objects.
 const UNTYPED: u64 = 0;
 const CAP_TABLE: u64 = 1;
 const THREAD: u64 = 2;
 const ENDPOINT: u64 = 3;
+const NOTIFICATION: u64 = 4;
+const REPLY_OBJECT: u64 = 5;
 const PAGE_TABLE: u64 = 6;
 const PAGE: u64 = 7;
 const ADDRESS_SPACE: u64 = 8;
@@ -168,10 +181,14 @@ impl Os {
     /// Makes a call once, with a budget of `steps`. Registers that `arguments`
     /// does not mention hold rubbish.
     fn call(&mut self, number: u64, arguments: &[u64], steps: u32) -> Outcome {
-        let mut registers = [0xdead_beef_dead_beef; 5];
-        registers[..arguments.len()].copy_from_slice(arguments);
+        prepare(self, number, arguments);
+        self.call_as_prepared(steps)
+    }
+
+    /// Makes the call that the registers of the current Thread ask for.
+    fn call_as_prepared(&mut self, steps: u32) -> Outcome {
         let mut budget = Budget::new(NonZeroU32::new(steps).unwrap());
-        let outcome = call(&mut self.core, number, registers, &mut budget);
+        let outcome = call(&mut self.core, &mut budget);
         self.check();
         outcome
     }
@@ -383,7 +400,7 @@ fn unknown_numbers_are_refused() {
     let mut os = Os::boot();
     // The two debug calls belong to another crate.
     let debug = [0xd000, 0xd001];
-    let others = [0, 15, 1 << 32 | DELETE, u64::MAX];
+    let others = [0, 22, 1 << 32 | DELETE, u64::MAX];
     for number in debug.into_iter().chain(others) {
         os.fails(number, &[2, 3, 4, 5, 6], INVALID_CALL);
     }
@@ -521,7 +538,7 @@ fn a_caller_without_a_table_can_name_nothing() {
         os.fails(RETYPE, &[name, PAGE, 0, 1, name], EMPTY_SLOT);
     }
     os.fails(RETYPE, &[4, 9, 0, 1, 10], INVALID_TYPE);
-    os.fails(15, &[4], INVALID_CALL);
+    os.fails(22, &[4], INVALID_CALL);
 }
 
 // Calls that end their caller.
@@ -551,7 +568,8 @@ fn a_program_can_revoke_its_own_thread() {
         let thread = os.core.slot(os.table, 10).unwrap();
         os.succeeds(ATTACH, &[10, 1, 1]);
         os.succeeds(ATTACH, &[10, 2, 3]);
-        os.core.stop_current();
+        // Nobody is told about its faults, so it stops.
+        assert!(!os.core.fault([14, 0, 0, 0]));
         os.core.boot_start(thread, Priority::HIGHEST).unwrap();
         assert_eq!(os.core.schedule(), Some(PhysAddr::new(FREE)));
         // The first step ends the Thread. With 1 step the call is not finished,
@@ -810,7 +828,8 @@ fn the_new_calls_report_errors_in_order() {
     os.fails(MAP_TABLE, &[1, 20, FAR], WRONG_KIND);
 
     os.fails(ATTACH, &[through_empty, 0, through_empty], INVALID_SLOT);
-    os.fails(ATTACH, &[through_empty, 3, through_empty], INVALID_SLOT);
+    os.fails(ATTACH, &[through_empty, 4, through_empty], INVALID_SLOT);
+    os.fails(ATTACH, &[through_empty, 3, past], EMPTY_SLOT);
     os.fails(ATTACH, &[through_empty, 1, past], EMPTY_SLOT);
     os.fails(ATTACH, &[1, 1, past], INVALID_SLOT);
     os.fails(ATTACH, &[1, 1, 20], WRONG_KIND);
@@ -844,7 +863,8 @@ fn the_new_calls_without_a_table() {
     os.succeeds(REVOKE, &[1]);
     os.fails(MAP_PAGE, &[1, 3, 1, 1], INVALID_ADDRESS);
     os.fails(MAP_PAGE, &[1, 3, 0, 1], EMPTY_SLOT);
-    os.fails(ATTACH, &[2, 3, 3], INVALID_SLOT);
+    os.fails(ATTACH, &[2, 4, 3], INVALID_SLOT);
+    os.fails(ATTACH, &[2, 3, 3], EMPTY_SLOT);
     os.fails(ATTACH, &[2, 2, 3], EMPTY_SLOT);
     os.fails(SET_PRIORITY, &[2, 64], INVALID_PRIORITY);
     os.fails(STOP, &[2], EMPTY_SLOT);
@@ -885,17 +905,16 @@ fn handle_with(os: &mut Os, steps: u32) {
     os.check();
 }
 
-/// Makes a call as the current Thread, in one entry into the kernel, which takes
-/// no time.
+/// Makes a call as the current Thread, in one entry into the kernel, for which it
+/// is not charged.
 fn enter(os: &mut Os, number: u64, arguments: &[u64]) -> Option<u64> {
     prepare(os, number, arguments);
     handle_with(os, 100);
-    leave(os, 0)
+    leave(os)
 }
 
 /// The rest of an entry into the kernel. Returns who runs then.
-fn leave(os: &mut Os, used: u64) -> Option<u64> {
-    os.core.charge(used);
+fn leave(os: &mut Os) -> Option<u64> {
     let next = os.core.schedule().map(PhysAddr::raw);
     let _ = os.core.take_flush();
     os.check();
@@ -949,6 +968,7 @@ fn an_unfinished_call_is_made_again() {
         let before = prepare(&mut os, RETYPE, &[4, PAGE, 0, 4, 10]);
         let mut runs = 0;
         loop {
+            os.core.charge(1);
             handle_with(&mut os, 1);
             runs += 1;
             assert!(runs < 100, "the call never ends");
@@ -962,7 +982,7 @@ fn an_unfinished_call_is_made_again() {
             assert_eq!(after[format.instruction], 0x5000 - format.call_length);
             after[format.instruction] = 0x5000;
             assert_eq!(after, before);
-            assert_eq!(leave(&mut os, 1), Some(FIRST));
+            assert_eq!(leave(&mut os), Some(FIRST));
             os.core.save_registers(&after);
         }
         assert!(runs > 4, "cleared 16 KiB in {runs} steps");
@@ -987,9 +1007,10 @@ fn a_long_call_does_not_outlast_the_turn() {
         let mut before = prepare(&mut os, REVOKE, &[10]);
         let mut runs = 0;
         while next == Some(FIRST) {
+            os.core.charge(ODD.turn / 3 + 1);
             handle_with(&mut os, 1);
             runs += 1;
-            next = leave(&mut os, ODD.turn / 3 + 1);
+            next = leave(&mut os);
             before[format.instruction] = 0x5000;
             if next == Some(FIRST) {
                 os.core.save_registers(&before);
@@ -1026,7 +1047,7 @@ fn a_thread_that_stops_itself_finds_0_later() {
     let mut expected = prepare(&mut os, STOP, &[2]);
     handle_with(&mut os, 1);
     assert_eq!(os.core.current(), None);
-    assert_eq!(leave(&mut os, 3), Some(other));
+    assert_eq!(leave(&mut os), Some(other));
     // The other one has a lower priority and can start it all the same.
     assert_eq!(enter(&mut os, START, &[2]), Some(FIRST));
     expected[ODD.registers.number] = 0;
@@ -1076,7 +1097,7 @@ fn a_revoke_that_kills_its_caller_is_not_repeated() {
     prepare(&mut os, REVOKE, &[4]);
     handle_with(&mut os, 1);
     assert_eq!(os.core.current(), None);
-    assert_eq!(leave(&mut os, 1), Some(FIRST));
+    assert_eq!(leave(&mut os), Some(FIRST));
 }
 
 /// "a Thread cannot give any Thread a higher priority than its own", not even
@@ -1109,7 +1130,7 @@ fn a_priority_is_at_most_that_of_the_caller() {
     // Lowering the higher one is allowed too.
     os.succeeds(SET_PRIORITY, &[21, 5]);
     os.succeeds(START, &[21]);
-    assert_eq!(leave(&mut os, 0), Some(low));
+    assert_eq!(leave(&mut os), Some(low));
 }
 
 /// The attack on the turns with `yield` as a call: the time in the kernel counts
@@ -1121,14 +1142,18 @@ fn a_call_takes_time_from_the_turn_of_its_caller() {
     os.succeeds(START, &[20]);
     for used in [1, 50] {
         prepare(&mut os, DELETE, &[30]);
+        os.core.charge(used);
         handle_with(&mut os, 1);
-        assert_eq!(leave(&mut os, used), Some(FIRST));
+        assert_eq!(leave(&mut os), Some(FIRST));
     }
     assert_eq!(os.core.time_left(), Some(ODD.turn - 51));
     // This call uses up the rest. Its result is there when the turn comes again.
     prepare(&mut os, 99, &[]);
+    os.core.charge(ODD.turn - 51);
     handle_with(&mut os, 1);
-    assert_eq!(leave(&mut os, ODD.turn - 51), Some(other));
+    // It still runs, until the kernel chooses again.
+    assert_eq!(os.core.current(), Some(PhysAddr::new(FIRST)));
+    assert_eq!(leave(&mut os), Some(other));
     assert_eq!(os.core.time_left(), Some(ODD.turn));
     assert_eq!(register(&os, FIRST, ODD.registers.number), 1);
 }
@@ -1187,6 +1212,535 @@ fn set_registers_takes_its_arguments_in_order() {
     }
 }
 
+// Messages and signals.
+
+/// The parts of a message call besides its first argument, as a program names them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Parts {
+    label: u64,
+    words: [u64; 4],
+    /// The slot of a capability to send, or 0.
+    capability: u64,
+    /// The slot for one that arrives, or 0.
+    target: u64,
+    /// The slot of the Reply for `recv` and `reply_recv`, or 0.
+    reply: u64,
+}
+
+/// Fills the registers of the current Thread for a message call, and returns them.
+fn prepare_message(os: &mut Os, number: u64, first: u64, parts: Parts) -> [u64; REGISTERS] {
+    let mut registers = prepare(os, number, &[]);
+    let format = os.machine.registers;
+    for (place, word) in format.words.into_iter().zip(parts.words) {
+        registers[place] = word;
+    }
+    registers[format.label] = parts.label;
+    registers[format.capability] = parts.capability;
+    registers[format.target] = parts.target;
+    registers[format.reply] = parts.reply;
+    registers[format.arguments[0]] = first;
+    os.core.save_registers(&registers);
+    registers
+}
+
+/// Makes a message call as the current Thread, in one entry into the kernel.
+/// Returns who runs then.
+fn enter_message(os: &mut Os, number: u64, first: u64, parts: Parts) -> Option<u64> {
+    prepare_message(os, number, first, parts);
+    handle_with(os, 1);
+    leave(os)
+}
+
+/// Returns all registers of the Thread at `thread`.
+fn registers_of(os: &Os, thread: u64) -> [u64; REGISTERS] {
+    let mut registers = [0; REGISTERS];
+    for (index, value) in registers.iter_mut().enumerate() {
+        *value = register(os, thread, index);
+    }
+    registers
+}
+
+/// Checks the registers of a Thread, and names those that differ.
+#[track_caller]
+fn has_registers(os: &Os, thread: u64, expected: [u64; REGISTERS]) {
+    for (index, value) in expected.into_iter().enumerate() {
+        let actual = register(os, thread, index);
+        assert_eq!(actual, value, "register {index}: {actual:#x}, {value:#x}");
+    }
+}
+
+/// A client with priority 63 in slot 20, an Endpoint in slot 10, a Reply in slot
+/// 11, a copy of the Endpoint with badge 42 in slot 12, and a Notification in slot
+/// 13. Returns the address of the client, which is Ready.
+fn make_client(os: &mut Os) -> u64 {
+    let client = new_thread(os, 20, 63);
+    os.succeeds(RETYPE, &[4, ENDPOINT, 0, 1, 10]);
+    os.succeeds(RETYPE, &[4, REPLY_OBJECT, 0, 1, 11]);
+    os.succeeds(COPY, &[10, 12, 7, 42]);
+    os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 13]);
+    os.succeeds(START, &[20]);
+    client
+}
+
+/// The table in abi.md, "Messages", for `recv`, `call` and `reply_recv`: which
+/// register holds what, and that all others stay.
+#[test]
+fn a_message_goes_through_the_registers_of_the_table() {
+    for machine in [X86, ODD] {
+        let mut os = Os::boot_on(machine);
+        let format = machine.registers;
+        let client = make_client(&mut os);
+        let receives = Parts {
+            // `recv` ignores a label, words and a capability to send.
+            label: 99,
+            words: [98, 97, 96, 95],
+            capability: 1000,
+            target: 25,
+            reply: 11,
+        };
+        let mut server = prepare_message(&mut os, RECV, 10, receives);
+        handle_with(&mut os, 1);
+        assert_eq!(leave(&mut os), Some(client));
+
+        let sends = Parts {
+            label: 7,
+            words: [1 << 63, 2, 3, u64::MAX],
+            capability: 13,
+            target: 26,
+            // `call` ignores this one.
+            reply: 1000,
+        };
+        let mut caller = prepare_message(&mut os, CALL, 12, sends);
+        handle_with(&mut os, 1);
+        assert_eq!(leave(&mut os), Some(FIRST));
+        server[format.number] = 0;
+        server[format.badge] = 42;
+        server[format.label] = 7;
+        for (place, word) in format.words.into_iter().zip(sends.words) {
+            server[place] = word;
+        }
+        server[format.capability] = 0;
+        server[format.arrived] = 1;
+        has_registers(&os, FIRST, server);
+        assert!(matches!(os.cap(25), Cap::Notification { .. }));
+
+        // The answer. The next message comes without a capability.
+        let answers = Parts {
+            label: 0,
+            words: [5, 0, 0, 6],
+            capability: 25,
+            target: 27,
+            reply: 11,
+        };
+        let mut server = prepare_message(&mut os, REPLY_RECV, 10, answers);
+        handle_with(&mut os, 1);
+        assert_eq!(leave(&mut os), Some(client));
+        caller[format.number] = 0;
+        caller[format.badge] = 0;
+        caller[format.label] = 0;
+        for (place, word) in format.words.into_iter().zip(answers.words) {
+            caller[place] = word;
+        }
+        caller[format.capability] = 0;
+        caller[format.arrived] = 1;
+        has_registers(&os, client, caller);
+        assert!(matches!(os.cap(26), Cap::Notification { .. }));
+
+        // "After `send` and `reply`, too", only the result changes.
+        let mut sender = prepare_message(&mut os, SEND, 10, Parts::default());
+        handle_with(&mut os, 1);
+        sender[format.number] = 0;
+        has_registers(&os, client, sender);
+        assert_eq!(leave(&mut os), Some(client));
+        server[format.number] = 0;
+        for place in format.words.into_iter().chain([
+            format.badge,
+            format.label,
+            format.capability,
+            format.arrived,
+        ]) {
+            server[place] = 0;
+        }
+        has_registers(&os, FIRST, server);
+    }
+}
+
+/// abi.md: "`wait` returns the bits in `rdi`", and nothing else changes, whether it
+/// has to wait or not. `signal` changes only the result.
+#[test]
+fn signals_go_through_one_register() {
+    for machine in [X86, ODD] {
+        let mut os = Os::boot_on(machine);
+        let format = machine.registers;
+        let client = make_client(&mut os);
+        os.succeeds(COPY, &[13, 14, 7, 0b1010]);
+        let mut waits = prepare(&mut os, WAIT, &[13]);
+        handle_with(&mut os, 1);
+        assert_eq!(leave(&mut os), Some(client));
+        for _ in 0..2 {
+            let mut signals = prepare(&mut os, SIGNAL, &[14]);
+            handle_with(&mut os, 1);
+            signals[format.number] = 0;
+            has_registers(&os, client, signals);
+        }
+        waits[format.number] = 0;
+        waits[format.badge] = 0b1010;
+        has_registers(&os, FIRST, waits);
+        let mut finds = prepare(&mut os, WAIT, &[13]);
+        handle_with(&mut os, 1);
+        finds[format.number] = 0;
+        finds[format.badge] = 0b1010;
+        has_registers(&os, client, finds);
+    }
+}
+
+/// abi.md: "If the call fails, only `rax` changes."
+#[test]
+fn a_message_call_that_fails_changes_only_its_result() {
+    for machine in [X86, ODD] {
+        let mut os = Os::boot_on(machine);
+        make_client(&mut os);
+        let parts = Parts {
+            label: 1,
+            words: [2, 3, 4, 5],
+            capability: 13,
+            target: 25,
+            reply: 11,
+        };
+        for number in SEND..=WAIT {
+            // Slot 1 holds a CapTable.
+            let mut expected = prepare_message(&mut os, number, 1, parts);
+            handle_with(&mut os, 1);
+            expected[machine.registers.number] = 5;
+            has_registers(&os, FIRST, expected);
+            assert_eq!(os.cap(25), Cap::Empty);
+        }
+    }
+}
+
+/// `NoReply` at once: the design says that "the caller is still current, and
+/// `handle` stores the error".
+#[test]
+fn a_call_without_a_reply_returns_at_once() {
+    for machine in [X86, ODD] {
+        let mut os = Os::boot_on(machine);
+        let client = make_client(&mut os);
+        assert_eq!(
+            enter_message(&mut os, RECV, 10, Parts::default()),
+            Some(client)
+        );
+        prepare_message(&mut os, CALL, 12, Parts::default());
+        assert_eq!(os.call_as_prepared(1), NO_REPLY);
+        assert_eq!(os.core.current(), Some(PhysAddr::new(client)));
+        // The same through `handle`.
+        assert_eq!(leave(&mut os), Some(client));
+        assert_eq!(enter(&mut os, YIELD, &[]), Some(FIRST));
+        assert_eq!(
+            enter_message(&mut os, RECV, 10, Parts::default()),
+            Some(client)
+        );
+        let mut expected = prepare_message(&mut os, CALL, 12, Parts::default());
+        handle_with(&mut os, 1);
+        expected[machine.registers.number] = 26;
+        has_registers(&os, client, expected);
+    }
+}
+
+/// A Thread that waits is not current any more, so there is nobody to return to.
+#[test]
+fn a_call_that_waits_leaves_no_caller() {
+    for (number, first) in [(SEND, 10), (CALL, 10), (RECV, 10), (WAIT, 13)] {
+        let mut os = Os::boot();
+        make_client(&mut os);
+        prepare_message(&mut os, number, first, Parts::default());
+        assert_eq!(os.call_as_prepared(1), Outcome::NotCurrent);
+        assert_eq!(os.core.current(), None);
+    }
+}
+
+/// "all slots are looked up first, `endpoint` before `capability` and `reply`.
+/// Only then come the checks of what they hold." Each line repairs one thing.
+#[test]
+fn the_message_calls_report_errors_in_order() {
+    let mut os = Os::boot();
+    make_client(&mut os);
+    let past = LAST + 1;
+    let empty = inside(30, 1);
+    let kind = inside(2, 1);
+    os.succeeds(COPY, &[10, 14, 1, 0]);
+    os.succeeds(COPY, &[10, 15, 2, 0]);
+    os.succeeds(COPY, &[10, 16, 5, 0]);
+    os.succeeds(COPY, &[13, 17, 1, 0]);
+    os.succeeds(COPY, &[13, 18, 6, 0]);
+    let mut fails = |number, first, capability, reply, error| {
+        let before = os.picture();
+        let parts = Parts {
+            capability,
+            reply,
+            // A wrong one is no error.
+            target: past,
+            ..Parts::default()
+        };
+        prepare_message(&mut os, number, first, parts);
+        let asked = (number, first, capability, reply);
+        assert_eq!(os.call_as_prepared(1), error, "{asked:x?}");
+        assert_eq!(os.picture(), before, "{asked:x?}");
+    };
+    // 14 may only receive, 15 only send, and 16 lacks Write.
+    for number in [SEND, CALL] {
+        fails(number, past, empty, past, INVALID_SLOT);
+        fails(number, empty, past, past, EMPTY_SLOT);
+        fails(number, kind, past, past, WRONG_KIND);
+        fails(number, 0, past, past, INVALID_SLOT);
+        // The capability is found before slot 30 turns out to be empty.
+        fails(number, 30, past, past, INVALID_SLOT);
+        fails(number, 30, empty, past, EMPTY_SLOT);
+        fails(number, 30, kind, past, WRONG_KIND);
+        fails(number, 1, 30, past, WRONG_KIND);
+        fails(number, 30, 4, past, EMPTY_SLOT);
+        fails(number, 14, 30, past, MISSING_RIGHT);
+        fails(number, 16, 13, past, MISSING_RIGHT);
+        fails(number, 15, 30, past, EMPTY_SLOT);
+        fails(number, 15, 4, past, CANNOT_COPY);
+        fails(number, 15, 13, past, MISSING_RIGHT);
+    }
+    fails(RECV, past, past, empty, INVALID_SLOT);
+    fails(RECV, empty, past, past, EMPTY_SLOT);
+    fails(RECV, 30, past, past, INVALID_SLOT);
+    fails(RECV, 30, past, kind, WRONG_KIND);
+    fails(RECV, 30, past, 1, EMPTY_SLOT);
+    fails(RECV, 13, past, 30, WRONG_KIND);
+    fails(RECV, 15, past, 30, MISSING_RIGHT);
+    fails(RECV, 10, past, 30, EMPTY_SLOT);
+    fails(RECV, 10, past, 10, WRONG_KIND);
+
+    fails(REPLY, past, empty, past, INVALID_SLOT);
+    fails(REPLY, empty, past, past, EMPTY_SLOT);
+    fails(REPLY, 30, past, past, INVALID_SLOT);
+    fails(REPLY, 30, 4, past, EMPTY_SLOT);
+    fails(REPLY, 10, 30, past, WRONG_KIND);
+    fails(REPLY, 11, 30, past, EMPTY_SLOT);
+    fails(REPLY, 11, 4, past, CANNOT_COPY);
+    fails(REPLY, 11, 13, past, NO_CALLER);
+    fails(REPLY, 11, 0, past, NO_CALLER);
+
+    fails(REPLY_RECV, past, empty, empty, INVALID_SLOT);
+    fails(REPLY_RECV, empty, past, past, EMPTY_SLOT);
+    fails(REPLY_RECV, 30, 13, past, INVALID_SLOT);
+    fails(REPLY_RECV, 30, past, 11, INVALID_SLOT);
+    // "`reply_recv` needs one", so 0 is no slot.
+    fails(REPLY_RECV, 30, 0, 0, INVALID_SLOT);
+    fails(REPLY_RECV, 30, 30, 30, EMPTY_SLOT);
+    fails(REPLY_RECV, 13, 30, 30, WRONG_KIND);
+    fails(REPLY_RECV, 15, 30, 30, MISSING_RIGHT);
+    fails(REPLY_RECV, 10, 4, 30, EMPTY_SLOT);
+    fails(REPLY_RECV, 10, 30, 10, WRONG_KIND);
+    fails(REPLY_RECV, 10, 30, 11, EMPTY_SLOT);
+    fails(REPLY_RECV, 10, 4, 11, CANNOT_COPY);
+
+    // 17 may only wait, and 18 only signal.
+    for (number, weak) in [(SIGNAL, 17), (WAIT, 18)] {
+        fails(number, past, past, past, INVALID_SLOT);
+        fails(number, empty, past, past, EMPTY_SLOT);
+        fails(number, 30, past, past, EMPTY_SLOT);
+        fails(number, 10, past, past, WRONG_KIND);
+        fails(number, weak, past, past, MISSING_RIGHT);
+    }
+}
+
+/// AMBIGUOUS: `reply_recv(endpoint, reply, message, capability, target)` lists the
+/// Reply before the capability, and syscalls.md says "errors of finding its slots
+/// in the order they are listed". But the part about messages says only "`endpoint`
+/// before `capability` and `reply`". This follows the first one.
+#[test]
+fn reply_recv_finds_the_reply_before_the_capability() {
+    let mut os = Os::boot();
+    make_client(&mut os);
+    for (reply, capability, error) in [
+        (LAST + 1, inside(30, 1), INVALID_SLOT),
+        (inside(30, 1), LAST + 1, EMPTY_SLOT),
+    ] {
+        let parts = Parts {
+            reply,
+            capability,
+            ..Parts::default()
+        };
+        prepare_message(&mut os, REPLY_RECV, 10, parts);
+        assert_eq!(os.call_as_prepared(1), error);
+    }
+}
+
+/// A Reply that is in use: "`recv` refuses one that is still connected to a
+/// caller", or with which another Thread waits to receive.
+#[test]
+fn a_reply_in_use_is_refused() {
+    let mut os = Os::boot();
+    let client = make_client(&mut os);
+    let with_reply = Parts {
+        reply: 11,
+        ..Parts::default()
+    };
+    // The first program waits to receive with the Reply.
+    assert_eq!(enter_message(&mut os, RECV, 10, with_reply), Some(client));
+    for (number, first, error) in [
+        (RECV, 10, REPLY_IN_USE),
+        (REPLY_RECV, 10, REPLY_IN_USE),
+        (REPLY, 11, NO_CALLER),
+    ] {
+        prepare_message(&mut os, number, first, with_reply);
+        assert_eq!(os.call_as_prepared(1), error, "call {number}");
+    }
+    // Now the client waits for its answer.
+    assert_eq!(
+        enter_message(&mut os, CALL, 10, Parts::default()),
+        Some(FIRST)
+    );
+    prepare_message(&mut os, RECV, 10, with_reply);
+    assert_eq!(os.call_as_prepared(1), REPLY_IN_USE);
+    prepare_message(&mut os, REPLY, 11, Parts::default());
+    assert_eq!(os.call_as_prepared(1), SUCCESS);
+    prepare_message(&mut os, REPLY, 11, Parts::default());
+    assert_eq!(os.call_as_prepared(1), NO_CALLER);
+}
+
+/// "Finding a slot can fail, in every call", for every argument that is a name.
+#[test]
+fn a_name_fails_in_the_same_way_in_the_message_calls() {
+    let mut os = Os::boot();
+    make_client(&mut os);
+    os.succeeds(RETYPE, &[4, CAP_TABLE, 7, 1, 8]);
+    let wrong = [
+        (LAST + 1, INVALID_SLOT),
+        (inside(LAST + 1, 1), INVALID_SLOT),
+        (inside(8, 2), INVALID_SLOT),
+        (inside(8, 0), INVALID_SLOT),
+        (inside(9, 0), EMPTY_SLOT),
+        (inside(10, 0), WRONG_KIND),
+        (inside(2, 3), WRONG_KIND),
+        (u64::MAX, INVALID_SLOT),
+    ];
+    let mut fails = |number, first, capability, reply, error| {
+        let parts = Parts {
+            capability,
+            reply,
+            ..Parts::default()
+        };
+        prepare_message(&mut os, number, first, parts);
+        assert_eq!(os.call_as_prepared(1), error, "call {number}");
+    };
+    for (name, error) in wrong {
+        for number in SEND..=WAIT {
+            fails(number, name, 0, 11, error);
+        }
+        for (number, first) in [(SEND, 10), (CALL, 10), (REPLY, 11), (REPLY_RECV, 10)] {
+            fails(number, first, name, 11, error);
+        }
+        for number in [RECV, REPLY_RECV] {
+            fails(number, 10, 0, name, error);
+        }
+    }
+}
+
+/// A caller without a CapTable cannot name anything.
+#[test]
+fn the_message_calls_without_a_table() {
+    let mut os = Os::boot();
+    make_client(&mut os);
+    os.succeeds(REVOKE, &[1]);
+    for number in SEND..=WAIT {
+        for first in [0, 10, LAST + 1] {
+            prepare_message(&mut os, number, first, Parts::default());
+            assert_eq!(os.call_as_prepared(1), EMPTY_SLOT, "call {number}");
+        }
+    }
+}
+
+/// The message calls reach slots of other tables, in every argument.
+#[test]
+fn every_message_call_reaches_slots_of_other_tables() {
+    let mut os = Os::boot();
+    let client = make_client(&mut os);
+    os.succeeds(RETYPE, &[4, CAP_TABLE, 9, 1, 8]);
+    for (from, to) in [(10, 1), (11, 2), (13, 3)] {
+        os.succeeds(MOVE, &[from, inside(8, to)]);
+    }
+    let receives = Parts {
+        target: inside(8, 6),
+        reply: inside(8, 2),
+        ..Parts::default()
+    };
+    let next = enter_message(&mut os, RECV, inside(8, 1), receives);
+    assert_eq!(next, Some(client));
+    let sends = Parts {
+        capability: inside(8, 3),
+        target: inside(8, 7),
+        ..Parts::default()
+    };
+    let next = enter_message(&mut os, CALL, inside(8, 1), sends);
+    assert_eq!(next, Some(FIRST));
+    let answers = Parts {
+        capability: inside(8, 6),
+        ..Parts::default()
+    };
+    let next = enter_message(&mut os, REPLY, inside(8, 2), answers);
+    assert_eq!(next, Some(FIRST));
+    for index in [3, 6, 7] {
+        os.succeeds(SIGNAL, &[inside(8, index)]);
+    }
+    let arrived = register(&os, client, os.machine.registers.arrived);
+    assert_eq!(arrived, abi::arrived::CAPABILITY);
+}
+
+/// The design: `find_for` "finds a slot by a name that `thread` uses", and `find` is
+/// this for the current Thread.
+#[test]
+fn each_thread_uses_its_own_names() {
+    let mut os = Os::boot();
+    let client = PhysAddr::new(make_client(&mut os));
+    os.succeeds(RETYPE, &[4, CAP_TABLE, 9, 1, 8]);
+    os.succeeds(COPY, &[13, inside(8, 5), 7, 0]);
+    let name = abi::SlotName::from_raw;
+    let shared = os.core.find_for(client, name(5));
+    assert_eq!(shared, os.core.find(name(5)));
+    os.succeeds(ATTACH, &[20, 1, 8]);
+    assert_eq!(
+        os.core.find_for(client, name(5)),
+        os.core.find(name(inside(8, 5)))
+    );
+    for (raw, error) in [
+        (8, abi::Error::InvalidSlot),
+        (inside(1, 1), abi::Error::EmptySlot),
+        (inside(5, 1), abi::Error::WrongKind),
+    ] {
+        assert_eq!(os.core.find_for(client, name(raw)), Err(error));
+        assert!(os.core.find(name(5)).is_ok());
+    }
+}
+
+/// The label and the numbers of faults that `abi` names.
+#[test]
+fn the_kernel_reports_a_fault_with_the_numbers_of_the_abi() {
+    assert_eq!(abi::FAULT, 0xfa17);
+    assert_eq!(abi::FAULT_INVALID_ADDRESS, 256);
+    let mut os = Os::boot();
+    let client = make_client(&mut os);
+    os.succeeds(ATTACH, &[20, 3, 12]);
+    let next = enter_message(&mut os, RECV, 10, Parts::default());
+    assert_eq!(next, Some(client));
+    let end = 0x7fff_ffff_f000;
+    assert!(os.core.fault([abi::FAULT_INVALID_ADDRESS, end, 0, end]));
+    os.check();
+    assert_eq!(leave(&mut os), Some(FIRST));
+    let format = os.machine.registers;
+    let registers = registers_of(&os, FIRST);
+    assert_eq!(registers[format.label], abi::FAULT);
+    assert_eq!(registers[format.badge], 42);
+    assert_eq!(
+        format.words.map(|place| registers[place]),
+        [256, end, 0, end]
+    );
+}
+
 // Any numbers at all.
 
 /// Slot names that often lead somewhere, and sometimes nowhere.
@@ -1205,6 +1759,78 @@ fn any_address() -> impl Strategy<Value = u64> {
         1 => Just(0x7fff_ffff_f000),
         1 => any::<u64>(),
     ]
+}
+
+/// Something that a program does.
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    /// A call with its arguments in registers.
+    Call(u64, [u64; 5]),
+    /// A call about a message or a signal.
+    Message(u64, u64, Parts),
+    Fault([u64; 4]),
+}
+
+/// A call about a message or a signal, whose names often lead somewhere.
+fn any_message() -> impl Strategy<Value = Event> {
+    let optional = || prop_oneof![2 => Just(0), 3 => any_name()];
+    let first = prop_oneof![5 => 10..=14_u64, 1 => any_name()];
+    let parts = (0..2_u64, any::<[u64; 4]>(), optional(), optional());
+    let reply = prop_oneof![1 => Just(0), 4 => Just(11), 1 => any_name()];
+    (SEND..=WAIT, first, parts, reply).prop_map(
+        |(number, first, (label, words, capability, target), reply)| {
+            // Slot 11 holds a Reply and slot 13 a Notification.
+            let first = match number {
+                REPLY if first <= 14 => 11,
+                SIGNAL | WAIT if first <= 14 => 13,
+                _ => first,
+            };
+            let parts = Parts {
+                label,
+                words,
+                capability,
+                target,
+                reply,
+            };
+            Event::Message(number, first, parts)
+        },
+    )
+}
+
+/// Anything, but mostly something that fits.
+fn any_event() -> impl Strategy<Value = Event> {
+    prop_oneof![
+        5 => any_call().prop_map(|(number, arguments)| Event::Call(number, arguments)),
+        5 => any_message(),
+        1 => any::<[u64; 4]>().prop_map(Event::Fault),
+    ]
+}
+
+/// Lets somebody run again after all Threads have stopped or wait. Returns whether
+/// that worked.
+fn restart(os: &mut Os) -> bool {
+    // The table made at boot has a capability directly below the root, as long as it
+    // lives.
+    let object = PhysAddr::new(RAM + 0x1000);
+    let mut child = os.core.first_child(os.core.root());
+    while let Some(slot) = child {
+        if matches!(os.core.cap(slot), Cap::CapTable { object: table, .. } if table == object) {
+            break;
+        }
+        child = os.core.next_sibling(slot);
+    }
+    if child.is_none() {
+        return false;
+    }
+    for slot in [2, 20, 21] {
+        let Ok(slot) = os.core.slot(os.table, slot) else {
+            return false;
+        };
+        // A slot may hold anything by now.
+        let _ = os.core.stop(slot);
+        let _ = os.core.start(slot);
+    }
+    os.core.schedule().is_some()
 }
 
 /// A call with a number and arguments that fit it more often than not.
@@ -1245,20 +1871,43 @@ proptest! {
     })]
 
     /// No numbers stop the kernel or break an invariant. The calls come from
-    /// whichever Thread the kernel chooses, until none is left.
+    /// whichever Thread the kernel chooses.
     #[test]
     fn a_program_cannot_stop_the_kernel(
-        calls in prop::collection::vec((any_call(), 1..20_u32), if cfg!(miri) { 10 } else { 60 })
+        events in prop::collection::vec(
+            (any_event(), 1..20_u32),
+            if cfg!(miri) { 10 } else { 80 },
+        ),
+        is_odd in any::<bool>(),
     ) {
-        let mut os = Os::boot();
-        for ((number, arguments), steps) in calls {
-            let outcome = os.call(number, &arguments, steps);
-            let gone = os.core.current().is_none();
-            prop_assert_eq!(outcome == Outcome::NotCurrent, gone);
-            if let Outcome::Return(result) = outcome {
-                prop_assert!(result <= 21);
+        let mut os = Os::boot_on(if is_odd { ODD } else { X86 });
+        make_client(&mut os);
+        new_thread(&mut os, 21, 63);
+        os.succeeds(START, &[21]);
+        os.succeeds(ATTACH, &[21, 3, 12]);
+        for (event, steps) in events {
+            match event {
+                Event::Call(number, arguments) => {
+                    prepare(&mut os, number, &arguments);
+                }
+                Event::Message(number, first, parts) => {
+                    prepare_message(&mut os, number, first, parts);
+                }
+                Event::Fault(words) => {
+                    os.core.fault(words);
+                    os.check();
+                }
             }
-            if os.core.schedule().is_none() {
+            if !matches!(event, Event::Fault(_)) {
+                let outcome = os.call_as_prepared(steps);
+                let gone = os.core.current().is_none();
+                prop_assert_eq!(outcome == Outcome::NotCurrent, gone);
+                if let Outcome::Return(result) = outcome {
+                    prop_assert!(result <= 26);
+                }
+            }
+            os.core.charge(u64::from(steps));
+            if os.core.schedule().is_none() && !restart(&mut os) {
                 break;
             }
             let _ = os.core.take_flush();
