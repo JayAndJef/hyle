@@ -15,6 +15,7 @@ use crate::cap::{ObjectType, Rights};
 use crate::machine::REGISTERS;
 use crate::ops::{Budget, Core, Count, Progress, check_attach_index};
 use crate::paging::{check_address, check_page_address};
+use crate::slot::SlotAddr;
 use crate::thread::Priority;
 
 /// What the kernel does after a call.
@@ -26,7 +27,8 @@ pub enum Outcome {
     /// Let interrupts in, then make the same call again.
     Again,
     /// The Thread that made the call is not current any more. The call destroyed
-    /// or stopped it, or it let others run.
+    /// or stopped it, it let others run, or it waits. If it waits, whatever ends
+    /// that stores the result.
     NotCurrent,
 }
 
@@ -41,19 +43,16 @@ pub fn handle(core: &mut Core, budget: &mut Budget) {
         return;
     };
     let format = core.machine().registers;
-    let number = register(&registers, format.number);
-    let mut arguments = [0; 5];
-    for (argument, position) in arguments.iter_mut().zip(format.arguments) {
-        *argument = register(&registers, position);
-    }
     // A Thread that stops itself is not current any more after the call, but must
-    // find a result when somebody starts it again.
+    // find a result when somebody starts it again. The same goes for one that waits:
+    // storing a result afterwards could overwrite the one that ended the wait.
     core.save_register(format.number, 0);
-    match call(core, number, arguments, budget) {
+    match carry_out(core, &registers, budget) {
         Outcome::Return(result) => core.save_register(format.number, result),
         Outcome::Again => {
             // The Thread makes the same call again by itself, after any waiting
             // interrupt.
+            let number = register(&registers, format.number);
             let next = register(&registers, format.instruction);
             core.save_register(format.number, number);
             core.save_register(format.instruction, next.wrapping_sub(format.call_length));
@@ -68,22 +67,48 @@ fn register(registers: &[u64; REGISTERS], position: usize) -> u64 {
     registers.get(position).copied().unwrap_or(0)
 }
 
-/// Carries out the call `number` for the current Thread. `arguments` are the
-/// registers `rdi`, `rsi`, `rdx`, `r10` and `r8`, in this order.
+/// Carries out a call. Reads its number and arguments from the saved registers of
+/// the current Thread, but does not store the result. [`handle`] does both.
 ///
 /// If the Thread is not current any more afterwards, the outcome is
 /// [`Outcome::NotCurrent`], whether the call finished, failed or has to run
 /// again. The same goes for a call without a current Thread.
 ///
 /// An unknown number gives `InvalidCall`, and so do the two debug calls.
-pub fn call(core: &mut Core, number: u64, arguments: [u64; 5], budget: &mut Budget) -> Outcome {
+pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome {
+    match core.registers() {
+        Some(registers) => carry_out(core, &registers, budget),
+        None => Outcome::NotCurrent,
+    }
+}
+
+/// Carries out the call that these registers of the current Thread describe. The
+/// core may hold another value already where the number was.
+fn carry_out(core: &mut Core, registers: &[u64; REGISTERS], budget: &mut Budget) -> Outcome {
+    let format = core.machine().registers;
+    let number = register(registers, format.number);
+    let mut arguments = [0; 5];
+    for (argument, position) in arguments.iter_mut().zip(format.arguments) {
+        *argument = register(registers, position);
+    }
+    let names = Names {
+        first: register(registers, format.arguments[0]),
+        capability: register(registers, format.capability),
+        reply: register(registers, format.reply),
+    };
     let result = match number {
         abi::number::RETYPE => retype(core, arguments, budget),
         abi::number::REVOKE => revoke(core, arguments, budget),
-        _ => match call_in_one_run(core, number, arguments) {
-            Ok(()) => Ok(Progress::Done),
-            Err(error) => Err(error),
-        },
+        _ => {
+            let result = match number {
+                abi::number::SEND..=abi::number::WAIT => message_call(core, number, names),
+                _ => call_in_one_run(core, number, arguments),
+            };
+            match result {
+                Ok(()) => Ok(Progress::Done),
+                Err(error) => Err(error),
+            }
+        }
     };
     if core.current().is_none() {
         return Outcome::NotCurrent;
@@ -115,6 +140,62 @@ fn call_in_one_run(core: &mut Core, number: u64, arguments: [u64; 5]) -> Result<
         }
         _ => Err(Error::InvalidCall),
     }
+}
+
+/// The registers of a call for messages or signals that name slots. The operations
+/// read the message itself from the saved registers.
+#[derive(Clone, Copy)]
+struct Names {
+    /// The Endpoint, the Notification, or the Reply for `reply`.
+    first: u64,
+    /// The capability to send, or 0.
+    capability: u64,
+    /// The Reply for `recv` and `reply_recv`, or 0.
+    reply: u64,
+}
+
+/// Carries out a call that passes a message or a signal. Looks up all slots first,
+/// in the order in which the specification lists them.
+///
+/// `target` is not looked up here. If it cannot take a capability when one comes,
+/// the message arrives without it.
+fn message_call(core: &mut Core, number: u64, names: Names) -> Result<(), Error> {
+    let first = core.find(SlotName::from_raw(names.first))?;
+    match number {
+        abi::number::SEND => {
+            let capability = find_unless_0(core, names.capability)?;
+            core.send(first, capability)
+        }
+        abi::number::CALL => {
+            let capability = find_unless_0(core, names.capability)?;
+            core.call(first, capability)
+        }
+        abi::number::RECV => {
+            let reply = find_unless_0(core, names.reply)?;
+            core.recv(first, reply)
+        }
+        abi::number::REPLY => {
+            let capability = find_unless_0(core, names.capability)?;
+            core.reply(first, capability)
+        }
+        abi::number::REPLY_RECV => {
+            // This call needs a Reply, so 0 is an error here.
+            let reply = core.find(SlotName::from_raw(names.reply))?;
+            let capability = find_unless_0(core, names.capability)?;
+            core.reply_recv(first, reply, capability)
+        }
+        abi::number::SIGNAL => core.signal(first),
+        abi::number::WAIT => core.wait(first),
+        _ => Err(Error::InvalidCall),
+    }
+}
+
+/// Finds a slot that a message can name. 0 means none.
+fn find_unless_0(core: &Core, name: u64) -> Result<Option<SlotAddr>, Error> {
+    if name == 0 {
+        return Ok(None);
+    }
+    core.find(SlotName::from_raw(name)).map(Some)
 }
 
 /// `retype(source, type, size, count, target)`
@@ -262,9 +343,14 @@ mod tests {
 
     /// Makes a call that finishes at once.
     fn make(program: &mut Program, number: u64, arguments: &[u64]) -> Result<(), Error> {
-        let mut all = [0; 5];
-        all[..arguments.len()].copy_from_slice(arguments);
-        match call(&mut program.core, number, all, &mut steps(100)) {
+        let format = MACHINE.registers;
+        let mut registers = program.core.registers().unwrap();
+        registers[format.number] = number;
+        for (position, argument) in format.arguments.into_iter().zip(arguments) {
+            registers[position] = *argument;
+        }
+        program.core.save_registers(&registers);
+        match call(&mut program.core, &mut steps(100)) {
             Outcome::Return(0) => Ok(()),
             Outcome::Return(error) => Err(Error::from_number(error).unwrap()),
             other => panic!("{other:?}"),
@@ -339,7 +425,7 @@ mod tests {
             );
             program.check_rules();
             handle(&mut program.core, &mut steps(1));
-            let outcome = call(&mut program.core, number::YIELD, [0; 5], &mut steps(1));
+            let outcome = call(&mut program.core, &mut steps(1));
             assert_eq!(outcome, Outcome::NotCurrent);
         });
     }
