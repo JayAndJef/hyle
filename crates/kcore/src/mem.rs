@@ -5,6 +5,7 @@
 
 use core::mem::MaybeUninit;
 use core::slice;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::addr::PhysAddr;
 
@@ -79,12 +80,21 @@ impl Window {
     /// 1. For as long as the window exists, `base` must be valid for reads and
     ///    writes of `len` bytes, and all of them must be initialised.
     /// 2. While a function of the window runs, nothing else may access the bytes
-    ///    that this function reads or writes. A slice passed to the function must
-    ///    therefore not overlap them.
+    ///    that this function reads or writes, except as point 5 allows. A slice
+    ///    passed to the function must therefore not overlap them.
     /// 3. No reference to a byte of the window may be used both before and after
     ///    a function that writes to that byte.
     /// 4. Between calls, nothing else may change the root, an object of the core,
-    ///    or the RAM of an Untyped. Only the contents of a Page or a PageTable may change.
+    ///    or the RAM of an Untyped. There are two exceptions: the contents of a
+    ///    Page, and what point 5 allows.
+    /// 5. The processor may use the entries of a PageTable or AddressSpace, which
+    ///    are its first 4,096 bytes, at any time, also while a function of the
+    ///    window runs. It may read them, and set the bits that
+    ///    [`TableFormat::set_by_processor`](crate::machine::TableFormat::set_by_processor)
+    ///    names in an entry that is not empty. Every such access must be atomic.
+    ///    This also holds for a table that is finished, but only until
+    ///    [`Core::take_flush`](crate::ops::Core::take_flush) has returned `true`:
+    ///    the processor must have forgotten the table before the next call.
     ///
     /// Other data may lie in the same block, such as the kernel's own page tables.
     /// The core reads and writes only the bytes that point 4 lists.
@@ -216,8 +226,34 @@ impl Window {
         unsafe { word.write(value) }
     }
 
+    /// Reads an entry of a PageTable or AddressSpace. The processor may set bits
+    /// in it at the same moment, so nothing else may be used for entries.
+    pub(crate) fn read_entry(&self, at: PhysAddr) -> u64 {
+        let word = self.locate_word(at);
+        // SAFETY: `locate_word` checked that the bytes are aligned and inside a
+        // block, which the caller of `new` or `add` promised to be readable and
+        // writable. Only the processor accesses them meanwhile, and only with
+        // atomic accesses (point 5 of that promise).
+        let entry = unsafe { AtomicU64::from_ptr(word) };
+        // Only the value of this one entry matters, not what else is visible.
+        entry.load(Ordering::Relaxed)
+    }
+
+    /// Writes an entry of a PageTable or AddressSpace. See [`Window::read_entry`].
+    pub(crate) fn write_entry(&mut self, at: PhysAddr, value: u64) {
+        let word = self.locate_word(at);
+        // SAFETY: as in `read_entry`.
+        let entry = unsafe { AtomicU64::from_ptr(word) };
+        // Whoever reads the entry must also find what was written before into
+        // the table that it leads to.
+        entry.store(value, Ordering::Release);
+    }
+
     /// Lends the `len` bytes at `start` for reading. The slice must not leave this
     /// module, because between calls others may change the contents of a Page.
+    ///
+    /// The bytes must not be entries of a table: the processor may change those
+    /// while the slice exists.
     fn bytes(&self, start: PhysAddr, len: usize) -> &[u8] {
         // A `usize` has at most 64 bits, so the length never saturates.
         let bytes = self.locate(start, u64::try_from(len).unwrap_or(u64::MAX));
@@ -245,7 +281,8 @@ impl Window {
         unsafe { target.copy_from_nonoverlapping(source.as_ptr(), len) }
     }
 
-    /// Sets `len` bytes to zero.
+    /// Sets `len` bytes to zero. They must not be entries that the processor may
+    /// still use.
     pub(crate) fn clear(&mut self, start: PhysAddr, len: u64) {
         let target = self.locate(start, len);
         let len = usize::try_from(len);
@@ -256,7 +293,8 @@ impl Window {
         unsafe { target.write_bytes(0, len.unwrap_or(0)) }
     }
 
-    /// Reports whether `len` bytes are all zero.
+    /// Reports whether `len` bytes are all zero. They must not be entries of a
+    /// table.
     pub(crate) fn is_zero(&self, start: PhysAddr, len: u64) -> bool {
         /// What each part of the range is compared with. Comparing whole blocks
         /// is much quicker than single bytes, above all under Miri.
@@ -278,8 +316,8 @@ impl Window {
     /// them. In other debug builds the first 64 bytes become `0xa5`, which is not
     /// a valid slot. In release builds nothing happens.
     ///
-    /// Never call this for an Untyped, whose RAM can hold live objects, or for
-    /// device memory.
+    /// Never call this for an Untyped, whose RAM can hold live objects, for device
+    /// memory, or for entries of a table, which the processor may still use.
     pub(crate) fn retire(&mut self, start: PhysAddr, len: u64) {
         if cfg!(miri) {
             let mut done: u64 = 0;
@@ -372,6 +410,19 @@ pub(crate) mod proving {
         // it only through the window while that exists.
         unsafe { Window::new(ram.0.as_mut_ptr().cast(), start, 256) }
     }
+
+    /// Returns a window onto three blocks, for objects that are larger than one:
+    /// the proof chooses which parts of them exist. Drop it before using `rams`
+    /// again.
+    pub(crate) fn window_of_three(rams: &mut [Ram; 3], starts: [PhysAddr; 3]) -> Window {
+        let [first, second, third] = rams;
+        let mut mem = window(first, starts[0]);
+        for (ram, start) in [(second, starts[1]), (third, starts[2])] {
+            // SAFETY: as in `window`.
+            assert!(unsafe { mem.add(ram.0.as_mut_ptr().cast(), start, 256) });
+        }
+        mem
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +465,25 @@ mod tests {
             let last = PhysAddr::new(START.raw() + 4088);
             mem.write_word(last, 7);
             assert_eq!(mem.read_word(last), 7);
+        });
+    }
+
+    #[test]
+    fn an_entry_is_an_ordinary_word_in_ram() {
+        with_window(START.raw(), 1, |mut mem| {
+            mem.write_entry(START, 0x0123_4567_89ab_cdef);
+            assert_eq!(mem.read_word(START), 0x0123_4567_89ab_cdef);
+            assert_eq!(mem.read_entry(START), 0x0123_4567_89ab_cdef);
+            let next = PhysAddr::new(START.raw() + 8);
+            assert_eq!(mem.read_entry(next), 0xeeee_eeee_eeee_eeee);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "not a multiple of 8")]
+    fn an_unaligned_entry_is_refused() {
+        with_window(START.raw(), 1, |mem| {
+            mem.read_entry(PhysAddr::new(START.raw() + 4));
         });
     }
 
