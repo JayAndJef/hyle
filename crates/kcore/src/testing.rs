@@ -73,6 +73,25 @@ pub(crate) fn steps(steps: u32) -> Budget {
     Budget::new(NonZeroU32::new(steps).unwrap())
 }
 
+/// Numbers that look random and are the same in every run.
+pub(crate) struct Numbers(pub u64);
+
+impl Numbers {
+    /// Returns a number below `end`.
+    pub(crate) fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % end
+    }
+
+    /// Returns one of these.
+    pub(crate) fn one_of(&mut self, choices: &[u64]) -> u64 {
+        let count = u64::try_from(choices.len()).unwrap();
+        choices[usize::try_from(self.below(count)).unwrap()]
+    }
+}
+
 /// A first program with priority 40: its table of 63 slots, in the slots 1 to 3
 /// what `docs/spec/abi.md` says, and in slot 4 an Untyped that is not clear.
 pub(crate) struct Program {

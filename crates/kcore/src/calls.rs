@@ -315,7 +315,7 @@ mod tests {
     use crate::addr::PhysAddr;
     use crate::cap::Cap;
     use crate::machine::PROGRAM_END;
-    use crate::testing::{MACHINE, Program, steps, with_program};
+    use crate::testing::{MACHINE, Numbers, Program, steps, with_program};
     use abi::number;
 
     /// Where the instruction after the `syscall` is.
@@ -528,23 +528,7 @@ mod tests {
         });
     }
 
-    /// Numbers that look random and are the same in every run.
-    struct Numbers(u64);
-
     impl Numbers {
-        /// Returns a number below `end`.
-        fn below(&mut self, end: u64) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0 % end
-        }
-
-        fn one_of(&mut self, choices: &[u64]) -> u64 {
-            let count = u64::try_from(choices.len()).unwrap();
-            choices[usize::try_from(self.below(count)).unwrap()]
-        }
-
         /// Returns a slot from 2 to 19. Prefers one with a capability that `fits`.
         fn slot(&mut self, program: &Program, fits: fn(Cap) -> bool) -> u64 {
             let mut slot = 2 + self.below(18);
