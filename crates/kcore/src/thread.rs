@@ -4,11 +4,13 @@
 //! | Bytes of a Thread | Hold |
 //! |---|---|
 //! | 0 to 255 | The header and three slots, as in every container |
-//! | 256 | The [`State`]: 0 Stopped, 1 Ready, 2 Running |
+//! | 256 | The [`State`], from 0 to 9 |
 //! | 264 | The [`Priority`] |
-//! | 272, 280 | The next and the previous Thread in the queue |
+//! | 272, 280 | The next and the previous Thread in the queue where it is |
 //! | 288 to 479 | The saved registers |
 //! | 480 | The rest of its turn, in units of the timer |
+//! | 488 to 543 | What it waits for: see `message` |
+//! | 544 to 2,047 | Not used, all zero |
 //!
 //! `docs/spec/threads.md` specifies the order in which Threads run. The functions
 //! here keep rule 16 of the invariants. They take the address of a live Thread:
@@ -75,7 +77,7 @@ impl Priority {
     }
 }
 
-/// Whether a Thread runs.
+/// Whether a Thread runs, and what it waits for otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// It does not run until somebody starts it.
@@ -84,6 +86,20 @@ pub enum State {
     Ready,
     /// It has the processor.
     Running,
+    /// It waits in `send` until somebody receives its message.
+    Sending,
+    /// It waits in `call` until somebody receives its message.
+    Calling,
+    /// It caused a fault, and waits until somebody receives the message about it.
+    Faulting,
+    /// It waits for a message.
+    Receiving,
+    /// Its message has arrived, and it waits for the answer to its `call`.
+    AwaitingAnswer,
+    /// The message about its fault has arrived, and it waits for the answer.
+    AwaitingFaultAnswer,
+    /// It waits for a signal.
+    AwaitingSignal,
 }
 
 impl State {
@@ -93,6 +109,13 @@ impl State {
             Self::Stopped => 0,
             Self::Ready => 1,
             Self::Running => 2,
+            Self::Sending => 3,
+            Self::Calling => 4,
+            Self::Faulting => 5,
+            Self::Receiving => 6,
+            Self::AwaitingAnswer => 7,
+            Self::AwaitingFaultAnswer => 8,
+            Self::AwaitingSignal => 9,
         }
     }
 
@@ -101,6 +124,13 @@ impl State {
         let state = match stored {
             1 => Self::Ready,
             2 => Self::Running,
+            3 => Self::Sending,
+            4 => Self::Calling,
+            5 => Self::Faulting,
+            6 => Self::Receiving,
+            7 => Self::AwaitingAnswer,
+            8 => Self::AwaitingFaultAnswer,
+            9 => Self::AwaitingSignal,
             _ => Self::Stopped,
         };
         assert!(state.encode() == stored, "{stored} is not a state");
@@ -114,7 +144,7 @@ pub(crate) fn load_state(mem: &Window, thread: PhysAddr) -> State {
 }
 
 /// Changes the state of a Thread and nothing else.
-fn store_state(mem: &mut Window, thread: PhysAddr, state: State) {
+pub(crate) fn store_state(mem: &mut Window, thread: PhysAddr, state: State) {
     mem.write_word(thread.plus(STATE), state.encode());
 }
 
@@ -139,7 +169,7 @@ fn store_link(mem: &mut Window, thread: PhysAddr, link: u64, to: Option<PhysAddr
 /// `check_all`, which must not stop at a wrong value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawPlace {
-    /// 0 Stopped, 1 Ready, 2 Running.
+    /// The number of its [`State`], at most 9.
     pub state: u64,
     /// At most 63.
     pub priority: u64,
@@ -147,6 +177,8 @@ pub(crate) struct RawPlace {
     pub next: u64,
     /// The address of the previous Thread plus 1, or 0 for none.
     pub previous: u64,
+    /// The rest of its turn.
+    pub rest: u64,
 }
 
 /// Reads the fields that place a Thread in a queue.
@@ -156,6 +188,7 @@ pub(crate) fn load_raw_place(mem: &Window, thread: PhysAddr) -> RawPlace {
         priority: mem.read_word(thread.plus(PRIORITY)),
         next: mem.read_word(thread.plus(NEXT)),
         previous: mem.read_word(thread.plus(PREVIOUS)),
+        rest: mem.read_word(thread.plus(REST)),
     }
 }
 
@@ -364,12 +397,12 @@ impl Scheduler {
     /// Makes a Thread Stopped, whatever it did before.
     pub(crate) fn stop(&mut self, mem: &mut Window, thread: PhysAddr) {
         match load_state(mem, thread) {
-            State::Stopped => {}
             State::Ready => {
                 let priority = load_priority(mem, thread);
                 self.queues.remove(mem, priority, thread);
             }
             State::Running => self.current = None,
+            _ => {}
         }
         store_state(mem, thread, State::Stopped);
     }
@@ -758,7 +791,7 @@ mod tests {
     #[should_panic(expected = "is not a state")]
     fn a_state_without_meaning_stops_the_kernel() {
         with_program(|mut program| {
-            program.core.mem_mut().write_word(FIRST.plus(STATE), 3);
+            program.core.mem_mut().write_word(FIRST.plus(STATE), 10);
             program.core.stop_current();
         });
     }

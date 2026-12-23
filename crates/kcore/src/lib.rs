@@ -29,6 +29,7 @@ pub mod machine;
     reason = "the one place that turns addresses into memory accesses"
 )]
 pub mod mem;
+mod message;
 pub mod ops;
 mod paging;
 pub mod slot;

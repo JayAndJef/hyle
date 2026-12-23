@@ -48,6 +48,15 @@ pub(crate) const MACHINE: Machine = Machine {
         stack: 3,
         number: 9,
         arguments: [5, 1, 8, 2, 23],
+        // The first two and three words share registers with arguments, as on
+        // x86-64.
+        badge: 5,
+        label: 1,
+        words: [8, 2, 23, 0],
+        capability: 11,
+        target: 14,
+        reply: 6,
+        arrived: 19,
         call_length: 2,
     },
     turn: 1000,

@@ -61,6 +61,20 @@ pub struct RegisterFormat {
     /// The positions of the five arguments of a call. The first is also the
     /// argument of `set_registers`.
     pub arguments: [usize; 5],
+    /// The position of the badge of a message that arrives, or of the signals.
+    pub badge: usize,
+    /// The position of the label of a message.
+    pub label: usize,
+    /// The positions of the four words of a message.
+    pub words: [usize; 4],
+    /// The position of the slot name of a capability to send.
+    pub capability: usize,
+    /// The position of the slot name for a capability that arrives.
+    pub target: usize,
+    /// The position of the slot name of the Reply, for calls that receive.
+    pub reply: usize,
+    /// The position of what has arrived: the bits in [`abi::arrived`].
+    pub arrived: usize,
     /// The length of the instruction that makes a call.
     pub call_length: u64,
 }
@@ -73,10 +87,23 @@ impl Machine {
     /// a turn has no length.
     pub(crate) fn assert_valid(&self) {
         let registers = &self.registers;
-        for position in [registers.instruction, registers.stack, registers.number] {
+        for position in [
+            registers.instruction,
+            registers.stack,
+            registers.number,
+            registers.badge,
+            registers.label,
+            registers.capability,
+            registers.target,
+            registers.reply,
+            registers.arrived,
+        ] {
             assert!(position < REGISTERS, "no register has position {position}");
         }
         for position in registers.arguments {
+            assert!(position < REGISTERS, "no register has position {position}");
+        }
+        for position in registers.words {
             assert!(position < REGISTERS, "no register has position {position}");
         }
         let tables = &self.tables;
@@ -164,6 +191,18 @@ mod tests {
     #[should_panic(expected = "no register has position 99")]
     fn an_argument_past_the_registers_is_refused() {
         check(|machine| machine.registers.arguments[4] = 99);
+    }
+
+    #[test]
+    #[should_panic(expected = "no register has position 25")]
+    fn a_word_past_the_registers_is_refused() {
+        check(|machine| machine.registers.words[3] = 25);
+    }
+
+    #[test]
+    #[should_panic(expected = "no register has position 26")]
+    fn a_place_for_a_slot_name_past_the_registers_is_refused() {
+        check(|machine| machine.registers.target = 26);
     }
 
     #[test]

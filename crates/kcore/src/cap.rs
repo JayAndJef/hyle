@@ -170,13 +170,19 @@ impl ObjectType {
     }
 }
 
-/// An object with slots inside.
+/// An object that can take many steps to empty after its last capability is gone:
+/// one with slots inside, or one where Threads can wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Container {
     /// A CapTable of this size in bytes.
     CapTable(SizeBits),
     /// A Thread, which has three slots.
     Thread,
+    /// An Endpoint, which has no slots. It is only a container while it is dying.
+    Endpoint,
+    /// A Notification, which has no slots. It is only a container while it is
+    /// dying.
+    Notification,
 }
 
 impl Container {
@@ -185,15 +191,18 @@ impl Container {
         match self {
             Self::CapTable(size) => size,
             Self::Thread => SizeBits::THREAD,
+            Self::Endpoint | Self::Notification => SizeBits::SMALL_OBJECT,
         }
     }
 
-    /// Returns the index of the last slot. The first one has index 1.
+    /// Returns the index of the last slot, or 0 without slots. The first one has
+    /// index 1.
     pub(crate) const fn last_slot(self) -> u64 {
         match self {
             // One place is taken by the header.
             Self::CapTable(size) => (size.bytes() / SlotAddr::SIZE).saturating_sub(1),
             Self::Thread => 3,
+            Self::Endpoint | Self::Notification => 0,
         }
     }
 }
@@ -206,16 +215,18 @@ pub enum Cap {
     /// The top of the derivation tree. Only one slot holds this, in RAM of the
     /// kernel, and no program can name it.
     Root,
-    /// Not a capability: the header of a container that no capability names any
-    /// more, and whose slots the kernel is still emptying.
+    /// Not a capability: the header of an object that no capability names any
+    /// more, and that the kernel is still emptying.
     Dying {
         /// What is being taken apart.
         container: Container,
-        /// Slots with a lower index are empty.
+        /// For an object with slots: those with a lower index are empty. For an
+        /// Endpoint or Notification: the address of its first waiting Thread plus
+        /// 1, or 0 if none is left.
         position: u64,
-        /// The container before this one in the list of dying containers.
+        /// The object before this one in the list of dying objects.
         older: Option<SlotAddr>,
-        /// The container after this one in the list.
+        /// The object after this one in the list.
         newer: Option<SlotAddr>,
     },
     /// Free RAM.
@@ -304,7 +315,7 @@ pub enum Cap {
 pub(crate) struct Fields {
     /// Which variant of [`Cap`] this is.
     pub kind: u8,
-    /// The power of two that is the size of an Untyped or a CapTable, or of a
+    /// The power of two that is the size of an Untyped or a CapTable, also of a
     /// CapTable that is dying.
     pub size: u8,
     /// The right `read`: 0 or 1.
@@ -315,7 +326,8 @@ pub(crate) struct Fields {
     pub extra: u8,
     /// Whether this is device memory: 0 or 1.
     pub device: u8,
-    /// For a dying container: 1 for a CapTable, 2 for a Thread.
+    /// For a dying object: 1 for a CapTable, 2 for a Thread, 3 for an Endpoint, 4
+    /// for a Notification.
     pub container: u8,
     /// See the table above.
     pub first: u64,
@@ -436,7 +448,8 @@ impl Cap {
     }
 
     /// Returns the address and the shape of the container that a live capability
-    /// names, or `None` if it names something without slots.
+    /// names, or `None` if it names something without slots. That includes
+    /// Endpoints and Notifications.
     pub(crate) const fn container(self) -> Option<(PhysAddr, Container)> {
         match self {
             Self::CapTable { object, size } => Some((object, Container::CapTable(size))),
@@ -543,6 +556,8 @@ impl Cap {
                 let (container, size) = match container {
                     Container::CapTable(size) => (1, size.bits()),
                     Container::Thread => (2, 0),
+                    Container::Endpoint => (3, 0),
+                    Container::Notification => (4, 0),
                 };
                 Fields {
                     kind: 2,
@@ -615,10 +630,11 @@ impl Cap {
         let cap = match fields.kind {
             1 => Self::Root,
             2 => Self::Dying {
-                container: if fields.container == 1 {
-                    Container::CapTable(size)
-                } else {
-                    Container::Thread
+                container: match fields.container {
+                    1 => Container::CapTable(size),
+                    3 => Container::Endpoint,
+                    4 => Container::Notification,
+                    _ => Container::Thread,
                 },
                 position: fields.second,
                 older: decode_link(fields.first),
@@ -747,6 +763,18 @@ mod tests {
                 older: None,
                 newer: slot,
             },
+            Cap::Dying {
+                container: Container::Endpoint,
+                position: 0x4801,
+                older: None,
+                newer: None,
+            },
+            Cap::Dying {
+                container: Container::Notification,
+                position: 0,
+                older: slot,
+                newer: slot,
+            },
             Cap::Untyped {
                 start: OBJECT,
                 size,
@@ -858,6 +886,8 @@ mod tests {
         assert_eq!(Container::CapTable(least).last_slot(), 1);
         assert_eq!(Container::CapTable(SizeBits::PAGE).last_slot(), 63);
         assert_eq!(Container::Thread.last_slot(), 3);
+        assert_eq!(Container::Endpoint.last_slot(), 0);
+        assert_eq!(Container::Notification.last_slot(), 0);
     }
 }
 
@@ -910,10 +940,11 @@ mod proofs {
         match kani::any::<u8>() {
             0 => Cap::Root,
             1 => Cap::Dying {
-                container: if kani::any() {
-                    Container::CapTable(size)
-                } else {
-                    Container::Thread
+                container: match kani::any::<u8>() {
+                    0 => Container::CapTable(size),
+                    1 => Container::Thread,
+                    2 => Container::Endpoint,
+                    _ => Container::Notification,
                 },
                 position: kani::any(),
                 older: any_link(),
