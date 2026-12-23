@@ -225,3 +225,51 @@ In seL4, a capability for the very Endpoint that a message goes through arrives 
 In seL4 it only wakes the receiver. Setting a bit keeps one rule for all: something is waiting to be collected exactly if a bit is set.
 
 *Added in M4.*
+
+## 45. Limine 10 instead of 9
+
+The kernel must read the firmware's tables to find the interrupt controllers. Revision 5 of the bootloader's protocol maps them and says which memory belongs to the firmware. Limine 9 supports only revision 3. The version stays pinned to one commit.
+
+*Added in M5.*
+
+## 46. Permissions for devices are ranges
+
+One kind of capability covers any range of interrupts, and one any range of ports. seL4 has a capability that can create others, and those for a single interrupt or a range of ports. With ranges, `narrow` is the only new way to derive one, and holding all of them is nothing special.
+
+*Added in M5.*
+
+## 47. Connections of interrupts are slots of a table
+
+The kernel keeps a CapTable that no program can name, with one slot for each interrupt. So revoking the capability for the Notification ends the connection without any code of its own. The connection is a capability like others, so it also keeps the Notification alive. In seL4, too, a call ends it.
+
+*Added in M5.*
+
+## 48. The kernel knows how the old interrupts are wired
+
+It reads the firmware's table for the numbers 0 to 15, and takes PCI's rules for the others. In seL4, the program says for each interrupt how it is wired. That is more flexible, but every driver system would have to read the same table. If a device needs other settings, a later call can add them.
+
+*Added in M5.*
+
+## 49. Our own reader for the firmware's table
+
+The crate `acpi` can do much more than the one table that we need, and it would become part of what must be trusted. The reader is about as long as the one for ELF files, works without hardware and can be tested and proven in the same way.
+
+*Added in M5.*
+
+## 50. A program with all ports or all device memory is as powerful as the kernel
+
+It can make a device write to any RAM, or restart the computer. The kernel does not try to prevent single dangerous uses, because a list of them would never be complete. The first program must hand out narrow parts. An IOMMU could limit devices later.
+
+*Added in M5.*
+
+## 51. Interrupts and ports can have several holders
+
+In seL4, each interrupt and each port can be handed out only once. Here `copy` and `narrow` work as for other capabilities, so two programs can hold the same port. Whoever hands them out must take care. The kernel needs no list of what is taken.
+
+*Added in M5.*
+
+## 52. A line can interrupt twice for each `acknowledge`
+
+seL4 masks a line at the first interrupt, whatever its kind. The I/O APIC forgets changes that come while a line is masked, so a driver could wait for ever. We mask a line that reports changes only at the second interrupt. That loses nothing, and still limits how often a device can interrupt.
+
+*Added in M5.*
