@@ -1,0 +1,8 @@
+[book]
+title = "locOS"
+language = "en"
+src = "."
+
+[build]
+build-dir = "../target/site"
+create-missing = false

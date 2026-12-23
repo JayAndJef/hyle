@@ -2,35 +2,18 @@
 
 # locOS
 
-An attempt at a simple Rust operating system.
+A microkernel in Rust for 64-bit x86, in the style of seL4. It is at an early stage: see [Status](docs/status.md).
 
-## Build
+## Build and run
 
-Make sure that `make` is installed
+You need `rustup`, `git`, `xorriso` and `qemu-system-x86_64`.
 
 ```sh
-make
+cargo xtask qemu
 ```
 
-## Checklist
+`cargo xtask` lists the other commands. `cargo xtask docs` builds the documentation site, which needs `mdbook`.
 
-- IO
-  - [x] PS/2 Keyboard
-  - [x] Serial
-  - [x] Framebuffer console
-  - [x] PCIe
-  - [x] NVMe
-  - [ ] fs
-  - [ ] USB
-  - [ ] Network
-  - [ ] shell
-- Tasks
-  - [x] Round robin
-  - [x] Preemptive
-  - [x] Yielding
-  - [ ] Priority
-  - [ ] Multicore/smp
-  - [ ] Userspace
-- Misc
-  - [ ] DOOM
+## The previous kernel
 
+The original hand-written kernel is in `legacy/`, with its framebuffer console, keyboard, PCIe and NVMe code. Build it with `make -C legacy`.

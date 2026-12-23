@@ -1,0 +1,18 @@
+//! The kernel's logic: which objects exist, who may use them, and what each
+//! system call changes.
+//!
+//! This crate decides and the `kernel` crate carries it out. There is no
+//! assembly, hardware access, global state or heap here, so all of it runs and
+//! is tested on an ordinary computer.
+#![no_std]
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions
+    )
+)]
+
+pub mod addr;

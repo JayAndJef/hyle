@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+# Each job runs gates from xtask, so a failure here can be repeated locally with
+# the same command. rustup installs the compiler named in rust-toolchain.toml.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Miri and mdBook
+        run: |
+          rustup toolchain install nightly-2026-12-01 --profile minimal -c miri,rust-src
+          cargo install --locked mdbook@0.5.4
+      - run: cargo xtask check
+      - name: List what the checks take on trust
+        run: cargo xtask trust
+
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier@0.69.0
+          cargo kani setup
+      - run: cargo xtask gate kani
+
+  qemu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 xorriso
+      - run: cargo xtask gate qemu
+
+  legacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo xtask gate legacy

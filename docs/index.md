@@ -1,0 +1,36 @@
+# What locOS is
+
+locOS is an operating system kernel for 64-bit x86 computers, written in Rust. It is a **microkernel**: only the parts that need the CPU's full privileges run in the kernel. Memory management, drivers and file systems are ordinary programs, called servers.
+
+**Not done:** most of it. [Status](status.md) says what exists today.
+
+The design follows [seL4](https://sel4.systems), a microkernel whose behaviour has been formally proven. Two ideas shape everything:
+
+- **The kernel never allocates memory after boot.** A program that wants a kernel object, such as a thread, supplies the RAM for it. The kernel cannot run out of memory.
+- **A program can only use what it holds a capability for.** A capability is an entry in a table that only the kernel can write. It names one object and says what its holder may do with it.
+
+## Where things are
+
+| Folder | What it holds |
+|---|---|
+| `crates/kcore` | The kernel's logic. It touches no hardware, so its tests run on an ordinary computer |
+| `crates/abi` | Definitions shared by the kernel and programs, such as system call numbers |
+| `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
+| `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
+| `legacy` | The previous, monolithic kernel. It still builds and is kept for reference |
+
+The split matters for finding bugs. A mistake in `kcore` can be caught by a test in milliseconds. A mistake in `kernel` shows up only when the system boots, so that part stays small.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `cargo xtask check` | Runs the quick checks |
+| `cargo xtask ci` | Runs every check, including a boot in QEMU |
+| `cargo xtask qemu` | Boots the kernel in QEMU |
+| `cargo xtask docs` | Builds this site into `target/site` |
+| `cargo xtask trust` | Lists what the checks take on trust |
+
+## API reference
+
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html) and [`kernel`](api-kernel/kernel/index.html).

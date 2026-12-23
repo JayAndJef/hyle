@@ -1,0 +1,227 @@
+//! The quality gates and how they are run.
+
+use std::thread;
+use std::time::Instant;
+
+use crate::qemu::Firmware;
+use crate::run::{command, logged};
+use crate::{Result, docs, prose, qemu, trust};
+
+/// The nightly compiler used for Miri only. Everything else is stable Rust.
+const MIRI_TOOLCHAIN: &str = "+nightly-2026-12-01";
+
+/// Build jobs per gate. Several gates run at once, so each takes a few.
+const JOBS: &str = "3";
+
+/// When a gate runs. Gates of the same stage run at the same time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// In `cargo xtask check`.
+    Quick,
+    /// In `cargo xtask ci`, after the quick gates.
+    Slow,
+    /// In `cargo xtask ci`, last and alone, because a busy computer could make a
+    /// boot exceed its time limit.
+    Last,
+}
+
+/// A check that must pass before work is merged.
+struct Gate {
+    /// The name used on the command line and for log files.
+    name: &'static str,
+    /// When it runs.
+    stage: Stage,
+    /// Runs the check and returns a short summary.
+    run: fn() -> Result<String>,
+}
+
+/// Every gate.
+const GATES: [Gate; 12] = [
+    Gate {
+        name: "fmt",
+        stage: Stage::Quick,
+        run: || cargo("fmt", &["fmt", "--all", "--check"]),
+    },
+    Gate {
+        name: "prose",
+        stage: Stage::Quick,
+        run: prose::check,
+    },
+    Gate {
+        name: "trust",
+        stage: Stage::Quick,
+        run: trust::check,
+    },
+    Gate {
+        name: "clippy",
+        stage: Stage::Quick,
+        run: clippy,
+    },
+    Gate {
+        name: "clippy-kernel",
+        stage: Stage::Quick,
+        run: clippy_kernel,
+    },
+    Gate {
+        name: "test",
+        stage: Stage::Quick,
+        run: test,
+    },
+    Gate {
+        name: "miri",
+        stage: Stage::Quick,
+        run: miri,
+    },
+    Gate {
+        name: "arm",
+        stage: Stage::Quick,
+        run: arm,
+    },
+    Gate {
+        name: "docs",
+        stage: Stage::Quick,
+        run: docs::build,
+    },
+    Gate {
+        name: "kani",
+        stage: Stage::Slow,
+        run: kani,
+    },
+    Gate {
+        name: "qemu",
+        stage: Stage::Last,
+        run: || qemu::boot(1, Firmware::Bios),
+    },
+    Gate {
+        name: "legacy",
+        stage: Stage::Slow,
+        run: legacy,
+    },
+];
+
+/// Runs the quick gates, then the others if `everything` is set.
+///
+/// # Errors
+/// Fails if any gate fails. All of them run either way.
+pub fn run_all(everything: bool) -> Result {
+    let mut failed = run_stage(Stage::Quick);
+    if everything {
+        failed.extend(run_stage(Stage::Slow));
+        failed.extend(run_stage(Stage::Last));
+    }
+    if failed.is_empty() {
+        println!("all gates passed");
+        Ok(())
+    } else {
+        Err(format!("failed gates: {}", failed.join(", ")))
+    }
+}
+
+/// Runs the gates of one stage at the same time and returns the names of those
+/// that failed.
+fn run_stage(stage: Stage) -> Vec<&'static str> {
+    thread::scope(|scope| {
+        let running: Vec<_> = GATES
+            .iter()
+            .filter(|gate| gate.stage == stage)
+            .map(|gate| (gate.name, scope.spawn(|| report(gate))))
+            .collect();
+        running
+            .into_iter()
+            .filter_map(|(name, thread)| (!matches!(thread.join(), Ok(true))).then_some(name))
+            .collect()
+    })
+}
+
+/// Runs the gate called `name`.
+///
+/// # Errors
+/// Fails if the gate fails or does not exist.
+pub fn run_one(name: &str) -> Result {
+    let Some(gate) = GATES.iter().find(|gate| gate.name == name) else {
+        let names: Vec<_> = GATES.iter().map(|gate| gate.name).collect();
+        return Err(format!("no gate `{name}`; there are: {}", names.join(", ")));
+    };
+    if report(gate) {
+        Ok(())
+    } else {
+        Err(format!("failed gates: {name}"))
+    }
+}
+
+/// Runs one gate, prints its line and returns whether it passed.
+fn report(gate: &Gate) -> bool {
+    let start = Instant::now();
+    let result = (gate.run)();
+    let passed = result.is_ok();
+    let seconds = start.elapsed().as_secs_f32();
+    match result {
+        Ok(summary) => println!("ok    {:<13} {seconds:>5.1}s  {summary}", gate.name),
+        Err(reason) => println!("ERROR {:<13} {seconds:>5.1}s  {reason}", gate.name),
+    }
+    passed
+}
+
+/// Runs cargo with a limited number of build jobs.
+fn cargo(log: &str, args: &[&str]) -> Result<String> {
+    logged(log, command("cargo", args).env("CARGO_BUILD_JOBS", JOBS))?;
+    Ok(String::new())
+}
+
+fn clippy() -> Result<String> {
+    let args = [
+        "clippy",
+        "--workspace",
+        "--exclude",
+        "kernel",
+        "--all-targets",
+    ];
+    cargo("clippy", &[&args[..], &["--", "-D", "warnings"]].concat())
+}
+
+fn clippy_kernel() -> Result<String> {
+    let args = ["clippy", "-p", "kernel", "--target", "x86_64-unknown-none"];
+    cargo(
+        "clippy-kernel",
+        &[&args[..], &["--", "-D", "warnings"]].concat(),
+    )
+}
+
+fn test() -> Result<String> {
+    cargo("test", &["test", "--workspace", "--exclude", "kernel"])
+}
+
+/// Runs the core's tests in an interpreter that reports undefined behaviour,
+/// including pointers made from plain numbers.
+fn miri() -> Result<String> {
+    let mut miri = command(
+        "cargo",
+        &[MIRI_TOOLCHAIN, "miri", "test", "-p", "kcore", "-p", "abi"],
+    );
+    miri.env("MIRIFLAGS", "-Zmiri-strict-provenance")
+        .env("CARGO_BUILD_JOBS", JOBS);
+    logged("miri", &mut miri)?;
+    Ok(String::new())
+}
+
+/// Checks that the portable crates also compile for ARM.
+fn arm() -> Result<String> {
+    let target = "aarch64-unknown-none";
+    cargo(
+        "arm",
+        &["check", "-p", "abi", "-p", "kcore", "--target", target],
+    )
+}
+
+fn kani() -> Result<String> {
+    cargo("kani", &["kani", "-p", "kcore"])
+}
+
+/// Builds the old kernel without booting it, because it hangs at random.
+fn legacy() -> Result<String> {
+    let mut make = command("make", &["-C", "legacy", "kernel"]);
+    make.env_remove("RUSTUP_TOOLCHAIN")
+        .env("CARGO_BUILD_JOBS", JOBS);
+    logged("legacy", &mut make)?;
+    Ok("built, not booted".to_owned())
+}

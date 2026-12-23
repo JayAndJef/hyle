@@ -1,0 +1,161 @@
+//! Physical addresses and power-of-two sizes.
+//!
+//! These are separate types so that a physical address cannot be mistaken for a
+//! virtual one, a size, or a slot number. No arithmetic here can wrap around: an
+//! operation whose result does not fit returns `None`.
+
+/// The size of a block of RAM, stored as the power of two it equals.
+///
+/// Kernel objects always have such a size and start at a multiple of it.
+/// Storing the exponent means an invalid size cannot be written down.
+///
+/// # Examples
+/// ```
+/// use kcore::addr::SizeBits;
+///
+/// let page = SizeBits::new(12).unwrap();
+/// assert_eq!(page.bytes(), 4096);
+/// assert!(SizeBits::new(48).is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SizeBits(u8);
+
+impl SizeBits {
+    /// The largest size, 2^47 bytes (128 TiB). It keeps every size far away from
+    /// the limit of a 64-bit number.
+    pub const MAX: Self = Self(47);
+
+    /// Makes the size 2^`bits` bytes, or `None` if it is larger than
+    /// [`SizeBits::MAX`].
+    #[must_use]
+    pub const fn new(bits: u8) -> Option<Self> {
+        if bits <= Self::MAX.0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the exponent: 12 for a 4,096-byte page.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns the size in bytes.
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        1 << self.0
+    }
+
+    /// Returns the bits of an address that are zero when it is a multiple of
+    /// this size.
+    const fn low_mask(self) -> u64 {
+        // `bytes` is at least 1, so this never saturates.
+        self.bytes().saturating_sub(1)
+    }
+}
+
+/// The address of a byte of RAM or device memory, as the hardware numbers it.
+///
+/// Programs never see these. They name objects by slot number instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysAddr(u64);
+
+impl PhysAddr {
+    /// Wraps a raw physical address.
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw address.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the address `bytes` further on, or `None` if it does not fit in
+    /// 64 bits.
+    #[must_use]
+    pub const fn checked_add(self, bytes: u64) -> Option<Self> {
+        match self.0.checked_add(bytes) {
+            Some(raw) => Some(Self(raw)),
+            None => None,
+        }
+    }
+
+    /// Reports whether the address is a multiple of `size`.
+    #[must_use]
+    pub const fn is_aligned(self, size: SizeBits) -> bool {
+        self.0 & size.low_mask() == 0
+    }
+
+    /// Returns the first multiple of `size` at or after this address, or `None`
+    /// if it does not fit in 64 bits.
+    ///
+    /// # Examples
+    /// ```
+    /// use kcore::addr::{PhysAddr, SizeBits};
+    ///
+    /// let page = SizeBits::new(12).unwrap();
+    /// let aligned = PhysAddr::new(0x4a_2010).align_up(page);
+    /// assert_eq!(aligned, Some(PhysAddr::new(0x4a_3000)));
+    /// ```
+    #[must_use]
+    pub const fn align_up(self, size: SizeBits) -> Option<Self> {
+        match self.0.checked_add(size.low_mask()) {
+            Some(raw) => Some(Self(raw & !size.low_mask())),
+            None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_up_keeps_an_aligned_address() {
+        let page = SizeBits::new(12).unwrap();
+        let addr = PhysAddr::new(0x3000);
+        assert_eq!(addr.align_up(page), Some(addr));
+    }
+
+    #[test]
+    fn align_up_reports_overflow() {
+        let page = SizeBits::new(12).unwrap();
+        assert_eq!(PhysAddr::new(u64::MAX).align_up(page), None);
+    }
+
+    #[test]
+    fn sizes_stop_at_the_maximum() {
+        assert_eq!(SizeBits::new(47), Some(SizeBits::MAX));
+        assert_eq!(SizeBits::new(48), None);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every address and size, `align_up` returns an aligned address less
+    /// than one block further on, and fails only when none fits.
+    #[kani::proof]
+    fn align_up_is_the_next_multiple() {
+        let addr = PhysAddr::new(kani::any());
+        // TRUST: `SizeBits::new` refuses every other value.
+        let bits: u8 = kani::any_where(|bits| *bits <= SizeBits::MAX.bits());
+        let Some(size) = SizeBits::new(bits) else {
+            return;
+        };
+        match addr.align_up(size) {
+            Some(up) => {
+                assert!(up.is_aligned(size));
+                assert!(up >= addr);
+                assert!(up.raw() - addr.raw() < size.bytes());
+            }
+            None => assert!(addr.raw() > u64::MAX - size.bytes() + 1),
+        }
+    }
+}
