@@ -171,8 +171,11 @@ fn there_is_room_for_128_gaps() {
         assert_eq!(memory.keep((2 * page + 1) * PAGE, 1), Ok(()));
         expected.insert(0, (2 * page * PAGE, 12));
     }
-    let gaps = pieces(&memory, usize::MAX);
-    assert_eq!(gaps[..127], expected);
+    // Under Miri, looking for every piece would take half a minute.
+    if !cfg!(miri) {
+        let gaps = pieces(&memory, usize::MAX);
+        assert_eq!(gaps[..127], expected);
+    }
     // One more. Taking something away without a new gap still works.
     let mut full = without(1024 * PAGE, &[]);
     for page in 0..127 {
