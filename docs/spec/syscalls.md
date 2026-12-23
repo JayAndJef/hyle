@@ -35,7 +35,7 @@ So `0:5` is the caller's slot 5, and `8:5` is slot 5 of the table that the calle
 | `CannotCopy` | This kind of capability cannot be copied |
 | `InvalidBadge` | A badge was given for a capability that has one, or that cannot have one |
 
-If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The one exception is `revoke`, which can stop with part of its work done.
+If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. There are two exceptions. `revoke` can stop with part of its work done, and `retype` can empty dying containers before it fails.
 
 ## retype
 
@@ -62,6 +62,8 @@ The objects are placed one after another at multiples of their size. Where they 
 | Some, and the objects do not fit in the free part | The kernel empties dying children, from the first child on, until it meets a live one. If none is left, it continues as in the first row. Otherwise check 5 fails |
 
 If the objects are too large for the whole Untyped, check 5 fails at once. A call that fails later may have emptied some dying children. The kernel would have done that anyway.
+
+One of those dying children can hold the capability in `source` itself. Once it is gone, the call fails with `EmptySlot`, like a `revoke` from inside.
 
 The new capabilities are children of the Untyped, after its existing children.
 
