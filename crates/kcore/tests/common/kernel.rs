@@ -1052,7 +1052,7 @@ impl Pretend {
     }
 
     /// Repeats an operation of M4 wrongly, if this stand-in has a bug there. The
-    /// model has just done it right, and `before` is the state from before.
+    /// model has done it right, and `before` is the state from before.
     fn spoil_messages(&mut self, before: &Model) {
         let Manner::Buggy(bug) = self.manner else {
             return;
