@@ -124,6 +124,14 @@ fn an_unmapped_table_can_be_emptied() {
 /// Entries all over a table, the first and the last included.
 #[test]
 fn a_full_table_is_emptied_completely() {
+    for delete in [false, true] {
+        empty_full_table(delete);
+    }
+}
+
+/// Fills many entries of a PageTable, also the first and the last one, and then
+/// deletes or unmaps it.
+fn empty_full_table(delete: bool) {
     check_spaces(|os| {
         whole_map(os);
         assert_eq!(os.unmap(13), Ok(()));
@@ -150,6 +158,12 @@ fn a_full_table_is_emptied_completely() {
             taken += 1;
         }
         assert!(taken >= 5 || !cfg!(miri));
+        if delete {
+            // Every step compares all capabilities with the model, so this also
+            // checks that none of the Pages is mapped any more.
+            assert_eq!(os.delete(own(12)), Ok(()));
+            return;
+        }
         assert_eq!(os.unmap(12), Ok(()));
         for index in 0..512 {
             assert_eq!(os.entry(table, index), None);

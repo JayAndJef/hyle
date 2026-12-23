@@ -337,6 +337,13 @@ impl Scheduler {
         }
     }
 
+    /// Forgets which Thread is the last one in a queue, to test that somebody
+    /// notices.
+    #[cfg(test)]
+    pub(crate) fn forget_last(&mut self, priority: Priority) {
+        self.queues.ends[priority.index()].last = None;
+    }
+
     /// Returns the Thread that is Running.
     pub(crate) const fn current(&self) -> Option<PhysAddr> {
         self.current

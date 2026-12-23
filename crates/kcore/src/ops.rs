@@ -427,6 +427,12 @@ impl Core {
         &self.watched.threads
     }
 
+    /// Returns the queues for tests that break a rule on purpose.
+    #[cfg(test)]
+    pub(crate) const fn threads_mut(&mut self) -> &mut Scheduler {
+        &mut self.watched.threads
+    }
+
     /// Returns the RAM for tests that break a rule on purpose.
     #[cfg(test)]
     pub(crate) const fn mem_mut(&mut self) -> &mut Window {

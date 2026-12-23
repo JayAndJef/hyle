@@ -17,6 +17,7 @@ pub fn run() {
     unfair_yielding();
     faults();
     ending();
+    background_work();
     long_call_is_interrupted();
 }
 
@@ -327,6 +328,32 @@ fn ending() {
     assert_eq!(kernel::start(MAIN), Ok(()), "it runs already");
 }
 
+/// A Thread whose last capability is in a dying CapTable ends some time later,
+/// although nobody revokes anything and no Thread uses up its turn.
+fn background_work() {
+    let mut kit = Kit::new();
+    COUNTERS[0].store(0, Ordering::Relaxed);
+    let table = kit.object(object::CAP_TABLE, 12);
+    let thread = kit.thread(HIGHEST, count_turns, 0);
+    assert_eq!(kernel::start(thread), Ok(()));
+    let inside = SlotName::new(table.index() as u32, 5);
+    assert_eq!(kernel::move_cap(thread, inside), Ok(()));
+    assert_eq!(kernel::delete(table), Ok(()));
+    // The other Thread runs once for each round, unless it has ended.
+    const MOST_ROUNDS: u64 = 10_000_000;
+    let mut last = COUNTERS[0].load(Ordering::Relaxed);
+    for _ in 0..MOST_ROUNDS {
+        kernel::yield_now();
+        let now = COUNTERS[0].load(Ordering::Relaxed);
+        if now == last {
+            kit.finish();
+            return;
+        }
+        last = now;
+    }
+    panic!("the kernel never emptied the table");
+}
+
 /// Counts how often it gets a turn, in the first counter, and gives up each one.
 extern "C" fn count_turns(_: u64) -> ! {
     loop {
@@ -349,8 +376,9 @@ fn long_call_is_interrupted() {
     assert_eq!(result, Ok(()));
     let turns = COUNTERS[0].load(Ordering::Relaxed);
     say!("ktest: another Thread had {turns} turns during a long call");
-    // If the call was not interrupted, there is one turn at its end.
-    assert!(turns > 1, "a long call kept others from running");
+    // If the call was not interrupted, there is one turn at its end, and maybe one
+    // before it.
+    assert!(turns > 5, "a long call kept others from running");
     assert_eq!(kernel::revoke(untyped), Ok(()));
     kit.finish();
 }

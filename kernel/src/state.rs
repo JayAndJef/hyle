@@ -32,6 +32,10 @@ struct State {
     loaded: PhysAddr,
     /// A top page table without any program.
     kernel_table: PhysAddr,
+    /// The length of a turn, in units of the timer.
+    turn: u64,
+    /// The time that programs have used since the last [`Core::sweep`].
+    since_sweep: u64,
 }
 
 /// The state. Empty until the end of boot.
@@ -50,6 +54,8 @@ pub fn start(booted: Booted) -> Registers {
         // Loading the first address space again does no harm.
         loaded: booted.kernel_table,
         kernel_table: booted.kernel_table,
+        turn: booted.turn,
+        since_sweep: 0,
     });
     state.choose()
 }
@@ -82,21 +88,17 @@ pub extern "C" fn enter(registers: &mut Registers) {
     };
     state.core.save_registers(&registers.to_words());
     state.handle(registers);
-    state.core.charge(apic::elapsed());
+    state.pass_time(apic::elapsed());
     *registers = state.choose();
 }
 
 impl State {
     /// Does what a program or a device asked for by entering the kernel.
     fn handle(&mut self, registers: &Registers) {
-        let mut budget = Budget::new(STEPS);
         match registers.cause {
-            SYSCALL => calls::handle(&mut self.core, &mut budget),
-            apic::TIMER => {
-                apic::acknowledge();
-                // What is left is emptied on later occasions.
-                let (Progress::Done | Progress::Unfinished) = self.core.sweep(&mut budget);
-            }
+            SYSCALL => calls::handle(&mut self.core, &mut Budget::new(STEPS)),
+            // The time that has passed is handled after every entry.
+            apic::TIMER => apic::acknowledge(),
             // This one must not be acknowledged.
             apic::SPURIOUS => {}
             cause if cause < FAULT_COUNT as u64 => {
@@ -111,6 +113,21 @@ impl State {
                     report!("locOS: unexpected interrupt {cause}");
                 }
             }
+        }
+    }
+
+    /// Charges the current Thread for the time since the last entry. Once per turn,
+    /// empties some slots of dying containers.
+    ///
+    /// This must not wait for the timer: it never fires if every Thread gives up
+    /// its turn early.
+    fn pass_time(&mut self, used: u64) {
+        self.core.charge(used);
+        self.since_sweep += used;
+        if self.since_sweep >= self.turn {
+            self.since_sweep = 0;
+            // What is left is emptied on later occasions.
+            let (Progress::Done | Progress::Unfinished) = self.core.sweep(&mut Budget::new(STEPS));
         }
     }
 
@@ -150,9 +167,10 @@ impl State {
     /// Makes the CPU use the page tables of the current Thread, and forget old
     /// translations if there are any.
     fn load_address_space(&mut self) {
-        // This must be asked even if another table is loaded anyway.
-        let is_stale = self.core.take_flush();
         let table = self.core.top_table().unwrap_or(self.kernel_table);
+        // This must be asked even if another table is loaded anyway. After it,
+        // nothing may use the core before the CPU has forgotten.
+        let is_stale = self.core.take_flush();
         if is_stale || table != self.loaded {
             // SAFETY: every address space has the same kernel half as the one
             // that is loaded.

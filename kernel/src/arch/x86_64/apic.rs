@@ -7,6 +7,7 @@ use core::arch::x86_64::_rdtsc;
 
 use super::cpu::{self, Msr, read_msr};
 use super::port;
+use super::serial::report;
 use crate::cell::KernelCell;
 
 /// The number of the timer's interrupt.
@@ -18,11 +19,13 @@ pub const SPURIOUS: u64 = 255;
 /// How many turns fit into a second: one takes 10 ms.
 const TURNS_PER_SECOND: u64 = 100;
 
-/// The timer counts once in this many ticks of its clock.
-const DIVIDER: u64 = 16;
+/// The setting that lets the timer count with every tick of its clock. A turn
+/// still fits into its 32 bits.
+const DIVIDE_BY_1: u64 = 0b1011;
 
-/// The setting for [`DIVIDER`].
-const DIVIDE_BY_16: u64 = 0b0011;
+/// Interrupts with numbers below 32 have to wait, for ever. Those numbers belong
+/// to faults, but the firmware can have left such an interrupt behind.
+const PRIORITY_ABOVE_FAULTS: u64 = 0x10;
 
 /// Turns off one source of interrupts.
 const MASKED: u64 = 1 << 16;
@@ -58,17 +61,18 @@ pub fn start() -> Result<u64, &'static str> {
     unsafe { write(Msr::ApicBase, base | 1 << 11 | 1 << 10) };
     // SAFETY: bit 8 is the software switch. The interrupt has a handler.
     unsafe { write(Msr::ApicSpurious, 1 << 8 | SPURIOUS) };
-    // SAFETY: 0 lets every interrupt through. All of them have handlers.
-    unsafe { write(Msr::ApicTaskPriority, 0) };
+    // SAFETY: the interrupts that this lets through have handlers.
+    unsafe { write(Msr::ApicTaskPriority, PRIORITY_ABOVE_FAULTS) };
     mask_all();
     finish_old_interrupts();
     // SAFETY: a valid setting. The timer is masked.
-    unsafe { write(Msr::TimerDivide, DIVIDE_BY_16) };
+    unsafe { write(Msr::TimerDivide, DIVIDE_BY_1) };
 
-    let per_second = match cpu::timer_clock() {
-        Some(clock) => clock / DIVIDER,
-        None => measure()?,
+    let (per_second, source) = match cpu::timer_clock() {
+        Some(clock) => (clock, "says the CPU"),
+        None => (measure()?, "measured"),
     };
+    report!("locOS: the timer counts {per_second} times per second, {source}");
     let turn = per_second / TURNS_PER_SECOND;
     if turn == 0 || turn > u64::from(u32::MAX) {
         return Err("the timer has an impossible speed");
@@ -82,7 +86,8 @@ pub fn start() -> Result<u64, &'static str> {
 fn mask_all() {
     // SAFETY: masking is always allowed. All controllers have these four.
     let mask = |msr| unsafe { write(msr, MASKED) };
-    for msr in [Msr::LvtTimer, Msr::LvtPin0, Msr::LvtPin1, Msr::LvtError] {
+    // The one for errors comes first, because changing the others can cause one.
+    for msr in [Msr::LvtError, Msr::LvtTimer, Msr::LvtPin0, Msr::LvtPin1] {
         mask(msr);
     }
     // The others exist only if the number of the last source is high enough.
@@ -114,13 +119,28 @@ fn finish_old_interrupts() {
 /// # Errors
 /// If the PIT does not run. Some computers have it turned off.
 fn measure() -> Result<u64, &'static str> {
+    // Something outside the kernel can hold up the CPU during a measurement,
+    // which makes the result too large. So the smallest one is the best.
+    let mut best = measure_once()?;
+    for _ in 0..2 {
+        best = best.min(measure_once()?);
+    }
+    Ok(best)
+}
+
+/// Does one measurement, which takes 10 ms.
+///
+/// # Errors
+/// As [`measure`].
+fn measure_once() -> Result<u64, &'static str> {
     /// How often the PIT counts in a second.
     const PIT_CLOCK: u64 = 1_193_182;
     /// How far it counts here: 10 ms.
     const COUNT: u16 = 11_932;
-    /// The port that starts its third channel, in bit 0, and shows in bit 5 that
-    /// it has reached 0. Bit 1 is the speaker.
+    /// The port that starts its third channel, in bit 0. Bit 1 is the speaker.
     const GATE: u16 = 0x61;
+    /// The bit of the same port that shows that the channel has reached 0.
+    const FINISHED: u8 = 1 << 5;
     /// The port for the count of the third channel.
     const CHANNEL: u16 = 0x42;
     /// The port for its mode.
@@ -129,7 +149,8 @@ fn measure() -> Result<u64, &'static str> {
     const LIMIT: u64 = 15_000_000_000;
 
     // SAFETY: reading this port has no side effect.
-    let stopped = unsafe { port::read_u8(GATE) } & !0b11;
+    let read_gate = || unsafe { port::read_u8(GATE) };
+    let stopped = read_gate() & 0b1100;
     let [low, high] = COUNT.to_le_bytes();
     for (port, value) in [
         (GATE, stopped),
@@ -144,10 +165,12 @@ fn measure() -> Result<u64, &'static str> {
         unsafe { port::write_u8(port, value) };
     }
     set_timer(u64::from(u32::MAX));
+    if read_gate() & FINISHED != 0 {
+        return Err("the old PC timer is missing, so the new one cannot be measured");
+    }
     // SAFETY: every CPU with 64-bit mode has this counter.
     let start = unsafe { _rdtsc() };
-    // SAFETY: as for the first read.
-    while unsafe { port::read_u8(GATE) } & 1 << 5 == 0 {
+    while read_gate() & FINISHED == 0 {
         // SAFETY: as above.
         let now = unsafe { _rdtsc() };
         if now.wrapping_sub(start) > LIMIT {

@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M2 are finished, and M3 is nearly so.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. A fault stops only the Thread that caused it. What is left of M3 is a review and repeated boots.
+**M0 to M3 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. A fault stops only the Thread that caused it. Next is M4.
 
 | Milestone | Adds |
 |---|---|
@@ -34,6 +34,7 @@
 
 - The CI workflow has never run, because the branch has not been pushed.
 - The kernel runs in QEMU: the serial port needs no setup there, and the exit device is present.
+- The processor says how fast its timer runs, or the old PC timer works. Otherwise the kernel does not start. Only the second way has been tried.
 - The bootloader has turned off all device interrupts in the I/O APIC.
 - Nothing protects against Meltdown, Spectre and similar flaws of processors.
 

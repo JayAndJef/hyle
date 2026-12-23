@@ -13,11 +13,11 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 1. The assembly code saves the program's registers on the kernel stack.
 2. The kernel copies them into the current Thread: `save_registers`.
 3. It handles the cause, as the table below says.
-4. It tells `kcore` how much time has passed since the program ran last: `charge`.
+4. It tells `kcore` how much time has passed since the program ran last: `charge`. Whenever a whole turn of 10 ms has passed since the last time, it also calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
 5. It asks who runs now: `schedule`. Without an answer, it reports that no Thread is left and stops.
 6. If the saved instruction address is not one that programs can have, it treats that as a fault of the Thread and goes back to step 5. `iretq` would fault in the kernel otherwise.
-7. It always calls `take_flush`. If the answer is yes, or if the Thread has another address space than the loaded one, it loads the Thread's.
-8. It sets the timer to the rest of the Thread's turn, unless the same Thread continues.
+7. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
+8. It sets the timer to the rest of the Thread's turn, unless it already shows that.
 9. It clears `ds`, `es`, `fs` and `gs`, copies the Thread's registers to the stack, and returns to the program.
 
 | Cause | From a program | From the kernel |
@@ -25,7 +25,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 | System call | `calls::handle` | Cannot happen |
 | Non-maskable interrupt, double fault, machine check | Report and stop the computer | The same |
 | Any other fault, also a debug exception | Report in debug builds, then `stop_current` | Report and stop the computer |
-| Timer | Acknowledge, then `sweep` for one budget of steps | Cannot happen: interrupts are off |
+| Timer | Acknowledge | Cannot happen: interrupts are off. If it does, report and stop the computer |
 | Spurious interrupt of the controller | Nothing. It must not be acknowledged | The same |
 | Any other interrupt | Acknowledge, and report in debug builds | The same |
 
@@ -228,15 +228,15 @@ The kernel uses the timer in the processor's own interrupt controller (APIC), th
 
 The kernel remembers what the timer showed when it last looked. Step 4 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
 
-**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
+**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the smallest result. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
 
 **Turning the controller on**, in this order, because the processor refuses or ignores other orders:
 
 1. Stop with an error if the processor has no x2APIC.
 2. In `IA32_APIC_BASE`, set the bit that enables the APIC, and only then the one for x2APIC. Keep all other bits.
 3. Set the bit that enables it in software, together with the number of the spurious interrupt, 255.
-4. Set the task priority to 0. Otherwise the timer may never get through.
-5. Mask all local interrupt sources.
+4. Set the task priority to `0x10`. That lets the timer through, but no interrupt with a number below 32, which would look like a fault.
+5. Mask all local interrupt sources, the one for errors first.
 6. Acknowledge interrupts that the firmware left unfinished, because they block others.
 7. Set up the timer.
 

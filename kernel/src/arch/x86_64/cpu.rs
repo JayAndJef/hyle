@@ -118,8 +118,14 @@ pub struct Features {
 /// Returns how often per second the clock behind the timer ticks, if the CPU says.
 pub fn timer_clock() -> Option<u64> {
     let known = __cpuid(0).eax >= 0x15;
-    let clock = if known { __cpuid(0x15).ecx } else { 0 };
-    (clock != 0).then_some(u64::from(clock))
+    if !known {
+        return None;
+    }
+    let leaf = __cpuid(0x15);
+    // The timer runs at this clock only if the CPU also says how it relates to
+    // the one of its cycle counter.
+    let is_complete = leaf.eax != 0 && leaf.ebx != 0 && leaf.ecx != 0;
+    is_complete.then_some(u64::from(leaf.ecx))
 }
 
 /// Clears the segment registers that a program can change and no Thread saves.

@@ -91,7 +91,8 @@ impl Window {
     ///    are its first 4,096 bytes, at any time, also while a function of the
     ///    window runs. It may read them, and set the bits that
     ///    [`TableFormat::set_by_processor`](crate::machine::TableFormat::set_by_processor)
-    ///    names in an entry that is not empty. Every such access must be atomic.
+    ///    names. It can do so shortly after the entry was cleared, too. Every such
+    ///    access must be atomic.
     ///    This also holds for a table that is finished, but only until
     ///    [`Core::take_flush`](crate::ops::Core::take_flush) has returned `true`:
     ///    the processor must have forgotten the table before the next call.

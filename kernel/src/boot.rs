@@ -120,6 +120,8 @@ pub struct Booted {
     pub core: Core,
     /// A top page table without any program.
     pub kernel_table: PhysAddr,
+    /// The length of a turn, in units of the timer.
+    pub turn: u64,
 }
 
 /// Builds everything the first program needs, and turns the timer on. Interrupts
@@ -194,6 +196,7 @@ pub fn prepare() -> Result<Booted, Failure> {
     Ok(Booted {
         core: build_core(&taken, &mut ram, blocks, machine)?,
         kernel_table: taken.kernel_table,
+        turn: machine.turn,
     })
 }
 

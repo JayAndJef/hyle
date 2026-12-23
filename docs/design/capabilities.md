@@ -58,7 +58,7 @@ after:   U: A, D, C        D is the header at 0x4000, of kind Dying
 
 A header is 64 bytes, the same as a slot, so it needs no extra RAM. Since the header has the address of its object, the children of U stay in address order. While D is there, U has a child and cannot be reset.
 
-**The list of dying containers** lets the kernel find them on a timer tick. The header holds the list's links in two fields of its own. Its child links stay empty, because a dying container has no children. Mixing the two kinds of link would break the test for a last child. New entries go to the end.
+**The list of dying containers** lets the kernel find them again later. The header holds the list's links in two fields of its own. Its child links stay empty, because a dying container has no children. Mixing the two kinds of link would break the test for a last child. New entries go to the end.
 
 **Emptying** a dying container deletes the capability in its next slot, as `delete` does. The header remembers which slot is next. The step that empties the last slot also takes the header out of the tree and the list, and the container is finished. Deleting a capability can change the links of the very header being worked on, so the kernel stores the new position first and never writes the whole header back.
 
@@ -210,8 +210,8 @@ impl Core {
     pub fn move_cap(&mut self, source: SlotAddr, target: SlotAddr) -> Result<(), Error>;
     pub fn delete(&mut self, slot: SlotAddr);
     pub fn revoke(&mut self, slot: SlotAddr, budget: &mut Budget) -> Result<Progress, Error>;
-    /// Empties dying containers, oldest first. The kernel calls this on timer
-    /// ticks and when no thread wants to run. `Done` means none is left.
+    /// Empties dying containers, oldest first. The kernel calls this once per
+    /// turn. `Done` means none is left.
     pub fn sweep(&mut self, budget: &mut Budget) -> Progress;
 }
 
