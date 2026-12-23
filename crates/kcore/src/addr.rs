@@ -42,6 +42,9 @@ impl SizeBits {
     /// times 64 bytes.
     pub const CONNECTIONS: Self = Self(14);
 
+    /// The registers of an I/O APIC start at a multiple of this: 1 KiB.
+    pub(crate) const CONTROLLER: Self = Self(10);
+
     /// The size of one entry of a PageTable: 8 bytes.
     pub(crate) const ENTRY: Self = Self(3);
 

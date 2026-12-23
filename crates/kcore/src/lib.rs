@@ -16,6 +16,7 @@
     )
 )]
 
+pub mod acpi;
 pub mod addr;
 pub mod boot;
 mod bytes;
