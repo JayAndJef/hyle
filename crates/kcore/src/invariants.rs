@@ -2,12 +2,29 @@
 //!
 //! `docs/design/capabilities.md` explains the method, and lists what these
 //! checks cannot see. They follow links that may be wrong, so every loop has a
-//! limit and every address is checked before it is used.
+//! limit and every address is checked before it is used. The checks of Threads
+//! and tables run last, and rely on the tree that the first ones have checked.
+//!
+//! Rule 5 has no check of its own, because it follows from others.
+//!
+//! **What the checks of tables cannot see:**
+//!
+//! - A table that boot made has no capability. The checks find it only by going
+//!   down from a live AddressSpace. Once the AddressSpace of the first program is
+//!   finished, they see its lower tables only through the capabilities that are
+//!   still mapped there.
+//! - An entry made at boot does not say whether it leads to a Page. Above level 1
+//!   it must have the format of one that leads to a PageTable.
+//! - A PageTable without a way to it from an AddressSpace has no level. The checks
+//!   only see that it does not hold both Pages and PageTables.
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Rights};
+use crate::machine::target;
 use crate::ops::Core;
-use crate::slot::SlotAddr;
+use crate::paging::{self, ENTRIES, LINKS, Level, MADE_AT_BOOT, PROGRAM_ENTRIES, Walk};
+use crate::slot::{SlotAddr, encode_address, encode_link};
+use crate::thread::{self, Priority};
 
 /// A rule that does not hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +53,10 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
         .saturating_add(contents.dying)
         .saturating_add(1);
     ensure(visited == expected, 9, core.root())?;
-    check_dying_list(core, contents.dying)
+    check_dying_list(core, contents.dying)?;
+    let ready = check_threads(core)?;
+    check_queues(core, ready)?;
+    check_tables(core)
 }
 
 /// Fails with `rule` at `slot` if `holds` is false.
@@ -87,7 +107,9 @@ const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
         Cap::Endpoint { object, .. } | Cap::Notification { object, .. } | Cap::Reply { object } => {
             (object, SizeBits::SMALL_OBJECT, None)
         }
-        Cap::PageTable { object } => (object, SizeBits::PAGE, None),
+        Cap::PageTable { object, .. } | Cap::AddressSpace { object } => {
+            (object, SizeBits::TABLE, None)
+        }
         Cap::Page { object, device, .. } => (object, SizeBits::PAGE, Some(device)),
     };
     Some(Extent {
@@ -113,9 +135,9 @@ const fn slot_count(container: Container) -> u64 {
     }
 }
 
-/// Reports whether two capabilities name the same object: equal kind and
-/// address. An Untyped never names the same object as another capability, and a
-/// dying header names none.
+/// Reports whether two capabilities may name the same object: equal kind and
+/// address. An Untyped or a PageTable has only one capability, and a dying header
+/// names none.
 fn same_object(a: Cap, b: Cap) -> bool {
     match (a, b) {
         (Cap::CapTable { object: a, .. }, Cap::CapTable { object: b, .. })
@@ -123,7 +145,7 @@ fn same_object(a: Cap, b: Cap) -> bool {
         | (Cap::Endpoint { object: a, .. }, Cap::Endpoint { object: b, .. })
         | (Cap::Notification { object: a, .. }, Cap::Notification { object: b, .. })
         | (Cap::Reply { object: a }, Cap::Reply { object: b })
-        | (Cap::PageTable { object: a }, Cap::PageTable { object: b })
+        | (Cap::AddressSpace { object: a }, Cap::AddressSpace { object: b })
         | (Cap::Page { object: a, .. }, Cap::Page { object: b, .. }) => a == b,
         _ => false,
     }
@@ -404,6 +426,12 @@ fn check_neighbours(core: &Core, previous: SlotAddr, slot: SlotAddr) -> Result<(
         return ensure(false, 9, slot);
     };
     ensure(before.start <= after.start, 11, slot)?;
+    let are_tables = matches!(
+        (before_cap, after_cap),
+        (Cap::PageTable { .. }, Cap::PageTable { .. })
+    );
+    // One table with two capabilities, not two objects in one place.
+    ensure(!are_tables || before.start != after.start, 11, slot)?;
     ensure(before.end() <= after.start, 1, slot)
 }
 
@@ -541,6 +569,385 @@ fn check_dying_list(core: &Core, expected: u64) -> Result<(), Violation> {
     ensure(found == expected, 14, core.root())
 }
 
+/// Checks every Thread by itself (rule 16), and returns how many are Ready.
+fn check_threads(core: &Core) -> Result<u64, Violation> {
+    let mut ready: u64 = 0;
+    let mut running: u64 = 0;
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let cap = core.cap(at.slot);
+        let state = match cap {
+            Cap::Thread { object } if is_first_for_object(core, at, cap) => {
+                check_thread(core, object)?
+            }
+            Cap::Dying {
+                container: Container::Thread,
+                ..
+            } => {
+                let state = check_thread(core, at.slot.address())?;
+                ensure(state == 0, 16, at.slot)?;
+                state
+            }
+            _ => 0,
+        };
+        ready = ready.saturating_add(u64::from(state == 1));
+        running = running.saturating_add(u64::from(state == 2));
+        place = next_position(core, at)?;
+    }
+    // Each Running Thread is the current one. So if none is, the kernel
+    // remembers a Thread that does not run or does not exist.
+    let expected = u64::from(core.current().is_some());
+    ensure(running == expected, 16, core.root())?;
+    Ok(ready)
+}
+
+/// Checks the fields of one live or dying Thread, and returns its state as it is
+/// stored.
+fn check_thread(core: &Core, thread: PhysAddr) -> Result<u64, Violation> {
+    let header = SlotAddr::in_container(thread, 0);
+    let place = thread::load_raw_place(core.mem(), thread);
+    ensure(place.state <= 2, 16, header)?;
+    ensure(place.priority <= Priority::HIGHEST.get(), 16, header)?;
+    let is_linked = place.next != 0 || place.previous != 0;
+    ensure(place.state == 1 || !is_linked, 16, header)?;
+    let is_current = core.current() == Some(thread);
+    ensure((place.state == 2) == is_current, 16, header)?;
+    Ok(place.state)
+}
+
+/// Checks that the queues hold the `expected` Ready Threads, each once and in the
+/// queue of its priority (rule 16).
+fn check_queues(core: &Core, expected: u64) -> Result<(), Violation> {
+    let mut found: u64 = 0;
+    let mut raw = 0;
+    while let Ok(priority) = Priority::new(raw) {
+        found = check_queue(core, priority, found, expected)?;
+        raw = raw.saturating_add(1);
+    }
+    ensure(found == expected, 16, core.root())
+}
+
+/// Checks the queue of one priority. `found` Threads were in the queues before,
+/// and the result includes those of this one.
+fn check_queue(
+    core: &Core,
+    priority: Priority,
+    mut found: u64,
+    expected: u64,
+) -> Result<u64, Violation> {
+    let queues = core.threads().queues();
+    let queue = queues.queue(priority);
+    let is_marked = queues.is_marked(priority);
+    ensure(is_marked == queue.first.is_some(), 16, core.root())?;
+    let mut previous: Option<PhysAddr> = None;
+    let mut entry = queue.first;
+    while let Some(thread) = entry {
+        let header = SlotAddr::in_container(thread, 0);
+        // The queue starts at a Thread without a previous one, and every link is
+        // checked in both directions, so no Thread can appear twice.
+        ensure(found < expected, 16, header)?;
+        found = found.saturating_add(1);
+        let cap = covering(core, thread.raw());
+        ensure(cap == Some(Cap::Thread { object: thread }), 16, header)?;
+        let place = thread::load_raw_place(core.mem(), thread);
+        ensure(place.state == 1, 16, header)?;
+        ensure(place.priority == priority.get(), 16, header)?;
+        ensure(place.previous == encode_address(previous), 16, header)?;
+        previous = Some(thread);
+        entry = linked(place.next);
+    }
+    ensure(queue.last == previous, 16, core.root())?;
+    Ok(found)
+}
+
+/// Returns the address in a link as it is stored, whether or not anything can be
+/// there.
+fn linked(stored: u64) -> Option<PhysAddr> {
+    Some(PhysAddr::new(stored.checked_sub(1)?))
+}
+
+/// Returns the capability for the smallest object that contains an address, or
+/// the header if the object is dying. `None` if no object in the tree does.
+///
+/// In a tree that has passed [`check_tree`], each step leads to a later slot of
+/// the walk through that tree, so the loop ends.
+fn covering(core: &Core, address: u64) -> Option<Cap> {
+    let mut found = None;
+    let mut next = core.first_child(core.root());
+    while let Some(slot) = next {
+        let cap = core.cap(slot);
+        let is_inside = match extent(cap, slot) {
+            Some(object) => object.start <= address && address < object.end(),
+            None => false,
+        };
+        if is_inside {
+            found = Some(cap);
+            // Only an Untyped has smaller objects inside. The children of any
+            // other capability are copies of it.
+            next = match cap {
+                Cap::Untyped { .. } => core.first_child(slot),
+                _ => None,
+            };
+        } else {
+            next = core.next_sibling(slot);
+        }
+    }
+    found
+}
+
+/// Checks the tables of all address spaces and every capability that is mapped
+/// (rules 6, 19, 20 and 21).
+fn check_tables(core: &Core) -> Result<(), Violation> {
+    // First what each capability says by itself. Going down from the top tables
+    // then finds what depends on the way there.
+    check_mapped_objects(core)?;
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let cap = core.cap(at.slot);
+        if let Cap::AddressSpace { object } = cap
+            && is_first_for_object(core, at, cap)
+        {
+            check_kernel_half(core, object)?;
+            check_below(core, object)?;
+        }
+        place = next_position(core, at)?;
+    }
+    Ok(())
+}
+
+/// Checks each PageTable, each AddressSpace and each mapping without looking at
+/// where the entries lead (rules 6 and 19).
+fn check_mapped_objects(core: &Core) -> Result<(), Violation> {
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let cap = core.cap(at.slot);
+        match cap {
+            Cap::PageTable { object, .. } => {
+                check_no_boot_entry(core, object, ENTRIES)?;
+                check_page_table(core, at.slot, object)?;
+            }
+            // Boot makes its AddressSpace outside every Untyped.
+            Cap::AddressSpace { object } if matches!(core.cap(at.parent), Cap::Untyped { .. }) => {
+                check_no_boot_entry(core, object, PROGRAM_ENTRIES)?;
+            }
+            _ => {}
+        }
+        if let Some(entry) = cap.mapped() {
+            check_mapping(core, at.slot, entry)?;
+        }
+        place = next_position(core, at)?;
+    }
+    Ok(())
+}
+
+/// What an entry of a table leads to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// Nothing: the entry is empty.
+    Nothing,
+    /// Something that boot made without a capability.
+    MadeAtBoot,
+    /// The Page of a capability.
+    Page,
+    /// The PageTable of a capability.
+    PageTable,
+}
+
+/// Checks an entry for programs, its back link and the capability that it belongs
+/// to against each other (rule 6). Returns what it leads to.
+fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
+    let format = &core.machine().tables;
+    let value = core.mem().read_entry(entry);
+    let link = paging::load_back_link(core.mem(), entry);
+    let place = SlotAddr::new(entry);
+    let Some(slot) = link.checked_sub(1) else {
+        // The processor sets no bits in an empty entry, so not even those may be left.
+        ensure(value == 0, 6, place)?;
+        return Ok(Target::Nothing);
+    };
+    if link == MADE_AT_BOOT {
+        ensure(value != 0, 6, place)?;
+        return Ok(Target::MadeAtBoot);
+    }
+    let slot = SlotAddr::new(PhysAddr::new(slot));
+    ensure(ensure_readable(core, slot, place).is_ok(), 6, place)?;
+    ensure(ensure_reaches_root(core, slot).is_ok(), 6, place)?;
+    let cap = core.cap(slot);
+    ensure(cap.mapped() == Some(entry), 6, place)?;
+    match cap {
+        Cap::Page { object, rights, .. } => {
+            ensure(maps_page(core, value, object, rights), 6, place)?;
+            Ok(Target::Page)
+        }
+        Cap::PageTable { object, .. } => {
+            let expected = format.table_entry(object);
+            ensure(format.same_entry(value, expected), 6, place)?;
+            Ok(Target::PageTable)
+        }
+        _ => Err(Violation {
+            rule: 6,
+            place: entry,
+        }),
+    }
+}
+
+/// Reports whether an entry maps the Page at `page` and allows no more than
+/// `rights`.
+fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights) -> bool {
+    let format = &core.machine().tables;
+    let mut found = false;
+    for (write, extra) in [(false, false), (true, false), (false, true), (true, true)] {
+        let read = true;
+        let access = Rights { read, write, extra };
+        let is_allowed = (rights.read || !access.read)
+            && (rights.write || !access.write)
+            && (rights.extra || !access.extra);
+        found |= is_allowed && format.same_entry(value, format.page_entry(page, access));
+    }
+    found
+}
+
+/// Checks all entries of a PageTable that has a capability (rule 6), and that they
+/// lead only to Pages or only to PageTables (rule 19).
+fn check_page_table(core: &Core, slot: SlotAddr, table: PhysAddr) -> Result<(), Violation> {
+    let mut has_pages = false;
+    let mut has_tables = false;
+    let mut index = 0;
+    while index < ENTRIES {
+        match check_entry(core, paging::entry_at(table, index))? {
+            Target::Page => has_pages = true,
+            Target::PageTable => has_tables = true,
+            Target::Nothing | Target::MadeAtBoot => {}
+        }
+        index = index.saturating_add(1);
+    }
+    ensure(!(has_pages && has_tables), 19, slot)
+}
+
+/// Fails with rule 6 if one of the first `entries` entries of a table that boot
+/// did not make is marked as made at boot.
+fn check_no_boot_entry(core: &Core, table: PhysAddr, entries: u64) -> Result<(), Violation> {
+    let mut index = 0;
+    while index < entries {
+        let entry = paging::entry_at(table, index);
+        let is_boots = paging::load_back_link(core.mem(), entry) == MADE_AT_BOOT;
+        ensure(!is_boots, 6, SlotAddr::new(entry))?;
+        index = index.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Checks the entries for the kernel in an AddressSpace (rule 20).
+fn check_kernel_half(core: &Core, top: PhysAddr) -> Result<(), Violation> {
+    let format = &core.machine().tables;
+    for (index, position) in (PROGRAM_ENTRIES..ENTRIES).zip(256..) {
+        let entry = paging::entry_at(top, index);
+        let value = core.mem().read_entry(entry);
+        let expected = format.kernel_entry(position);
+        // The processor sets no bits in an empty entry.
+        let is_equal = format.same_entry(value, expected) && (value == 0) == (expected == 0);
+        let is_right = is_equal && paging::load_back_link(core.mem(), entry) == 0;
+        ensure(is_right, 20, SlotAddr::new(entry))?;
+    }
+    Ok(())
+}
+
+/// Goes down from an AddressSpace through every table, also those that boot made,
+/// and checks what each entry leads to (rules 6, 19 and 21).
+fn check_below(core: &Core, top: PhysAddr) -> Result<(), Violation> {
+    let mut tables = Walk::new(top);
+    while let Some((entry, level)) = tables.entry() {
+        let value = core.mem().read_entry(entry);
+        let place = SlotAddr::new(entry);
+        let is_last = level == Level::One;
+        match check_entry(core, entry)? {
+            Target::Nothing => {
+                tables.skip();
+                continue;
+            }
+            Target::MadeAtBoot => check_boot_target(core, entry, value, is_last)?,
+            Target::Page => ensure(is_last, 19, place)?,
+            Target::PageTable => ensure(!is_last, 19, place)?,
+        }
+        if is_last {
+            tables.skip();
+        } else {
+            tables.enter(target(value));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the Page or PageTable that boot made and that an entry leads to. A
+/// PageTable must have the format of one (rule 19). Neither may overlap anything
+/// in the tree (rule 21).
+fn check_boot_target(
+    core: &Core,
+    entry: PhysAddr,
+    value: u64,
+    is_page: bool,
+) -> Result<(), Violation> {
+    let place = SlotAddr::new(entry);
+    let object = target(value);
+    let size = if is_page {
+        SizeBits::PAGE
+    } else {
+        let format = &core.machine().tables;
+        ensure(
+            format.same_entry(value, format.table_entry(object)),
+            19,
+            place,
+        )?;
+        // The walk is about to read it.
+        let is_whole = object.is_aligned(SizeBits::TABLE)
+            && in_ram(core, object.raw(), SizeBits::TABLE.bytes());
+        ensure(is_whole, 21, place)?;
+        SizeBits::TABLE
+    };
+    ensure(is_apart(core, object.raw(), size), 21, place)
+}
+
+/// Reports whether no object in the tree shares a byte with this RAM. Everything
+/// lies inside a child of the root or is one, so those are enough.
+fn is_apart(core: &Core, start: u64, size: SizeBits) -> bool {
+    let end = start.saturating_add(size.bytes());
+    let mut next = core.first_child(core.root());
+    while let Some(slot) = next {
+        if let Some(object) = extent(core.cap(slot), slot)
+            && object.start < end
+            && start < object.end()
+        {
+            return false;
+        }
+        next = core.next_sibling(slot);
+    }
+    true
+}
+
+/// Checks a capability that records the mapping `entry`: that this is an entry for
+/// programs in a table that is live or that boot made, and that it belongs to
+/// this capability (rule 6).
+fn check_mapping(core: &Core, slot: SlotAddr, entry: PhysAddr) -> Result<(), Violation> {
+    let table = entry.align_down(SizeBits::TABLE);
+    let offset = entry.raw().saturating_sub(table.raw());
+    ensure(offset < LINKS, 6, slot)?;
+    ensure(in_ram(core, table.raw(), SizeBits::TABLE.bytes()), 6, slot)?;
+    let is_in_table = match covering(core, table.raw()) {
+        Some(Cap::PageTable { object, .. }) => object == table,
+        Some(Cap::AddressSpace { object }) => {
+            object == table && offset < PROGRAM_ENTRIES.saturating_mul(8)
+        }
+        Some(_) => false,
+        // By rule 21, what boot made is apart from everything in the tree.
+        None => true,
+    };
+    ensure(is_in_table, 6, slot)?;
+    let link = paging::load_back_link(core.mem(), entry);
+    ensure(link == encode_link(Some(slot)), 6, slot)?;
+    let _target = check_entry(core, entry)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     //! Each test breaks one rule on purpose, because a checker that never
@@ -553,6 +960,7 @@ mod tests {
     use crate::mem::testing::{with_blocks, with_window};
     use crate::ops::{Budget, Count, Progress};
     use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
+    use crate::testing::{BOOT_TABLES, MACHINE, Program, RAM, with_program};
 
     const START: u64 = 0x10_0000;
 
@@ -605,7 +1013,7 @@ mod tests {
     /// Runs `test` on a scene in `mem`, which covers the first 4 KiB from `START`
     /// on and the 16 KiB from `START + 0x4000` on.
     fn with_scene_in(mem: Window, test: impl FnOnce(Scene)) {
-        let mut core = Core::new(mem, PhysAddr::new(START));
+        let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
         let table = core.boot_table(PhysAddr::new(START + 0x400), SizeBits::new(10).unwrap());
         let untyped = core.slot(table, 2).unwrap();
         let size = SizeBits::new(14).unwrap();
@@ -683,8 +1091,12 @@ mod tests {
     fn rule_4_a_child_starts_before_its_parent() {
         with_scene(|mut scene| {
             // The RAM before the Untyped belongs to the window too.
-            let object = PhysAddr::new(START + 0x3000);
-            store_cap(scene.core.mem_mut(), scene.first, Cap::PageTable { object });
+            let object = PhysAddr::new(START + 0x2000);
+            let cap = Cap::PageTable {
+                object,
+                mapped: None,
+            };
+            store_cap(scene.core.mem_mut(), scene.first, cap);
             assert_eq!(scene.rule(), Some(4));
         });
     }
@@ -718,6 +1130,7 @@ mod tests {
                 object: object(&scene, page),
                 rights: Rights::ALL,
                 device: true,
+                mapped: None,
             };
             store_cap(scene.core.mem_mut(), empty, cap);
             assert_eq!(scene.rule(), Some(7));
@@ -731,6 +1144,7 @@ mod tests {
                 object: object(&scene, scene.page),
                 rights: Rights::ALL,
                 device: true,
+                mapped: None,
             };
             store_cap(scene.core.mem_mut(), scene.page, cap);
             assert_eq!(scene.rule(), Some(7));
@@ -882,6 +1296,7 @@ mod tests {
                     object,
                     rights,
                     device: false,
+                    mapped: None,
                 },
             ];
             for cap in kinds {
@@ -896,7 +1311,11 @@ mod tests {
     fn rule_13_an_object_outside_the_ram() {
         with_scene(|mut scene| {
             let object = PhysAddr::new(START + 0x8000);
-            store_cap(scene.core.mem_mut(), scene.page, Cap::PageTable { object });
+            let cap = Cap::PageTable {
+                object,
+                mapped: None,
+            };
+            store_cap(scene.core.mem_mut(), scene.page, cap);
             assert_eq!(scene.rule(), Some(13));
         });
     }
@@ -934,6 +1353,7 @@ mod tests {
                 object,
                 rights: Rights::ALL,
                 device: false,
+                mapped: None,
             };
             store_cap(scene.core.mem_mut(), scene.page, cap);
             assert_eq!(scene.rule(), Some(13));
@@ -1036,6 +1456,344 @@ mod tests {
             let header = object(&scene, table);
             scene.core.mem_mut().write_byte(header, 1);
             assert_eq!(scene.rule(), Some(15));
+        });
+    }
+
+    /// A program with two Threads that wait with priority 7 (slots 10 and 11), a
+    /// PageTable of each level at 1 TiB (slots 12 to 14), a Page that is mapped
+    /// there (slot 15), and one that is not (slot 16).
+    fn with_mappings(test: impl FnOnce(Program)) {
+        with_program(|mut program| {
+            for index in [10, 11] {
+                program.make_thread(index, 7);
+                program.core.start(program.slot(index)).unwrap();
+            }
+            program.map_three_tables(1 << 40, 12);
+            program.retype(ObjectType::Page, 2, 15);
+            let (page, space) = (program.slot(15), program.slot(3));
+            let access = Rights {
+                extra: false,
+                ..Rights::ALL
+            };
+            program.core.map_page(page, space, 1 << 40, access).unwrap();
+            program.check_rules();
+            test(program);
+        });
+    }
+
+    fn mapped(program: &Program, index: u64) -> PhysAddr {
+        program.core.cap(program.slot(index)).mapped().unwrap()
+    }
+
+    /// Changes one word of RAM, checks that this breaks `rule`, and undoes it.
+    fn breaks(program: &mut Program, at: PhysAddr, value: u64, rule: u8) {
+        let mem = program.core.mem_mut();
+        let old = mem.read_word(at);
+        assert_ne!(old, value, "the test would change nothing");
+        mem.write_word(at, value);
+        assert_eq!(program.broken_rule(), Some(rule), "{value:#x} at {at:?}");
+        program.core.mem_mut().write_word(at, old);
+        assert_eq!(program.broken_rule(), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_6_an_entry_does_not_match_its_capability() {
+        with_mappings(|mut program| {
+            let entry = mapped(&program, 15);
+            let format = MACHINE.tables;
+            let (page, other) = (program.object(15), program.object(16));
+            let entry_for = |page| format.page_entry(page, Rights::ALL);
+            // Another Page, a wrong format, and nothing.
+            breaks(&mut program, entry, entry_for(other), 6);
+            breaks(&mut program, entry, page.raw() | 1, 6);
+            breaks(&mut program, entry, 0, 6);
+            // A PageTable that is not where the entry leads.
+            let table = mapped(&program, 13);
+            breaks(&mut program, table, format.table_entry(other), 6);
+            // Only a bit that the processor sets, and an entry without a back link in
+            // both kinds of table.
+            breaks(
+                &mut program,
+                entry.plus(8),
+                MACHINE.tables.set_by_processor,
+                6,
+            );
+            breaks(&mut program, entry.plus(8), entry_for(page), 6);
+            let top = program.object(3);
+            breaks(&mut program, top.plus(8 * 9), format.table_entry(page), 6);
+        });
+    }
+
+    #[test]
+    fn rule_6_an_entry_allows_more_than_the_capability() {
+        with_mappings(|mut program| {
+            let page = program.slot(15);
+            let write = 3;
+            // The byte of the slot that holds the right to write.
+            let at = page.address().plus(write);
+            program.core.mem_mut().write_byte(at, 0);
+            assert_eq!(program.broken_rule(), Some(6));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_6_a_back_link_names_the_wrong_slot() {
+        with_mappings(|mut program| {
+            let link = mapped(&program, 15).plus(LINKS);
+            let slots = [16, 14, 10, 50].map(|index| program.slot(index));
+            for slot in slots {
+                breaks(&mut program, link, encode_link(Some(slot)), 6);
+            }
+            breaks(&mut program, link, 0, 6);
+            // Outside the RAM, and in RAM that is no slot.
+            breaks(&mut program, link, 0x40 + 1, 6);
+            // Boot made no table that has a capability.
+            breaks(&mut program, link, MADE_AT_BOOT, 6);
+            // An empty entry in a table of boot.
+            let empty = PhysAddr::new(BOOT_TABLES[3] + 80).plus(LINKS);
+            breaks(&mut program, empty, MADE_AT_BOOT, 6);
+            let unused = program.object(12).plus(LINKS + 80);
+            breaks(&mut program, unused, MADE_AT_BOOT, 6);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_6_a_capability_records_the_wrong_entry() {
+        with_mappings(|mut program| {
+            let entry = mapped(&program, 15);
+            let mapping = program.slot(16).address().plus(56);
+            let object = program.object(16);
+            let top = program.object(3);
+            for wrong in [
+                entry,
+                entry.plus(8),
+                // The back link, the Page itself, a table of boot, the kernel's
+                // half, and outside the RAM.
+                entry.plus(LINKS),
+                object,
+                PhysAddr::new(BOOT_TABLES[3] + 80),
+                top.plus(300 * 8),
+                PhysAddr::new(0x8000),
+            ] {
+                breaks(&mut program, mapping, encode_address(Some(wrong)), 6);
+            }
+            let mapping = program.slot(15).address().plus(56);
+            breaks(&mut program, mapping, 0, 6);
+        });
+    }
+
+    #[test]
+    fn rule_6_a_page_stays_mapped_in_a_table_that_is_gone() {
+        with_mappings(|mut program| {
+            // The last table is finished, but the Page keeps its mapping.
+            let mapping = encode_address(Some(mapped(&program, 15)));
+            program.core.delete(program.slot(14));
+            assert_eq!(program.broken_rule(), None);
+            let at = program.slot(15).address().plus(56);
+            program.core.mem_mut().write_word(at, mapping);
+            assert_eq!(program.broken_rule(), Some(6));
+        });
+    }
+
+    #[test]
+    fn rule_10_a_page_table_has_a_copy() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::PageTable, 1, 20);
+            let (table, copy) = (program.slot(20), program.slot(21));
+            let cap = program.core.cap(table);
+            store_cap(program.core.mem_mut(), copy, cap);
+            crate::tree::insert(program.core.mem_mut(), table, None, copy);
+            assert_eq!(program.broken_rule(), Some(10));
+        });
+    }
+
+    #[test]
+    fn rule_11_a_page_table_has_two_capabilities() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::PageTable, 1, 20);
+            let (untyped, table, twin) = (program.slot(4), program.slot(20), program.slot(21));
+            let cap = program.core.cap(table);
+            store_cap(program.core.mem_mut(), twin, cap);
+            crate::tree::insert(program.core.mem_mut(), untyped, Some(table), twin);
+            assert_eq!(program.broken_rule(), Some(11));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_16_a_thread_with_impossible_fields() {
+        with_mappings(|mut program| {
+            let [first, second] = [10, 11].map(|index| program.object(index));
+            let current = program.core.current().unwrap();
+            let (state, priority, next, previous) = (256, 264, 272, 280);
+            let link = |to| encode_address(Some(to));
+            for (thread, field, value) in [
+                (first, state, 3),
+                (first, state, 0),
+                (first, state, 2),
+                (current, state, 0),
+                (current, state, 1),
+                (current, next, link(first)),
+                (current, previous, link(first)),
+                (current, priority, 64),
+                (first, priority, 8),
+                (first, next, 0),
+                (first, next, link(first)),
+                (first, next, link(current)),
+                (first, next, 0x40 + 1),
+                (first, previous, link(second)),
+                (second, previous, 0),
+                (second, previous, link(second)),
+                (second, next, link(first)),
+            ] {
+                breaks(&mut program, thread.plus(field), value, 16);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_16_a_dying_thread_is_not_stopped() {
+        with_mappings(|mut program| {
+            let thread = program.object(10);
+            program.core.delete(program.slot(10));
+            breaks(&mut program, thread.plus(256), 1, 16);
+            breaks(&mut program, thread.plus(272), 1, 16);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_16_a_ready_thread_in_no_queue() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::Thread, 1, 20);
+            let thread = program.object(20);
+            breaks(&mut program, thread.plus(256), 1, 16);
+        });
+    }
+
+    #[test]
+    fn rule_16_the_current_thread_is_gone() {
+        with_mappings(|mut program| {
+            // Its RAM looks like that of a Stopped Thread, and nothing in the tree
+            // says that it is one.
+            let slot = program.slot(2);
+            crate::tree::remove(program.core.mem_mut(), slot);
+            clear_slot(program.core.mem_mut(), slot);
+            let thread = program.core.current().unwrap();
+            for index in 1..=3 {
+                let own = SlotAddr::in_container(thread, index);
+                program.core.delete(own);
+            }
+            assert_eq!(program.broken_rule(), Some(16));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_19_a_page_and_a_table_in_the_wrong_level() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::PageTable, 1, 20);
+            let format = MACHINE.tables;
+            let (page, table) = (program.slot(16), program.slot(20));
+            let page_entry = format.page_entry(program.object(16), Rights::ALL);
+            let table_entry = format.table_entry(program.object(20));
+            // An empty entry in each table: the top one, one of level 2, and one
+            // of level 1.
+            let top = program.object(3).plus(8 * 5);
+            let two = program.object(13).plus(8 * 5);
+            let one = program.object(14).plus(8 * 5);
+            for (slot, entry, value) in [
+                (page, top, page_entry),
+                (page, two, page_entry),
+                (table, one, table_entry),
+            ] {
+                let mem = program.core.mem_mut();
+                paging::connect(mem, slot, entry, value);
+                assert_eq!(program.broken_rule(), Some(19));
+                paging::disconnect(program.core.mem_mut(), slot, entry);
+                assert_eq!(program.broken_rule(), None);
+            }
+        });
+    }
+
+    #[test]
+    fn rule_19_a_table_outside_every_address_space_mixes_kinds() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::PageTable, 1, 20);
+            // The table of level 1 is not mapped any more, but keeps its Page.
+            program.core.unmap(program.slot(13)).unwrap();
+            assert_eq!(program.broken_rule(), None);
+            let entry = program.object(14).plus(8 * 5);
+            let value = MACHINE.tables.table_entry(program.object(20));
+            let table = program.slot(20);
+            paging::connect(program.core.mem_mut(), table, entry, value);
+            assert_eq!(program.broken_rule(), Some(19));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_19_a_large_page_made_at_boot() {
+        with_mappings(|mut program| {
+            // Bit 7 makes an entry of level 2 map 2 MiB on x86-64.
+            let entry = PhysAddr::new(BOOT_TABLES[2]);
+            let value = program.core.mem().read_entry(entry);
+            breaks(&mut program, entry, value | 1 << 7, 19);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_20_the_kernels_half_differs() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::AddressSpace, 1, 20);
+            for index in [3, 20] {
+                let top = program.object(index);
+                for (position, value) in [
+                    (256, 0),
+                    (256, 0x7000_1003),
+                    (257, 1),
+                    (257, 0x20),
+                    (511, 0),
+                ] {
+                    breaks(&mut program, top.plus(8 * position), value, 20);
+                }
+                breaks(&mut program, top.plus(LINKS + 8 * 256), MADE_AT_BOOT, 20);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_21_boots_ram_is_also_an_object() {
+        with_mappings(|mut program| {
+            let format = MACHINE.tables;
+            let one = PhysAddr::new(BOOT_TABLES[3]);
+            // A Page in use as a Thread, as a Page with a capability, in free RAM,
+            // and in the CapTable.
+            for object in [
+                program.object(10).align_down(SizeBits::PAGE),
+                program.object(16),
+                PhysAddr::new(RAM + 0x3_0000),
+                program.object(1),
+            ] {
+                let value = format.page_entry(object, Rights::ALL);
+                breaks(&mut program, one.plus(8), value, 21);
+            }
+            // A table with a capability, one that is not aligned, and one outside
+            // the RAM.
+            let three = PhysAddr::new(BOOT_TABLES[1]);
+            for table in [
+                program.object(13),
+                PhysAddr::new(BOOT_TABLES[2] + 0x1000),
+                PhysAddr::new(0x8000),
+            ] {
+                breaks(&mut program, three, format.table_entry(table), 21);
+            }
         });
     }
 }
