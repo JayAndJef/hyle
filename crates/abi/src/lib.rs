@@ -3,7 +3,7 @@
 //!
 //! `docs/spec/abi.md` specifies all of it.
 //!
-//! **Not done:** calls for messages, interrupts and I/O ports. M4 and M5 add them.
+//! **Not done:** calls for interrupts and I/O ports. M5 adds them.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -37,6 +37,20 @@ pub mod number {
     pub const STOP: u64 = 13;
     /// Lets the next Thread of the same priority run.
     pub const YIELD: u64 = 14;
+    /// Sends a message and waits until somebody has received it.
+    pub const SEND: u64 = 15;
+    /// Sends a message and waits for the answer.
+    pub const CALL: u64 = 16;
+    /// Waits for a message.
+    pub const RECV: u64 = 17;
+    /// Answers a message.
+    pub const REPLY: u64 = 18;
+    /// Answers a message and waits for the next one.
+    pub const REPLY_RECV: u64 = 19;
+    /// Sets bits in a Notification.
+    pub const SIGNAL: u64 = 20;
+    /// Waits until bits are set in a Notification.
+    pub const WAIT: u64 = 21;
     /// Sends one byte to the serial port. Only in debug builds of the kernel.
     pub const DEBUG_WRITE: u64 = 0xd000;
     /// Ends QEMU and reports a result. Only in debug builds of the kernel.
@@ -74,6 +88,20 @@ pub mod rights {
     pub const WRITE: u64 = 2;
     /// Send capabilities, or execute.
     pub const EXTRA: u64 = 4;
+}
+
+/// The label of a message that the kernel sends about a fault.
+pub const FAULT: u64 = 0xfa17;
+
+/// The number of the fault when a Thread would continue at an address that no
+/// program can use. Numbers below 256 are those of the processor.
+pub const FAULT_INVALID_ADDRESS: u64 = 256;
+
+/// The bits of the register that says what has arrived with a message. The others
+/// are 0 and may get a meaning later.
+pub mod arrived {
+    /// A capability is in the slot that the receiver has named.
+    pub const CAPABILITY: u64 = 1;
 }
 
 /// A slot as a program names it: `table:index`.
@@ -162,8 +190,11 @@ impl BootInfo {
 /// Why the kernel refused a system call.
 ///
 /// A call that returns one of these has changed nothing a program can observe.
-/// There are two exceptions: `revoke` can stop with part of its work done, and
-/// `retype` can empty dying containers before it fails.
+/// The exceptions are:
+/// - `revoke` can stop with part of its work done.
+/// - `retype` can empty dying objects before it fails.
+/// - `call` with [`Error::NoReply`] has delivered its message.
+/// - `reply_recv` with [`Error::Cancelled`] has sent its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Error {
@@ -211,11 +242,22 @@ pub enum Error {
     NotStopped,
     /// The Thread has no CapTable or no AddressSpace.
     NotConfigured,
+    /// The capability lacks the right that the call needs.
+    MissingRight,
+    /// The Reply is connected to a caller, or another Thread waits to receive
+    /// with it.
+    ReplyInUse,
+    /// No Thread waits for the answer of this Reply.
+    NoCaller,
+    /// The wait has ended early. Nothing was received.
+    Cancelled,
+    /// The message has arrived, but no answer will come.
+    NoReply,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 26] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -237,6 +279,11 @@ impl Error {
         Self::InvalidPriority,
         Self::NotStopped,
         Self::NotConfigured,
+        Self::MissingRight,
+        Self::ReplyInUse,
+        Self::NoCaller,
+        Self::Cancelled,
+        Self::NoReply,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -267,7 +314,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(22), None);
+        assert_eq!(Error::from_number(27), None);
     }
 
     #[test]
