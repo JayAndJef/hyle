@@ -19,11 +19,13 @@ fn boot_entries_are_marked() {
         let table = |leads_to| Entry {
             leads_to,
             access: Access::Table,
+            device: false,
             by: By::Boot,
         };
         let page = |leads_to, write, execute| Entry {
             leads_to,
             access: Access::Page { write, execute },
+            device: false,
             by: By::Boot,
         };
         let expected = [

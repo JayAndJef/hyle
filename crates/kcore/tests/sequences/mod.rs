@@ -5,10 +5,11 @@
 //! calls succeed, and a sequence stays meaningful when proptest shortens it. One
 //! in twelve has an argument spoiled on purpose.
 //!
-//! There are three scenes. [`SMALL`] has 28 KiB of RAM and almost no address space
+//! There are four scenes. [`SMALL`] has 28 KiB of RAM and almost no address space
 //! fits in it, so the calls of M2 do most of the work. [`LARGE`] has 256 KiB and a
 //! first program, and maps Pages and runs Threads too. In [`TALK`], most operations
-//! are about messages and signals. `talking` has those operations.
+//! are about messages and signals. `talking` has those operations. In [`DRIVE`], most are
+//! about interrupts and ports. `driving` has those.
 //!
 //! After every call, the harness marks all entries as used that the processor may
 //! still remember. So RAM that the core clears too early does not stay clear, and
@@ -19,6 +20,7 @@
 //! sense, as `Os::follow_unfinished` explains. Everything else is compared after
 //! every run. The invariants are checked after every run too.
 
+mod driving;
 mod talking;
 
 use std::cell::Cell;
@@ -40,8 +42,9 @@ use crate::common::kernel::{Bug, Manner};
 use crate::common::machine::{BootSpace, ODD, X86};
 use crate::common::model::{Capability, Found, Kind, Place, SLOT, State};
 use crate::common::{
-    BootUntyped, CALL, Call, Deed, Layout, MODEL_ONLY, MODELS, Os, PLENTY, RAM, RECV, REPLY,
-    REPLY_RECV, SEND, SIGNAL, Subject, WAIT, Watch,
+    ACKNOWLEDGE, BIND, BootDevices, BootUntyped, CALL, Call, Deed, Layout, MESSAGE_OF, MODEL_ONLY,
+    MODELS, NARROW, Os, PLENTY, PORT_IN, PORT_OUT, RAM, RECV, REPLY, REPLY_RECV, SEND, SIGNAL,
+    Subject, WAIT, Watch,
 };
 
 /// Little RAM and small tables, so that sequences run out of both.
@@ -78,6 +81,7 @@ const SMALL: Layout = Layout {
     ],
     thread: None,
     space: None,
+    devices: None,
 };
 
 /// Enough RAM for several address spaces: one mapping takes four tables of 8 KiB.
@@ -118,6 +122,7 @@ const LARGE: Layout = Layout {
         tables: [RAM + 0x2000, RAM + 0x4000, RAM + 0x6000, RAM + 0x8000],
         pages: &[(0x1000, RAM + 0xa000, 2), (0x3000, RAM + 0xb000, 1)],
     }),
+    devices: None,
 };
 
 /// Little RAM that is no Page, so that Threads, Endpoints and Replies come and go.
@@ -160,6 +165,18 @@ const TALK: Layout = Layout {
         tables: [RAM + 0x2000, RAM + 0x4000, RAM + 0x6000, RAM + 0x8000],
         pages: &[(0x1000, RAM + 0xa000, 2)],
     }),
+    devices: None,
+};
+
+/// As [`TALK`], with all interrupts in slot 8 and all ports in slot 9.
+const DRIVE: Layout = Layout {
+    blocks: 28,
+    devices: Some(BootDevices {
+        table: RAM + 0x1_8000,
+        interrupts: 8,
+        ports: 9,
+    }),
+    ..TALK
 };
 
 /// The slot of the first table that names the table itself.
@@ -172,9 +189,15 @@ fn has_program(os: &Os) -> bool {
     os.layout.space.is_some()
 }
 
-/// Reports whether the scene is about messages.
+/// Reports whether the scene is about messages or devices, for which Threads and small
+/// objects matter most.
 fn is_talk(layout: &Layout) -> bool {
-    layout.blocks == TALK.blocks
+    layout.blocks == TALK.blocks || is_drive(layout)
+}
+
+/// Reports whether the scene is about devices.
+fn is_drive(layout: &Layout) -> bool {
+    layout.devices.is_some()
 }
 
 /// The addresses that sequences map: two in each table of every level, so that
@@ -237,6 +260,13 @@ enum What {
     Gather,
     /// A wait ends early.
     EndWait,
+    /// The current Thread makes this call about devices.
+    Demand(u64),
+    Interrupt,
+    /// A driver connects an interrupt and serves its device.
+    Drive,
+    /// Somebody takes away what a connection needs.
+    EndConnection,
 }
 
 /// One call, as random numbers.
@@ -259,7 +289,8 @@ struct Op {
 
 /// Makes sequences of at most `length` calls, and at least half as many.
 ///
-/// Only scenes with a first program have the calls of M3 and M4. In the other one
+/// Only scenes with a first program have the calls of M3 and M4, and only the last one
+/// those of M5. In the other one
 /// they would mostly fail.
 fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
     let old = prop_oneof![
@@ -302,7 +333,20 @@ fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
         6 => Just(What::Gather),
         9 => Just(What::EndWait),
     ];
-    let what = if is_talk(scene) {
+    let devices = prop_oneof![
+        5 => Just(What::Demand(NARROW)),
+        4 => Just(What::Demand(BIND)),
+        5 => Just(What::Demand(ACKNOWLEDGE)),
+        2 => Just(What::Demand(MESSAGE_OF)),
+        2 => Just(What::Demand(PORT_IN)),
+        2 => Just(What::Demand(PORT_OUT)),
+        8 => Just(What::Interrupt),
+        5 => Just(What::Drive),
+        3 => Just(What::EndConnection),
+    ];
+    let what = if is_drive(scene) {
+        prop_oneof![3 => old, 2 => new, 2 => messages, 9 => devices].boxed()
+    } else if is_talk(scene) {
         prop_oneof![3 => old, 2 => new, 9 => messages].boxed()
     } else if scene.space.is_some() {
         prop_oneof![3 => old, 3 => new, 1 => messages].boxed()
@@ -350,7 +394,8 @@ fn number(index: Index, below: u64) -> u64 {
 }
 
 /// Every container that a slot of a live container names, with its slots. A
-/// container with several capabilities is in here several times.
+/// container with several capabilities is in here several times. The kernel's table for
+/// connections is left out, because no program can name it.
 fn containers(os: &Os) -> Vec<(Place, Vec<u64>)> {
     let model = os.model();
     let mut found = Vec::new();
@@ -360,7 +405,7 @@ fn containers(os: &Os) -> Vec<(Place, Vec<u64>)> {
             Kind::Thread => Place::Thread { via, index: 1 },
             _ => continue,
         };
-        if model.is_live_slot(via) {
+        if model.is_live_slot(via) && Some(cap.address) != model.interrupt_table() {
             found.push((first, model.slots_of(cap.address)));
         }
     }
@@ -410,8 +455,11 @@ fn full_slot(
     better: impl Fn(u64, Capability) -> bool,
 ) -> Option<Place> {
     let own = own_table(os);
-    // Boot has filled slot 1, one for each Untyped, and two for a program.
-    let others = os.layout.untypeds.len() + if has_program(os) { 2 } else { 0 };
+    // Boot has filled slot 1, one for each Untyped, two for a program, and two for
+    // devices.
+    let others = os.layout.untypeds.len()
+        + if has_program(os) { 2 } else { 0 }
+        + if is_drive(os.layout) { 2 } else { 0 };
     let spared = if any {
         own..=own
     } else {
@@ -619,6 +667,10 @@ impl Run {
             What::Meet => self.meet(op),
             What::Gather => self.gather(op),
             What::EndWait => self.end_something(op),
+            What::Demand(call) => self.demand_alone(call, op),
+            What::Interrupt => self.cause_interrupt(op),
+            What::Drive => self.drive(op),
+            What::EndConnection => self.end_connection(op),
             What::Equip => self.equip(op),
             _ => {
                 let deed = self.deed(what, op);
@@ -971,7 +1023,7 @@ impl Run {
     fn free_page(&self, picks: [Index; 2]) -> Option<Place> {
         self.find_of(Kind::Page, picks, |_, cap| {
             let readable = cap.rights.is_some_and(|rights| rights.read);
-            cap.mapped.is_none() && !cap.device && readable
+            cap.mapped.is_none() && readable
         })
     }
 
@@ -1114,6 +1166,9 @@ impl Run {
             self.os.take_flush();
             let _ = self.os.finish(&call, 3);
         }
+        if is_drive(self.os.layout) {
+            self.probe_lines();
+        }
         while self.os.sweep(7) == Progress::Unfinished {}
         assert_eq!(self.os.dying(), []);
         self.os.compare_pages();
@@ -1228,6 +1283,15 @@ fn the_core_behaves_like_the_model_with_threads_and_address_spaces() {
 )]
 fn the_core_behaves_like_the_model_with_messages() {
     compare_with_the_model(&TALK, 150, 80);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "one comparison reads all entries of all tables, which takes Miri minutes"
+)]
+fn the_core_behaves_like_the_model_with_devices() {
+    compare_with_the_model(&DRIVE, 150, 80);
 }
 
 /// Runs sequences on the model alone and counts what happened, because a
@@ -1346,7 +1410,6 @@ fn the_sequences_with_threads_and_address_spaces_reach_every_case() {
         ("copy", Error::CannotCopy),
         ("map_page", Error::InvalidAddress),
         ("map_page", Error::InvalidAccess),
-        ("map_page", Error::DeviceMemory),
         ("map_page", Error::AlreadyMapped),
         ("map_page", Error::AddressInUse),
         ("map_page", Error::NoPageTable),
@@ -1495,6 +1558,69 @@ fn the_sequences_with_messages_reach_every_case() {
     all_seen(&tally, &[], &events);
 }
 
+/// The same for the calls of M5, every row of the table of line states, and every way
+/// in which a connection ends.
+#[test]
+#[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
+fn the_sequences_with_devices_reach_every_case() {
+    let tally = count_on_the_model(&DRIVE, 400, 80);
+    let interrupts = ["bind", "acknowledge", "message_of"];
+    let ports = ["port_in", "port_out"];
+    mostly_succeed(&tally, 1, &["narrow"]);
+    mostly_succeed(&tally, 1, &interrupts);
+    mostly_succeed(&tally, 1, &ports);
+    let mut errors = vec![
+        ("narrow", Error::InvalidCount),
+        ("narrow", Error::SlotInUse),
+        ("bind", Error::MissingRight),
+        ("port_in", Error::InvalidSize),
+        ("port_out", Error::InvalidSize),
+        ("copy", Error::InvalidBadge),
+        ("map_page", Error::NoPageTable),
+    ];
+    errors.extend(interrupts.map(|call| (call, Error::InvalidInterrupt)));
+    for call in ["narrow"].into_iter().chain(interrupts).chain(ports) {
+        errors.extend(
+            [
+                Error::InvalidSlot,
+                Error::EmptySlot,
+                Error::WrongKind,
+                Error::OutOfRange,
+            ]
+            .map(|error| (call, error)),
+        );
+    }
+    let events = [
+        // The rows of the table: an interrupt comes.
+        "StaysActive comes",
+        "Changes comes",
+        "Changes comes again",
+        "Message comes",
+        "StaysActive comes without a connection",
+        "Changes comes without a connection",
+        "Message comes without a connection",
+        // And `acknowledge`.
+        "acknowledge StaysActive that waits",
+        "acknowledge StaysActive that has not come",
+        "acknowledge Changes that waits",
+        "acknowledge Changes that came again",
+        "acknowledge Changes that has not come",
+        "acknowledge Message that has not come",
+        "acknowledge without a connection",
+        // Connections.
+        "bind makes a connection",
+        "bind replaces a connection",
+        "bind ends a connection",
+        "bind finds no connection",
+        "a connection ends",
+        "interrupt wakes a Thread",
+        "interrupt sets bits",
+        "a device Page is mapped",
+        "a range arrives with a message",
+    ];
+    all_seen(&tally, &errors, &events);
+}
+
 /// Every planted mistake is found, so the comparison and the sequences are
 /// strong enough to see such a mistake in the core.
 #[test]
@@ -1504,7 +1630,8 @@ fn the_sequences_find_planted_bugs() {
         let scene = match bug.milestone() {
             2 => &SMALL,
             3 => &LARGE,
-            _ => &TALK,
+            4 => &TALK,
+            _ => &DRIVE,
         };
         let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
         let mut runner = TestRunner::new_with_rng(config(1), rng);

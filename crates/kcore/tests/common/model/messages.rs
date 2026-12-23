@@ -7,6 +7,7 @@ use abi::Error;
 use kcore::cap::Rights;
 
 use super::{Capability, Kind, Model, Place, SLOT, State};
+use crate::common::device::Work;
 
 /// "`0xfa17`, the number for faults".
 const FAULT: u64 = 0xfa17;
@@ -29,21 +30,27 @@ enum First {
 }
 
 impl Model {
-    /// Makes one of the calls 15 to 21 for the current Thread, from its saved
-    /// registers, and puts the result there.
+    /// Makes one of the calls 15 to 27 for the current Thread, from its saved
+    /// registers, and puts the result there. Returns what is left to do for the
+    /// `kernel` crate.
     ///
     /// # Panics
     /// For any other call.
-    pub fn handle(&mut self) {
-        let Some(caller) = self.current else { return };
+    pub fn handle(&mut self) -> Option<Work> {
+        let caller = self.current?;
         let format = self.rules.format;
         let registers = self.threads[&caller].registers;
         // "0 for success, otherwise the number of the error". The design stores
         // the 0 first, so it is there while the Thread waits.
         self.put(caller, format.number, 0);
-        if let Err(error) = self.message_call(caller, registers[format.number]) {
+        let result = match registers[format.number] {
+            number @ 22..=27 => self.device_call(caller, number),
+            number => self.message_call(caller, number).map(|()| None),
+        };
+        result.unwrap_or_else(|error| {
             self.put(caller, format.number, error.number());
-        }
+            None
+        })
     }
 
     fn message_call(&mut self, caller: u64, number: u64) -> Result<(), Error> {
@@ -187,14 +194,14 @@ impl Model {
     }
 
     /// "Each of these can be 0 for none."
-    fn named_or_none(&self, thread: u64, name: u64) -> Result<Option<u64>, Error> {
+    pub(super) fn named_or_none(&self, thread: u64, name: u64) -> Result<Option<u64>, Error> {
         if name == 0 {
             return Ok(None);
         }
         self.named(thread, name).map(Some)
     }
 
-    fn with_rights(&self, slot: u64, kind: Kind) -> Result<(u64, Rights, u64), Error> {
+    pub(super) fn with_rights(&self, slot: u64, kind: Kind) -> Result<(u64, Rights, u64), Error> {
         let cap = self.cap_of(slot, kind)?;
         Ok((cap.address, cap.rights.unwrap(), cap.badge))
     }
@@ -356,7 +363,12 @@ impl Model {
             Ok(None) => "no slot for the capability",
             Err(_) => "a wrong slot for the capability",
             Ok(Some(target)) => match self.copy(source, target, Rights::ALL, 0) {
-                Ok(()) => "a capability",
+                Ok(()) => {
+                    if self.cap(target).unwrap().range.is_some() {
+                        self.happened("a range arrives with a message".to_owned());
+                    }
+                    "a capability"
+                }
                 Err(_) => "a full slot for the capability",
             },
         }
@@ -385,7 +397,7 @@ impl Model {
         }
     }
 
-    fn signal(&mut self, at: u64, bits: u64) {
+    pub(super) fn signal(&mut self, at: u64, bits: u64) {
         // "If several Threads wait, one `signal` wakes the one that came first. It
         // gets all the bits."
         let first = self.waiting.get(&at).map(|threads| threads[0]);
@@ -497,14 +509,14 @@ impl Model {
     }
 
     /// Changes a register of a Thread.
-    fn put(&mut self, thread: u64, place: usize, value: u64) {
+    pub(super) fn put(&mut self, thread: u64, place: usize, value: u64) {
         self.threads.get_mut(&thread).unwrap().registers[place] = value;
     }
 
     // For the tests.
 
     /// Notes something that a tally should count.
-    fn happened(&mut self, what: String) {
+    pub(super) fn happened(&mut self, what: String) {
         self.events.push(what);
     }
 

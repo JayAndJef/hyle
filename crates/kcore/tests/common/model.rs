@@ -10,9 +10,11 @@
 //! - `mappings` has the page tables: what each entry leads to, and which
 //!   capability it belongs to. A capability's own record is found by searching.
 //! - `threads` has the Threads, and one list for each queue.
+//! - `devices` has the ranges of interrupts and ports, and who hears of an interrupt.
 //! - `messages` has the calls that pass messages and signals, faults, and the ends
 //!   of all waits.
 
+mod devices;
 mod mappings;
 mod messages;
 mod threads;
@@ -25,6 +27,7 @@ use abi::Error;
 use kcore::cap::Rights;
 use kcore::machine::Machine;
 
+use devices::Lines;
 pub use mappings::{Access, By, Entry, entry_address, indices};
 use threads::Rules;
 pub use threads::{Priorities, State, Thread};
@@ -47,10 +50,15 @@ pub enum Kind {
     PageTable,
     Page,
     AddressSpace,
+    /// "Permissions without an object": a range of interrupts. `retype` cannot make
+    /// it.
+    Interrupts,
+    /// The same for I/O ports.
+    Ports,
 }
 
 impl Kind {
-    /// Every type. The position of each is its number.
+    /// Every type that `retype` makes. The position of each is its number.
     pub const ALL: [Self; 9] = [
         Self::Untyped,
         Self::CapTable,
@@ -73,7 +81,7 @@ impl Kind {
     /// program chooses it.
     pub fn fixed_bits(self) -> Option<u8> {
         match self {
-            Self::Untyped | Self::CapTable => None,
+            Self::Untyped | Self::CapTable | Self::Interrupts | Self::Ports => None,
             Self::Thread => Some(11),
             Self::Endpoint | Self::Notification | Self::Reply => Some(6),
             Self::PageTable | Self::AddressSpace => Some(13),
@@ -114,9 +122,20 @@ pub struct Capability {
     pub device: bool,
     /// The address of the table entry where a Page or PageTable is mapped.
     pub mapped: Option<u64>,
+    /// For Interrupts and Ports, the first number and how many there are. Their other
+    /// fields mean nothing and are 0.
+    pub range: Option<(u64, u64)>,
 }
 
 impl Capability {
+    /// A capability for a range of interrupts or ports.
+    pub fn range(kind: Kind, first: u64, count: u64) -> Self {
+        Self {
+            range: Some((first, count)),
+            ..Self::first(kind, 0, 0, false)
+        }
+    }
+
     /// The first capability for a new object: every right, no badge, not used.
     pub fn first(kind: Kind, address: u64, bits: u8, device: bool) -> Self {
         Self {
@@ -128,6 +147,7 @@ impl Capability {
             used: 0,
             device,
             mapped: None,
+            range: None,
         }
     }
 
@@ -143,12 +163,16 @@ impl Capability {
 
     /// Reports whether both name the same object, as the glossary defines it.
     pub fn same_object(&self, other: &Self) -> bool {
-        self.kind != Kind::Untyped && self.kind == other.kind && self.address == other.address
+        let is_object = self.kind != Kind::Untyped && self.range.is_none();
+        is_object && self.kind == other.kind && self.address == other.address
     }
 }
 
 impl fmt::Debug for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((first, count)) = self.range {
+            return write!(f, "{:?} {count} from {first:#x}", self.kind);
+        }
         write!(f, "{:?} {:#x} bits {}", self.kind, self.address, self.bits)?;
         if self.kind == Kind::Untyped {
             write!(f, " used {:#x}", self.used)?;
@@ -399,6 +423,7 @@ pub struct Model {
     bits: BTreeMap<u64, u64>,
     /// What the kernel was told about turns and registers.
     rules: Rules,
+    lines: Lines,
     /// What has happened, for the tally.
     events: Vec<String>,
 }
@@ -429,6 +454,7 @@ impl Model {
             waiting: BTreeMap::new(),
             bits: BTreeMap::new(),
             rules: Rules::new(machine),
+            lines: Lines::default(),
             events: Vec::new(),
         }
     }
@@ -453,9 +479,12 @@ impl Model {
         self.boot_cap(target, cap);
     }
 
-    /// Adds a child of the root, in address order.
+    /// Adds a child of the root, in address order and before the ranges.
     fn boot_cap(&mut self, slot: u64, cap: Capability) {
-        let before = |other: &&u64| self.cap(**other).is_some_and(|c| c.address < cap.address);
+        let before = |other: &&u64| {
+            let other = self.cap(**other);
+            other.is_some_and(|c| c.range.is_none() && c.address < cap.address)
+        };
         let at = self.node(self.root).children.iter().filter(before).count();
         self.insert(slot, cap, self.root, at);
     }
@@ -550,6 +579,7 @@ impl Model {
     pub fn delete(&mut self, slot: u64) {
         self.emptied = None;
         let Some(cap) = self.cap(slot) else { return };
+        self.notice_lost_connection(slot);
         self.clear_mapping_of(slot);
         let node = self.nodes.remove(&slot).unwrap();
         let parent = node.parent.unwrap();
@@ -978,6 +1008,7 @@ impl Model {
 
         // The objects that caps name, and the dying ones.
         let mut objects: Vec<(u64, Capability)> = self.caps().collect();
+        objects.retain(|(_, cap)| cap.range.is_none());
         for header in &self.dying {
             let (kind, bits) = self.containers[header];
             objects.push((*header, Capability::first(kind, *header, bits, false)));
@@ -1023,6 +1054,10 @@ impl Model {
             };
             for pair in node.children.windows(2) {
                 let (one, two) = (object(pair[0]), object(pair[1]));
+                // `check_devices` looks at ranges.
+                if one.range.is_some() || two.range.is_some() {
+                    continue;
+                }
                 if !one.same_object(&two) && one.end() > two.address {
                     return broken(11, pair[0]);
                 }
@@ -1031,6 +1066,9 @@ impl Model {
                 let (inner, Some(outer)) = (object(*child), node.held.cap()) else {
                     continue;
                 };
+                if inner.range.is_some() {
+                    continue;
+                }
                 if outer.kind == Kind::Untyped {
                     let used = outer.address..=outer.address + outer.used;
                     if !used.contains(&inner.address) || !used.contains(&inner.end()) {
@@ -1081,6 +1119,7 @@ impl Model {
         }
         self.check_threads()?;
         self.check_messages()?;
+        self.check_devices()?;
         self.check_mappings()
     }
 }
@@ -1205,5 +1244,25 @@ impl Sabotage<'_> {
         if first.is_some_and(|first| self.0.slots_of(*first).is_empty()) {
             self.0.dying.rotate_left(1);
         }
+    }
+
+    /// Lets the entry of a device Page look like one for RAM.
+    pub fn cache(&mut self, slot: u64) {
+        self.0.cache_entry_of(slot);
+    }
+
+    /// Gives a capability another range.
+    pub fn set_range(&mut self, slot: u64, range: Option<(u64, u64)>) {
+        self.0.cap_mut(slot).range = range;
+    }
+
+    /// Changes what the kernel knows about lines back to what it was.
+    pub fn restore_lines(&mut self, before: &Model) {
+        self.0.lines.clone_from(&before.lines);
+    }
+
+    /// Forgets that an interrupt came again.
+    pub fn forget_second(&mut self, number: u64) {
+        self.0.forget_second_interrupt(number);
     }
 }

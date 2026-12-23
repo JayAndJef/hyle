@@ -34,6 +34,8 @@ pub struct Entry {
     /// The address of the PageTable or Page.
     pub leads_to: u64,
     pub access: Access,
+    /// Whether it has the bits for device memory: "mapped without caching".
+    pub device: bool,
     pub by: By,
 }
 
@@ -53,6 +55,7 @@ impl Model {
             let entry = Entry {
                 leads_to,
                 access,
+                device: false,
                 by,
             };
             self.entries.insert((table, index), entry);
@@ -133,9 +136,6 @@ impl Model {
     ) -> Result<(), Error> {
         let cap = self.cap_of(page, Kind::Page)?;
         let space = self.cap_of(space, Kind::AddressSpace)?;
-        if cap.device {
-            return Err(Error::DeviceMemory);
-        }
         let had = cap.rights.unwrap();
         if !had.read || (access.write && !had.write) || (access.extra && !had.extra) {
             return Err(Error::InvalidAccess);
@@ -154,6 +154,9 @@ impl Model {
             write: access.write,
             execute: access.extra,
         };
+        if cap.device {
+            self.happened("a device Page is mapped".to_owned());
+        }
         self.fill(way[3], &cap, access, page);
         Ok(())
     }
@@ -179,6 +182,7 @@ impl Model {
         let entry = Entry {
             leads_to: cap.address,
             access,
+            device: cap.device,
             by: By::Slot(slot),
         };
         assert!(self.entries.insert(at, entry).is_none(), "{at:x?} was full");
@@ -216,6 +220,12 @@ impl Model {
         // "kcore sets a flag whenever it clears an entry, or finishes an
         // AddressSpace."
         self.flush |= cap.kind == Kind::AddressSpace;
+    }
+
+    pub(super) fn cache_entry_of(&mut self, slot: u64) {
+        for entry in self.entries.values_mut() {
+            entry.device &= entry.by != By::Slot(slot);
+        }
     }
 
     pub(super) fn hand_over_mapping(&mut self, from: u64, to: u64) {
@@ -285,7 +295,8 @@ impl Model {
                 _ => false,
             };
             let entries = self.entries.values().filter(|other| other.by == entry.by);
-            if !allowed || entry.leads_to != cap.address || entries.count() != 1 {
+            let agrees = entry.leads_to == cap.address && entry.device == cap.device;
+            if !allowed || !agrees || entries.count() != 1 {
                 return broken(6, *at);
             }
         }

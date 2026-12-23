@@ -27,6 +27,7 @@ fn the_example_with_a_page_at_one_tebibyte() {
             let expected = Entry {
                 leads_to: object_in(os, table),
                 access: Access::Table,
+                device: false,
                 by: By::Slot(at(table)),
             };
             assert_eq!(os.entry(above, index), Some(expected));
@@ -162,6 +163,7 @@ fn a_mapping_allows_what_was_asked_if_the_capability_does() {
                             write: asked.write,
                             execute: asked.extra,
                         },
+                        device: false,
                         by: By::Slot(at(14)),
                     };
                     assert_eq!(os.entry(lowest, index), Some(expected));
@@ -257,13 +259,13 @@ fn map_page_checks_in_order() {
         assert_eq!(fails(9, 13, far, READ), Error::EmptySlot);
         assert_eq!(fails(10, 9, far, READ), Error::WrongKind);
         assert_eq!(fails(SPACE, 9, far, READ), Error::WrongKind);
-        // The device Page lacks Write, but check 3 is not reached.
+        // The capability lacks Write, but check 3 is not reached.
         assert_eq!(fails(16, 9, far, READ_WRITE), Error::EmptySlot);
         assert_eq!(fails(16, 13, far, READ_WRITE), Error::WrongKind);
         assert_eq!(fails(16, 10, far, READ_WRITE), Error::WrongKind);
-        // 3. Device memory, then 4. the rights.
-        assert_eq!(fails(16, SPACE, far, READ_WRITE), Error::DeviceMemory);
-        assert_eq!(fails(15, SPACE, far, READ), Error::DeviceMemory);
+        // 3. The rights, although no PageTable is there. Device memory is no error.
+        assert_eq!(fails(16, SPACE, far, READ_WRITE), Error::InvalidAccess);
+        assert_eq!(fails(15, SPACE, far, READ), Error::NoPageTable);
         assert_eq!(fails(17, SPACE, far, READ_WRITE), Error::InvalidAccess);
 
         map_three_tables(os, 10, SPACE, ADDRESS);
@@ -272,12 +274,12 @@ fn map_page_checks_in_order() {
             let mapped = os.map_page(page, SPACE, address, access);
             mapped.unwrap_err()
         };
-        // 4, although the capability is mapped. Then 5, although no PageTable is
+        // 3, although the capability is mapped. Then 4, although no PageTable is
         // there or the address is in use.
         assert_eq!(fails(17, far, READ_WRITE), Error::InvalidAccess);
         assert_eq!(fails(17, far, READ), Error::AlreadyMapped);
         assert_eq!(fails(17, ADDRESS, READ), Error::AlreadyMapped);
-        // 6 and 7 cannot apply at once.
+        // 5 and 6 cannot apply at once.
         assert_eq!(fails(14, far, READ), Error::NoPageTable);
         assert_eq!(fails(14, ADDRESS, READ), Error::AddressInUse);
     });

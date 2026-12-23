@@ -20,23 +20,23 @@ const URGENT: u64 = 7;
 /// Many decisions from one random number. Each roll is independent of the ones
 /// before, which parts of one [`Index`] are not. A number of 0, where shortening a
 /// sequence leads to, always rolls 0.
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
-    fn new(op: &Op) -> Self {
+    pub(super) fn new(op: &Op) -> Self {
         let seed = op.picks[6].index(usize::MAX);
         Self(u64::try_from(seed).unwrap())
     }
 
     /// Returns a number below `sides`.
-    fn roll(&mut self, sides: u64) -> u64 {
+    pub(super) fn roll(&mut self, sides: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 20) % sides
     }
 
-    fn one_of<T: Copy>(&mut self, from: &[T]) -> Option<T> {
+    pub(super) fn one_of<T: Copy>(&mut self, from: &[T]) -> Option<T> {
         let count = u64::try_from(from.len()).unwrap();
         let at = (count > 0).then(|| self.roll(count))?;
         Some(from[usize::try_from(at).unwrap()])
@@ -50,7 +50,7 @@ fn can_travel(cap: Capability) -> bool {
 
 impl Run {
     /// Returns every slot that a Thread can name, as its name and its address.
-    fn names(&self, thread: u64) -> Vec<(u64, u64)> {
+    pub(super) fn names(&self, thread: u64) -> Vec<(u64, u64)> {
         let model = self.os.model();
         let table = |slot: u64| model.cap(slot).filter(|cap| cap.kind == Kind::CapTable);
         let Some(own) = table(thread + SLOT) else {
@@ -68,7 +68,7 @@ impl Run {
     }
 
     /// Picks a name for a capability that `suits`.
-    fn name_of(
+    pub(super) fn name_of(
         &self,
         thread: u64,
         dice: &mut Dice,
@@ -81,7 +81,7 @@ impl Run {
     }
 
     /// Picks a name for a slot that is empty.
-    fn empty_name(&self, thread: u64, dice: &mut Dice) -> Option<u64> {
+    pub(super) fn empty_name(&self, thread: u64, dice: &mut Dice) -> Option<u64> {
         let model = self.os.model();
         let mut names = self.names(thread);
         names.retain(|(_, slot)| model.cap(*slot).is_none());
@@ -89,7 +89,7 @@ impl Run {
     }
 
     /// Returns a name that is probably wrong.
-    fn wrong_name(&self, thread: u64, dice: &mut Dice) -> u64 {
+    pub(super) fn wrong_name(&self, thread: u64, dice: &mut Dice) -> u64 {
         let wrong = match dice.roll(7) {
             0 => Some(1000),
             1 => self.empty_name(thread, dice).map(|name| name << 32 | 1),
@@ -118,7 +118,7 @@ impl Run {
     }
 
     /// Finds the place of a slot of a CapTable, whether or not it is full.
-    fn place_of_slot(&self, slot: u64) -> Option<Place> {
+    pub(super) fn place_of_slot(&self, slot: u64) -> Option<Place> {
         let mut tables = containers(&self.os).into_iter();
         tables.find_map(|(first, slots)| {
             let at = slots.iter().position(|other| *other == slot)?;
@@ -171,11 +171,7 @@ impl Run {
     /// the operation is spoiled.
     pub(super) fn ask_alone(&mut self, call: u64, op: &Op) {
         let dice = &mut Dice::new(op);
-        if self.os.model().current().is_none() && self.os.schedule().is_none() {
-            self.actors(op, 1);
-            self.os.schedule();
-        }
-        let Some(caller) = self.os.model().current() else {
+        let Some(caller) = self.somebody(op) else {
             return;
         };
         // Without a caller, `reply` could only fail.
@@ -276,7 +272,7 @@ impl Run {
     }
 
     /// Makes an object of a kind, if there is none that `suits`.
-    fn need(&mut self, op: &Op, kind: Kind, suits: impl Fn(&Self, Capability) -> bool) {
+    pub(super) fn need(&mut self, op: &Op, kind: Kind, suits: impl Fn(&Self, Capability) -> bool) {
         let exists = self.first_place(|_, cap| cap.kind == kind && suits(self, cap));
         if exists.is_none() {
             self.retype(op, Some(kind));
@@ -285,7 +281,7 @@ impl Run {
 
     /// Finds or makes `count` Threads that can run and use the first table, and
     /// returns their addresses. Returns fewer if RAM is short.
-    fn actors(&mut self, op: &Op, count: usize) -> Vec<u64> {
+    pub(super) fn actors(&mut self, op: &Op, count: usize) -> Vec<u64> {
         let mut actors = Vec::new();
         for _ in 0..count {
             let is_free = |run: &Self, cap: Capability| {
@@ -422,7 +418,7 @@ impl Run {
 
     /// Copies the Endpoint that `thread` calls `name`, half of the time, so that the
     /// copy has a badge. Returns the name to use.
-    fn with_badge(&mut self, thread: u64, name: u64, dice: &mut Dice) -> u64 {
+    pub(super) fn with_badge(&mut self, thread: u64, name: u64, dice: &mut Dice) -> u64 {
         if dice.roll(2) == 0 {
             return name;
         }
@@ -439,7 +435,7 @@ impl Run {
 
     /// Copies what `thread` calls `name` with only one or two rights. Returns the name
     /// of the copy, or `name` if there is no room.
-    fn weak_copy(&mut self, thread: u64, name: u64, dice: &mut Dice) -> u64 {
+    pub(super) fn weak_copy(&mut self, thread: u64, name: u64, dice: &mut Dice) -> u64 {
         let target = self.empty_name(thread, dice);
         let model = self.os.model();
         let place = |name: u64| {

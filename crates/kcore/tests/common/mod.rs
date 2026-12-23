@@ -1,6 +1,7 @@
 //! The harness: it makes every call on a kernel and on the model, and compares
 //! the two after each one.
 
+pub mod device;
 pub mod kernel;
 pub mod machine;
 pub mod mem;
@@ -13,6 +14,7 @@ use kcore::cap::{ObjectType, Rights};
 use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 use kcore::ops::{Count, Progress};
 
+use device::Work;
 use kernel::{Kernel, Manner, Pretend, Real};
 use machine::{BootSpace, ODD, X86};
 use mem::Ram;
@@ -63,6 +65,18 @@ pub struct Layout {
     pub thread: Option<(u64, u64)>,
     /// The address space of the first program.
     pub space: Option<BootSpace>,
+    /// What a program needs for devices.
+    pub devices: Option<BootDevices>,
+}
+
+/// Where boot puts what is about interrupts and ports.
+#[derive(Clone, Copy, Debug)]
+pub struct BootDevices {
+    /// The kernel's table for connections, 16 KiB at a multiple of that.
+    pub table: u64,
+    /// The slots for all interrupts and for all ports.
+    pub interrupts: u64,
+    pub ports: u64,
 }
 
 /// What a test runs against.
@@ -255,6 +269,50 @@ pub const REPLY: u64 = 18;
 pub const REPLY_RECV: u64 = 19;
 pub const SIGNAL: u64 = 20;
 pub const WAIT: u64 = 21;
+pub const NARROW: u64 = 22;
+pub const BIND: u64 = 23;
+pub const ACKNOWLEDGE: u64 = 24;
+pub const MESSAGE_OF: u64 = 25;
+pub const PORT_IN: u64 = 26;
+pub const PORT_OUT: u64 = 27;
+
+/// One of the calls 22 to 27, which are about devices and never wait. Slots are
+/// named as a program names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Demand {
+    pub number: u64,
+    /// The arguments. Those that the call does not have are ignored.
+    pub arguments: [u64; 4],
+}
+
+impl Demand {
+    /// Returns all registers. The others hold rubbish that differs in each.
+    fn registers(&self, format: &RegisterFormat) -> [u64; REGISTERS] {
+        let mut registers = Request::new(self.number, 0).registers(format);
+        // On x86-64 these are shared with parts of a message, which come first there.
+        for place in [format.label, format.capability, format.target, format.reply] {
+            registers[place] = 0xbad0_0000_0000_0000 | self.number;
+        }
+        for (place, argument) in format.arguments.into_iter().zip(self.arguments) {
+            registers[place] = argument;
+        }
+        registers[format.number] = self.number;
+        registers
+    }
+
+    /// Returns the name for the tally.
+    fn name(&self) -> &'static str {
+        match self.number {
+            NARROW => "narrow",
+            BIND => "bind",
+            ACKNOWLEDGE => "acknowledge",
+            MESSAGE_OF => "message_of",
+            PORT_IN => "port_in",
+            PORT_OUT => "port_out",
+            other => panic!("{other} is no call about devices"),
+        }
+    }
+}
 
 impl Request {
     /// A call without anything but its first argument.
@@ -375,6 +433,18 @@ impl Os {
             os.kernel.boot_space(target, space);
             if os.closely() {
                 os.model.boot_space(target, space);
+            }
+        }
+        if let Some(devices) = layout.devices {
+            let [interrupts, ports] =
+                [devices.interrupts, devices.ports].map(|slot| layout.table + slot * SLOT);
+            // The design: "`insert_at_boot` puts objects before the first range." So the
+            // table comes last here, although a kernel would make it first.
+            os.kernel.boot_ranges(interrupts, ports);
+            os.kernel.boot_interrupts(devices.table);
+            if os.closely() {
+                os.model.boot_ranges(interrupts, ports);
+                os.model.boot_interrupts(devices.table);
             }
         }
         // The design does not say what the flag is after boot. The kernel asks for
@@ -501,7 +571,8 @@ impl Os {
         let caller = self.kernel.current();
         let format = &self.layout.machine.registers;
         let registers = request.registers(format);
-        self.kernel.enter(&registers);
+        let work = self.kernel.enter(&registers);
+        self.same("the work for the kernel", &work, &None);
         self.look();
         if self.closely() {
             self.model.act(&Deed::Save(registers)).unwrap();
@@ -517,6 +588,62 @@ impl Os {
             None => self.settle(request.name(), &Ok(Waits)),
         }
         result
+    }
+
+    /// Makes a call of M5 as the current Thread, through its registers and `handle`.
+    /// Returns the result and what is left to do for the `kernel` crate.
+    pub fn demand(&mut self, demand: &Demand) -> (Result<(), Error>, Option<Work>) {
+        let caller = self.kernel.current();
+        self.log(format!("{caller:x?} demands {demand:x?}"));
+        let caller = caller.unwrap_or_else(|| self.fail("nobody can make this call"));
+        let format = &self.layout.machine.registers;
+        let registers = demand.registers(format);
+        let work = self.kernel.enter(&registers);
+        self.look();
+        if self.closely() {
+            self.model.act(&Deed::Save(registers)).unwrap();
+            let expected = self.model.handle();
+            self.same("the work for the kernel", &work, &expected);
+        }
+        if self.kernel.current() != Some(caller) {
+            self.fail("the caller does not run any more");
+        }
+        let number = self.kernel.thread(caller).registers[format.number];
+        let result = Error::from_number(number).map_or(Ok(()), Err);
+        if result.is_err() && work.is_some() {
+            self.fail("a call that failed left work");
+        }
+        self.settle(demand.name(), &result);
+        (result, work)
+    }
+
+    /// An interrupt comes. Returns whether its line must be masked.
+    pub fn interrupt(&mut self, number: u64) -> bool {
+        self.log(format!("interrupt {number}"));
+        let is_masked = self.kernel.interrupt(number);
+        self.look();
+        if self.closely() {
+            let expected = self.model.interrupt(number);
+            self.same("whether to mask the line", &is_masked, &expected);
+        }
+        self.settle("interrupt", &Ok(is_masked));
+        is_masked
+    }
+
+    /// Hands over what the kernel has read from a port for the current Thread.
+    pub fn set_port_value(&mut self, value: u32) {
+        self.log(format!("set_port_value({value:#x})"));
+        self.kernel.set_port_value(value);
+        self.look();
+        if self.closely() {
+            self.model.set_port_value(value);
+        }
+        self.settle("set_port_value", &Ok(()));
+    }
+
+    /// Reports whether any interrupt is connected.
+    pub fn has_connection(&self) -> bool {
+        self.kernel.has_connection()
     }
 
     /// The current Thread causes a fault. Returns whether anybody is told.
@@ -1005,6 +1132,8 @@ impl Os {
         if self.seen != self.model.picture() {
             self.fail("the states differ");
         }
+        let connected = self.kernel.has_connection();
+        self.same("has_connection", &connected, &self.model.has_connection());
         if let Err(broken) = self.kernel.check() {
             self.fail(&broken);
         }
@@ -1112,6 +1241,7 @@ const LAYOUT: Layout = Layout {
     ],
     thread: None,
     space: None,
+    devices: None,
 };
 
 /// The first program's Thread, in slot 2.
@@ -1171,12 +1301,40 @@ const SPACES: Layout = Layout {
             (0x2000, 0x4b_9000, 1),
         ],
     }),
+    devices: None,
 };
 
 /// The same with the formats of x86-64.
 const SPACES_X86: Layout = Layout {
     machine: &X86,
     ..SPACES
+};
+
+/// Where the kernel's table for connections is.
+pub const CONNECTIONS: u64 = 0x4b_c000;
+
+/// All interrupts in slot 4 and all ports in slot 5, as `abi.md` says.
+pub const INTERRUPTS: u64 = 4;
+pub const PORTS: u64 = 5;
+
+const BOOT_DEVICES: BootDevices = BootDevices {
+    table: CONNECTIONS,
+    interrupts: INTERRUPTS,
+    ports: PORTS,
+};
+
+/// As `SPACES`, for a test that needs interrupts and ports. The last 32 KiB of RAM
+/// belong to nobody.
+const DEVICES: Layout = Layout {
+    blocks: 72,
+    devices: Some(BOOT_DEVICES),
+    ..SPACES
+};
+
+/// The same with the formats of x86-64.
+const DEVICES_X86: Layout = Layout {
+    machine: &X86,
+    ..DEVICES
 };
 
 /// Runs a directed test against the model, then against the core.
@@ -1200,6 +1358,26 @@ pub fn check_messages(test: impl Fn(&mut Os)) {
     check_in(&SPACES, &test);
     if !cfg!(miri) {
         check_in(&SPACES_X86, &test);
+    }
+}
+
+/// As [`check_messages`], for a test that needs interrupts and ports.
+pub fn check_devices(test: impl Fn(&mut Os)) {
+    check_in(&DEVICES, &test);
+    if !cfg!(miri) {
+        check_devices_x86(test);
+    }
+}
+
+/// As [`check_devices`], only with the registers of x86-64.
+pub fn check_devices_x86(test: impl Fn(&mut Os)) {
+    check_in(&DEVICES_X86, test);
+}
+
+/// As [`on_core`], for a test that needs interrupts and ports.
+pub fn on_core_with_devices(test: impl Fn(&mut Os)) {
+    if std::env::var_os(MODEL_ONLY).is_none() {
+        test(&mut Os::boot(&DEVICES, Subject::Core, Watch::Loosely));
     }
 }
 

@@ -18,13 +18,14 @@ use kcore::ops::{BootObject, Budget, Core, Count, Progress};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
+use super::device::{Work, interrupt, sources};
 use super::machine::{ADDRESS, BootSpace, fill_boot_tables};
 use super::mem::Ram;
 use super::model::{
     Access, By, Capability, Entry, Found, Held, Kind, Model, Picture, Place, Priorities, SLOT,
     State, Step, Thread, Tree, entry_address,
 };
-use super::{Deed, REPLY_RECV, SIGNAL};
+use super::{ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, REPLY_RECV, SIGNAL};
 
 /// The calls that the tests make. Slots are given by address, and the caller has
 /// found them with `find` first.
@@ -33,6 +34,10 @@ pub trait Kernel {
     fn boot_untyped(&mut self, target: u64, start: u64, bits: u8, device: bool);
     fn boot_thread(&mut self, target: u64, object: u64);
     fn boot_space(&mut self, target: u64, space: &BootSpace);
+    /// Makes the kernel's table for connections. The computer has the interrupts of
+    /// [`wire`](super::device::wire).
+    fn boot_interrupts(&mut self, table: u64);
+    fn boot_ranges(&mut self, interrupts: u64, ports: u64);
     fn find(&self, place: Place) -> Result<u64, Error>;
     /// Looks for `count` neighbouring slots. `Slots` does not tell which ones it
     /// holds, so only the error can be checked here.
@@ -44,9 +49,14 @@ pub trait Kernel {
     fn act(&mut self, deed: &Deed<u64>) -> Result<(), Error>;
     /// Enters the kernel for a call that finishes in one run: saves the registers
     /// in the current Thread and handles the call that they ask for.
-    fn enter(&mut self, registers: &[u64; REGISTERS]);
+    fn enter(&mut self, registers: &[u64; REGISTERS]) -> Option<Work>;
     /// The current Thread caused a fault. Returns whether anybody is told.
     fn fault(&mut self, words: [u64; 4]) -> bool;
+    /// An interrupt has come. Returns whether its line must be masked.
+    fn interrupt(&mut self, number: u64) -> bool;
+    /// Hands over what `port_in` has read.
+    fn set_port_value(&mut self, value: u32);
+    fn has_connection(&self) -> bool;
     fn schedule(&mut self) -> Option<u64>;
     fn take_flush(&mut self) -> bool;
     /// Runs a long call once. Also returns how many steps are left.
@@ -181,7 +191,9 @@ impl Real {
             // Links are stored plus 1.
             link => By::Slot(link - 1),
         };
-        let bits = raw & !ADDRESS;
+        // "Mapped without caching": all the bits for device memory, or none of them.
+        let device = raw & format.device == format.device;
+        let bits = raw & !ADDRESS & if device { !format.device } else { u64::MAX };
         let page = format.pages.iter().position(|page| *page == bits);
         // On x86-64, a Page with every access has the same bits as a table. What the
         // capability names tells them apart.
@@ -204,6 +216,7 @@ impl Real {
         Ok(Some(Entry {
             leads_to,
             access,
+            device,
             by,
         }))
     }
@@ -484,6 +497,8 @@ fn held(cap: Cap) -> Held {
             ..new(Kind::Notification, object)
         },
         Cap::Reply { object } => new(Kind::Reply, object),
+        Cap::Interrupts { first, count } => Capability::range(Kind::Interrupts, first, count),
+        Cap::Ports { first, count } => Capability::range(Kind::Ports, first, count),
         Cap::PageTable { object, mapped } => Capability {
             mapped: mapped.map(PhysAddr::raw),
             ..new(Kind::PageTable, object)
@@ -531,6 +546,17 @@ impl Kernel for Real {
         let target = self.slot(target);
         let top = PhysAddr::new(top);
         self.core.boot_object(target, BootObject::AddressSpace, top);
+    }
+
+    fn boot_interrupts(&mut self, table: u64) {
+        self.core.boot_interrupts(PhysAddr::new(table), sources());
+        // No program can name the slots of this table, so nobody asks for them.
+        self.walk(true);
+    }
+
+    fn boot_ranges(&mut self, interrupts: u64, ports: u64) {
+        let (interrupts, ports) = (self.slot(interrupts), self.slot(ports));
+        self.core.boot_ranges(interrupts, ports);
     }
 
     fn find(&self, place: Place) -> Result<u64, Error> {
@@ -607,9 +633,21 @@ impl Kernel for Real {
         }
     }
 
-    fn enter(&mut self, registers: &[u64; REGISTERS]) {
+    fn enter(&mut self, registers: &[u64; REGISTERS]) -> Option<Work> {
         self.core.save_registers(registers);
-        handle(&mut self.core, &mut Budget::new(NonZeroU32::MIN));
+        handle(&mut self.core, &mut Budget::new(NonZeroU32::MIN)).map(Work::from)
+    }
+
+    fn interrupt(&mut self, number: u64) -> bool {
+        self.core.interrupt(interrupt(number))
+    }
+
+    fn set_port_value(&mut self, value: u32) {
+        self.core.set_port_value(value);
+    }
+
+    fn has_connection(&self) -> bool {
+        self.core.has_connection()
     }
 
     fn fault(&mut self, words: [u64; 4]) -> bool {
@@ -949,11 +987,33 @@ pub enum Bug {
     LostFaultGoesOn,
     /// `sweep` takes a dying Endpoint only after older containers.
     EndpointsWaitBehindTables,
+    /// A device Page is mapped like RAM, with caching.
+    DevicePageIsCached,
+    /// A narrowed range becomes a sibling of its source.
+    NarrowIsSibling,
+    /// `narrow` allows every number that exists.
+    NarrowIgnoresSource,
+    /// Only the first port of an access must be in the range.
+    PortsIgnoreSize,
+    /// A connection becomes a sibling of the capability given.
+    ConnectionIsSibling,
+    /// `bind` leaves an old connection where it is.
+    BindKeepsOld,
+    /// A new driver must acknowledge what the old one has heard.
+    BindKeepsWaiting,
+    /// An interrupt that comes again before `acknowledge` is lost.
+    SecondInterruptIsLost,
+    /// A line that comes again stays switched on.
+    SecondInterruptMasksNothing,
+    /// A line stays on although nobody is connected any more.
+    LostConnectionMasksNothing,
+    /// `acknowledge` lets the line come again, but does not signal.
+    AcknowledgeIsSilent,
 }
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 47] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -990,12 +1050,25 @@ impl Bug {
         Self::LostReplySaysCancelled,
         Self::LostFaultGoesOn,
         Self::EndpointsWaitBehindTables,
+        Self::DevicePageIsCached,
+        Self::NarrowIsSibling,
+        Self::NarrowIgnoresSource,
+        Self::PortsIgnoreSize,
+        Self::ConnectionIsSibling,
+        Self::BindKeepsOld,
+        Self::BindKeepsWaiting,
+        Self::SecondInterruptIsLost,
+        Self::SecondInterruptMasksNothing,
+        Self::LostConnectionMasksNothing,
+        Self::AcknowledgeIsSilent,
     ];
 
-    /// Returns the milestone whose calls can show the bug: 2, 3 or 4.
+    /// Returns the milestone whose calls can show the bug: 2 to 5.
     pub fn milestone(self) -> u32 {
         let place = |bug| Self::ALL.iter().position(|other| *other == bug);
-        if place(self) >= place(Self::LastIsServedFirst) {
+        if place(self) >= place(Self::DevicePageIsCached) {
+            5
+        } else if place(self) >= place(Self::LastIsServedFirst) {
             4
         } else if place(self) >= place(Self::MoveForgetsBackLink) {
             3
@@ -1105,6 +1178,65 @@ impl Pretend {
         }
     }
 
+    /// Makes one of the calls of M5 wrongly, if this stand-in has a bug there.
+    fn device_call(&mut self, before: &Model, registers: &[u64; REGISTERS]) -> Option<Work> {
+        let format = self.format;
+        let (Some(caller), Manner::Buggy(bug)) = (before.current(), self.manner) else {
+            return self.model.handle();
+        };
+        let number = registers[format.number];
+        let [first, second, third, _, _] = format.arguments.map(|place| registers[place]);
+        let source = before.named(caller, first).ok();
+        let range = source.and_then(|slot| before.cap(slot)?.range);
+        if let (Some(source), Some(range)) = (source, range) {
+            let widened = match (bug, number) {
+                (Bug::NarrowIgnoresSource, NARROW) => Some((0, 176)),
+                (Bug::PortsIgnoreSize, PORT_IN | PORT_OUT) => Some((range.0, range.1 + 3)),
+                _ => None,
+            };
+            if let Some(widened) = widened {
+                self.model.sabotage().set_range(source, Some(widened));
+                let work = self.model.handle();
+                self.model.sabotage().set_range(source, Some(range));
+                return work;
+            }
+        }
+        let work = self.model.handle();
+        if self.model.thread(caller).unwrap().registers[format.number] != 0 {
+            return work;
+        }
+        match (bug, number) {
+            (Bug::NarrowIsSibling, NARROW) => {
+                self.model.sabotage().promote_first_child(source.unwrap());
+            }
+            (Bug::ConnectionIsSibling, BIND) if third != 0 => {
+                let notification = before.named(caller, third).unwrap();
+                self.model.sabotage().promote_first_child(notification);
+            }
+            (Bug::BindKeepsOld, BIND) if before.connection(second).is_some() => {
+                self.model = before.clone();
+                self.model.act(&Deed::Save(*registers)).unwrap();
+                let mut change = self.model.sabotage();
+                change.thread(caller).registers[format.number] = 0;
+            }
+            (Bug::BindKeepsWaiting, BIND) if third != 0 && before.is_waiting(second) => {
+                self.model.sabotage().restore_lines(before);
+            }
+            (Bug::AcknowledgeIsSilent, ACKNOWLEDGE)
+                if matches!(work, Some(Work::Unmask(_))) && self.model.is_waiting(second) =>
+            {
+                let lines = self.model.clone();
+                self.model = before.clone();
+                self.model.sabotage().restore_lines(&lines);
+                self.model.act(&Deed::Save(*registers)).unwrap();
+                let mut change = self.model.sabotage();
+                change.thread(caller).registers[format.number] = 0;
+            }
+            _ => {}
+        }
+        work
+    }
+
     fn run_steps(&mut self, call: &Found, left: &mut u32) -> Result<Progress, Error> {
         let cautious = self.manner == Manner::Cautious;
         let budget = *left;
@@ -1186,6 +1318,14 @@ impl Kernel for Pretend {
         self.model.boot_space(target, space);
     }
 
+    fn boot_interrupts(&mut self, table: u64) {
+        self.model.boot_interrupts(table);
+    }
+
+    fn boot_ranges(&mut self, interrupts: u64, ports: u64) {
+        self.model.boot_ranges(interrupts, ports);
+    }
+
     fn find(&self, place: Place) -> Result<u64, Error> {
         self.model.find(place)
     }
@@ -1253,6 +1393,9 @@ impl Kernel for Pretend {
         self.spoil_messages(&before);
         let bug = |bug| self.manner == Manner::Buggy(bug);
         match *deed {
+            Deed::MapPage { page, .. } if bug(Bug::DevicePageIsCached) => {
+                self.model.sabotage().cache(page);
+            }
             Deed::Unmap { slot } if bug(Bug::UnmapKeepsContents) => {
                 let is_table = before.cap(slot).unwrap().kind == Kind::PageTable;
                 if is_table && before.cap(slot).unwrap().mapped.is_none() {
@@ -1282,15 +1425,18 @@ impl Kernel for Pretend {
         Ok(())
     }
 
-    fn enter(&mut self, registers: &[u64; REGISTERS]) {
+    fn enter(&mut self, registers: &[u64; REGISTERS]) -> Option<Work> {
         let before = self.model.clone();
         let caller = before.current();
         self.model.act(&Deed::Save(*registers)).unwrap();
+        let number = registers[self.format.number];
+        if (NARROW..=PORT_OUT).contains(&number) {
+            return self.device_call(&before, registers);
+        }
         self.model.handle();
         self.spoil_messages(&before);
-        let number = registers[self.format.number];
         let (Some(caller), Manner::Buggy(bug)) = (caller, self.manner) else {
-            return;
+            return None;
         };
         let called = self
             .model
@@ -1313,6 +1459,28 @@ impl Kernel for Pretend {
                 change.thread(caller).registers[self.format.number] = Error::NoCaller.number();
             }
         }
+        None
+    }
+
+    fn interrupt(&mut self, number: u64) -> bool {
+        let was_waiting = self.model.is_waiting(number);
+        let is_connected = self.model.connection(number).is_some();
+        let is_masked = self.model.interrupt(number);
+        let is_second = was_waiting && is_connected && is_masked;
+        if self.has(Bug::SecondInterruptIsLost) && is_second {
+            self.model.sabotage().forget_second(number);
+        }
+        is_masked
+            && !(self.has(Bug::SecondInterruptMasksNothing) && is_second)
+            && !(self.has(Bug::LostConnectionMasksNothing) && !is_connected)
+    }
+
+    fn set_port_value(&mut self, value: u32) {
+        self.model.set_port_value(value);
+    }
+
+    fn has_connection(&self) -> bool {
+        self.model.has_connection()
     }
 
     fn fault(&mut self, words: [u64; 4]) -> bool {
