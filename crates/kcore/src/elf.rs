@@ -13,6 +13,7 @@
 
 use crate::addr::SizeBits;
 use crate::boot::BootError;
+use crate::bytes::{bytes_at, u16_at, u32_at, u64_at};
 
 /// The size of the header at the start of the file.
 const HEADER: usize = 64;
@@ -253,34 +254,19 @@ impl<'a> Program<'a> {
     }
 }
 
-/// Returns the `N` bytes at `offset`, or `None` if they are not all there.
-fn bytes_at<const N: usize>(from: &[u8], offset: usize) -> Option<[u8; N]> {
-    let bytes = from.get(offset..offset.checked_add(N)?)?;
-    <[u8; N]>::try_from(bytes).ok()
-}
-
 /// Reads a number of 2 bytes, lowest byte first.
 fn read_u16(from: &[u8], offset: usize) -> Result<u16, BootError> {
-    match bytes_at(from, offset) {
-        Some(bytes) => Ok(u16::from_le_bytes(bytes)),
-        None => Err(BootError::CutShort),
-    }
+    u16_at(from, offset).ok_or(BootError::CutShort)
 }
 
 /// Reads a number of 4 bytes, lowest byte first.
 fn read_u32(from: &[u8], offset: usize) -> Result<u32, BootError> {
-    match bytes_at(from, offset) {
-        Some(bytes) => Ok(u32::from_le_bytes(bytes)),
-        None => Err(BootError::CutShort),
-    }
+    u32_at(from, offset).ok_or(BootError::CutShort)
 }
 
 /// Reads a number of 8 bytes, lowest byte first.
 fn read_u64(from: &[u8], offset: usize) -> Result<u64, BootError> {
-    match bytes_at(from, offset) {
-        Some(bytes) => Ok(u64::from_le_bytes(bytes)),
-        None => Err(BootError::CutShort),
-    }
+    u64_at(from, offset).ok_or(BootError::CutShort)
 }
 
 /// Reads a position in the file. One that does not fit in a pointer is outside
