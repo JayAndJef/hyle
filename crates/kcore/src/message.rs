@@ -1770,6 +1770,8 @@ mod tests {
             make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
             let mut runs = 0;
             switch_to(&mut program, CLIENT);
+            // Little is left, so that the test is short.
+            program.core.charge(MACHINE.turn - 20);
             while program.core.current() != Some(program.object(OTHER)) {
                 let call = if program.core.current() == Some(program.object(CLIENT)) {
                     call(BADGED, 1)
@@ -1782,7 +1784,7 @@ mod tests {
                 handle(&mut program.core, &mut steps(1));
                 assert!(program.core.schedule().is_some());
                 runs += 1;
-                assert!(runs <= 2 * MACHINE.turn, "the third Thread never runs");
+                assert!(runs <= 40, "the third Thread never runs");
             }
             program.check_rules();
         });
