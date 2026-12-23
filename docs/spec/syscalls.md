@@ -1,8 +1,6 @@
 # System calls
 
-A system call is how a program asks the kernel to do something. This page specifies the calls for capabilities, address spaces and Threads.
-
-**Not specified yet:** interrupts and I/O ports (M5).
+A system call is how a program asks the kernel to do something. This page specifies all calls.
 
 ## Naming a slot
 
@@ -52,6 +50,8 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `NoCaller` | No Thread waits for the answer of this Reply |
 | `Cancelled` | The wait has ended, and no message has passed |
 | `NoReply` | The message has arrived, but no answer will come |
+| `OutOfRange` | A number is not in the range that the capability names |
+| `InvalidInterrupt` | The computer has no such interrupt, or it cannot be used in this way |
 
 If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The exceptions are:
 
@@ -142,11 +142,10 @@ Checks, in order:
 
 1. `address` is a multiple of 4,096 below `0x7fff_ffff_f000` (`InvalidAddress`), and `access` has the bit for Read and no unknown one (`InvalidAccess`).
 2. `page` holds a Page, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `page`.
-3. The Page is not device memory: `DeviceMemory`. M5 lifts this.
-4. The capability has every right in `access`: `InvalidAccess`.
-5. The capability is not mapped: `AlreadyMapped`.
-6. All three PageTables on the way exist: `NoPageTable`.
-7. Nothing is mapped at the address: `AddressInUse`.
+3. The capability has every right in `access`: `InvalidAccess`.
+4. The capability is not mapped: `AlreadyMapped`.
+5. All three PageTables on the way exist: `NoPageTable`.
+6. Nothing is mapped at the address: `AddressInUse`.
 
 ## map_table
 
@@ -244,6 +243,30 @@ Checks, in order: `reply` holds a Reply (`EmptySlot`, `WrongKind`). If `capabili
 `wait(notification)` returns the bits that are set and clears them, or waits until some are. The capability needs the Read right. It can fail with `Cancelled`.
 
 Checks of both, in order: the slot holds a Notification (`EmptySlot`, `WrongKind`), it has the right (`MissingRight`).
+
+## narrow
+
+`narrow(source, target, first, count)` puts a capability for a part of a range into an empty slot. The new one is a child of the source.
+
+Checks, in order: `count` is at least 1 (`InvalidCount`), `source` holds Interrupts or Ports (`EmptySlot`, `WrongKind`), all `count` numbers from `first` on exist and are in its range (`OutOfRange`), `target` is empty (`SlotInUse`).
+
+## bind and acknowledge
+
+`bind(interrupts, number, notification)` connects an interrupt with a Notification and switches it on. If `notification` is 0, it ends the connection instead. `acknowledge(interrupts, number)` says that the driver has served the device. [Devices](devices.md#interrupts) explains both.
+
+Checks, in order: `interrupts` holds Interrupts (`EmptySlot`, `WrongKind`), `number` is in its range (`OutOfRange`), it is a message or the computer has a line with this number (`InvalidInterrupt`). For `bind` also, if it is not 0: `notification` holds a Notification (`EmptySlot`, `WrongKind`) with the Write right (`MissingRight`).
+
+## message_of
+
+`message_of(interrupts, number)` returns the address and the value that a device must write to send this interrupt as a message.
+
+Checks, in order: as for `acknowledge`, but `InvalidInterrupt` if the number is below 128.
+
+## port_in and port_out
+
+`port_in(ports, port, size)` returns what a port holds. `port_out(ports, port, size, value)` writes to it.
+
+Checks, in order: `size` is 1, 2 or 4 (`InvalidSize`), `ports` holds Ports (`EmptySlot`, `WrongKind`), all of the `size` ports from `port` on are in its range (`OutOfRange`). Bits of `value` that do not fit into `size` bytes are ignored.
 
 ## Long calls
 

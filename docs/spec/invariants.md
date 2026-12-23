@@ -16,10 +16,10 @@ These rules hold before and after every kernel operation, including an operation
 
 8. **Links agree.** The links between slots form one tree below the root. If a slot names another as its neighbour, parent or child, that slot names it back.
 9. **The tree is complete.** Besides the root, the tree holds exactly the non-empty slots of live and dying containers and the headers of [dying objects](objects.md#who-empties-a-dying-object), each once.
-10. **Copies stay together.** A child of a capability that is neither an Untyped nor the root names the same object as its parent. A PageTable has no children, because it cannot be copied.
-11. **Children are in address order.** Two neighbouring children of one parent either name the same object, which two Untypeds or two PageTables never do, or the first one's object ends at or before the start of the second one's.
+10. **Copies stay together.** A child of a capability that is neither an Untyped nor the root names the same object as its parent. A PageTable has no children, because it cannot be copied. For Interrupts and Ports, which name no object: a child is of the same kind, and its range lies within that of its parent.
+11. **Children are in address order.** This is about capabilities that name an object. Interrupts and Ports are below the root only as its last children. Two neighbouring children of one parent either name the same object, which two Untypeds or two PageTables never do, or the first one's object ends at or before the start of the second one's.
 12. **A copy never gains power.** A child that names the same object as its parent has no right that the parent lacks. If the parent has a badge, the child has the same badge.
-13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished.
+13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished. A range of Interrupts lies within 0 to 175, one of Ports within 0 to 65,535, and neither is empty.
 14. **Dying objects are listed.** The kernel's list of dying objects holds exactly the containers, and the Endpoints and Notifications where a Thread waited when their last capability was deleted, that no capability names and that are not finished, each once.
 15. **An empty slot is all zero.** So is the header of a live container, and every live Endpoint, Notification and Reply apart from the fields that rules 17 and 18 describe.
 
@@ -42,9 +42,14 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 22. **Old translations are announced.** If the processor may remember an entry that was cleared, the kernel's flag for that is set, and it is set until the processor has forgotten them. No RAM is reset while it is set.
 23. **Every Thread can be returned to.** The saved registers of a Thread have the segments of a program and only flags that a program can set, besides the one that lets interrupts in.
 
+## Devices
+
+24. **Device memory is apart from RAM.** No device Untyped and no Page made from one overlaps RAM that the kernel can reach.
+25. **Connections are signals.** Each slot of the kernel's table for interrupts is empty or holds a capability for a Notification with the Write right. Slot 1 holds the one for the table itself, and no other capability names that table.
+
 ## What follows from them
 
-- **Finding the last capability takes three comparisons.** Compare a capability with its previous neighbour, its next neighbour and its first child. If none names the same object, it is the last one. A copy further away would break rule 10 or 11. If the parent names the object, so do all siblings, and an only child has its parent as its neighbour.
+- **Finding the last capability takes three comparisons.** Compare a capability with its previous neighbour, its next neighbour and its first child. If none names the same object, it is the last one. Interrupts and Ports name no object, and never lie between two that do. A copy further away would break rule 10 or 11. If the parent names the object, so do all siblings, and an only child has its parent as its neighbour.
 - **An Untyped without children contains nothing.** Every live object has a capability in the tree (rule 9), and every dying container has its header there. By rules 4 and 11 they are below the Untyped they were made from. So it is safe to reset.
 - **No old mapping survives.** A Page is finished only with its last capability, and deleting a capability removes its mapping (rule 6). So when RAM is reused, no entry points to it.
 - **No old reference to a table survives.** When a table is finished, its back links lead to every capability that names one of its entries. Entries made at boot have no capability and are skipped. Those capabilities then forget the entry.

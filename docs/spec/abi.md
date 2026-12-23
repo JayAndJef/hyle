@@ -2,8 +2,6 @@
 
 This page fixes how a program calls the kernel, and what the first program finds when it starts. The crate `abi` holds the same numbers for the kernel and for programs. What each call does is in [System calls](syscalls.md).
 
-**Not done:** calls for interrupts and I/O ports. M5 adds them.
-
 ## Registers
 
 A program puts numbers into registers and executes the `syscall` instruction.
@@ -47,6 +45,12 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 | 19 | `reply_recv` | endpoint, message |
 | 20 | `signal` | notification |
 | 21 | `wait` | notification |
+| 22 | `narrow` | source, target, first, count |
+| 23 | `bind` | interrupts, number, notification |
+| 24 | `acknowledge` | interrupts, number |
+| 25 | `message_of` | interrupts, number |
+| 26 | `port_in` | ports, port, size |
+| 27 | `port_out` | ports, port, size, value |
 | 0xd000 | `debug_write` | one byte |
 | 0xd001 | `debug_exit` | 0 for success, anything else for failure |
 
@@ -74,7 +78,7 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 
 `r12` becomes 0 so that a server that calls `reply_recv` in a loop does not send a capability by accident. A call ignores the registers for parts that it does not have, such as the label for `recv`.
 
-`wait` returns the bits in `rdi`.
+`wait` returns the bits in `rdi`, and `port_in` the value that it has read. `message_of` returns the address in `rdi` and the value in `rsi`.
 
 ## Errors
 
@@ -106,6 +110,8 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 | 24 | `NoCaller` |
 | 25 | `Cancelled` |
 | 26 | `NoReply` |
+| 27 | `OutOfRange` |
+| 28 | `InvalidInterrupt` |
 
 ## The first program
 
@@ -125,7 +131,10 @@ Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two
 | 1 | The CapTable itself |
 | 2 | Its Thread |
 | 3 | Its AddressSpace |
-| 4 and up | One Untyped for each block of free RAM, largest first. At most 500, and the smallest are left out |
+| 4 | Interrupts, for all numbers |
+| 5 | Ports, for all ports |
+| 6 and up | One Untyped for each block of free RAM, largest first. At most 200, and the smallest are left out |
+| After those | One Untyped for each block of device memory, by address. At most 150, and the smallest are left out |
 
 The remaining slots are empty.
 
@@ -137,11 +146,14 @@ Every field is a 64-bit number, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6c6f_634f_5300_0001`: "locOS" and the version of this layout |
+| `magic` | `0x6c6f_634f_5300_0002`: "locOS" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
-| `untyped_count` | How many Untypeds there are |
-| `untyped` | For each of up to 500 Untypeds, its size as a power of two |
+| `untyped_count` | How many Untypeds of RAM there are |
+| `device_count` | How many Untypeds of device memory there are |
+| `firmware` | The physical address of the firmware's root table (RSDP), or 0 if there is none |
+| `untyped` | 200 numbers: for each Untyped of RAM, its size as a power of two. The rest are 0 |
+| `devices` | 150 pairs of numbers: for each Untyped of device memory, its physical address, and its size as a power of two. The rest are 0 |
 
-The Untyped at position 0 of the list is in slot 4, the next one in slot 5, and so on. The list does not say where in RAM they are.
+The Untyped at position 0 of `untyped` is in slot 6, the next one in slot 7, and so on. Those of device memory follow: the first is in slot 6 + `untyped_count`. The list does not say where in RAM the others are.
 
-**Example:** a computer with 512 MiB might give `untyped_count` 9 and sizes starting with 28, 27, 26. Slot 4 then holds an Untyped of 2^28 bytes, which is 256 MiB.
+**Example:** a computer with 512 MiB might give `untyped_count` 9 and sizes starting with 28, 27, 26. Slot 6 then holds an Untyped of 2^28 bytes, which is 256 MiB. Slot 15 holds the first one of device memory.

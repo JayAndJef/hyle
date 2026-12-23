@@ -2,8 +2,6 @@
 
 Everything a program can ask the kernel for is a kernel object, and every request names an object through a capability. This page says which objects exist, how large they are, and what a capability records about them.
 
-**Not specified yet:** interrupts and I/O ports (M5).
-
 ## Object types
 
 | Object | Size in bytes | Made by retype | Holds slots |
@@ -22,7 +20,7 @@ Every object starts at a multiple of its own size.
 
 The first 4,096 bytes of a PageTable or AddressSpace are the entries that the processor reads. The rest says, for each entry, which slot holds the capability that is mapped there.
 
-IrqHandler and IoPortRange are capabilities without an object in RAM. M5 adds them.
+Interrupts and Ports are [capabilities without an object](devices.md#permissions-without-an-object).
 
 ### Objects that hold slots
 
