@@ -3,7 +3,6 @@
 //!
 //! `docs/spec/abi.md` specifies all of it.
 //!
-//! **Not done:** calls for interrupts and I/O ports. M5 adds them.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -51,6 +50,18 @@ pub mod number {
     pub const SIGNAL: u64 = 20;
     /// Waits until bits are set in a Notification.
     pub const WAIT: u64 = 21;
+    /// Makes a capability for a part of a range of interrupts or ports.
+    pub const NARROW: u64 = 22;
+    /// Connects an interrupt with a Notification.
+    pub const BIND: u64 = 23;
+    /// Says that a driver has served the device behind an interrupt.
+    pub const ACKNOWLEDGE: u64 = 24;
+    /// Returns what a device must write to send an interrupt as a message.
+    pub const MESSAGE_OF: u64 = 25;
+    /// Reads from an I/O port.
+    pub const PORT_IN: u64 = 26;
+    /// Writes to an I/O port.
+    pub const PORT_OUT: u64 = 27;
     /// Sends one byte to the serial port. Only in debug builds of the kernel.
     pub const DEBUG_WRITE: u64 = 0xd000;
     /// Ends QEMU and reports a result. Only in debug builds of the kernel.
@@ -152,6 +163,16 @@ impl SlotName {
     }
 }
 
+/// An Untyped of device memory in the boot information.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeviceBlock {
+    /// Its physical address.
+    pub start: u64,
+    /// Its size as a power of two.
+    pub size: u64,
+}
+
 /// What the kernel tells the first program about its capabilities. It fills one
 /// Page, whose address is in `rdi` when the program starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,26 +182,38 @@ pub struct BootInfo {
     pub magic: u64,
     /// The last valid index of the program's CapTable.
     pub slots: u64,
-    /// How many Untypeds there are.
+    /// How many Untypeds of RAM there are.
     pub untyped_count: u64,
-    /// The size of each Untyped as a power of two. The first is in slot
+    /// How many Untypeds of device memory there are.
+    pub device_count: u64,
+    /// The physical address of the firmware's root table (RSDP), or 0.
+    pub firmware: u64,
+    /// The size of each Untyped of RAM as a power of two. The first is in slot
     /// [`BootInfo::FIRST_UNTYPED`], and the others follow.
     pub untyped: [u64; Self::MAX_UNTYPED],
+    /// Each Untyped of device memory. They are in the slots after those of RAM.
+    pub devices: [DeviceBlock; Self::MAX_DEVICES],
 }
 
 impl BootInfo {
     /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0001;
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0002;
     /// The slot with the capability for the program's own CapTable.
     pub const TABLE: u32 = 1;
     /// The slot with the capability for the program's Thread.
     pub const THREAD: u32 = 2;
     /// The slot with the capability for its AddressSpace.
     pub const ADDRESS_SPACE: u32 = 3;
-    /// The slot with the largest Untyped.
-    pub const FIRST_UNTYPED: u32 = 4;
-    /// The most Untypeds that fit into the list.
-    pub const MAX_UNTYPED: usize = 500;
+    /// The slot with the capability for all interrupts.
+    pub const INTERRUPTS: u32 = 4;
+    /// The slot with the capability for all I/O ports.
+    pub const PORTS: u32 = 5;
+    /// The slot with the largest Untyped of RAM.
+    pub const FIRST_UNTYPED: u32 = 6;
+    /// The most Untypeds of RAM that fit into the list.
+    pub const MAX_UNTYPED: usize = 200;
+    /// The most Untypeds of device memory that fit into the list.
+    pub const MAX_DEVICES: usize = 150;
 }
 
 /// Why the kernel refused a system call.
@@ -249,11 +282,15 @@ pub enum Error {
     Cancelled,
     /// The message has arrived, but no answer will come.
     NoReply,
+    /// A number is not in the range that the capability names.
+    OutOfRange,
+    /// The computer has no such interrupt, or it cannot be used in this way.
+    InvalidInterrupt,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -280,6 +317,8 @@ impl Error {
         Self::NoCaller,
         Self::Cancelled,
         Self::NoReply,
+        Self::OutOfRange,
+        Self::InvalidInterrupt,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -310,7 +349,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(27), None);
+        assert_eq!(Error::from_number(29), None);
     }
 
     #[test]

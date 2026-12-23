@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use abi::BootInfo;
+use abi::{BootInfo, DeviceBlock};
 use kcore::addr::{PhysAddr, SizeBits};
 use kcore::boot::{Block, BootError, FreeRam, table_size};
 use kcore::elf::{Program, Segment};
@@ -367,7 +367,11 @@ fn build_core(
         magic: BootInfo::MAGIC,
         slots: size.bytes() / SlotAddr::SIZE - 1,
         untyped_count: 0,
+        // M5 fills in the fields about devices.
+        device_count: 0,
+        firmware: 0,
         untyped: [0; BootInfo::MAX_UNTYPED],
+        devices: [DeviceBlock::default(); BootInfo::MAX_DEVICES],
     };
     for (index, entry) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
         let target = slot(&core, index);
