@@ -74,9 +74,9 @@ pub(crate) enum Link {
     FirstChild,
     /// The last child.
     LastChild,
-    /// In the header of a dying container: the one before it in the list.
+    /// In the header of a dying object: the one before it in the list.
     Older,
-    /// In the header of a dying container: the one after it in the list.
+    /// In the header of a dying object: the one after it in the list.
     Newer,
 }
 
@@ -96,11 +96,11 @@ impl Link {
 }
 
 /// Where the second word of [`Fields`] is: `used` of an Untyped, `position` of a
-/// dying container, or a badge.
+/// dying object, or a badge.
 const SECOND: u64 = 48;
 
 /// Where the third word of [`Fields`] is: where a Page or PageTable is mapped, or
-/// the link `newer` of a dying container.
+/// the link `newer` of a dying object.
 const THIRD: u64 = 56;
 
 /// Turns the address of something that may not exist into the number that is

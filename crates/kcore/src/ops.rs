@@ -1,5 +1,6 @@
 //! The operations on objects and capabilities, as `docs/spec/syscalls.md`
-//! specifies them, and what the kernel asks the core on every entry.
+//! specifies them, and what the kernel asks the core on every entry. Those that
+//! pass messages and signals are in `message`.
 
 use core::num::NonZeroU32;
 
@@ -167,7 +168,7 @@ pub struct Core {
     mem: Window,
     /// The top of the derivation tree.
     root: SlotAddr,
-    /// The dying containers, the Threads that run or wait, and whether old
+    /// The dying objects, the Threads that run or are Ready, and whether old
     /// translations must go.
     watched: Watched,
     /// What the processor wants its tables and registers to look like.
@@ -195,7 +196,7 @@ impl Core {
         Self {
             mem,
             root,
-            watched: Watched::new(machine.turn),
+            watched: Watched::new(machine.turn, machine.registers.number),
             machine,
         }
     }
@@ -324,8 +325,9 @@ impl Core {
     ///
     /// Only [`Core::schedule`] chooses a Thread. The current one stops being
     /// current when it dies, in the step that deletes its last capability, which
-    /// `delete`, `revoke`, `retype` and `sweep` can do. The same goes for the end
-    /// of its turn, and for `stop`, `stop_current` and `yield_now`.
+    /// `delete`, `revoke`, `retype` and `sweep` can do. The same goes for `stop`,
+    /// `yield_now` and `fault`, and for the calls that make it wait: `send`,
+    /// `call`, `recv`, `reply_recv` and `wait`.
     #[must_use]
     pub const fn current(&self) -> Option<PhysAddr> {
         self.watched.threads.current()
@@ -342,15 +344,31 @@ impl Core {
         self.slot(self.find_table(name)?, name.index())
     }
 
+    /// Finds the slot that `thread` calls `name`, whether or not it is current. A
+    /// message can pass while its sender or its receiver waits.
+    ///
+    /// `thread` is the address of a live Thread.
+    ///
+    /// # Errors
+    /// As [`Core::find`].
+    pub fn find_for(&self, thread: PhysAddr, name: SlotName) -> Result<SlotAddr, Error> {
+        self.slot(self.find_table_for(thread, name)?, name.index())
+    }
+
     /// Finds the slot whose capability names the table in `name`. Does not check
     /// that it holds a CapTable: [`Core::slot`] and [`Core::slots`] do that.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot` or `WrongKind` if there is no such slot.
     pub(crate) fn find_table(&self, name: SlotName) -> Result<SlotAddr, Error> {
-        let Some(thread) = self.current() else {
-            return Err(Error::EmptySlot);
-        };
+        match self.current() {
+            Some(thread) => self.find_table_for(thread, name),
+            None => Err(Error::EmptySlot),
+        }
+    }
+
+    /// Does the same as [`Core::find_table`] for a name that `thread` uses.
+    fn find_table_for(&self, thread: PhysAddr, name: SlotName) -> Result<SlotAddr, Error> {
         let own = slot_in(thread, Container::Thread, 1)?;
         if name.table() == 0 {
             Ok(own)
@@ -417,12 +435,18 @@ impl Core {
         &self.mem
     }
 
+    /// Returns the RAM together with what the kernel remembers outside of it, for
+    /// functions that change both.
+    pub(crate) const fn parts(&mut self) -> (&mut Window, &mut Watched) {
+        (&mut self.mem, &mut self.watched)
+    }
+
     /// Returns the formats of the processor.
     pub(crate) const fn machine(&self) -> &Machine {
         &self.machine
     }
 
-    /// Returns which Threads run and wait.
+    /// Returns which Threads run and are Ready.
     pub(crate) const fn threads(&self) -> &Scheduler {
         &self.watched.threads
     }
@@ -446,7 +470,7 @@ impl Core {
     }
 
     /// Returns the first child of a slot in the derivation tree. Children can be
-    /// the headers of dying containers.
+    /// the headers of dying objects.
     #[must_use]
     pub fn first_child(&self, slot: SlotAddr) -> Option<SlotAddr> {
         self.links(slot).first_child
@@ -458,7 +482,8 @@ impl Core {
         tree::next_sibling(&self.mem, slot)
     }
 
-    /// Returns the header of the container that has been dying the longest.
+    /// Returns the header of the dying object that [`Core::sweep`] empties first.
+    /// Endpoints and Notifications come before CapTables and Threads.
     #[must_use]
     pub fn oldest_dying(&self) -> Option<SlotAddr> {
         self.watched.dying.oldest()
@@ -544,13 +569,7 @@ impl Core {
         rights: Rights,
         badge: u64,
     ) -> Result<(), Error> {
-        let cap = match self.cap(source) {
-            Cap::Empty => return Err(Error::EmptySlot),
-            Cap::Untyped { .. } | Cap::PageTable { .. } | Cap::Root | Cap::Dying { .. } => {
-                return Err(Error::CannotCopy);
-            }
-            cap => cap.copy_with_at_most(rights),
-        };
+        let cap = self.copyable(source)?.copy_with_at_most(rights);
         let cap = if badge == 0 {
             cap
         } else {
@@ -564,13 +583,27 @@ impl Core {
         Ok(())
     }
 
+    /// Returns the capability in `source` if it can be copied.
+    ///
+    /// # Errors
+    /// `EmptySlot`, or `CannotCopy` for an Untyped or a PageTable.
+    pub(crate) fn copyable(&self, source: SlotAddr) -> Result<Cap, Error> {
+        match self.cap(source) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::Untyped { .. } | Cap::PageTable { .. } | Cap::Root | Cap::Dying { .. } => {
+                Err(Error::CannotCopy)
+            }
+            cap => Ok(cap),
+        }
+    }
+
     /// Moves a capability to the empty slot `target`. It keeps its mapping.
     ///
     /// # Errors
     /// In this order: `EmptySlot`, `SlotInUse`.
     ///
     /// # Panics
-    /// If `source` is the root or the header of a dying container, which no
+    /// If `source` is the root or the header of a dying object, which no
     /// program can name.
     pub fn move_cap(&mut self, source: SlotAddr, target: SlotAddr) -> Result<(), Error> {
         let cap = self.cap(source);
@@ -597,7 +630,7 @@ impl Core {
     /// capability for its object, the object dies.
     ///
     /// # Panics
-    /// If `slot` is the root or the header of a dying container, which no program
+    /// If `slot` is the root or the header of a dying object, which no program
     /// can name.
     pub fn delete(&mut self, slot: SlotAddr) {
         // One table is short enough for a call without a budget.
@@ -626,14 +659,19 @@ impl Core {
                 if container::delete(&mut self.mem, &mut self.watched, child) {
                     budget.take_for_table();
                 }
-            } else if self.empty_next_slot(child, budget) {
-                // `slot` may have been in the container that is now gone.
+            } else if self.empty_one_step(child, budget) {
+                // `slot` may have been in the object that is now gone.
                 return Ok(Progress::Unfinished);
             }
         }
     }
 
-    /// Empties dying containers, oldest first. `Done` means that none is left.
+    /// Empties dying objects: first Endpoints and Notifications, by ending the waits
+    /// there, then CapTables and Threads, oldest first. `Done` means that none is
+    /// left.
+    ///
+    /// This can make Threads Ready. So the kernel also calls it when no Thread can
+    /// run.
     pub fn sweep(&mut self, budget: &mut Budget) -> Progress {
         loop {
             let Some(header) = self.oldest_dying() else {
@@ -642,7 +680,7 @@ impl Core {
             if !budget.take() {
                 return Progress::Unfinished;
             }
-            self.empty_next_slot(header, budget);
+            self.empty_one_step(header, budget);
         }
     }
 
@@ -747,9 +785,10 @@ impl Core {
     /// Deletes what the slot held before.
     ///
     /// # Errors
-    /// In this order: `InvalidSlot` if `index` is neither 1 nor 2, `EmptySlot` or
+    /// In this order: `InvalidSlot` if `index` is not 1, 2 or 3, `EmptySlot` or
     /// `WrongKind` if `thread` does not hold a Thread, then if `source` does not
-    /// hold a CapTable for 1 or an AddressSpace for 2.
+    /// hold a CapTable for 1, an AddressSpace for 2 or an Endpoint for 3,
+    /// `MissingRight` for an Endpoint without the Write right.
     ///
     /// # Panics
     /// If `source` is the slot to be filled, which no program can name.
@@ -760,13 +799,20 @@ impl Core {
             Cap::Empty => return Err(Error::EmptySlot),
             Cap::CapTable { .. } => index == 1,
             Cap::AddressSpace { .. } => index == 2,
+            Cap::Endpoint { .. } => index == 3,
             _ => false,
         };
         if !is_right_kind {
             return Err(Error::WrongKind);
         }
+        // The kernel sends the messages about faults with this capability.
+        if let Cap::Endpoint { rights, .. } = self.cap(source)
+            && !rights.write
+        {
+            return Err(Error::MissingRight);
+        }
         assert!(source != target, "{source:?} would be copied into itself");
-        // This can make a container dying, but it empties no other slot. So
+        // This can make an object dying, but it empties no other slot. So
         // `source` still holds its capability afterwards.
         self.delete(target);
         self.copy(source, target, Rights::ALL, 0)
@@ -822,7 +868,9 @@ impl Core {
         Ok(())
     }
 
-    /// Makes a Thread Stopped. Its registers stay as they are.
+    /// Makes a Thread Stopped. Its registers stay as they are, apart from the result
+    /// of a call in which it waits: that becomes `Cancelled`, or `NoReply` if only
+    /// the answer was missing.
     ///
     /// # Errors
     /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread.
@@ -859,28 +907,25 @@ impl Core {
     }
 
     /// Records that the current Thread has used this much time, in units of the
-    /// timer. If its turn is over, it goes to the back of its queue with a new
-    /// one, and no Thread is current.
+    /// timer. Counts 0 as 1. Only subtracts: if nothing is left of the turn,
+    /// [`Core::schedule`] ends it.
+    ///
+    /// The kernel calls this before it handles the cause of an entry. Afterwards
+    /// the Thread may be waiting, and would never pay for its time.
     pub fn charge(&mut self, used: u64) {
         self.watched.threads.charge(&mut self.mem, used);
     }
 
-    /// Returns the rest of the current Thread's turn. Never 0.
+    /// Returns the rest of the current Thread's turn. Never 0 after
+    /// [`Core::schedule`].
     #[must_use]
     pub fn time_left(&self) -> Option<u64> {
         self.watched.threads.time_left(&self.mem)
     }
 
-    /// Stops the current Thread, because it caused a fault. No Thread is current
-    /// then.
-    pub fn stop_current(&mut self) {
-        if let Some(thread) = self.current() {
-            self.watched.threads.stop(&mut self.mem, thread);
-        }
-    }
-
-    /// Chooses who runs now, and makes it the current Thread. The one that is
-    /// current stays, unless a Thread with a higher priority is Ready. Returns
+    /// Chooses who runs now, and makes it the current Thread. If the one that is
+    /// current has used up its turn, it goes to the back of its queue first.
+    /// Otherwise it stays, unless a Thread with a higher priority is Ready. Returns
     /// `None` if no Thread can run.
     pub fn schedule(&mut self) -> Option<PhysAddr> {
         self.watched.threads.schedule(&mut self.mem)
@@ -979,7 +1024,7 @@ impl Core {
         while let Some(child) = next {
             let start = match self.cap(child).object() {
                 Some((start, _)) => start,
-                // The header of a dying container is where its object starts.
+                // The header of a dying object is where the object starts.
                 None => child.address(),
             };
             if start > object {
@@ -1014,7 +1059,7 @@ impl Core {
     /// Finds room for `count` objects of size `object` in the Untyped in
     /// `source`.
     ///
-    /// Returns `None` if it had to empty a slot or clear RAM, or if it needs to
+    /// Returns `None` if it had to empty a dying object or clear RAM, or if it needs to
     /// and cannot: without budget, or because old translations must go first. The
     /// call must then run again, because the slots it was given may be gone.
     fn prepare(
@@ -1054,7 +1099,7 @@ impl Core {
             if !self.is_dying(child) {
                 return Err(Error::NotEnoughRam);
             }
-            if !budget.take() || self.empty_next_slot(child, budget) {
+            if !budget.take() || self.empty_one_step(child, budget) {
                 return Ok(None);
             }
             prepared = true;
@@ -1090,20 +1135,20 @@ impl Core {
         }
     }
 
-    /// Reports whether a slot is the header of a dying container.
+    /// Reports whether a slot is the header of a dying object.
     fn is_dying(&self, slot: SlotAddr) -> bool {
         matches!(self.cap(slot), Cap::Dying { .. })
     }
 
-    /// Empties one slot of a dying container, for which the caller has taken a
-    /// step. Takes more steps if that finished a table. Returns `true` if it
-    /// finished the container, whose slots must then not be used any more.
-    fn empty_next_slot(&mut self, header: SlotAddr, budget: &mut Budget) -> bool {
-        let emptied = container::empty_next_slot(&mut self.mem, &mut self.watched, header);
+    /// Empties one slot of a dying object or ends one wait there, for which the
+    /// caller has taken a step. Takes more steps if that finished a table. Returns
+    /// `true` if it finished the object, whose slots must then not be used any more.
+    fn empty_one_step(&mut self, header: SlotAddr, budget: &mut Budget) -> bool {
+        let emptied = container::empty_one_step(&mut self.mem, &mut self.watched, header);
         if emptied.table_finished {
             budget.take_for_table();
         }
-        emptied.container_finished
+        emptied.object_finished
     }
 
     /// Returns the address of byte `offset` of the Page in `page`, if `len` bytes
@@ -1126,9 +1171,9 @@ impl Core {
 /// Checks the number of the slot that `attach` fills.
 ///
 /// # Errors
-/// `InvalidSlot` if it is neither 1 nor 2. M4 adds 3.
+/// `InvalidSlot` if it is not 1, 2 or 3.
 pub(crate) const fn check_attach_index(index: u64) -> Result<(), Error> {
-    if index == 1 || index == 2 {
+    if index >= 1 && index <= Container::Thread.last_slot() {
         Ok(())
     } else {
         Err(Error::InvalidSlot)
@@ -1554,7 +1599,7 @@ mod tests {
             core.save_registers(&[1; REGISTERS]);
             core.charge(u64::MAX);
             core.yield_now();
-            core.stop_current();
+            assert!(!core.fault([0; 4]));
             assert_eq!(check_all(core), Ok(()));
         });
     }

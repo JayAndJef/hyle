@@ -391,7 +391,7 @@ mod tests {
                 (number::UNMAP, [50, 0, 0, 0], Error::EmptySlot),
                 (number::UNMAP, [1, 0, 0, 0], Error::WrongKind),
                 (number::ATTACH, [99, 0, 99, 0], Error::InvalidSlot),
-                (number::ATTACH, [50 << 32, 3, 99, 0], Error::InvalidSlot),
+                (number::ATTACH, [50 << 32, 4, 99, 0], Error::InvalidSlot),
                 (number::ATTACH, [50 << 32, 1, 99, 0], Error::EmptySlot),
                 (number::ATTACH, [50, 1, 99, 0], Error::InvalidSlot),
                 (number::ATTACH, [10, 1, 50, 0], Error::WrongKind),
@@ -577,7 +577,7 @@ mod tests {
                 while program.core.schedule().is_some()
                     && program.core.find(SlotName::own(1)).is_err()
                 {
-                    program.core.stop_current();
+                    assert!(!program.core.fault([0; 4]));
                 }
                 if !cfg!(miri) {
                     assert_eq!(program.broken_rule(), None, "{number} {arguments:?}");

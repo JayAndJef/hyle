@@ -1,9 +1,12 @@
-//! How objects die, and how the kernel empties dying containers.
+//! How objects die, and how the kernel empties dying objects.
 //!
 //! A container whose last capability is deleted still has slots to empty, and
 //! there can be billions. So its header takes the place of that capability in
 //! the derivation tree and joins a list, and each later step empties one slot. A
 //! container that dies on the way gets its own place, so there is no recursion.
+//!
+//! An Endpoint or Notification where Threads wait dies in the same way, and each
+//! step ends the wait of one Thread. All other objects are finished at once.
 //!
 //! A PageTable or AddressSpace is finished at once. That unmaps what is mapped
 //! directly in it, at most 512 short steps. The functions here report it, so that
@@ -12,33 +15,52 @@
 use crate::addr::PhysAddr;
 use crate::cap::{Cap, Container};
 use crate::mem::Window;
+use crate::message;
 use crate::paging::{self, ENTRIES, LINKS, PROGRAM_ENTRIES};
 use crate::slot::{
-    Link, SlotAddr, clear_slot, load_cap, load_link, store_cap, store_link, store_position,
+    Link, SlotAddr, clear_slot, encode_address, load_cap, load_link, store_cap, store_link,
+    store_position,
 };
 use crate::thread::Scheduler;
 use crate::tree;
 
-/// The two ends of the list of dying containers. The headers hold the links
-/// between them (rule 14 of the invariants).
+/// The two ends of the list of dying objects. The headers hold the links between
+/// them (rule 14 of the invariants).
+///
+/// The kernel empties them from the oldest on. CapTables and Threads join as the
+/// newest. Endpoints and Notifications join as the oldest, so that a large CapTable
+/// does not hold up the Threads that wait there.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DyingList {
-    /// The one that has been dying the longest.
+    /// The one that is emptied first.
     oldest: Option<SlotAddr>,
-    /// The one that joined last.
+    /// The one that is emptied last.
     newest: Option<SlotAddr>,
 }
 
 impl DyingList {
-    /// A list without containers.
+    /// A list without objects.
     pub(crate) const EMPTY: Self = Self {
         oldest: None,
         newest: None,
     };
 
-    /// Returns the header of the container that has been dying the longest.
+    /// Returns the header of the object that is emptied first.
     pub(crate) const fn oldest(&self) -> Option<SlotAddr> {
         self.oldest
+    }
+
+    /// Makes `header`, which already links to its new neighbours, one of the ends of
+    /// the list or both.
+    fn connect(&mut self, mem: &mut Window, header: SlotAddr) {
+        match load_link(mem, header, Link::Older) {
+            Some(older) => store_link(mem, older, Link::Newer, Some(header)),
+            None => self.oldest = Some(header),
+        }
+        match load_link(mem, header, Link::Newer) {
+            Some(newer) => store_link(mem, newer, Link::Older, Some(header)),
+            None => self.newest = Some(header),
+        }
     }
 
     /// Takes a header out of the list.
@@ -60,9 +82,9 @@ impl DyingList {
 /// when one dies.
 #[derive(Debug)]
 pub(crate) struct Watched {
-    /// The containers that are being emptied.
+    /// The objects that are being emptied.
     pub dying: DyingList,
-    /// Which Thread runs, and which ones wait.
+    /// Which Thread runs, and which ones are Ready.
     pub threads: Scheduler,
     /// Whether the processor may remember an entry that was cleared, or a table
     /// that is finished (rule 22 of the invariants).
@@ -70,12 +92,13 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    /// No container is dying, no Thread runs, and no table has been used. A turn
-    /// has `turn` units of the timer.
-    pub(crate) const fn new(turn: u64) -> Self {
+    /// Nothing is dying, no Thread runs, and no table has been used. A turn has
+    /// `turn` units of the timer, and the result of a call goes into the register
+    /// at position `result`.
+    pub(crate) const fn new(turn: u64, result: usize) -> Self {
         Self {
             dying: DyingList::EMPTY,
-            threads: Scheduler::new(turn),
+            threads: Scheduler::new(turn, result),
             flush: false,
         }
     }
@@ -94,9 +117,7 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) ->
         "{slot:?} holds no capability that can be deleted"
     );
     let is_last = is_last_for_object(mem, slot, cap);
-    if let Some((object, container)) = cap.container()
-        && is_last
-    {
+    if is_last && let Some((object, container)) = dies_slowly(mem, cap) {
         start_dying(mem, watched, slot, object, container);
         clear_slot(mem, slot);
         return false;
@@ -105,6 +126,18 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) ->
     tree::remove(mem, slot);
     clear_slot(mem, slot);
     is_last && finish_object(mem, watched, cap)
+}
+
+/// Returns the object that `cap` names and its kind, if emptying it can take many
+/// steps: a container, or an Endpoint or Notification where a Thread waits.
+fn dies_slowly(mem: &Window, cap: Cap) -> Option<(PhysAddr, Container)> {
+    let (object, container) = match cap {
+        Cap::Endpoint { object, .. } => (object, Container::Endpoint),
+        Cap::Notification { object, .. } => (object, Container::Notification),
+        _ => return cap.container(),
+    };
+    message::load_waiting(mem, object)?;
+    Some((object, container))
 }
 
 /// Removes the mapping of `cap`, which is in `slot`, if it has one.
@@ -140,8 +173,8 @@ fn names_object_of(mem: &Window, slot: Option<SlotAddr>, cap: Cap) -> bool {
     }
 }
 
-/// Finishes an object without slots, after its last capability is gone, and marks
-/// its RAM as dead. Returns `true` if it was a PageTable or AddressSpace. The RAM
+/// Finishes an object that holds nothing more, after its last capability is gone,
+/// and marks its RAM as dead. The Thread of a Reply learns of it first. Returns `true` if it was a PageTable or AddressSpace. The RAM
 /// of an Untyped can still hold live objects, and device memory is never touched,
 /// so those stay as they are.
 fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
@@ -160,6 +193,9 @@ fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
             true
         }
         _ => {
+            if let Cap::Reply { object } = cap {
+                message::forget_reply(mem, &mut watched.threads, object);
+            }
             if let Some((start, size)) = cap.object() {
                 mem.retire(start, size.bytes());
             }
@@ -174,12 +210,12 @@ fn retire_table(mem: &mut Window, table: PhysAddr) {
     mem.retire(table.plus(LINKS), LINKS);
 }
 
-/// Lets the header of the container at `object` take the place of `slot`, which
-/// holds the last capability for it, and adds the container to the end of the
-/// list. The caller clears `slot`.
+/// Lets the header of the object at `object` take the place of `slot`, which holds
+/// the last capability for it, and adds it to the list. The caller clears `slot`.
 ///
-/// A Thread stops here for good, and leaves the queue it is in. So the kernel
-/// remembers it nowhere, and its address can name another object later.
+/// A Thread stops here for good, and leaves the queue it is in, or whatever it
+/// waits for. So the kernel remembers it nowhere, and its address can name another
+/// object later.
 fn start_dying(
     mem: &mut Window,
     watched: &mut Watched,
@@ -188,52 +224,59 @@ fn start_dying(
     container: Container,
 ) {
     let header = SlotAddr::in_container(object, 0);
+    let dying = &mut watched.dying;
+    let (position, older, newer) = match container {
+        Container::CapTable(_) | Container::Thread => (1, dying.newest, None),
+        // The first waiting Thread stays where it is, because this is the word that
+        // changes when a Thread leaves the queue.
+        Container::Endpoint | Container::Notification => {
+            let first = message::load_waiting(mem, object);
+            (encode_address(first), None, dying.oldest)
+        }
+    };
+    let header_was_zero = match container {
+        Container::CapTable(_) | Container::Thread => mem.is_zero(object, SlotAddr::SIZE),
+        // A Notification where a Thread waits has no bits set.
+        Container::Endpoint | Container::Notification => {
+            mem.is_zero(object, 48) && message::load_bits(mem, object) == 0
+        }
+    };
     assert!(
-        mem.is_zero(header.address(), SlotAddr::SIZE),
-        "the header of the live container at {object:?} is not zero"
+        header_was_zero,
+        "the header of the live object at {object:?} is not zero"
     );
     if container == Container::Thread {
         watched.threads.stop(mem, object);
     }
-    let dying = &mut watched.dying;
-    let older = dying.newest;
     let cap = Cap::Dying {
         container,
-        position: 1,
+        position,
         older,
-        newer: None,
+        newer,
     };
     store_cap(mem, header, cap);
     tree::replace(mem, slot, header);
-    match older {
-        Some(other) => store_link(mem, other, Link::Newer, Some(header)),
-        None => dying.oldest = Some(header),
-    }
-    dying.newest = Some(header);
+    watched.dying.connect(mem, header);
 }
 
-/// What emptying one slot of a dying container has done.
+/// What one step of emptying a dying object has done.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Emptied {
-    /// It was the last slot, so the container is finished. Its slots, and
-    /// everything that was in them, must not be used any more.
-    pub container_finished: bool,
+    /// Nothing was left, so the object is finished. Its slots, and everything that
+    /// was in them, must not be used any more.
+    pub object_finished: bool,
     /// The slot held the last capability for a PageTable or AddressSpace. See
     /// [`delete`].
     pub table_finished: bool,
 }
 
-/// Empties the next slot of the dying container with this header. If it was the
-/// last slot, finishes the container.
-pub(crate) fn empty_next_slot(
-    mem: &mut Window,
-    watched: &mut Watched,
-    header: SlotAddr,
-) -> Emptied {
+/// Empties the next slot of the dying object with this header, or ends the wait of
+/// its first Thread. If nothing is left then, finishes the object.
+pub(crate) fn empty_one_step(mem: &mut Window, watched: &mut Watched, header: SlotAddr) -> Emptied {
     let cap = load_cap(mem, header);
     assert!(
         matches!(cap, Cap::Dying { .. }),
-        "{header:?} is not the header of a dying container"
+        "{header:?} is not the header of a dying object"
     );
     let Cap::Dying {
         container,
@@ -242,24 +285,36 @@ pub(crate) fn empty_next_slot(
     } = cap
     else {
         return Emptied {
-            container_finished: false,
+            object_finished: false,
             table_finished: false,
         };
     };
-    // Deleting the capability can change the links in this very header. So the
-    // new position is stored before that, and the header is never written back as
-    // a whole.
-    store_position(mem, header, position.saturating_add(1));
     let object = header.address();
-    let table_finished = delete(mem, watched, SlotAddr::in_container(object, position));
-    let container_finished = position >= container.last_slot();
-    if container_finished {
+    let (object_finished, table_finished) = match container {
+        Container::CapTable(_) | Container::Thread => {
+            // Deleting the capability can change the links in this very header. So
+            // the new position is stored before that, and the header is never
+            // written back as a whole.
+            store_position(mem, header, position.saturating_add(1));
+            let slot = SlotAddr::in_container(object, position);
+            let table_finished = delete(mem, watched, slot);
+            (position >= container.last_slot(), table_finished)
+        }
+        Container::Endpoint | Container::Notification => {
+            // All Threads may have left by themselves since the last step.
+            if let Some(thread) = message::load_waiting(mem, object) {
+                message::cancel(mem, &mut watched.threads, thread);
+            }
+            (message::load_waiting(mem, object).is_none(), false)
+        }
+    };
+    if object_finished {
         tree::remove(mem, header);
         watched.dying.remove(mem, header);
         mem.retire(object, container.size().bytes());
     }
     Emptied {
-        container_finished,
+        object_finished,
         table_finished,
     }
 }

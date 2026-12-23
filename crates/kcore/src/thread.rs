@@ -14,23 +14,26 @@
 //!
 //! `docs/spec/threads.md` specifies the order in which Threads run. The functions
 //! here keep rule 16 of the invariants. They take the address of a live Thread:
-//! the caller has it from a capability, or from [`Scheduler::current`].
+//! the caller has it from a capability, from [`Scheduler::current`], or from the
+//! object where the Thread waits.
 
 use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::machine::{REGISTERS, RegisterFormat};
 use crate::mem::Window;
+use crate::message;
 use crate::slot::{decode_address, encode_address};
 
 /// Where in a Thread its state is.
 const STATE: u64 = 256;
 /// Where its priority is.
 const PRIORITY: u64 = 264;
-/// Where the link to the next Thread in the queue is.
-const NEXT: u64 = 272;
+/// Where the link to the next Thread in the queue is. A Thread is in at most one
+/// queue, so this serves those of the priorities and those in `message`.
+pub(crate) const NEXT: u64 = 272;
 /// Where the link to the previous Thread in the queue is.
-const PREVIOUS: u64 = 280;
+pub(crate) const PREVIOUS: u64 = 280;
 /// Where the first of its saved registers is.
 const FIRST_REGISTER: u64 = 288;
 /// Where the rest of its turn is.
@@ -156,12 +159,12 @@ pub(crate) fn load_priority(mem: &Window, thread: PhysAddr) -> Priority {
 }
 
 /// Reads one link of a Thread, at `NEXT` or `PREVIOUS`.
-fn load_link(mem: &Window, thread: PhysAddr, link: u64) -> Option<PhysAddr> {
+pub(crate) fn load_link(mem: &Window, thread: PhysAddr, link: u64) -> Option<PhysAddr> {
     decode_address(mem.read_word(thread.plus(link)), SizeBits::THREAD)
 }
 
 /// Changes one link of a Thread, at `NEXT` or `PREVIOUS`.
-fn store_link(mem: &mut Window, thread: PhysAddr, link: u64, to: Option<PhysAddr>) {
+pub(crate) fn store_link(mem: &mut Window, thread: PhysAddr, link: u64, to: Option<PhysAddr>) {
     mem.write_word(thread.plus(link), encode_address(to));
 }
 
@@ -198,6 +201,11 @@ fn register(thread: PhysAddr, position: usize) -> PhysAddr {
     // outside every window, never applies.
     let position = u64::try_from(position).unwrap_or(u64::MAX);
     thread.plus(FIRST_REGISTER.saturating_add(position.saturating_mul(8)))
+}
+
+/// Reads one saved register of a Thread.
+pub(crate) fn load_register(mem: &Window, thread: PhysAddr, position: usize) -> u64 {
+    mem.read_word(register(thread, position))
 }
 
 /// Reads all saved registers of a Thread.
@@ -349,7 +357,7 @@ impl Queues {
     }
 }
 
-/// Who runs, who waits, and how long a turn is.
+/// Who runs, who is Ready, and how long a turn is.
 #[derive(Debug)]
 pub(crate) struct Scheduler {
     /// The Thread that is Running.
@@ -358,15 +366,19 @@ pub(crate) struct Scheduler {
     queues: Queues,
     /// The length of a turn, in units of the timer. Never 0.
     turn: u64,
+    /// The position of the register that takes the result of a call. A Thread can
+    /// be stopped while it waits in a call, and must find an error there later.
+    result: usize,
 }
 
 impl Scheduler {
     /// Starts without any Thread.
-    pub(crate) const fn new(turn: u64) -> Self {
+    pub(crate) const fn new(turn: u64, result: usize) -> Self {
         Self {
             current: None,
             queues: Queues::EMPTY,
             turn,
+            result,
         }
     }
 
@@ -382,6 +394,11 @@ impl Scheduler {
         self.current
     }
 
+    /// Returns the position of the register that takes the result of a call.
+    pub(crate) const fn result(&self) -> usize {
+        self.result
+    }
+
     /// Returns the queues, for `check_all`.
     pub(crate) const fn queues(&self) -> &Queues {
         &self.queues
@@ -390,19 +407,53 @@ impl Scheduler {
     /// Makes a Stopped Thread Ready, with a new turn. Leaves any other as it is.
     pub(crate) fn start(&mut self, mem: &mut Window, thread: PhysAddr) {
         if load_state(mem, thread) == State::Stopped {
-            self.wait_with_new_turn(mem, thread);
+            self.join_with_new_turn(mem, thread);
         }
     }
 
-    /// Makes a Thread Stopped, whatever it did before.
+    /// Lets a Thread go on whose wait is over. It goes to the front of the queue
+    /// of its priority and keeps the rest of its turn. If nothing is left of that,
+    /// it goes to the back with a new one.
+    ///
+    /// Does nothing for the current Thread, which goes on anyway. So whoever passes
+    /// a message can call this for both sides.
+    pub(crate) fn make_ready(&mut self, mem: &mut Window, thread: PhysAddr) {
+        if self.current == Some(thread) {
+            return;
+        }
+        assert!(
+            load_state(mem, thread) == State::Stopped,
+            "{thread:?} would be in two queues"
+        );
+        if mem.read_word(thread.plus(REST)) == 0 {
+            self.join_with_new_turn(mem, thread);
+            return;
+        }
+        store_state(mem, thread, State::Ready);
+        let priority = load_priority(mem, thread);
+        self.queues.push_front(mem, priority, thread);
+    }
+
+    /// Makes a Thread Stopped, whatever it did before. If it waited in a call, that
+    /// call has the error as its result when somebody starts the Thread again.
     pub(crate) fn stop(&mut self, mem: &mut Window, thread: PhysAddr) {
         match load_state(mem, thread) {
+            State::Stopped => {}
             State::Ready => {
                 let priority = load_priority(mem, thread);
                 self.queues.remove(mem, priority, thread);
             }
             State::Running => self.current = None,
-            _ => {}
+            State::Sending
+            | State::Calling
+            | State::Faulting
+            | State::Receiving
+            | State::AwaitingAnswer
+            | State::AwaitingFaultAnswer
+            | State::AwaitingSignal => {
+                // It is Stopped in any case, whether it waited in a call or not.
+                let _was_in_a_call = message::end_wait(mem, thread, self.result);
+            }
         }
         store_state(mem, thread, State::Stopped);
     }
@@ -421,38 +472,41 @@ impl Scheduler {
         }
     }
 
-    /// Ends the turn of the current Thread, which then waits for the next one.
+    /// Ends the turn of the current Thread, which is Ready then.
     pub(crate) fn end_turn(&mut self, mem: &mut Window) {
         if let Some(thread) = self.current {
             self.current = None;
-            self.wait_with_new_turn(mem, thread);
+            self.join_with_new_turn(mem, thread);
         }
     }
 
-    /// Takes `used` units off the turn of the current Thread, and ends the turn
-    /// if nothing is left.
-    pub(crate) fn charge(&mut self, mem: &mut Window, used: u64) {
-        let Some(thread) = self.current else {
-            return;
-        };
-        let rest = mem.read_word(thread.plus(REST)).saturating_sub(used);
-        if rest == 0 {
-            self.end_turn(mem);
-        } else {
-            mem.write_word(thread.plus(REST), rest);
+    /// Takes `used` units off the turn of the current Thread, at least 1. It stays
+    /// current even if nothing is left, so that its call can still be handled.
+    ///
+    /// Two Threads that wake each other can both run for less than one unit each
+    /// time. Without the least charge, their turns would never end.
+    pub(crate) fn charge(&self, mem: &mut Window, used: u64) {
+        if let Some(thread) = self.current {
+            let rest = mem.read_word(thread.plus(REST));
+            mem.write_word(thread.plus(REST), rest.saturating_sub(used.max(1)));
         }
     }
 
-    /// Returns the rest of the current Thread's turn. Never 0, because
-    /// [`Scheduler::charge`] ends a turn before that.
+    /// Returns the rest of the current Thread's turn. It can be 0 between
+    /// [`Scheduler::charge`] and [`Scheduler::schedule`].
     pub(crate) fn time_left(&self, mem: &Window) -> Option<u64> {
         Some(mem.read_word(self.current?.plus(REST)))
     }
 
-    /// Chooses who runs now. The current Thread stays, unless one with a higher
-    /// priority is Ready. It then goes to the front of its queue and keeps the
-    /// rest of its turn.
+    /// Chooses who runs now. If nothing is left of the current Thread's turn, it
+    /// first goes to the back of its queue with a new one.
+    ///
+    /// Otherwise it stays, unless one with a higher priority is Ready. It then goes
+    /// to the front of its queue and keeps the rest of its turn.
     pub(crate) fn schedule(&mut self, mem: &mut Window) -> Option<PhysAddr> {
+        if self.time_left(mem) == Some(0) {
+            self.end_turn(mem);
+        }
         let highest = self.queues.highest();
         if let Some(current) = self.current {
             let own = load_priority(mem, current);
@@ -474,7 +528,7 @@ impl Scheduler {
 
     /// Puts a Thread that is in no queue at the back of the one of its priority,
     /// with a new turn.
-    fn wait_with_new_turn(&mut self, mem: &mut Window, thread: PhysAddr) {
+    fn join_with_new_turn(&mut self, mem: &mut Window, thread: PhysAddr) {
         mem.write_word(thread.plus(REST), self.turn);
         store_state(mem, thread, State::Ready);
         let priority = load_priority(mem, thread);
@@ -526,14 +580,13 @@ mod tests {
                 .map(|(index, priority)| program.make_thread(index, priority));
             let slots = [10, 11, 12].map(|index| program.slot(index));
             program.core.start(slots[0]).unwrap();
-            program.core.stop_current();
+            assert!(!program.core.fault([0; 4]));
             assert_eq!(program.core.schedule(), Some(a));
             program.core.start(slots[1]).unwrap();
             assert_eq!(program.core.schedule(), Some(a), "B has to wait");
 
             // A has used up its turn.
             program.core.charge(MACHINE.turn);
-            assert_eq!(program.core.current(), None);
             assert_eq!(program.core.schedule(), Some(b));
             assert_eq!(queue(&program, 5), [Some(a), None, None]);
             // B starts C.
@@ -562,15 +615,25 @@ mod tests {
     #[test]
     fn a_turn_ends_when_nothing_is_left_of_it() {
         with_program(|mut program| {
-            program.core.charge(MACHINE.turn - 1);
-            assert_eq!(program.core.time_left(), Some(1));
+            let other = program.make_thread(10, 40);
+            program.core.start(program.slot(10)).unwrap();
+            program.core.charge(MACHINE.turn - 2);
+            // Using no time at all still counts.
             program.core.charge(0);
-            assert_eq!(program.core.current(), Some(FIRST));
-            program.core.charge(1);
-            assert_eq!(program.core.current(), None);
-            assert_eq!(state(&program, FIRST), State::Ready);
+            assert_eq!(program.core.time_left(), Some(1));
             assert_eq!(program.core.schedule(), Some(FIRST));
-            assert_eq!(program.core.time_left(), Some(MACHINE.turn));
+            for used in [1, u64::MAX] {
+                program.core.charge(used);
+                assert_eq!(program.core.time_left(), Some(0));
+                // Its call can still be handled.
+                assert_eq!(program.core.current(), Some(FIRST));
+                program.check_rules();
+            }
+            assert_eq!(program.core.schedule(), Some(other));
+            assert_eq!(state(&program, FIRST), State::Ready);
+            assert_eq!(time_left(&program, FIRST), MACHINE.turn);
+            assert_eq!(queue(&program, 40), [Some(FIRST), None, None]);
+            program.check_rules();
         });
     }
 
@@ -672,7 +735,7 @@ mod tests {
         with_program(|mut program| {
             let other = program.make_thread(10, 1);
             program.core.start(program.slot(10)).unwrap();
-            program.core.stop_current();
+            assert!(!program.core.fault([0; 4]), "nobody is told");
             assert_eq!(state(&program, FIRST), State::Stopped);
             assert_eq!(program.core.schedule(), Some(other));
             // It can be prepared and started again.
@@ -747,7 +810,9 @@ mod tests {
             let table = program.table;
             for (thread, index, source, error) in [
                 (thread, 0, table, Error::InvalidSlot),
-                (thread, 3, table, Error::InvalidSlot),
+                (thread, 4, table, Error::InvalidSlot),
+                (thread, 3, table, Error::WrongKind),
+                (thread, 3, program.slot(50), Error::EmptySlot),
                 (program.slot(50), 1, table, Error::EmptySlot),
                 (table, 1, table, Error::WrongKind),
                 (thread, 1, program.slot(50), Error::EmptySlot),
@@ -792,7 +857,7 @@ mod tests {
     fn a_state_without_meaning_stops_the_kernel() {
         with_program(|mut program| {
             program.core.mem_mut().write_word(FIRST.plus(STATE), 10);
-            program.core.stop_current();
+            program.core.fault([0; 4]);
         });
     }
 }
