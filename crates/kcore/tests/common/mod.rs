@@ -460,6 +460,12 @@ impl Os {
         &self.model
     }
 
+    /// Reports whether the harness compares with the model. A test asks this where the
+    /// specification leaves open what happens, and the model does one of the two.
+    pub fn is_compared(&self) -> bool {
+        self.closely()
+    }
+
     /// Reports whether to compare with the model.
     fn closely(&self) -> bool {
         self.watch == Watch::Closely
