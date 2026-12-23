@@ -129,7 +129,8 @@ impl Block {
     /// block at a multiple of itself. If it fits at several places, returns the
     /// first one.
     fn largest_part(self) -> Option<(PhysAddr, SizeBits)> {
-        // Nothing larger than the block fits into it.
+        // Nothing larger than the block fits into it. Half of that limit always
+        // fits, so the loop runs at most twice.
         let limit = u8::try_from(self.len.checked_ilog2()?).ok()?;
         let mut bits = limit.min(SizeBits::MAX.bits());
         while bits >= SizeBits::PAGE.bits() {
@@ -689,16 +690,17 @@ mod proofs {
         }
     }
 
-    /// No part that is larger than the one found fits anywhere.
+    /// No part that is larger than the one found fits anywhere. The bound also
+    /// proves that `largest_part` tries at most two sizes.
     #[kani::proof]
-    #[kani::unwind(38)]
+    #[kani::unwind(3)]
     fn the_largest_part_is_the_largest() {
         let (block, size) = (any_block(), any_size());
         // TRUST: smaller parts do not become Untypeds.
         kani::assume(size >= SizeBits::PAGE);
         if block.place(size).is_some() {
             let part = block.largest_part();
-            assert!(part.is_some_and(|(_, found)| found >= size));
+            assert!(matches!(part, Some((_, found)) if found >= size));
         }
     }
 }
