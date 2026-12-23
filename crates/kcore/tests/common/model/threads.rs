@@ -130,8 +130,15 @@ impl Model {
             }
             Deed::SetPriority { thread, priority } => self.set_priority(thread, priority),
             Deed::BootStart { thread, priority } => {
+                let (_, before) = self.thread_in(thread)?;
+                let old = before.priority;
                 self.set_priority(thread, priority)?;
-                self.start(thread)
+                let result = self.start(thread);
+                if result.is_err() {
+                    // A call that returns an error has changed nothing.
+                    self.set_priority(thread, old)?;
+                }
+                result
             }
             Deed::Start { thread } => self.start(thread),
             Deed::Stop { thread } => {

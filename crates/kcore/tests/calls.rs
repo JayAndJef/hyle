@@ -148,7 +148,7 @@ impl Os {
         core.attach(thread, 2, space).unwrap();
         core.boot_start(thread, Priority::HIGHEST).unwrap();
         assert_eq!(core.schedule(), Some(PhysAddr::new(FIRST)));
-        core.take_flush();
+        let _ = core.take_flush();
         let mut os = Self {
             core,
             table,
@@ -185,7 +185,7 @@ impl Os {
             if outcome != Outcome::Again {
                 return (outcome, again);
             }
-            self.core.take_flush();
+            let _ = self.core.take_flush();
         }
         panic!("call {number} with {arguments:x?} never ends");
     }
@@ -741,7 +741,7 @@ fn access_has_three_bits() {
         os.succeeds(MAP_PAGE, &[14, 3, FAR, access]);
         assert_eq!(os.ram.read(ROOMY + 0x4000), page | bits);
         os.succeeds(UNMAP, &[14]);
-        os.core.take_flush();
+        let _ = os.core.take_flush();
     }
 }
 
@@ -897,7 +897,7 @@ fn enter(os: &mut Os, number: u64, arguments: &[u64]) -> Option<u64> {
 fn leave(os: &mut Os, used: u64) -> Option<u64> {
     os.core.charge(used);
     let next = os.core.schedule().map(PhysAddr::raw);
-    os.core.take_flush();
+    let _ = os.core.take_flush();
     os.check();
     next
 }
@@ -944,7 +944,7 @@ fn an_unfinished_call_is_made_again() {
         let mut os = Os::boot_on(machine);
         os.succeeds(RETYPE, &[4, PAGE, 0, 4, 10]);
         os.succeeds(REVOKE, &[4]);
-        os.core.take_flush();
+        let _ = os.core.take_flush();
         let format = machine.registers;
         let before = prepare(&mut os, RETYPE, &[4, PAGE, 0, 4, 10]);
         let mut runs = 0;
@@ -1261,7 +1261,7 @@ proptest! {
             if os.core.schedule().is_none() {
                 break;
             }
-            os.core.take_flush();
+            let _ = os.core.take_flush();
         }
     }
 }
