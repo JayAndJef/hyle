@@ -17,6 +17,7 @@ use ktest::{kernel, program, say};
 
 mod kit;
 mod maps;
+mod messages;
 mod threads;
 
 program!(main);
@@ -46,6 +47,7 @@ fn main(info: &'static BootInfo) -> ! {
     registers();
     maps::run();
     threads::run();
+    messages::run();
     say!("ktest: passed");
     kernel::debug_exit(true)
 }

@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M3 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. A fault stops only the Thread that caused it. Next is M4.
+**M0 to M3 are finished, and M4 is nearly so.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. What is left of M4 is a review and repeated boots.
 
 | Milestone | Adds |
 |---|---|
@@ -13,9 +13,9 @@
 
 ## Not done
 
-- Everything in M4 and M5. [The design page](design/capabilities.md#what-later-milestones-have-to-add) lists what they must add to the core before it is safe to run programs on it.
-- Endpoints, Notifications and Replies can be created and destroyed, but do nothing. So Threads can share Pages, but cannot wait for each other.
-- Nobody is told about a fault. The Thread stops, and debug builds print a line.
+- Everything in M5: programs cannot use devices yet.
+- A Thread cannot wait for a message and a signal at the same time, send without waiting, or stop waiting after some time.
+- A handler learns about a fault, but cannot read the registers of the Thread.
 - When no Thread can run, the kernel stops the computer.
 - Programs cannot use floating point: trying to is a fault.
 

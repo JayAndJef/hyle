@@ -2,8 +2,6 @@
 
 This page says how the kernel does what [Messages, signals and faults](../spec/messages.md) specifies: where it keeps what, and how it stays simple when Threads and objects die in the middle.
 
-**Status:** design for milestone M4, checked by two reviewers. No code yet.
-
 ## The message stays in the registers
 
 A Thread that waits cannot change its saved registers, and nobody else can either, because `set_registers` needs a Stopped Thread. So the kernel does not copy a message when its sender has to wait. It reads label, words and slot names from the sender's saved registers at the moment when the message passes. The same goes for the slot names of a receiver.
@@ -51,6 +49,7 @@ Any number of Threads can wait at one Endpoint, so ending all waits takes any nu
 - So a Thread that leaves the queue on its own changes the same word, whether the object is live or dying.
 - They join the list at its *oldest* end, and CapTables and Threads at the other. So waiting Threads do not wait for a large table too.
 - **One step** ends the wait of the first Thread, if there is one. If the queue is empty after that, the same step finishes the object. If all Threads have left on their own, the next step only finishes it.
+- A woken Thread goes to the front of its queue. So Threads of one priority run in the reverse of the order in which they waited.
 
 A Notification with waiting Threads has no bits set, so byte 56 is free for the list.
 
@@ -72,7 +71,7 @@ What happens to the two Threads is decided by the caller of `deliver`:
 
 **"Done" depends on who is current.** `make_ready(thread)` puts a waiting Thread into the queue of its priority. For the current Thread it does nothing: it goes on running.
 
-An answer goes the other way with the same `deliver`, and badge 0. For the answer to a fault, `deliver` is not used at all: the label decides between `make_ready` and Stopped, and no register changes.
+An answer goes the other way with the same `deliver`, and badge 0. For the answer to a fault, `deliver` is not used at all: the label decides between `make_ready` and Stopped, and no register changes. A capability sent with such an answer does not arrive.
 
 **In `reply_recv`,** no slot can disappear between the answer and the receiving. `deliver` only fills empty slots. So slots that were found at the start stay valid.
 
@@ -171,7 +170,8 @@ impl Core {
 
 // kcore::calls
 /// Carries out a call. Reads its number and arguments from the saved registers of
-/// the current Thread, but does not store the result.
+/// the current Thread, but does not store the result. `handle` uses the same code
+/// with registers that it has read before it stored the result 0.
 pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome;
 ```
 
@@ -184,4 +184,3 @@ pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome;
 | `thread.rs` | As before, with the new states |
 | `container.rs` | Also dying Endpoints and Notifications |
 
-**Order of the commits:** the new variants, fields and their checks in `invariants.rs` depend on each other. So the first commit adds the variants and loaders, the second only `invariants.rs`, and the behaviour follows.

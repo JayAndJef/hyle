@@ -26,6 +26,8 @@ pub struct Kit {
     /// The next free address. It lies in a part of the address space where boot
     /// made no PageTable.
     address: u64,
+    /// The Threads made by [`Kit::thread`], as far as they are filled in.
+    threads: [Option<SlotName>; 12],
 }
 
 impl Kit {
@@ -34,6 +36,7 @@ impl Kit {
         Self {
             slot: 600,
             address: 0x200_0000_0000,
+            threads: [None; 12],
         }
     }
 
@@ -110,11 +113,23 @@ impl Kit {
         let entry = entry as *const () as u64;
         assert_eq!(kernel::set_registers(thread, entry, top, argument), Ok(()));
         assert_eq!(kernel::set_priority(thread, priority), Ok(()));
+        let place = self.threads.iter_mut().find(|place| place.is_none());
+        if let Some(place) = place {
+            *place = Some(thread);
+        }
         thread
     }
 
     /// Takes back every object, which also ends the Threads and mappings.
+    ///
+    /// Taking back so many objects can take longer than a turn. A Thread that runs
+    /// in between can have lost its stack already, and would cause a fault. So the
+    /// Threads are stopped first.
     pub fn finish(self) {
+        for thread in self.threads.into_iter().flatten() {
+            // A test may have deleted or moved it.
+            let _ = kernel::stop(thread);
+        }
         assert_eq!(kernel::revoke(UNTYPED), Ok(()));
     }
 }

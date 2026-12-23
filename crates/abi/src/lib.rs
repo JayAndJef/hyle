@@ -25,7 +25,7 @@ pub mod number {
     pub const MAP_TABLE: u64 = 7;
     /// Removes the mapping of a Page or PageTable.
     pub const UNMAP: u64 = 8;
-    /// Gives a Thread its CapTable or AddressSpace.
+    /// Gives a Thread its CapTable, its AddressSpace or the Endpoint for its faults.
     pub const ATTACH: u64 = 9;
     /// Prepares a Stopped Thread to run from an address.
     pub const SET_REGISTERS: u64 = 10;

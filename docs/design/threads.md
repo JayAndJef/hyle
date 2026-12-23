@@ -12,9 +12,9 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 
 1. The assembly code saves the program's registers on the kernel stack.
 2. The kernel copies them into the current Thread: `save_registers`.
-3. It handles the cause, as the table below says.
-4. It tells `kcore` how much time has passed since the program ran last: `charge`. Whenever a whole turn of 10 ms has passed since the last time, it also calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
-5. It asks who runs now: `schedule`. Without an answer, it reports that no Thread is left and stops.
+3. It tells `kcore` how much time has passed since the program ran last: `charge`. This only subtracts from the turn. It comes before the next step, because a Thread that starts to wait there would get its time for nothing.
+4. It handles the cause, as the table below says. Whenever a whole turn of 10 ms has passed since the last time, it then calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
+5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it reports that no Thread is left and stops.
 6. If the saved instruction address is not one that programs can have, it treats that as a fault of the Thread and goes back to step 5. `iretq` would fault in the kernel otherwise.
 7. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
 8. It sets the timer to the rest of the Thread's turn, unless it already shows that.
@@ -24,7 +24,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 |---|---|---|
 | System call | `calls::handle` | Cannot happen |
 | Non-maskable interrupt, double fault, machine check | Report and stop the computer | The same |
-| Any other fault, also a debug exception | Report in debug builds, then `stop_current` | Report and stop the computer |
+| Any other fault, also a debug exception | `fault`, which [tells a handler](messages.md#faults) or stops the Thread. Debug builds report it if nobody is told | Report and stop the computer |
 | Timer | Acknowledge | Cannot happen: interrupts are off. If it does, report and stop the computer |
 | Spurious interrupt of the controller | Nothing. It must not be acknowledged | The same |
 | Any other interrupt | Acknowledge, and report in debug builds | The same |
@@ -33,7 +33,7 @@ An entry from the kernel itself never saves registers into a Thread and never to
 
 Between steps 2 and 9 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 192 bytes twice.
 
-**The loaded address space can die** in step 3. The kernel then still runs on its table, and `kcore` marks its RAM as dead. For a PageTable or AddressSpace the mark goes into the back links, so it never looks like an entry. The kernel's half stays in place until the RAM is used for something else, and that cannot happen before step 7. If the next Thread has no address space, step 7 loads the kernel's own table.
+**The loaded address space can die** in step 4. The kernel then still runs on its table, and `kcore` marks its RAM as dead. For a PageTable or AddressSpace the mark goes into the back links, so it never looks like an entry. The kernel's half stays in place until the RAM is used for something else, and that cannot happen before step 7. If the next Thread has no address space, step 7 loads the kernel's own table.
 
 ## Restarting a call
 
@@ -50,7 +50,8 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 272, 280 | The next and the previous Thread in the queue, stored like the links of a slot |
 | 288 to 479 | 24 words of saved registers. x86-64 uses 22 |
 | 480 | The rest of its turn, in units of the timer |
-| 488 to 2,047 | Not used, all zero |
+| 488 to 543 | [What it waits for](messages.md#one-waiting-place-per-thread) |
+| 544 to 2,047 | Not used, all zero |
 
 A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel.
 
@@ -183,13 +184,12 @@ impl Core {
     // For the kernel, on every entry.
     /// Stores the registers in the current Thread. Does nothing without one.
     pub fn save_registers(&mut self, registers: &[u64; REGISTERS]);
-    /// The current Thread has used this much time. If its turn is over, it goes to
-    /// the back of its queue with a new one, and no Thread is current.
+    /// The current Thread has used this much time, and at least 1. Only subtracts.
     pub fn charge(&mut self, used: u64);
-    /// Returns the rest of the current Thread's turn. Never 0.
+    /// Returns the rest of the current Thread's turn. It can be 0 only between
+    /// `charge` and `schedule`.
     pub fn time_left(&self) -> Option<u64>;
-    /// The current Thread caused a fault: it stops, and no Thread is current.
-    pub fn stop_current(&mut self);
+    // `fault`: see "Messages".
     /// Chooses who runs now, and makes it the current Thread. The one that is
     /// current stays, unless a Thread with a higher priority is Ready.
     pub fn schedule(&mut self) -> Option<PhysAddr>;
@@ -226,7 +226,7 @@ pub fn handle(core: &mut Core, budget: &mut Budget);
 
 The kernel uses the timer in the processor's own interrupt controller (APIC), through its x2APIC registers. It fires once, when the turn of the running Thread is over. A repeating timer could fire again before the program had executed anything.
 
-The kernel remembers what the timer showed when it last looked. Step 4 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
+The kernel remembers what the timer showed when it last looked. Step 3 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
 
 **Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the smallest result. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
 

@@ -4,13 +4,13 @@
 
 use core::num::NonZeroU32;
 
-use abi::number;
+use abi::{FAULT_INVALID_ADDRESS, number};
 use kcore::addr::PhysAddr;
 use kcore::calls;
 use kcore::ops::{Budget, Core, Progress};
 
 use crate::arch::x86_64::debug_exit::{self, exit};
-use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe};
+use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe, fault_words};
 use crate::arch::x86_64::serial::{Serial, report};
 use crate::arch::x86_64::{apic, cpu};
 use crate::boot::Booted;
@@ -87,8 +87,12 @@ pub extern "C" fn enter(registers: &mut Registers) {
         exit(debug_exit::Outcome::Failure);
     };
     state.core.save_registers(&registers.to_words());
+    let used = apic::elapsed();
+    // Before the cause is handled: a Thread that starts to wait is not the
+    // current one any more, and would get its time for nothing.
+    state.core.charge(used);
     state.handle(registers);
-    state.pass_time(apic::elapsed());
+    state.sweep_sometimes(used);
     *registers = state.choose();
 }
 
@@ -102,10 +106,10 @@ impl State {
             // This one must not be acknowledged.
             apic::SPURIOUS => {}
             cause if cause < FAULT_COUNT as u64 => {
-                if cfg!(debug_assertions) {
+                let is_told = self.core.fault(fault_words(registers));
+                if cfg!(debug_assertions) && !is_told {
                     report!("ERROR program stopped: {}", describe(registers));
                 }
-                self.core.stop_current();
             }
             cause => {
                 apic::acknowledge();
@@ -116,13 +120,12 @@ impl State {
         }
     }
 
-    /// Charges the current Thread for the time since the last entry. Once per turn,
-    /// empties some slots of dying containers.
+    /// Empties some slots of dying containers, once for each turn's worth of time
+    /// that programs have used.
     ///
     /// This must not wait for the timer: it never fires if every Thread gives up
     /// its turn early.
-    fn pass_time(&mut self, used: u64) {
-        self.core.charge(used);
+    fn sweep_sometimes(&mut self, used: u64) {
         self.since_sweep += used;
         if self.since_sweep >= self.turn {
             self.since_sweep = 0;
@@ -136,8 +139,8 @@ impl State {
     fn choose(&mut self) -> Registers {
         let registers = loop {
             if self.core.schedule().is_none() {
-                report!("ERROR no Thread is left to run");
-                exit(debug_exit::Outcome::Failure);
+                self.wake_somebody();
+                continue;
             }
             let Some(words) = self.core.registers() else {
                 continue;
@@ -146,11 +149,12 @@ impl State {
             if registers.rip < FIRST_INVALID {
                 break registers;
             }
-            if cfg!(debug_assertions) {
-                let address = registers.rip;
+            let address = registers.rip;
+            let words = [FAULT_INVALID_ADDRESS, address, 0, address];
+            let is_told = self.core.fault(words);
+            if cfg!(debug_assertions) && !is_told {
                 report!("ERROR program stopped: jump to the invalid address {address:#x}");
             }
-            self.core.stop_current();
         };
         self.load_address_space();
         // The timer goes on by itself if the same Thread continues. Setting it
@@ -162,6 +166,16 @@ impl State {
         }
         cpu::clear_segments();
         registers
+    }
+
+    /// Empties dying objects while no Thread can run, because that can wake one.
+    /// Stops the computer if there is nothing left to empty.
+    fn wake_somebody(&mut self) {
+        let progress = self.core.sweep(&mut Budget::new(STEPS));
+        if progress == Progress::Done && self.core.schedule().is_none() {
+            report!("ERROR no Thread is left to run");
+            exit(debug_exit::Outcome::Failure);
+        }
     }
 
     /// Makes the CPU use the page tables of the current Thread, and forget old

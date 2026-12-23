@@ -96,7 +96,7 @@ pub enum Outcome {
     /// stopped it, or it let others run.
     NotCurrent,
 }
-pub fn call(core: &mut Core, number: u64, arguments: [u64; 5], budget: &mut Budget) -> Outcome;
+pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome;
 ```
 
 **The current Thread can die** during any call, also through the background emptying. `Core` therefore remembers its address and forgets it in the step that deletes its last capability. After every entry the kernel asks which Thread runs next.

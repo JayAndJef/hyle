@@ -109,6 +109,8 @@ For a PageTable or AddressSpace, the mark goes into the second half, which the p
 | `calls.rs` | Turning the registers of a system call into an operation, and its result into a number | No |
 | `boot.rs` | Which RAM becomes what at boot: arithmetic only | No |
 | `elf.rs` | Reading the file of the first program | No |
+| `machine.rs`, `thread.rs`, `paging.rs` | [Threads and address spaces](threads.md) | No |
+| `message.rs` | [Messages](messages.md) | No |
 | `invariants.rs` | `check_all` | No |
 
 `abi` holds `Error`, because programs see it.
@@ -143,7 +145,9 @@ pub enum ObjectType {
 }
 
 /// An object with slots inside.
-pub enum Container { CapTable(SizeBits), Thread }
+/// The last two have no slots. They are here only when they die while Threads
+/// wait there.
+pub enum Container { CapTable(SizeBits), Thread, Endpoint, Notification }
 
 pub enum Cap {
     Empty,
@@ -251,10 +255,6 @@ The tests against the reference model cover the first and the last. For the seco
 
 ## What later milestones have to add
 
-**M4, for messages:**
+**M5, for interrupts and devices:** permissions for one interrupt or a range of I/O ports are capabilities without an object in RAM. So the rules that compare addresses, such as finding the last capability, need another way to tell them apart.
 
-- **An Endpoint, Notification or Reply can die while Threads wait on it.** The kernel must then take them out of its queue. The place for this is `finish_object`, before the RAM is marked as dead. Many Threads can wait, so it needs a limit on the steps, as for tables.
-- **A Thread can die while it waits.** `start_dying` takes it out of the queue of its priority, and must do the same for other queues.
-- **Slot 3 of a Thread** gets the Endpoint for its faults. `attach` refuses it until then.
-
-**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state, of which [M3 uses 232](threads.md#a-threads-2048-bytes). The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.
+**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state, of which [288 are used](threads.md#a-threads-2048-bytes). The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.

@@ -49,6 +49,9 @@ pub struct Registers {
 /// The `cause` of a system call. Faults and interrupts have numbers below 256.
 pub const SYSCALL: u64 = 256;
 
+/// The number of the fault for an address that cannot be used in this way.
+const PAGE_FAULT: u64 = 14;
+
 /// How many faults the CPU can report.
 pub const FAULT_COUNT: usize = 32;
 
@@ -84,6 +87,13 @@ pub fn register_format() -> RegisterFormat {
         ],
         // The instruction `syscall` is `0f 05`.
         call_length: 2,
+        badge: position!(rdi),
+        label: position!(rsi),
+        words: [position!(rdx), position!(r10), position!(r8), position!(r9)],
+        capability: position!(r12),
+        target: position!(r13),
+        reply: position!(r14),
+        arrived: position!(r15),
     }
 }
 
@@ -291,6 +301,22 @@ pub fn fault_handlers() -> [u64; FAULT_COUNT] {
     ]
 }
 
+/// Returns the four words of the message about a fault, as the specification of
+/// messages lists them.
+pub fn fault_words(registers: &Registers) -> [u64; 4] {
+    let address = if registers.cause == PAGE_FAULT {
+        cpu::fault_address()
+    } else {
+        0
+    };
+    [
+        registers.cause,
+        address,
+        registers.error_code,
+        registers.rip,
+    ]
+}
+
 /// Describes a fault for a person.
 pub fn describe(registers: &Registers) -> Fault {
     let name = match registers.cause {
@@ -311,7 +337,7 @@ pub fn describe(registers: &Registers) -> Fault {
     Fault {
         name,
         number: registers.cause,
-        address: (registers.cause == 14).then(cpu::fault_address),
+        address: (registers.cause == PAGE_FAULT).then(cpu::fault_address),
         error_code: registers.error_code,
         instruction: registers.rip,
     }

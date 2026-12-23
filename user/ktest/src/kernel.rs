@@ -8,9 +8,6 @@ use abi::{Error, SlotName, number};
 ///
 /// # Errors
 /// Whatever the kernel returns.
-///
-/// # Panics
-/// If the kernel returns a number that is no error.
 fn call(number: u64, arguments: [u64; 5]) -> Result<(), Error> {
     let [a, b, c, d, e] = arguments;
     let result: u64;
@@ -30,6 +27,17 @@ fn call(number: u64, arguments: [u64; 5]) -> Result<(), Error> {
             options(nostack),
         );
     };
+    check(result)
+}
+
+/// Turns the result of a call into an error, unless it is 0.
+///
+/// # Errors
+/// The one that the kernel returned.
+///
+/// # Panics
+/// If the kernel returned a number that is no error.
+fn check(result: u64) -> Result<(), Error> {
     let error = Error::from_number(result);
     assert!(
         result == 0 || error.is_some(),
@@ -167,6 +175,156 @@ pub fn stop(thread: SlotName) -> Result<(), Error> {
 pub fn yield_now() {
     // It always succeeds.
     let _ = call(number::YIELD, [0; 5]);
+}
+
+/// A label and four words, with the slots that go with them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    /// What the message is about.
+    pub label: u64,
+    /// Its contents.
+    pub words: [u64; 4],
+    /// The slot of a capability to send along, or 0.
+    pub capability: u64,
+}
+
+impl Message {
+    /// Makes a message without a capability. Missing words are 0.
+    #[must_use]
+    pub fn new(label: u64, contents: &[u64]) -> Self {
+        let mut words = [0; 4];
+        for (word, content) in words.iter_mut().zip(contents) {
+            *word = *content;
+        }
+        Self {
+            label,
+            words,
+            capability: 0,
+        }
+    }
+}
+
+/// What a Thread has received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    /// The badge of the capability that the sender used, or 0 for an answer.
+    pub badge: u64,
+    /// What the message is about.
+    pub label: u64,
+    /// Its contents.
+    pub words: [u64; 4],
+    /// Whether a capability has arrived in the slot named for it.
+    pub has_capability: bool,
+}
+
+/// Makes a system call that uses the registers for messages. `object` is an
+/// Endpoint or a Reply, `target` the slot for a capability that arrives, and
+/// `reply` the slot of a Reply. Each of the last two can be 0.
+///
+/// # Errors
+/// Whatever the kernel returns.
+fn message_call(
+    number: u64,
+    object: SlotName,
+    message: Message,
+    target: u64,
+    reply: u64,
+) -> Result<Received, Error> {
+    let [mut a, mut b, mut c, mut d] = message.words;
+    let (mut badge, mut label) = (object.raw(), message.label);
+    let (result, arrived): (u64, u64);
+    // SAFETY: the kernel changes no register but these, and no memory that this
+    // Thread uses.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            inlateout("rdi") badge,
+            inlateout("rsi") label,
+            inlateout("rdx") a,
+            inlateout("r10") b,
+            inlateout("r8") c,
+            inlateout("r9") d,
+            inlateout("r12") message.capability => _,
+            in("r13") target,
+            in("r14") reply,
+            lateout("r15") arrived,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    };
+    check(result)?;
+    Ok(Received {
+        badge,
+        label,
+        words: [a, b, c, d],
+        has_capability: arrived & abi::arrived::CAPABILITY != 0,
+    })
+}
+
+/// Sends a message and waits until somebody has received it.
+///
+/// # Errors
+/// As the specification of `send` says.
+pub fn send(endpoint: SlotName, message: Message) -> Result<(), Error> {
+    message_call(number::SEND, endpoint, message, 0, 0).map(drop)
+}
+
+/// Sends a message and waits for the answer. A capability that comes with it goes
+/// into the slot `target`, unless that is 0.
+///
+/// # Errors
+/// As the specification of `call` says.
+pub fn call_endpoint(endpoint: SlotName, message: Message, target: u64) -> Result<Received, Error> {
+    message_call(number::CALL, endpoint, message, target, 0)
+}
+
+/// Waits for a message. `reply` is the slot of a Reply, or 0, and `target` as for
+/// [`call_endpoint`].
+///
+/// # Errors
+/// As the specification of `recv` says.
+pub fn recv(endpoint: SlotName, reply: u64, target: u64) -> Result<Received, Error> {
+    message_call(number::RECV, endpoint, Message::default(), target, reply)
+}
+
+/// Answers the caller that is connected to a Reply.
+///
+/// # Errors
+/// As the specification of `reply` says.
+pub fn reply(reply: SlotName, message: Message) -> Result<(), Error> {
+    message_call(number::REPLY, reply, message, 0, 0).map(drop)
+}
+
+/// Answers a message and waits for the next one.
+///
+/// # Errors
+/// As the specification of `reply_recv` says.
+pub fn reply_recv(
+    endpoint: SlotName,
+    reply: SlotName,
+    message: Message,
+    target: u64,
+) -> Result<Received, Error> {
+    message_call(number::REPLY_RECV, endpoint, message, target, reply.raw())
+}
+
+/// Sets the bits of the capability's badge in a Notification.
+///
+/// # Errors
+/// As the specification of `signal` says.
+pub fn signal(notification: SlotName) -> Result<(), Error> {
+    call(number::SIGNAL, [notification.raw(), 0, 0, 0, 0])
+}
+
+/// Waits until bits are set in a Notification, and returns them.
+///
+/// # Errors
+/// As the specification of `wait` says.
+pub fn wait(notification: SlotName) -> Result<u64, Error> {
+    let object = notification;
+    message_call(number::WAIT, object, Message::default(), 0, 0).map(|received| received.badge)
 }
 
 /// Prints one byte.
