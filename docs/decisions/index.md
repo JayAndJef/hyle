@@ -183,3 +183,45 @@ This is the newer way to talk to the interrupt controller inside the processor, 
 - To change the access of a mapping, a program unmaps and maps again. seL4 can do it in one call. A second call can come when something needs it.
 
 *Added in M3.*
+
+## 38. An Endpoint serves its senders in the order they came
+
+It ignores their priority. So nobody waits for ever because others with a higher priority keep coming. The cost is that an urgent client can wait behind others that are not. seL4 orders by priority in its newer version. We can change it when something needs it.
+
+*Added in M4.*
+
+## 39. No call cancels messages by badge
+
+After a server has revoked the capability of a client, a message that the client had already sent can still arrive. seL4 has a call that removes such senders. Badges have 64 bits, so a server can use each one only once and ignore messages with old ones. A Thread that waits in `recv` with a revoked capability is a second case, for which seL4 has no call either.
+
+*Added in M4.*
+
+## 40. Dying Endpoints use the list of dying containers
+
+Waking all Threads that wait at an Endpoint can take any number of steps, so it must be possible to interrupt it. Emptying a CapTable has the same problem, and its solution fits: the object keeps its place in the tree until it is empty, so its RAM cannot be reused too early. They go to the front of the list, so that a large CapTable that somebody else has dropped does not hold up the waiting Threads.
+
+*Added in M4.*
+
+## 41. A fault is a `call` made by the kernel for the Thread
+
+The handler receives and answers faults like any other message. The answer says only whether to go on, because a handler that wants to change registers can stop the Thread and use `set_registers`.
+
+*Added in M4.*
+
+## 42. An answer can carry a capability without any right
+
+A server can send one with every `reply`, if the client offers a slot for it. In seL4, rights on the Endpoint control this, so that a system can keep two programs from passing capabilities at all. Here the client decides with each call. If we need such a separation, the Extra right can control it.
+
+*Added in M4.*
+
+## 43. A capability that arrives says nothing about itself
+
+In seL4, a capability for the very Endpoint that a message goes through arrives as its badge. So a server recognises a capability that it has given out before. Here the receiver only learns that something has arrived. The result register has room to say more later, without changing the calls.
+
+*Added in M4.*
+
+## 44. A `signal` without a badge sets bit 0
+
+In seL4 it only wakes the receiver. Setting a bit keeps one rule for all: something is waiting to be collected exactly if a bit is set.
+
+*Added in M4.*
