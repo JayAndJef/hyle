@@ -2,11 +2,11 @@
 
 use core::num::NonZeroU32;
 
-use abi::Error;
+use abi::{Error, SlotName};
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Rights};
-use crate::container::{self, DyingList};
+use crate::container::{self, Watched};
 use crate::mem::Window;
 use crate::slot::{Links, SlotAddr, clear_slot, load_cap, load_links, store_cap, store_used};
 use crate::tree;
@@ -132,6 +132,15 @@ struct Room {
     device: bool,
 }
 
+/// An object that the kernel makes by hand for the first program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootObject {
+    /// A Thread with empty slots.
+    Thread,
+    /// A PageTable that the kernel has already filled.
+    PageTable,
+}
+
 /// All kernel objects and the capabilities for them.
 ///
 /// # Panics
@@ -143,8 +152,8 @@ pub struct Core {
     mem: Window,
     /// The top of the derivation tree.
     root: SlotAddr,
-    /// The containers that are being emptied.
-    dying: DyingList,
+    /// The dying containers and the current Thread.
+    watched: Watched,
 }
 
 impl Core {
@@ -165,7 +174,7 @@ impl Core {
         Self {
             mem,
             root,
-            dying: DyingList::EMPTY,
+            watched: Watched::NONE,
         }
     }
 
@@ -198,8 +207,8 @@ impl Core {
     ///
     /// # Panics
     /// If `target` is not empty, if the Untyped is smaller than 64 bytes, not at
-    /// a multiple of its size or reaches past the last 64-bit address, if it is ordinary RAM outside the window, or if it
-    /// covers the root.
+    /// a multiple of its size or reaches past the last 64-bit address, if it is
+    /// ordinary RAM outside the window, or if it covers the root.
     pub fn boot_untyped(
         &mut self,
         target: SlotAddr,
@@ -229,6 +238,97 @@ impl Core {
             device,
         };
         self.insert_at_boot(target, start, cap);
+    }
+
+    /// Makes a Thread or PageTable by hand at `object`, and puts a capability for
+    /// it into the empty slot `target`.
+    ///
+    /// Clears the 2,048 bytes of a Thread first. Leaves the 4,096 bytes of a
+    /// PageTable as they are, because the kernel has already filled that table
+    /// and may be running on it.
+    ///
+    /// The object must not overlap any other object.
+    ///
+    /// # Panics
+    /// If `target` is not empty, or if the object is not at a multiple of its
+    /// size, is not inside the window, or covers the root.
+    pub fn boot_object(&mut self, target: SlotAddr, kind: BootObject, object: PhysAddr) {
+        assert!(
+            self.cap(target) == Cap::Empty,
+            "{target:?} already holds a capability"
+        );
+        let (size, cap) = match kind {
+            BootObject::Thread => (SizeBits::THREAD, Cap::Thread { object }),
+            BootObject::PageTable => (SizeBits::PAGE, Cap::PageTable { object }),
+        };
+        assert!(object.is_aligned(size), "no {kind:?} fits at {object:?}");
+        assert!(
+            self.mem.contains(object, size.bytes()),
+            "the RAM at {object:?} is not inside the window"
+        );
+        self.assert_apart_from_root(object, size);
+        if kind == BootObject::Thread {
+            self.mem.clear(object, size.bytes());
+        }
+        self.insert_at_boot(target, object, cap);
+    }
+
+    /// Makes the Thread that the capability in `thread` names the current one.
+    ///
+    /// The core remembers the Thread, not the slot. So the capability can be moved
+    /// or deleted as long as another one for the Thread exists.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread. The current
+    /// Thread then stays the same.
+    pub fn set_current(&mut self, thread: SlotAddr) -> Result<(), Error> {
+        match self.cap(thread) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::Thread { object } => {
+                self.watched.current = Some(object);
+                Ok(())
+            }
+            _ => Err(Error::WrongKind),
+        }
+    }
+
+    /// Returns the address of the current Thread, or `None` if it has died or
+    /// none was set.
+    ///
+    /// A Thread dies in the step that deletes its last capability. Every method
+    /// that can delete one can therefore change this: `delete`, `revoke`,
+    /// `retype` and `sweep`.
+    #[must_use]
+    pub const fn current(&self) -> Option<PhysAddr> {
+        self.watched.current
+    }
+
+    /// Finds the slot that the current Thread calls `name`.
+    ///
+    /// # Errors
+    /// First those of finding the table: `InvalidSlot` if the index `table` is
+    /// past the end, `EmptySlot` or `WrongKind` if that slot does not hold a
+    /// CapTable. `EmptySlot` also means that the Thread has no CapTable, or that
+    /// there is no current Thread. Then `InvalidSlot` for the index in the table.
+    pub fn find(&self, name: SlotName) -> Result<SlotAddr, Error> {
+        self.slot(self.find_table(name)?, name.index())
+    }
+
+    /// Finds the slot whose capability names the table in `name`. Does not check
+    /// that it holds a CapTable: [`Core::slot`] and [`Core::slots`] do that.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot` or `WrongKind` if there is no such slot.
+    pub(crate) fn find_table(&self, name: SlotName) -> Result<SlotAddr, Error> {
+        let Some(thread) = self.current() else {
+            return Err(Error::EmptySlot);
+        };
+        let own = slot_in(thread, Container::Thread, 1)?;
+        if name.table() == 0 {
+            Ok(own)
+        } else {
+            self.slot(own, name.table())
+        }
     }
 
     /// Finds slot `index` of the CapTable that the capability in `table` names.
@@ -317,7 +417,7 @@ impl Core {
     /// Returns the header of the container that has been dying the longest.
     #[must_use]
     pub fn oldest_dying(&self) -> Option<SlotAddr> {
-        self.dying.oldest()
+        self.watched.dying.oldest()
     }
 
     /// Copies bytes out of a Page. This is for the kernel itself, so it does not
@@ -449,7 +549,7 @@ impl Core {
     /// If `slot` is the root or the header of a dying container, which no program
     /// can name.
     pub fn delete(&mut self, slot: SlotAddr) {
-        container::delete(&mut self.mem, &mut self.dying, slot);
+        container::delete(&mut self.mem, &mut self.watched, slot);
     }
 
     /// Deletes everything made from the capability in `slot`.
@@ -631,7 +731,7 @@ impl Core {
     /// Empties one slot of a dying container. Returns `true` if that finished the
     /// container, whose slots must then not be used any more.
     fn empty_next_slot(&mut self, header: SlotAddr) -> bool {
-        container::empty_next_slot(&mut self.mem, &mut self.dying, header)
+        container::empty_next_slot(&mut self.mem, &mut self.watched, header)
     }
 
     /// Returns the address of byte `offset` of the Page in `page`, if `len` bytes
@@ -663,7 +763,8 @@ const fn slot_in(object: PhysAddr, container: Container, index: u64) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::testing::with_window;
+    use crate::invariants::check_all;
+    use crate::mem::testing::{with_blocks, with_window};
 
     /// Where the window starts in most tests: a multiple of 64 KiB.
     const START: u64 = 0x40_0000;
@@ -927,6 +1028,235 @@ mod tests {
                 next = core.next_sibling(next.unwrap());
             }
             assert_eq!(next, None);
+        });
+    }
+
+    /// Boots a Thread in slot 3 and a PageTable in slot 4 of the table, and gives
+    /// the Thread the table as its own.
+    fn with_thread(test: impl FnOnce(&mut Core, SlotAddr)) {
+        with_core(|core, table| {
+            let slot = |core: &Core, index| core.slot(table, index).unwrap();
+            let thread = slot(core, 3);
+            // Between the root and the table.
+            core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x800));
+            let page_table = PhysAddr::new(START + 0x3000);
+            core.boot_object(slot(core, 4), BootObject::PageTable, page_table);
+            let own = core.thread_slot(thread, 1).unwrap();
+            core.copy(table, own, Rights::ALL, 0).unwrap();
+            core.set_current(thread).unwrap();
+            test(core, table);
+        });
+    }
+
+    #[test]
+    fn boot_objects_join_the_tree_in_address_order() {
+        with_thread(|core, table| {
+            assert_eq!(check_all(core), Ok(()));
+            let mut next = core.first_child(core.root());
+            // The Thread, the table, the PageTable, the Untyped.
+            for index in [3, 1, 4, 2] {
+                assert_eq!(next, core.slot(table, index).ok());
+                next = core.next_sibling(next.unwrap());
+            }
+            assert_eq!(next, None);
+        });
+    }
+
+    #[test]
+    fn boot_clears_a_thread_and_keeps_a_page_table() {
+        with_thread(|core, _| {
+            // The window starts with 0xee everywhere.
+            let state = PhysAddr::new(START + 0x800 + 256);
+            assert!(core.mem().is_zero(state, 2048 - 256));
+            for offset in [0, 4095] {
+                let at = PhysAddr::new(START + 0x3000 + offset);
+                assert_eq!(core.mem().read_byte(at), 0xee);
+            }
+        });
+    }
+
+    /// Makes an object at `start`, next to a root at 0x40_1000.
+    fn boot_one_object(kind: BootObject, start: u64) {
+        with_window(START, 8, |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START + 0x1000));
+            let table = core.boot_table(PhysAddr::new(RAM), bits(12));
+            let target = core.slot(table, 2).unwrap();
+            core.boot_object(target, kind, PhysAddr::new(start));
+        });
+    }
+
+    #[test]
+    fn boot_accepts_objects_next_to_the_root() {
+        boot_one_object(BootObject::Thread, START + 0x800);
+        boot_one_object(BootObject::Thread, START + 0x1800);
+        boot_one_object(BootObject::PageTable, START + 0x2000);
+    }
+
+    #[test]
+    #[should_panic(expected = "covers the root")]
+    fn boot_refuses_a_thread_that_covers_the_root() {
+        boot_one_object(BootObject::Thread, START + 0x1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "covers the root")]
+    fn boot_refuses_a_page_table_that_covers_the_root() {
+        boot_one_object(BootObject::PageTable, START + 0x1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "no Thread fits")]
+    fn boot_refuses_a_thread_that_is_not_aligned() {
+        boot_one_object(BootObject::Thread, START + 0x2400);
+    }
+
+    #[test]
+    #[should_panic(expected = "no PageTable fits")]
+    fn boot_refuses_a_page_table_that_is_not_aligned() {
+        boot_one_object(BootObject::PageTable, START + 0x2800);
+    }
+
+    #[test]
+    #[should_panic(expected = "not inside the window")]
+    fn boot_refuses_an_object_outside_the_window() {
+        boot_one_object(BootObject::PageTable, START + 0x8000);
+    }
+
+    #[test]
+    #[should_panic(expected = "already holds a capability")]
+    fn boot_refuses_a_slot_in_use() {
+        with_core(|core, table| {
+            core.boot_object(table, BootObject::Thread, PhysAddr::new(START + 0x800));
+        });
+    }
+
+    #[test]
+    fn only_a_thread_can_become_the_current_one() {
+        with_core(|core, table| {
+            assert_eq!(core.current(), None);
+            assert_eq!(core.find(SlotName::own(1)), Err(Error::EmptySlot));
+            retype(core, table, ObjectType::Thread, 1, 5).unwrap();
+            let slot = |core: &Core, index| core.slot(table, index).unwrap();
+            core.set_current(slot(core, 5)).unwrap();
+            assert_eq!(core.current(), Some(PhysAddr::new(RAM)));
+            assert_eq!(core.set_current(slot(core, 6)), Err(Error::EmptySlot));
+            assert_eq!(core.set_current(table), Err(Error::WrongKind));
+            assert_eq!(core.current(), Some(PhysAddr::new(RAM)));
+        });
+    }
+
+    #[test]
+    fn the_current_thread_lives_as_long_as_any_capability_for_it() {
+        with_thread(|core, table| {
+            let slot = |core: &Core, index| core.slot(table, index).unwrap();
+            let thread = core.current();
+            assert!(thread.is_some());
+            core.copy(slot(core, 3), slot(core, 10), Rights::ALL, 0)
+                .unwrap();
+            core.delete(slot(core, 3));
+            core.move_cap(slot(core, 10), slot(core, 11)).unwrap();
+            assert_eq!(core.current(), thread);
+            core.delete(slot(core, 11));
+            assert_eq!(core.current(), None);
+            // It is dying, but its slots are not empty yet.
+            assert!(core.oldest_dying().is_some());
+            assert_eq!(core.find(SlotName::own(1)), Err(Error::EmptySlot));
+        });
+    }
+
+    #[test]
+    fn the_death_of_another_object_keeps_the_current_thread() {
+        with_thread(|core, table| {
+            // A table and a second Thread, one after the other in the same RAM.
+            for kind in [ObjectType::CapTable(bits(11)), ObjectType::Thread] {
+                retype(core, table, kind, 1, 10).unwrap();
+                core.delete(core.slot(table, 10).unwrap());
+                assert!(core.current().is_some());
+                assert_eq!(core.sweep(&mut steps(100)), Progress::Done);
+                assert!(core.current().is_some());
+            }
+        });
+    }
+
+    #[test]
+    fn sweep_can_end_the_current_thread() {
+        with_thread(|core, table| {
+            retype(core, table, ObjectType::CapTable(bits(8)), 1, 10).unwrap();
+            let slot = |core: &Core, index| core.slot(table, index).unwrap();
+            let inside = core.slot(slot(core, 10), 2).unwrap();
+            core.move_cap(slot(core, 3), inside).unwrap();
+            core.delete(slot(core, 10));
+            // The capability in the dying table still counts.
+            assert_eq!(core.sweep(&mut steps(1)), Progress::Unfinished);
+            assert!(core.current().is_some());
+            assert_eq!(core.sweep(&mut steps(1)), Progress::Unfinished);
+            assert_eq!(core.current(), None);
+        });
+    }
+
+    #[test]
+    fn names_are_resolved_through_slot_1_of_the_current_thread() {
+        with_thread(|core, table| {
+            retype(core, table, ObjectType::CapTable(bits(8)), 1, 8).unwrap();
+            let slot = |core: &Core, index| core.slot(table, index).unwrap();
+            assert_eq!(core.find(SlotName::own(5)), core.slot(table, 5));
+            let inner = core.slot(slot(core, 8), 3);
+            assert_eq!(core.find(SlotName::new(8, 3)), inner);
+            // Slot 1 of the table names the table itself.
+            assert_eq!(core.find(SlotName::new(1, 5)), core.slot(table, 5));
+            for (table, index, error) in [
+                (0, 0, Error::InvalidSlot),
+                (0, 64, Error::InvalidSlot),
+                (64, 1, Error::InvalidSlot),
+                (u32::MAX, u32::MAX, Error::InvalidSlot),
+                (8, 4, Error::InvalidSlot),
+                (9, 0, Error::EmptySlot),
+                (3, 1, Error::WrongKind),
+                (2, 0, Error::WrongKind),
+            ] {
+                assert_eq!(core.find(SlotName::new(table, index)), Err(error));
+            }
+        });
+    }
+
+    #[test]
+    fn a_thread_without_a_table_finds_nothing() {
+        with_thread(|core, table| {
+            let own = core.thread_slot(core.slot(table, 3).unwrap(), 1).unwrap();
+            core.delete(own);
+            for name in [SlotName::own(5), SlotName::own(0), SlotName::new(1, 5)] {
+                assert_eq!(core.find(name), Err(Error::EmptySlot));
+            }
+            core.copy(core.slot(table, 4).unwrap(), own, Rights::ALL, 0)
+                .unwrap();
+            assert_eq!(core.find(SlotName::own(5)), Err(Error::WrongKind));
+        });
+    }
+
+    #[test]
+    fn objects_can_lie_in_different_blocks() {
+        with_blocks(&[(START, 2), (0x4000, 2), (START + 0x4000, 4)], |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START));
+            let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
+            let thread = core.slot(table, 3).unwrap();
+            core.boot_object(thread, BootObject::Thread, PhysAddr::new(START + 0x1000));
+            let source = core.slot(table, 2).unwrap();
+            core.boot_untyped(source, PhysAddr::new(RAM), bits(14), false);
+            retype(&mut core, table, ObjectType::Page, 4, 10).unwrap();
+            assert_eq!(check_all(&core), Ok(()));
+            assert_eq!(core.revoke(source, &mut steps(9)), Ok(Progress::Done));
+            assert_eq!(check_all(&core), Ok(()));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "not inside the window")]
+    fn boot_refuses_ram_with_a_hole() {
+        with_blocks(&[(START, 1), (START + 0x2000, 1)], |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START));
+            let table = core.boot_table(PhysAddr::new(START + 0x800), bits(11));
+            let target = core.slot(table, 2).unwrap();
+            core.boot_untyped(target, PhysAddr::new(START + 0x2000), bits(13), false);
         });
     }
 

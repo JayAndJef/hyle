@@ -50,9 +50,27 @@ impl DyingList {
     }
 }
 
+/// What the kernel remembers about containers outside their own RAM, and must
+/// change when one dies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Watched {
+    /// The containers that are being emptied.
+    pub dying: DyingList,
+    /// The Thread that runs, or `None` if there is none or it has died.
+    pub current: Option<PhysAddr>,
+}
+
+impl Watched {
+    /// No container is dying and no Thread runs.
+    pub(crate) const NONE: Self = Self {
+        dying: DyingList::EMPTY,
+        current: None,
+    };
+}
+
 /// Empties `slot`, as [`Core::delete`](crate::ops::Core::delete) describes. Takes
 /// a fixed number of steps, whatever dies.
-pub(crate) fn delete(mem: &mut Window, dying: &mut DyingList, slot: SlotAddr) {
+pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) {
     let cap = load_cap(mem, slot);
     if cap == Cap::Empty {
         return;
@@ -65,7 +83,7 @@ pub(crate) fn delete(mem: &mut Window, dying: &mut DyingList, slot: SlotAddr) {
     if let Some((object, container)) = cap.container()
         && is_last
     {
-        start_dying(mem, dying, slot, object, container);
+        start_dying(mem, watched, slot, object, container);
         clear_slot(mem, slot);
         return;
     }
@@ -108,9 +126,12 @@ fn finish_object(mem: &mut Window, cap: Cap) {
 /// Lets the header of the container at `object` take the place of `slot`, which
 /// holds the last capability for it, and adds the container to the end of the
 /// list. The caller clears `slot`.
+///
+/// If the container is the current Thread, the kernel forgets it here. Its
+/// address could name another object later.
 fn start_dying(
     mem: &mut Window,
-    dying: &mut DyingList,
+    watched: &mut Watched,
     slot: SlotAddr,
     object: PhysAddr,
     container: Container,
@@ -120,6 +141,10 @@ fn start_dying(
         mem.is_zero(header.address(), SlotAddr::SIZE),
         "the header of the live container at {object:?} is not zero"
     );
+    if matches!(container, Container::Thread) && watched.current == Some(object) {
+        watched.current = None;
+    }
+    let dying = &mut watched.dying;
     let older = dying.newest;
     let cap = Cap::Dying {
         container,
@@ -139,7 +164,7 @@ fn start_dying(
 /// Empties the next slot of the dying container with this header. If it was the
 /// last slot, finishes the container and returns `true`. Its slots, and
 /// everything that was in them, must then not be used any more.
-pub(crate) fn empty_next_slot(mem: &mut Window, dying: &mut DyingList, header: SlotAddr) -> bool {
+pub(crate) fn empty_next_slot(mem: &mut Window, watched: &mut Watched, header: SlotAddr) -> bool {
     let cap = load_cap(mem, header);
     assert!(
         matches!(cap, Cap::Dying { .. }),
@@ -158,12 +183,12 @@ pub(crate) fn empty_next_slot(mem: &mut Window, dying: &mut DyingList, header: S
     // a whole.
     store_position(mem, header, position.saturating_add(1));
     let object = header.address();
-    delete(mem, dying, SlotAddr::in_container(object, position));
+    delete(mem, watched, SlotAddr::in_container(object, position));
     if position < container.last_slot() {
         return false;
     }
     tree::remove(mem, header);
-    dying.remove(mem, header);
+    watched.dying.remove(mem, header);
     mem.retire(object, container.size().bytes());
     true
 }
