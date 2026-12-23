@@ -2,7 +2,7 @@
 
 A system call is how a program asks the kernel to do something. This page specifies the calls for capabilities, address spaces and Threads.
 
-**Not specified yet:** messages and signals (M4), interrupts and I/O ports (M5).
+**Not specified yet:** interrupts and I/O ports (M5).
 
 ## Naming a slot
 
@@ -47,8 +47,17 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `InvalidPriority` | The priority is above 63 or above the caller's own |
 | `NotStopped` | The Thread must be Stopped for this |
 | `NotConfigured` | The Thread has no CapTable or no AddressSpace |
+| `MissingRight` | The capability lacks the right that the call needs |
+| `ReplyInUse` | The Reply is connected to a caller, or another Thread waits to receive with it |
+| `NoCaller` | No Thread waits for the answer of this Reply |
+| `Cancelled` | The wait has ended, and no message has passed |
+| `NoReply` | The message has arrived, but no answer will come |
 
-If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. There are two exceptions. `revoke` can stop with part of its work done, and `retype` can empty dying containers before it fails.
+If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The exceptions are:
+
+- `revoke` can stop with part of its work done, and `retype` can empty dying objects before it fails.
+- `call` with `NoReply`: the message has arrived, and maybe a capability with it.
+- `reply_recv` with `Cancelled`: the answer has been sent.
 
 ## retype
 
@@ -165,9 +174,10 @@ This works in every state of the Thread. If it is the caller, the change applies
 
 Checks, in order:
 
-1. `index` is 1 or 2: `InvalidSlot`. M4 adds 3.
+1. `index` is 1, 2 or 3: `InvalidSlot`.
 2. `thread` holds a Thread: `EmptySlot`, `WrongKind`.
-3. `source` holds a CapTable if `index` is 1, or an AddressSpace if it is 2: `EmptySlot`, `WrongKind`.
+3. `source` holds a CapTable if `index` is 1, an AddressSpace if it is 2, or an Endpoint if it is 3: `EmptySlot`, `WrongKind`.
+4. An Endpoint has the Write right: `MissingRight`.
 
 ## set_registers
 
@@ -185,15 +195,55 @@ A Thread that lowers its own priority cannot raise it again by itself. If a Read
 
 ## start and stop
 
-`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. For a Ready or Running Thread, the call does nothing.
+`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. For a Thread in any other state, the call does nothing.
 
-`stop(thread)` makes a Thread Stopped. Its registers stay as they are. If the caller stops itself, its call returns 0 after somebody starts it again.
+`stop(thread)` makes a Thread Stopped. If it was waiting, the wait ends early, as [Messages](messages.md#when-waiting-ends-early) describes. Its registers stay as they are, apart from the result of a call that it was waiting in. If the caller stops itself, its call returns 0 after somebody starts it again.
 
 Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start` of a Stopped Thread also: its slot 1 holds a CapTable and its slot 2 an AddressSpace (`NotConfigured`).
 
 ## yield
 
 `yield()` lets the next Thread of the same priority run. It always succeeds.
+
+## send, call and recv
+
+`send(endpoint, message, capability)` passes a message to a Thread that receives at this Endpoint. `call` does the same and then waits for an answer, which it returns. `recv(endpoint, reply, target)` receives a message. [Messages](messages.md) explains what they do, and [Calling the kernel](abi.md#messages) where the parts of a message go.
+
+Here `capability` is the slot of a capability to send along, `target` the slot for one that arrives, and `reply` the slot of a Reply. Each of these can be 0 for none. `call` has a `target` too, for a capability that comes with the answer.
+
+As for every call, all slots are looked up first, `endpoint` before `capability` and `reply`. Only then come the checks of what they hold.
+
+Checks of `send` and `call`, in order:
+
+1. `endpoint` holds an Endpoint: `EmptySlot`, `WrongKind`.
+2. It has the Write right: `MissingRight`.
+3. If `capability` is not 0: the slot holds a capability (`EmptySlot`) that can be copied (`CannotCopy`), and the one for the Endpoint has the Extra right (`MissingRight`).
+
+Checks of `recv`, in order:
+
+1. `endpoint` holds an Endpoint: `EmptySlot`, `WrongKind`.
+2. It has the Read right: `MissingRight`.
+3. If `reply` is not 0: the slot holds a Reply (`EmptySlot`, `WrongKind`) that no Thread uses (`ReplyInUse`).
+
+`target` is not looked up in advance. If it cannot take the capability when one comes, the message arrives without it.
+
+After the checks, `send` can still fail with `Cancelled`, `recv` with `Cancelled`, and `call` with `Cancelled` or `NoReply`.
+
+## reply and reply_recv
+
+`reply(reply, message, capability)` answers the caller that is connected to a Reply. It never waits.
+
+Checks, in order: `reply` holds a Reply (`EmptySlot`, `WrongKind`). If `capability` is not 0, its slot holds a capability that can be copied (`EmptySlot`, `CannotCopy`). A caller is connected (`NoCaller`).
+
+`reply_recv(endpoint, reply, message, capability, target)` is `reply` followed by `recv` with the same Reply, in one call. It first makes the checks 1 and 2 of `recv`, then those of `reply`. A missing caller is not an error here, because a caller can disappear at any time and the server must go on. But if another Thread waits to receive with this Reply, the error is `ReplyInUse`. If any check fails, nothing has been sent.
+
+## signal and wait
+
+`signal(notification)` sets bits in a Notification, or wakes a Thread that waits there. It never waits. The capability needs the Write right.
+
+`wait(notification)` returns the bits that are set and clears them, or waits until some are. The capability needs the Read right. It can fail with `Cancelled`.
+
+Checks of both, in order: the slot holds a Notification (`EmptySlot`, `WrongKind`), it has the right (`MissingRight`).
 
 ## Long calls
 
@@ -218,7 +268,3 @@ slot 90 (server)   Untyped at 0x4a2000
 | `revoke(0:50)` | The shell's slot 7 is empty. The server still has the Page |
 | `delete(0:50)` instead | The shell keeps its copy, now a child of slot 90. The Page lives on |
 | `revoke(0:90)` instead | Slots 50 and 7 are empty and the Page is destroyed. The RAM can be reused |
-
-## Open questions
-
-- **For M4:** a sender may already be waiting at an Endpoint when its capability is revoked. seL4 has a separate call to remove such senders by badge. Whether locOS needs one is not decided.

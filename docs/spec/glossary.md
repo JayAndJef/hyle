@@ -28,6 +28,9 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Live object** | An object that at least one capability names | |
 | **Container** | An object with slots inside: a CapTable or a Thread | |
 | **Dying container** | A container that no capability names, whose slots the kernel is still emptying. Its RAM is not free yet | Zombie |
+| **Dying object** | A dying container, or an Endpoint or Notification that no capability names and where Threads still wait | |
+| **Message, label, word** | A label and four words are the numbers that one Thread passes to another | |
+| **Signal** | A bit that is set in a Notification | |
 | **Same object** | Two capabilities name the same object if their kind and their address are equal. An Untyped and a Page made from it can start at the same address, but they are different objects. Two Untyped capabilities never name the same object, even if one covers all the RAM of the other | |
 | **Reset** | To make all of an Untyped's RAM free again, once it has no children left | |
 | **Address** | Without further detail, a physical address: a byte of RAM as the hardware numbers it. Programs never see these | |

@@ -2,7 +2,7 @@
 
 A Thread runs code. This page says when it runs, and what stops it.
 
-**Not done:** waiting for messages, and telling another program about a fault. M4 adds both. Floating point is not available.
+**Not done:** floating point is not available.
 
 ## States
 
@@ -10,7 +10,8 @@ A Thread runs code. This page says when it runs, and what stops it.
 |---|---|---|
 | Stopped | It does not run. Every new Thread starts here | `start` |
 | Ready | It waits for its turn, in the queue of its priority | It is chosen, stopped, or dies |
-| Running | It has the processor. At most one Thread is in this state | Another is chosen, it stops, or it dies |
+| Running | It has the processor. At most one Thread is in this state | Another is chosen, it waits, it stops, or it dies |
+| Waiting | It waits for a [message, an answer or a signal](messages.md) | That arrives, the wait is cancelled, it is stopped, or it dies |
 
 ## Priorities
 
@@ -20,6 +21,7 @@ A Thread has a priority from 0 to 63. A new Thread has 0. **The kernel always ru
 - `yield` does the same at once.
 - When a Thread with a higher priority is Ready, it runs immediately. The Thread it displaces goes to the *front* of its queue and keeps the rest of its turn.
 - `start` puts a Thread at the back of its queue, with a new turn.
+- A Thread that stops waiting goes to the front of its queue and keeps the rest of its turn. Its turn does not get longer by waiting. If nothing is left of it, the Thread goes to the back with a new turn.
 
 The kernel counts the time for each Thread. With a common clock tick instead, a Thread that yields shortly before each tick could take nearly all the time.
 
@@ -27,16 +29,16 @@ A Thread with a high priority that never stops keeps all lower ones from running
 
 ## Faults
 
-If a Thread does something the processor refuses, such as reading an address that is not mapped, the kernel stops that Thread. The same goes for a debug exception, which a program can cause on purpose. A hardware error is nobody's fault, so the kernel reports it and stops the computer. Debug builds also describe the fault on the serial port. All others keep running. A stopped Thread can be given new registers and started again.
+If a Thread does something the processor refuses, such as reading an address that is not mapped, the kernel sends a [message](messages.md#faults) to the Endpoint in slot 3 of the Thread. Without one, it stops the Thread. The same goes for a debug exception, which a program can cause on purpose. A hardware error is nobody's fault, so the kernel reports it and stops the computer. Debug builds describe a fault that nobody is told about on the serial port. All other Threads keep running. A stopped Thread can be given new registers and started again.
 
-If no Thread is Ready or Running, nothing can ever happen again, because nothing can wake one up before M4 and M5. The kernel reports this and stops the computer.
+If no Thread is Ready or Running, the kernel empties [dying objects](objects.md#who-empties-a-dying-object), because that can wake a Thread. If there is none left and still no Thread is Ready, nothing can ever happen again before M5 adds interrupts. The kernel reports this and stops the computer.
 
 ## Losing its CapTable or address space
 
 A Thread needs a CapTable and an AddressSpace to be started. Its capabilities for them can disappear later, for example when another program revokes the originals.
 
 - Without a CapTable, calls that name a slot fail with `EmptySlot`.
-- Without an AddressSpace, its next instruction is a fault, which stops it.
+- Without an AddressSpace, its next instruction is a fault.
 
 ## Example
 

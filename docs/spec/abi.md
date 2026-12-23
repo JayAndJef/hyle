@@ -2,7 +2,7 @@
 
 This page fixes how a program calls the kernel, and what the first program finds when it starts. The crate `abi` holds the same numbers for the kernel and for programs. What each call does is in [System calls](syscalls.md).
 
-**Not done:** calls for messages, interrupts and I/O ports. M4 and M5 add them.
+**Not done:** calls for interrupts and I/O ports. M5 adds them.
 
 ## Registers
 
@@ -11,10 +11,10 @@ A program puts numbers into registers and executes the `syscall` instruction.
 | Register | Before the call | After the call |
 |---|---|---|
 | `rax` | Number of the call | 0 for success, otherwise the number of the error |
-| `rdi`, `rsi`, `rdx`, `r10`, `r8` | Arguments 1 to 5 | Unchanged |
+| `rdi`, `rsi`, `rdx`, `r10`, `r8` | Arguments 1 to 5 | Unchanged, except by calls that return a [message](#messages) or signals |
 | `rcx`, `r11` | Anything | Changed by the processor |
 | `ds`, `es`, `fs`, `gs` | Anything | 0. The kernel clears them whenever it returns to a program, also after an interrupt |
-| All others | Anything | Unchanged |
+| All others | Anything | Unchanged, with the same exception |
 
 Arguments a call does not use are ignored.
 
@@ -40,6 +40,13 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 | 12 | `start` | thread |
 | 13 | `stop` | thread |
 | 14 | `yield` | none |
+| 15 | `send` | endpoint, message |
+| 16 | `call` | endpoint, message |
+| 17 | `recv` | endpoint |
+| 18 | `reply` | reply, message |
+| 19 | `reply_recv` | endpoint, message |
+| 20 | `signal` | notification |
+| 21 | `wait` | notification |
 | 0xd000 | `debug_write` | one byte |
 | 0xd001 | `debug_exit` | 0 for success, anything else for failure |
 
@@ -48,6 +55,26 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 `access` has the same three bits. Here an unknown bit is an error, because a program that asks for an access it does not get would only notice when it faults.
 
 The two debug calls need no capability, so they exist only in debug builds of the kernel. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result.
+
+## Messages
+
+The calls 15 to 19 use more registers than the others:
+
+| Register | Before the call | After `call`, `recv` and `reply_recv` |
+|---|---|---|
+| `rdi` | The slot of the Endpoint, or of the Reply for `reply` | The badge. 0 after `call` |
+| `rsi` | The label | The label |
+| `rdx`, `r10`, `r8`, `r9` | The four words | The four words |
+| `r12` | The slot of a capability to send, or 0 | 0 |
+| `r13` | The slot for a capability that arrives, or 0 | Unchanged |
+| `r14` | The slot of the Reply for `recv` and `reply_recv`, or 0. `reply_recv` needs one | Unchanged |
+| `r15` | Anything | Bit 0 is 1 if a capability has arrived. The other bits are 0, and may get a meaning later |
+
+If the call fails, only `rax` changes. After `send` and `reply`, too.
+
+`r12` becomes 0 so that a server that calls `reply_recv` in a loop does not send a capability by accident. A call ignores the registers for parts that it does not have, such as the label for `recv`.
+
+`wait` returns the bits in `rdi`.
 
 ## Errors
 
@@ -74,6 +101,11 @@ The two debug calls need no capability, so they exist only in debug builds of th
 | 19 | `InvalidPriority` |
 | 20 | `NotStopped` |
 | 21 | `NotConfigured` |
+| 22 | `MissingRight` |
+| 23 | `ReplyInUse` |
+| 24 | `NoCaller` |
+| 25 | `Cancelled` |
+| 26 | `NoReply` |
 
 ## The first program
 

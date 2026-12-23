@@ -2,7 +2,7 @@
 
 Everything a program can ask the kernel for is a kernel object, and every request names an object through a capability. This page says which objects exist, how large they are, and what a capability records about them.
 
-**Not specified yet:** messages (M4), and interrupts and I/O ports (M5).
+**Not specified yet:** interrupts and I/O ports (M5).
 
 ## Object types
 
@@ -109,19 +109,22 @@ Exactly one capability names each Untyped, and it cannot be copied. A program th
 
 An object is live as long as at least one capability names it. What happens when the last one is deleted depends on the object:
 
-- **Endpoint, Notification, Reply:** finished at once. *(M4 may change this for objects that many threads wait on.)*
+- **Reply:** finished at once. If a Thread waits for its answer, that Thread gets an error.
+- **Endpoint, Notification:** finished at once if no Thread waits there. Otherwise it is **dying**, like a container without slots. The kernel [ends the wait](messages.md#when-waiting-ends-early) of its Threads one at a time, and then finishes it. No other Thread can reach it any more.
 - **Page:** finished at once. Deleting any capability for a Page, not only the last one, first removes its mapping.
 - **PageTable, AddressSpace:** finished at once. Everything mapped directly in it becomes unmapped. A PageTable is first removed from the table above it.
 - **Container:** it becomes **dying**. The kernel empties its slots one at a time, which can make further objects die. The container is finished when all its slots are empty. A dying Thread never runs again, from the moment its last capability is deleted.
 - **Untyped:** it stops existing. Everything made from it stays live and becomes a child of its parent.
 
-### Who empties a dying container
+### Who empties a dying object
 
-A dying container takes the place of its last capability in the derivation tree. It therefore still counts as a child of the Untyped it was made from, and that Untyped cannot be reset. Three things empty it:
+A **dying object** is a container, an Endpoint or a Notification that no capability names any more, but that still holds something. Emptying an Endpoint or Notification means to end the waits there.
+
+A dying object takes the place of its last capability in the derivation tree. It therefore still counts as a child of the Untyped it was made from, and that Untyped cannot be reset. Three things empty it:
 
 1. `revoke` of the Untyped it was made from, or of one further up.
 2. `retype` of that Untyped, when the new objects do not fit in the free part.
-3. The kernel, a little at a time, once for every 10 ms that programs have run.
+3. The kernel, a little at a time, once for every 10 ms that programs have run, and when no Thread can run. It takes Endpoints and Notifications first.
 
 So whoever holds the Untyped can always get the RAM back without waiting for anyone else's destruction. Nobody pays for a container made from someone else's RAM, apart from this small share.
 

@@ -1,6 +1,6 @@
 # Invariants
 
-These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules marked M4, whose objects do nothing yet.
+These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules listed at the end.
 
 ## Memory
 
@@ -15,19 +15,19 @@ These rules hold before and after every kernel operation, including an operation
 ## Capabilities
 
 8. **Links agree.** The links between slots form one tree below the root. If a slot names another as its neighbour, parent or child, that slot names it back.
-9. **The tree is complete.** Besides the root, the tree holds exactly the non-empty slots of live and dying containers and the headers of dying containers, each once.
+9. **The tree is complete.** Besides the root, the tree holds exactly the non-empty slots of live and dying containers and the headers of [dying objects](objects.md#who-empties-a-dying-object), each once.
 10. **Copies stay together.** A child of a capability that is neither an Untyped nor the root names the same object as its parent. A PageTable has no children, because it cannot be copied.
 11. **Children are in address order.** Two neighbouring children of one parent either name the same object, which two Untypeds or two PageTables never do, or the first one's object ends at or before the start of the second one's.
 12. **A copy never gains power.** A child that names the same object as its parent has no right that the parent lacks. If the parent has a badge, the child has the same badge.
 13. **Capabilities name real objects.** Each capability's kind, address and size match an object that was made by retype or at boot, and that is not dying or finished.
-14. **Dying containers are listed.** The kernel's list of dying containers holds exactly the containers that no capability names and that are not finished, each once.
-15. **An empty slot is all zero.** So is the header of a live container.
+14. **Dying objects are listed.** The kernel's list of dying objects holds exactly the containers, and the Endpoints and Notifications where a Thread waits, that no capability names and that are not finished, each once.
+15. **An empty slot is all zero.** So is the header of a live container, and every live Endpoint, Notification and Reply apart from the fields that rules 17 and 18 describe.
 
 ## Threads and messages
 
-16. **A thread is in the queue its state says,** or in none. A Ready Thread is in the queue of its priority, exactly once. No other Thread, and no dying one, is in any queue. The links of a queue agree in both directions, its ends are the ones the kernel remembers, and the kernel's mark for "not empty" is right. A Thread in no queue has no links. The current Thread is Running, and no other one is. A dying Thread is Stopped. Every priority is at most 63.
-17. **An Endpoint's queue holds only senders or only receivers.** *(M4)*
-18. **A Reply names at most one thread,** and that thread is waiting for a reply. *(M4)*
+16. **A thread is in the queue its state says,** or in none. A Ready Thread is in the queue of its priority, exactly once. No other Thread, and no dying one, is in the queue of a priority. The links of a queue agree in both directions, its ends are the ones the kernel remembers, and the kernel's mark for "not empty" is right. A Thread in no queue has no links. The current Thread is Running, and no other one is. A dying Thread is Stopped. Every priority is at most 63. The rest of a turn is at most a whole turn, and for a Ready Thread at least 1.
+17. **A waiting Thread is where its state says.** A Thread that waits to send or receive is in the queue of one Endpoint, and one that waits for a signal in that of one Notification, exactly once. The Thread names that object, which is live or dying. No other Thread names one, or is in such a queue. The queue of an Endpoint holds only senders or only receivers, and that of a Notification only Threads that wait for signals. The links of a queue agree in both directions. While a Thread waits at a live Notification, none of its bits is set.
+18. **A Reply and its Thread name each other.** A Reply names at most one Thread, and that Thread names the Reply. It waits for this Reply's answer, or it waits to receive and has passed this Reply. The other way round, a Thread that names a Reply is named by it, and that Reply is live. Every Thread that waits for an answer names one.
 
 ## Address spaces
 
