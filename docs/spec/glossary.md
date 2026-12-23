@@ -12,7 +12,9 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Retype** | To turn part of an Untyped into new objects | |
 | **Page** | A 4 KiB object that programs can map, read and write | Frame |
 | **PageTable** | An object that holds part of the map from a program's addresses to Pages | Paging structure |
-| **Address space** | A top-level PageTable and everything below it | VSpace |
+| **AddressSpace** | The object at the top of that map. A Thread runs in one | VSpace |
+| **Map, unmap** | To make a Page or PageTable part of an address space, or to undo that | |
+| **Priority** | A number from 0 to 63 that says which Thread runs first. Higher runs first | |
 | **Thread** | An object that runs code: saved registers, a priority and a state | TCB |
 | **Endpoint** | An object where a sending thread and a receiving thread meet | |
 | **Notification** | An object that records signals until a thread collects them | |

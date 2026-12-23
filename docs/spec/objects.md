@@ -2,7 +2,7 @@
 
 Everything a program can ask the kernel for is a kernel object, and every request names an object through a capability. This page says which objects exist, how large they are, and what a capability records about them.
 
-**Not specified yet:** how threads run (M3), how page tables are linked together (M3), messages (M4), and interrupts and I/O ports (M5).
+**Not specified yet:** messages (M4), and interrupts and I/O ports (M5).
 
 ## Object types
 
@@ -14,10 +14,13 @@ Everything a program can ask the kernel for is a kernel object, and every reques
 | Endpoint | 64 | Yes | No |
 | Notification | 64 | Yes | No |
 | Reply | 64 | Yes | No |
-| PageTable | 4,096 | Yes | No |
+| PageTable | 8,192 | Yes | No |
+| AddressSpace | 8,192 | Yes | No |
 | Page | 4,096 | Yes | No |
 
 Every object starts at a multiple of its own size.
+
+The first 4,096 bytes of a PageTable or AddressSpace are the entries that the processor reads. The rest says, for each entry, which slot holds the capability that is mapped there.
 
 IrqHandler and IoPortRange are capabilities without an object in RAM. M5 adds them.
 
@@ -33,7 +36,7 @@ A Thread's three slots hold the capabilities it needs to run:
 | 2 | Its address space |
 | 3 | The Endpoint that receives its faults |
 
-The thread's registers and other state come after its slots.
+The thread's registers and other state come after its slots. [Threads](threads.md) describes how it runs.
 
 ## What a capability records
 
@@ -46,6 +49,7 @@ The thread's registers and other state come after its slots.
 | Badge | For Endpoint and Notification. 0 means no badge |
 | Used | For Untyped: how many bytes from its start are not free |
 | Device | For Untyped and Page: whether this is device memory instead of ordinary RAM |
+| Mapping | For Page and PageTable: the table entry where it is mapped, or none |
 
 A slot also has four links that connect it to related capabilities. [The derivation tree](../design/capabilities.md) describes them.
 
@@ -105,7 +109,9 @@ Exactly one capability names each Untyped, and it cannot be copied. A program th
 
 An object is live as long as at least one capability names it. What happens when the last one is deleted depends on the object:
 
-- **Endpoint, Notification, Reply, Page, PageTable:** finished at once. *(M3 and M4 may change this for objects that many threads wait on or many Pages are mapped through.)*
+- **Endpoint, Notification, Reply:** finished at once. *(M4 may change this for objects that many threads wait on.)*
+- **Page:** finished at once. Deleting any capability for a Page, not only the last one, first removes its mapping.
+- **PageTable, AddressSpace:** finished at once. Everything mapped directly in it becomes unmapped. A PageTable is first removed from the table above it.
 - **Container:** it becomes **dying**. The kernel empties its slots one at a time, which can make further objects die. The container is finished when all its slots are empty. A dying Thread never runs again, from the moment its last capability is deleted.
 - **Untyped:** it stops existing. Everything made from it stays live and becomes a child of its parent.
 

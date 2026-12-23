@@ -13,7 +13,7 @@ A call names a slot by two numbers, written `table:index`.
 
 So `0:5` is the caller's slot 5, and `8:5` is slot 5 of the table that the caller's slot 8 names.
 
-No call can name a slot of a Thread this way. M3 adds calls that fill them.
+No call can name a slot of a Thread this way. Only `attach` fills them.
 
 The kernel looks at `table` first: whether that index exists, then what the slot holds. Only then does it look at `index`. So `9:0` fails with `EmptySlot` if slot 9 is empty.
 
@@ -38,6 +38,15 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `DeviceMemory` | Device memory cannot become this type of object |
 | `CannotCopy` | This kind of capability cannot be copied |
 | `InvalidBadge` | A badge was given for a capability that has one, or that cannot have one |
+| `InvalidAddress` | The address is not one that programs can use, or not a multiple of 4,096 where that is needed |
+| `InvalidAccess` | `access` lacks Read, has an unknown bit, or asks for a right that the capability lacks |
+| `AlreadyMapped` | The capability is mapped already |
+| `AddressInUse` | Something is mapped at this address already |
+| `NoPageTable` | A PageTable is missing on the way to this address |
+| `TableNotEmpty` | Something is still mapped in the PageTable |
+| `InvalidPriority` | The priority is above 63 or above the caller's own |
+| `NotStopped` | The Thread must be Stopped for this |
+| `NotConfigured` | The Thread has no CapTable or no AddressSpace |
 
 If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. There are two exceptions. `revoke` can stop with part of its work done, and `retype` can empty dying containers before it fails.
 
@@ -45,7 +54,7 @@ If several apply, the call returns the first one in this order: errors in the nu
 
 `retype(source, type, size, count, target)` turns part of the Untyped in slot `source` into `count` new objects. It puts a capability for each into the slot `target` and the slots after it.
 
-`type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page.
+`type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page, 8 AddressSpace.
 
 `size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0.
 
@@ -77,20 +86,20 @@ The new capabilities are children of the Untyped, after its existing children.
 
 - The copy has the rights that are in both the source and `rights`. Asking for a right the source lacks is not an error: the copy does not get it. For kinds without rights, `rights` is ignored.
 - `badge` 0 means the copy gets the source's badge. Any other value sets the copy's badge. This works only for an Endpoint or Notification capability without a badge.
-- A copy of a Page capability starts unmapped.
+- A copy of a Page capability starts unmapped. [Address spaces](address-spaces.md) explains mapping.
 
 The badge tells a receiver which copy a message came through. Whoever has a copy *without* a badge can make copies with any badge, and so pose as someone else. Give programs only copies that already have one.
 
 Checks, in order:
 
 1. `source` holds a capability: `EmptySlot`.
-2. It is not an Untyped: `CannotCopy`.
+2. It is not an Untyped or a PageTable: `CannotCopy`.
 3. The badge is allowed: `InvalidBadge`.
 4. `target` is empty: `SlotInUse`.
 
 ## move
 
-`move(source, target)` moves a capability to an empty slot. Its parent, children, rights and badge stay the same. The source becomes empty.
+`move(source, target)` moves a capability to an empty slot. Its parent, children, rights, badge and mapping stay the same. The source becomes empty.
 
 Checks, in order: `source` holds a capability (`EmptySlot`), `target` is empty (`SlotInUse`). Moving a capability to its own slot fails with `SlotInUse`.
 
@@ -112,13 +121,83 @@ When the call succeeds, nothing made from the capability is left. After revoking
 
 **Revoke is sure to finish only if it is faster than the copying.** Another thread that holds a descendant can copy it or retype it between two steps. A caller with a higher priority than those threads always finishes.
 
+## map_page
+
+`map_page(page, space, address, access)` makes a Page visible in an address space.
+
+Checks, in order:
+
+1. `address` is a multiple of 4,096 below `0x7fff_ffff_f000`: `InvalidAddress`.
+2. `page` holds a Page, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `page`.
+3. The Page is not device memory: `DeviceMemory`. M5 lifts this.
+4. `access` is allowed: `InvalidAccess`.
+5. The capability is not mapped: `AlreadyMapped`.
+6. All three PageTables on the way exist: `NoPageTable`.
+7. Nothing is mapped at the address: `AddressInUse`.
+
+## map_table
+
+`map_table(table, space, address)` puts a PageTable into the highest level that is missing on the way to `address`.
+
+Checks, in order:
+
+1. `address` is as for `map_page`, but need not be a multiple of 4,096: `InvalidAddress`.
+2. `table` holds a PageTable, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `table`.
+3. The PageTable is not mapped: `AlreadyMapped`.
+4. The PageTable is empty: `TableNotEmpty`.
+5. A level is missing: `AddressInUse` if all three PageTables exist.
+
+## unmap
+
+`unmap(slot)` removes the mapping of a Page or PageTable capability. When it returns, no program can use the mapping. If there is none, the call succeeds and does nothing.
+
+What is mapped in a PageTable stays in it, but no address leads there any more.
+
+Check: `slot` holds a Page or a PageTable: `EmptySlot`, `WrongKind`.
+
+## attach
+
+`attach(thread, index, source)` gives a Thread the capability it needs to run. It puts a copy of `source` into slot `index` of the Thread. If that slot held something, it is deleted first. The copy is a child of `source`, so revoking `source` takes it away again.
+
+This works in every state of the Thread. If it is the caller, the change applies when the call returns.
+
+Checks, in order:
+
+1. `index` is 1 or 2: `InvalidSlot`. M4 adds 3.
+2. `thread` holds a Thread: `EmptySlot`, `WrongKind`.
+3. `source` holds a CapTable if `index` is 1, or an AddressSpace if it is 2: `EmptySlot`, `WrongKind`.
+
+## set_registers
+
+`set_registers(thread, entry, stack, argument)` prepares a Stopped Thread to run from the address `entry`, with `stack` in `rsp` and `argument` in `rdi`. All other registers and flags become as [at the start of the first program](abi.md#the-first-program).
+
+Checks, in order: `entry` is below `0x7fff_ffff_f000` (`InvalidAddress`), `thread` holds a Thread (`EmptySlot`, `WrongKind`), it is Stopped (`NotStopped`).
+
+## set_priority
+
+`set_priority(thread, priority)` changes the priority of a Thread. A Ready one goes to the back of its new queue.
+
+Checks, in order: `priority` is at most 63 and at most the caller's own (`InvalidPriority`), `thread` holds a Thread (`EmptySlot`, `WrongKind`).
+
+## start and stop
+
+`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority. It continues with the registers it has. For a Ready or Running Thread, the call does nothing.
+
+`stop(thread)` makes a Thread Stopped. Its registers stay as they are. If the caller stops itself, its call returns 0 after somebody starts it again.
+
+Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start` of a Stopped Thread also: its slot 1 holds a CapTable and its slot 2 an AddressSpace (`NotConfigured`).
+
+## yield
+
+`yield()` lets the next Thread of the same priority run. It always succeeds.
+
 ## Long calls
 
-`retype` and `revoke` can take many steps. Interrupts stay off inside the kernel, so these calls work in steps of bounded length. When an interrupt is waiting, the kernel handles it and then runs the same call again from the start, with the same arguments. Each run continues where the last one stopped, because the finished part is already done: fewer descendants are left, or `used` is lower.
+`retype` and `revoke` can take many steps. Interrupts stay off inside the kernel, so these calls work in steps of bounded length. When such a call has used up its steps, the kernel returns to the program at the `syscall` instruction itself. A waiting interrupt is then handled, and the program makes the same call again, with the same arguments. Each run continues where the last one stopped, because the finished part is already done: fewer descendants are left, or `used` is lower.
 
 Other threads can run in between. If one of them deletes the capability being revoked, the next run fails with `EmptySlot`, and the remaining descendants stay. If it also puts another capability into the slot, the next run revokes that one. Threads that share a CapTable must agree on who uses which slot.
 
-`copy`, `move` and `delete` always finish in one run.
+All other calls always finish in one run. The longest is deleting a PageTable, or the last capability for an AddressSpace, because the kernel looks at up to 512 entries.
 
 ## Example: taking memory back
 

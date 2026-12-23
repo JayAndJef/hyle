@@ -144,3 +144,35 @@ The upper 32 bits name a table and the lower 32 bits a slot in it. All calls the
 Its CapTable, Thread, page tables and Pages are children of the root and lie outside every Untyped. So their RAM can never be turned into something else while the program still uses it. The cost is that this RAM, a few MiB plus 1/64 of all RAM for the CapTable, can never be reused.
 
 *Added in M2.*
+
+## 32. Tables remember which capability filled each entry
+
+A PageTable takes 8 KiB instead of 4: the second half holds, for each entry, the address of the slot whose capability is mapped there. The capability in turn holds the address of the entry. So the kernel finds each from the other in one step, also when a table is deleted before the Pages in it.
+
+seL4 instead gives each address space a number and looks the mapping up again when it is needed. That saves the RAM, but the kernel must manage the numbers and check that an old one is not misused. Two links that must agree are easier to check and to prove. The cost is 4 KiB for each 2 MiB of mapped RAM, which is 0.2 %.
+
+*Added in M3.*
+
+## 33. The top of an address space is a kind of its own
+
+A PageTable has one capability and one place where it is mapped. The top table is never mapped anywhere, and several Threads share it, so it must be possible to copy its capability. With two kinds, neither needs exceptions, and a Thread cannot be given a lower table by mistake.
+
+*Added in M3.*
+
+## 34. A Thread can give away at most its own priority
+
+Otherwise any program with a Thread could keep every server from running. seL4 has a second number for each Thread, the highest priority it may give. That allows a Thread with a low priority to start one with a high one. We leave it out until something needs it: holding a capability for a Thread that already has a high priority is enough to start it.
+
+*Added in M3.*
+
+## 35. The timer needs an x2APIC
+
+This is the newer way to talk to the interrupt controller inside the processor, through registers of its own instead of memory. It avoids one mapping of device memory in the kernel. Intel processors have it since about 2008 and AMD ones since about 2019. On older ones, the kernel reports that it is missing and stops.
+
+*Added in M3.*
+
+## 36. The core gets the formats of the processor as numbers
+
+`kcore` decides what is mapped and which Thread runs, so it must write page table entries and saved registers. It contains no format of its own. The `kernel` crate hands it a structure of plain numbers at boot, such as the bits of an entry that can be written. So `kcore` stays the same for ARM, and tests can use any format.
+
+*Added in M3.*

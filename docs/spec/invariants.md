@@ -1,6 +1,6 @@
 # Invariants
 
-These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules marked M3 or M4, whose objects do nothing yet.
+These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules marked M4, whose objects do nothing yet.
 
 ## Memory
 
@@ -8,8 +8,8 @@ These rules hold before and after every kernel operation, including an operation
 2. **RAM in use is never reset.** `used` of an Untyped goes down only when the Untyped has no children.
 3. **Free RAM is clear.** In an Untyped of ordinary RAM, every byte from `start + used` to its end is zero.
 4. **A child lies inside its parent.** If a capability's parent is an Untyped, the object lies between that Untyped's `start` and `start + used`.
-5. **Kernel objects are never mapped.** No program can read or write RAM that holds an object, other than a Page and the Untypeds around it. *(M3)*
-6. **Mappings match capabilities.** Every page table entry for a program belongs to exactly one Page capability and allows no more than its rights. Every mapped Page capability has such an entry. *(M3)*
+5. **Kernel objects are never mapped.** No program can read or write RAM that holds an object, other than a Page and the Untypeds around it. This follows from rules 1 and 6.
+6. **Mappings match capabilities.** Each entry for programs in a PageTable or AddressSpace is empty, was made at boot, or belongs to exactly one capability. That capability records the entry, and the back link of the entry names the capability's slot. The entry points to the capability's object and allows no more than its rights. An empty entry has no back link.
 7. **Device memory stays device memory.** A child has the same `device` value as its parent, if both kinds have one. Only Untypeds and Pages lie in device memory.
 
 ## Capabilities
@@ -25,14 +25,21 @@ These rules hold before and after every kernel operation, including an operation
 
 ## Threads and messages
 
-16. **A thread is in the queue its state says,** or in none. *(M3)*
+16. **A thread is in the queue its state says,** or in none. A Ready Thread is in the queue of its priority, exactly once. No other Thread, and no dying one, is in any queue. The links of a queue agree in both directions. Exactly the current Thread is Running.
 17. **An Endpoint's queue holds only senders or only receivers.** *(M4)*
 18. **A Reply names at most one thread,** and that thread is waiting for a reply. *(M4)*
+
+## Address spaces
+
+19. **Tables have one level.** An entry of an AddressSpace leads to a PageTable. Going down from there, PageTables of levels 3 and 2 lead only to PageTables, and those of level 1 only to Pages. The same holds within a chain of PageTables that is not mapped in any AddressSpace: no table holds both Pages and PageTables.
+20. **The kernel's half is the same everywhere.** The entries for the kernel in each AddressSpace are equal to those that boot made.
 
 ## What follows from them
 
 - **Finding the last capability takes three comparisons.** Compare a capability with its previous neighbour, its next neighbour and its first child. If none names the same object, it is the last one. A copy further away would break rule 10 or 11. If the parent names the object, so do all siblings, and an only child has its parent as its neighbour.
 - **An Untyped without children contains nothing.** Every live object has a capability in the tree (rule 9), and every dying container has its header there. By rules 4 and 11 they are below the Untyped they were made from. So it is safe to reset.
+- **No old mapping survives.** A Page is finished only with its last capability, and deleting a capability removes its mapping (rule 6). So when RAM is reused, no entry points to it.
+- **No old reference to a table survives.** When a table is finished, its back links lead to every capability that names one of its entries. Those capabilities then forget the entry.
 - **Revoke is complete.** By rule 8 every descendant can be reached from the capability, so removing children until none is left removes them all.
 
 ## Example of a broken rule

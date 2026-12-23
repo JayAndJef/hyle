@@ -2,7 +2,7 @@
 
 This page fixes how a program calls the kernel, and what the first program finds when it starts. The crate `abi` holds the same numbers for the kernel and for programs. What each call does is in [System calls](syscalls.md).
 
-**Not done:** calls for threads, mapping and messages. M3 to M5 add them.
+**Not done:** calls for messages, interrupts and I/O ports. M4 and M5 add them.
 
 ## Registers
 
@@ -30,10 +30,21 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 | 3 | `move` | source, target |
 | 4 | `delete` | slot |
 | 5 | `revoke` | slot |
+| 6 | `map_page` | page, space, address, access |
+| 7 | `map_table` | table, space, address |
+| 8 | `unmap` | slot |
+| 9 | `attach` | thread, index, source |
+| 10 | `set_registers` | thread, entry, stack, argument |
+| 11 | `set_priority` | thread, priority |
+| 12 | `start` | thread |
+| 13 | `stop` | thread |
+| 14 | `yield` | none |
 | 0xd000 | `debug_write` | one byte |
 | 0xd001 | `debug_exit` | 0 for success, anything else for failure |
 
 `rights` has bit 0 for Read, bit 1 for Write and bit 2 for Extra. The kernel ignores the other bits, because asking for a right that does not exist is like asking for one the source lacks.
+
+`access` has the same three bits. Here an unknown bit is an error, because a program that asks for an access it does not get would only notice when it faults.
 
 The two debug calls need no capability, so they exist only in debug builds of the kernel. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result.
 
@@ -53,17 +64,26 @@ The two debug calls need no capability, so they exist only in debug builds of th
 | 10 | `DeviceMemory` |
 | 11 | `CannotCopy` |
 | 12 | `InvalidBadge` |
+| 13 | `InvalidAddress` |
+| 14 | `InvalidAccess` |
+| 15 | `AlreadyMapped` |
+| 16 | `AddressInUse` |
+| 17 | `NoPageTable` |
+| 18 | `TableNotEmpty` |
+| 19 | `InvalidPriority` |
+| 20 | `NotStopped` |
+| 21 | `NotConfigured` |
 
 ## The first program
 
-The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it. When it starts:
+The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it, with priority 63, the highest. When it starts:
 
 - `rdi` holds the address of the **boot information**, one Page that the program can only read.
 - `rsp` points to the end of a stack of 64 KiB. The Page below the stack is not mapped, so using too much stack is a fault.
-- All other registers are 0. All flags are clear.
+- All other registers are 0. All flags are clear, except the one that lets interrupts in, which a program cannot change.
 - **Floating point is not available.** Using x87, MMX, SSE or AVX registers is a fault, because the kernel does not save them yet. Compilers use SSE for ordinary code on x86-64, so the program must be built without it, for example for the Rust target `x86_64-unknown-none`.
 
-A fault ends the program, and with it the computer, until M4 adds a way to handle it.
+A fault stops the Thread that caused it, as [Threads](threads.md#faults) describes.
 
 Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two, and at least 512. It holds:
 
@@ -71,7 +91,7 @@ Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two
 |---|---|
 | 1 | The CapTable itself |
 | 2 | Its Thread |
-| 3 | The top PageTable of its address space |
+| 3 | Its AddressSpace |
 | 4 and up | One Untyped for each block of free RAM, largest first. At most 500, and the smallest are left out |
 
 The remaining slots are empty.
