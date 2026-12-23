@@ -2,8 +2,9 @@
 //!
 //! `docs/design/capabilities.md` explains the method, and lists what these
 //! checks cannot see. They follow links that may be wrong, so every loop has a
-//! limit and every address is checked before it is used. The checks of Threads
-//! and tables run last, and rely on the tree that the first ones have checked.
+//! limit and every address is checked before it is used. The checks of Threads,
+//! of who waits where, and of tables run last, and rely on the tree that the first
+//! ones have checked.
 //!
 //! Rule 5 has no check of its own, because it follows from others.
 //!
@@ -21,10 +22,11 @@
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Rights};
 use crate::machine::target;
+use crate::message;
 use crate::ops::Core;
 use crate::paging::{self, ENTRIES, LINKS, Level, MADE_AT_BOOT, PROGRAM_ENTRIES, Walk};
 use crate::slot::{SlotAddr, encode_address, encode_link};
-use crate::thread::{self, Priority};
+use crate::thread::{self, Priority, State};
 
 /// A rule that does not hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +56,9 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
         .saturating_add(1);
     ensure(visited == expected, 9, core.root())?;
     check_dying_list(core, contents.dying)?;
-    let ready = check_threads(core)?;
-    check_queues(core, ready)?;
+    let threads = check_threads(core)?;
+    check_queues(core, threads.ready)?;
+    check_waiting(core, threads)?;
     check_tables(core)
 }
 
@@ -94,7 +97,7 @@ impl Extent {
 const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
     let (start, size, device) = match cap {
         Cap::Empty | Cap::Root => return None,
-        // The header is the first slot of the container itself.
+        // The header is where the object itself starts.
         Cap::Dying { container, .. } => (slot.address(), container_size(container), None),
         Cap::Untyped {
             start,
@@ -124,6 +127,7 @@ const fn container_size(container: Container) -> SizeBits {
     match container {
         Container::CapTable(size) => size,
         Container::Thread => SizeBits::THREAD,
+        Container::Endpoint | Container::Notification => SizeBits::SMALL_OBJECT,
     }
 }
 
@@ -132,6 +136,7 @@ const fn slot_count(container: Container) -> u64 {
     match container {
         Container::CapTable(size) => (size.bytes() / SlotAddr::SIZE).saturating_sub(1),
         Container::Thread => 3,
+        Container::Endpoint | Container::Notification => 0,
     }
 }
 
@@ -475,7 +480,7 @@ const fn power(cap: Cap) -> (Rights, u64) {
 struct Contents {
     /// Non-empty slots, in live and dying containers.
     slots: u64,
-    /// Dying containers.
+    /// Dying objects, also Endpoints and Notifications, which have no slots.
     dying: u64,
 }
 
@@ -546,8 +551,9 @@ fn count_filled(core: &Core, object: PhysAddr, container: Container) -> Result<u
     Ok(filled)
 }
 
-/// Checks that the list of dying containers holds the `expected` dying headers
-/// of the tree, each once (rule 14).
+/// Checks that the list of dying objects holds the `expected` dying headers of the
+/// tree, each once (rule 14). An Endpoint or Notification stays there until the
+/// next step finishes it, even if its last Thread has left by itself.
 fn check_dying_list(core: &Core, expected: u64) -> Result<(), Violation> {
     let mut found: u64 = 0;
     let mut previous: Option<SlotAddr> = None;
@@ -569,50 +575,109 @@ fn check_dying_list(core: &Core, expected: u64) -> Result<(), Violation> {
     ensure(found == expected, 14, core.root())
 }
 
-/// Checks every Thread by itself (rule 16), and returns how many are Ready.
-fn check_threads(core: &Core) -> Result<u64, Violation> {
-    let mut ready: u64 = 0;
+/// How many Threads say that they are somewhere. The queues and Replies must hold
+/// as many.
+#[derive(Clone, Copy)]
+struct Threads {
+    /// Those that are Ready.
+    ready: u64,
+    /// Those that wait at an Endpoint or Notification.
+    waiting: u64,
+    /// Those that name a Reply.
+    connected: u64,
+}
+
+/// Checks every Thread by itself (rules 16 to 18), and counts them.
+fn check_threads(core: &Core) -> Result<Threads, Violation> {
+    let mut threads = Threads {
+        ready: 0,
+        waiting: 0,
+        connected: 0,
+    };
     let mut running: u64 = 0;
     let mut place = first_position(core);
     while let Some(at) = place {
         let cap = core.cap(at.slot);
         let state = match cap {
             Cap::Thread { object } if is_first_for_object(core, at, cap) => {
-                check_thread(core, object)?
+                let state = check_thread(core, object)?;
+                let has_reply = check_wait(core, object, state)?;
+                threads.connected = threads.connected.saturating_add(u64::from(has_reply));
+                state
             }
             Cap::Dying {
                 container: Container::Thread,
                 ..
             } => {
-                let state = check_thread(core, at.slot.address())?;
-                ensure(state == 0, 16, at.slot)?;
+                let thread = at.slot.address();
+                let state = check_thread(core, thread)?;
+                ensure(state == State::Stopped, 16, at.slot)?;
+                let _has_reply = check_wait(core, thread, state)?;
                 state
             }
-            _ => 0,
+            _ => State::Stopped,
         };
-        ready = ready.saturating_add(u64::from(state == 1));
-        running = running.saturating_add(u64::from(state == 2));
+        let is_waiting = is_at_object(state);
+        threads.waiting = threads.waiting.saturating_add(u64::from(is_waiting));
+        threads.ready = threads
+            .ready
+            .saturating_add(u64::from(state == State::Ready));
+        running = running.saturating_add(u64::from(state == State::Running));
         place = next_position(core, at)?;
     }
     // Each Running Thread is the current one. So if none is, the kernel
     // remembers a Thread that does not run or does not exist.
     let expected = u64::from(core.current().is_some());
     ensure(running == expected, 16, core.root())?;
-    Ok(ready)
+    Ok(threads)
 }
 
-/// Checks the fields of one live or dying Thread, and returns its state as it is
-/// stored.
-fn check_thread(core: &Core, thread: PhysAddr) -> Result<u64, Violation> {
+/// Checks the fields of one live or dying Thread that rule 16 is about, and
+/// returns its state.
+fn check_thread(core: &Core, thread: PhysAddr) -> Result<State, Violation> {
     let header = SlotAddr::in_container(thread, 0);
     let place = thread::load_raw_place(core.mem(), thread);
-    ensure(place.state <= 2, 16, header)?;
+    ensure(place.state <= 9, 16, header)?;
+    let state = thread::load_state(core.mem(), thread);
     ensure(place.priority <= Priority::HIGHEST.get(), 16, header)?;
     let is_linked = place.next != 0 || place.previous != 0;
-    ensure(place.state == 1 || !is_linked, 16, header)?;
+    let is_queued = state == State::Ready || is_at_object(state);
+    ensure(is_queued || !is_linked, 16, header)?;
     let is_current = core.current() == Some(thread);
-    ensure((place.state == 2) == is_current, 16, header)?;
-    Ok(place.state)
+    ensure((state == State::Running) == is_current, 16, header)?;
+    ensure(place.rest <= core.machine().turn, 16, header)?;
+    ensure(state != State::Ready || place.rest >= 1, 16, header)?;
+    Ok(state)
+}
+
+/// Checks that the fields about waiting are those that belong to the state
+/// (rules 17 and 18), and returns whether the Thread names a Reply.
+fn check_wait(core: &Core, thread: PhysAddr, state: State) -> Result<bool, Violation> {
+    let header = SlotAddr::in_container(thread, 0);
+    let wait = message::load_raw_wait(core.mem(), thread);
+    ensure((wait.place != 0) == is_at_object(state), 17, header)?;
+    ensure(wait.badge == 0 || is_sender(state), 17, header)?;
+    let has_words = wait.words != [0; 4];
+    ensure(!has_words || state == State::Faulting, 17, header)?;
+    let has_reply = wait.reply != 0;
+    let is_right = match state {
+        State::AwaitingAnswer | State::AwaitingFaultAnswer => has_reply,
+        State::Receiving => true,
+        _ => !has_reply,
+    };
+    ensure(is_right, 18, header)?;
+    Ok(has_reply)
+}
+
+/// Reports whether a Thread in this state waits until its message is received.
+const fn is_sender(state: State) -> bool {
+    matches!(state, State::Sending | State::Calling | State::Faulting)
+}
+
+/// Reports whether a Thread in this state is in the queue of an Endpoint or
+/// Notification.
+const fn is_at_object(state: State) -> bool {
+    is_sender(state) || matches!(state, State::Receiving | State::AwaitingSignal)
 }
 
 /// Checks that the queues hold the `expected` Ready Threads, each once and in the
@@ -658,6 +723,131 @@ fn check_queue(
     }
     ensure(queue.last == previous, 16, core.root())?;
     Ok(found)
+}
+
+/// Checks every Endpoint, Notification and Reply, and that together they hold the
+/// Threads that wait there, each once (rules 15, 17 and 18).
+fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
+    let mut waiting: u64 = 0;
+    let mut connected: u64 = 0;
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let cap = core.cap(at.slot);
+        match cap {
+            Cap::Endpoint { object, .. } if is_first_for_object(core, at, cap) => {
+                ensure_unused(core, object, true)?;
+                waiting = check_ring(core, object, false, waiting, expected.waiting)?;
+            }
+            Cap::Notification { object, .. } if is_first_for_object(core, at, cap) => {
+                ensure_unused(core, object, false)?;
+                let is_empty = message::load_raw_waiting(core.mem(), object) == 0;
+                let has_bits = message::load_bits(core.mem(), object) != 0;
+                ensure(is_empty || !has_bits, 17, SlotAddr::new(object))?;
+                waiting = check_ring(core, object, true, waiting, expected.waiting)?;
+            }
+            Cap::Dying { container, .. }
+                if matches!(container, Container::Endpoint | Container::Notification) =>
+            {
+                let is_notification = container == Container::Notification;
+                let object = at.slot.address();
+                waiting = check_ring(core, object, is_notification, waiting, expected.waiting)?;
+            }
+            Cap::Reply { object } if is_first_for_object(core, at, cap) => {
+                ensure_unused(core, object, true)?;
+                let is_connected = check_reply(core, object)?;
+                connected = connected.saturating_add(u64::from(is_connected));
+            }
+            _ => {}
+        }
+        place = next_position(core, at)?;
+    }
+    // Every Thread that was found names the object where it was found. So if the
+    // numbers are equal, no Thread names an object that does not hold it.
+    ensure(waiting == expected.waiting, 17, core.root())?;
+    ensure(connected == expected.connected, 18, core.root())
+}
+
+/// Checks that the bytes that a live Endpoint, Notification or Reply does not use
+/// are zero (rule 15). Only a Notification uses the last word, for its bits.
+fn ensure_unused(core: &Core, object: PhysAddr, also_last_word: bool) -> Result<(), Violation> {
+    let place = SlotAddr::new(object);
+    ensure(core.mem().is_zero(object, 48), 15, place)?;
+    let is_last_zero = message::load_bits(core.mem(), object) == 0;
+    ensure(is_last_zero || !also_last_word, 15, place)
+}
+
+/// Checks the queue of an Endpoint or Notification, live or dying (rule 17).
+/// `found` Threads were in such queues before, and the result includes those of
+/// this one. No more than `expected` can be.
+fn check_ring(
+    core: &Core,
+    object: PhysAddr,
+    is_notification: bool,
+    mut found: u64,
+    expected: u64,
+) -> Result<u64, Violation> {
+    let place = SlotAddr::new(object);
+    let Some(first) = linked(message::load_raw_waiting(core.mem(), object)) else {
+        return Ok(found);
+    };
+    let mut previous: Option<PhysAddr> = None;
+    let mut thread = first;
+    loop {
+        // Every link is checked in both directions, so the walk can only come back
+        // to where it started. No Thread can appear twice before that.
+        ensure(found < expected, 17, place)?;
+        found = found.saturating_add(1);
+        let cap = covering(core, thread.raw());
+        ensure(cap == Some(Cap::Thread { object: thread }), 17, place)?;
+        let header = SlotAddr::in_container(thread, 0);
+        let names = message::load_raw_wait(core.mem(), thread).place;
+        ensure(names == encode_address(Some(object)), 17, header)?;
+        ensure(
+            fits_in_ring(core, is_notification, first, thread),
+            17,
+            header,
+        )?;
+        let links = thread::load_raw_place(core.mem(), thread);
+        if previous.is_some() {
+            ensure(links.previous == encode_address(previous), 17, header)?;
+        }
+        previous = Some(thread);
+        ensure(links.next != 0, 17, header)?;
+        let next = linked(links.next).unwrap_or(first);
+        if next == first {
+            break;
+        }
+        thread = next;
+    }
+    let last = thread::load_raw_place(core.mem(), first).previous;
+    ensure(last == encode_address(previous), 17, place)?;
+    Ok(found)
+}
+
+/// Reports whether a Thread waits for what the object is there for: a signal at a
+/// Notification, and at an Endpoint the same as the first Thread there, either to
+/// send or to receive.
+fn fits_in_ring(core: &Core, is_notification: bool, first: PhysAddr, thread: PhysAddr) -> bool {
+    let state = thread::load_state(core.mem(), thread);
+    if is_notification {
+        return state == State::AwaitingSignal;
+    }
+    let first = thread::load_state(core.mem(), first);
+    state != State::AwaitingSignal && is_sender(state) == is_sender(first)
+}
+
+/// Checks that the Thread that a Reply names, if any, is live and names it back
+/// (rule 18). Returns whether there is one.
+fn check_reply(core: &Core, reply: PhysAddr) -> Result<bool, Violation> {
+    let place = SlotAddr::new(reply);
+    let Some(thread) = linked(message::load_raw_waiting(core.mem(), reply)) else {
+        return Ok(false);
+    };
+    let cap = covering(core, thread.raw());
+    ensure(cap == Some(Cap::Thread { object: thread }), 18, place)?;
+    let names = message::load_raw_wait(core.mem(), thread).reply;
+    ensure(names == encode_address(Some(reply)), 18, place)?;
+    Ok(true)
 }
 
 /// Returns the address in a link as it is stored, whether or not anything can be
@@ -1645,7 +1835,7 @@ mod tests {
             let (state, priority, next, previous) = (256, 264, 272, 280);
             let link = |to| encode_address(Some(to));
             for (thread, field, value) in [
-                (first, state, 3),
+                (first, state, 10),
                 (first, state, 0),
                 (first, state, 2),
                 (current, state, 0),
