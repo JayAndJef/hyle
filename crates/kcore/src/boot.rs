@@ -1,6 +1,6 @@
 //! Planning the use of RAM at boot: which part becomes a kernel object, and which
-//! parts are left for Untypeds. Only arithmetic on addresses, so tests can try
-//! memory maps that no computer at hand has.
+//! parts are left for Untypeds. The same for device memory. Only arithmetic on
+//! addresses, so tests can try memory maps that no computer at hand has.
 //!
 //! `docs/design/boot.md` describes the steps that use this.
 
@@ -9,12 +9,13 @@ use crate::mem::Window;
 
 /// Why the kernel cannot boot into the first program.
 ///
-/// The first group is about the list of RAM that the bootloader gives the kernel,
-/// and the second about the file of the first program.
+/// The first group is about the list of memory that the bootloader gives the kernel,
+/// the second about the file of the first program, and the third about the tables of
+/// the firmware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootError {
-    /// A block of free RAM reaches past the last 64-bit address. The bootloader's
-    /// list of RAM is wrong.
+    /// A block of RAM or of other memory reaches past the last 64-bit address. The
+    /// bootloader's list of memory is wrong.
     BlockTooHigh,
     /// Two blocks of free RAM overlap. The bootloader's list of RAM is wrong, or
     /// the kernel added a block twice.
@@ -29,6 +30,9 @@ pub enum BootError {
     /// is a mistake in the kernel: it should take large objects before small
     /// ones, which leaves fewer gaps.
     TooManyPieces,
+    /// The addresses that belong to devices would have more than 128 gaps between
+    /// them. The bootloader's list of memory has too many entries.
+    TooManyGaps,
 
     /// The file does not start with the four bytes that mark an ELF file. It is
     /// not a program, or it is damaged.
@@ -71,6 +75,30 @@ pub enum BootError {
     /// The first instruction does not lie in an executable segment. Check the
     /// entry point in the program's linker script.
     EntryNotExecutable,
+
+    /// A table of the firmware does not start with the letters for its kind. The
+    /// address that led to it is wrong, or the table is damaged.
+    WrongSignature,
+    /// A table of the firmware ends before its header or one of its entries does.
+    /// The table is damaged.
+    TableCutShort,
+    /// A table of the firmware claims to have more than 16 MiB. It is damaged.
+    TableTooLong,
+    /// The bytes of a table of the firmware do not add up to 0. It is damaged.
+    WrongChecksum,
+    /// The firmware does not say where the list of its tables is.
+    NoTableList,
+    /// The firmware lists no interrupt controller for devices (I/O APIC). The kernel
+    /// needs one.
+    NoController,
+    /// The firmware lists more than 8 interrupt controllers for devices.
+    TooManyControllers,
+    /// The firmware lists an interrupt controller at an impossible address, or two
+    /// with the same registers or the same first line.
+    WrongController,
+    /// The firmware describes a line for one of the numbers 0 to 15 that cannot
+    /// exist, or for a number above 15.
+    WrongWiring,
 }
 
 /// A block of free RAM.
@@ -412,6 +440,237 @@ impl FreeRam {
     }
 }
 
+/// The most gaps of [`DeviceMemory`]. The proofs take two ranges away, which leaves
+/// at most three gaps. With all 128 places, they would need too much memory.
+const MAX_GAPS: usize = if cfg!(kani) { 4 } else { 128 };
+
+/// How many powers of two there are up to the largest size, 2^47.
+const SIZES: usize = 48;
+
+/// The addresses that belong to devices: everything the processor can address, apart
+/// from the ranges that the kernel keeps.
+///
+/// It is a list of gaps between those ranges. Each gap is split into **pieces**:
+/// powers of two of at least 4 KiB that start at a multiple of their size. They
+/// become Untypeds.
+///
+/// # Examples
+/// ```
+/// use kcore::boot::DeviceMemory;
+///
+/// let mut memory = DeviceMemory::new(0x1_0000);
+/// // RAM from 0x2000 on. Its last page is not a whole one.
+/// memory.keep(0x2000, 0x2800).unwrap();
+///
+/// let piece = |index, most| {
+///     let (start, size) = memory.piece(index, most)?;
+///     Some((start.raw(), size.bytes()))
+/// };
+/// assert_eq!(memory.count(), 4);
+/// assert_eq!(piece(0, 4), Some((0, 0x2000)));
+/// assert_eq!(piece(1, 4), Some((0x5000, 0x1000)));
+/// assert_eq!(piece(2, 4), Some((0x6000, 0x2000)));
+/// assert_eq!(piece(3, 4), Some((0x8000, 0x8000)));
+/// // With room for three, the smallest one is left out.
+/// assert_eq!(piece(1, 3), Some((0x6000, 0x2000)));
+/// assert_eq!(piece(3, 3), None);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceMemory {
+    /// The gaps in the order of their addresses, followed by unused places. All
+    /// consist of whole pages.
+    gaps: [Block; MAX_GAPS],
+    /// How many places are in use.
+    count: usize,
+}
+
+impl DeviceMemory {
+    /// Starts with everything from 0 to `end`, but at most 2^47 bytes and only
+    /// whole pages.
+    #[must_use]
+    pub const fn new(end: u64) -> Self {
+        let most = SizeBits::MAX.bytes();
+        let end = if end < most { end } else { most };
+        let end = PhysAddr::new(end).align_down(SizeBits::PAGE);
+        // Written out, because a constant function cannot change one element.
+        let whole = Block::between(0, end.raw());
+        let mut gaps = [Block::NONE; MAX_GAPS];
+        if let Some((first, _)) = gaps.split_first_mut() {
+            *first = whole;
+        }
+        Self {
+            gaps,
+            count: if whole.len > 0 { 1 } else { 0 },
+        }
+    }
+
+    /// Takes a range away, rounded up to whole Pages. Ranges can overlap, and one
+    /// without bytes changes nothing.
+    ///
+    /// # Errors
+    /// Takes nothing away and returns
+    /// - `BlockTooHigh` if the range reaches past the last 64-bit address.
+    /// - `TooManyGaps` if more than 128 gaps would be left.
+    pub fn keep(&mut self, start: u64, len: u64) -> Result<(), BootError> {
+        let end = start.checked_add(len).ok_or(BootError::BlockTooHigh)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let start = PhysAddr::new(start).align_down(SizeBits::PAGE).raw();
+        // In the last page of all, the next multiple does not fit in 64 bits. No gap
+        // reaches that far.
+        let end = match PhysAddr::new(end).align_up(SizeBits::PAGE) {
+            Some(end) => end.raw(),
+            None => u64::MAX,
+        };
+        let mut rest = Self {
+            gaps: [Block::NONE; MAX_GAPS],
+            count: 0,
+        };
+        let mut index = 0;
+        while let Some(gap) = self.gap(index) {
+            rest.push(Block::between(gap.start.raw(), gap.end().min(start)))?;
+            rest.push(Block::between(gap.start.raw().max(end), gap.end()))?;
+            index = index.saturating_add(1);
+        }
+        *self = rest;
+        Ok(())
+    }
+
+    /// Returns how many pieces there are.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        let mut pieces = Pieces::new(self);
+        let mut count: usize = 0;
+        while pieces.next().is_some() {
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    /// Returns piece `index` in the order of addresses, without the smallest ones if
+    /// there are more than `most`. Of pieces with the same size, those at higher
+    /// addresses are left out first.
+    #[must_use]
+    pub fn piece(&self, index: usize, most: usize) -> Option<(PhysAddr, SizeBits)> {
+        let (least, mut left_of_least) = self.smallest_kept(most)?;
+        let mut left = index;
+        let mut pieces = Pieces::new(self);
+        while let Some((start, size)) = pieces.next() {
+            if size < least {
+                continue;
+            }
+            if size == least {
+                if left_of_least == 0 {
+                    continue;
+                }
+                left_of_least = left_of_least.saturating_sub(1);
+            }
+            if left == 0 {
+                return Some((start, size));
+            }
+            left = left.saturating_sub(1);
+        }
+        None
+    }
+
+    /// Returns the size of the smallest pieces that are among the `most` largest, and
+    /// how many of that size are. `None` if there is no piece or none may stay.
+    fn smallest_kept(&self, most: usize) -> Option<(SizeBits, usize)> {
+        // How many pieces there are of each size, by its power of two.
+        let mut counts: [usize; SIZES] = [0; SIZES];
+        let mut pieces = Pieces::new(self);
+        while let Some((_, size)) = pieces.next() {
+            if let Some(count) = counts.get_mut(usize::from(size.bits())) {
+                *count = count.saturating_add(1);
+            }
+        }
+        let mut room = most;
+        let mut found = None;
+        let mut bits = SizeBits::MAX.bits();
+        while bits >= SizeBits::PAGE.bits() {
+            let count = counts.get(usize::from(bits)).copied().unwrap_or(0);
+            let kept = count.min(room);
+            if kept > 0 {
+                found = Some((SizeBits::new(bits)?, kept));
+            }
+            room = room.saturating_sub(kept);
+            bits = bits.saturating_sub(1);
+        }
+        found
+    }
+
+    /// Returns gap number `index`, or `None` after the last one.
+    fn gap(&self, index: usize) -> Option<Block> {
+        if index < self.count {
+            self.gaps.get(index).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Adds a gap after all others, unless it has no bytes.
+    fn push(&mut self, gap: Block) -> Result<(), BootError> {
+        if gap.len == 0 {
+            return Ok(());
+        }
+        let place = self.gaps.get_mut(self.count);
+        *place.ok_or(BootError::TooManyGaps)? = gap;
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// A way through the pieces of [`DeviceMemory`], in the order of their addresses.
+struct Pieces<'a> {
+    /// What is split.
+    memory: &'a DeviceMemory,
+    /// The number of the gap that is being split.
+    gap: usize,
+    /// How many bytes of it have been returned.
+    done: u64,
+}
+
+impl<'a> Pieces<'a> {
+    /// Starts at the lowest address.
+    const fn new(memory: &'a DeviceMemory) -> Self {
+        Self {
+            memory,
+            gap: 0,
+            done: 0,
+        }
+    }
+
+    /// Returns the next piece: the largest one that can start directly after the last
+    /// one.
+    fn next(&mut self) -> Option<(PhysAddr, SizeBits)> {
+        loop {
+            let gap = self.memory.gap(self.gap)?;
+            let start = PhysAddr::new(gap.start.raw().saturating_add(self.done));
+            let rest = gap.len.saturating_sub(self.done);
+            if let Some(size) = largest_at(start, rest) {
+                self.done = self.done.saturating_add(size.bytes());
+                return Some((start, size));
+            }
+            self.gap = self.gap.saturating_add(1);
+            self.done = 0;
+        }
+    }
+}
+
+/// Returns the largest power of two, of at least 4 KiB, that divides `start` and is
+/// at most `len`.
+fn largest_at(start: PhysAddr, len: u64) -> Option<SizeBits> {
+    let most = len.checked_ilog2()?.min(start.raw().trailing_zeros());
+    let bits = u8::try_from(most).ok()?.min(SizeBits::MAX.bits());
+    let size = SizeBits::new(bits)?;
+    if size >= SizeBits::PAGE {
+        Some(size)
+    } else {
+        None
+    }
+}
+
 /// Returns the size of the first program's CapTable for `ram` bytes of RAM: one
 /// slot for every 4 KiB, rounded down to a power of two, and at least 512. The
 /// table's header takes the place of one of them.
@@ -620,6 +879,133 @@ mod tests {
         assert_eq!(left + taken * 0x1000, 0x40_0000);
     }
 
+    /// Returns the pieces of device memory as raw addresses and powers of two.
+    fn pieces(memory: &DeviceMemory, most: usize) -> Vec<(u64, u8)> {
+        let mut found = Vec::new();
+        while let Some((start, size)) = memory.piece(found.len(), most) {
+            found.push((start.raw(), size.bits()));
+        }
+        found
+    }
+
+    #[test]
+    fn device_memory_is_what_nobody_keeps() {
+        let mut memory = DeviceMemory::new(0x1_0fff);
+        assert_eq!(pieces(&memory, 9), [(0, 16)]);
+        // Rounded up to whole pages on both sides.
+        memory.keep(0x2fff, 2).unwrap();
+        assert_eq!(pieces(&memory, 9), [(0, 13), (0x4000, 14), (0x8000, 15)]);
+        // Ranges that overlap, touch, and have no bytes.
+        memory.keep(0x3000, 0x1800).unwrap();
+        memory.keep(0x5000, 1).unwrap();
+        memory.keep(0xa000, 0).unwrap();
+        assert_eq!(pieces(&memory, 9), [(0, 13), (0x6000, 13), (0x8000, 15)]);
+        assert_eq!(memory.count(), 3);
+        // One that ends behind all gaps, and one that covers everything.
+        memory.keep(0x9000, 1 << 50).unwrap();
+        assert_eq!(pieces(&memory, 9), [(0, 13), (0x6000, 13), (0x8000, 12)]);
+        memory.keep(0, 1 << 20).unwrap();
+        assert_eq!((memory.count(), memory.piece(0, 9)), (0, None));
+        memory.keep(0, 1 << 20).unwrap();
+        assert_eq!(memory.count(), 0);
+    }
+
+    #[test]
+    fn device_memory_ends_where_addresses_do() {
+        for end in [1 << 47, (1 << 47) + 0x5000, u64::MAX] {
+            assert_eq!(pieces(&DeviceMemory::new(end), 9), [(0, 47)]);
+        }
+        assert_eq!(pieces(&DeviceMemory::new((1 << 47) - 1), 1), [(0, 46)]);
+        for end in [0, 1, 0xfff] {
+            assert_eq!(DeviceMemory::new(end).count(), 0);
+        }
+        let mut memory = DeviceMemory::new(1 << 47);
+        // The last byte of all is no end that fits.
+        let too_high = memory.keep(u64::MAX, 1);
+        assert_eq!(too_high, Err(BootError::BlockTooHigh));
+        assert_eq!(memory.keep(5, u64::MAX), Err(BootError::BlockTooHigh));
+        assert_eq!(pieces(&memory, 9), [(0, 47)]);
+        assert_eq!(memory.keep(u64::MAX - 1, 1), Ok(()));
+        assert_eq!(pieces(&memory, 9), [(0, 47)]);
+        assert_eq!(memory.keep(0x1000, u64::MAX - 0x1000), Ok(()));
+        assert_eq!(pieces(&memory, 9), [(0, 12)]);
+    }
+
+    #[test]
+    fn the_smallest_pieces_are_left_out_from_the_highest_address_on() {
+        let mut memory = DeviceMemory::new(0x1_0000);
+        memory.keep(0x3000, 0x1000).unwrap();
+        memory.keep(0xe000, 0x1000).unwrap();
+        let all = [
+            (0, 13),
+            (0x2000, 12),
+            (0x4000, 14),
+            (0x8000, 14),
+            (0xc000, 13),
+            (0xf000, 12),
+        ];
+        for most in [6, 7, usize::MAX] {
+            assert_eq!(pieces(&memory, most), all);
+        }
+        assert_eq!(pieces(&memory, 5), all[..5]);
+        assert_eq!(pieces(&memory, 4), [all[0], all[2], all[3], all[4]]);
+        assert_eq!(
+            pieces(&memory, 3),
+            all[..1]
+                .iter()
+                .chain(&all[2..4])
+                .copied()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pieces(&memory, 1), [(0x4000, 14)]);
+        assert_eq!(pieces(&memory, 0), []);
+        assert_eq!(memory.count(), 6);
+    }
+
+    #[test]
+    fn too_many_gaps_are_an_error_that_changes_nothing() {
+        let mut memory = DeviceMemory::new(1 << 30);
+        for gap in 1..128 {
+            memory.keep(gap * 0x2000, 1).unwrap();
+        }
+        let before = pieces(&memory, usize::MAX);
+        assert_eq!(memory.keep(1 << 29, 1), Err(BootError::TooManyGaps));
+        assert_eq!(pieces(&memory, usize::MAX), before);
+        // This one makes a gap smaller, and the next one removes one.
+        memory.keep((1 << 30) - 0x1000, 1).unwrap();
+        memory.keep(0x3000, 1).unwrap();
+        memory.keep(1 << 29, 1).unwrap();
+    }
+
+    /// Compares with a list that has one mark for each page.
+    #[test]
+    fn random_ranges_leave_exactly_the_other_pages() {
+        const PAGES: u64 = 64;
+        let mut numbers = crate::testing::Numbers(0x1234_5678_9abc_def1);
+        let rounds = if cfg!(miri) { 3 } else { 300 };
+        for _ in 0..rounds {
+            let mut memory = DeviceMemory::new(PAGES * 0x1000);
+            let mut kept = [false; 64];
+            for _ in 0..numbers.below(12) {
+                let start = numbers.below(PAGES * 0x1000);
+                let len = numbers.below(0x4000);
+                memory.keep(start, len).unwrap();
+                for (page, mark) in (0..).zip(&mut kept) {
+                    let is_apart = start + len <= page * 0x1000 || page * 0x1000 + 0xfff < start;
+                    *mark |= len > 0 && !is_apart;
+                }
+            }
+            let mut end = 0;
+            for (start, bits) in pieces(&memory, usize::MAX) {
+                assert!(start >= end && start % (1 << bits) == 0);
+                assert!((end / 0x1000..start / 0x1000).all(|page| kept[page as usize]));
+                end = start + (1 << bits);
+                assert!((start / 0x1000..end / 0x1000).all(|page| !kept[page as usize]));
+            }
+            assert!((end / 0x1000..PAGES).all(|page| kept[page as usize]));
+        }
+    }
+
     #[test]
     fn tables_have_a_slot_for_each_page_and_at_least_512() {
         let mib = 1 << 20;
@@ -688,6 +1074,39 @@ mod proofs {
             let found = block.place(size);
             assert!(found.is_some_and(|found| found <= candidate));
         }
+    }
+
+    /// Every page of a small memory from which two ranges were taken is either in one
+    /// of these ranges or in exactly one piece. So no device memory touches RAM.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(8)]
+    fn a_page_is_either_kept_or_in_one_piece() {
+        const PAGES: u64 = 5;
+        let mut memory = DeviceMemory::new(PAGES << 12);
+        let ranges: [(u64, u64); 2] = kani::any();
+        for (start, len) in ranges {
+            if memory.keep(start, len).is_err() {
+                return;
+            }
+        }
+        let page: u64 = kani::any();
+        // TRUST: the bound of this proof.
+        kani::assume(page < PAGES);
+        let touches = |(start, len): (u64, u64)| {
+            len > 0 && start <= page * 4096 + 4095 && page * 4096 < start + len
+        };
+        let is_kept = touches(ranges[0]) || touches(ranges[1]);
+        let mut found = 0;
+        let mut pieces = Pieces::new(&memory);
+        while let Some((start, size)) = pieces.next() {
+            assert!(start.is_aligned(size) && size >= SizeBits::PAGE);
+            let offset = (page * 4096).checked_sub(start.raw());
+            if offset.is_some_and(|offset| offset < size.bytes()) {
+                found += 1;
+            }
+        }
+        assert!(found == u32::from(!is_kept));
     }
 
     /// No part that is larger than the one found fits anywhere. The bound also
