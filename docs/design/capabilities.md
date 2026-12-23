@@ -92,7 +92,7 @@ The blocks also hold RAM that is not the core's, such as the kernel's page table
 
 When an object in ordinary RAM is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot contains. Device memory is never touched, even where the window happens to cover it.
 
-**Not done:** a finished PageTable is not marked. The processor may still be using it, and marking it would damage a running address space. M3 must first make sure that no processor uses it.
+For a PageTable or AddressSpace, the mark goes into the second half, which the processor does not read. It can still be using the first half at that moment, as [Threads and address spaces](threads.md#old-translations) explains.
 
 ## Modules
 
@@ -139,7 +139,7 @@ impl ObjectType {
 }
 pub enum ObjectType {
     Untyped(SizeBits), CapTable(SizeBits),
-    Thread, Endpoint, Notification, Reply, PageTable, Page,
+    Thread, Endpoint, Notification, Reply, PageTable, Page, AddressSpace,
 }
 
 /// An object with slots inside.
@@ -158,8 +158,9 @@ pub enum Cap {
     Endpoint { object: PhysAddr, rights: Rights, badge: u64 },
     Notification { object: PhysAddr, rights: Rights, badge: u64 },
     Reply { object: PhysAddr },
-    PageTable { object: PhysAddr },
-    Page { object: PhysAddr, rights: Rights, device: bool },
+    PageTable { object: PhysAddr, mapped: Option<PhysAddr> },
+    AddressSpace { object: PhysAddr },
+    Page { object: PhysAddr, rights: Rights, device: bool, mapped: Option<PhysAddr> },
 }
 
 // kcore::ops
@@ -171,14 +172,14 @@ pub enum Progress { Done, Unfinished }
 impl Core {
     // Boot only.
     /// Takes over `mem` and writes the root slot at `root`.
-    pub fn new(mem: Window, root: PhysAddr) -> Self;
+    pub fn new(mem: Window, root: PhysAddr, machine: Machine) -> Self;
     /// Builds a CapTable by hand at `object`, with a capability to itself in its
     /// slot 1. Returns the address of that slot.
     pub fn boot_table(&mut self, object: PhysAddr, size: SizeBits) -> SlotAddr;
     /// Puts an Untyped whose RAM has unknown contents into an empty slot.
     pub fn boot_untyped(&mut self, target: SlotAddr, start: PhysAddr, size: SizeBits, device: bool);
 
-    // `boot_object`, `set_current`, `current` and `find`: see "Booting into the
+    // `boot_object`, `boot_start`, `current` and `find`: see "Booting into the
     // first program".
 
     /// Finds slot `index` of the table that the capability in `table` names.
@@ -226,7 +227,7 @@ Two more small types keep wrong values out. `Count` is a number from 1 to 256. `
 
 **A `SlotAddr` goes stale.** It is the address of a slot, not a capability. Every `SlotAddr` passed in must lie in a live container. After a call that takes a budget, the table it was in may be gone, so the caller looks the slot up again.
 
-**A Thread's slots** are filled with `copy` and `move_cap`, like any others. Until M3 adds the thread calls, only tests use `thread_slot`.
+**A Thread's slots** are filled by `attach`, which deletes what was there and puts in a copy. No call can name them in another way.
 
 **Reading or writing a Page** fails with `EmptySlot` or `WrongKind` for a wrong slot, `DeviceMemory` for a device Page, and `InvalidSize` if the bytes do not lie inside the Page.
 
@@ -250,13 +251,10 @@ The tests against the reference model cover the first and the last. For the seco
 
 ## What later milestones have to add
 
-**M3 and M4, for threads, address spaces and messages:**
+**M4, for messages:**
 
-- **The kernel must learn what died.** `delete`, `revoke`, `retype` and `sweep` can each end the running Thread, the address space it uses, or an Endpoint that threads wait on. Today they report none of this. The places to add it are `start_dying` and `finish_object`, before the RAM is marked as dead.
-- **New Threads and PageTables need first values.** All zero is not enough: a Thread needs valid saved registers, and the top PageTable needs the kernel's own mappings.
-- **A Thread's slots accept any kind of capability,** so the kernel checks the kind when it uses one.
-- **No program may run code in the last Page below `0x8000_0000_0000`.** After a `syscall` at its very end, the next address is not valid, and returning there is a fault in the kernel. Mapping must refuse that Page.
-- **Deleting the last capability for a mapped Page must unmap it first.** Otherwise the program could turn its RAM into a CapTable and still write to it. In M2 this cannot happen: no call maps a Page, and the first program's own Pages come from no Untyped.
-- **A finished PageTable that a processor uses** must be taken out of use, and then marked like other objects.
+- **An Endpoint, Notification or Reply can die while Threads wait on it.** The kernel must then take them out of its queue. The place for this is `finish_object`, before the RAM is marked as dead. Many Threads can wait, so it needs a limit on the steps, as for tables.
+- **A Thread can die while it waits.** `start_dying` takes it out of the queue of its priority, and must do the same for other queues.
+- **Slot 3 of a Thread** gets the Endpoint for its faults. `attach` refuses it until then.
 
-**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state. The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.
+**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state, of which [M3 uses 232](threads.md#a-threads-2048-bytes). The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.

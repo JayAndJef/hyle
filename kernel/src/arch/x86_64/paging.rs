@@ -7,6 +7,7 @@ use core::fmt;
 
 use kcore::addr::{PhysAddr, SizeBits};
 use kcore::boot::{BootError, FreeRam};
+use kcore::machine::TableFormat;
 
 /// The size of a page.
 pub const PAGE: u64 = 4096;
@@ -29,6 +30,13 @@ const LARGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 /// The bits that hold a physical address.
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// Bits that the CPU sets when it uses an entry, and when it writes to the page.
+const SET_BY_CPU: u64 = 1 << 5 | 1 << 6;
+
+/// The size of a table of the first program. The entries come first. `kcore` uses
+/// the rest to remember which capability filled each of them.
+const PROGRAM_TABLE: SizeBits = SizeBits::TABLE;
 
 /// Who may do what with a page. A page is never writable and executable at once.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,11 +105,19 @@ impl BootRam {
     /// # Errors
     /// If no RAM is left.
     pub fn take_page(self, ram: &mut FreeRam) -> Result<PhysAddr, BootError> {
-        let page = ram.take(SizeBits::PAGE)?;
-        // SAFETY: `new` was promised that free RAM is mapped here. The page was
+        self.take(ram, SizeBits::PAGE)
+    }
+
+    /// Takes a cleared piece of this size out of the free RAM.
+    ///
+    /// # Errors
+    /// If no RAM is left.
+    fn take(self, ram: &mut FreeRam, size: SizeBits) -> Result<PhysAddr, BootError> {
+        let start = ram.take(size)?;
+        // SAFETY: `new` was promised that free RAM is mapped here. This piece was
         // free, so nothing else uses it.
-        unsafe { self.at(page).write_bytes(0, PAGE as usize) };
-        Ok(page)
+        unsafe { self.at(start).write_bytes(0, size.bytes() as usize) };
+        Ok(start)
     }
 }
 
@@ -115,7 +131,7 @@ pub struct AddressSpace {
 }
 
 impl AddressSpace {
-    /// Makes an address space without any page.
+    /// Makes an address space without any page, for the kernel alone.
     ///
     /// # Errors
     /// If there is no RAM left for a table.
@@ -130,12 +146,46 @@ impl AddressSpace {
     /// # Errors
     /// If there is no RAM left for a table.
     pub fn with_same_kernel(self, ram: &mut FreeRam) -> Result<Self, MapError> {
-        let new = Self::new(self.boot_ram, ram)?;
+        let top = self
+            .boot_ram
+            .take(ram, PROGRAM_TABLE)
+            .map_err(MapError::Ram)?;
+        let new = Self { top, ..self };
         for index in PROGRAM_ENTRIES..512 {
             let entry = self.read(self.top, index);
             new.write(new.top, index, entry);
         }
         Ok(new)
+    }
+
+    /// Returns what `kcore` must know about page tables. Every address space gets
+    /// the kernel's half of this one.
+    ///
+    /// # Errors
+    /// If the kernel's half has more entries than fit into the list. Each one is
+    /// for 512 GiB.
+    pub fn format(self) -> Result<TableFormat, &'static str> {
+        let mut kernel = [(0, 0); 8];
+        let mut places = kernel.iter_mut();
+        for index in PROGRAM_ENTRIES..512 {
+            let entry = self.read(self.top, index) & !SET_BY_CPU;
+            if entry != 0 {
+                let place = places.next().ok_or("the computer has too much RAM")?;
+                *place = (index as usize, entry);
+            }
+        }
+        let page = PRESENT | PROGRAM;
+        Ok(TableFormat {
+            table: PRESENT | WRITABLE | PROGRAM,
+            pages: [
+                page | NO_EXECUTE,
+                page | WRITABLE | NO_EXECUTE,
+                page,
+                page | WRITABLE,
+            ],
+            set_by_processor: SET_BY_CPU,
+            kernel,
+        })
     }
 
     /// Returns the physical address of the top table.
@@ -219,9 +269,14 @@ impl AddressSpace {
                 return Err(MapError::InUse(address));
             }
             table = if next & PRESENT == 0 {
-                let new = self.boot_ram.take_page(ram).map_err(MapError::Ram)?;
                 // The last level decides what is allowed.
                 let shared = entry & PROGRAM;
+                let size = if shared == 0 {
+                    SizeBits::PAGE
+                } else {
+                    PROGRAM_TABLE
+                };
+                let new = self.boot_ram.take(ram, size).map_err(MapError::Ram)?;
                 self.write(table, index, new.raw() | PRESENT | WRITABLE | shared);
                 new
             } else {

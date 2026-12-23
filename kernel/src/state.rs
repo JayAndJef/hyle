@@ -1,101 +1,198 @@
 //! The state of the running kernel, and what happens when it is entered.
+//!
+//! `docs/design/threads.md` lists the steps of every entry.
 
 use core::num::NonZeroU32;
 
 use abi::number;
-use kcore::calls::{self, Outcome};
-use kcore::ops::{Budget, Core};
+use kcore::addr::PhysAddr;
+use kcore::calls;
+use kcore::ops::{Budget, Core, Progress};
 
 use crate::arch::x86_64::debug_exit::{self, exit};
-use crate::arch::x86_64::entry::{Registers, SYSCALL, describe};
+use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe};
 use crate::arch::x86_64::serial::{Serial, report};
+use crate::arch::x86_64::{apic, cpu};
+use crate::boot::Booted;
 use crate::cell::KernelCell;
 
 /// How many steps a call takes before the kernel lets interrupts in. A step
 /// clears at most 4 KiB, so this is at most 256 KiB.
 const STEPS: NonZeroU32 = NonZeroU32::new(64).unwrap();
 
-/// All kernel objects. Empty until boot has made the first ones.
-static CORE: KernelCell<Option<Core>> = KernelCell::new(None);
+/// The first address that is not valid for a program. `iretq` could fault in the
+/// kernel if it returned to an address from here on.
+const FIRST_INVALID: u64 = 0x8000_0000_0000;
+
+/// What the kernel keeps while programs run.
+struct State {
+    /// All kernel objects.
+    core: Core,
+    /// The top page table that the CPU uses.
+    loaded: PhysAddr,
+    /// A top page table without any program.
+    kernel_table: PhysAddr,
+}
+
+/// The state. Empty until the end of boot.
+static STATE: KernelCell<Option<State>> = KernelCell::new(None);
 
 /// Whether the kernel is already reporting a fault of its own.
 static REPORTING: KernelCell<bool> = KernelCell::new(false);
 
-/// Hands the finished core over to the running kernel. Call this once, at boot.
-pub fn set_core(core: Core) {
+/// Takes over from boot. Returns the registers of the first program, whose
+/// address space is then loaded. Call this once.
+pub fn start(booted: Booted) -> Registers {
     // SAFETY: no program runs yet, so `enter` holds no reference to it.
-    unsafe { *CORE.get() = Some(core) };
+    let state = unsafe { &mut *STATE.get() };
+    let state = state.insert(State {
+        core: booted.core,
+        // Loading the first address space again does no harm.
+        loaded: booted.kernel_table,
+        kernel_table: booted.kernel_table,
+    });
+    state.choose()
 }
 
 /// Handles a system call, a fault or an interrupt. The assembly code in `entry`
 /// calls this with the registers it saved, and restores them afterwards.
 pub extern "C" fn enter(registers: &mut Registers) {
-    if registers.cause == SYSCALL {
-        call(registers);
-    } else if registers.is_program() {
-        // There is no other program to continue with yet.
-        report!("ERROR program stopped: {}", describe(registers));
+    /// The faults that no program can cause: the non-maskable interrupt, the
+    /// double fault and the hardware error.
+    const NOBODYS: [u64; 3] = [2, 8, 18];
+
+    let is_fault = registers.cause < FAULT_COUNT as u64;
+    if is_fault && (!registers.is_program() || NOBODYS.contains(&registers.cause)) {
+        stop_computer(registers);
+    }
+    if !registers.is_program() {
+        // An interrupt, although they are off in the kernel.
+        report!("ERROR interrupt {} in the kernel", registers.cause);
         exit(debug_exit::Outcome::Failure);
-    } else {
-        // SAFETY: one thing runs in the kernel at a time, and `replace` keeps no
-        // reference.
-        let is_second = unsafe { REPORTING.get().replace(true) };
-        if is_second {
-            // The report itself caused a fault, so another one would never end.
-            // This sends bytes without the formatting code that may be broken.
-            for byte in *b"\nERROR fault while reporting a fault\n" {
-                Serial::send(byte);
+    }
+    if cfg!(debug_assertions) && registers.cause == SYSCALL && debug_call(registers) {
+        return;
+    }
+    // SAFETY: only entries from a program get here, and none can start before
+    // this one ends. So this is the only reference.
+    let state = unsafe { &mut *STATE.get() };
+    let Some(state) = state else {
+        report!("ERROR a program ran before the end of boot");
+        exit(debug_exit::Outcome::Failure);
+    };
+    state.core.save_registers(&registers.to_words());
+    state.handle(registers);
+    state.core.charge(apic::elapsed());
+    *registers = state.choose();
+}
+
+impl State {
+    /// Does what a program or a device asked for by entering the kernel.
+    fn handle(&mut self, registers: &Registers) {
+        let mut budget = Budget::new(STEPS);
+        match registers.cause {
+            SYSCALL => calls::handle(&mut self.core, &mut budget),
+            apic::TIMER => {
+                apic::acknowledge();
+                // What is left is emptied on later occasions.
+                let (Progress::Done | Progress::Unfinished) = self.core.sweep(&mut budget);
             }
-            exit(debug_exit::Outcome::Failure);
+            // This one must not be acknowledged.
+            apic::SPURIOUS => {}
+            cause if cause < FAULT_COUNT as u64 => {
+                if cfg!(debug_assertions) {
+                    report!("ERROR program stopped: {}", describe(registers));
+                }
+                self.core.stop_current();
+            }
+            cause => {
+                apic::acknowledge();
+                if cfg!(debug_assertions) {
+                    report!("locOS: unexpected interrupt {cause}");
+                }
+            }
         }
-        report!("ERROR kernel fault: {}", describe(registers));
-        exit(debug_exit::Outcome::Failure);
+    }
+
+    /// Chooses which Thread runs now, and prepares the CPU for it. Returns its
+    /// registers.
+    fn choose(&mut self) -> Registers {
+        let registers = loop {
+            if self.core.schedule().is_none() {
+                report!("ERROR no Thread is left to run");
+                exit(debug_exit::Outcome::Failure);
+            }
+            let Some(words) = self.core.registers() else {
+                continue;
+            };
+            let registers = Registers::from_words(&words);
+            if registers.rip < FIRST_INVALID {
+                break registers;
+            }
+            if cfg!(debug_assertions) {
+                let address = registers.rip;
+                report!("ERROR program stopped: jump to the invalid address {address:#x}");
+            }
+            self.core.stop_current();
+        };
+        self.load_address_space();
+        // The timer goes on by itself if the same Thread continues. Setting it
+        // again each time would lose a part of a unit.
+        if let Some(time) = self.core.time_left()
+            && time != apic::last_shown()
+        {
+            apic::set_timer(time);
+        }
+        cpu::clear_segments();
+        registers
+    }
+
+    /// Makes the CPU use the page tables of the current Thread, and forget old
+    /// translations if there are any.
+    fn load_address_space(&mut self) {
+        // This must be asked even if another table is loaded anyway.
+        let is_stale = self.core.take_flush();
+        let table = self.core.top_table().unwrap_or(self.kernel_table);
+        if is_stale || table != self.loaded {
+            // SAFETY: every address space has the same kernel half as the one
+            // that is loaded.
+            unsafe { cpu::set_top_table(table.raw()) };
+            self.loaded = table;
+        }
     }
 }
 
-/// Handles a system call.
-fn call(registers: &mut Registers) {
-    let arguments = [
-        registers.rdi,
-        registers.rsi,
-        registers.rdx,
-        registers.r10,
-        registers.r8,
-    ];
-    let [first, ..] = arguments;
-    if cfg!(debug_assertions) {
-        match registers.rax {
-            number::DEBUG_WRITE => {
-                Serial::send(first.to_le_bytes()[0]);
-                registers.rax = 0;
-                return;
-            }
-            number::DEBUG_EXIT if first == 0 => exit(debug_exit::Outcome::Success),
-            number::DEBUG_EXIT => exit(debug_exit::Outcome::Failure),
-            _ => {}
+/// Reports a fault that is not a program's, and stops the computer.
+fn stop_computer(registers: &Registers) -> ! {
+    // SAFETY: one thing runs in the kernel at a time, and `replace` keeps no
+    // reference.
+    let is_second = unsafe { REPORTING.get().replace(true) };
+    if is_second {
+        // The report itself caused a fault, so another one would never end.
+        // This sends bytes without the formatting code that may be broken.
+        for byte in *b"\nERROR fault while reporting a fault\n" {
+            Serial::send(byte);
         }
-    }
-    // SAFETY: only a system call uses `CORE`, and none can start before this one
-    // ends. A fault can still enter the kernel, but its report leaves `CORE`
-    // alone. So this is the only reference.
-    let core = unsafe { &mut *CORE.get() };
-    let Some(core) = core else {
-        report!("ERROR system call before the end of boot");
         exit(debug_exit::Outcome::Failure);
-    };
-    loop {
-        let mut budget = Budget::new(STEPS);
-        match calls::call(core, registers.rax, arguments, &mut budget) {
-            Outcome::Return(result) => {
-                registers.rax = result;
-                return;
-            }
-            // M3 lets waiting interrupts in here.
-            Outcome::Again => {}
-            Outcome::CallerDied => {
-                report!("ERROR the last program ended itself");
-                exit(debug_exit::Outcome::Failure);
-            }
+    }
+    report!("ERROR kernel fault: {}", describe(registers));
+    exit(debug_exit::Outcome::Failure);
+}
+
+/// Handles the calls that exist only in debug builds. Returns `false` if this is
+/// another one.
+fn debug_call(registers: &mut Registers) -> bool {
+    let argument = registers.rdi;
+    match registers.rax {
+        number::DEBUG_WRITE => {
+            Serial::send(argument.to_le_bytes()[0]);
+            registers.rax = 0;
+            // As for every other call, so that tests find what is specified.
+            cpu::clear_segments();
+            true
         }
+        number::DEBUG_EXIT if argument == 0 => exit(debug_exit::Outcome::Success),
+        number::DEBUG_EXIT => exit(debug_exit::Outcome::Failure),
+        _ => false,
     }
 }

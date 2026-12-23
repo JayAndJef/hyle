@@ -93,6 +93,82 @@ pub fn revoke(slot: SlotName) -> Result<(), Error> {
     call(number::REVOKE, [slot.raw(), 0, 0, 0, 0])
 }
 
+/// Makes a Page visible in an address space.
+///
+/// # Errors
+/// As the specification of `map_page` says.
+pub fn map_page(page: SlotName, space: SlotName, address: u64, access: u64) -> Result<(), Error> {
+    call(
+        number::MAP_PAGE,
+        [page.raw(), space.raw(), address, access, 0],
+    )
+}
+
+/// Adds a PageTable to an address space.
+///
+/// # Errors
+/// As the specification of `map_table` says.
+pub fn map_table(table: SlotName, space: SlotName, address: u64) -> Result<(), Error> {
+    call(number::MAP_TABLE, [table.raw(), space.raw(), address, 0, 0])
+}
+
+/// Removes a mapping.
+///
+/// # Errors
+/// As the specification of `unmap` says.
+pub fn unmap(slot: SlotName) -> Result<(), Error> {
+    call(number::UNMAP, [slot.raw(), 0, 0, 0, 0])
+}
+
+/// Gives a Thread its CapTable (`index` 1) or its AddressSpace (`index` 2).
+///
+/// # Errors
+/// As the specification of `attach` says.
+pub fn attach(thread: SlotName, index: u64, source: SlotName) -> Result<(), Error> {
+    call(number::ATTACH, [thread.raw(), index, source.raw(), 0, 0])
+}
+
+/// Prepares a Stopped Thread to run.
+///
+/// # Errors
+/// As the specification of `set_registers` says.
+pub fn set_registers(thread: SlotName, entry: u64, stack: u64, argument: u64) -> Result<(), Error> {
+    call(
+        number::SET_REGISTERS,
+        [thread.raw(), entry, stack, argument, 0],
+    )
+}
+
+/// Changes the priority of a Thread.
+///
+/// # Errors
+/// As the specification of `set_priority` says.
+pub fn set_priority(thread: SlotName, priority: u64) -> Result<(), Error> {
+    call(number::SET_PRIORITY, [thread.raw(), priority, 0, 0, 0])
+}
+
+/// Lets a Thread run.
+///
+/// # Errors
+/// As the specification of `start` says.
+pub fn start(thread: SlotName) -> Result<(), Error> {
+    call(number::START, [thread.raw(), 0, 0, 0, 0])
+}
+
+/// Stops a Thread.
+///
+/// # Errors
+/// As the specification of `stop` says.
+pub fn stop(thread: SlotName) -> Result<(), Error> {
+    call(number::STOP, [thread.raw(), 0, 0, 0, 0])
+}
+
+/// Lets the next Thread of the same priority run.
+pub fn yield_now() {
+    // It always succeeds.
+    let _ = call(number::YIELD, [0; 5]);
+}
+
 /// Prints one byte.
 ///
 /// # Errors

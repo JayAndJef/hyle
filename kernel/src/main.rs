@@ -1,8 +1,7 @@
 //! The locOS microkernel binary: boot, hardware access and the wiring around
 //! `kcore`.
 //!
-//! **Not done:** it runs one program, which cannot be interrupted. A fault in
-//! that program ends everything. M3 and M4 add the rest.
+//! **Not done:** messages between programs (M4), and interrupts of devices (M5).
 #![no_std]
 #![no_main]
 #![deny(clippy::missing_docs_in_private_items)]
@@ -18,7 +17,7 @@ use core::panic::PanicInfo;
 
 use arch::x86_64::entry::resume;
 use arch::x86_64::serial::report;
-use arch::x86_64::{debug_exit, stacks, tables};
+use arch::x86_64::{cpu, debug_exit, stacks, tables};
 
 /// Where the bootloader starts the kernel, on the boot CPU with interrupts off.
 /// Switches to the kernel's own stack.
@@ -40,15 +39,16 @@ extern "C" fn kernel_entry() -> ! {
 extern "C" fn start() -> ! {
     report!("locOS: booted");
     tables::load();
-    let (core, registers) = match boot::prepare() {
-        Ok(ready) => ready,
+    cpu::clear_breakpoints();
+    let booted = match boot::prepare() {
+        Ok(booted) => booted,
         Err(reason) => {
             report!("ERROR cannot start the first program: {reason}");
             debug_exit::exit(debug_exit::Outcome::Failure)
         }
     };
-    state::set_core(core);
-    // SAFETY: these are the first registers of the program, and `prepare` has
+    let registers = state::start(booted);
+    // SAFETY: these are the registers of the first program, and `start` has
     // switched to its address space.
     unsafe { resume(&raw const registers) }
 }

@@ -125,7 +125,8 @@ static STATE: KernelCell<TaskState> = KernelCell::new(TaskState {
     port_list: size_of::<TaskState>() as u16,
 });
 
-/// The interrupt table: what to run for each fault and interrupt.
+/// The interrupt table: what to run for each fault and interrupt. Every entry is
+/// used. An unexpected interrupt would look like a fault otherwise.
 static INTERRUPTS: KernelCell<[Gate; 256]> = KernelCell::new([Gate::NONE; 256]);
 
 /// Fills all tables and hands them to the CPU. Call this once, at boot.
@@ -211,6 +212,9 @@ fn fill() {
             _ => FaultStack::Main,
         };
         interrupts[vector] = Gate::new(handler, stack);
+    }
+    for (vector, gate) in interrupts.iter_mut().enumerate().skip(entry::FAULT_COUNT) {
+        *gate = Gate::new(entry::interrupt_handler(vector), FaultStack::Main);
     }
 }
 

@@ -1,13 +1,23 @@
 //! Tests the kernel from a program, on (virtual) hardware.
 //!
+//! A turn can end between any two instructions, so no test may depend on when.
+//!
 //! `kcore` has its own tests for what each call does. These check that the calls
 //! arrive there and come back, and that the program starts as specified.
 #![no_std]
 #![no_main]
-#![expect(clippy::missing_panics_doc, reason = "a test fails by panicking")]
+#![expect(
+    clippy::missing_panics_doc,
+    clippy::panic,
+    reason = "a test fails by panicking"
+)]
 
 use abi::{BootInfo, Error, SlotName, object, rights};
 use ktest::{kernel, program, say};
+
+mod kit;
+mod maps;
+mod threads;
 
 program!(main);
 
@@ -34,6 +44,8 @@ fn main(info: &'static BootInfo) -> ! {
     tables();
     long_calls();
     registers();
+    maps::run();
+    threads::run();
     say!("ktest: passed");
     kernel::debug_exit(true)
 }
@@ -75,7 +87,7 @@ fn errors(info: &BootInfo) {
     assert_eq!(kernel::delete(past_end), Err(Error::InvalidSlot));
     assert_eq!(kernel::delete(own(0)), Err(Error::InvalidSlot));
     let retype = |kind, size, count, target| kernel::retype(untyped, kind, size, count, target);
-    assert_eq!(retype(8, 0, 1, own(FREE)), Err(Error::InvalidType));
+    assert_eq!(retype(9, 0, 1, own(FREE)), Err(Error::InvalidType));
     assert_eq!(
         retype(object::PAGE, 12, 1, own(FREE)),
         Err(Error::InvalidSize)
@@ -247,9 +259,9 @@ fn check_registers(before: [u64; REGISTERS]) -> u64 {
 /// A system call changes only the registers that it may change, whatever they
 /// hold.
 fn registers() {
-    // Carry, parity, direction, nested task and alignment check. The
+    // Carry, parity, interrupts, direction, nested task and alignment check. The
     // last three would confuse a kernel that kept them.
-    let flags = 1 | 1 << 1 | 1 << 2 | 1 << 10 | 1 << 14 | 1 << 18;
+    let flags = 1 | 1 << 1 | 1 << 2 | 1 << 9 | 1 << 10 | 1 << 14 | 1 << 18;
     let mut values = [0; REGISTERS];
     for (index, value) in (0x1111_u64..).zip(&mut values) {
         *value = index << 40 | index;

@@ -1,9 +1,11 @@
 //! Code for 64-bit x86 processors.
 
+pub mod apic;
 pub mod cpu;
 pub mod debug_exit;
 pub mod entry;
 pub mod paging;
+pub mod pic;
 pub mod port;
 pub mod serial;
 pub mod stacks;

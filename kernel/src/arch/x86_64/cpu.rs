@@ -7,6 +7,38 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub enum Msr {
+    /// Whether the interrupt controller of this CPU is on.
+    ApicBase = 0x1b,
+    /// The version of that controller, and how many of the `Lvt` ones exist.
+    ApicVersion = 0x803,
+    /// Interrupts of at most this importance wait.
+    ApicTaskPriority = 0x808,
+    /// Writing 0 says that an interrupt has been handled.
+    ApicEnd = 0x80b,
+    /// The software switch of the controller.
+    ApicSpurious = 0x80f,
+    /// Which interrupts are being handled. The first of 8.
+    ApicInService = 0x810,
+    /// What happens on many corrected memory errors.
+    LvtCorrected = 0x82f,
+    /// What happens when the timer reaches 0.
+    LvtTimer = 0x832,
+    /// What happens when the CPU gets too hot.
+    LvtThermal = 0x833,
+    /// What happens when a performance counter overflows.
+    LvtPerformance = 0x834,
+    /// What happens on a signal at the first pin.
+    LvtPin0 = 0x835,
+    /// What happens on a signal at the second pin.
+    LvtPin1 = 0x836,
+    /// What happens on an error in the controller.
+    LvtError = 0x837,
+    /// Where the timer starts to count down. Writing it starts the timer.
+    TimerStart = 0x838,
+    /// What the timer shows.
+    TimerNow = 0x839,
+    /// How much slower than its clock the timer counts.
+    TimerDivide = 0x83e,
     /// The code segment for `sysenter`, an older way to call the kernel.
     SysenterCs = 0x174,
     /// Which optional features are on.
@@ -21,11 +53,16 @@ pub enum Msr {
 
 /// Reads a model-specific register.
 pub fn read_msr(msr: Msr) -> u64 {
+    read_msr_after(msr, 0)
+}
+
+/// Reads the model-specific register `offset` places after `msr`.
+pub fn read_msr_after(msr: Msr, offset: u32) -> u64 {
     let (low, high): (u32, u32);
-    // SAFETY: every CPU with 64-bit mode has the registers in `Msr`, and reading
-    // them has no side effect.
+    // SAFETY: reading these registers has no side effect. If the CPU lacks one,
+    // that is a fault, which stops the kernel.
     unsafe {
-        asm!("rdmsr", in("ecx") msr as u32, out("eax") low, out("edx") high,
+        asm!("rdmsr", in("ecx") msr as u32 + offset, out("eax") low, out("edx") high,
             options(nomem, nostack, preserves_flags));
     };
     u64::from(high) << 32 | u64::from(low)
@@ -64,6 +101,8 @@ pub unsafe fn set_top_table(top_table: u64) {
 
 /// Features this CPU has.
 pub struct Features {
+    /// Its interrupt controller can be reached through model-specific registers.
+    pub x2apic: bool,
     /// Pages can be marked as not executable.
     pub no_execute: bool,
     /// The kernel can be kept from executing a program's pages.
@@ -74,6 +113,28 @@ pub struct Features {
     pub machine_check: bool,
     /// Programs can be kept from reading where the CPU's tables are.
     pub umip: bool,
+}
+
+/// Returns how often per second the clock behind the timer ticks, if the CPU says.
+pub fn timer_clock() -> Option<u64> {
+    let known = __cpuid(0).eax >= 0x15;
+    let clock = if known { __cpuid(0x15).ecx } else { 0 };
+    (clock != 0).then_some(u64::from(clock))
+}
+
+/// Clears the segment registers that a program can change and no Thread saves.
+pub fn clear_segments() {
+    // SAFETY: the kernel does not use these segments.
+    unsafe {
+        asm!("mov ds, {0:e}", "mov es, {0:e}", "mov fs, {0:e}", "mov gs, {0:e}",
+            in(reg) 0, options(nomem, nostack, preserves_flags));
+    };
+}
+
+/// Turns off breakpoints that the firmware may have left.
+pub fn clear_breakpoints() {
+    // SAFETY: without breakpoints, the debug registers do nothing.
+    unsafe { asm!("mov dr7, {}", in(reg) 0x400_u64, options(nomem, nostack, preserves_flags)) };
 }
 
 /// Asks the CPU which features it has.
@@ -88,6 +149,7 @@ pub fn features() -> Features {
         (0, 0)
     };
     Features {
+        x2apic: basic.ecx & 1 << 21 != 0,
         no_execute: extended.edx & 1 << 20 != 0,
         machine_check: basic.edx & 1 << 7 != 0,
         smep: b & 1 << 7 != 0,

@@ -2,8 +2,6 @@
 
 This page says how the kernel does what [Threads](../spec/threads.md) and [Address spaces](../spec/address-spaces.md) specify: where it keeps what, and which part of the code decides.
 
-**Status:** design for milestone M3, checked by two reviewers. No code yet.
-
 **Assumed:** the bootloader has masked the I/O APIC, so no device interrupts the processor. The kernel masks everything it can reach without the I/O APIC itself.
 
 ## Who does what

@@ -26,3 +26,18 @@ pub unsafe fn write_u32(port: u16, value: u32) {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
     };
 }
+
+/// Reads one byte from an I/O port.
+///
+/// # Safety
+/// The device behind `port` must not change memory that Rust code uses because
+/// of this read.
+pub unsafe fn read_u8(port: u16) -> u8 {
+    let value;
+    // SAFETY: the caller promises that the device does nothing unexpected.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value,
+            options(nomem, nostack, preserves_flags));
+    };
+    value
+}

@@ -5,6 +5,8 @@
 
 use core::arch::naked_asm;
 
+use kcore::machine::{REGISTERS, RegisterFormat};
+
 use super::tables::{USER_CODE, USER_DATA};
 use super::{cpu, stacks};
 use crate::cell::KernelCell;
@@ -48,21 +50,60 @@ pub struct Registers {
 pub const SYSCALL: u64 = 256;
 
 /// How many faults the CPU can report.
-const FAULT_COUNT: usize = 32;
+pub const FAULT_COUNT: usize = 32;
+
+/// How many words [`Registers`] has.
+const WORDS: usize = size_of::<Registers>() / 8;
+
+/// Returns the position of a register among the words of a Thread.
+macro_rules! position {
+    ($register:ident) => {
+        core::mem::offset_of!(Registers, $register) / 8
+    };
+}
+
+/// What `kcore` must know about the registers. The words of a Thread are those of
+/// [`Registers`], in the same order, and then unused ones.
+pub fn register_format() -> RegisterFormat {
+    let mut initial = [0; REGISTERS];
+    initial[position!(cs)] = u64::from(USER_CODE);
+    initial[position!(ss)] = u64::from(USER_DATA);
+    // Interrupts are on. Bit 1 is always set.
+    initial[position!(rflags)] = 1 << 9 | 1 << 1;
+    RegisterFormat {
+        initial,
+        instruction: position!(rip),
+        stack: position!(rsp),
+        number: position!(rax),
+        arguments: [
+            position!(rdi),
+            position!(rsi),
+            position!(rdx),
+            position!(r10),
+            position!(r8),
+        ],
+        // The instruction `syscall` is `0f 05`.
+        call_length: 2,
+    }
+}
 
 impl Registers {
-    /// Returns the registers of a program before its first instruction.
-    pub fn for_program(entry: u64, stack: u64, argument: u64) -> Self {
-        Self {
-            rip: entry,
-            rsp: stack,
-            rdi: argument,
-            cs: u64::from(USER_CODE),
-            ss: u64::from(USER_DATA),
-            // Bit 1 is always set. Interrupts stay off until M3.
-            rflags: 1 << 1,
-            ..Self::default()
-        }
+    /// Returns the registers as a Thread stores them.
+    pub fn to_words(self) -> [u64; REGISTERS] {
+        let mut words = [0; REGISTERS];
+        // SAFETY: `Registers` consists of `WORDS` numbers of 64 bits and nothing
+        // else, so it can be read as an array.
+        let own = unsafe { core::mem::transmute::<Self, [u64; WORDS]>(self) };
+        words[..WORDS].copy_from_slice(&own);
+        words
+    }
+
+    /// Undoes [`Registers::to_words`].
+    pub fn from_words(words: &[u64; REGISTERS]) -> Self {
+        let mut own = [0; WORDS];
+        own.copy_from_slice(&words[..WORDS]);
+        // SAFETY: as in `to_words`, and every number is valid for every field.
+        unsafe { core::mem::transmute::<[u64; WORDS], Self>(own) }
     }
 
     /// Reports whether a program was running, and not the kernel.
@@ -189,6 +230,44 @@ extern "C" fn fault_with_code<const VECTOR: i32>() -> ! {
         vector = const VECTOR,
         save = sym save_and_enter,
     )
+}
+
+/// The bytes from one handler in [`interrupts`] to the next.
+const HANDLER_SIZE: usize = 16;
+
+/// Where the CPU enters the kernel for interrupts: one short handler for each
+/// number from 32 to 255, each [`HANDLER_SIZE`] bytes long.
+#[unsafe(naked)]
+extern "C" fn interrupts() -> ! {
+    naked_asm!(
+        ".set number, {first}",
+        ".rept 256 - {first}",
+        ".balign {size}, 0xcc",
+        "push 0",
+        // `push` with the number. Written as bytes, because the assembler would
+        // take the name for an address in memory.
+        ".byte 0x68",
+        ".long number",
+        "jmp {save}",
+        ".set number, number + 1",
+        ".endr",
+        first = const FAULT_COUNT,
+        size = const HANDLER_SIZE,
+        save = sym save_and_enter,
+    )
+}
+
+/// Returns the address of the handler for interrupt `vector`, from 32 to 255.
+///
+/// # Panics
+/// If the compiler did not place the handlers at a multiple of their size.
+pub fn interrupt_handler(vector: usize) -> u64 {
+    let first = interrupts as *const () as usize;
+    assert!(
+        first.is_multiple_of(HANDLER_SIZE),
+        "the interrupt handlers are not where they should be"
+    );
+    (first + (vector - FAULT_COUNT) * HANDLER_SIZE) as u64
 }
 
 /// Returns the address of [`syscall`].

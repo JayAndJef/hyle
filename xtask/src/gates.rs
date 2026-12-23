@@ -244,15 +244,20 @@ fn sum_before(log: &str, word: &str) -> u32 {
 
 /// The slowest groups of tests under Miri. Each gets a process of its own,
 /// because Miri uses one processor.
-const MIRI_GROUPS: [&str; 9] = [
+const MIRI_GROUPS: [&str; 14] = [
     "invariants::",
     "ops::",
+    "rules::attaching",
     "rules::copy",
     "rules::dying",
+    "rules::flushing",
+    "rules::mapping",
     "rules::moving",
     "rules::reset",
     "rules::retype",
     "rules::revoke",
+    "rules::threads",
+    "rules::turns",
     "sequences::",
 ];
 

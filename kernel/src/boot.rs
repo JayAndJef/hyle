@@ -7,17 +7,18 @@ use core::fmt;
 use abi::BootInfo;
 use kcore::addr::{PhysAddr, SizeBits};
 use kcore::boot::{Block, BootError, FreeRam, table_size};
-use kcore::cap::Rights;
 use kcore::elf::{Program, Segment};
 use kcore::invariants::{Violation, check_all};
+use kcore::machine::{Machine, TableFormat};
 use kcore::mem::Window;
 use kcore::ops::{BootObject, Core};
 use kcore::slot::SlotAddr;
+use kcore::thread::Priority;
 
-use crate::arch::x86_64::entry::Registers;
+use crate::arch::x86_64::entry::register_format;
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
-use crate::arch::x86_64::{cpu, stacks};
+use crate::arch::x86_64::{apic, cpu, pic, stacks};
 use crate::bootloader::{self, Answers};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
@@ -103,19 +104,31 @@ struct Taken {
     thread: PhysAddr,
     /// The top page table.
     space: AddressSpace,
+    /// The top page table of the kernel alone.
+    kernel_table: PhysAddr,
+    /// How page tables look, with the entries for the kernel.
+    format: TableFormat,
     /// The page with the boot information.
     info: PhysAddr,
     /// The address of the first instruction.
     entry: u64,
 }
 
-/// Builds everything the first program needs. Returns the core and the registers
-/// to start the program with. Its address space is then the current one.
+/// What the running kernel needs from boot.
+pub struct Booted {
+    /// All objects, with the first Thread ready to run.
+    pub core: Core,
+    /// A top page table without any program.
+    pub kernel_table: PhysAddr,
+}
+
+/// Builds everything the first program needs, and turns the timer on. Interrupts
+/// stay off until the program runs.
 ///
 /// # Errors
 /// If the bootloader, the CPU, the RAM or the program lacks something that the
 /// kernel needs. [`Failure`] lists the cases.
-pub fn prepare() -> Result<(Core, Registers), Failure> {
+pub fn prepare() -> Result<Booted, Failure> {
     let features = cpu::features();
     if !features.no_execute {
         return Err(Failure::Cpu("the CPU cannot forbid executing data"));
@@ -172,9 +185,16 @@ pub fn prepare() -> Result<(Core, Registers), Failure> {
     // they are now. Nothing from Limine is used after this.
     unsafe { cpu::set_top_table(taken.space.top().raw()) };
 
-    let core = build_core(&taken, &mut ram, blocks)?;
-    let registers = Registers::for_program(taken.entry, STACK_END, INFO);
-    Ok((core, registers))
+    pic::disable();
+    let machine = Machine {
+        tables: taken.format,
+        registers: register_format(),
+        turn: apic::start().map_err(Failure::Cpu)?,
+    };
+    Ok(Booted {
+        core: build_core(&taken, &mut ram, blocks, machine)?,
+        kernel_table: taken.kernel_table,
+    })
 }
 
 /// Builds an address space with the kernel and all RAM, but no program.
@@ -248,6 +268,8 @@ fn load_program(
         table: (table, size),
         thread: ram.take(SizeBits::THREAD)?,
         space,
+        kernel_table: kernel.top(),
+        format: kernel.format().map_err(Failure::Cpu)?,
         info,
         entry: program.entry(),
     })
@@ -299,9 +321,9 @@ fn window(blocks: &[Block]) -> Result<Window, Failure> {
     let at = |block: &Block| (RAM_START + block.start.raw()) as *mut u8;
     // SAFETY: `map_kernel` mapped all blocks here for reading and writing, for
     // good. RAM always holds some value. Boot takes the
-    // RAM for its own use out of `FreeRam`, so no Untyped covers it. The top
-    // PageTable is the one object that the CPU also writes to, and the contents
-    // of PageTables may change at any time.
+    // RAM for its own use out of `FreeRam`, so no Untyped covers it. Of the
+    // core's objects, the CPU itself writes only to entries of page tables, and
+    // sets only the bits that `TableFormat` lists.
     let mut window = unsafe { Window::new(at(first), first.start, first.len) };
     for block in others {
         // SAFETY: as above.
@@ -317,8 +339,13 @@ fn window(blocks: &[Block]) -> Result<Window, Failure> {
 ///
 /// # Errors
 /// If the core refuses an object, or its first state breaks a rule.
-fn build_core(taken: &Taken, ram: &mut FreeRam, blocks: &[Block]) -> Result<Core, Failure> {
-    let mut core = Core::new(window(blocks)?, taken.root);
+fn build_core(
+    taken: &Taken,
+    ram: &mut FreeRam,
+    blocks: &[Block],
+    machine: Machine,
+) -> Result<Core, Failure> {
+    let mut core = Core::new(window(blocks)?, taken.root, machine);
     let (table, size) = taken.table;
     let table = core.boot_table(table, size);
     let slot = |core: &Core, index: u32| core.slot(table, u64::from(index));
@@ -326,12 +353,12 @@ fn build_core(taken: &Taken, ram: &mut FreeRam, blocks: &[Block]) -> Result<Core
     let thread = slot(&core, BootInfo::THREAD)?;
     core.boot_object(thread, BootObject::Thread, taken.thread);
     let space = slot(&core, BootInfo::ADDRESS_SPACE)?;
-    core.boot_object(space, BootObject::PageTable, taken.space.top());
+    core.boot_object(space, BootObject::AddressSpace, taken.space.top());
     for (index, source) in [(1, table), (2, space)] {
-        let target = core.thread_slot(thread, index)?;
-        core.copy(source, target, Rights::ALL, 0)?;
+        core.attach(thread, index, source)?;
     }
-    core.set_current(thread)?;
+    core.set_registers(thread, taken.entry, STACK_END, INFO)?;
+    core.boot_start(thread, Priority::HIGHEST)?;
 
     let mut info = BootInfo {
         magic: BootInfo::MAGIC,

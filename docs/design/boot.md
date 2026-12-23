@@ -2,7 +2,9 @@
 
 This page says how the kernel gets from the bootloader to the first instruction of a program. [Calling the kernel](../spec/abi.md) says what that program finds.
 
-**Not done:** the first program is the only one, and nothing can interrupt it. A fault in it stops the computer. M3 and M4 change that.
+What happens on every later entry into the kernel is in [Threads and address spaces](threads.md).
+
+**Not done:** interrupts of devices (M5).
 
 ## What the kernel starts with
 
@@ -55,13 +57,13 @@ There is one kernel stack, because only one thing happens in the kernel at a tim
 
 **The return always uses `iretq`.** The faster `sysretq` has a known trap: if the program's next address is not a valid one, the processor faults while it is still in kernel mode but already uses the program's stack. Checking every address would avoid that, and a mistake there would be a security hole. `sysretq` can come later, if measurements show a need.
 
-**Faults that can strike at any moment** get stacks of their own: the non-maskable interrupt, the double fault, the machine check and the debug exception. All of them stop the kernel.
+**Faults that can strike at any moment** get stacks of their own: the non-maskable interrupt, the double fault, the machine check and the debug exception. The first three stop the kernel. A program can cause a debug exception on purpose, so that one stops only its Thread, unless it happened in the kernel.
 
 **A fault in the kernel itself** is a bug. The kernel prints which fault it was and where, and stops. If printing causes another fault, it sends one fixed line and stops.
 
 **The linker script must place every section.** Boot maps only what lies between `kernel_start` and `kernel_end`. The linker puts sections that the script does not name after the end, where using them causes a fault.
 
-Interrupts stay off in M2, also while the program runs. M3 turns them on together with the timer.
+Interrupts are on while a program runs, and off in the kernel. Before the first program starts, boot turns off the old interrupt controller and sets up the [timer](threads.md#the-timer).
 
 ## Handling a call
 
@@ -70,17 +72,19 @@ The `kernel` crate passes the registers on. `kcore` does the rest:
 ```rust,ignore
 // kcore::ops
 impl Core {
-    /// Boot only. Makes a Thread or PageTable by hand at `object`. Clears the RAM
-    /// of a Thread, but not of a PageTable, which boot has already filled.
+    /// Boot only. Makes a Thread or AddressSpace by hand at `object`. Clears the
+    /// RAM of a Thread and gives it its first registers. The tables of an
+    /// AddressSpace must be filled already. It marks their entries as made at boot.
     pub fn boot_object(&mut self, target: SlotAddr, kind: BootObject, object: PhysAddr);
-    /// Makes the Thread that the capability in `thread` names the current one.
-    pub fn set_current(&mut self, thread: SlotAddr) -> Result<(), Error>;
-    /// Returns the current Thread, or `None` if it has died.
+    /// Boot only. Gives a Thread its priority and starts it.
+    pub fn boot_start(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error>;
+    /// Returns the current Thread, or `None` if it has stopped, given up its turn
+    /// or died.
     pub fn current(&self) -> Option<PhysAddr>;
     /// Finds the slot that the current Thread calls `name`.
     pub fn find(&self, name: SlotName) -> Result<SlotAddr, Error>;
 }
-pub enum BootObject { Thread, PageTable }
+pub enum BootObject { Thread, AddressSpace }
 
 // kcore::calls
 pub enum Outcome {
@@ -88,13 +92,14 @@ pub enum Outcome {
     Return(u64),
     /// Let interrupts in, then make the same call again.
     Again,
-    /// The call destroyed the Thread that made it.
-    CallerDied,
+    /// The caller is not the current Thread any more: the call destroyed or
+    /// stopped it, or it let others run.
+    NotCurrent,
 }
 pub fn call(core: &mut Core, number: u64, arguments: [u64; 5], budget: &mut Budget) -> Outcome;
 ```
 
-**The current Thread can die** during any call, also through the background emptying. `Core` therefore remembers its address and forgets it in the step that deletes its last capability. The kernel asks after every call. In M2 there is no other Thread to run, so it stops with an error.
+**The current Thread can die** during any call, also through the background emptying. `Core` therefore remembers its address and forgets it in the step that deletes its last capability. After every entry the kernel asks which Thread runs next.
 
 `call` handles the five calls on capabilities. The `kernel` crate handles the two debug calls itself, because they are about hardware.
 
