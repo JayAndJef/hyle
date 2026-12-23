@@ -17,6 +17,7 @@
 )]
 
 pub mod addr;
+pub mod calls;
 pub mod cap;
 mod container;
 pub mod invariants;

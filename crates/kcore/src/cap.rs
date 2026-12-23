@@ -39,6 +39,17 @@ impl Rights {
         extra: false,
     };
 
+    /// Decodes the `rights` argument of a copy call. Ignores bits that stand for
+    /// no right.
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self {
+            read: bits & abi::rights::READ != 0,
+            write: bits & abi::rights::WRITE != 0,
+            extra: bits & abi::rights::EXTRA != 0,
+        }
+    }
+
     /// Returns the rights that are in both sets.
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
