@@ -1,5 +1,7 @@
 //! The quality gates and how they are run.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
@@ -242,58 +244,77 @@ fn sum_before(log: &str, word: &str) -> u32 {
         .sum()
 }
 
-/// The slowest groups of tests under Miri. Each gets a process of its own,
-/// because Miri uses one processor.
-const MIRI_GROUPS: [&str; 14] = [
-    "invariants::",
-    "ops::",
-    "rules::attaching",
-    "rules::copy",
-    "rules::dying",
-    "rules::flushing",
-    "rules::mapping",
-    "rules::moving",
-    "rules::reset",
-    "rules::retype",
-    "rules::revoke",
-    "rules::threads",
-    "rules::turns",
-    "sequences::",
-];
+/// How many processes run tests under Miri at once. Each uses one processor.
+const MIRI_PROCESSES: usize = 12;
+
+/// Into how many batches the tests are split. A process that has finished one
+/// takes the next, so a few slow tests do not hold up the rest.
+const MIRI_BATCHES: usize = 24;
+
+/// By far the slowest test. It gets a batch of its own, which starts first.
+const MIRI_SLOWEST: &str = "sequences::the_core_behaves_like_the_model";
 
 /// Runs the core's tests in an interpreter that reports undefined behaviour,
 /// including pointers made from plain numbers.
 fn miri() -> Result<String> {
-    // Builds everything first, so that the processes below do not wait for each
-    // other.
-    miri_tests("miri", &["--no-run"])?;
-    let mut parts: Vec<Vec<&str>> = MIRI_GROUPS.map(|group| vec!["--", group]).into();
-    // The last process runs every test that is in none of the groups.
-    let mut others = vec!["--"];
-    others.extend(MIRI_GROUPS.iter().flat_map(|group| ["--skip", group]));
-    parts.push(others);
-    let passed: Vec<Result<u32>> = thread::scope(|scope| {
-        let running: Vec<_> = parts
-            .iter()
-            .enumerate()
-            .map(|(number, part)| {
-                scope.spawn(move || {
-                    let log = format!("miri-{number}");
-                    miri_tests(&log, part)?;
-                    match sum_before(&read_log(&log)?, " passed") {
-                        0 => Err(format!("no test ran with {part:?}")),
-                        passed => Ok(passed),
-                    }
-                })
-            })
-            .collect();
+    // This also builds everything, so that the processes below do not wait for
+    // each other.
+    let targets = ["--lib", "--tests"];
+    let list = [&targets[..], &["--", "--list", "--format=terse"]].concat();
+    miri_tests("miri", &list)?;
+    let log = read_log("miri")?;
+    let listed: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .collect();
+    // A name can exist in two crates. Each process runs it in both.
+    let names: BTreeSet<&str> = listed.iter().copied().collect();
+
+    // Slow tests are often next to each other in the list, so neighbours go into
+    // different batches.
+    let mut batches = vec![[&targets[..], &["--", "--exact"]].concat(); MIRI_BATCHES];
+    let others = names.into_iter().filter(|name| *name != MIRI_SLOWEST);
+    for (number, name) in others.enumerate() {
+        batches[1 + number % (MIRI_BATCHES - 1)].push(name);
+    }
+    batches[0].push(MIRI_SLOWEST);
+    batches.push(vec!["--doc"]);
+    let next = AtomicUsize::new(0);
+    // Runs batches until none is left. Returns how many tests passed and were
+    // ignored, apart from the examples in the last batch.
+    let work = || -> Result<(u32, u32)> {
+        let (mut passed, mut ignored) = (0, 0);
+        loop {
+            let number = next.fetch_add(1, Ordering::Relaxed);
+            let Some(batch) = batches.get(number) else {
+                return Ok((passed, ignored));
+            };
+            let log = format!("miri-{number}");
+            miri_tests(&log, batch)?;
+            if number < MIRI_BATCHES {
+                let log = read_log(&log)?;
+                passed += sum_before(&log, " passed");
+                ignored += sum_before(&log, " ignored");
+            }
+        }
+    };
+    let results: Vec<Result<(u32, u32)>> = thread::scope(|scope| {
+        let running: Vec<_> = (0..MIRI_PROCESSES).map(|_| scope.spawn(work)).collect();
         running
             .into_iter()
-            .map(|part| part.join().unwrap_or(Err("a thread stopped".to_owned())))
+            .map(|process| process.join().unwrap_or(Err("a thread stopped".to_owned())))
             .collect()
     });
-    let passed = passed.into_iter().sum::<Result<u32>>()?;
-    Ok(format!("{passed} passed"))
+    let results = results.into_iter().collect::<Result<Vec<_>>>()?;
+    let passed: u32 = results.iter().map(|(passed, _)| passed).sum();
+    let ignored: u32 = results.iter().map(|(_, ignored)| ignored).sum();
+    if usize::try_from(passed + ignored) != Ok(listed.len()) {
+        return Err(format!(
+            "{} tests are listed, but {passed} passed and {ignored} were ignored",
+            listed.len()
+        ));
+    }
+    Ok(format!("{passed} passed, {ignored} ignored"))
 }
 
 /// Runs `cargo miri test` on the portable crates with more arguments.

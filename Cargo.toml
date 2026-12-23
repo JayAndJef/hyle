@@ -40,3 +40,7 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# Tests keep all debug checks, but some of them make millions of calls.
+[profile.test]
+opt-level = 1
