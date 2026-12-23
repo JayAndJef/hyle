@@ -1496,6 +1496,12 @@ mod tests {
         assert_eq!(program.broken_rule(), None);
     }
 
+    /// Changes one word of RAM and checks that `rule` is broken then.
+    fn breaks_anyway(program: &mut Program, at: PhysAddr, value: u64, rule: u8) {
+        program.core.mem_mut().write_word(at, value);
+        assert_eq!(program.broken_rule(), Some(rule), "{value:#x} at {at:?}");
+    }
+
     /// Changes one word of RAM, checks that no rule is broken, and undoes it.
     fn changes_nothing(program: &mut Program, at: PhysAddr, value: u64) {
         let mem = program.core.mem_mut();
@@ -1680,6 +1686,29 @@ mod tests {
             program.retype(ObjectType::Thread, 1, 20);
             let thread = program.object(20);
             breaks(&mut program, thread.plus(256), 1, 16);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_16_the_kernel_remembers_the_wrong_end_of_a_queue() {
+        with_mappings(|mut program| {
+            let priority = thread::load_priority(program.core.mem(), program.object(10));
+            program.core.threads_mut().forget_last(priority);
+            assert_eq!(program.broken_rule(), Some(16));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_6_a_table_with_a_capability_has_an_entry_made_at_boot() {
+        with_mappings(|mut program| {
+            // This table is mapped nowhere, so only its capability leads to it.
+            program.retype(ObjectType::PageTable, 1, 20);
+            let entry = program.object(20).plus(8 * 5);
+            let value = MACHINE.tables.page_entry(program.object(16), Rights::ALL);
+            program.core.mem_mut().write_word(entry, value);
+            breaks_anyway(&mut program, entry.plus(LINKS), MADE_AT_BOOT, 6);
         });
     }
 
