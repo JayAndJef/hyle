@@ -778,8 +778,8 @@ impl Model {
     /// Returns every full slot with its capability.
     pub fn caps(&self) -> impl Iterator<Item = (u64, Capability)> {
         self.nodes
-            .iter()
-            .filter_map(|(slot, _)| Some((*slot, self.cap(*slot)?)))
+            .keys()
+            .filter_map(|slot| Some((*slot, self.cap(*slot)?)))
     }
 
     /// Reports whether `slot` lies in a container that some capability names.

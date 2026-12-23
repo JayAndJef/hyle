@@ -950,9 +950,7 @@ impl Kernel for Pretend {
         let before = self.model.clone();
         let current = before.current();
         let result = self.model.act(deed);
-        if result.is_err() {
-            return result;
-        }
+        result?;
         let bug = |bug| self.manner == Manner::Buggy(bug);
         match *deed {
             Deed::Unmap { slot } if bug(Bug::UnmapKeepsContents) => {
