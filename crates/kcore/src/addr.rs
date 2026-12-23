@@ -100,6 +100,12 @@ impl PhysAddr {
         self.0 & size.low_mask() == 0
     }
 
+    /// Returns the last multiple of `size` at or before this address.
+    #[must_use]
+    pub const fn align_down(self, size: SizeBits) -> Self {
+        Self(self.0 & !size.low_mask())
+    }
+
     /// Returns the first multiple of `size` at or after this address, or `None`
     /// if it does not fit in 64 bits.
     ///

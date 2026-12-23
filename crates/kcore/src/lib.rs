@@ -17,6 +17,7 @@
 )]
 
 pub mod addr;
+pub mod boot;
 pub mod calls;
 pub mod cap;
 mod container;
