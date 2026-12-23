@@ -118,3 +118,11 @@ Exactly one capability names each Untyped, so there is one `used` mark and no qu
 The tests in `crates/kcore/tests` use the crate `proptest` to make random sequences of calls and to shorten one that fails. Writing that ourselves would be more code to trust. It is a dependency of the tests only, and never part of the kernel.
 
 *Added in M1.*
+
+## 28. The coding style suits Verus
+
+As a trial, Verus proved that new objects lie in free RAM, start at a multiple of their size, and never overlap, for every size and count. It took about a second and rejected a false claim. The functions needed no change beyond writing two `?` as `match`.
+
+**This does not protect the code.** The proof was about a copy of `untyped.rs`, made with Verus 0.2026.12.20, and no check runs it. Kani checks the same claims on the real functions in every full check. Moving Verus into the repository is worth it when a proof is needed that Kani cannot do, such as one about trees of any size.
+
+*Added in M1.*
