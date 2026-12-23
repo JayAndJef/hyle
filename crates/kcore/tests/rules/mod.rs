@@ -4,21 +4,27 @@
 //! state with the model after every call, so "nothing else changed" needs no
 //! line of its own.
 
+mod answers;
 mod attaching;
 mod boot_tables;
 mod breaking;
 mod copy;
 mod dying;
+mod faults;
 mod finding;
 mod flushing;
 mod mapping;
 mod mapping_ends;
+mod messages;
 mod moving;
 mod pages;
 mod placement;
 mod reset;
 mod retype;
 mod revoke;
+mod scene;
+mod sending;
+mod signals;
 mod start;
 mod threads;
 mod turns;

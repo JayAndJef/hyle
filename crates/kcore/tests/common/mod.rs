@@ -1172,6 +1172,12 @@ const SPACES: Layout = Layout {
     }),
 };
 
+/// The same with the formats of x86-64.
+const SPACES_X86: Layout = Layout {
+    machine: &X86,
+    ..SPACES
+};
+
 /// Runs a directed test against the model, then against the core.
 ///
 /// The runs on the model show that the test and the model read the specification
@@ -1184,6 +1190,16 @@ pub fn check(test: impl Fn(&mut Os)) {
 /// As [`check`], for a test that needs Threads or address spaces.
 pub fn check_spaces(test: impl Fn(&mut Os)) {
     check_in(&SPACES, test);
+}
+
+/// As [`check_spaces`], for a test that passes messages. It runs once with each
+/// format, because on x86-64 the parts of a message share registers with the
+/// arguments, and in the made-up one they do not.
+pub fn check_messages(test: impl Fn(&mut Os)) {
+    check_in(&SPACES, &test);
+    if !cfg!(miri) {
+        check_in(&SPACES_X86, &test);
+    }
 }
 
 /// Runs a test only on the core, and does not compare anything. This is for tests
