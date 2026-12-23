@@ -7,11 +7,14 @@
 //! decodes and checks its numbers before it looks for a slot. The operation checks
 //! some of them again, because it can also be called directly.
 //!
-//! The two debug calls are about hardware, so the `kernel` crate handles them.
+//! The core never touches a device. So [`handle`] returns what the `kernel` crate
+//! must still do for a call about one. The two debug calls are only about hardware,
+//! so the `kernel` crate handles them alone.
 
 use abi::{Error, SlotName};
 
 use crate::cap::{ObjectType, Rights};
+use crate::device::{DeviceWork, PortSize, check_range_count};
 use crate::machine::REGISTERS;
 use crate::ops::{Budget, Core, Count, Progress, check_attach_index};
 use crate::paging::{check_address, check_page_address};
@@ -36,18 +39,20 @@ pub enum Outcome {
 /// result there. Prepares the call to be repeated if it is not finished. Does
 /// nothing without a current Thread.
 ///
+/// Returns what the kernel must do for the call before it does anything else. The
+/// caller is still current then.
+///
 /// Afterwards the Thread may not be current any more, so the kernel asks
 /// [`Core::schedule`] who runs.
-pub fn handle(core: &mut Core, budget: &mut Budget) {
-    let Some(registers) = core.registers() else {
-        return;
-    };
+pub fn handle(core: &mut Core, budget: &mut Budget) -> Option<DeviceWork> {
+    let registers = core.registers()?;
     let format = core.machine().registers;
     // A Thread that stops itself is not current any more after the call, but must
     // find a result when somebody starts it again. The same goes for one that waits:
     // storing a result afterwards could overwrite the one that ended the wait.
     core.save_register(format.number, 0);
-    match carry_out(core, &registers, budget) {
+    let (outcome, work) = carry_out(core, &registers, budget);
+    match outcome {
         Outcome::Return(result) => core.save_register(format.number, result),
         Outcome::Again => {
             // The Thread makes the same call again by itself, after any waiting
@@ -59,6 +64,7 @@ pub fn handle(core: &mut Core, budget: &mut Budget) {
         }
         Outcome::NotCurrent => {}
     }
+    work
 }
 
 /// Returns the register at `position`. `Core::new` checked the positions, so
@@ -75,16 +81,24 @@ fn register(registers: &[u64; REGISTERS], position: usize) -> u64 {
 /// again. The same goes for a call without a current Thread.
 ///
 /// An unknown number gives `InvalidCall`, and so do the two debug calls.
+///
+/// This leaves out what the kernel must do for a call about a device. Only
+/// [`handle`] returns that.
 pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome {
     match core.registers() {
-        Some(registers) => carry_out(core, &registers, budget),
+        Some(registers) => carry_out(core, &registers, budget).0,
         None => Outcome::NotCurrent,
     }
 }
 
 /// Carries out the call that these registers of the current Thread describe. The
-/// core may hold another value already where the number was.
-fn carry_out(core: &mut Core, registers: &[u64; REGISTERS], budget: &mut Budget) -> Outcome {
+/// core may hold another value already where the number was. Also returns what the
+/// kernel must do for a device.
+fn carry_out(
+    core: &mut Core,
+    registers: &[u64; REGISTERS],
+    budget: &mut Budget,
+) -> (Outcome, Option<DeviceWork>) {
     let format = core.machine().registers;
     let number = register(registers, format.number);
     let mut arguments = [0; 5];
@@ -96,9 +110,17 @@ fn carry_out(core: &mut Core, registers: &[u64; REGISTERS], budget: &mut Budget)
         capability: register(registers, format.capability),
         reply: register(registers, format.reply),
     };
+    let mut work = None;
     let result = match number {
         abi::number::RETYPE => retype(core, arguments, budget),
         abi::number::REVOKE => revoke(core, arguments, budget),
+        abi::number::NARROW..=abi::number::PORT_OUT => match device_call(core, number, arguments) {
+            Ok(needed) => {
+                work = needed;
+                Ok(Progress::Done)
+            }
+            Err(error) => Err(error),
+        },
         _ => {
             let result = match number {
                 abi::number::SEND..=abi::number::WAIT => message_call(core, number, names),
@@ -110,14 +132,16 @@ fn carry_out(core: &mut Core, registers: &[u64; REGISTERS], budget: &mut Budget)
             }
         }
     };
-    if core.current().is_none() {
-        return Outcome::NotCurrent;
-    }
-    match result {
-        Ok(Progress::Done) => Outcome::Return(0),
-        Ok(Progress::Unfinished) => Outcome::Again,
-        Err(error) => Outcome::Return(error.number()),
-    }
+    let outcome = if core.current().is_none() {
+        Outcome::NotCurrent
+    } else {
+        match result {
+            Ok(Progress::Done) => Outcome::Return(0),
+            Ok(Progress::Unfinished) => Outcome::Again,
+            Err(error) => Outcome::Return(error.number()),
+        }
+    };
+    (outcome, work)
 }
 
 /// Carries out a call that always finishes at once.
@@ -190,7 +214,29 @@ fn message_call(core: &mut Core, number: u64, names: Names) -> Result<(), Error>
     }
 }
 
-/// Finds a slot that a message can name. 0 means none.
+/// Carries out a call about interrupts or ports, and returns what the kernel must
+/// do for it.
+fn device_call(
+    core: &mut Core,
+    number: u64,
+    arguments: [u64; 5],
+) -> Result<Option<DeviceWork>, Error> {
+    match number {
+        abi::number::NARROW => narrow(core, arguments).map(|()| None),
+        abi::number::BIND => bind(core, arguments),
+        abi::number::ACKNOWLEDGE => {
+            let [interrupts, number, _, _, _] = arguments;
+            let interrupts = core.find(SlotName::from_raw(interrupts))?;
+            core.acknowledge(interrupts, number)
+        }
+        abi::number::MESSAGE_OF => message_of(core, arguments).map(|()| None),
+        abi::number::PORT_IN => port_in(core, arguments).map(Some),
+        abi::number::PORT_OUT => port_out(core, arguments).map(Some),
+        _ => Err(Error::InvalidCall),
+    }
+}
+
+/// Finds a slot that a call can name, but does not need to. 0 means none.
 fn find_unless_0(core: &Core, name: u64) -> Result<Option<SlotAddr>, Error> {
     if name == 0 {
         return Ok(None);
@@ -307,6 +353,51 @@ fn stop(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [thread, _, _, _, _] = arguments;
     let thread = core.find(SlotName::from_raw(thread))?;
     core.stop(thread)
+}
+
+/// `narrow(source, target, first, count)`
+fn narrow(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [source, target, first, count, _] = arguments;
+    check_range_count(count)?;
+    let source = core.find(SlotName::from_raw(source))?;
+    let target = core.find(SlotName::from_raw(target))?;
+    core.narrow(source, target, first, count)
+}
+
+/// `bind(interrupts, number, notification)`
+fn bind(core: &mut Core, arguments: [u64; 5]) -> Result<Option<DeviceWork>, Error> {
+    let [interrupts, number, notification, _, _] = arguments;
+    let interrupts = core.find(SlotName::from_raw(interrupts))?;
+    let notification = find_unless_0(core, notification)?;
+    core.bind(interrupts, number, notification)
+}
+
+/// `message_of(interrupts, number)`. Stores the two numbers that it returns where a
+/// message has its badge and its label.
+fn message_of(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [interrupts, number, _, _, _] = arguments;
+    let interrupts = core.find(SlotName::from_raw(interrupts))?;
+    let (address, value) = core.message_of(interrupts, number)?;
+    let format = core.machine().registers;
+    core.save_register(format.badge, address);
+    core.save_register(format.label, value);
+    Ok(())
+}
+
+/// `port_in(ports, port, size)`
+fn port_in(core: &Core, arguments: [u64; 5]) -> Result<DeviceWork, Error> {
+    let [ports, port, size, _, _] = arguments;
+    let size = PortSize::new(size)?;
+    let ports = core.find(SlotName::from_raw(ports))?;
+    core.port_in(ports, port, size)
+}
+
+/// `port_out(ports, port, size, value)`
+fn port_out(core: &Core, arguments: [u64; 5]) -> Result<DeviceWork, Error> {
+    let [ports, port, size, value, _] = arguments;
+    let size = PortSize::new(size)?;
+    let ports = core.find(SlotName::from_raw(ports))?;
+    core.port_out(ports, port, size, value)
 }
 
 #[cfg(test)]

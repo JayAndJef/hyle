@@ -1,5 +1,6 @@
 //! Capabilities: records that name one kernel object each and say what their
-//! holder may do with it.
+//! holder may do with it. Two kinds name a range of numbers instead: interrupts
+//! and I/O ports.
 
 use abi::Error;
 
@@ -207,6 +208,26 @@ impl Container {
     }
 }
 
+/// Neighbouring numbers of interrupts or ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range {
+    /// The first of them.
+    pub first: u64,
+    /// How many there are.
+    pub count: u64,
+}
+
+impl Range {
+    /// Reports whether all numbers of `part` are in this range. No sum here can
+    /// be too large for 64 bits.
+    pub(crate) const fn includes(self, part: Self) -> bool {
+        match part.first.checked_sub(self.first) {
+            Some(offset) => offset <= self.count && part.count <= self.count.saturating_sub(offset),
+            None => false,
+        }
+    }
+}
+
 /// What a slot holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cap {
@@ -298,6 +319,20 @@ pub enum Cap {
         /// The address of the entry where this capability is mapped, if it is.
         mapped: Option<PhysAddr>,
     },
+    /// Permission to use neighbouring interrupts.
+    Interrupts {
+        /// The number of the first one.
+        first: u64,
+        /// How many there are.
+        count: u64,
+    },
+    /// Permission to use neighbouring I/O ports.
+    Ports {
+        /// The number of the first one.
+        first: u64,
+        /// How many there are.
+        count: u64,
+    },
 }
 
 /// A capability as a slot stores it: one byte or one 64-bit word per field. A
@@ -310,6 +345,7 @@ pub enum Cap {
 /// | Endpoint, Notification | `object` | `badge` | 0 |
 /// | PageTable, Page | `object` | 0 | `mapped` |
 /// | Other objects | `object` | 0 | 0 |
+/// | Interrupts, Ports | `first` | `count` | 0 |
 /// | Empty, Root | 0 | 0 | 0 |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fields {
@@ -358,6 +394,17 @@ impl Fields {
         Self {
             kind,
             first: object.raw(),
+            ..Self::ZERO
+        }
+    }
+
+    /// Returns the fields of a capability of kind `kind` for `count` numbers from
+    /// `first` on.
+    const fn range(kind: u8, first: u64, count: u64) -> Self {
+        Self {
+            kind,
+            first,
+            second: count,
             ..Self::ZERO
         }
     }
@@ -425,7 +472,11 @@ impl Cap {
     /// not a capability for an object.
     pub(crate) const fn object(self) -> Option<(PhysAddr, SizeBits)> {
         match self {
-            Self::Empty | Self::Root | Self::Dying { .. } => None,
+            Self::Empty
+            | Self::Root
+            | Self::Dying { .. }
+            | Self::Interrupts { .. }
+            | Self::Ports { .. } => None,
             Self::Untyped { start, size, .. } => Some((start, size)),
             Self::CapTable { object, size } => Some((object, size)),
             Self::Thread { object } => Some((object, SizeBits::THREAD)),
@@ -458,8 +509,45 @@ impl Cap {
         }
     }
 
+    /// Returns the numbers that this capability is for, or `None` if it is not one
+    /// for interrupts or ports.
+    pub(crate) const fn range(self) -> Option<Range> {
+        match self {
+            Self::Interrupts { first, count } | Self::Ports { first, count } => {
+                Some(Range { first, count })
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns a capability of the same kind for a part of the range.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if this is not a capability for interrupts or
+    /// ports, `OutOfRange` if `part` is not in its range.
+    pub(crate) const fn narrow(self, part: Range) -> Result<Self, Error> {
+        let Range { first, count } = part;
+        let (range, narrowed) = match self {
+            Self::Empty => return Err(Error::EmptySlot),
+            Self::Interrupts { first: f, count: c } => (
+                Range { first: f, count: c },
+                Self::Interrupts { first, count },
+            ),
+            Self::Ports { first: f, count: c } => {
+                (Range { first: f, count: c }, Self::Ports { first, count })
+            }
+            _ => return Err(Error::WrongKind),
+        };
+        if range.includes(part) {
+            Ok(narrowed)
+        } else {
+            Err(Error::OutOfRange)
+        }
+    }
+
     /// Reports whether two capabilities name the same object: their kind and
-    /// their address are equal. Two Untypeds never do.
+    /// their address are equal. Two Untypeds never do. Neither do two ranges, which
+    /// name no object.
     pub(crate) fn same_object(self, other: Self) -> bool {
         match (self, other) {
             (Self::CapTable { object: a, .. }, Self::CapTable { object: b, .. })
@@ -509,7 +597,17 @@ impl Cap {
                 device,
                 mapped: None,
             },
-            other => other,
+            Self::Empty
+            | Self::Root
+            | Self::Dying { .. }
+            | Self::Untyped { .. }
+            | Self::CapTable { .. }
+            | Self::Thread { .. }
+            | Self::Reply { .. }
+            | Self::PageTable { .. }
+            | Self::AddressSpace { .. }
+            | Self::Interrupts { .. }
+            | Self::Ports { .. } => self,
         }
     }
 
@@ -617,6 +715,8 @@ impl Cap {
                 ..Fields::object(10, object).with_rights(rights)
             },
             Self::AddressSpace { object } => Fields::object(11, object),
+            Self::Interrupts { first, count } => Fields::range(12, first, count),
+            Self::Ports { first, count } => Fields::range(13, first, count),
         }
     }
 
@@ -670,6 +770,14 @@ impl Cap {
                 mapped: decode_address(fields.third, SizeBits::ENTRY),
             },
             11 => Self::AddressSpace { object },
+            12 => Self::Interrupts {
+                first: fields.first,
+                count: fields.second,
+            },
+            13 => Self::Ports {
+                first: fields.first,
+                count: fields.second,
+            },
             _ => Self::Empty,
         };
         // This one comparison finds every unknown kind, impossible size, byte
@@ -816,6 +924,14 @@ mod tests {
                 device: false,
                 mapped: Some(PhysAddr::new(0x8a018)),
             },
+            Cap::Interrupts {
+                first: 5,
+                count: 171,
+            },
+            Cap::Ports {
+                first: 0,
+                count: 65_536,
+            },
         ];
         for cap in caps {
             assert_eq!(Cap::decode(cap.encode()), cap);
@@ -869,6 +985,49 @@ mod tests {
         };
         let mapped = page(Rights::ALL, Some(PhysAddr::new(0x8a018)));
         assert_eq!(mapped.copy_with_at_most(SOME), page(SOME, None));
+    }
+
+    #[test]
+    fn a_range_is_no_object() {
+        let (first, count) = (0x4000, 4);
+        let ranges = [
+            Cap::Interrupts { first, count },
+            Cap::Ports { first, count },
+        ];
+        for range in ranges {
+            assert_eq!((range.object(), range.mapped()), (None, None));
+            assert!(ranges.iter().all(|other| !range.same_object(*other)));
+            assert_eq!(range.copy_with_at_most(Rights::NONE), range);
+            assert_eq!(range.with_badge(1), Err(Error::InvalidBadge));
+        }
+    }
+
+    #[test]
+    fn a_range_can_only_become_narrower() {
+        let ports = Cap::Ports {
+            first: 0x40,
+            count: 4,
+        };
+        let narrow = |first, count| ports.narrow(Range { first, count });
+        for (first, count) in [(0x40, 4), (0x40, 1), (0x43, 1), (0x41, 2)] {
+            assert_eq!(narrow(first, count), Ok(Cap::Ports { first, count }));
+        }
+        for (first, count) in [
+            (0x3f, 1),
+            (0x3f, 9),
+            (0x40, 5),
+            (0x43, 2),
+            (0x44, 1),
+            (0x41, u64::MAX),
+            (u64::MAX, 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(narrow(first, count), Err(Error::OutOfRange));
+        }
+        let part = Range { first: 0, count: 1 };
+        assert_eq!(Cap::Empty.narrow(part), Err(Error::EmptySlot));
+        let reply = Cap::Reply { object: OBJECT };
+        assert_eq!(reply.narrow(part), Err(Error::WrongKind));
     }
 
     #[test]
@@ -980,6 +1139,14 @@ mod proofs {
                 mapped: any_mapping(),
             },
             10 => Cap::AddressSpace { object },
+            11 => Cap::Interrupts {
+                first: kani::any(),
+                count: kani::any(),
+            },
+            12 => Cap::Ports {
+                first: kani::any(),
+                count: kani::any(),
+            },
             _ => Cap::Empty,
         }
     }
@@ -1034,8 +1201,28 @@ mod proofs {
         assert!(!has.extra || (had.extra && chosen.extra));
         assert!(old_badge == 0 || new_badge == old_badge);
         assert!(source.object() == copy.object());
+        assert!(source.range() == copy.range());
         assert!(core::mem::discriminant(&source) == core::mem::discriminant(&copy));
         assert!(is_device(source) == is_device(copy));
         assert!(!matches!(copy, Cap::Page { .. }) || copy.mapped().is_none());
+    }
+
+    /// Whatever numbers a program asks for, `narrow` keeps the kind, and every
+    /// number of the new range is in the old one (rule 10).
+    #[kani::proof]
+    fn narrowing_never_leaves_the_range() {
+        let source = any_cap();
+        let part = Range {
+            first: kani::any(),
+            count: kani::any(),
+        };
+        let Ok(narrowed) = source.narrow(part) else {
+            return;
+        };
+        assert!(core::mem::discriminant(&source) == core::mem::discriminant(&narrowed));
+        assert!(narrowed.range() == Some(part));
+        let (old, number): (Option<Range>, u64) = (source.range(), kani::any());
+        let holds = |range: Range| number >= range.first && number - range.first < range.count;
+        assert!(!holds(part) || old.is_some_and(holds));
     }
 }

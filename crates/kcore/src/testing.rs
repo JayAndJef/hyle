@@ -6,6 +6,7 @@ use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{ObjectType, Rights};
+use crate::device::{Interrupt, Source};
 use crate::machine::{Machine, REGISTERS, RegisterFormat, TableFormat};
 use crate::mem::Window;
 use crate::mem::testing::with_window;
@@ -25,6 +26,7 @@ pub(crate) const MACHINE: Machine = Machine {
             // Bit 9 is free for the kernel. It keeps this one apart from `table`.
             (1 << 9) | 0b111,
         ],
+        device: 0b1_1000,
         set_by_processor: 0b110_0000,
         kernel: [
             (256, 0x7000_0003),
@@ -60,6 +62,8 @@ pub(crate) const MACHINE: Machine = Machine {
         call_length: 2,
     },
     turn: 1000,
+    message_address: 0xfee0_3000,
+    first_vector: 64,
 };
 
 /// Where the window of [`with_program`] starts: a multiple of 512 KiB.
@@ -124,9 +128,27 @@ fn build_boot_tables(mem: &mut Window) {
         mem.write_entry(PhysAddr::new(table), value);
     }
     for (index, page) in (1..).zip(BOOT_PAGES) {
-        let value = format.page_entry(PhysAddr::new(page), Rights::ALL);
+        let value = format.page_entry(PhysAddr::new(page), Rights::ALL, false);
         mem.write_entry(PhysAddr::new(one + 8 * index), value);
     }
+}
+
+/// Where [`Program::add_devices`] puts the kernel's table for connections.
+pub(crate) const CONNECTIONS: u64 = START + 0xc000;
+
+/// The slots with the ranges that [`Program::add_devices`] makes.
+pub(crate) const INTERRUPTS: u64 = 60;
+pub(crate) const PORTS: u64 = 61;
+
+/// A computer with 24 lines, as QEMU has them: number 0 arrives on line 2, so there
+/// is no number 2.
+pub(crate) fn sources() -> [Source; Interrupt::COUNT] {
+    let mut sources = [Source::Missing; Interrupt::COUNT];
+    sources[..16].fill(Source::Changes);
+    sources[2] = Source::Missing;
+    sources[16..24].fill(Source::StaysActive);
+    sources[128..].fill(Source::Message);
+    sources
 }
 
 /// Runs `test` with a first program that is the current Thread. Boot mapped two
@@ -185,6 +207,15 @@ impl Program {
             // As the kernel does between two runs.
             let _ = self.core.take_flush();
         }
+    }
+
+    /// Makes the kernel's table for connections, and puts the capabilities for all
+    /// interrupts and ports into the slots [`INTERRUPTS`] and [`PORTS`].
+    pub(crate) fn add_devices(&mut self) {
+        let table = PhysAddr::new(CONNECTIONS);
+        self.core.boot_interrupts(table, sources());
+        let (interrupts, ports) = (self.slot(INTERRUPTS), self.slot(PORTS));
+        self.core.boot_ranges(interrupts, ports);
     }
 
     /// Makes three PageTables in the slots from `first` on, and maps them on the

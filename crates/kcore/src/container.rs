@@ -187,12 +187,16 @@ fn names_object_of(mem: &Window, slot: Option<SlotAddr>, cap: Cap) -> bool {
 }
 
 /// Finishes an object that holds nothing more, after its last capability is gone,
-/// and marks its RAM as dead. The Thread of a Reply learns of it first. Returns `true` if it was a PageTable or AddressSpace. The RAM
-/// of an Untyped can still hold live objects, and device memory is never touched,
-/// so those stay as they are.
+/// and marks its RAM as dead. The Thread of a Reply learns of it first.
+/// Returns `true` if it was a PageTable or AddressSpace. The RAM of an Untyped can
+/// still hold live objects, and device memory is never touched, so those stay as
+/// they are. A range of interrupts or ports is no object, so nothing ends with it.
 fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
     match cap {
-        Cap::Untyped { .. } | Cap::Page { device: true, .. } => false,
+        Cap::Untyped { .. }
+        | Cap::Page { device: true, .. }
+        | Cap::Interrupts { .. }
+        | Cap::Ports { .. } => false,
         Cap::PageTable { object, .. } => {
             empty_table(mem, watched, object, ENTRIES);
             retire_table(mem, object);
@@ -205,7 +209,15 @@ fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
             retire_table(mem, object);
             true
         }
-        _ => {
+        Cap::Empty
+        | Cap::Root
+        | Cap::Dying { .. }
+        | Cap::CapTable { .. }
+        | Cap::Thread { .. }
+        | Cap::Endpoint { .. }
+        | Cap::Notification { .. }
+        | Cap::Reply { .. }
+        | Cap::Page { .. } => {
             if let Cap::Reply { object } = cap {
                 message::forget_reply(mem, &mut watched.threads, object);
             }

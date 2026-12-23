@@ -1,6 +1,6 @@
 //! The operations on objects and capabilities, as `docs/spec/syscalls.md`
 //! specifies them, and what the kernel asks the core on every entry. Those that
-//! pass messages and signals are in `message`.
+//! pass messages and signals are in `message`, and those for devices in `device`.
 
 use core::num::NonZeroU32;
 
@@ -9,6 +9,7 @@ use abi::{Error, SlotName};
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Rights};
 use crate::container::{self, Watched};
+use crate::device::Devices;
 use crate::machine::{Machine, REGISTERS};
 use crate::mem::Window;
 use crate::paging::{self, ENTRIES};
@@ -173,6 +174,8 @@ pub struct Core {
     watched: Watched,
     /// What the processor wants its tables and registers to look like.
     machine: Machine,
+    /// The sources of interrupts, and which of them are connected.
+    devices: Devices,
 }
 
 impl Core {
@@ -198,6 +201,7 @@ impl Core {
             root,
             watched: Watched::new(machine.turn, machine.registers.number),
             machine,
+            devices: Devices::NONE,
         }
     }
 
@@ -225,13 +229,14 @@ impl Core {
     /// Puts an Untyped whose RAM has unknown contents into the empty slot
     /// `target`. The first retype clears the RAM.
     ///
-    /// It must not overlap any other object. Device memory can be anywhere, since
-    /// the kernel never touches it.
+    /// It must not overlap any other object. Device memory lies outside the window,
+    /// since the kernel never touches it.
     ///
     /// # Panics
     /// If `target` is not empty, if the Untyped is smaller than 64 bytes, not at
     /// a multiple of its size or reaches past the last 64-bit address, if it is
-    /// ordinary RAM outside the window, or if it covers the root.
+    /// ordinary RAM outside the window, if it covers the root, or if it is device
+    /// memory that shares a byte with the window (rule 24).
     pub fn boot_untyped(
         &mut self,
         target: SlotAddr,
@@ -254,6 +259,10 @@ impl Core {
             "the RAM at {start:?} is not inside the window"
         );
         self.assert_apart_from_root(start, size);
+        assert!(
+            !device || self.mem.is_apart_from(start, size.bytes()),
+            "the device memory at {start:?} overlaps the window"
+        );
         let cap = Cap::Untyped {
             start,
             size,
@@ -446,6 +455,16 @@ impl Core {
         &self.machine
     }
 
+    /// Returns what the core knows about the sources of interrupts.
+    pub(crate) const fn devices(&self) -> &Devices {
+        &self.devices
+    }
+
+    /// Returns the same, to change it.
+    pub(crate) const fn devices_mut(&mut self) -> &mut Devices {
+        &mut self.devices
+    }
+
     /// Returns which Threads run and are Ready.
     pub(crate) const fn threads(&self) -> &Scheduler {
         &self.watched.threads
@@ -593,7 +612,15 @@ impl Core {
             Cap::Untyped { .. } | Cap::PageTable { .. } | Cap::Root | Cap::Dying { .. } => {
                 Err(Error::CannotCopy)
             }
-            cap => Ok(cap),
+            cap @ (Cap::CapTable { .. }
+            | Cap::Thread { .. }
+            | Cap::Endpoint { .. }
+            | Cap::Notification { .. }
+            | Cap::Reply { .. }
+            | Cap::AddressSpace { .. }
+            | Cap::Page { .. }
+            | Cap::Interrupts { .. }
+            | Cap::Ports { .. }) => Ok(cap),
         }
     }
 
@@ -691,9 +718,8 @@ impl Core {
     ///
     /// # Errors
     /// In this order: `InvalidAddress`, `InvalidAccess` without Read, `EmptySlot`
-    /// or `WrongKind` for `page` and then for `space`, `DeviceMemory`,
-    /// `InvalidAccess` for a right that the capability lacks, `AlreadyMapped`,
-    /// `NoPageTable`, `AddressInUse`.
+    /// or `WrongKind` for `page` and then for `space`, `InvalidAccess` for a right
+    /// that the capability lacks, `AlreadyMapped`, `NoPageTable`, `AddressInUse`.
     pub fn map_page(
         &mut self,
         page: SlotAddr,
@@ -716,9 +742,6 @@ impl Core {
             _ => return Err(Error::WrongKind),
         };
         let top = self.address_space(space)?;
-        if device {
-            return Err(Error::DeviceMemory);
-        }
         if !rights.include(access) {
             return Err(Error::InvalidAccess);
         }
@@ -726,7 +749,7 @@ impl Core {
             return Err(Error::AlreadyMapped);
         }
         let entry = paging::place_for_page(&self.mem, top, address)?;
-        let value = self.machine.tables.page_entry(object, access);
+        let value = self.machine.tables.page_entry(object, access, device);
         paging::connect(&mut self.mem, page, entry, value);
         Ok(())
     }
@@ -1018,12 +1041,17 @@ impl Core {
     }
 
     /// Stores a capability made at boot in the empty slot `target`. It becomes a
-    /// child of the root, in the order of the objects' addresses (rule 11).
+    /// child of the root, in the order of the objects' addresses and before all
+    /// ranges of interrupts or ports (rule 11).
     fn insert_at_boot(&mut self, target: SlotAddr, object: PhysAddr, cap: Cap) {
         let mut after = None;
         let mut next = self.first_child(self.root);
         while let Some(child) = next {
-            let start = match self.cap(child).object() {
+            let held = self.cap(child);
+            if held.range().is_some() {
+                break;
+            }
+            let start = match held.object() {
                 Some((start, _)) => start,
                 // The header of a dying object is where the object starts.
                 None => child.address(),
@@ -1195,7 +1223,7 @@ mod tests {
     use super::*;
     use crate::invariants::check_all;
     use crate::mem::testing::{with_blocks, with_window};
-    use crate::testing::{MACHINE, Program, steps, with_program};
+    use crate::testing::{INTERRUPTS, MACHINE, PORTS, Program, steps, with_program};
 
     /// Where the window starts in most tests: a multiple of 64 KiB.
     const START: u64 = 0x40_0000;
@@ -1984,7 +2012,7 @@ mod tests {
                 (space, empty, 0x5000, Rights::ALL, Error::WrongKind),
                 (device, empty, 0x5000, Rights::ALL, Error::EmptySlot),
                 (device, page, 0x5000, Rights::ALL, Error::WrongKind),
-                (device, space, 0x5000, Rights::ALL, Error::DeviceMemory),
+                (device, space, 1 << 30, Rights::ALL, Error::NoPageTable),
                 (page, space, 1 << 30, Rights::ALL, Error::NoPageTable),
                 (page, space, 0x1000, Rights::ALL, Error::AddressInUse),
             ] {
@@ -1993,6 +2021,85 @@ mod tests {
             }
             program.check_rules();
         });
+    }
+
+    #[test]
+    fn device_memory_is_mapped_in_its_own_way() {
+        with_program(|mut program| {
+            let untyped = program.slot(11);
+            program
+                .core
+                .boot_untyped(untyped, PhysAddr::new(1 << 40), bits(20), true);
+            let two = Count::new(2).unwrap();
+            let target = program.core.slots(program.table, 12, two).unwrap();
+            let run = program
+                .core
+                .retype(untyped, ObjectType::Page, target, &mut steps(1));
+            assert_eq!(run, Ok(Progress::Done));
+            let [space, first, second] = [3, 12, 13].map(|index| program.slot(index));
+            let read_only = Rights {
+                read: true,
+                ..Rights::NONE
+            };
+            for (page, address, access) in
+                [(first, 0x5000, Rights::ALL), (second, 0x6000, read_only)]
+            {
+                program.core.map_page(page, space, address, access).unwrap();
+                let (object, _) = program.core.cap(page).object().unwrap();
+                let entry = program.core.cap(page).mapped().unwrap();
+                let expected = MACHINE.tables.page_entry(object, access, true);
+                assert_eq!(program.core.mem().read_entry(entry), expected);
+                program.check_rules();
+            }
+            // The kernel cannot read it, and never touches it when it ends.
+            let read = program.core.read_page(first, 0, &mut [0]);
+            assert_eq!(read, Err(Error::DeviceMemory));
+            assert_eq!(
+                program.core.revoke(untyped, &mut steps(9)),
+                Ok(Progress::Done)
+            );
+            assert!(program.core.take_flush());
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn boot_puts_objects_before_the_ranges() {
+        with_program(|mut program| {
+            program.add_devices();
+            let device = program.slot(30);
+            let start = PhysAddr::new(1 << 40);
+            program.core.boot_untyped(device, start, bits(20), true);
+            program.check_rules();
+            let ranges = [INTERRUPTS, PORTS].map(|index| program.slot(index));
+            assert_eq!(program.core.next_sibling(device), Some(ranges[0]));
+            assert_eq!(program.core.next_sibling(ranges[0]), Some(ranges[1]));
+            assert_eq!(program.core.next_sibling(ranges[1]), None);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps the window")]
+    fn boot_refuses_device_memory_that_the_kernel_can_reach() {
+        boot_one(START, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps the window")]
+    fn boot_refuses_device_memory_around_a_block_of_the_window() {
+        with_blocks(&[(START, 8), (0x80_1000, 1)], |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
+            let table = core.boot_table(PhysAddr::new(RAM), bits(12));
+            let target = core.slot(table, 2).unwrap();
+            // The second block lies in the middle of it.
+            core.boot_untyped(target, PhysAddr::new(0x80_0000), bits(20), true);
+        });
+    }
+
+    #[test]
+    fn boot_accepts_device_memory_next_to_the_window() {
+        boot_one(START - 0x1000, true);
+        boot_one(START + 0x8000, true);
     }
 
     #[test]

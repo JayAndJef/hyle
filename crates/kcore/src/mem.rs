@@ -121,12 +121,8 @@ impl Window {
     /// As for [`Window::new`].
     #[must_use]
     pub unsafe fn add(&mut self, base: *mut u8, start: PhysAddr, len: u64) -> bool {
-        let mut index = 0;
-        while let Some(block) = self.block(index) {
-            if block.overlaps(start, len) {
-                return false;
-            }
-            index = index.saturating_add(1);
+        if !self.is_apart_from(start, len) {
+            return false;
         }
         match self.others.get_mut(self.other_count) {
             Some(place) => {
@@ -172,6 +168,18 @@ impl Window {
     /// Reports whether `len` bytes from `start` on are all inside one block.
     pub(crate) fn contains(&self, start: PhysAddr, len: u64) -> bool {
         self.find(start, len).is_some()
+    }
+
+    /// Reports whether none of `len` bytes from `start` on is inside a block.
+    pub(crate) fn is_apart_from(&self, start: PhysAddr, len: u64) -> bool {
+        let mut index = 0;
+        while let Some(block) = self.block(index) {
+            if block.overlaps(start, len) {
+                return false;
+            }
+            index = index.saturating_add(1);
+        }
+        true
     }
 
     /// Returns where `len` bytes from `start` on can be reached. Stops the kernel

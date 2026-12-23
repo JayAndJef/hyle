@@ -22,6 +22,7 @@ mod bytes;
 pub mod calls;
 pub mod cap;
 mod container;
+pub mod device;
 pub mod elf;
 pub mod invariants;
 pub mod machine;

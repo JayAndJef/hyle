@@ -7,6 +7,7 @@
 
 use crate::addr::PhysAddr;
 use crate::cap::Rights;
+use crate::device::INTERRUPTS;
 
 /// How many words of registers a Thread holds.
 pub const REGISTERS: usize = 24;
@@ -30,6 +31,11 @@ pub struct Machine {
     pub registers: RegisterFormat,
     /// The length of a turn, in units of the timer.
     pub turn: u64,
+    /// The address to which a device writes to send an interrupt as a message.
+    pub message_address: u64,
+    /// The value that it would write for interrupt 0. That of interrupt `n` is `n`
+    /// more.
+    pub first_vector: u64,
 }
 
 /// The bits of page table entries besides the address, which uses bits 12 to 51.
@@ -40,6 +46,9 @@ pub struct TableFormat {
     /// For an entry that maps a Page: readable, plus 1 for writable, plus 2 for
     /// executable.
     pub pages: [u64; 4],
+    /// Added to an entry that maps a Page of device memory, so that every access
+    /// reaches the device.
+    pub device: u64,
     /// Bits that the processor sets by itself.
     pub set_by_processor: u64,
     /// The entries for the kernel that every AddressSpace gets: position, from
@@ -83,8 +92,8 @@ impl Machine {
     /// Stops the kernel if a number cannot be right.
     ///
     /// # Panics
-    /// If a position is out of range, if a format uses bits of the address, or if
-    /// a turn has no length.
+    /// If a position is out of range, if a format uses bits of the address, if a
+    /// turn has no length, or if the value for an interrupt does not fit in 64 bits.
     pub(crate) fn assert_valid(&self) {
         let registers = &self.registers;
         for position in [
@@ -114,9 +123,14 @@ impl Machine {
             );
         }
         let [read, write, execute, both] = tables.pages;
-        let bits = tables.table | tables.set_by_processor | read | write | execute | both;
+        let pages = read | write | execute | both | tables.device;
+        let bits = tables.table | tables.set_by_processor | pages;
         assert!(bits & ADDRESS == 0, "{bits:#x} overlaps the address");
         assert!(self.turn > 0, "a turn needs a length");
+        assert!(
+            self.first_vector.checked_add(INTERRUPTS).is_some(),
+            "the values for interrupts are too large"
+        );
     }
 }
 
@@ -127,8 +141,9 @@ impl TableFormat {
     }
 
     /// Returns the entry that maps the Page at `page` with this access. Reading
-    /// is always allowed, because the processor has no Pages without it.
-    pub(crate) const fn page_entry(&self, page: PhysAddr, access: Rights) -> u64 {
+    /// is always allowed, because the processor has no Pages without it. `device`
+    /// says whether this is device memory.
+    pub(crate) const fn page_entry(&self, page: PhysAddr, access: Rights, device: bool) -> u64 {
         let [read, write, execute, both] = self.pages;
         let bits = match (access.write, access.extra) {
             (false, false) => read,
@@ -136,7 +151,8 @@ impl TableFormat {
             (false, true) => execute,
             (true, true) => both,
         };
-        page.raw() | bits
+        let caching = if device { self.device } else { 0 };
+        page.raw() | bits | caching
     }
 
     /// Reports whether two entries are equal, apart from the bits that the
@@ -236,7 +252,7 @@ mod tests {
             let read = true;
             MACHINE
                 .tables
-                .page_entry(page, Rights { read, write, extra })
+                .page_entry(page, Rights { read, write, extra }, false)
         };
         let [read, write, execute, both] = MACHINE.tables.pages;
         assert_eq!(entry(false, false), 0x5000 | read);
@@ -244,5 +260,19 @@ mod tests {
         assert_eq!(entry(false, true), 0x5000 | execute);
         assert_eq!(entry(true, true), 0x5000 | both);
         assert_eq!(target(entry(true, false)), page);
+        let device = MACHINE.tables.page_entry(page, Rights::ALL, true);
+        assert_eq!(device, 0x5000 | both | MACHINE.tables.device);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps the address")]
+    fn a_format_for_devices_that_changes_the_address_is_refused() {
+        check(|machine| machine.tables.device = 1 << 51);
+    }
+
+    #[test]
+    #[should_panic(expected = "too large")]
+    fn values_for_interrupts_that_do_not_fit_are_refused() {
+        check(|machine| machine.first_vector = u64::MAX - 100);
     }
 }

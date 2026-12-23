@@ -38,6 +38,10 @@ impl SizeBits {
     /// as many that say which slot each entry belongs to.
     pub const TABLE: Self = Self(13);
 
+    /// The size of the kernel's CapTable for the connections of interrupts: 256
+    /// times 64 bytes.
+    pub const CONNECTIONS: Self = Self(14);
+
     /// The size of one entry of a PageTable: 8 bytes.
     pub(crate) const ENTRY: Self = Self(3);
 
