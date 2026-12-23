@@ -7,7 +7,7 @@ This guide covers the pages in `docs/`, doc comments, `SAFETY` comments and mile
 ## Words
 
 - Write plain, short sentences in the active voice. Say who does what: "the kernel clears the page", not "the page is cleared".
-- Use one name per thing, everywhere: Page, PageTable, CapTable, Thread, slot, capability. The glossary defines each one and gives seL4's name for it once.
+- Use one name per thing, everywhere: Page, PageTable, CapTable, Thread, slot, capability. The [glossary](spec/glossary.md) defines each one and gives seL4's name for it once.
 - Explain or link a term where a page first uses it. Expand abbreviations the first time.
 - Leave out filler such as `simply`, `just`, `robust` and `seamless`. Do not call something "fast" or "safe" unless the text says why.
 - Prefer a number or a named thing to a general word: "at most 256 objects", not "a limited number".
@@ -31,9 +31,9 @@ This guide covers the pages in `docs/`, doc comments, `SAFETY` comments and mile
 | `# Safety` | What the caller must ensure before calling an `unsafe` function |
 | `# Errors` | Each error and when it happens |
 | `# Panics` | When it panics, which should be very rare |
-| `# Examples` | A short example, which runs as a test. Every public `kcore` operation has one |
+| `# Examples` | A short example, which runs as a test. Give one wherever a reader could misunderstand the signature |
 
-- Name the numbered invariants an operation relies on or keeps.
+- Name the numbered [invariants](spec/invariants.md) an operation relies on or keeps.
 - A `SAFETY` comment gives the actual reason this use is sound. It does not restate the rule.
 - Comments explain why. They do not narrate what the code already says, or describe earlier versions of it.
 - Comments are full sentences with a capital letter and a period.
@@ -53,8 +53,8 @@ A proof tool believes whatever it is told to assume, and a skipped test always p
 - An assumption in a proof has a `// TRUST:` comment directly above it, saying why it holds.
 - `#[expect]` and `#[ignore]` carry a `reason`. `#[allow]` is not permitted.
 
-`cargo xtask trust` lists them all.
+`cargo xtask trust` lists them. It searches for the names that proof tools and Rust use for such things, so a new tool or a new version may need a new name added in `xtask/src/trust.rs`.
 
 ## What is checked
 
-`cargo xtask check` rejects a short list of filler words, broken links, missing docs, missing headings and assumptions without a reason. A reviewer checks the rest: they read each changed page as the reader described above, and list anything they had to guess.
+`cargo xtask check` rejects a short list of filler words, broken links, pages missing from the site, and assumptions without a reason. It also rejects missing docs and headings in `kcore`, `abi` and `kernel`, but not on private functions of `xtask`. A reviewer checks the rest: they read each changed page as the reader described above, and list anything they had to guess.

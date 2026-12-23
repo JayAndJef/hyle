@@ -58,7 +58,7 @@ impl SizeBits {
 
 /// The address of a byte of RAM or device memory, as the hardware numbers it.
 ///
-/// Programs never see these. They name objects by slot number instead.
+/// Programs name objects by slot number, so system calls do not use these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PhysAddr(u64);
 
@@ -144,9 +144,7 @@ mod proofs {
     #[kani::proof]
     fn align_up_is_the_next_multiple() {
         let addr = PhysAddr::new(kani::any());
-        // TRUST: `SizeBits::new` refuses every other value.
-        let bits: u8 = kani::any_where(|bits| *bits <= SizeBits::MAX.bits());
-        let Some(size) = SizeBits::new(bits) else {
+        let Some(size) = SizeBits::new(kani::any()) else {
             return;
         };
         match addr.align_up(size) {

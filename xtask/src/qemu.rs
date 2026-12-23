@@ -29,8 +29,22 @@ pub enum Firmware {
 /// How long one boot may take before it counts as a hang.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
+/// What the kernel prints when it starts. An exit code alone could come from
+/// something else.
+const GREETING: &str = "locOS: booted";
+
 /// QEMU's exit code when the kernel reports success.
 const PASSED: i32 = 33;
+
+/// Boots once through BIOS and once through UEFI.
+///
+/// # Errors
+/// Fails if either boot does not report success.
+pub fn boot_both_ways() -> Result<String> {
+    boot(1, Firmware::Bios)?;
+    boot(1, Firmware::Uefi)?;
+    Ok("BIOS and UEFI".to_owned())
+}
 
 /// Builds the image and boots it `times` times, one after another.
 ///
@@ -38,6 +52,9 @@ const PASSED: i32 = 33;
 /// Fails on the first boot that does not report success, or if another VM of
 /// ours is running.
 pub fn boot(times: u32, firmware: Firmware) -> Result<String> {
+    if times == 0 {
+        return Err("asked for 0 boots, which would prove nothing".to_owned());
+    }
     // Several VMs at once have been linked to a crash of the development laptop.
     let lock = work_dir()?.join("qemu.lock");
     let lock = File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
@@ -103,11 +120,11 @@ fn boot_once(iso: &Path, firmware: Firmware) -> Result {
             }
         }
     };
-    if status.code() == Some(PASSED) {
-        return Ok(());
-    }
     let text = fs::read(&serial).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
+    if status.code() == Some(PASSED) && text.contains(GREETING) {
+        return Ok(());
+    }
     let clue = text.lines().rfind(|line| line.contains("ERROR"));
     Err(format!(
         "{}, QEMU {status} (serial log: {})",
@@ -188,9 +205,9 @@ fn build_iso() -> Result<PathBuf> {
     Ok(iso)
 }
 
-/// Downloads Limine into `vendor/limine` unless it is already there.
+/// Downloads Limine into `vendor/`, in a folder named after the version, unless it is already there.
 fn fetch_limine() -> Result<PathBuf> {
-    let dir = root().join("vendor/limine");
+    let dir = root().join(format!("vendor/limine-{LIMINE_COMMIT}"));
     if !dir.join("limine-bios.sys").exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let steps: [&[&str]; 3] = [
@@ -205,9 +222,9 @@ fn fetch_limine() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Downloads the UEFI firmware into `vendor/ovmf` unless it is already there.
+/// Downloads the UEFI firmware into `vendor/`, in a folder named after its checksum, unless it is already there.
 fn fetch_ovmf() -> Result<PathBuf> {
-    let dir = root().join("vendor/ovmf");
+    let dir = root().join(format!("vendor/ovmf-{OVMF_SHA256}"));
     if !dir.join("x64/code.fd").exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let archive = work_dir()?.join("ovmf.tar.xz");

@@ -5,6 +5,7 @@
 //! and boot tooling works. Real booting is milestone M2.
 #![no_std]
 #![no_main]
+#![deny(clippy::missing_docs_in_private_items)]
 
 mod arch;
 

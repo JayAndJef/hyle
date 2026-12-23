@@ -1,7 +1,8 @@
 //! Checks the parts of `docs/style.md` that a program can check.
 
 use crate::Result;
-use crate::sources;
+use crate::lexer::split;
+use crate::sources::{self, Source};
 
 /// Words that add nothing, or claim something without evidence.
 const FILLER: [&str; 12] = [
@@ -28,36 +29,46 @@ pub fn check() -> Result<String> {
     let mut problems = Vec::new();
     let pages = sources::markdown()?;
     let code = sources::rust()?;
-    for (source, comments_only) in pages
-        .iter()
-        .map(|s| (s, false))
-        .chain(code.iter().map(|s| (s, true)))
-    {
-        let mut in_block = false;
-        for (index, line) in source.text.lines().enumerate() {
-            if !comments_only && line.trim_start().starts_with("```") {
-                in_block = !in_block;
-            }
-            let text = match (comments_only, line.trim_start().strip_prefix("//")) {
-                (true, Some(comment)) => comment,
-                (true, None) => continue,
-                (false, _) if in_block => continue,
-                (false, _) => line,
-            };
-            if let Some(word) = filler_in(text) {
-                problems.push(format!(
-                    "{}:{}: filler word `{word}`",
-                    source.path.display(),
-                    index + 1
-                ));
-            }
-        }
+    for page in &pages {
+        problems.extend(problems_in(page, &without_code_blocks(&page.text)));
+    }
+    for file in &code {
+        let comments: String = split(&file.text).comments.into_iter().collect();
+        problems.extend(problems_in(file, &comments));
     }
     if problems.is_empty() {
         Ok(format!("{} files", pages.len() + code.len()))
     } else {
         Err(problems.join("\n  "))
     }
+}
+
+/// Describes each line of `text`, taken from `source`, that has a filler word.
+fn problems_in(source: &Source, text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let word = filler_in(line)?;
+            let path = source.path.display();
+            Some(format!("{path}:{}: filler word `{word}`", index + 1))
+        })
+        .collect()
+}
+
+/// Empties the lines of a page that are inside a fenced code block.
+fn without_code_blocks(page: &str) -> String {
+    let mut inside = false;
+    page.lines()
+        .map(|line| {
+            let fence = line.trim_start().starts_with("```");
+            inside ^= fence;
+            if inside || fence {
+                "\n".to_owned()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect()
 }
 
 /// Returns the first filler word in `line` outside backticks and quotes.

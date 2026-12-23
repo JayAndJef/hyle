@@ -1,9 +1,10 @@
 //! Builds the documentation site: the pages in `docs/` plus the API reference.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::Result;
+use crate::gates::JOBS;
 use crate::run::{command, logged, root};
 use crate::sources;
 
@@ -13,13 +14,15 @@ use crate::sources;
 /// Fails if a link is broken, a public item lacks documentation, or a tool
 /// reports a problem.
 pub fn build() -> Result<String> {
-    check_links()?;
+    check_all_pages_listed()?;
     logged("docs-book", &mut command("mdbook", &["build", "docs"]))?;
     let flags = ["--no-deps", "--document-private-items"];
     let mut host = command("cargo", &["doc", "--workspace", "--exclude", "kernel"]);
     logged(
         "docs-api",
-        host.args(flags).env("RUSTDOCFLAGS", "-D warnings"),
+        host.args(flags)
+            .env("RUSTDOCFLAGS", "-D warnings")
+            .env("CARGO_BUILD_JOBS", JOBS),
     )?;
     let mut kernel = command(
         "cargo",
@@ -27,7 +30,10 @@ pub fn build() -> Result<String> {
     );
     logged(
         "docs-kernel",
-        kernel.args(flags).env("RUSTDOCFLAGS", "-D warnings"),
+        kernel
+            .args(flags)
+            .env("RUSTDOCFLAGS", "-D warnings")
+            .env("CARGO_BUILD_JOBS", JOBS),
     )?;
     let target = root().join("target");
     copy_dir(&target.join("doc"), &target.join("site/api"))?;
@@ -35,42 +41,65 @@ pub fn build() -> Result<String> {
         &target.join("x86_64-unknown-none/doc"),
         &target.join("site/api-kernel"),
     )?;
-    Ok(format!("open {}", target.join("site/index.html").display()))
+    let site = target.join("site");
+    check_links(&site)?;
+    Ok(format!("open {}", site.join("index.html").display()))
 }
 
-/// Checks that every relative link in the pages names a file that exists. Links
-/// into the generated API reference are checked by crate name.
-///
-/// # Errors
-/// Lists each broken link with its file and line.
-fn check_links() -> Result {
+/// Checks that `SUMMARY.md` lists every page. mdBook leaves out the others.
+fn check_all_pages_listed() -> Result {
+    let summary = root().join("docs/SUMMARY.md");
+    let summary = fs::read_to_string(&summary)
+        .map_err(|e| format!("cannot read {}: {e}", summary.display()))?;
+    let missing: Vec<String> = sources::markdown()?
+        .iter()
+        .filter_map(|page| page.path.strip_prefix("docs").ok())
+        .map(|page| page.display().to_string())
+        .filter(|page| page != "SUMMARY.md" && !summary.contains(&format!("({page})")))
+        .map(|page| format!("docs/{page}: not listed in docs/SUMMARY.md"))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing.join("\n  "))
+    }
+}
+
+/// Checks every link in the built pages, including the part after `#`. Links to
+/// other websites are not checked.
+fn check_links(site: &Path) -> Result {
+    let mut pages = Vec::new();
+    html_files(site, &mut pages)?;
     let mut broken = Vec::new();
-    for page in sources::markdown()? {
-        let folder = page.path.parent().unwrap_or(Path::new(""));
-        for (index, line) in page.text.lines().enumerate() {
-            for link in line.split("](").skip(1).filter_map(|s| s.split(')').next()) {
-                let file = link.split('#').next().unwrap_or_default();
-                if file.is_empty() || file.contains("://") {
-                    continue;
-                }
-                let from_top = file.trim_start_matches("../");
-                let generated = from_top
-                    .strip_prefix("api/")
-                    .or_else(|| from_top.strip_prefix("api-kernel/"))
-                    .and_then(|rest| rest.split('/').next());
-                let exists = match generated {
-                    Some(krate) => {
-                        root().join("crates").join(krate).is_dir() || root().join(krate).is_dir()
-                    }
-                    None => root().join(folder).join(file).exists(),
-                };
-                if !exists {
-                    broken.push(format!(
-                        "{}:{}: broken link `{link}`",
-                        page.path.display(),
-                        index + 1
-                    ));
-                }
+    for page in pages {
+        let name = page.strip_prefix(site).unwrap_or(&page).to_path_buf();
+        // rustdoc checks the links of its own pages. The other two repeat or
+        // move the contents of the real pages.
+        if name.starts_with("api") || name.starts_with("api-kernel") {
+            continue;
+        }
+        if name == Path::new("print.html") || name == Path::new("404.html") {
+            continue;
+        }
+        let text = read(&page)?;
+        for link in text
+            .split("href=\"")
+            .skip(1)
+            .filter_map(|s| s.split('"').next())
+        {
+            if link.contains("://") || link.starts_with("mailto:") {
+                continue;
+            }
+            let (file, anchor) = link.split_once('#').unwrap_or((link, ""));
+            let target = if file.is_empty() {
+                page.clone()
+            } else {
+                page.parent().unwrap_or(site).join(file)
+            };
+            let good = target.is_file()
+                && (anchor.is_empty() || read(&target)?.contains(&format!("id=\"{anchor}\"")));
+            if !good {
+                broken.push(format!("{}: broken link `{link}`", name.display()));
             }
         }
     }
@@ -79,6 +108,26 @@ fn check_links() -> Result {
     } else {
         Err(broken.join("\n  "))
     }
+}
+
+/// Reads a file that may contain any bytes.
+fn read(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Collects the HTML files under `folder`.
+fn html_files(folder: &Path, found: &mut Vec<PathBuf>) -> Result {
+    let fail = |e: std::io::Error| format!("cannot read {}: {e}", folder.display());
+    for entry in fs::read_dir(folder).map_err(fail)? {
+        let path = entry.map_err(fail)?.path();
+        if path.is_dir() {
+            html_files(&path, found)?;
+        } else if path.extension().is_some_and(|e| e == "html") {
+            found.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Copies a folder and everything in it.

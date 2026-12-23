@@ -11,7 +11,8 @@
     deny(
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
-        clippy::as_conversions
+        clippy::as_conversions,
+        clippy::missing_docs_in_private_items
     )
 )]
 

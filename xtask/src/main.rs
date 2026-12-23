@@ -6,6 +6,7 @@
 
 mod docs;
 mod gates;
+mod lexer;
 mod prose;
 mod qemu;
 mod run;

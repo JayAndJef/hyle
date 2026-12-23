@@ -29,6 +29,19 @@ pub fn rust() -> Result<Vec<Source>> {
     Ok(found)
 }
 
+/// Reads the workspace's `Cargo.toml` files.
+///
+/// # Errors
+/// Fails if a file or folder cannot be read.
+pub fn manifests() -> Result<Vec<Source>> {
+    let mut found = Vec::new();
+    collect(&root().join("Cargo.toml"), "toml", &mut found)?;
+    for folder in CODE {
+        collect(&root().join(folder), "toml", &mut found)?;
+    }
+    Ok(found)
+}
+
 /// Reads every documentation page, `CLAUDE.md` and `README.md`.
 ///
 /// # Errors

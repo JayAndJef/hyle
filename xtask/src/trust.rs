@@ -2,41 +2,29 @@
 //! tests and silenced warnings.
 //!
 //! A proof with a false assumption still passes, so each one needs a reason that
-//! a reader can judge.
+//! a reader can judge. The scan works on names, so it errs on the side of
+//! listing too much.
 
 use std::process::Command;
 
 use crate::Result;
+use crate::lexer::{line_of, split, words};
 use crate::run::root;
 use crate::sources::{self, Source};
 
-/// Code that makes a proof tool accept something without proving it.
-const ASSUMPTIONS: [&str; 8] = [
-    "assume(",
-    "any_where(",
-    "admit(",
-    "assume_specification",
-    "external_body",
-    "external_fn_specification",
-    "kani::stub",
-    "stub_verified",
-];
+/// Names that make a proof tool accept something without proving it. A longer
+/// name that starts with one of these counts too, such as `external_body`.
+const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "external", "axiom"];
 
-/// Attributes that silence a warning or skip a test.
-const ATTRIBUTES: [&str; 6] = [
-    "#[allow",
-    "#![allow",
-    "#[expect",
-    "#![expect",
-    "#[ignore",
-    "#![ignore",
-];
+/// Attributes that silence a warning, skip a test or drop a proof duty.
+const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 4] = [
+const GUARDED: [&str; 5] = [
     "docs/spec",
     "crates/kcore/src/invariants.rs",
     "crates/kcore/tests",
+    "crates/kcore/proofs",
     "user/ktest",
 ];
 
@@ -45,19 +33,22 @@ const GUARDED: [&str; 4] = [
 struct Entry {
     /// File and line.
     place: String,
-    /// The code that asks for trust.
+    /// The line that asks for trust.
     what: String,
-    /// The written reason, if there is one.
-    reason: Option<String>,
+    /// The written reason, or what is wrong.
+    reason: Result<String>,
 }
 
 /// Prints every entry, then the guarded files changed since the last milestone.
 ///
 /// # Errors
-/// Fails if an entry has no reason.
+/// Fails if an entry is not acceptable or git fails.
 pub fn print_report() -> Result {
     for entry in entries()? {
-        let reason = entry.reason.as_deref().unwrap_or("ERROR no reason given");
+        let reason = match &entry.reason {
+            Ok(reason) => reason.clone(),
+            Err(problem) => format!("ERROR {problem}"),
+        };
         println!("{}: {}\n    {reason}", entry.place, entry.what);
     }
     println!("{}", guarded_changes()?);
@@ -67,112 +58,186 @@ pub fn print_report() -> Result {
 /// Checks that every entry has a reason.
 ///
 /// # Errors
-/// Lists the entries without one.
+/// Lists the entries that are not acceptable.
 pub fn check() -> Result<String> {
     let entries = entries()?;
-    let missing: Vec<String> = entries
+    let problems: Vec<String> = entries
         .iter()
-        .filter(|entry| entry.reason.is_none())
-        .map(|entry| format!("{}: no reason given for `{}`", entry.place, entry.what))
+        .filter_map(|entry| {
+            let problem = entry.reason.as_ref().err()?;
+            Some(format!("{}: {problem}: `{}`", entry.place, entry.what))
+        })
         .collect();
-    if missing.is_empty() {
-        Ok(format!(
-            "assumptions listed: {}, all with a reason",
-            entries.len()
-        ))
+    if problems.is_empty() {
+        Ok(format!("listed: {}, all with a reason", entries.len()))
     } else {
-        Err(missing.join("\n  "))
+        Err(problems.join("\n  "))
     }
 }
 
-/// Collects the entries of all new code.
+/// Collects the entries of all new code and of the lint settings.
 fn entries() -> Result<Vec<Entry>> {
-    Ok(sources::rust()?.iter().flat_map(entries_in).collect())
+    let mut found: Vec<Entry> = sources::rust()?.iter().flat_map(entries_in).collect();
+    found.extend(sources::manifests()?.iter().flat_map(allowed_lints));
+    Ok(found)
 }
 
-/// Collects the entries of one file.
+/// Collects the entries of one Rust file.
 fn entries_in(source: &Source) -> Vec<Entry> {
+    let text: Vec<char> = source.text.chars().collect();
+    let split = split(&source.text);
     let lines: Vec<&str> = source.text.lines().collect();
-    let mut found = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let code = line.trim_start();
-        if code.starts_with("//") {
-            continue;
-        }
-        let reason = if ATTRIBUTES.iter().any(|a| code.starts_with(a)) {
-            reason_in_attribute(lines.get(index..).unwrap_or_default())
-        } else if ASSUMPTIONS
+    let attributes = attributes(&split.code);
+    let core = source.path.starts_with("crates");
+    let mut found: Vec<(usize, Result<String>)> = Vec::new();
+    for (at, word) in words(&split.code) {
+        let line = line_of(&text, at);
+        let inside = attributes
             .iter()
-            .any(|a| contains_word(&without_strings(code), a))
-        {
-            reason_in_comment(lines.get(..index).unwrap_or_default())
+            .find(|(from, to)| (*from..*to).contains(&at));
+        let trusted = ASSUMPTIONS.iter().any(|name| word.starts_with(name));
+        // `assume_init` is an unsafe call, which needs a SAFETY comment instead.
+        let reason = if trusted && !word.starts_with("assume_init") {
+            reason_above(&lines[..line - 1], "//")
+        } else if word == "unsafe" && core && !source.path.ends_with("mem.rs") {
+            Err("unsafe code belongs in mem.rs".to_owned())
+        } else if let Some((from, to)) = inside {
+            if word == "allow" {
+                Err("use `expect`, which reports when it is no longer needed".to_owned())
+            } else if ATTRIBUTES.contains(&word.as_str()) {
+                reason_in_attribute(&text[*from..*to], &split.code[*from..*to])
+            } else {
+                continue;
+            }
         } else {
             continue;
         };
-        found.push(Entry {
-            place: format!("{}:{}", source.path.display(), index + 1),
-            what: code.to_owned(),
+        if found.last().is_none_or(|(last, _)| *last != line) {
+            found.push((line, reason));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(line, reason)| Entry {
+            place: format!("{}:{line}", source.path.display()),
+            what: lines[line - 1].trim().to_owned(),
             reason,
-        });
+        })
+        .collect()
+}
+
+/// Returns where each attribute starts and ends.
+fn attributes(code: &[char]) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < code.len() {
+        let open = code[at..].iter().position(|c| *c == '#').map(|i| at + i);
+        let Some(start) = open else { break };
+        let mut depth = 0;
+        let mut end = start + 1;
+        while end < code.len() {
+            match code[end] {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                '!' | ' ' | '\n' => {}
+                _ if depth == 0 => break,
+                _ => {}
+            }
+            end += 1;
+            if depth == 0 && code[end - 1] == ']' {
+                found.push((start, end));
+                break;
+            }
+        }
+        at = end;
     }
     found
 }
 
-/// Returns `code` with the contents of its string literals removed.
-fn without_strings(code: &str) -> String {
-    code.replace("\\\"", "").split('"').step_by(2).collect()
-}
-
-/// Reports whether `code` contains `marker` other than as the end of a longer
-/// name.
-fn contains_word(code: &str, marker: &str) -> bool {
-    code.match_indices(marker)
-        .any(|(at, _)| !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-}
-
-/// Returns the text between the first pair of quotes after `=`, up to the end of
-/// the attribute that starts on the first line.
-fn reason_in_attribute(lines: &[&str]) -> Option<String> {
-    let mut attribute = String::new();
-    for line in lines {
-        attribute.push_str(line.trim());
-        if line.trim_end().ends_with(']') {
-            break;
-        }
+/// Returns the string after `reason =` or `ignore =` in one attribute. `code` is
+/// the same attribute without the contents of strings.
+fn reason_in_attribute(text: &[char], code: &[char]) -> Result<String> {
+    let missing = || "no reason given".to_owned();
+    let (at, word) = words(code)
+        .into_iter()
+        .find(|(at, word)| {
+            let next = code[at + word.len()..].iter().find(|c| !c.is_whitespace());
+            matches!(word.as_str(), "reason" | "ignore") && next == Some(&'=')
+        })
+        .ok_or_else(missing)?;
+    let after: String = text[at + word.len()..].iter().collect();
+    let reason = after.split('"').nth(1).unwrap_or_default().trim();
+    if reason.is_empty() {
+        Err(missing())
+    } else {
+        Ok(reason.to_owned())
     }
-    let text = attribute.split_once('=')?.1.split('"').nth(1)?;
-    (!text.trim().is_empty()).then(|| text.to_owned())
 }
 
-/// Returns the `// TRUST:` comment directly above, joined into one line.
-fn reason_in_comment(above: &[&str]) -> Option<String> {
-    let comment: Vec<&str> = above
+/// Returns the `TRUST:` comment directly above, joined into one line. `marker`
+/// starts a comment.
+fn reason_above(above: &[&str], marker: &str) -> Result<String> {
+    let mut comment: Vec<&str> = above
         .iter()
         .rev()
-        .map_while(|line| line.trim_start().strip_prefix("//"))
+        .map_while(|line| line.trim_start().strip_prefix(marker))
         .map(str::trim)
         .collect();
-    let comment = comment.into_iter().rev().collect::<Vec<_>>().join(" ");
-    let reason = comment.split_once("TRUST:")?.1.trim();
-    (!reason.is_empty()).then(|| reason.to_owned())
+    comment.reverse();
+    match comment.join(" ").split_once("TRUST:") {
+        Some((_, reason)) if !reason.trim().is_empty() => Ok(reason.trim().to_owned()),
+        _ => Err("no `TRUST:` comment directly above".to_owned()),
+    }
 }
 
-/// Describes which guarded files changed since the last `milestone/` tag.
+/// Finds lints that a `Cargo.toml` turns off.
+fn allowed_lints(manifest: &Source) -> Vec<Entry> {
+    let lines: Vec<&str> = manifest.text.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("\"allow\"") && !line.trim_start().starts_with('#'))
+        .map(|(index, line)| Entry {
+            place: format!("{}:{}", manifest.path.display(), index + 1),
+            what: line.trim().to_owned(),
+            reason: reason_above(&lines[..index], "#"),
+        })
+        .collect()
+}
+
+/// Describes which guarded files changed since the last `milestone/` tag. Files
+/// with tests or proofs next to the code count as guarded too.
 fn guarded_changes() -> Result<String> {
-    let last = git(&["describe", "--tags", "--abbrev=0", "--match", "milestone/*"]);
-    let Ok(last) = last else {
-        return Ok(
-            "No milestone tag yet, so there are no spec or test changes to list.".to_owned(),
-        );
+    let tags = git(&[
+        "tag",
+        "--merged",
+        "HEAD",
+        "--sort=-creatordate",
+        "--list",
+        "milestone/*",
+    ])?;
+    let Some(last) = tags.lines().next() else {
+        return Ok("No milestone tag found, so spec and test changes are not listed.".to_owned());
     };
-    let last = last.trim();
-    let mut args = vec!["diff", "--stat", last, "--"];
-    args.extend(GUARDED);
-    let changes = git(&args)?;
+    let mixed: Vec<String> = sources::rust()?
+        .into_iter()
+        .filter(|s| s.text.contains("cfg(test)") || s.text.contains("cfg(kani)"))
+        .map(|s| s.path.display().to_string())
+        .collect();
+    let paths = || GUARDED.into_iter().chain(mixed.iter().map(String::as_str));
+    let changed: Vec<&str> = ["diff", "--stat", last, "--"]
+        .into_iter()
+        .chain(paths())
+        .collect();
+    let untracked: Vec<&str> = ["ls-files", "--others", "--exclude-standard", "--"]
+        .into_iter()
+        .chain(paths())
+        .collect();
+    let changes = git(&changed)? + &git(&untracked)?;
     Ok(if changes.is_empty() {
-        format!("No spec, invariant or test changed since {last}.")
+        format!("No spec, invariant, test or proof changed since {last}.")
     } else {
-        format!("Specs, invariants and tests changed since {last}:\n{changes}")
+        format!("Files with specs, invariants, tests or proofs changed since {last}:\n{changes}")
     })
 }
 
@@ -194,39 +259,100 @@ fn git(args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn reasons(text: &str) -> Vec<Option<String>> {
+    /// Returns, for each entry in `text`, whether it is acceptable.
+    fn verdicts(text: &str) -> Vec<bool> {
         let source = Source {
-            path: "a.rs".into(),
+            path: "kernel/a.rs".into(),
             text: text.to_owned(),
         };
-        entries_in(&source).into_iter().map(|e| e.reason).collect()
+        entries_in(&source)
+            .iter()
+            .map(|e| e.reason.is_ok())
+            .collect()
     }
 
     #[test]
-    fn an_assumption_needs_a_comment() {
-        assert_eq!(reasons("kani::assume(x > 0);"), [None]);
+    fn assumptions_need_a_comment_above() {
+        for code in [
+            "kani::assume(x > 0);",
+            "use kani::assume as given;",
+            "Some(false).map(kani::assume);",
+            "g('\"', kani::any_where(f));",
+            "#[verifier::external]",
+            "#[verifier(external_body)]",
+            "#[stub(a, b)]",
+            "broadcast axiom fn a();",
+        ] {
+            assert_eq!(verdicts(code), [false], "{code}");
+            assert_eq!(
+                verdicts(&format!("// TRUST: because.\n{code}")),
+                [true],
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn skipped_tests_need_a_reason() {
+        for code in [
+            "#[ignore]",
+            "#[test] #[ignore] fn a() {}",
+            "#[cfg_attr(miri, ignore)]",
+            "#[ignore] // slow\nfn a() { let _x = \"not a reason\"; }",
+            "/* c */ #[expect(dead_code)]",
+            "#[expect(dead_code, reason = \"\")]",
+        ] {
+            assert_eq!(verdicts(code), [false], "{code}");
+        }
+        assert_eq!(verdicts("#[ignore = \"slow\"]"), [true]);
+        assert_eq!(verdicts("#[cfg_attr(miri, ignore = \"slow\")]"), [true]);
         assert_eq!(
-            reasons("// TRUST: callers check\n// this first.\nkani::assume(x > 0);"),
-            [Some("callers check this first.".to_owned())]
+            verdicts("#![expect(\n    dead_code,\n    reason = \"used in M2\"\n)]"),
+            [true]
         );
     }
 
     #[test]
-    fn an_attribute_needs_a_reason() {
-        assert_eq!(reasons("#[ignore]\nfn a() {}"), [None]);
+    fn allow_is_never_acceptable() {
         assert_eq!(
-            reasons("#[expect(\n    dead_code,\n    reason = \"used in M2\"\n)]"),
-            [Some("used in M2".to_owned())]
+            verdicts("#![allow(dead_code, reason = \"because\")]"),
+            [false]
+        );
+        assert_eq!(
+            verdicts("macro_rules! m { () => { #[allow(x)] fn a() {} } }"),
+            [false]
         );
     }
 
     #[test]
-    fn text_in_strings_is_ignored() {
-        assert!(reasons("let x = \"assume(\";").is_empty());
+    fn ordinary_code_is_not_listed() {
+        assert!(
+            verdicts("let x = \"assume(\"; // kani::assume\nresult.expect(y); allow(z);")
+                .is_empty()
+        );
     }
 
     #[test]
-    fn similar_names_are_not_assumptions() {
-        assert!(reasons("let x = is_assume(1);").is_empty());
+    fn unsafe_code_in_crates_belongs_in_mem() {
+        let source = |path: &str| Source {
+            path: path.into(),
+            text: "unsafe { f() }".to_owned(),
+        };
+        assert_eq!(entries_in(&source("crates/kcore/src/tree.rs")).len(), 1);
+        assert!(entries_in(&source("crates/kcore/src/mem.rs")).is_empty());
+    }
+
+    #[test]
+    fn a_disabled_lint_needs_a_reason() {
+        let manifest = |text: &str| Source {
+            path: "Cargo.toml".into(),
+            text: text.to_owned(),
+        };
+        assert!(allowed_lints(&manifest("a = \"allow\""))[0].reason.is_err());
+        assert!(
+            allowed_lints(&manifest("# TRUST: b.\na = \"allow\""))[0]
+                .reason
+                .is_ok()
+        );
     }
 }

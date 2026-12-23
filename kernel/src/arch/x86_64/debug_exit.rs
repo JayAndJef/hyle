@@ -1,4 +1,7 @@
 //! Leaves QEMU with a result, through its `isa-debug-exit` device.
+//!
+//! **Assumed:** the kernel runs in QEMU. On a real computer another device could
+//! use this port.
 
 use super::{halt_forever, port};
 
@@ -17,8 +20,8 @@ pub enum Outcome {
 
 /// Ends the run with `outcome`. Without the QEMU device, the CPU stops instead.
 pub fn exit(outcome: Outcome) -> ! {
-    // SAFETY: this port belongs to QEMU's exit device or to nothing, and neither
-    // changes memory.
+    // SAFETY: in QEMU this port belongs to the exit device or to nothing, and
+    // neither changes memory.
     unsafe { port::write_u32(PORT, outcome as u32) };
     halt_forever()
 }

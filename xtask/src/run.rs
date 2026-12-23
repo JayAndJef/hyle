@@ -68,3 +68,13 @@ pub fn logged(log: &str, command: &mut Command) -> Result {
     .trim();
     Err(format!("{clue} (full log: {})", path.display()))
 }
+
+/// Reads back the log that [`logged`] saved under this name.
+///
+/// # Errors
+/// Fails if the log cannot be read.
+pub fn read_log(log: &str) -> Result<String> {
+    let path = work_dir()?.join(format!("{log}.log"));
+    let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}

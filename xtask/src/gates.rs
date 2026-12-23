@@ -3,15 +3,14 @@
 use std::thread;
 use std::time::Instant;
 
-use crate::qemu::Firmware;
-use crate::run::{command, logged};
+use crate::run::{command, logged, read_log};
 use crate::{Result, docs, prose, qemu, trust};
 
-/// The nightly compiler used for Miri only. Everything else is stable Rust.
+/// The nightly compiler Miri needs. The crates themselves build with stable Rust.
 const MIRI_TOOLCHAIN: &str = "+nightly-2026-12-01";
 
 /// Build jobs per gate. Several gates run at once, so each takes a few.
-const JOBS: &str = "3";
+pub const JOBS: &str = "3";
 
 /// When a gate runs. Gates of the same stage run at the same time.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,7 +89,7 @@ const GATES: [Gate; 12] = [
     Gate {
         name: "qemu",
         stage: Stage::Last,
-        run: || qemu::boot(1, Firmware::Bios),
+        run: qemu::boot_both_ways,
     },
     Gate {
         name: "legacy",
@@ -188,7 +187,21 @@ fn clippy_kernel() -> Result<String> {
 }
 
 fn test() -> Result<String> {
-    cargo("test", &["test", "--workspace", "--exclude", "kernel"])
+    cargo("test", &["test", "--workspace", "--exclude", "kernel"])?;
+    let log = read_log("test")?;
+    let passed = sum_before(&log, " passed");
+    let ignored = sum_before(&log, " ignored");
+    if passed == 0 {
+        return Err("no test ran".to_owned());
+    }
+    Ok(format!("{passed} passed, {ignored} ignored"))
+}
+
+/// Adds up the numbers directly before `word` in a log.
+fn sum_before(log: &str, word: &str) -> u32 {
+    log.match_indices(word)
+        .filter_map(|(at, _)| log[..at].rsplit(' ').next()?.parse::<u32>().ok())
+        .sum()
 }
 
 /// Runs the core's tests in an interpreter that reports undefined behaviour,
@@ -213,8 +226,14 @@ fn arm() -> Result<String> {
     )
 }
 
+/// Runs the bounded proofs. Kani uses its own compiler, not the one that builds
+/// the kernel.
 fn kani() -> Result<String> {
-    cargo("kani", &["kani", "-p", "kcore"])
+    cargo("kani", &["kani", "-p", "kcore"])?;
+    match sum_before(&read_log("kani")?, " successfully verified harnesses") {
+        0 => Err("no proof ran".to_owned()),
+        proofs => Ok(format!("{proofs} proofs")),
+    }
 }
 
 /// Builds the old kernel without booting it, because it hangs at random.

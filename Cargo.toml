@@ -16,6 +16,7 @@ unexpected_cfgs = { level = "deny", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
+# TRUST: the reference is built with private items, so these links work.
 private_intra_doc_links = "allow"
 
 [workspace.lints.clippy]
@@ -28,6 +29,9 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+ignore_without_reason = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 

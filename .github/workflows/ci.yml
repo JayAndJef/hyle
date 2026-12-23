@@ -19,6 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The trust report compares with the last milestone tag.
+          fetch-depth: 0
       - name: Install Miri and mdBook
         run: |
           rustup toolchain install nightly-2026-12-01 --profile minimal -c miri,rust-src

@@ -17,7 +17,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `crates/abi` | Definitions shared by the kernel and programs, such as system call numbers |
 | `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
-| `legacy` | The previous, monolithic kernel. It still builds and is kept for reference |
+| `legacy` | The previous kernel, where drivers and memory management ran inside the kernel. It still builds and is kept for reference |
 
 The split matters for finding bugs. A mistake in `kcore` can be caught by a test in milliseconds. A mistake in `kernel` shows up only when the system boots, so that part stays small.
 
@@ -29,7 +29,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU |
 | `cargo xtask docs` | Builds this site into `target/site` |
-| `cargo xtask trust` | Lists what the checks take on trust |
+| `cargo xtask trust` | Lists what the checks accept without proof: assumptions, skipped tests and silenced warnings |
 
 ## API reference
 
