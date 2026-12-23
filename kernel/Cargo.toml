@@ -11,5 +11,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[dependencies]
+abi = { path = "../crates/abi" }
+kcore = { path = "../crates/kcore" }
+limine = "0.5.0"
+
 [lints]
 workspace = true

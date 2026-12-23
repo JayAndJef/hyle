@@ -2,7 +2,7 @@
 
 This page says how the kernel gets from the bootloader to the first instruction of a program. [Calling the kernel](../spec/abi.md) says what that program finds.
 
-**Status:** being written, in milestone M2.
+**Not done:** the first program is the only one, and nothing can interrupt it. A fault in it stops the computer. M3 and M4 change that.
 
 ## What the kernel starts with
 
@@ -19,7 +19,9 @@ Limine, the bootloader, loads the kernel and the first program into RAM and swit
 7. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
 8. Fill in the boot information and jump to the program.
 
-Steps 4 and 5 take RAM from the start of the largest free block, one piece after another. Nothing ever gives it back.
+Steps 4 and 5 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 5, because it is the hardest to find room for.
+
+Step 5 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 5. Everything after that uses only the kernel's own mappings.
 
 ## The kernel's address space
 
@@ -51,6 +53,10 @@ There is one kernel stack, because only one thing happens in the kernel at a tim
 
 **Faults that can strike at any moment** get stacks of their own: the non-maskable interrupt, the double fault, the machine check and the debug exception. All of them stop the kernel.
 
+**A fault in the kernel itself** is a bug. The kernel prints which fault it was and where, and stops. If printing causes another fault, it sends one fixed line and stops.
+
+**The linker script must place every section.** Boot maps only what lies between `kernel_start` and `kernel_end`. The linker puts sections that the script does not name after the end, where using them causes a fault.
+
 Interrupts stay off in M2, also while the program runs. M3 turns them on together with the timer.
 
 ## Handling a call
@@ -60,7 +66,8 @@ The `kernel` crate passes the registers on. `kcore` does the rest:
 ```rust,ignore
 // kcore::ops
 impl Core {
-    /// Boot only. Makes a Thread or PageTable by hand at `object`.
+    /// Boot only. Makes a Thread or PageTable by hand at `object`. Clears the RAM
+    /// of a Thread, but not of a PageTable, which boot has already filled.
     pub fn boot_object(&mut self, target: SlotAddr, kind: BootObject, object: PhysAddr);
     /// Makes the Thread that the capability in `thread` names the current one.
     pub fn set_current(&mut self, thread: SlotAddr) -> Result<(), Error>;
@@ -102,11 +109,12 @@ impl FreeRam {
     /// Starts without any RAM.
     pub const fn new() -> Self;
     /// Adds a block, cut down to whole pages. Keeps the 16 largest. Refuses a
-    /// block that overlaps one it has.
+    /// block that overlaps one it has, and any block after the first `take`.
     pub fn add(&mut self, block: Block) -> Result<(), BootError>;
-    /// Returns the blocks in address order.
+    /// Returns the blocks in address order, including what was taken from them.
     pub fn blocks(&self) -> &[Block];
-    /// Takes `size` bytes at a multiple of `size`, from the largest block.
+    /// Takes `size` bytes at a multiple of `size`, from the largest piece in
+    /// which they fit.
     pub fn take(&mut self, size: SizeBits) -> Result<PhysAddr, BootError>;
     /// Splits all that is left into the largest possible aligned powers of two,
     /// of at least 4 KiB, and returns them one by one, largest first.
@@ -117,7 +125,9 @@ impl FreeRam {
 pub fn table_size(ram: u64) -> SizeBits;
 ```
 
-`take` leaves a gap if the block does not start at a multiple of `size`. The gap stays free: `take` splits the block, and the part before the object remains available.
+`take` leaves a gap if the block does not start at a multiple of `size`. The gap stays free: `take` splits the block, and the part before the object remains available. There can be at most 32 free pieces. A `take` that would make more fails and changes nothing. Taking large objects first avoids this.
+
+`next_untyped` has no limit of its own. The kernel stops asking when the boot information or the CapTable is full. Only the smallest pieces are lost then, because the largest come first.
 
 ## Reading the first program
 
@@ -141,11 +151,13 @@ pub struct Segment<'a> {
 }
 ```
 
-Checks: 64-bit, little-endian, x86-64, fixed addresses. Each segment starts at a multiple of 4,096, lies between `0x1000` and `0x7fff_0000_0000`, shares no page with another one, and is not both writable and executable. The entry point lies in an executable segment.
+Checks: 64-bit, little-endian, x86-64, format version 1, segment table entries of 56 bytes, fixed addresses. Each segment starts at a multiple of 4,096, lies between `0x1000` and `0x7fff_0000_0000`, shares no page with another one, and is not both writable and executable. The entry point lies in an executable segment.
 
-## Changes to `Window`
+**A program needs its own linker script** to pass these checks. It must list three segments under `PHDRS` (code, constants, variables) and align each to 4,096. Without that, the linker starts segments in the middle of a page. `user/ktest/linker.ld` is an example.
 
-`Window::new` stays as it is and describes the first block. A second function adds more:
+## A `Window` with several blocks
+
+`Window::new` describes the first block. A second function adds more:
 
 ```rust,ignore
 impl Window {
@@ -158,4 +170,4 @@ impl Window {
 }
 ```
 
-An access must lie completely in one block.
+An access must lie completely in one block, even if two blocks touch.

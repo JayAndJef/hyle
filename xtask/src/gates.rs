@@ -89,7 +89,7 @@ const GATES: [Gate; 13] = [
     Gate {
         name: "qemu",
         stage: Stage::Last,
-        run: qemu::boot_both_ways,
+        run: qemu::boot_all,
     },
     Gate {
         name: "sequences",
@@ -178,13 +178,23 @@ fn clippy() -> Result<String> {
         "--workspace",
         "--exclude",
         "kernel",
+        "--exclude",
+        "ktest",
         "--all-targets",
     ];
     cargo("clippy", &[&args[..], &["--", "-D", "warnings"]].concat())
 }
 
 fn clippy_kernel() -> Result<String> {
-    let args = ["clippy", "-p", "kernel", "--target", "x86_64-unknown-none"];
+    let args = [
+        "clippy",
+        "-p",
+        "kernel",
+        "-p",
+        "ktest",
+        "--target",
+        "x86_64-unknown-none",
+    ];
     cargo(
         "clippy-kernel",
         &[&args[..], &["--", "-D", "warnings"]].concat(),
@@ -192,7 +202,17 @@ fn clippy_kernel() -> Result<String> {
 }
 
 fn test() -> Result<String> {
-    cargo("test", &["test", "--workspace", "--exclude", "kernel"])?;
+    cargo(
+        "test",
+        &[
+            "test",
+            "--workspace",
+            "--exclude",
+            "kernel",
+            "--exclude",
+            "ktest",
+        ],
+    )?;
     let log = read_log("test")?;
     let passed = sum_before(&log, " passed");
     let ignored = sum_before(&log, " ignored");
@@ -224,8 +244,9 @@ fn sum_before(log: &str, word: &str) -> u32 {
 
 /// The slowest groups of tests under Miri. Each gets a process of its own,
 /// because Miri uses one processor.
-const MIRI_GROUPS: [&str; 8] = [
+const MIRI_GROUPS: [&str; 9] = [
     "invariants::",
+    "ops::",
     "rules::copy",
     "rules::dying",
     "rules::moving",

@@ -1,0 +1,17 @@
+[package]
+name = "ktest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+
+[lints]
+workspace = true

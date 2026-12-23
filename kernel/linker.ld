@@ -21,6 +21,7 @@ SECTIONS
     /* Any address in this region will do, but often 0xffffffff80000000 is chosen as */
     /* that is the beginning of the region. */
     . = 0xffffffff80000000;
+    kernel_start = .;
 
     .text : {
         *(.text .text.*)
@@ -28,6 +29,7 @@ SECTIONS
 
     /* Move to the next memory page for .rodata */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    kernel_constants = .;
 
     .rodata : {
         *(.rodata .rodata.*)
@@ -35,9 +37,13 @@ SECTIONS
 
     /* Move to the next memory page for .data */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    kernel_variables = .;
 
     .data : {
         *(.data .data.*)
+        /* Addresses that the compiler looks up. Without this line the linker puts
+           them after kernel_end, where boot does not map them. */
+        *(.got .got.*)
 
         /* Place the sections that contain the Limine requests as part of the .data */
         /* output section. */
@@ -54,6 +60,9 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    kernel_end = .;
 
     /* Discard .note.* and .eh_frame* since they may cause issues on some hosts. */
     /DISCARD/ : {

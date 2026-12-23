@@ -1,6 +1,6 @@
 # Status
 
-**M0 and M1 are finished, and M2 has begun.** The core can turn RAM into objects, share them and take them back, but only in tests: the kernel does not use it yet. It prints one line in QEMU and stops.
+**M0 and M1 are finished, and M2 is nearly so.** The kernel boots in QEMU, sets up its own memory protection and starts one test program with all free RAM. That program creates, shares and takes back objects through system calls. What is left of M2 is a review and repeated boots.
 
 | Milestone | Adds |
 |---|---|
@@ -13,14 +13,18 @@
 
 ## Not done
 
-- Everything in M2 to M5. [The design page](design/capabilities.md#what-later-milestones-have-to-add) lists what they must add to the core before it is safe to run programs on it.
+- Everything in M3 to M5. [The design page](design/capabilities.md#what-later-milestones-have-to-add) lists what they must add to the core before it is safe to run programs on it.
 - Threads, Endpoints, Notifications, Replies and PageTables can be created and destroyed, but do nothing.
+- There is one program. Nothing can interrupt it, and a fault in it stops the computer.
+- Programs cannot use floating point: trying to is a fault.
 
 ## What the checks do not cover
 
-- **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, how a capability is stored, and that every tree of four slots stays a tree. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
+- **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, how a capability is stored, and that every tree of four slots stays a tree. It also covers parts of planning RAM and of reading a program's file. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
 - **The random tests are small:** 28 KiB of RAM and at most 60 calls in a row. Under Miri there is one sequence of up to 12 calls.
 - **Use of an object after its end** shows only in debug builds and under Miri, not in release builds.
+- **`check_all` runs once in the kernel,** at boot. Only the tests of the core run it after every step.
+- **A finished PageTable is not marked as dead,** so its later use would go unnoticed.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
 ## Assumed

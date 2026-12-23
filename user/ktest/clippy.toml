@@ -1,0 +1,3 @@
+# A program has no public items, so the documentation lints must look at private
+# ones too.
+check-private-items = true

@@ -118,6 +118,11 @@ fn finish_object(mem: &mut Window, cap: Cap) {
     if matches!(cap, Cap::Untyped { .. } | Cap::Page { device: true, .. }) {
         return;
     }
+    // **Not done:** the CPU can still be using this table, so marking its RAM
+    // would damage a running address space. M3 must stop that use first.
+    if matches!(cap, Cap::PageTable { .. }) {
+        return;
+    }
     if let Some((start, size)) = cap.object() {
         mem.retire(start, size.bytes());
     }

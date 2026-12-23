@@ -1,28 +1,61 @@
 //! The locOS microkernel binary: boot, hardware access and the wiring around
 //! `kcore`.
 //!
-//! **Not done:** it prints one line and leaves QEMU, which shows that the build
-//! and boot tooling works. Real booting is milestone M2.
+//! **Not done:** it runs one program, which cannot be interrupted. A fault in
+//! that program ends everything. M3 and M4 add the rest.
 #![no_std]
 #![no_main]
 #![deny(clippy::missing_docs_in_private_items)]
 
 mod arch;
+mod boot;
+mod bootloader;
+mod cell;
+mod state;
 
+use core::arch::naked_asm;
 use core::panic::PanicInfo;
 
-use arch::x86_64::{debug_exit, serial};
+use arch::x86_64::entry::resume;
+use arch::x86_64::serial::report;
+use arch::x86_64::{debug_exit, stacks, tables};
 
 /// Where the bootloader starts the kernel, on the boot CPU with interrupts off.
+/// Switches to the kernel's own stack.
 #[unsafe(no_mangle)]
+#[unsafe(naked)]
 extern "C" fn kernel_entry() -> ! {
-    serial::write("locOS: booted\n");
-    debug_exit::exit(debug_exit::Outcome::Success)
+    naked_asm!(
+        "lea rsp, [rip + {stack} + {top}]",
+        "xor ebp, ebp",
+        "call {start}",
+        "ud2",
+        stack = sym stacks::MAIN,
+        top = const stacks::MAIN_TOP,
+        start = sym start,
+    )
+}
+
+/// Boots, and starts the first program.
+extern "C" fn start() -> ! {
+    report!("locOS: booted");
+    tables::load();
+    let (core, registers) = match boot::prepare() {
+        Ok(ready) => ready,
+        Err(reason) => {
+            report!("ERROR cannot start the first program: {reason}");
+            debug_exit::exit(debug_exit::Outcome::Failure)
+        }
+    };
+    state::set_core(core);
+    // SAFETY: these are the first registers of the program, and `prepare` has
+    // switched to its address space.
+    unsafe { resume(&raw const registers) }
 }
 
 /// Reports a kernel bug and stops.
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    serial::write("ERROR kernel panic\n");
+fn panic(info: &PanicInfo) -> ! {
+    report!("ERROR kernel {info}");
     debug_exit::exit(debug_exit::Outcome::Failure)
 }

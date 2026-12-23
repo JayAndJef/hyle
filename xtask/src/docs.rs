@@ -17,7 +17,17 @@ pub fn build() -> Result<String> {
     check_all_pages_listed()?;
     logged("docs-book", &mut command("mdbook", &["build", "docs"]))?;
     let flags = ["--no-deps", "--document-private-items"];
-    let mut host = command("cargo", &["doc", "--workspace", "--exclude", "kernel"]);
+    let mut host = command(
+        "cargo",
+        &[
+            "doc",
+            "--workspace",
+            "--exclude",
+            "kernel",
+            "--exclude",
+            "ktest",
+        ],
+    );
     logged(
         "docs-api",
         host.args(flags)
@@ -26,7 +36,15 @@ pub fn build() -> Result<String> {
     )?;
     let mut kernel = command(
         "cargo",
-        &["doc", "-p", "kernel", "--target", "x86_64-unknown-none"],
+        &[
+            "doc",
+            "-p",
+            "kernel",
+            "-p",
+            "ktest",
+            "--target",
+            "x86_64-unknown-none",
+        ],
     );
     logged(
         "docs-kernel",

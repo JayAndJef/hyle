@@ -1,8 +1,13 @@
 //! Code for 64-bit x86 processors.
 
+pub mod cpu;
 pub mod debug_exit;
+pub mod entry;
+pub mod paging;
 pub mod port;
 pub mod serial;
+pub mod stacks;
+pub mod tables;
 
 use core::arch::asm;
 

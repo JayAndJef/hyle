@@ -29,21 +29,80 @@ pub enum Firmware {
 /// How long one boot may take before it counts as a hang.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
-/// What the kernel prints when it starts. An exit code alone could come from
-/// something else.
-const GREETING: &str = "locOS: booted";
-
 /// QEMU's exit code when the kernel reports success.
 const PASSED: i32 = 33;
 
-/// Boots once through BIOS and once through UEFI.
+/// QEMU's exit code when the kernel reports failure.
+const FAILED: i32 = 35;
+
+/// A program to boot, and what must happen.
+struct Test {
+    /// The name of the program in `user/ktest/src/bin`.
+    program: &'static str,
+    /// QEMU's exit code.
+    code: i32,
+    /// What the serial port must print. An exit code alone could come from
+    /// something else.
+    text: &'static str,
+}
+
+/// The program that tests the kernel.
+const KTEST: Test = Test {
+    program: "ktest",
+    code: PASSED,
+    text: "ktest: passed",
+};
+
+/// Programs that do something forbidden, which the kernel must stop.
+const FORBIDDEN: [Test; 4] = [
+    Test {
+        program: "read_null",
+        code: FAILED,
+        text: "ERROR program stopped: page fault (14) at 0x0,",
+    },
+    Test {
+        program: "read_kernel",
+        code: FAILED,
+        text: "ERROR program stopped: page fault (14) at 0xffffffff80000000,",
+    },
+    Test {
+        program: "write_code",
+        code: FAILED,
+        text: "ERROR program stopped: page fault (14) at 0x400000,",
+    },
+    Test {
+        program: "run_stack",
+        code: FAILED,
+        text: "ERROR program stopped: page fault (14) at 0x7fff3fff",
+    },
+];
+
+/// Boots the test program through BIOS and through UEFI, and then each program
+/// that does something forbidden.
 ///
 /// # Errors
-/// Fails if either boot does not report success.
-pub fn boot_both_ways() -> Result<String> {
+/// Fails if any boot does not end as it should.
+pub fn boot_all() -> Result<String> {
     boot(1, Firmware::Bios)?;
     boot(1, Firmware::Uefi)?;
-    Ok("BIOS and UEFI".to_owned())
+    let _lock = lock()?;
+    for test in &FORBIDDEN {
+        let iso = build_iso(test.program)?;
+        boot_once(&iso, Firmware::Bios, test)
+            .map_err(|reason| format!("{}: {reason}", test.program))?;
+    }
+    let count = FORBIDDEN.len();
+    Ok(format!("BIOS and UEFI, {count} forbidden programs stopped"))
+}
+
+/// Makes sure that no other VM of ours runs until the returned file is closed.
+/// Several at once have been linked to a crash of the development laptop.
+fn lock() -> Result<File> {
+    let path = work_dir()?.join("qemu.lock");
+    let lock = File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    lock.try_lock()
+        .map_err(|_| "another locOS VM is running; only one may run at a time".to_owned())?;
+    Ok(lock)
 }
 
 /// Builds the image and boots it `times` times, one after another.
@@ -55,16 +114,12 @@ pub fn boot(times: u32, firmware: Firmware) -> Result<String> {
     if times == 0 {
         return Err("asked for 0 boots, which would prove nothing".to_owned());
     }
-    // Several VMs at once have been linked to a crash of the development laptop.
-    let lock = work_dir()?.join("qemu.lock");
-    let lock = File::create(&lock).map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
-    lock.try_lock()
-        .map_err(|_| "another locOS VM is running; only one may run at a time".to_owned())?;
-
-    let iso = build_iso()?;
+    let _lock = lock()?;
+    let iso = build_iso(KTEST.program)?;
     let start = Instant::now();
     for run in 1..=times {
-        boot_once(&iso, firmware).map_err(|reason| format!("boot {run} of {times}: {reason}"))?;
+        boot_once(&iso, firmware, &KTEST)
+            .map_err(|reason| format!("boot {run} of {times}: {reason}"))?;
     }
     let average =
         start.elapsed().as_secs_f32() / f32::from(u16::try_from(times).unwrap_or(u16::MAX));
@@ -72,7 +127,7 @@ pub fn boot(times: u32, firmware: Firmware) -> Result<String> {
 }
 
 /// Boots the image once with 512 MB of RAM and no hardware virtualisation.
-fn boot_once(iso: &Path, firmware: Firmware) -> Result {
+fn boot_once(iso: &Path, firmware: Firmware, test: &Test) -> Result {
     let serial = work_dir()?.join("serial.log");
     // An old log must not be mistaken for output of this boot.
     let _ = fs::remove_file(&serial);
@@ -122,13 +177,13 @@ fn boot_once(iso: &Path, firmware: Firmware) -> Result {
     };
     let text = fs::read(&serial).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
-    if status.code() == Some(PASSED) && text.contains(GREETING) {
+    if status.code() == Some(test.code) && text.contains(test.text) {
         return Ok(());
     }
     let clue = text.lines().rfind(|line| line.contains("ERROR"));
     Err(format!(
         "{}, QEMU {status} (serial log: {})",
-        clue.unwrap_or("no ERROR line"),
+        clue.map_or_else(|| format!("missing: {}", test.text), str::to_owned),
         serial.display()
     ))
 }
@@ -151,12 +206,21 @@ fn memory_limited(program: &str) -> Command {
     }
 }
 
-/// Builds the kernel and a disc image that boots it through BIOS or UEFI.
-fn build_iso() -> Result<PathBuf> {
+/// Builds the kernel, the test programs, and a disc image that boots the kernel
+/// through BIOS or UEFI with `program` as the first program.
+fn build_iso(program: &str) -> Result<PathBuf> {
     let limine = fetch_limine()?;
     let mut build = command(
         "cargo",
-        &["build", "-p", "kernel", "--target", "x86_64-unknown-none"],
+        &[
+            "build",
+            "-p",
+            "kernel",
+            "-p",
+            "ktest",
+            "--target",
+            "x86_64-unknown-none",
+        ],
     );
     build.env(
         "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
@@ -169,10 +233,9 @@ fn build_iso() -> Result<PathBuf> {
     // Leftovers from an earlier image would end up in this one.
     let _ = fs::remove_dir_all(&disc);
     fs::create_dir_all(&boot).map_err(|e| format!("cannot create {}: {e}", boot.display()))?;
-    copy(
-        &root().join("target/x86_64-unknown-none/debug/kernel"),
-        &disc.join("boot/kernel.elf"),
-    )?;
+    let built = root().join("target/x86_64-unknown-none/debug");
+    copy(&built.join("kernel"), &disc.join("boot/kernel.elf"))?;
+    copy(&built.join(program), &disc.join("boot/program.elf"))?;
     copy(
         &root().join("kernel/limine.conf"),
         &boot.join("limine.conf"),

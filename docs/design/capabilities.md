@@ -86,9 +86,13 @@ Every run makes progress if its budget is at least 1. A budget of 0 is not allow
 
 ## RAM
 
-`Window` is the only way to reach RAM that holds kernel objects. It covers only RAM that nothing else uses. It knows where a range of physical addresses is visible: through the kernel's own mapping on a real computer, or in a buffer in a test. Every access is checked against the range. An access outside it is a kernel bug, and the kernel stops.
+`Window` is the only way to reach RAM that holds kernel objects. It knows where up to 16 blocks of physical addresses are visible: through the kernel's own mapping on a real computer, or in buffers in a test. Every access is checked against the blocks. An access outside them is a kernel bug, and the kernel stops.
+
+The blocks also hold RAM that is not the core's, such as the kernel's page tables and the Pages of the first program. Whoever creates the `Window` promises that nothing else changes a kernel object, or RAM that an Untyped covers.
 
 When an object in ordinary RAM is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot contains. Device memory is never touched, even where the window happens to cover it.
+
+**Not done:** a finished PageTable is not marked. The processor may still be using it, and marking it would damage a running address space. M3 must first make sure that no processor uses it.
 
 ## Modules
 
@@ -102,6 +106,9 @@ When an object in ordinary RAM is finished, `Window::retire` marks its RAM as de
 | `untyped.rs` | Where new objects go: arithmetic only | No |
 | `container.rs` | Dying containers: their headers, their list and emptying them | No |
 | `ops.rs` | `Core` and the operations | No |
+| `calls.rs` | Turning the registers of a system call into an operation, and its result into a number | No |
+| `boot.rs` | Which RAM becomes what at boot: arithmetic only | No |
+| `elf.rs` | Reading the file of the first program | No |
 | `invariants.rs` | `check_all` | No |
 
 `abi` holds `Error`, because programs see it.
@@ -117,11 +124,9 @@ pub enum Error {
 
 // kcore::mem
 impl Window {
-    /// # Safety
-    /// `base` must be valid for reads and writes of `len` bytes for as long as
-    /// the window exists, and those bytes must be used only through it. All of
-    /// them must be initialised.
+    // Both are unsafe. The comments in `mem.rs` say what the caller promises.
     pub const unsafe fn new(base: *mut u8, start: PhysAddr, len: u64) -> Self;
+    pub unsafe fn add(&mut self, base: *mut u8, start: PhysAddr, len: u64) -> bool;
 }
 
 // kcore::cap
@@ -173,6 +178,9 @@ impl Core {
     /// Puts an Untyped whose RAM has unknown contents into an empty slot.
     pub fn boot_untyped(&mut self, target: SlotAddr, start: PhysAddr, size: SizeBits, device: bool);
 
+    // `boot_object`, `set_current`, `current` and `find`: see "Booting into the
+    // first program".
+
     /// Finds slot `index` of the table that the capability in `table` names.
     pub fn slot(&self, table: SlotAddr, index: u64) -> Result<SlotAddr, Error>;
     /// Finds slot 1, 2 or 3 of the Thread that the capability in `thread` names.
@@ -186,8 +194,8 @@ impl Core {
     pub fn next_sibling(&self, slot: SlotAddr) -> Option<SlotAddr>;
     pub fn oldest_dying(&self) -> Option<SlotAddr>;
 
-    // The contents of a Page in ordinary RAM. The kernel uses these in M2 to
-    // load the first program.
+    // The contents of a Page in ordinary RAM. Only tests use
+    // these so far.
     pub fn read_page(&self, page: SlotAddr, offset: u64, bytes: &mut [u8]) -> Result<(), Error>;
     pub fn write_page(&mut self, page: SlotAddr, offset: u64, bytes: &[u8]) -> Result<(), Error>;
 
@@ -242,19 +250,12 @@ The tests against the reference model cover the first and the last. For the seco
 
 ## What later milestones have to add
 
-**M2, before the first program runs** ([Booting](boot.md) says how):
-
-- **No Untyped may cover RAM that is in use:** the kernel's code, stack and page tables, and the registers of the interrupt controller. `Core` checks only that no Untyped covers the root. The same goes for the `Window` itself, whose safety contract demands it.
-- **RAM may have holes,** so a `Window` must cover several blocks.
-- **The first program's own Pages must come from no Untyped.** Nothing unmaps a Page yet when its last capability is deleted. If an Untyped covered that RAM, the program could turn it into a CapTable and still write to it.
-- **The first retype of an Untyped made at boot clears all of it:** 262,144 steps for 1 GiB. Whoever starts it must repeat the call.
-
 **M3 and M4, for threads, address spaces and messages:**
 
 - **The kernel must learn what died.** `delete`, `revoke`, `retype` and `sweep` can each end the running Thread, the address space it uses, or an Endpoint that threads wait on. Today they report none of this. The places to add it are `start_dying` and `finish_object`, before the RAM is marked as dead.
 - **New Threads and PageTables need first values.** All zero is not enough: a Thread needs valid saved registers, and the top PageTable needs the kernel's own mappings.
-- **Finding slots from a Thread.** `thread_slot` starts from a capability for a Thread. At a system call the kernel knows only which Thread is running.
 - **A Thread's slots accept any kind of capability,** so the kernel checks the kind when it uses one.
-- **RAM that programs or the processor also write to,** such as mapped Pages, breaks the promise that `Window::new` asks for. That promise needs new words then.
+- **Deleting the last capability for a mapped Page must unmap it first.** Otherwise the program could turn its RAM into a CapTable and still write to it. In M2 this cannot happen: no call maps a Page, and the first program's own Pages come from no Untyped.
+- **A finished PageTable that a processor uses** must be taken out of use, and then marked like other objects.
 
 **The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state. The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.

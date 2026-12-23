@@ -1,0 +1,340 @@
+//! From the bootloader to the first program.
+//!
+//! `docs/design/boot.md` explains the steps and the layout of addresses.
+
+use core::fmt;
+
+use abi::BootInfo;
+use kcore::addr::{PhysAddr, SizeBits};
+use kcore::boot::{Block, BootError, FreeRam, table_size};
+use kcore::cap::Rights;
+use kcore::elf::{Program, Segment};
+use kcore::invariants::{Violation, check_all};
+use kcore::mem::Window;
+use kcore::ops::{BootObject, Core};
+use kcore::slot::SlotAddr;
+
+use crate::arch::x86_64::entry::Registers;
+use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
+use crate::arch::x86_64::{cpu, stacks};
+use crate::bootloader::{self, Answers};
+
+/// Where the kernel's mapping of RAM starts. A physical address plus this is the
+/// address at which the kernel reaches it.
+const RAM_START: u64 = 0xffff_8000_0000_0000;
+
+/// The end of the first program's stack.
+const STACK_END: u64 = 0x7fff_4000_0000;
+
+/// The size of that stack.
+const STACK_SIZE: u64 = 64 * 1024;
+
+/// Where the first program finds the boot information.
+const INFO: u64 = 0x7fff_8000_0000;
+
+// These lie in the kernel's own file, and `linker.ld` defines them. Only their
+// addresses mean anything.
+unsafe extern "C" {
+    /// The start of the code and of the whole kernel.
+    static kernel_start: u8;
+    /// The start of the constants.
+    static kernel_constants: u8;
+    /// The start of the variables.
+    static kernel_variables: u8;
+    /// The end of the kernel.
+    static kernel_end: u8;
+}
+
+/// Why the kernel could not start the first program.
+#[derive(Debug)]
+pub enum Failure {
+    /// Something from the bootloader is missing.
+    Bootloader(&'static str),
+    /// The CPU lacks something the kernel needs.
+    Cpu(&'static str),
+    /// The RAM or the program's file has a problem.
+    Input(BootError),
+    /// A page table could not be built.
+    Map(MapError),
+    /// The core refused something.
+    Core(abi::Error),
+    /// The first state of the core breaks a rule.
+    Rule(Violation),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bootloader(reason) | Self::Cpu(reason) => f.write_str(reason),
+            Self::Input(reason) => write!(f, "{reason:?}"),
+            Self::Map(reason) => write!(f, "{reason}"),
+            Self::Core(reason) => write!(f, "the core refused a boot object: {reason:?}"),
+            Self::Rule(violation) => write!(f, "the first state breaks a rule: {violation:?}"),
+        }
+    }
+}
+
+impl From<BootError> for Failure {
+    fn from(reason: BootError) -> Self {
+        Self::Input(reason)
+    }
+}
+
+impl From<MapError> for Failure {
+    fn from(reason: MapError) -> Self {
+        Self::Map(reason)
+    }
+}
+
+impl From<abi::Error> for Failure {
+    fn from(reason: abi::Error) -> Self {
+        Self::Core(reason)
+    }
+}
+
+/// RAM taken for the first program.
+struct Taken {
+    /// The top of the derivation tree.
+    root: PhysAddr,
+    /// The CapTable and its size.
+    table: (PhysAddr, SizeBits),
+    /// The Thread.
+    thread: PhysAddr,
+    /// The top page table.
+    space: AddressSpace,
+    /// The page with the boot information.
+    info: PhysAddr,
+    /// The address of the first instruction.
+    entry: u64,
+}
+
+/// Builds everything the first program needs. Returns the core and the registers
+/// to start the program with. Its address space is then the current one.
+///
+/// # Errors
+/// If the bootloader, the CPU, the RAM or the program lacks something that the
+/// kernel needs. [`Failure`] lists the cases.
+pub fn prepare() -> Result<(Core, Registers), Failure> {
+    let features = cpu::features();
+    if !features.no_execute {
+        return Err(Failure::Cpu("the CPU cannot forbid executing data"));
+    }
+    cpu::allow_no_execute();
+
+    let answers = bootloader::read().map_err(Failure::Bootloader)?;
+    let mut ram = FreeRam::new();
+    for (start, len) in answers.free_ram() {
+        ram.add(Block {
+            start: PhysAddr::new(start),
+            len,
+        })?;
+    }
+    // Later, parts are taken out of these blocks, but the kernel needs to reach
+    // those parts too.
+    let mut blocks = [const {
+        Block {
+            start: PhysAddr::new(0),
+            len: 0,
+        }
+    }; 16];
+    let count = ram.blocks().len();
+    for (copy, block) in blocks.iter_mut().zip(ram.blocks()) {
+        copy.start = block.start;
+        copy.len = block.len;
+    }
+    let blocks = &blocks[..count];
+
+    // SAFETY: Limine maps all free RAM at this offset, and its page tables stay
+    // in use until `boot_ram` has been used for the last time.
+    let boot_ram = unsafe { BootRam::new(answers.ram_offset) };
+    let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
+    let taken = load_program(&answers, boot_ram, kernel, &mut ram, blocks)?;
+
+    // SAFETY: the new tables map the kernel's code, variables and stacks where
+    // they are now. Nothing from Limine is used after this.
+    unsafe { cpu::set_top_table(taken.space.top().raw()) };
+    cpu::protect(&features);
+
+    let core = build_core(&taken, &mut ram, blocks)?;
+    let registers = Registers::for_program(taken.entry, STACK_END, INFO);
+    Ok((core, registers))
+}
+
+/// Builds an address space with the kernel and all RAM, but no program.
+///
+/// # Errors
+/// If there is no RAM left for a table.
+fn map_kernel(
+    answers: &Answers,
+    boot_ram: BootRam,
+    ram: &mut FreeRam,
+    blocks: &[Block],
+) -> Result<AddressSpace, Failure> {
+    let space = AddressSpace::new(boot_ram, ram)?;
+    for block in blocks {
+        space.map_ram(ram, RAM_START + block.start.raw(), block.start, block.len)?;
+    }
+    let first = &raw const kernel_start as u64;
+    let constants = &raw const kernel_constants as u64;
+    let variables = &raw const kernel_variables as u64;
+    let end = &raw const kernel_end as u64;
+    for (start, end, access) in [
+        (first, constants, Access::Execute),
+        (constants, variables, Access::Read),
+        (variables, end, Access::Write),
+    ] {
+        let mut address = start;
+        while address < end {
+            if !stacks::is_guard(address) {
+                let page = PhysAddr::new(answers.kernel_start + (address - first));
+                space.map_kernel(ram, address, page, access)?;
+            }
+            address += PAGE;
+        }
+    }
+    Ok(space)
+}
+
+/// Takes RAM for the first program and copies it there.
+///
+/// # Errors
+/// If the program's file is not valid, or there is not enough RAM for it.
+fn load_program(
+    answers: &Answers,
+    boot_ram: BootRam,
+    kernel: AddressSpace,
+    ram: &mut FreeRam,
+    blocks: &[Block],
+) -> Result<Taken, Failure> {
+    let total = blocks.iter().map(|block| block.len).sum();
+    let size = table_size(total);
+    // The largest object first, because it is the hardest to find room for.
+    let table = ram.take(size)?;
+    let space = kernel.with_same_kernel(ram)?;
+
+    let program = Program::new(answers.program)?;
+    let mut index = 0;
+    while let Some(segment) = program.segment(index) {
+        load_segment(&segment, boot_ram, space, ram)?;
+        index += 1;
+    }
+    for page in 0..STACK_SIZE / PAGE {
+        let address = STACK_END - STACK_SIZE + page * PAGE;
+        let page = boot_ram.take_page(ram)?;
+        space.map_program(ram, address, page, Access::Write)?;
+    }
+    let info = boot_ram.take_page(ram)?;
+    space.map_program(ram, INFO, info, Access::Read)?;
+
+    Ok(Taken {
+        root: ram.take(SizeBits::PAGE)?,
+        table: (table, size),
+        thread: ram.take(SizeBits::THREAD)?,
+        space,
+        info,
+        entry: program.entry(),
+    })
+}
+
+/// Copies one segment of the program into new Pages and maps them.
+///
+/// # Errors
+/// If there is not enough RAM, or two segments share a page.
+fn load_segment(
+    segment: &Segment<'_>,
+    boot_ram: BootRam,
+    space: AddressSpace,
+    ram: &mut FreeRam,
+) -> Result<(), Failure> {
+    let access = if segment.executable {
+        Access::Execute
+    } else if segment.writable {
+        Access::Write
+    } else {
+        Access::Read
+    };
+    // The rest of the last page, and pages without bytes in the file, stay zero.
+    let mut chunks = segment.bytes.chunks(PAGE as usize);
+    let mut done = 0;
+    while done < segment.size {
+        let page = boot_ram.take_page(ram)?;
+        if let Some(bytes) = chunks.next() {
+            // SAFETY: the page was taken above, so nothing else uses it, and a
+            // chunk is at most as long as a page.
+            unsafe {
+                boot_ram
+                    .at(page)
+                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            };
+        }
+        space.map_program(ram, segment.address + done, page, access)?;
+        done += PAGE;
+    }
+    Ok(())
+}
+
+/// Returns the window onto all blocks of RAM.
+///
+/// # Errors
+/// If there is no block, or the blocks overlap.
+fn window(blocks: &[Block]) -> Result<Window, Failure> {
+    let (first, others) = blocks.split_first().ok_or(BootError::NotEnoughRam)?;
+    let at = |block: &Block| (RAM_START + block.start.raw()) as *mut u8;
+    // SAFETY: `map_kernel` mapped all blocks here for reading and writing, for
+    // good. RAM always holds some value. What the kernel and the first program
+    // use of these blocks lies in no object of the core.
+    let mut window = unsafe { Window::new(at(first), first.start, first.len) };
+    for block in others {
+        // SAFETY: as above.
+        let added = unsafe { window.add(at(block), block.start, block.len) };
+        if !added {
+            return Err(Failure::Bootloader("the blocks of RAM overlap"));
+        }
+    }
+    Ok(window)
+}
+
+/// Makes the first capabilities, and tells the program about them.
+///
+/// # Errors
+/// If the core refuses an object, or its first state breaks a rule.
+fn build_core(taken: &Taken, ram: &mut FreeRam, blocks: &[Block]) -> Result<Core, Failure> {
+    let mut core = Core::new(window(blocks)?, taken.root);
+    let (table, size) = taken.table;
+    let table = core.boot_table(table, size);
+    let slot = |core: &Core, index: u32| core.slot(table, u64::from(index));
+
+    let thread = slot(&core, BootInfo::THREAD)?;
+    core.boot_object(thread, BootObject::Thread, taken.thread);
+    let space = slot(&core, BootInfo::PAGE_TABLE)?;
+    core.boot_object(space, BootObject::PageTable, taken.space.top());
+    for (index, source) in [(1, table), (2, space)] {
+        let target = core.thread_slot(thread, index)?;
+        core.copy(source, target, Rights::ALL, 0)?;
+    }
+    core.set_current(thread)?;
+
+    let mut info = BootInfo {
+        magic: BootInfo::MAGIC,
+        slots: size.bytes() / SlotAddr::SIZE - 1,
+        untyped_count: 0,
+        untyped: [0; BootInfo::MAX_UNTYPED],
+    };
+    for (index, entry) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
+        let target = slot(&core, index);
+        let Ok(target) = target else { break };
+        let Some((start, size)) = ram.next_untyped() else {
+            break;
+        };
+        core.boot_untyped(target, start, size, false);
+        *entry = u64::from(size.bits());
+        info.untyped_count += 1;
+    }
+    let page = (RAM_START + taken.info.raw()) as *mut BootInfo;
+    // SAFETY: this page was taken for the boot information, is mapped here, and
+    // is large enough and aligned. The program does not run yet.
+    unsafe { page.write(info) };
+
+    check_all(&core).map_err(Failure::Rule)?;
+    Ok(core)
+}
