@@ -13,16 +13,21 @@ A call names a slot by two numbers, written `table:index`.
 
 So `0:5` is the caller's slot 5, and `8:5` is slot 5 of the table that the caller's slot 8 names.
 
-## Errors
+**Finding a slot can fail**, in every call, with:
 
-A call that returns an error has changed nothing a program can observe.
+| Error | When |
+|---|---|
+| `InvalidSlot` | An index is past the end of its table, or `index` is 0 |
+| `EmptySlot` | The slot `table` is empty, or `table` is 0 and the caller has no CapTable |
+| `WrongKind` | The slot `table` holds something other than a CapTable |
+
+## Errors
 
 | Error | Meaning |
 |---|---|
-| `InvalidSlot` | An index is 0 or past the end of the table |
-| `EmptySlot` | A slot that must hold a capability is empty |
+| `InvalidSlot`, `EmptySlot`, `WrongKind` | As above. The last two also apply to the capability a call works on |
 | `SlotInUse` | A slot that must be empty holds a capability |
-| `WrongKind` | The capability is for a different kind of object than the call needs |
+| `InvalidType` | There is no object type with this number |
 | `InvalidSize` | The size is not allowed for this object type |
 | `InvalidCount` | The number of objects is 0 or more than 256 |
 | `NotEnoughRam` | The new objects do not fit in the Untyped |
@@ -30,24 +35,25 @@ A call that returns an error has changed nothing a program can observe.
 | `CannotCopy` | This kind of capability cannot be copied |
 | `InvalidBadge` | A badge was given for a capability that has one, or that cannot have one |
 
-If several apply, the call returns the first one in the order of its checks below.
+If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The one exception is a `revoke` that was interrupted.
 
 ## retype
 
-`retype(untyped, type, size, table, first, count)` turns part of an Untyped into `count` new objects. It puts a capability for each into the slots `first`, `first + 1` and so on of `table`.
+`retype(source, type, size, count, target)` turns part of the Untyped in slot `source` into `count` new objects. It puts a capability for each into the slot `target` and the slots after it.
 
 `size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0.
 
 Checks, in order:
 
-1. `untyped` names a slot that holds an Untyped: `InvalidSlot`, `EmptySlot`, `WrongKind`.
-2. `size` is allowed for `type`: `InvalidSize`.
-3. `count` is from 1 to 256: `InvalidCount`.
-4. For device memory, `type` is Page or Untyped: `DeviceMemory`.
-5. `table` names a CapTable, all slots from `first` to `first + count − 1` exist, and all are empty: `InvalidSlot`, `EmptySlot`, `WrongKind`, `SlotInUse`.
-6. The objects fit: `NotEnoughRam`. If the Untyped has no children, all of it counts as free. Otherwise the RAM after `used` does.
+1. `type` exists, `size` is allowed for it, and `count` is from 1 to 256: `InvalidType`, `InvalidSize`, `InvalidCount`.
+2. `source` holds an Untyped: `EmptySlot`, `WrongKind`.
+3. For device memory, `type` is Page or Untyped: `DeviceMemory`.
+4. The table of `target` has `count` slots from `target` on, and all are empty: `InvalidSlot`, `SlotInUse`.
+5. The objects fit: `NotEnoughRam`.
 
-Then, if the Untyped has no children and `used` is not 0, the kernel finishes pending destruction and resets the Untyped. The objects are placed one after another, each at a multiple of its size. The new capabilities are children of the Untyped, after its existing children.
+The objects are placed one after another at multiples of their size, starting in the free part. If they do not fit there, and the Untyped has no live children, the kernel empties its dying children, resets it, and starts from the beginning. So check 5 fails only if the objects do not fit in the free part, and either live children prevent a reset or the whole Untyped is too small.
+
+The new capabilities are children of the Untyped, after its existing children.
 
 ## copy
 
@@ -57,43 +63,44 @@ Then, if the Untyped has no children and `used` is not 0, the kernel finishes pe
 - `badge` 0 means the copy gets the source's badge. Any other value sets the copy's badge. This works only for an Endpoint or Notification capability without a badge.
 - A copy of a Page capability starts unmapped.
 
-Checks, in order: `source` holds a capability (`InvalidSlot`, `EmptySlot`), it is not an Untyped (`CannotCopy`), the badge is allowed (`InvalidBadge`), `target` is empty (`InvalidSlot`, `SlotInUse`).
+Checks, in order:
 
-To give away part of an Untyped, retype it into smaller Untypeds.
+1. `source` holds a capability: `EmptySlot`.
+2. It is not an Untyped: `CannotCopy`.
+3. The badge is allowed: `InvalidBadge`.
+4. `target` is empty: `SlotInUse`.
 
 ## move
 
 `move(source, target)` moves a capability to an empty slot. Its parent, children, rights and badge stay the same. The source becomes empty.
 
-Checks, in order: `source` holds a capability (`InvalidSlot`, `EmptySlot`), `target` is empty (`InvalidSlot`, `SlotInUse`).
+Checks, in order: `source` holds a capability (`EmptySlot`), `target` is empty (`SlotInUse`). Moving a capability to its own slot fails with `SlotInUse`.
 
 ## delete
 
 `delete(slot)` empties a slot. Copies of the capability keep working. Its children become children of its parent, in the same place among the parent's children.
 
-If it was the last capability for its object, the object is destroyed, as [Objects](objects.md) describes. The call returns when all destruction is finished, including any that an earlier call left pending.
+If it was the last capability for its object, the object dies, as [Objects](objects.md) describes. The call does not wait until a dying container is empty.
 
-Deleting an empty slot succeeds. The only error is `InvalidSlot`.
+Deleting an empty slot succeeds. The only errors are those of finding the slot.
 
 ## revoke
 
-`revoke(slot)` deletes all descendants of a capability. The capability itself stays.
+`revoke(slot)` deletes all descendants of a capability, and empties the dying containers among them. The capability itself stays. If the slot is empty, the error is `EmptySlot`.
 
-It deletes the descendants first, then finishes all pending destruction. The errors are `InvalidSlot` and `EmptySlot`.
+When the call succeeds, nothing made from the capability is left. After revoking an Untyped, all its RAM can be used again.
 
-A program can revoke a capability that its own thread or CapTable descends from. The capability, the caller or its table may then be destroyed along with the rest.
+**Revoke from outside.** A capability can lie in a CapTable that is itself one of its descendants. Revoking it then destroys that table, and the capability with it. The call stops with `EmptySlot`, and descendants it has not reached stay, as children of the capability's parent. If the calling thread is a descendant, the call stops as soon as the thread dies. seL4 has the same limits. To avoid them, revoke from a thread and a table that do not descend from the capability.
+
+**Revoke is sure to finish only if it is faster than the copying.** Another thread that holds a descendant can copy it or retype it between two steps. A caller with a higher priority than those threads always finishes.
 
 ## Long calls
 
-`retype`, `delete` and `revoke` can take many steps. Interrupts stay off inside the kernel, so these calls work in steps of bounded length. When an interrupt is waiting, the kernel handles it and then runs the same call again from the start, with the same arguments. Each run continues where the last one stopped, because the finished part is already done:
+`retype` and `revoke` can take many steps. Interrupts stay off inside the kernel, so these calls work in steps of bounded length. When an interrupt is waiting, the kernel handles it and then runs the same call again from the start, with the same arguments. Each run continues where the last one stopped, because the finished part is already done: fewer descendants are left, or `used` is lower.
 
-| Call | What is already done when it runs again |
-|---|---|
-| `delete` | The slot is empty, so only pending destruction is left |
-| `revoke` | Fewer descendants are left |
-| `retype` | Less destruction is pending, and `used` is lower |
+Other threads can run in between. If one of them deletes the capability being revoked, the next run fails with `EmptySlot`, and the remaining descendants stay. If it also puts another capability into the slot, the next run revokes that one. Threads that share a CapTable must agree on who uses which slot.
 
-Other threads can run in between. If one of them deletes the capability being revoked, the repeated call fails with `EmptySlot`. The remaining descendants then stay, as children of the deleted capability's parent.
+`copy`, `move` and `delete` always finish in one run.
 
 ## Example: taking memory back
 
@@ -110,3 +117,7 @@ slot 90 (server)   Untyped at 0x4a2000
 | `revoke(0:50)` | The shell's slot 7 is empty. The server still has the Page |
 | `delete(0:50)` instead | The shell keeps its copy, now a child of slot 90. The Page lives on |
 | `revoke(0:90)` instead | Slots 50 and 7 are empty and the Page is destroyed. The RAM can be reused |
+
+## Open questions
+
+- **For M4:** a sender may already be waiting at an Endpoint when its capability is revoked. seL4 has a separate call to remove such senders by badge. Whether locOS needs one is not decided.

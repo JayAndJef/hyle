@@ -28,7 +28,7 @@ Known bugs in `legacy/` stay. Effort goes into the replacement. *Proposed.*
 
 ## 7. One kernel stack, one CPU, and no interrupts inside the kernel
 
-No system call can be interrupted halfway, so the kernel needs no locks and cannot deadlock on one. The cost is that long operations delay interrupts, so they work in bounded steps. *Proposed.*
+Nothing else runs while the kernel is working, so it needs no locks and cannot deadlock on one. The cost is that long operations delay interrupts. They therefore work in short steps and let interrupts in between two steps. *Proposed.*
 
 ## 8. The kernel never follows a pointer from a program
 
@@ -44,7 +44,7 @@ A copy of a capability works on its own. The object is destroyed when its last c
 
 ## 11. Large objects are destroyed step by step
 
-Destroying a CapTable means deleting every capability in it, which can destroy further tables. The kernel puts such an object on a list and empties it one slot at a time. This handles tables that contain each other without recursion, which could overflow the kernel stack. *Proposed.*
+Destroying a CapTable means deleting every capability in it, which can destroy further tables. The kernel puts such an object on a list and empties it one slot at a time. This handles tables that contain each other without recursion, which could overflow the kernel stack. Whoever owns the RAM can finish the job by revoking it, and the kernel does the rest in the background. A review showed that one shared queue, which every caller had to finish, would let one program block the others. *Proposed.*
 
 ## 12. Replies go through Reply objects
 
@@ -100,4 +100,15 @@ seL4 allows one level of copies, plus one for badges: a copy of a copy is a sibl
 
 ## 25. An Untyped cannot be copied
 
-Exactly one capability names each Untyped, so there is one `used` mark and no question of who may retype. To share free RAM, split it with retype. *Differs from seL4, which allows a copy while the Untyped has no children; added in M1.*
+Exactly one capability names each Untyped, so there is one `used` mark and no question of who may retype. To lend free RAM and be able to take it back, retype it into a smaller or equal Untyped and give that away. *Differs from seL4, which allows a copy while the Untyped has no children; added in M1.*
+
+## 26. Smaller differences from seL4
+
+- The size of a CapTable is given in bytes, as for an Untyped. seL4 counts slots.
+- A size given for a type with a fixed size is an error. seL4 ignores it.
+- The third right, Extra, also decides whether a Page can be executable. seL4 has no such right for Pages.
+- There is no separate right for sending only a reply capability, because replies use Reply objects.
+- There are no calls that move and change a capability at once, or swap two.
+- Deleting a CapTable does not wait until it is empty.
+
+*Added in M1.*

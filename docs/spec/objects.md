@@ -61,6 +61,8 @@ There are three rights. What each allows depends on the kind of object:
 
 Capabilities of other kinds have no rights field. Holding one allows everything that can be done with the object.
 
+On an Endpoint, seL4 calls the Extra right Grant.
+
 A new object's first capability has every right. A copy can have fewer rights, never more.
 
 ## Untyped
@@ -73,11 +75,11 @@ start            start + used                 start + size
 ```
 
 - New objects are placed at the first suitable address at or after `start + used`. The `used` mark then moves to the end of the last one.
-- `used` goes back to 0 only by a **reset**. This happens during a retype, when the Untyped has no children and no object is dying.
+- `used` goes back to 0 only by a **reset**. This happens during a retype, when the new objects do not fit in the free part and the Untyped has no children.
 - A reset clears the RAM up to `used`, in steps of at most 4,096 bytes, starting from the end. After each step it lowers `used`, so it can stop halfway and continue later.
-- An Untyped may cover device memory instead of RAM. It can only become Pages and smaller Untypeds, which are device memory too. The kernel never reads, writes or clears device memory.
+- An Untyped may cover device memory instead of RAM. It can only become Pages and smaller Untypeds, which are device memory too. The kernel never reads, writes or clears device memory, so resetting it only sets `used` to 0.
 
-At boot every Untyped has `used` equal to its size, because the kernel does not know what the RAM contains. The first retype resets it.
+An Untyped made by retype starts with `used` 0. At boot every Untyped has `used` equal to its size, because the kernel does not know what the RAM contains. The first retype resets it.
 
 ### Example
 
@@ -93,16 +95,32 @@ after:   slot 90   Untyped at 0x4a2000, size 8 KiB, used 8 KiB
            slot 51   Page at 0x4a3000
 ```
 
-Another retype of slot 90 now fails, because nothing is free. If the program revokes slot 90, slots 50 and 51 become empty. The next retype of slot 90 clears the 8 KiB, lowers `used` to 0, and can use the RAM again.
+Another retype of slot 90 now fails, because nothing is free. If the program revokes slot 90, slots 50 and 51 become empty. The next retype of slot 90 finds nothing free and no children. It clears the 8 KiB, lowers `used` to 0, and can use the RAM again.
+
+### Lending free RAM
+
+Exactly one capability names each Untyped, and it cannot be copied. A program that moves an Untyped to another program no longer has a capability to revoke. To be able to take it back, first retype it into one Untyped of the same size, then give that one away. Revoking the outer Untyped takes back the inner one and everything made from it.
 
 ## When an object dies
 
-An object is live as long as at least one capability names it. When the last one is deleted, the kernel destroys the object:
+An object is live as long as at least one capability names it. What happens when the last one is deleted depends on the object:
 
-- An Endpoint, Notification, Reply, Page or PageTable is finished at once.
-- A container becomes **dying**. The kernel deletes the capabilities in its slots one at a time, which can make further objects die. The container is finished when all its slots are empty.
-- An Untyped is never destroyed. Deleting its capability removes only that record. Everything made from it stays live, and its children become children of its parent.
+- **Endpoint, Notification, Reply, Page, PageTable:** finished at once. *(M3 and M4 may change this for objects that many threads wait on or many Pages are mapped through.)*
+- **Container:** it becomes **dying**. The kernel empties its slots one at a time, which can make further objects die. The container is finished when all its slots are empty. A dying Thread never runs again, from the moment its last capability is deleted.
+- **Untyped:** it stops existing. Everything made from it stays live and becomes a child of its parent.
 
-RAM of a dying object is not free. A reset therefore first finishes all destruction that is still pending, anywhere in the system.
+### Who empties a dying container
 
-**A cycle keeps itself alive.** If a CapTable holds the only capability to itself, it is live although no program can reach it. The same goes for two tables that name each other. Revoking the Untyped they came from destroys them.
+A dying container takes the place of its last capability in the derivation tree. It therefore still counts as a child of the Untyped it was made from, and that Untyped cannot be reset. Three things empty it:
+
+1. `revoke` of the Untyped it was made from, or of one further up.
+2. `retype` of that Untyped, when it needs to reset it.
+3. The kernel, a little at a time, on timer ticks and when no thread wants to run.
+
+So whoever owns the RAM can always get it back without waiting for anyone else's destruction. Nobody pays for a container made from someone else's RAM, apart from the small share on timer ticks.
+
+**Until its turn comes, a capability in a dying container still counts.** A Thread whose only capability is in a dying CapTable keeps running until the kernel reaches that slot. To be sure that something is gone, revoke the Untyped it was made from.
+
+### Cycles
+
+If a CapTable holds the only capability to itself, it is live although no program can reach it. The same goes for two tables that name each other. Revoking the Untyped they came from destroys them.

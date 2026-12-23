@@ -43,26 +43,48 @@ after:   U: A, X, Y, C
 
 ## Deleting
 
-`delete(slot)` has two parts:
+`delete(slot)` takes a fixed number of steps:
 
-1. **Remove.** Check whether this is the last capability for its object. Splice the slot out of the tree and make it empty. If it was the last, destroy the object: a container goes onto the list of dying containers, and every other object is finished.
-2. **Drain.** While the list is not empty, take the first dying container and remove the capability in its next slot. When all its slots are empty, take it off the list.
+1. Check whether this is the last capability for its object: compare it with `prev`, `next` and `first_child`.
+2. If it is the last one for a container, **move its place in the tree to the container's header**. The header becomes a slot of kind Dying, and the container goes onto the list of dying containers.
+3. Otherwise splice the slot out of the tree. If it was the last one, finish the object.
+4. Make the slot empty.
 
-The list uses each dying container's own header for its link, so it needs no extra RAM. New entries go to the front. A dying container that contains the last capability to another container is therefore paused while the inner one is emptied. Its header remembers which slot is next.
+```text
+before:  U: A, T, C        T is the last capability for the table at 0x4000
 
-`revoke(slot)` removes the first child until there is none, then drains. It does not drain earlier, because draining could delete the very capability being revoked.
+after:   U: A, D, C        D is the header at 0x4000, of kind Dying
+```
+
+A header is 64 bytes, the same as a slot, so it needs no extra RAM. Since the header has the address of its object, the children of U stay in address order. While D is there, U has a child and cannot be reset.
+
+**The list of dying containers** lets the kernel find them on a timer tick. A dying container has no children, so its header's two child links are free, and they hold the list's links. New entries go to the end.
+
+**Emptying** a dying container deletes the capability in its next slot, as `delete` does. The header remembers which slot is next. When no slot is left, the kernel takes the header out of the tree and the list, and the container is finished. There is no recursion: a container that dies on the way gets its own place in the tree and the list.
+
+`revoke(slot)` repeats this until the capability has no children:
+
+- If the first child is a dying container, empty one of its slots.
+- Otherwise delete the first child.
+
+`retype` does the same with dying children only, and stops at the first live one.
 
 ## Stopping halfway
 
-Interrupts are off while the kernel runs, so no call may take long. `retype`, `delete` and `revoke` take a `Budget`: a number of steps. A step is one capability removed, one empty slot skipped, or at most 4,096 bytes cleared. When the budget runs out, the call returns `Progress::Unfinished`. The kernel then lets a waiting interrupt in, and repeats the call later.
+Interrupts are off while the kernel runs, so no call may take long. `retype`, `revoke` and `sweep` take a `Budget`: a number of steps. A step is one slot emptied or skipped, or at most 4,096 bytes cleared. A budget is easier to test than asking for interrupts inside `kcore`: a test can stop after every possible number of steps.
 
-A budget is easier to test than checking for interrupts inside `kcore`: a test can stop after every possible number of steps.
+`retype` and `revoke` return `Progress::Unfinished` when they must run again. The kernel then lets a waiting interrupt in, **looks up all slots again**, and repeats the call. Two rules make this safe:
+
+- **A run ends when it finishes a container.** That container may have held the slots the call was given, so their addresses must not be used any more.
+- **A run of `retype` either prepares or creates.** If it had to empty a container or clear RAM, it returns `Unfinished`, even if budget is left. Only a run that needed no preparation creates the objects, all at once.
+
+Every run makes progress if its budget is at least 1. A budget of 0 is not allowed.
 
 ## RAM
 
 `Window` is the only way to reach RAM that holds kernel objects. It knows where a range of physical addresses is visible: through the kernel's own mapping on a real computer, or in a buffer in a test. Every access is checked against the range. An access outside it is a kernel bug, and the kernel stops.
 
-When an object is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot or header contains.
+When an object in ordinary RAM is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot contains. Device memory is outside the window and is never touched.
 
 ## Modules
 
@@ -74,7 +96,7 @@ When an object is finished, `Window::retire` marks its RAM as dead. Under Miri t
 | `slot.rs` | `SlotAddr`, loading and storing slots | No |
 | `tree.rs` | Inserting, removing and moving slots in the tree | No |
 | `untyped.rs` | Where new objects go: arithmetic only | No |
-| `container.rs` | Headers of CapTables and Threads, and the dying list | No |
+| `container.rs` | Dying containers: their headers, their list and emptying them | No |
 | `ops.rs` | `Core` and the operations | No |
 | `invariants.rs` | `check_all` | No |
 
@@ -85,7 +107,7 @@ When an object is finished, `Window::retire` marks its RAM as dead. Under Miri t
 ```rust,ignore
 // abi
 pub enum Error {
-    InvalidSlot, EmptySlot, SlotInUse, WrongKind, InvalidSize,
+    InvalidSlot, EmptySlot, SlotInUse, WrongKind, InvalidType, InvalidSize,
     InvalidCount, NotEnoughRam, DeviceMemory, CannotCopy, InvalidBadge,
 }
 
@@ -101,6 +123,10 @@ impl Window {
 pub struct Rights { pub read: bool, pub write: bool, pub extra: bool }
 impl Rights { pub const ALL: Self; pub const NONE: Self; }
 
+impl ObjectType {
+    /// Decodes the arguments of a retype call.
+    pub fn new(kind: u64, size: u64) -> Result<Self, Error>;
+}
 pub enum ObjectType {
     Untyped(SizeBits), CapTable(SizeBits),
     Thread, Endpoint, Notification, Reply, PageTable, Page,
@@ -109,6 +135,9 @@ pub enum ObjectType {
 pub enum Cap {
     Empty,
     Root,
+    /// The header of a dying container with `slots` slots. `next` is the first
+    /// that may still hold a capability.
+    Dying { object: PhysAddr, slots: u64, next: u64 },
     Untyped { start: PhysAddr, size: SizeBits, used: u64, device: bool },
     CapTable { object: PhysAddr, size: SizeBits },
     Thread { object: PhysAddr },
@@ -121,7 +150,7 @@ pub enum Cap {
 
 // kcore::ops
 pub struct Budget { /* steps left */ }
-impl Budget { pub const fn new(steps: u32) -> Self; }
+impl Budget { pub const fn new(steps: NonZeroU32) -> Self; }
 
 pub enum Progress { Done, Unfinished }
 
@@ -140,13 +169,19 @@ impl Core {
     /// Returns the capability in a slot.
     pub fn cap(&self, slot: SlotAddr) -> Cap;
 
-    pub fn retype(&mut self, untyped: SlotAddr, kind: ObjectType, table: SlotAddr,
-        first: u64, count: u64, budget: &mut Budget) -> Result<Progress, Error>;
+    /// Finds `count` neighbouring slots, starting at `first`.
+    pub fn slots(&self, table: SlotAddr, first: u64, count: Count) -> Result<Slots, Error>;
+
+    pub fn retype(&mut self, source: SlotAddr, kind: ObjectType, target: Slots,
+        budget: &mut Budget) -> Result<Progress, Error>;
     pub fn copy(&mut self, source: SlotAddr, target: SlotAddr,
         rights: Rights, badge: u64) -> Result<(), Error>;
     pub fn move_cap(&mut self, source: SlotAddr, target: SlotAddr) -> Result<(), Error>;
-    pub fn delete(&mut self, slot: SlotAddr, budget: &mut Budget) -> Progress;
+    pub fn delete(&mut self, slot: SlotAddr);
     pub fn revoke(&mut self, slot: SlotAddr, budget: &mut Budget) -> Result<Progress, Error>;
+    /// Empties dying containers, oldest first. The kernel calls this on timer
+    /// ticks and when no thread wants to run. `Done` means none is left.
+    pub fn sweep(&mut self, budget: &mut Budget) -> Progress;
 }
 
 // kcore::invariants
@@ -155,17 +190,21 @@ pub fn check_all(core: &Core) -> Result<(), Violation>;
 pub struct Violation { pub rule: u8, pub place: PhysAddr }
 ```
 
-`ObjectType` already contains a valid size, so the kernel reports `InvalidSize` when it decodes the call's arguments: `ObjectType::new(type, size)` does this in `cap.rs`. The minimum sizes, 6 for Untyped and 7 for CapTable, are checked there too.
+Two more small types keep wrong values out. `Count` is a number from 1 to 256. `Slots` is a range of neighbouring slots in one table, which `Core::slots` has checked to exist, but not to be empty.
 
-**A `SlotAddr` goes stale.** It is the address of a slot, not a capability. After `retype`, `delete` or `revoke`, the table it was in may be gone, so the caller looks the slot up again.
+**The order of checks.** The kernel decodes `type`, `size` and `count` first, then finds the slots `source` and `target`, then calls `Core::retype` for the remaining checks. This is the order the specification asks for.
+
+**A `SlotAddr` goes stale.** It is the address of a slot, not a capability. Every `SlotAddr` passed in must lie in a live container. After a call that takes a budget, the table it was in may be gone, so the caller looks the slot up again.
+
+**A Thread's slots.** `Core::thread_slot(thread: SlotAddr, index: u64)` finds slot 1 to 3 of the Thread that a capability names, as `slot` does for a CapTable. In M3 the thread calls use it. Until then only tests do.
 
 ## How check_all works
 
-It needs no extra memory, so a debug kernel can run it too.
+It needs no extra memory, so a debug kernel can run it too, on a small system.
 
-1. It walks the whole tree from the root, following the links. At each slot it checks rules 1, 4, 7, 8, 9, 10 and 11 against the parent and the neighbours. Because siblings are in address order, comparing neighbours is enough to find any overlap.
-2. It counts the capabilities it visits. Separately it counts the non-empty slots of all live and dying containers. The two must be equal, or some slot is missing from the tree (rule 7).
-3. It walks the list of dying containers (rule 12).
+1. It walks the whole tree from the root, following the links. At each slot it checks rules 1, 4, 7, 8, 10, 11, 12 and 13 against the parent and the neighbours. Because siblings are in address order and children lie inside their parent, comparing neighbours is enough to find any overlap.
+2. For each container it meets, live or dying, it checks that every non-empty slot can reach the root by following the links upwards. It also counts those slots. The total must equal the number of slots the walk visited (rule 9).
+3. It checks that the list of dying containers and the Dying headers in the tree match (rule 14), and that empty slots and live headers are zero (rule 15).
 4. It checks that the free part of every Untyped is zero (rule 3).
 
-Rule 2 is about a change, not a state, so `check_all` cannot see it. Rule 3 and the tests against the reference model cover its effects.
+Rule 2 is about a change, not a state, so `check_all` cannot see it. The tests against the reference model cover its effects.
