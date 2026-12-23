@@ -45,7 +45,7 @@ const WORD_OFFSETS: [u64; 4] = [512, 520, 528, 536];
 /// Where an Endpoint or Notification remembers its first waiting Thread, and a
 /// Reply its Thread. The header of a dying object has its `position` there, so a
 /// Thread can leave a dying object in the same way as a live one.
-const WAITING: u64 = 48;
+pub(crate) const WAITING: u64 = 48;
 /// Where a Notification has its bits.
 const BITS: u64 = 56;
 

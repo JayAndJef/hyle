@@ -238,7 +238,7 @@ fn start_dying(
         Container::CapTable(_) | Container::Thread => mem.is_zero(object, SlotAddr::SIZE),
         // A Notification where a Thread waits has no bits set.
         Container::Endpoint | Container::Notification => {
-            mem.is_zero(object, 48) && message::load_bits(mem, object) == 0
+            mem.is_zero(object, message::WAITING) && message::load_bits(mem, object) == 0
         }
     };
     assert!(
