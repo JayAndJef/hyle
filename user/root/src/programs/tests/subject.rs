@@ -102,6 +102,8 @@ pub(super) struct Seen {
     pub(super) memory: BTreeSet<u64>,
     /// How many Pages of RAM belong to nobody.
     pub(super) free: u64,
+    /// How many pieces of 4 Pages are free as a whole.
+    pub(super) free_pieces: u64,
 }
 
 impl Seen {

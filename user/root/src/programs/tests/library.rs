@@ -19,7 +19,7 @@ use protocol::programs::{Ending, ObjectKind, Permission, PortRange, StartAddress
 use protocol::{Badge, Error, Message, ProgramNumber};
 
 use super::subject::{Arrived, Computer, Event, Given, Seen, Subject, Thread as SeenThread};
-use crate::fake::{Fake as Ram, Object};
+use crate::fake::{ChunkState, Fake as Ram, Object};
 use crate::frames::ChunkNote;
 use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
 use crate::memory::{self, FrameNote, Memory, Program as MemoryNote};
@@ -232,8 +232,11 @@ impl Subject for Real<'_> {
     }
 
     fn seen(&self) -> Seen {
+        let chunks = self.machine.ram.chunks().iter();
+        let free = chunks.filter(|state| **state == ChunkState::Free);
         Seen {
             free: self.memory.free_pages(),
+            free_pieces: free.count().try_into().unwrap(),
             ..self.machine.seen()
         }
     }

@@ -384,9 +384,9 @@ fn only_the_creator_can_name_a_program() {
     }
 }
 
-/// The page says that `create` can fail although up to 83 Pages are free.
+/// Enough Pages are free, but too few next to each other. With 21 whole pieces, it always works.
 #[test]
-fn an_empty_program_fits_into_84_free_pages() {
+fn create_needs_free_pages_next_to_each_other() {
     let mut world = World::on(computer(360, 1000));
     // 256 Pages that are all used.
     let place = protocol::memory::Place::Any(protocol::memory::Pages::new(256).unwrap());
@@ -404,11 +404,21 @@ fn an_empty_program_fits_into_84_free_pages() {
         let range = protocol::memory::Range::new(start, three).unwrap();
         world.memory(1, MemoryRequest::Unmap { range }).unwrap();
     }
-    let free = world.seen().free;
-    assert!(free >= 84);
-    let answer = world.ask(1, create(80, 0));
-    assert!(
-        matches!(answer, Some(Ok(_))),
-        "{answer:?} with {free} free Pages"
+    let before = world.seen();
+    assert!(before.free >= 84);
+    assert_eq!(world.refused(1, create(80, 0)), Error::OutOfMemory);
+    let after = world.seen();
+    assert_eq!(
+        (after.free, after.free_pieces),
+        (before.free, before.free_pieces)
     );
+    // The fourth ones too, until exactly 21 pieces are free.
+    let one = protocol::memory::Pages::new(1).unwrap();
+    for piece in 0..21 - before.free_pieces {
+        let start = protocol::memory::Address::new(address + (4 * piece + 3) * 4096).unwrap();
+        let range = protocol::memory::Range::new(start, one).unwrap();
+        world.memory(1, MemoryRequest::Unmap { range }).unwrap();
+    }
+    assert_eq!(world.seen().free_pieces, 21);
+    world.ok(1, create(80, 0));
 }

@@ -1363,6 +1363,8 @@ impl Subject for Tiny {
     fn seen(&self) -> Seen {
         let mut seen = Seen {
             free: self.free(),
+            // It hands out no pieces, so its Pages are never scattered.
+            free_pieces: self.free() / 4,
             ..Seen::default()
         };
         for (number, program) in &self.programs {

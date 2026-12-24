@@ -40,9 +40,9 @@ const STEP_PAGES: u64 = 256;
 /// How many programs one step tells of an end, or gives a service for which they wait.
 const STEP_PROGRAMS: usize = 64;
 
-/// How many free Pages are always enough for a new program. With 80 to 83, it depends on how
-/// they lie.
-const ENOUGH: u64 = 84;
+/// How many free pieces of 4 Pages are always enough for a new program. With fewer, it depends
+/// on how the other free Pages lie.
+const ENOUGH: u64 = 21;
 
 /// The most Pages that three PageTables of each level count for two places.
 const MOST_TABLES: u64 = 12;
@@ -155,6 +155,8 @@ pub(super) struct Model {
     pub(super) init_ending: Option<Ending>,
     /// How many Pages were free at the end of the last message or step.
     free: u64,
+    /// How many pieces were free as a whole then.
+    free_pieces: u64,
 }
 
 impl Model {
@@ -171,6 +173,7 @@ impl Model {
             owners: BTreeMap::new(),
             init_ending: None,
             free: seen.free,
+            free_pieces: seen.free_pieces,
         };
         model.add(0, computer.given, 62);
         let init = model.program(1);
@@ -786,7 +789,7 @@ impl Model {
         let can_fit = own.own.least + least + limit <= own.limit;
         if count(certain) < self.computer.places && can_fit {
             allowed.push(Some(Ok(([self.next, 0, 0, 0], None))));
-            if self.free < ENOUGH {
+            if self.free_pieces < ENOUGH {
                 allowed.push(Some(Err(Error::OutOfMemory)));
             }
         }
@@ -986,6 +989,7 @@ impl Model {
             );
         }
         self.free = seen.free;
+        self.free_pieces = seen.free_pieces;
     }
 
     /// How much of a program the kernel has.
