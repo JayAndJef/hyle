@@ -11,8 +11,9 @@ use abi::{Error, SlotName, number};
 fn call(number: u64, arguments: [u64; 5]) -> Result<(), Error> {
     let [a, b, c, d, e] = arguments;
     let result: u64;
-    // SAFETY: the kernel changes no register but these three. No call here
-    // changes memory that this program uses.
+    // SAFETY: the kernel changes no register but these three, and writes to no memory of
+    // this program. `unmap` and `revoke` can take Pages away from it, if it names its own.
+    // Using one after that is a fault, which ends the program.
     unsafe {
         asm!(
             "syscall",

@@ -1,9 +1,10 @@
 //! How a program starts.
 
-/// Makes `$main` the start of the first program. It gets the boot information and must
-/// not return.
+/// Makes `$main` the start of the first program, the one that the kernel starts. It gets the
+/// boot information and must not return.
 ///
-/// All other programs use [`main!`](crate::main).
+/// All other programs use [`main!`](crate::main). They start with another number in `rdi`,
+/// which would be taken for the address of the boot information.
 #[macro_export]
 macro_rules! program {
     ($main:path) => {

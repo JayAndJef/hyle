@@ -77,7 +77,7 @@ The numbers 1 to 99 mean the same for every server:
 | 7 | `OutOfMemory` | The computer has no free RAM left for this |
 | 8 | `Gone` | The server has ended, or has given up this request |
 
-If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them.
+If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them. A badge that [the root program gives nobody](#who-is-asking) counts before all of them.
 
 From 100 on, each protocol has errors of its own. If a second protocol needs one of them, the error also gets a number in the common list. The first protocol goes on using its old number, and all others use the new one.
 
@@ -122,7 +122,7 @@ There is one buffer for each client and server, also if the server offers severa
 
 - **It is full of zeros at first,** also if another client had these Pages before. Otherwise it would show what that client has written.
 - **It lasts until the client or the server ends.** Asking again returns the same number. The client can unmap the buffer and map it again, but not give it back.
-- A request that needs the buffer gets `NotAllowed` if the client has not asked for one yet. A place or a length outside the buffer is an `InvalidArgument`.
+- A request that needs the buffer gets `NotAllowed` if the client has not asked for one yet. That counts before any mistake in a place or a length. A place or a length outside the buffer is an `InvalidArgument`. If each of the two would fit alone, but not together, the later of their words is the wrong one.
 
 **The Pages always belong to the server.** A client could otherwise take them away at any moment, and the server would crash. A server must never read or write memory that belongs to a client.
 
@@ -169,7 +169,7 @@ Only the root program knows when a program ends, whether by itself, by a fault, 
 **A server ends:**
 
 1. The root program takes back the memory from which it has made the server's Endpoint and Replies. That also takes away every client's capability for the server. The memory must not hold anything else, and the kernel wakes nobody before this happens.
-2. Each waiting `call` returns `Cancelled` or `NoReply`, and later ones fail with `EmptySlot`. The runtime turns all three into `Gone`. Only if the request carried a capability can `EmptySlot` also mean that this one is missing, so the runtime looks there first. If it is missing or cannot be sent, the runtime returns `InvalidArgument` with 5 without asking the server.
+2. Each waiting `call` returns `Cancelled` or `NoReply`, and later ones fail with `EmptySlot`. The runtime turns all three into `Gone`. Only if the request carried a capability can `EmptySlot` also mean that this one is missing, so the runtime looks there first. If it is missing or cannot be copied, the runtime returns `InvalidArgument` with 5, and the server hears nothing. A slot number that does not exist and a missing right are mistakes of another kind: they give `NotAllowed`.
 3. The request may or may not have been carried out.
 
 A client that waits for a *signal* from the server is not in a `call`, so nothing wakes it. That is why it asks to be told when the server ends. To connect gives it the number of the server.

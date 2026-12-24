@@ -12,7 +12,7 @@ use ktest::say;
 use protocol::{
     Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest, example,
 };
-use runtime::calls::SystemCalls;
+use runtime::calls::{SlotCalls, SystemCalls};
 use runtime::client::Connection;
 use runtime::either::Either;
 use runtime::example::ExampleServer;
@@ -309,6 +309,13 @@ pub fn run() {
     wait_for(&ENDED, 1);
     let own = Connection::new(own);
     assert_eq!(own.ask(&Request::Fetch), Err(Failure::Error(Error::Gone)));
+    // The capability to send is there, so it is the server that is missing.
+    let valid = kit.object(object::NOTIFICATION, 0);
+    let gone = own.ask(&Request::Listen(valid));
+    assert_eq!(gone, Err(Failure::Error(Error::Gone)));
+    assert!(!SystemCalls.is_empty(valid));
+    SlotCalls::delete(&mut SystemCalls, valid);
+    assert!(SystemCalls.is_empty(valid));
     kit.finish();
     say!("ktest: a server kept requests, and outlived one of its clients");
 }

@@ -40,7 +40,8 @@ pub struct Buffer {
     size: usize,
 }
 
-/// A place or a length is not inside the buffer. A server answers `InvalidArgument`.
+/// A place or a length is not inside the buffer. A server answers `InvalidArgument`, with the
+/// word of the one that is wrong. If only both together are, that is the later word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutsideBuffer;
 
