@@ -13,6 +13,8 @@
 | M6 | What servers need: waiting for a message and a signal at once, an archive with more programs, and more facts about the computer |
 | M7 | Floating point and vectors in programs: x87, MMX, SSE and AVX, and AVX-512 in Threads of 4,096 bytes. Bases of `fs` and `gs` for each Thread |
 
+Work on programs that run on this kernel has begun. `user/runtime` is the library on which they are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. The [example server](spec/example-server.md) uses it.
+
 ## Not done
 
 - Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel.
@@ -22,6 +24,8 @@
 - A Thread cannot send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
+- The root program does not exist yet, so nothing starts other programs, and no server hears when a client ends.
+- The runtime cannot map a buffer yet. Its code for copying in and out is tested only on the host, and no server uses it.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 
 ## What the checks do not cover
@@ -41,6 +45,8 @@
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried has 18 KB.** Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
+- **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
+- **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
 ## Assumed

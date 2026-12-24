@@ -1,0 +1,138 @@
+# Design: the runtime
+
+`user/runtime` is the library on which every program is built. It holds the start of a program, the system calls, and the rules of [the protocol for servers](../spec/protocol.md) that are the same for all of them.
+
+**Not done:** mapping a buffer, requests to the root program, a heap, and more than one Thread in a program. A server therefore does not hear by itself when a client ends.
+
+## Parts
+
+| Module | Does | Tested |
+|---|---|---|
+| `kernel` | Makes the system calls | In QEMU |
+| `client` | Sends a typed request, and returns a typed answer or a failure | On the host and in QEMU |
+| `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
+| `calls` | Two small traits: the system calls that `client` and `server` need | |
+| `stand_in` | Imitates the kernel for tests | On the host |
+| `buffer` | Copies in and out of shared Pages | On the host |
+| `example` | [The example server](../spec/example-server.md), to copy | On the host and in QEMU |
+
+"On the host" means with `cargo test`, on the system where locOS is compiled.
+
+Unsafe code is only in `kernel`, `buffer`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
+
+## A server is a struct
+
+A server implements the trait `Server` and knows nothing about the kernel:
+
+| Function | Called when | Returns |
+|---|---|---|
+| `request` | A valid request arrives | An answer, an error, "kept", or "no answer" |
+| `signal` | Somebody has signalled the server | Nothing |
+| `given_up` | The loop has ended a request that the server had kept | Nothing |
+| `fault` | A Thread has caused a fault. Only the root program needs this | Whether the Thread continues |
+
+Only `request` must be written. The others do nothing by default, and `fault` stops the Thread.
+
+`request` gets a `Call`. With it, the server learns who asks, keeps the request, or takes the capability that came with it. In all functions but `given_up`, the server can also answer requests that it has kept before, signal its clients, and delete capabilities.
+
+**Two protocols on one Endpoint** are one type, `Either<A, B>`. The loop decodes the first one, and tries the second if the first does not know the operation.
+
+## The loop
+
+`Loop::run` repeats two steps:
+
+1. **Receive.** It sends the answer to the last message and waits for the next one, with a Reply that is free. Usually that is one call, `reply_recv`.
+2. **Handle.** It checks the badge, ends an older request of the same program, decodes the message and calls the server. What the server returns is stored for the next step 1.
+
+What the loop does so that no server has to:
+
+| Rule | How |
+|---|---|
+| A program has at most one kept request | Before the new message is even decoded, the older request gets `Gone`, and the server hears of it through `given_up` |
+| A fault does not end a kept request | Only badges without bit 63 count for the rule above |
+| One Reply is always free | `keep` fails with `LimitReached` if no other Reply is free |
+| Strange badges get `NotAllowed` | The server never sees such a message |
+| A capability that nobody asked for is deleted | If the server has not taken it by the end of `request`, the loop deletes it before it waits again |
+| Every request gets an answer | See the next section |
+| The Notification is named in each call | The trait below the loop takes it as an argument of every call that waits |
+
+### No answer gets lost
+
+- **The client has disappeared.** `reply` then fails with `NoCaller`, and `reply_recv` does not even report it. Both mean that the Reply is free again.
+- **The capability for an answer has disappeared.** `reply` has sent nothing then, so the loop answers with `Gone`. An answer with a capability always takes two calls, `reply` and `recv`. After an error from `reply_recv`, the loop could not tell which of the two parts had failed.
+- **The server cannot receive any more.** If `reply_recv` refuses to wait, it has not sent the answer either. The loop sends it with `reply` before it ends.
+- **The server says "no answer".** The root program does so if it has ended the Thread that asks. If somebody waits all the same, that one gets `Gone`. Otherwise its Reply would stay in use for ever.
+
+### Keeping a request
+
+`keep` returns a `Kept`, which is used up by answering. It holds the slot of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
+
+**Example:** a server has the Replies in the slots 11 and 12.
+
+| Step | What happens | Reply 11 | Reply 12 |
+|---|---|---|---|
+| 1 | Program 5 sends a request, and the server keeps it | Program 5 | Free |
+| 2 | Program 6 sends one that the server wants to keep. No other Reply is free, so it gets `LimitReached` | Program 5 | Free |
+| 3 | Program 5 sends another request. The first one gets `Gone`. The server keeps the second one | Free | Program 5 |
+| 4 | A signal comes, and the server answers program 5 | Free | Free |
+
+If the server still used the `Kept` from step 1 in step 4, nothing would happen.
+
+## Asking a server
+
+`Connection::ask` turns the errors of `call` into those of the protocol:
+
+| Error of the kernel | The client gets |
+|---|---|
+| `Cancelled`, `NoReply` | `Gone` |
+| `EmptySlot` | `InvalidArgument` with 5, if the slot of the capability to send is empty. Otherwise `Gone` |
+| `CannotCopy` | `InvalidArgument` with 5 |
+| All others | `NotAllowed`. The program has named a wrong slot, or lacks a right |
+
+No call only looks at a slot. The runtime moves the capability to its own slot instead, which always fails: with `EmptySlot` if there is none, and otherwise with `SlotInUse`.
+
+`Connection::ask_for_capability` names a slot for a capability in the answer. If one arrives that the answer does not name, it is deleted.
+
+## Testing a server
+
+The stand-in runs the server in the real loop. Only the trait `ServerCalls` below it is different: it keeps lists of messages and Replies instead of calling the kernel. If no message is left, it returns the error `Cancelled`, and the loop ends until the test sends something else. So everything happens in one Thread, and in the same order each time.
+
+```rust,ignore
+#[test]
+fn a_program_finds_its_number_again() {
+    let stand_in = StandIn::new(ExampleServer::<4>::new());
+    let client = stand_in.client(12);
+    let name = Name::new("answer").unwrap();
+    assert_eq!(client.ask(Request::Remember { name, number: 42 }), Ok(Answer::Remember));
+    assert_eq!(client.ask(Request::Recall { name }), Ok(Answer::Recall { number: 42 }));
+}
+```
+
+| To test | Use |
+|---|---|
+| A request that is answered later | `client.begin(request)`. Its `result()` is `None` while the client waits |
+| Signals for the server | `stand_in.signal(bits)` |
+| Capabilities | `stand_in.notification()` and `stand_in.capability()` return a number that goes into a request. `signals` and `held` say what the server does with it |
+| A client that ends | `client.end()` |
+| A client that takes its Notification back | `stand_in.revoke(notification)` |
+| Faults | `stand_in.fault(fault)` |
+| Messages that no correct client sends | `stand_in.message(badge, message)` |
+| Few Replies | `StandIn::<_, 2>::with_replies(server)` |
+
+`user/runtime/tests/runtime/example.rs` has a complete example.
+
+**What it cannot show:** priorities, rights, messages that wait while the server works, and whether the system calls are right. `ktest` tests the last one with a real server.
+
+## Writing a program
+
+A server consists of a library with the `struct`, and a small program that makes its objects and calls `Loop::run`. The `Cargo.toml` of a program needs:
+
+- `build = "../runtime/link.rs"`, which passes on the linker script. A library cannot do that for the programs that use it.
+- The feature `program` of the runtime, for the functions for bytes. On the host, they would exist twice. So a package with both parts gives its program `required-features`, and `cargo test` leaves it out.
+- For the tests, the feature `stand-in` under `[dev-dependencies]`.
+
+The program itself has `runtime::program!(main)`, which makes the first instruction, and a `#[panic_handler]` of its own. The macro is made for the first program: `main` gets the boot information.
+
+## The buffer
+
+`Buffer` never gives out a reference, because Rust assumes that memory behind a reference does not change on its own. It copies with one instruction, `rep movsb`, which the compiler cannot repeat or leave out. The copy can hold a mixture of old and new bytes if the other side writes at the same time. But it does not change afterwards, so a check of the copy stays true.

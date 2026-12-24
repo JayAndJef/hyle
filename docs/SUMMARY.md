@@ -26,6 +26,7 @@
 - [Threads and address spaces](design/threads.md)
 - [Messages](design/messages.md)
 - [Devices](design/devices.md)
+- [The runtime](design/runtime.md)
 
 # Working on locOS
 
