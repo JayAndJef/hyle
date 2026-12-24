@@ -76,7 +76,7 @@ The calls 15 to 19 use more registers than the others:
 
 If `recv` or `reply_recv` returns [a signal](messages.md#waiting-for-a-message-or-a-signal), `r15` is 2, `rdi` holds the bits, and `rsi`, `rdx`, `r10`, `r8`, `r9` and `r12` are 0. `r13` and `r14` are unchanged. The bits can look like a badge, so a program must look at `r15` first.
 
-**The kernel overwrites `r15`.** A server that names a Notification must put its slot there again before each call. If it forgets that, the call finds the number 0, 1 or 2 there: it waits for messages alone, or takes the capability in slot 1 or 2 for a Notification.
+**The kernel overwrites `r15`.** A server that names a Notification must put its slot there again after each call that has succeeded. If it forgets that, the call finds the number 0, 1 or 2 there: it waits for messages alone, or takes the capability in slot 1 or 2 for a Notification.
 
 If the call fails, only `rax` changes. After `send` and `reply`, too.
 

@@ -58,10 +58,11 @@ Giving each source a badge with one bit of its own tells the receiver which sour
 
 A server often waits for two things: requests from its clients, and signals, for example from its device. So `recv` and `reply_recv` can name a Notification besides the Endpoint. The call then returns for whichever comes first, a message *or* a signal, and says which one it was.
 
-- If bits are set already, the call takes them all, clears them and returns at once, also if a message is waiting. So clients that send all the time cannot hide an interrupt. The message waits for the next `recv`.
+- If bits are set already, and all [checks](syscalls.md#send-call-and-recv) succeed, the call takes them all, clears them and returns at once, also if a message is waiting. So clients that send all the time cannot hide an interrupt. The message waits for the next `recv`.
 - Otherwise it takes the first message, or waits.
 - While the Thread waits, it is in the queue of the Endpoint, and the Notification is **used** by it. The next `signal` or interrupt there wakes the Thread, which leaves the queue. It gets the bits, and the Notification stays clear.
 - A signal does not touch the Reply. It is as free afterwards as before.
+- The receiver gets all bits, whatever badge its own capability for the Notification has.
 - When a message comes, the Notification is free again. Later signals set its bits, and the next `recv` finds them.
 
 **One receiver for each Notification.** `recv` and `reply_recv` fail with `NotificationInUse` if another Thread uses the Notification in this way or waits there in `wait`. `wait` fails in the same way while a receiver uses it. If bits are set, nobody does either, so no call fails for this reason then.
@@ -100,7 +101,7 @@ Other programs can send a message with the label `0xfa17` too. A handler must us
 | Another Thread stops it | It is Stopped. The call returns `Cancelled` or `NoReply`, as above, once it is started again | It is Stopped |
 | Another Thread destroys it | It is gone | It is gone |
 
-A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. So the first row is about that Endpoint, and not about a Notification that the call has named too. However the wait ends, that Notification is free afterwards. Until the kernel has ended the wait at a dying Endpoint, the Thread still uses the Notification: a signal wakes it as usual, and others get `NotificationInUse`.
+A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. So the first row is about that Endpoint, and not about a Notification that the call has named too. However the wait ends, that Notification is free at once, also if the Thread is destroyed and the kernel has not emptied it yet. Until the kernel has ended the wait at a dying Endpoint, the Thread still uses the Notification: a signal wakes it as usual, and others get `NotificationInUse`.
 
 Apart from the result of the call, no register changes. After a fault, none does.
 
@@ -114,7 +115,7 @@ Deleting or revoking one capability for an Endpoint does not end the wait of a T
 
 ## Who runs next
 
-A Thread that is woken goes to the front of the queue of its priority and keeps the rest of its turn. If nothing is left of its turn, it goes to the back with a new one. So if a client calls a server, the server runs next, unless a Thread with a higher priority is Ready. If the woken Thread has a higher priority than the one that woke it, it runs at once.
+A Thread that is woken goes to the front of the queue of its priority and keeps the rest of its turn. If nothing is left of its turn, it goes to the back with a new one. So if a client calls a server, the server runs next, unless a Thread with a higher priority is Ready. If the woken Thread has a higher priority than the one that woke it, it runs at once. If `reply_recv` answers a client and returns a signal, the server goes on, unless the client has a higher priority.
 
 A server should have a higher priority than its clients. Otherwise a client with a higher one, which never waits, can keep the server from answering others. The other way round, the time a server spends on a client counts for the server. So a client with a low priority can use up time at a high one.
 
