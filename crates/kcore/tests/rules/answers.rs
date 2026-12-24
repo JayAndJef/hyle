@@ -462,10 +462,14 @@ fn a_reply_needs_no_endpoint() {
         make(os, Kind::Reply, 1, TARGET);
         waits(os, client, call(ENDPOINT, 1));
         succeeds(os, server, recv(ENDPOINT, TARGET));
-        // The Endpoint dies, but the message has already passed.
-        destroy(os, ENDPOINT);
-        assert!(state(os, client).waits());
-        succeeds(os, helper, reply(TARGET, 6));
+        // The helper has no capability for the Endpoint, which lives on.
+        assert_eq!(
+            os.retype(own(SMALL), Kind::CapTable, 9, 1, own(SPARE)),
+            Ok(())
+        );
+        assert_eq!(os.attach(OTHER, 1, SPARE), Ok(()));
+        assert_eq!(os.move_cap(own(TARGET), inside(SPARE, 1)), Ok(()));
+        succeeds(os, helper, reply(1, 6));
         assert_eq!(message(os, client), answered(6));
         run(os, client);
     });

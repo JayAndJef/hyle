@@ -673,7 +673,7 @@ impl Run {
             }
             1 => address,
             2 => state.reply().or(state.at()).unwrap(),
-            _ => state.at().or(state.reply()).unwrap(),
+            _ => state.at().or(state.via()).unwrap(),
         };
         if let Some(slot) = self.origin(object) {
             let _ = self.os.finish(&Call::Revoke { slot }, op.steps);

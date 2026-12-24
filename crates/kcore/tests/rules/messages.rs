@@ -64,7 +64,11 @@ fn the_example_with_a_client_and_a_server() {
         assert_eq!((got.result, got.badge, got.label), (Ok(()), 42, 1));
         assert_eq!(got.words, [20, 22, 0, 0]);
         assert_eq!(os.user_of(slot), Some(client));
-        assert_eq!(state(os, client), State::AwaitingAnswer { reply: slot });
+        let awaiting = State::AwaitingAnswer {
+            via: endpoint,
+            reply: slot,
+        };
+        assert_eq!(state(os, client), awaiting);
 
         assert_eq!(os.schedule(), Some(server));
         assert_eq!(os.ask(&reply_recv(10, 11, 42)), None);
@@ -154,7 +158,10 @@ fn a_caller_waits_for_the_answer() {
                 succeeds(os, server, recv(ENDPOINT, REPLIES[0]));
             }
             assert_eq!(message(os, server), sent(42, 7));
-            let awaiting = State::AwaitingAnswer { reply: object };
+            let awaiting = State::AwaitingAnswer {
+                via: endpoint,
+                reply: object,
+            };
             assert_eq!(state(os, client), awaiting);
             assert_eq!(os.waiting_at(endpoint), []);
             assert_eq!(os.user_of(object), Some(client));

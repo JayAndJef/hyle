@@ -42,12 +42,14 @@ pub enum State {
         at: u64,
         reply: Option<u64>,
     },
-    /// In `call`, after the message has arrived.
+    /// In `call`, after the message has arrived through the Endpoint `via`.
     AwaitingAnswer {
+        via: u64,
         reply: u64,
     },
-    /// After a fault, once the message has arrived.
+    /// After a fault, once the message has arrived through the Endpoint `via`.
     AwaitingFaultAnswer {
+        via: u64,
         reply: u64,
     },
     /// In `wait`, at the Notification `at`.
@@ -57,7 +59,7 @@ pub enum State {
 }
 
 impl State {
-    /// Returns the Endpoint or Notification where the Thread is in a list.
+    /// Returns the Endpoint or Notification where the Thread is in a queue.
     pub fn at(self) -> Option<u64> {
         match self {
             Self::Sending { at, .. }
@@ -69,11 +71,21 @@ impl State {
         }
     }
 
+    /// Returns the Endpoint whose caller the Thread is.
+    pub fn via(self) -> Option<u64> {
+        match self {
+            Self::AwaitingAnswer { via, .. } | Self::AwaitingFaultAnswer { via, .. } => Some(via),
+            _ => None,
+        }
+    }
+
     /// Returns the Reply that the Thread names.
     pub fn reply(self) -> Option<u64> {
         match self {
             Self::Receiving { reply, .. } => reply,
-            Self::AwaitingAnswer { reply } | Self::AwaitingFaultAnswer { reply } => Some(reply),
+            Self::AwaitingAnswer { reply, .. } | Self::AwaitingFaultAnswer { reply, .. } => {
+                Some(reply)
+            }
             _ => None,
         }
     }

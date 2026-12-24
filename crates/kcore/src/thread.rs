@@ -33,7 +33,8 @@ const STATE: u64 = 256;
 /// Where its priority is.
 const PRIORITY: u64 = 264;
 /// Where the link to the next Thread in the queue is. A Thread is in at most one
-/// queue, so this serves those of the priorities and those in `message`.
+/// queue, so this serves those of the priorities and those in `message`, also the lists
+/// of callers there.
 pub(crate) const NEXT: u64 = 272;
 /// Where the link to the previous Thread in the queue is.
 pub(crate) const PREVIOUS: u64 = 280;

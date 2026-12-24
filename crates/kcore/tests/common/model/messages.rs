@@ -1,8 +1,10 @@
 //! Messages, signals and faults, as `docs/spec/messages.md` describes them.
 //!
-//! Who waits where is one list of Threads for each Endpoint and Notification. A
-//! Reply has no record of its own: the Thread that names it is found by searching.
+//! Who waits where is one list of Threads for each Endpoint and Notification, and one
+//! of the callers of each live Endpoint. A Reply has no record of its own: the Thread that names it is found by searching.
 //! Which Thread uses a Notification in `recv` or `reply_recv` is a list of pairs.
+
+use std::collections::BTreeMap;
 
 use abi::Error;
 use kcore::cap::Rights;
@@ -324,13 +326,14 @@ impl Model {
 
     /// What a sender does once somebody has received its message.
     fn after_sending(&mut self, sender: u64, state: State, reply: Option<u64>) {
+        let via = state.at().unwrap();
         match (state, reply) {
             // "After `send`, the sender continues as soon as somebody has received
             // the message."
             (State::Sending { .. }, _) => self.wake(sender),
             // "After `call`, it goes on waiting until somebody answers."
             (State::Calling { .. }, Some(reply)) => {
-                self.begin_wait(sender, State::AwaitingAnswer { reply });
+                self.begin_wait(sender, State::AwaitingAnswer { via, reply });
             }
             // "A server can receive without a Reply. A caller then gets `NoReply`
             // at once, although the message has arrived."
@@ -339,9 +342,9 @@ impl Model {
                 self.wake(sender);
             }
             (State::Faulting { .. }, Some(reply)) => {
-                self.begin_wait(sender, State::AwaitingFaultAnswer { reply });
+                self.begin_wait(sender, State::AwaitingFaultAnswer { via, reply });
             }
-            // "The same happens […] if the handler receives without a Reply."
+            // "It is also Stopped […] if the handler receives without a Reply."
             (State::Faulting { .. }, None) => {
                 self.set_state(sender, State::Stopped);
             }
@@ -426,7 +429,14 @@ impl Model {
 
     /// Answers the Thread `to`, which waits for that.
     fn answer(&mut self, from: u64, to: u64) {
-        match self.threads[&to].state {
+        let state = self.threads[&to].state;
+        // "Until then, whoever has the Reply can still answer a caller of a dying
+        // Endpoint."
+        if state.via().is_some_and(|via| self.dying.contains(&via)) {
+            self.happened("answer after the Endpoint has died".to_owned());
+        }
+        self.leave_list(to);
+        match state {
             State::AwaitingAnswer { .. } => {
                 // "The badge. 0 after `call`".
                 let capability = self.deliver(Content::Of(from), 0, to);
@@ -492,6 +502,9 @@ impl Model {
         if let Some(at) = state.at() {
             self.waiting.entry(at).or_default().push(thread);
         }
+        if let Some(via) = state.via() {
+            self.callers.entry(via).or_default().push(thread);
+        }
         self.happened(format!("{} begins", state.name()));
         self.set_state(thread, state);
     }
@@ -500,10 +513,20 @@ impl Model {
     /// is free at once."
     fn leave_list(&mut self, thread: u64) {
         self.receivers.retain(|_, receiver| *receiver != thread);
-        for list in self.waiting.values_mut() {
-            list.retain(|other| *other != thread);
+        for lists in [&mut self.waiting, &mut self.callers] {
+            for list in lists.values_mut() {
+                list.retain(|other| *other != thread);
+            }
+            lists.retain(|_, list| !list.is_empty());
         }
-        self.waiting.retain(|_, list| !list.is_empty());
+    }
+
+    /// "In a dying Endpoint, the callers are at the end of the queue instead, behind all
+    /// others."
+    pub(super) fn move_callers(&mut self, endpoint: u64) {
+        if let Some(callers) = self.callers.remove(&endpoint) {
+            self.waiting.entry(endpoint).or_default().extend(callers);
+        }
     }
 
     /// Takes a Thread out of what it waits for, if it waits, and gives its call the
@@ -616,6 +639,11 @@ impl Model {
         self.waiting.get(&at).map_or(&[], Vec::as_slice)
     }
 
+    /// Returns the callers of a live Endpoint, the first one first.
+    pub fn callers_of(&self, endpoint: u64) -> &[u64] {
+        self.callers.get(&endpoint).map_or(&[], Vec::as_slice)
+    }
+
     /// Returns the bits that are set in a Notification.
     pub fn bits(&self, notification: u64) -> u64 {
         self.bits.get(&notification).copied().unwrap_or(0)
@@ -641,9 +669,16 @@ impl Model {
             caps.any(|(_, cap)| cap.kind == kind && cap.address == at)
         };
         for (address, thread) in &self.threads {
-            let lists = self.waiting.iter().filter(|(_, l)| l.contains(address));
-            let lists: Vec<u64> = lists.map(|(at, _)| *at).collect();
-            if lists != Vec::from_iter(thread.state.at()) {
+            let holds = |lists: &BTreeMap<u64, Vec<u64>>| -> Vec<u64> {
+                let lists = lists.iter().filter(|(_, l)| l.contains(address));
+                lists.map(|(at, _)| *at).collect()
+            };
+            let (at, via) = (thread.state.at(), thread.state.via());
+            let is_moved = via.is_some_and(|via| self.dying.contains(&via));
+            let (queue, callers) = if is_moved { (via, None) } else { (at, via) };
+            if holds(&self.waiting) != Vec::from_iter(queue)
+                || holds(&self.callers) != Vec::from_iter(callers)
+            {
                 return broken(17, *address);
             }
             if let Some(reply) = thread.state.reply() {
@@ -663,7 +698,29 @@ impl Model {
                 return broken(17, *at);
             }
         }
+        for (at, list) in &self.callers {
+            if list.is_empty() || !is_live(Kind::Endpoint, *at) {
+                return broken(17, *at);
+            }
+        }
         for (at, list) in &self.waiting {
+            // The callers of a dying Endpoint come last, and others follow the rules of
+            // a queue.
+            let is_caller = |thread: &u64| {
+                let thread = self.threads.get(thread);
+                thread.is_some_and(|thread| thread.state.via().is_some())
+            };
+            let first = list.iter().position(is_caller).unwrap_or(list.len());
+            let (list, callers) = list.split_at(first);
+            if !callers.iter().all(is_caller) || !(callers.is_empty() || self.dying.contains(at)) {
+                return broken(17, *at);
+            }
+            if list.is_empty() {
+                if callers.is_empty() {
+                    return broken(17, *at);
+                }
+                continue;
+            }
             let signals = |thread: &u64| {
                 matches!(
                     self.threads.get(thread).map(|thread| thread.state),

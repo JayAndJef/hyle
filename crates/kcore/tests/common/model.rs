@@ -241,6 +241,8 @@ pub struct Picture {
     /// For every live or dying Endpoint and Notification where Threads wait, their
     /// order.
     pub waiting: BTreeMap<u64, Vec<u64>>,
+    /// For every live Endpoint with callers, their order.
+    pub callers: BTreeMap<u64, Vec<u64>>,
     /// The bits of every live Notification where some are set.
     pub bits: BTreeMap<u64, u64>,
     /// For every live Notification that a Thread uses in `recv` or `reply_recv`, that
@@ -286,6 +288,7 @@ impl fmt::Display for Picture {
         }
         writeln!(f, "queues: {:x?}", self.queues)?;
         writeln!(f, "waiting: {:x?}", self.waiting)?;
+        writeln!(f, "callers: {:x?}", self.callers)?;
         writeln!(f, "bits: {:x?}, Replies: {:x?}", self.bits, self.replies)?;
         writeln!(f, "receivers: {:x?}", self.receivers)?;
         writeln!(f, "current: {:x?}, on {:x?}", self.current, self.top)?;
@@ -422,8 +425,11 @@ pub struct Model {
     queues: BTreeMap<u64, Vec<u64>>,
     current: Option<u64>,
     /// The Threads that wait at each Endpoint and Notification, in the order in
-    /// which they came.
+    /// which they came. In a dying Endpoint, the callers are behind them.
     waiting: BTreeMap<u64, Vec<u64>>,
+    /// The Threads that wait for the answer to a message that came through each live
+    /// Endpoint, in the order in which the messages arrived.
+    callers: BTreeMap<u64, Vec<u64>>,
     /// The bits of every Notification where some are set.
     bits: BTreeMap<u64, u64>,
     /// The Thread that uses each Notification in `recv` or `reply_recv`. It is in
@@ -463,6 +469,7 @@ impl Model {
             queues: BTreeMap::new(),
             current: None,
             waiting: BTreeMap::new(),
+            callers: BTreeMap::new(),
             bits: BTreeMap::new(),
             receivers: BTreeMap::new(),
             marks: BTreeMap::new(),
@@ -598,6 +605,9 @@ impl Model {
         let parent = node.parent.unwrap();
         let mut heirs = node.children;
         let last = !self.caps().any(|(_, other)| other.same_object(&cap));
+        if last && cap.kind == Kind::Endpoint {
+            self.move_callers(cap.address);
+        }
         let is_waited_for = matches!(cap.kind, Kind::Endpoint | Kind::Notification)
             && self.waiting.contains_key(&cap.address);
         if last && (cap.kind.slots(cap.bits) > 0 || is_waited_for) {
@@ -947,6 +957,7 @@ impl Model {
             threads: self.threads.clone(),
             queues: self.queues.clone(),
             waiting: self.waiting.clone(),
+            callers: self.callers.clone(),
             bits: self.bits.clone(),
             receivers: self.receivers.clone(),
             replies: self
@@ -1276,6 +1287,23 @@ impl Sabotage<'_> {
     /// Ends the wait of a Thread as if its object had died.
     pub fn cancel(&mut self, thread: u64) {
         self.0.cancel(thread, "is ended by mistake");
+    }
+
+    /// Lets a Thread go on with what it did in `before`, but in no list.
+    pub fn restore_thread(&mut self, address: u64, before: &Model) {
+        for queue in self.0.queues.values_mut() {
+            queue.retain(|other| *other != address);
+        }
+        self.0.queues.retain(|_, queue| !queue.is_empty());
+        *self.thread(address) = before.threads[&address];
+    }
+
+    /// Puts the callers of an Endpoint that is dying before all others there.
+    pub fn put_callers_first(&mut self, endpoint: u64) {
+        let threads = &self.0.threads;
+        if let Some(list) = self.0.waiting.get_mut(&endpoint) {
+            list.sort_by_key(|thread| threads[thread].state.via().is_none());
+        }
     }
 
     /// Puts the dying object that is first in the list at its end, if it is an

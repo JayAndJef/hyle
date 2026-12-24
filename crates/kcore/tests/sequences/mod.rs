@@ -1522,6 +1522,8 @@ fn the_sequences_with_messages_reach_every_case() {
         "Calling",
         "Faulting",
         "Receiving",
+        "AwaitingAnswer",
+        "AwaitingFaultAnswer",
         "AwaitingSignal",
     ] {
         events.push(format!("{state}: its object dies"));
@@ -1547,6 +1549,7 @@ fn the_sequences_with_messages_reach_every_case() {
         "answer to a call: no slot for the capability",
         "answer to a fault: goes on",
         "answer to a fault: stops",
+        "answer after the Endpoint has died",
         "reply_recv without a caller",
         "signal wakes a Thread",
         "signal sets bits",
