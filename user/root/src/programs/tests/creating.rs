@@ -383,3 +383,32 @@ fn only_the_creator_can_name_a_program() {
         }
     }
 }
+
+/// The page says that `create` can fail although up to 83 Pages are free.
+#[test]
+fn an_empty_program_fits_into_84_free_pages() {
+    let mut world = World::on(computer(360, 1000));
+    // 256 Pages that are all used.
+    let place = protocol::memory::Place::Any(protocol::memory::Pages::new(256).unwrap());
+    let access = protocol::memory::Access::ReadWrite;
+    let [address, ..] = world
+        .memory(1, MemoryRequest::Map { place, access })
+        .unwrap();
+    for page in 0..256 {
+        world.fault(1, [14, address + page * 4096, 6, START]);
+    }
+    // Three of every four are given back.
+    let three = protocol::memory::Pages::new(3).unwrap();
+    for piece in 0..30 {
+        let start = protocol::memory::Address::new(address + 4 * piece * 4096).unwrap();
+        let range = protocol::memory::Range::new(start, three).unwrap();
+        world.memory(1, MemoryRequest::Unmap { range }).unwrap();
+    }
+    let free = world.seen().free;
+    assert!(free >= 84);
+    let answer = world.ask(1, create(80, 0));
+    assert!(
+        matches!(answer, Some(Ok(_))),
+        "{answer:?} with {free} free Pages"
+    );
+}
