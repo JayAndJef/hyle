@@ -48,12 +48,11 @@ impl Name {
 
     /// Checks the characters and the zeros after them.
     fn from_bytes(bytes: [[u8; 8]; 3]) -> Option<Self> {
-        let name = Self { bytes };
-        let (characters, rest) = name.split();
+        let (characters, rest) = split(bytes.as_flattened());
         let valid = !characters.is_empty()
             && characters.iter().all(u8::is_ascii_graphic)
             && rest.iter().all(|byte| *byte == 0);
-        valid.then_some(name)
+        valid.then_some(Self { bytes })
     }
 
     /// Returns the three words of a message that hold the name.
@@ -66,14 +65,7 @@ impl Name {
     #[must_use]
     pub fn as_str(&self) -> &str {
         // The characters are ASCII, so this never uses the default.
-        str::from_utf8(self.split().0).unwrap_or_default()
-    }
-
-    /// Splits the bytes before the first zero.
-    fn split(&self) -> (&[u8], &[u8]) {
-        let bytes = self.bytes.as_flattened();
-        let length = bytes.iter().take_while(|byte| **byte != 0).count();
-        bytes.split_at_checked(length).unwrap_or((bytes, &[]))
+        str::from_utf8(split(self.bytes.as_flattened()).0).unwrap_or_default()
     }
 }
 
@@ -87,4 +79,10 @@ impl fmt::Debug for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Name").field(&self.as_str()).finish()
     }
+}
+
+/// Splits `bytes` before the first zero.
+pub(crate) fn split(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let length = bytes.iter().take_while(|byte| **byte != 0).count();
+    bytes.split_at_checked(length).unwrap_or((bytes, &[]))
 }

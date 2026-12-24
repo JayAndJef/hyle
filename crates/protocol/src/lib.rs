@@ -49,8 +49,8 @@
 //!    only this protocol has a number from [`ErrorNumber::FIRST_OWN`] on.
 //! 3. Write one `enum` for the requests, whose fields can hold only what the page
 //!    allows. Implement [`TypedRequest`] for it.
-//! 4. Write one `enum` for the answers, with a variant for each request. Implement
-//!    [`TypedAnswer`] for it.
+//! 4. Write one `enum` for the answers, with a variant for each request that can succeed
+//!    and return. Implement [`TypedAnswer`] for it.
 //!
 //! [`TypedRequest::decode`] makes its checks in the order in which errors count. So write
 //! them in this order: [`Message::operation`], [`Message::arguments`], and then each
@@ -74,6 +74,7 @@ pub mod example;
 pub mod memory;
 mod message;
 mod name;
+pub mod programs;
 
 pub use badge::{Badge, ProgramNumber, ThreadNumber};
 pub use error::{Argument, Error, ErrorNumber, Failure};
