@@ -5,7 +5,7 @@ Read `docs/status.md` first. Read `docs/style.md` before writing docs or comment
 ## Commands
 
 - Before a commit, run the gates that the change can affect. For docs: `prose` and `docs`. For code: also `fmt`, `clippy`, `clippy-kernel` and `test`.
-- `cargo xtask check` before pushing a change to Rust code: the quick gates and Miri, about 10 minutes.
+- `cargo xtask check` only after a major change to Rust code: all quick gates and Miri, about 10 minutes. Major means new features, changes to `unsafe` code or `mem.rs`, and changes to how objects are made, linked or destroyed. Renames, new types, tests, tools and docs are not.
 - `cargo xtask ci` before a milestone closes: adds Kani, QEMU and the legacy build.
 - `cargo xtask gate <name>` for one gate. Full logs are in `target/xtask/<name>.log`.
 
