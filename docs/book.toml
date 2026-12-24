@@ -6,3 +6,8 @@ src = "."
 [build]
 build-dir = "../target/site"
 create-missing = false
+
+[output.html]
+# The path of the site on GitHub Pages. Only the page for wrong addresses uses it,
+# because it can appear at any depth. All other links are relative.
+site-url = "/locos-artificial/"
