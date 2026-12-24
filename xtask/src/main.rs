@@ -16,7 +16,7 @@ mod trust;
 use std::process::ExitCode;
 
 use clap::Parser;
-use qemu::{Build, Cpu, Firmware};
+use qemu::{Build, Cpu, Firmware, Image};
 
 /// The result of a step. The error is the reason, written for the reader.
 type Result<T = ()> = std::result::Result<T, String>;
@@ -44,6 +44,9 @@ enum Command {
         /// How many times, one after another
         #[arg(default_value_t = 1)]
         times: u32,
+        /// Boot the whole system instead: the root program, which starts `init`
+        #[arg(long)]
+        os: bool,
         /// Boot through UEFI instead of BIOS
         #[arg(long)]
         uefi: bool,
@@ -84,12 +87,14 @@ fn run(command: &Command) -> Result {
         Command::Trust => trust::print_report(),
         Command::Qemu {
             times,
+            os,
             uefi,
             release,
             no_avx,
             no_xsave,
             kvm,
         } => {
+            let image = if *os { Image::System } else { Image::KTEST };
             let firmware = if *uefi {
                 Firmware::Uefi
             } else {
@@ -106,7 +111,7 @@ fn run(command: &Command) -> Result {
                 (.., true) => Cpu::Host,
                 _ => Cpu::Max,
             };
-            qemu::boot(*times, firmware, build, cpu).map(|summary| println!("{summary}"))
+            qemu::boot(*times, image, firmware, build, cpu).map(|summary| println!("{summary}"))
         }
     }
 }

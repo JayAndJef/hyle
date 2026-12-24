@@ -14,6 +14,18 @@ pub const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// and nothing of Linux.
 pub const PROGRAM_TARGET: &str = "x86_64-unknown-linux-gnu";
 
+/// The arguments for cargo that name `init`, its helper, and the example server with its
+/// client. They cannot be built in one call with `ktest` or `root`: each of those has a
+/// panic handler of its own, and cargo would give all of them that of the runtime.
+pub const INIT_PACKAGES: [&str; 6] = [
+    "-p",
+    "init",
+    "-p",
+    "example",
+    "--features",
+    "example/program",
+];
+
 /// Returns the top folder of the repository.
 pub fn root() -> PathBuf {
     // Cargo sets this when it starts the tool. The value from when it was built

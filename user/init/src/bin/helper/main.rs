@@ -1,0 +1,72 @@
+//! Does what its argument says: an [`Order`] of `init`.
+//!
+//! It ends with 0 if everything was right, unless the order names another code. A failed
+//! check panics, which prints the reason and ends the program with 101.
+#![no_std]
+#![no_main]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test fails by panicking"
+)]
+
+extern crate alloc;
+
+mod clients;
+mod forbidden;
+mod memory;
+mod post_server;
+mod services;
+
+use orders::Order;
+use runtime::root::Root;
+use runtime::slots::FreeSlots;
+
+runtime::main!(main);
+
+/// Lies in the file. `init` looks for it there, and changes it.
+#[used]
+static MARK: u64 = orders::MARK;
+
+/// What a program has and can ask.
+struct Helper {
+    /// The root program.
+    root: Root,
+    /// Its empty slots.
+    slots: FreeSlots,
+}
+
+/// Carries out the order.
+fn main(argument: u64) -> u64 {
+    let mut helper = Helper {
+        root: Root::new(),
+        slots: FreeSlots::new(),
+    };
+    let order = Order::decode(argument).unwrap();
+    match order {
+        Order::Exit(code) => return code,
+        // The compiler knows the first value, so it has to be told to look.
+        Order::ExitWithMark => return *core::hint::black_box(&MARK),
+        Order::LookAround => helper.look_around(),
+        Order::ReachLimit(limit) => helper.reach_limit(limit),
+        Order::TakeAllRam => return helper.take_all_ram(),
+        Order::Read(address) => forbidden::read(address),
+        Order::Write(address) => forbidden::write(address),
+        Order::Jump(address) => forbidden::jump(address),
+        Order::OverflowStack => forbidden::overflow_stack(),
+        Order::Invalid => runtime::kernel::crash(),
+        Order::ServePost => helper.serve_post(),
+        Order::Fetch => return helper.fetch()[0],
+        Order::Exchange(number) => helper.exchange(number),
+        Order::TryServices(own) => helper.try_services(own),
+        Order::AskAboutStranger(program) => helper.ask_about_stranger(program),
+        Order::Lend => helper.lend(),
+        Order::CountUp => helper.count_up(),
+        Order::WriteToReadOnly => helper.write_to_read_only(),
+        Order::Leave(priority) => return helper.leave(priority),
+        Order::Survive => helper.survive(),
+        Order::ReadAfterEnd => helper.read_after_end(),
+        Order::UseAvx512 => forbidden::use_avx512(),
+    }
+    0
+}

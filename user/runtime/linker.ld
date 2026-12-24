@@ -10,6 +10,12 @@ PHDRS
     data    PT_LOAD FLAGS(6); /* read, write */
 }
 
+/* The library `alloc` comes compiled for systems that can unwind after a panic, and its
+   code names this function. Our programs are built to abort instead, so nothing ever calls
+   it. If something did, the program would end there, because nothing can be executed at
+   address 0. */
+PROVIDE(_Unwind_Resume = 0);
+
 SECTIONS
 {
     /* Tables for unwinding after a panic, which our programs never do. The last kind

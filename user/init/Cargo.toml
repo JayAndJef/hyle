@@ -1,0 +1,25 @@
+[package]
+name = "init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+# What `init` and `helper` share. Neither can run on another system, so there are no tests
+# for `cargo test`.
+[lib]
+name = "orders"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+archive = { path = "../../crates/archive" }
+example = { path = "../example" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["program", "panic-handler", "heap"] }
+
+[lints]
+workspace = true

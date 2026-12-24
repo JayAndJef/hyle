@@ -4,8 +4,13 @@
 mod buffer;
 mod calls;
 mod client;
+mod clients;
 mod common;
 mod either;
 mod example;
+mod heap;
+mod load;
 mod random;
+mod root;
 mod rules;
+mod slots;
