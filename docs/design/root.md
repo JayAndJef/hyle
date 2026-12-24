@@ -13,11 +13,12 @@ This page says how the root program does what [the memory server](../spec/memory
 | `frames` | Knows which RAM is free | On the host |
 | `memory` | Ranges, PageTables, shares, limits, page faults | On the host |
 | `programs` | Programs, services, news about ended programs | On the host |
-| `Machine`, a trait | The few things that change kernel objects | |
+| `Machine`, a trait | What changes RAM and mappings | |
+| `ProgramMachine`, a trait | What changes Threads, Endpoints, small objects and connections | |
 | `Fake`, for tests | Carries them out on paper, and panics if the kernel would refuse | |
 | `Real`, in the program | Carries them out with system calls | In QEMU |
 
-The library has no `unsafe` and makes no system call. It decides, and `Machine` carries it out, like `kcore` and `kernel`. An action of `Machine` cannot fail: the library has checked everything before. If the kernel refuses one all the same, that is a mistake in the root program, and it stops with a message.
+The library has no `unsafe` and makes no system call. It decides, and `Machine` carries it out, like `kcore` and `kernel`. An action of `Machine` cannot fail: the library has checked everything before. If the kernel refuses one all the same, that is a mistake in the root program, and it stops with a message. Only a signal can fail, because a program can take its Notification back at any moment.
 
 `memory` never calls `programs`. A page fault that ends a program is only returned as a result.
 
@@ -114,15 +115,49 @@ What it is made of, 80 Pages by [the limit](../spec/memory-server.md#the-limit):
 
 The last 2 Pages stand for the slots in the root program's own table.
 
+The Endpoint is made with the program, also if it never offers a service. So `offer` cannot fail for lack of an object, and always gives out the same one.
+
 **Capabilities for the program.** The root program keeps a copy of everything that it gives away: its own Endpoint with the program's number, and one for each connection. What the program gets is a copy of this copy. `revoke` on the kept one therefore takes back what the program has, and all that it has lent to others.
 
 **Ending it,** in this order:
 
 1. `revoke` the frame of the Thread. From here on, the program does nothing.
-2. `revoke` the kept Endpoint of the root program, and all connections of the program.
+2. `revoke` the kept Endpoint of the root program, and all connections of the program. Delete its kept Notification.
 3. `revoke` the frame with its Endpoint and objects. Waiting clients get `Gone`.
 4. End its shares and those it has borrowed. Free all other blocks.
-5. Answer its kept request, and then tell the others.
+5. Answer its kept request with `Gone`.
+6. Remove its new programs in the same way, and give the others to `init`.
+7. Tell those that have watched it, and then answer a `wait` of its creator or of `init`.
+
+If `init` ends, steps 1 to 5 run for every program, and nobody is told. `is_over` then says that the loop can stop, and `init_ending` what the root program has to print.
+
+## What `programs` knows
+
+One list has an entry for each place. It takes about 230 KiB and never grows.
+
+| For each program | What follows from it |
+|---|---|
+| Up to 16 names, with whether it may connect and offer | `allow` works only before the program runs, so permissions never change afterwards |
+| Up to 4 services | The server of a name is found by looking at all places |
+| Up to 32 places of servers | The clients of a server are found in the same way |
+| Which places it watches, and up to 128 numbers that it has not asked for | An end moves a program from the first list to the second, so the sum never grows by itself |
+| Whether it listens | If a signal fails, it does not any more |
+| What its kept request waits for | It has only one |
+
+An ended program keeps its place, but only its number, its creator, how it has ended, and the order of the ends. The lists of the others name places only of programs that run.
+
+## Between `programs` and the loop
+
+`programs` never names a slot. The loop passes in a badge and a message. If a capability has arrived, `ProgramMachine` finds it where the loop has put it, and it is gone when `handle` returns. What must happen goes out through the trait `Answers`:
+
+| Function | Does |
+|---|---|
+| `answer(program, message, capability)` | Answers the one request of this program, which can also be a kept one. `capability` says which one of the root program's own to send along: an Endpoint, an object or a connection |
+| `resume(program)` | Lets the Thread continue whose fault is being handled |
+
+If `handle` returns and the request has no answer yet, the loop keeps it. A fault without `resume` needs nothing, because its Thread is gone. The loop itself answers `NotAllowed` to badges that nobody has given out.
+
+**How `init` starts:** `create_init` makes it, with the archive in its memory. Then its file has to be copied, and `begin_init` starts it. `programs` does not read the archive or ELF files.
 
 ## The loop
 

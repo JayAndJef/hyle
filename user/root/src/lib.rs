@@ -10,3 +10,4 @@
 
 pub mod machine;
 pub mod program_machine;
+pub mod programs;

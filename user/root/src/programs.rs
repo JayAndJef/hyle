@@ -1,0 +1,476 @@
+//! The process server: starts programs, ends them, and connects them with each other.
+//!
+//! `docs/spec/process-server.md` specifies it, and `docs/design/root.md` explains how it
+//! works. [`Programs`] gets every message of the root program. It decides, and a
+//! [`ProgramMachine`] carries it out.
+//!
+//! **How long a message takes:** a request looks at each of the 128 places a few times,
+//! and at the short lists of the programs there. Apart from the work of the memory server,
+//! it takes at most 3 actions of the machine, with these exceptions:
+//!
+//! - `offer` also answers those that wait for the service. These are at most 127, with 2
+//!   actions each.
+//! - `exit`, `stop` and a crash end one program. That takes at most 36 actions, and one
+//!   signal for each of at most 127 programs that have watched it. It can also remove up to
+//!   126 new programs that it has created, with 3 actions each.
+//! - If `init` ends, up to 128 programs end. Nobody is left then whom this could hold up.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::missing_docs_in_private_items
+    )
+)]
+
+mod endings;
+pub mod memory;
+mod services;
+mod table;
+
+use protocol::memory::{Access, Limit, PAGE_SIZE, STACK_END};
+use protocol::programs::{
+    Answer, Crash, Ending, PRINT_NAME, PROGRAMS_NAME, Priority, Request, StartAddress, VERSION,
+};
+use protocol::{Badge, Error, Label, Message, ProgramNumber, TypedAnswer, TypedRequest};
+
+use crate::machine::Place;
+use crate::program_machine::{Capability, NewThread, ProgramMachine};
+use memory::{Fill, MemoryServer, Outcome};
+use table::{Program, State, Table};
+
+/// What the loop of the root program does with its Replies.
+pub trait Answers {
+    /// Answers the request of this program: the one that is being handled, or one that was
+    /// kept earlier. A program has at most one request, so its number is enough.
+    ///
+    /// The message itself names no slot. If there is a capability, the program gets a copy
+    /// of it. If nobody waits for the answer any more, nothing happens.
+    fn answer(&mut self, program: ProgramNumber, answer: Message, capability: Option<Capability>);
+
+    /// Lets the Thread that has caused the fault that is being handled continue.
+    fn resume(&mut self, program: ProgramNumber);
+}
+
+/// What [`Programs`] acts on.
+#[derive(Debug)]
+pub struct Outside<'a, M, K, A> {
+    /// The memory server.
+    pub memory: &'a mut M,
+    /// The kernel objects.
+    pub machine: &'a mut K,
+    /// The Replies.
+    pub answers: &'a mut A,
+}
+
+/// The answer to a request.
+struct Reply {
+    /// Its label and words.
+    message: Message,
+    /// The capability that comes with it.
+    capability: Option<Capability>,
+}
+
+impl Reply {
+    /// Makes an answer that reports success, with this word 1 and a capability.
+    const fn with(word: u64, capability: Capability) -> Self {
+        Self {
+            message: Message::success([word, 0, 0, 0]),
+            capability: Some(capability),
+        }
+    }
+
+    /// Passes the answer to the loop.
+    fn send(self, answers: &mut impl Answers, program: ProgramNumber) {
+        answers.answer(program, self.message, self.capability);
+    }
+}
+
+impl From<Answer> for Reply {
+    /// For all answers without a capability.
+    fn from(answer: Answer) -> Self {
+        Self {
+            message: answer.encode(),
+            capability: None,
+        }
+    }
+}
+
+impl From<Error> for Reply {
+    fn from(error: Error) -> Self {
+        Self {
+            message: error.encode(),
+            capability: None,
+        }
+    }
+}
+
+/// The answer to a request, or `None` if it comes later.
+type Now = Option<Reply>;
+
+/// Everything that the process server knows. It takes about 230 KiB.
+#[derive(Debug)]
+pub struct Programs {
+    /// All programs.
+    table: Table,
+    /// The number of the next program.
+    next_number: u64,
+    /// How many programs have ended so far.
+    endings: u64,
+    /// How `init` has ended.
+    init_ending: Option<Ending>,
+}
+
+impl Default for Programs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Returns what a program has tried to do, from the processor's code for a page fault.
+const fn wanted_access(code: u64) -> Access {
+    if code & 1 << 4 != 0 {
+        Access::ReadExecute
+    } else if code & 1 << 1 != 0 {
+        Access::ReadWrite
+    } else {
+        Access::Read
+    }
+}
+
+impl Programs {
+    /// Starts without programs.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            table: Table::new(),
+            next_number: ProgramNumber::INIT.get(),
+            endings: 0,
+            init_ending: None,
+        }
+    }
+
+    /// Makes the program `init`, with the archive in its memory, and returns its place. This
+    /// comes before everything else, and only once.
+    ///
+    /// Its own file is not copied yet. After that, [`begin_init`](Self::begin_init) starts
+    /// it.
+    ///
+    /// # Errors
+    /// - [`Error::AlreadyExists`] if there is a program already.
+    /// - [`Error::OutOfMemory`] or [`Error::LimitReached`] if there is not enough RAM.
+    pub fn create_init(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        archive_size: u64,
+    ) -> Result<Place, Error> {
+        if self.next_number != ProgramNumber::INIT.get() {
+            return Err(Error::AlreadyExists);
+        }
+        let limit = Limit::new(outside.memory.free_pages()).ok_or(Error::OutOfMemory)?;
+        let pages = u32::try_from(archive_size.div_ceil(PAGE_SIZE));
+        let pages = pages.map_err(|_| Error::LimitReached)?;
+        let number = self.create(outside, None, limit, Priority::INIT, false)?;
+        let place = self.table.find(number.get()).ok_or(Error::NotFound)?;
+        let added = outside.memory.add_archive(outside.machine, place, pages);
+        if let Err(error) = added {
+            self.remove(outside, place);
+            return Err(error);
+        }
+        Ok(place)
+    }
+
+    /// Starts `init`, after its file has been copied.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if there is no `init`, or if it has begun already.
+    pub fn begin_init(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        start: StartAddress,
+        archive_size: u64,
+    ) -> Result<(), Error> {
+        let init = self.table.find(ProgramNumber::INIT.get());
+        match init.and_then(|place| self.table.get(place)) {
+            Some(program) if program.state == State::New => {}
+            _ => return Err(Error::NotAllowed),
+        }
+        let place = init.ok_or(Error::NotAllowed)?;
+        self.begin(outside, place, start, archive_size)
+    }
+
+    /// Returns whether `init` has ended. Then no program is left, and the root program has
+    /// nothing more to do.
+    #[must_use]
+    pub const fn is_over(&self) -> bool {
+        self.init_ending.is_some()
+    }
+
+    /// Returns how `init` has ended, as soon as [`is_over`](Self::is_over) is true. The root
+    /// program writes that to the serial port.
+    #[must_use]
+    pub const fn init_ending(&self) -> Option<Ending> {
+        self.init_ending
+    }
+
+    /// Handles one message, which can also be a page fault or another fault.
+    ///
+    /// A request gets one answer through `outside`, now or in a later call. If none has come
+    /// when this function returns, the loop keeps the request. Before the loop passes on a
+    /// request, it answers the kept one of the same program with [`Error::Gone`]. Here, that
+    /// one is then forgotten too. A fault does not end a kept request.
+    ///
+    /// A fault gets [`Answers::resume`], or nothing if the Thread has been destroyed.
+    ///
+    /// If a capability has arrived, its slot is empty afterwards. A badge that
+    /// [`Badge::from_raw`] refuses does not get here: the loop answers
+    /// [`Error::NotAllowed`], like that of every other server.
+    pub fn handle(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        badge: Badge,
+        message: &Message,
+    ) {
+        match badge {
+            Badge::Request(number) => {
+                let reply = match self.request(outside, number, message) {
+                    Ok(None) => return,
+                    Ok(Some(reply)) => reply,
+                    Err(error) => error.into(),
+                };
+                reply.send(outside.answers, number);
+            }
+            // The kernel sends no capability with a fault.
+            Badge::Fault { program, .. } => self.fault(outside, program, message),
+        }
+    }
+
+    /// Handles a fault. Its words are the number of the fault, the address, the code of the
+    /// processor, and the address of the instruction.
+    fn fault(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        number: ProgramNumber,
+        message: &Message,
+    ) {
+        let Some(place) = self.table.running(number.get()) else {
+            return;
+        };
+        let [fault, address, code, instruction] = message.words;
+        // Processors number their faults with 8 bits.
+        let fault = u8::try_from(fault).unwrap_or(u8::MAX);
+        let address = if fault == Crash::FORBIDDEN_ACCESS {
+            let access = wanted_access(code);
+            let outcome = outside
+                .memory
+                .fault(outside.machine, place, address, access);
+            if outcome == Outcome::Continue {
+                outside.answers.resume(number);
+                return;
+            }
+            address
+        } else {
+            0
+        };
+        // With these addresses, it is never `None`.
+        let crash = Crash::new(fault, address, instruction);
+        let ending = crash.map_or(Ending::Stopped, Ending::Crashed);
+        self.end(outside, place, ending);
+    }
+
+    /// Carries out one request.
+    ///
+    /// # Errors
+    /// The one that is the answer.
+    fn request(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        number: ProgramNumber,
+        message: &Message,
+    ) -> Result<Now, Error> {
+        let caller = self.table.running(number.get());
+        // The loop has ended the kept request of this program.
+        if let Some(program) = caller.and_then(|place| self.table.get_mut(place)) {
+            program.kept = None;
+        }
+        let decoded = Request::decode(message);
+        // Only `listen` wants a capability.
+        let is_wanted = caller.is_some() && matches!(decoded, Ok(Request::Listen { .. }));
+        if message.capability.is_some() && !is_wanted {
+            outside.machine.discard_arrived();
+        }
+        let caller = caller.ok_or(Error::Gone)?;
+        let label = Label::from_raw(message.label);
+        if label.is_some_and(|label| label.protocol == protocol::memory::NUMBER) {
+            let request = protocol::memory::Request::decode(message)?;
+            let Outside {
+                memory, machine, ..
+            } = outside;
+            let answer = memory.request(*machine, caller, request, &self.table)?;
+            return Ok(Some(Reply {
+                message: answer.encode(),
+                capability: None,
+            }));
+        }
+        self.carry_out(outside, caller, decoded?)
+    }
+
+    /// Carries out one request of protocol 2.
+    ///
+    /// # Errors
+    /// The one that is the answer.
+    fn carry_out(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        caller: Place,
+        request: Request,
+    ) -> Result<Now, Error> {
+        let answer = match request {
+            Request::Describe => Answer::Describe { version: VERSION },
+            Request::Create {
+                limit,
+                priority,
+                avx512,
+            } => {
+                let own = self.table.caller(caller)?;
+                let is_above = limit > own.limit || priority > own.priority;
+                if !own.may_connect(PROGRAMS_NAME) || is_above {
+                    return Err(Error::NotAllowed);
+                }
+                if avx512 && !outside.machine.has_avx512() {
+                    return Err(Error::NotFound);
+                }
+                let program = self.create(outside, Some(caller), limit, priority, avx512)?;
+                Answer::Create { program }
+            }
+            Request::Fill {
+                program,
+                target,
+                source,
+                access,
+            } => {
+                let place = self.table.new_child(caller, program)?;
+                let fill = Fill {
+                    target,
+                    source,
+                    access,
+                };
+                outside.memory.fill(outside.machine, place, caller, fill)?;
+                Answer::Fill
+            }
+            Request::Allow {
+                program,
+                permission,
+                name,
+            } => {
+                let program = program.ok_or(Error::NotFound)?;
+                let place = self.table.new_child(caller, program.get())?;
+                if !self.table.caller(caller)?.may_pass_on(permission, &name) {
+                    return Err(Error::NotAllowed);
+                }
+                self.table.caller_mut(place)?.allow(permission, name)?;
+                Answer::Allow
+            }
+            Request::Begin {
+                program,
+                start,
+                argument,
+            } => {
+                let place = self.table.new_child(caller, program)?;
+                self.begin(outside, place, start, argument)?;
+                Answer::Begin
+            }
+            Request::Exit { code } => {
+                self.end(outside, caller, Ending::Exited { code });
+                // Only another program can still wait for this, with a borrowed capability.
+                return Err(Error::Gone);
+            }
+            Request::Stop { program } => {
+                let place = self.table.child(caller, program)?;
+                self.end(outside, place, Ending::Stopped);
+                Answer::Stop
+            }
+            Request::Wait { program } => return self.wait(caller, program),
+            Request::Make { kind } => return self.make(outside, caller, kind).map(Some),
+            Request::Offer { name } => return self.offer(outside, caller, name).map(Some),
+            Request::Connect { name } => {
+                return self.connect(outside.machine, caller, &name).map(Some);
+            }
+            Request::ConnectLater { name } => {
+                return self.connect_later(outside.machine, caller, name);
+            }
+            Request::Listen { .. } => {
+                self.listen(outside.machine, caller)?;
+                Answer::Listen
+            }
+            Request::Watch { program } => {
+                self.watch(caller, program)?;
+                Answer::Watch
+            }
+            Request::NextGone => Answer::NextGone {
+                program: self.table.caller_mut(caller)?.next_news(),
+            },
+            Request::Print { text } => {
+                if !self.table.caller(caller)?.may_connect(PRINT_NAME) {
+                    return Err(Error::NotAllowed);
+                }
+                outside.machine.print(text.as_str());
+                Answer::Print
+            }
+        };
+        Ok(Some(answer.into()))
+    }
+
+    /// Makes a new program. The caller has checked who may do that.
+    ///
+    /// # Errors
+    /// - [`Error::LimitReached`] if there are 128 programs.
+    /// - [`Error::OutOfMemory`] if there is not enough free RAM.
+    fn create(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        creator: Option<Place>,
+        limit: Limit,
+        priority: Priority,
+        avx512: bool,
+    ) -> Result<ProgramNumber, Error> {
+        let place = self.table.free().ok_or(Error::LimitReached)?;
+        // The numbers are enough for 89 years with 100,000 new programs per second.
+        let number = ProgramNumber::new(self.next_number).ok_or(Error::LimitReached)?;
+        outside.memory.create(outside.machine, place, limit)?;
+        let Some(frames) = outside.memory.object_frames(place) else {
+            // This cannot happen, because `create` has succeeded.
+            outside.memory.end(outside.machine, place);
+            return Err(Error::OutOfMemory);
+        };
+        let thread = NewThread {
+            number,
+            priority,
+            avx512,
+        };
+        outside.machine.make_thread(frames.thread, place, thread);
+        outside.machine.make_endpoint(frames.objects, place);
+        outside.machine.give_root(place, number);
+        let program = Program::new(number, creator, limit, priority);
+        self.table.set(place, Some(program));
+        self.next_number = self.next_number.saturating_add(1);
+        Ok(number)
+    }
+
+    /// Starts a program. The caller has checked that it is new.
+    ///
+    /// # Errors
+    /// [`Error::Gone`] if there is no program at this place.
+    fn begin(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        place: Place,
+        start: StartAddress,
+        argument: u64,
+    ) -> Result<(), Error> {
+        self.table.caller_mut(place)?.state = State::Running;
+        outside.machine.start(place, start, STACK_END, argument);
+        Ok(())
+    }
+}
