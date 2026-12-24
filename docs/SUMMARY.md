@@ -17,6 +17,7 @@
 - [The archive](spec/archive.md)
 - [Invariants](spec/invariants.md)
 - [The protocol for servers](spec/protocol.md)
+- [The example server](spec/example-server.md)
 
 # Design
 
