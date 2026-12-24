@@ -10,9 +10,12 @@ publish.workspace = true
 fake = []
 
 [dependencies]
+abi = { path = "../../crates/abi" }
 protocol = { path = "../../crates/protocol" }
 
 [dev-dependencies]
+# The crate itself once more, so that its tests always have the feature.
+root = { path = ".", features = ["fake"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]
