@@ -457,3 +457,107 @@ fn a_family_shares_one_limit_and_ends_together() {
     // Nobody gets a result for 7.
     assert_eq!(five.wait(seven_number), Err(failure(Error::NotFound)));
 }
+
+#[test]
+fn nobody_connects_to_a_service_of_its_own() {
+    let stand_in = StandIn::root();
+    let [server, client] = [7, 12].map(|n| Root::with_calls(stand_in.client(n)));
+    let mut slots = FreeSlots::new();
+    server.offer(name("echo"), &mut slots).unwrap();
+    let not_allowed = failure(Error::NotAllowed);
+    let refused = server.connect(name("echo"), &mut slots);
+    assert_eq!(refused.unwrap_err(), not_allowed);
+    let refused = server.connect_later(name("echo"), &mut slots);
+    assert_eq!(refused.unwrap_err(), not_allowed);
+    // Others can, and it can connect to others.
+    let mut others = FreeSlots::new();
+    client.offer(name("other"), &mut others).unwrap();
+    assert!(client.connect(name("echo"), &mut others).is_ok());
+    assert!(server.connect(name("other"), &mut slots).is_ok());
+}
+
+#[test]
+fn a_program_watches_128_others_at_most() {
+    let stand_in = StandIn::root();
+    let root = Root::with_calls(stand_in.client(7));
+    let full = Err(failure(Error::LimitReached));
+    for program in 101..=228 {
+        assert_eq!(root.watch(number(program)), Ok(()), "{program}");
+    }
+    assert_eq!(root.watch(number(300)), full);
+    // Asking twice changes nothing, also now.
+    assert_eq!(root.watch(number(101)), Ok(()));
+    // Those that have ended count until somebody has asked for them.
+    stand_in.end(101);
+    assert_eq!(root.watch(number(300)), full);
+    // This error comes first.
+    assert_eq!(root.watch(number(101)), Err(failure(Error::NotFound)));
+    assert_eq!(root.next_gone(), Ok(Some(number(101))));
+    assert_eq!(root.watch(number(300)), Ok(()));
+    assert_eq!(root.watch(number(301)), full);
+    root.unwatch(number(102)).unwrap();
+    assert_eq!(root.watch(number(301)), Ok(()));
+    // Everybody has a limit of its own.
+    let other = Root::with_calls(stand_in.client(8));
+    assert_eq!(other.watch(number(302)), Ok(()));
+}
+
+/// Starts a program without a file.
+fn run<C: RootCalls>(root: &Root<C>, limit: u64) -> ProgramNumber {
+    let limit = memory::Limit::new(limit).unwrap();
+    let priority = Priority::new(5).unwrap();
+    let program = root.create(limit, priority, false).unwrap();
+    let start = StartAddress::new(0x40_0000).unwrap();
+    root.begin(program, start, 0).unwrap();
+    program
+}
+
+#[test]
+fn the_program_that_ended_first_comes_first() {
+    let stand_in = StandIn::root();
+    let root = Root::with_calls(stand_in.client(1));
+    let [first, second, third] = [(); 3].map(|()| run(&root, 80));
+    stand_in.end(third.get());
+    root.stop(first).unwrap();
+    stand_in.end(second.get());
+    // Stopping it again does not make it younger.
+    root.stop(third).unwrap();
+    let exited = Ending::Exited { code: 0 };
+    assert_eq!(root.wait_for_any(), Ok((third, exited)));
+    assert_eq!(root.wait_for_any(), Ok((first, Ending::Stopped)));
+    assert_eq!(root.wait_for_any(), Ok((second, exited)));
+    assert_eq!(root.wait_for_any(), Err(failure(Error::NotFound)));
+}
+
+/// Another program can wait with the capability of one that ends.
+#[test]
+fn a_kept_request_of_a_stopped_program_gets_gone() {
+    let gone = Some(Err(failure(Error::Gone)));
+    let later = programs::Request::ConnectLater { name: name("echo") };
+    let any = programs::Request::Wait { program: None };
+
+    // It is stopped itself.
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    let program = run(&init, 80);
+    let waiting = stand_in.client(program.get()).begin(later);
+    let bystander = stand_in.client(12).begin(later);
+    assert!(waiting.result().is_none());
+    init.stop(program).unwrap();
+    assert_eq!(waiting.result(), gone);
+    assert!(bystander.result().is_none());
+
+    // It ends with its family. The parent waits for the child, and the child for a service.
+    let parent = run(&init, 1000);
+    let child = run(&Root::with_calls(stand_in.client(parent.get())), 80);
+    let parent_waits = stand_in.client(parent.get()).begin(any);
+    let child_waits = stand_in.client(child.get()).begin(later);
+    init.stop(parent).unwrap();
+    assert_eq!(parent_waits.result(), gone);
+    assert_eq!(child_waits.result(), gone);
+
+    // The service comes for whoever still waits.
+    let server = Root::with_calls(stand_in.client(7));
+    server.offer(name("echo"), &mut FreeSlots::new()).unwrap();
+    assert!(matches!(bystander.result(), Some(Ok(_))));
+}

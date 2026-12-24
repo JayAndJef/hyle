@@ -76,8 +76,19 @@ impl Shared {
     }
 }
 
-/// Starts the server as a client of the root program.
+/// Starts the server as a client of the root program, with a port that is ready.
 fn start<'a>(
+    root: &'a StandIn<RootStandIn>,
+    wire: &Shared,
+) -> StandIn<LogServer<Shared, impl RootCalls + 'a>> {
+    let server = start_with(root, wire);
+    // An earlier server may have ended within a line.
+    assert_eq!(wire.take(), "\n");
+    server
+}
+
+/// Does the same with a port in any state.
+fn start_with<'a>(
     root: &'a StandIn<RootStandIn>,
     wire: &Shared,
 ) -> StandIn<LogServer<Shared, impl RootCalls + 'a>> {
@@ -344,6 +355,7 @@ fn a_port_that_is_stuck_does_not_stop_the_server() {
     let (root, wire) = (StandIn::root(), Shared::default());
     let server = start(&root, &wire);
     wire.set_room(Some(6));
+    wire.0.borrow_mut().asked = 0;
     assert_eq!(write(&server, 7, "hello\n"), Ok(Answer::Write));
     let asked = wire.0.borrow().asked;
     assert_eq!(asked, u64::from(TRIES));
@@ -380,6 +392,48 @@ fn every_cut_is_followed_by_the_end_of_a_line() {
     wire.set_room(None);
     write(&server, 8, "next\n").unwrap();
     assert_eq!(wire.take(), format!("{whole}[8] next\n"));
+}
+
+/// The next server knows nothing of the line in which the last one ended.
+#[test]
+fn a_new_server_ends_the_line_of_the_last_one() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    wire.set_room(Some(6));
+    write(&server, 7, "hello\n").unwrap();
+    drop(server);
+    assert_eq!(wire.take(), "[7] he");
+    wire.set_room(None);
+    let server = start_with(&root, &wire);
+    // At once, and not only when somebody prints.
+    assert_eq!(wire.take(), "\n");
+    write(&server, 9, "from nine\n").unwrap();
+    assert_eq!(wire.take(), "[9] from nine\n");
+}
+
+/// That the port may be within a line does not mean that it is stuck.
+#[test]
+fn a_new_server_waits_for_a_slow_port() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    wire.0.borrow_mut().delay = 1000;
+    let server = start(&root, &wire);
+    write(&server, 7, "hello\n").unwrap();
+    assert_eq!(wire.take(), "[7] hello\n");
+}
+
+#[test]
+fn a_port_that_is_stuck_from_the_start_does_not_stop_the_server() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    wire.set_room(Some(0));
+    let server = start_with(&root, &wire);
+    assert_eq!(wire.0.borrow().asked, u64::from(TRIES));
+    write(&server, 7, "lost\n").unwrap();
+    assert_eq!(wire.0.borrow().asked, u64::from(TRIES) + 1);
+    assert_eq!(wire.take(), "");
+    wire.set_room(None);
+    write(&server, 8, "works\n").unwrap();
+    write(&server, 8, "again\n").unwrap();
+    assert_eq!(wire.take(), "\n[8] works\n[8] again\n");
 }
 
 #[test]

@@ -1,12 +1,12 @@
 //! The first program, which the root program starts. This one is a test of the whole system.
 //!
 //! First it starts the log server, because nobody can print without it. Then it prints one line
-//! for each point that it has checked. If all is well, it ends with 0. A failed check panics,
-//! which prints a line with `ERROR` and ends it with 101. If the log server does not start,
-//! only the code [`NO_LOG`] says so.
+//! for each point that it has checked. If all is well, it prints how many such lines there
+//! were, and ends with 0. A failed check panics, which prints a line with `ERROR` and ends it
+//! with 101. If the log server does not start, only the code [`NO_LOG`] says so.
 //!
 //! What programs print, no program can check. `xtask` does that with the text of the serial
-//! port.
+//! port, and compares the number of lines.
 //!
 //! **No check depends on time.** `init` has the highest priority that a program can have, and
 //! gives each helper the priority that its test needs. To let all others go on until they
@@ -30,6 +30,7 @@ mod services;
 mod starting;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use archive::Archive;
 use orders::{LIMIT, Order, failure, name, post};
@@ -58,12 +59,17 @@ const LOWEST: u64 = 0;
 /// An address where no program here has anything. One that begins there crashes at once.
 const NOWHERE: u64 = 0x6000_0000;
 
+/// How many lines [`passed!`] has printed, or has tried to print.
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
 /// Prints a line for something that has been checked. It is a macro so that nobody can
-/// mistake it for the check.
+/// mistake it for the check. No two lines may be the same, because `xtask` looks for lines that
+/// come twice.
 macro_rules! passed {
-    ($($text:tt)*) => {
-        runtime::println!("init: ok: {}", format_args!($($text)*))
-    };
+    ($($text:tt)*) => {{
+        $crate::PASSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        runtime::println!("init: ok: {}", format_args!($($text)*));
+    }};
 }
 use passed;
 
@@ -114,6 +120,7 @@ fn main(archive_size: u64) -> u64 {
 
     let post = init.start_server(init.helper, Order::ServePost.encode(), post::SERVICE);
     init.print_lines();
+    init.wait_for_first();
     init.use_ram();
     init.reach_limit();
     init.wait_for_late_server();
@@ -152,7 +159,8 @@ fn main(archive_size: u64) -> u64 {
         "{at_start} Pages before, {at_end} after"
     );
     passed!("after all tests, as much memory can be mapped as before");
-    runtime::println!("init: all checks passed");
+    let count = PASSED.load(Ordering::Relaxed);
+    runtime::println!("init: all checks passed: {count}");
     0
 }
 

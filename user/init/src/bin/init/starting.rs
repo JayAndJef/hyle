@@ -6,7 +6,7 @@ use core::arch::x86_64::__cpuid_count;
 use orders::{BORROWED_CODE, CHANGED_MARK, LIMIT, MARK, Order, failure, post};
 use protocol::Error;
 use protocol::memory::Limit;
-use protocol::programs::Priority;
+use protocol::programs::{Ending, Priority};
 use runtime::root::{Settings, StartError};
 
 use crate::{HELPER, Init, passed};
@@ -57,6 +57,29 @@ impl Init {
         assert!(ram_after >= ram, "{ram} Pages before, {ram_after} after");
         passed!("afterwards, usage is the same, and as much memory can be mapped");
         ram_after
+    }
+
+    /// Waits for whichever program ends first.
+    pub fn wait_for_first(&mut self) {
+        let exited = |code| Ending::Exited { code };
+        let [first, second] = [(); 2].map(|()| self.start(Order::Fetch));
+        // The one with the higher number ends first, so that the numbers do not decide.
+        self.send(second, [8, 0]);
+        self.settle();
+        self.send(first, [9, 0]);
+        self.settle();
+        assert_eq!(self.root.wait_for_any(), Ok((second, exited(8))));
+        assert_eq!(self.root.wait_for_any(), Ok((first, exited(9))));
+
+        // This one has not even run yet, because its priority is lower. So the answer comes
+        // later. The post and the log server go on.
+        let last = self.start(Order::Exit(10));
+        assert_eq!(self.root.wait_for_any(), Ok((last, exited(10))));
+        for program in [first, second, last] {
+            let forgotten = self.root.wait(program);
+            assert_eq!(forgotten, Err(failure(Error::NotFound)));
+        }
+        passed!("whoever waits for any program hears first of the one that has ended first");
     }
 
     /// Lends the capability of a program to the post, which ends that program with it.

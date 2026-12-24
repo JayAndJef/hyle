@@ -27,46 +27,60 @@ pub trait Port {
 pub(crate) struct Output<P> {
     /// Where they go.
     port: P,
-    /// Whether the last line was cut off, so that the port is in the middle of it.
-    is_cut: bool,
+    /// Whether the port may be within a line. If so, the end of a line comes before anything
+    /// else.
+    is_within_line: bool,
+    /// Whether the port was not ready for too long the last time.
+    is_stuck: bool,
 }
 
 impl<P: Port> Output<P> {
-    /// The port is at the start of a line.
-    pub(crate) const fn new(port: P) -> Self {
-        Self {
+    /// Ends the line in which an earlier server may have ended. Nobody knows whether there is
+    /// one, so there can be an empty line.
+    pub(crate) fn new(port: P) -> Self {
+        let mut output = Self {
             port,
-            is_cut: false,
-        }
+            is_within_line: true,
+            is_stuck: false,
+        };
+        output.write(|_| Ok(()));
+        output
     }
 
     /// Writes the number of the program, the text and the end of the line. If the port is
     /// not ready for too long, the rest is lost, and the next line starts with the end of
     /// this one.
-    ///
-    /// After such a line, the port gets one chance before each further one. If it is still
-    /// stuck, the whole line is lost at once, because no program with a lower priority runs
-    /// while the server waits.
     pub(crate) fn write_line(&mut self, program: ProgramNumber, text: &[u8]) {
-        let was_cut = self.is_cut;
-        if was_cut && !self.port.can_take() {
-            return;
-        }
-        let mut line = Bytes {
-            port: &mut self.port,
-            tries: TRIES,
-        };
-        let mut write = || {
-            if was_cut {
-                line.send(b'\n')?;
-            }
+        self.write(|line| {
             write!(line, "[{}] ", program.get())?;
             for byte in text {
                 line.send(*byte)?;
             }
             line.send(b'\n')
+        });
+    }
+
+    /// Ends the line in which the port may be, and then lets `line` send its bytes.
+    ///
+    /// After the port was stuck, it gets one chance before each further line. If it is still
+    /// stuck, the whole line is lost at once, because no program with a lower priority runs
+    /// while the server waits.
+    fn write(&mut self, line: impl FnOnce(&mut Bytes<'_, P>) -> fmt::Result) {
+        if self.is_stuck && !self.port.can_take() {
+            return;
+        }
+        let mut bytes = Bytes {
+            port: &mut self.port,
+            tries: TRIES,
         };
-        self.is_cut = write().is_err();
+        let ended = if self.is_within_line {
+            bytes.send(b'\n')
+        } else {
+            Ok(())
+        };
+        let is_cut = ended.and_then(|()| line(&mut bytes)).is_err();
+        self.is_within_line = is_cut;
+        self.is_stuck = is_cut;
     }
 }
 

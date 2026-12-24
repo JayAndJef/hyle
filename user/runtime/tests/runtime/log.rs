@@ -214,6 +214,17 @@ fn without_permission_nothing_happens() {
     assert_eq!((world.texts(), world.attempts.get()), (vec![], 1));
 }
 
+/// The log server can panic too, and must not wait for itself then.
+#[test]
+fn the_log_server_does_not_print_through_itself() {
+    let world = World::new();
+    world.start(PROGRAM, Collector::default());
+    assert_eq!(world.log().print("lost\n"), failure(Error::NotAllowed));
+    assert_eq!(world.log().connect().map(drop), failure(Error::NotAllowed));
+    assert_eq!(world.texts(), Vec::<String>::new());
+    assert_eq!(world.attempts.get(), 2);
+}
+
 #[test]
 fn a_program_prints_as_soon_as_there_is_a_server() {
     let world = World::new();

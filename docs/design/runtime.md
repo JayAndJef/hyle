@@ -160,6 +160,11 @@ The check is `kcore::elf`, which the kernel uses for the first program. So every
 
 **It never waits for a server.** It uses `connect` and not `connect_later`. Otherwise a program that starts before the log server would stop at its first line, also if it is needed to start that server.
 
+**If the log server ends and starts again, a line can be damaged.** Printing does not know how far the old server had come:
+
+- **It can be cut.** If a line takes several requests, its first part may have gone to the old server, which took it along. The new one then prints only the rest.
+- **It can appear twice.** If the old server ended after it had written the line and before it answered, the program gets `Gone`, and sends the text again to the new one.
+
 A `Printer` collects up to 32 characters for one request. It sends them earlier at the end of a line, or when it is dropped. After an error, it sends nothing more.
 
 **Example:** `println!("the answer is {}", 42)` is the first line of program 7.
@@ -238,7 +243,7 @@ fn a_program_finds_its_number_again() {
 
 `user/example/tests/server.rs` has a complete example. `user/log/tests/server.rs` shows how to test a server that drives a device: the device is behind a trait.
 
-**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended, as the pages say. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
+**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended and in which order, as the pages say. Whoever still waits when it is stopped gets `Gone`. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables, services or connections. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
 
 **What it cannot show:** priorities, rights, messages that wait while the server works, and whether the system calls are right. `ktest` tests the last one with a real server.
 
