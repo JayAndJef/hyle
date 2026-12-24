@@ -120,6 +120,8 @@ struct Hardware {
     firmware: Firmware,
     /// The addresses that belong to devices.
     devices: DeviceMemory,
+    /// The screen.
+    screen: Screen,
 }
 
 /// RAM taken for the first program.
@@ -220,7 +222,11 @@ pub fn prepare() -> Result<Booted, Failure> {
         let firmware = firmware::read(&answers).map_err(Failure::Firmware)?;
         let devices = find_devices(&answers, &firmware.controllers)?;
         map_controllers(&answers, &firmware.controllers, kernel, &mut ram)?;
-        let hardware = Hardware { firmware, devices };
+        let hardware = Hardware {
+            firmware,
+            devices,
+            screen: answers.screen,
+        };
         let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
         (taken, count)
     };
@@ -509,7 +515,7 @@ fn build_core(
         archive_size: archive.1,
         clock_rate,
         clock_is_steady: u64::from(cpu::is_counter_steady()),
-        screen: Screen::default(),
+        screen: taken.hardware.screen,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],
         devices: [UntypedBlock::default(); BootInfo::MAX_DEVICES],
     };

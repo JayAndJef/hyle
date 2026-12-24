@@ -5,13 +5,15 @@
 //! in Limine's own page tables, so they must be used before the kernel switches
 //! to its own. The lifetime of [`Answers`] makes the compiler check that.
 
+use abi::Screen;
 use kcore::addr::{PhysAddr, SizeBits};
 use limine::BaseRevision;
 use limine::file::File;
+use limine::framebuffer::{Framebuffer, MemoryModel};
 use limine::memory_map::{Entry, EntryType};
 use limine::request::{
-    ExecutableAddressRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker,
-    RequestsStartMarker, RsdpRequest,
+    ExecutableAddressRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
+    RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
 
 /// Marks where the requests start.
@@ -53,6 +55,11 @@ static FILES: ModuleRequest = ModuleRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static FIRMWARE: RsdpRequest = RsdpRequest::new();
+
+/// Asks for screens.
+#[used]
+#[unsafe(link_section = ".requests")]
+static SCREENS: FramebufferRequest = FramebufferRequest::new();
 
 /// The largest archive, 512 MiB. The layout in `docs/design/boot.md` has no room for
 /// more.
@@ -127,6 +134,9 @@ pub struct Answers<'a> {
     pub program: &'a [u8],
     /// The archive, if there is one.
     pub archive: Option<Archive>,
+    /// The first screen. All fields are 0 if there is none that the kernel can
+    /// describe.
+    pub screen: Screen,
     /// The physical address of the firmware's root table.
     pub firmware: Option<PhysAddr>,
     /// The list of RAM.
@@ -207,10 +217,15 @@ pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
         .map(PhysAddr::new);
     let ram = ram.ok_or("the bootloader did not list the RAM")?.entries();
     let archive = files.next().map(|file| archive(file, ram_offset, ram));
+    let screen = SCREENS
+        .get_response()
+        .and_then(|screens| screens.framebuffers().next())
+        .and_then(|screen| describe(&screen, ram_offset));
     Ok(Answers {
         ram_offset,
         firmware,
         archive: archive.transpose()?.flatten(),
+        screen: screen.unwrap_or_default(),
         kernel_start: kernel
             .ok_or("the bootloader did not say where the kernel is")?
             .physical_base(),
@@ -251,4 +266,26 @@ fn archive(file: &File, ram_offset: u64, ram: &[&Entry]) -> Result<Option<Archiv
         return Err("the bootloader calls the RAM of the archive free");
     }
     Ok(Some(Archive { start, size }))
+}
+
+/// Describes a screen for the first program. Returns `None` if its pixels are not made
+/// up of red, green and blue.
+fn describe(screen: &Framebuffer<'_>, ram_offset: u64) -> Option<Screen> {
+    if screen.memory_model() != MemoryModel::RGB {
+        return None;
+    }
+    Some(Screen {
+        // Limine gives the address in its mapping.
+        address: (screen.addr() as u64).checked_sub(ram_offset)?,
+        width: screen.width(),
+        height: screen.height(),
+        row_size: screen.pitch(),
+        bits_per_pixel: screen.bpp().into(),
+        red_shift: screen.red_mask_shift().into(),
+        red_size: screen.red_mask_size().into(),
+        green_shift: screen.green_mask_shift().into(),
+        green_size: screen.green_mask_size().into(),
+        blue_shift: screen.blue_mask_shift().into(),
+        blue_size: screen.blue_mask_size().into(),
+    })
 }
