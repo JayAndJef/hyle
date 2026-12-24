@@ -156,7 +156,8 @@ impl Programs {
     /// Makes the program `init`, with the archive in its memory, and returns its place. This
     /// comes before everything else, and only once.
     ///
-    /// Its own file is not copied yet. After that, [`begin_init`](Self::begin_init) starts
+    /// `limit` is the size of all RAM that the root program has got. Its own file is not
+    /// copied yet. After that, [`begin_init`](Self::begin_init) starts
     /// it.
     ///
     /// # Errors
@@ -165,12 +166,12 @@ impl Programs {
     pub fn create_init(
         &mut self,
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+        limit: Limit,
         archive_size: u64,
     ) -> Result<Place, Error> {
         if self.next_number != ProgramNumber::INIT.get() {
             return Err(Error::AlreadyExists);
         }
-        let limit = Limit::new(outside.memory.free_pages()).ok_or(Error::OutOfMemory)?;
         let pages = u32::try_from(archive_size.div_ceil(PAGE_SIZE));
         let pages = pages.map_err(|_| Error::LimitReached)?;
         let number = self.create(outside, None, limit, Priority::INIT, false)?;

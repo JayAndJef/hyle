@@ -13,8 +13,7 @@ use crate::memory::Memory;
 
 /// The memory server, as the process server uses it.
 pub trait MemoryServer {
-    /// Returns how many Pages of RAM belong to nobody. At the start, this is the limit of
-    /// `init`.
+    /// Returns how many Pages of RAM belong to nobody.
     fn free_pages(&self) -> u64;
 
     /// Makes the memory of a new program: AddressSpace, stack and CapTable, and chooses the

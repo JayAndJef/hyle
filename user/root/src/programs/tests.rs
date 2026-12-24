@@ -213,7 +213,8 @@ impl<M: Checked> World<M> {
     fn boot(&mut self) {
         let start = StartAddress::new(START).unwrap();
         self.with(|programs, outside| {
-            programs.create_init(outside, ARCHIVE).unwrap();
+            let limit = Limit::new(outside.memory.free_pages()).unwrap();
+            programs.create_init(outside, limit, ARCHIVE).unwrap();
             programs.begin_init(outside, start, ARCHIVE).unwrap();
         });
         self.check();

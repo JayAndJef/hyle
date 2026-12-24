@@ -303,7 +303,8 @@ impl Model {
             return Err(Error::NotAllowed);
         }
         let server = self.server(name).ok_or(Error::NotFound)?;
-        if self.programs[&who].servers.len() == 32 {
+        let servers = &self.programs[&who].servers;
+        if servers.len() == 32 && !servers.contains(&server) {
             return Err(Error::LimitReached);
         }
         self.program(who).servers.insert(server);

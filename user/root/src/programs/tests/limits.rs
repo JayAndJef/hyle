@@ -79,8 +79,9 @@ fn a_program_is_connected_with_32_servers_that_live() {
     assert_eq!(world.refused(1, connect(&names[32])), Error::LimitReached);
     let later = world.refused(1, connect_later(&names[32]));
     assert_eq!(later, Error::LimitReached);
-    // The page makes no exception for a server that is among the 32.
-    assert_eq!(world.refused(1, connect(&names[5])), Error::LimitReached);
+    // One of the 32 needs no more room.
+    world.ok(1, connect(&names[5]));
+    world.ok(1, connect_later(&names[5]));
     // That there is no such service counts first.
     assert_eq!(world.refused(1, connect("none")), Error::NotFound);
 

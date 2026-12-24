@@ -41,10 +41,11 @@ fn init_starts_with_the_archive_and_all_ram() {
             programs.begin_init(outside, start, ARCHIVE),
             Err(Error::NotAllowed)
         );
-        let place = programs.create_init(outside, ARCHIVE).unwrap();
+        let limit = Limit::new(2000).unwrap();
+        let place = programs.create_init(outside, limit, ARCHIVE).unwrap();
         assert_eq!(place.index(), 0);
         assert_eq!(
-            programs.create_init(outside, ARCHIVE),
+            programs.create_init(outside, limit, ARCHIVE),
             Err(Error::AlreadyExists)
         );
         assert!(!programs.is_over());
@@ -67,7 +68,7 @@ fn init_starts_with_the_archive_and_all_ram() {
     };
     assert_eq!(thread.new, expected);
     assert_eq!(thread.started, Some((START, STACK_END, ARCHIVE)));
-    assert_eq!(world.memory.limits[&0].get(), 1000);
+    assert_eq!(world.memory.limits[&0].get(), 2000);
     // 0x2001 bytes need 3 Pages.
     assert_eq!(world.memory.archives[&0], 3);
 }
@@ -81,7 +82,8 @@ fn init_that_cannot_be_made_leaves_nothing() {
     ];
     for (free, archive, error) in cases {
         let mut world = World::empty(free, false);
-        let result = world.with(|programs, outside| programs.create_init(outside, archive));
+        let limit = Limit::new(1000).unwrap();
+        let result = world.with(|programs, outside| programs.create_init(outside, limit, archive));
         assert_eq!(result, Err(error));
         world.check();
         assert!(world.machine.threads.is_empty());

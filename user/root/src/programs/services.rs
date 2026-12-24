@@ -90,11 +90,9 @@ impl Programs {
 
         let own = self.table.caller_mut(client)?;
         let number = own.number;
-        // The specification makes no exception for a server that is among the 32.
-        let free = own.servers.iter().position(Option::is_none);
-        let free = free.ok_or(Error::LimitReached)?;
         let older = own.servers.iter().position(|entry| *entry == Some(place));
-        let index = older.unwrap_or(free);
+        let free = own.servers.iter().position(Option::is_none);
+        let index = older.or(free).ok_or(Error::LimitReached)?;
         let connection = Connection { client, index };
         if older.is_some() {
             machine.disconnect(connection);
