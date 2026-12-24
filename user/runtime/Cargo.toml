@@ -1,0 +1,16 @@
+[package]
+name = "runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# What only a program for locOS needs, and what must not exist twice on another system.
+program = []
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+
+[lints]
+workspace = true

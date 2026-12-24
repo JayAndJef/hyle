@@ -1,4 +1,4 @@
-/* The layout of a test program: code, constants and variables, each on pages of
+/* The layout of a program: code, constants and variables, each on pages of
    its own, because the kernel gives each page one kind of access. */
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
