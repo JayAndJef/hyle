@@ -47,6 +47,10 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 24. **Device memory is apart from RAM.** No device Untyped and no Page made from one overlaps RAM that the kernel can reach.
 25. **Connections are signals.** Each slot of the kernel's table for interrupts is empty or holds a capability for a Notification with the Write right. Slot 1 holds the one for the table itself, and no other capability names that table.
 
+## Vector registers
+
+26. **The processor's vector registers belong to one Thread, or to none.** If the kernel remembers a Thread as their owner, that Thread is live, and the kernel knows its right size. A dying or finished Thread is never the owner. So values are never stored into RAM that has become something else, and a new Thread never gets those of a dead one.
+
 ## What follows from them
 
 - **Finding the last capability takes three comparisons.** Compare a capability with its previous neighbour, its next neighbour and its first child. If none names the same object, it is the last one. Interrupts and Ports name no object, and never lie between two that do. A copy further away would break rule 10 or 11. If the parent names the object, so do all siblings, and an only child has its parent as its neighbour.
