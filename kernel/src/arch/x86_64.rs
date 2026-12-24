@@ -12,6 +12,7 @@ pub mod port;
 pub mod serial;
 pub mod stacks;
 pub mod tables;
+pub mod vectors;
 
 use core::arch::asm;
 

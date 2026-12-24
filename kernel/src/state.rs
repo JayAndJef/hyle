@@ -15,6 +15,7 @@ use crate::arch::x86_64::debug_exit::{self, exit};
 use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe, fault_words};
 use crate::arch::x86_64::io_apic::IoApics;
 use crate::arch::x86_64::serial::{Serial, report};
+use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, halt, port};
 use crate::boot::Booted;
 use crate::cell::KernelCell;
@@ -37,6 +38,8 @@ struct State {
     since_sweep: u64,
     /// The interrupt controllers for devices.
     io_apics: IoApics,
+    /// The registers for floating point and vectors.
+    vectors: VectorRegisters,
 }
 
 /// The state. Empty until the end of boot.
@@ -58,6 +61,7 @@ pub fn start(booted: Booted) -> Registers {
         turn: booted.turn,
         since_sweep: 0,
         io_apics: booted.io_apics,
+        vectors: booted.vectors,
     });
     state.choose()
 }
@@ -92,9 +96,8 @@ pub extern "C" fn enter(registers: &mut Registers) {
         report!("ERROR a program ran before the end of boot");
         exit(debug_exit::Outcome::Failure);
     };
-    state
-        .core
-        .save_registers(&returnable(*registers).to_words());
+    let words = returnable(*registers).to_words(cpu::bases());
+    state.core.save_registers(&words);
     let used = apic::elapsed();
     // Before the cause is handled: a Thread that starts to wait is not the
     // current one any more, and would get its time for nothing.
@@ -191,10 +194,13 @@ impl State {
             }
             self.wake_somebody();
         };
+        self.vectors.exchange(&mut self.core);
         self.load_address_space();
         self.set_timer();
+        let (registers, bases) = Registers::from_words(&words);
         cpu::clear_segments();
-        Registers::from_words(&words)
+        cpu::set_bases(bases);
+        registers
     }
 
     /// Makes the timer fire at the end of the current Thread's turn.
@@ -287,7 +293,9 @@ fn debug_call(registers: &mut Registers) -> bool {
             Serial::send(argument.to_le_bytes()[0]);
             registers.rax = 0;
             // As for every other call, so that tests find what is specified.
+            let bases = cpu::bases();
             cpu::clear_segments();
+            cpu::set_bases(bases);
             true
         }
         number::DEBUG_EXIT if argument == 0 => exit(debug_exit::Outcome::Success),

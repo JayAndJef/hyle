@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M6 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts, and serves a client and a device with one Thread. The kernel is ready for a program that runs others: it passes on an archive with more programs.
+**M0 to M6 are finished. M7 is written, but nobody has booted it yet.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts, and serves a client and a device with one Thread. The kernel is ready for a program that runs others: it passes on an archive with more programs.
 
 | Milestone | Adds |
 |---|---|
@@ -11,6 +11,7 @@
 | M4 | Messages, signals and faults |
 | M5 | Interrupts, I/O ports and device memory |
 | M6 | What servers need: waiting for a message and a signal at once, an archive with more programs, and more facts about the computer |
+| M7 | Floating point and vectors in programs: x87, MMX, SSE and AVX, and AVX-512 in Threads of 4,096 bytes. Bases of `fs` and `gs` for each Thread |
 
 ## Not done
 
@@ -22,7 +23,6 @@
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
-- Programs cannot use floating point: trying to is a fault.
 
 ## What the checks do not cover
 
