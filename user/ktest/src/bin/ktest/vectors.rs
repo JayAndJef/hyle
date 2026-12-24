@@ -872,8 +872,11 @@ enum Work {
     Send(SlotName),
     /// Signals the first Notification and waits for the second one.
     Signal(SlotName, SlotName),
-    /// The same, but waits for a message of the Endpoint too, which never comes.
-    SignalOrMessage(SlotName, SlotName, SlotName),
+    /// Is the partner of [`Work::Signal`]: waits for the second Notification, and then
+    /// signals the first one. If both signalled first, two signals could come before a
+    /// `wait` and become one. If there is an Endpoint, it waits for a message there too,
+    /// which never comes.
+    AnswerSignal(SlotName, SlotName, Option<SlotName>),
     /// Reads from an address where nothing is mapped yet, one Page further each time.
     Read(u64),
     /// Makes a CapTable of 1 MiB from the Untyped, in the slot, and takes it back.
@@ -1043,19 +1046,26 @@ fn do_work(
             make(&[passing(number::SEND, endpoint, 5, words, 0, 0)])
         }
         Work::Signal(partner, own) => {
-            let after = make(&[
-                plain(number::SIGNAL, [partner.raw(), 0, 0, 0, 0]),
-                plain(number::WAIT, [own.raw(), 0, 0, 0, 0]),
-            ]);
+            make(&[plain(number::SIGNAL, [partner.raw(), 0, 0, 0, 0])]);
+            let after = make(&[plain(number::WAIT, [own.raw(), 0, 0, 0, 0])]);
             assert_eq!(after[1], 1);
             after
         }
-        Work::SignalOrMessage(partner, own, endpoint) => {
-            let after = make(&[
-                plain(number::SIGNAL, [partner.raw(), 0, 0, 0, 0]),
-                passing(number::RECV, endpoint, 0, nothing, 0, own.raw()),
-            ]);
-            assert_eq!((after[1], after[10]), (1, abi::arrived::SIGNAL));
+        Work::AnswerSignal(partner, own, endpoint) => {
+            // In every second round, the partner signals before this Thread waits.
+            if round % 2 == 1 {
+                make(&[plain(number::YIELD, [0; 5])]);
+            }
+            let after = if let Some(endpoint) = endpoint {
+                let after = make(&[passing(number::RECV, endpoint, 0, nothing, 0, own.raw())]);
+                assert_eq!((after[1], after[10]), (1, abi::arrived::SIGNAL));
+                after
+            } else {
+                let after = make(&[plain(number::WAIT, [own.raw(), 0, 0, 0, 0])]);
+                assert_eq!(after[1], 1);
+                after
+            };
+            make(&[plain(number::SIGNAL, [partner.raw(), 0, 0, 0, 0])]);
             after
         }
         Work::Long(block, slot) => make(&[
@@ -1182,7 +1192,12 @@ fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
         // SAFETY: as above.
         let now = unsafe { _rdtsc() };
         let is_late = now.wrapping_sub(start) > 20 * RATE.load(Ordering::Relaxed);
-        assert!(!is_late, "waited too long until {what}");
+        let rounds = || ROUNDS.each_ref().map(|count| count.load(Ordering::SeqCst));
+        assert!(
+            !is_late,
+            "waited too long until {what}, after these rounds: {:?}",
+            rounds()
+        );
     }
 }
 
@@ -1273,9 +1288,9 @@ fn signals() {
         let [a, b, c, d] = [(); 4].map(|()| kit.object(object::NOTIFICATION, 0));
         start_watchers(&mut kit, 4, 16, turned, |index| match index {
             1 => Work::Signal(a, b),
-            2 => Work::Signal(b, a),
+            2 => Work::AnswerSignal(b, a, None),
             3 => Work::Signal(c, d),
-            _ => Work::SignalOrMessage(d, c, endpoint),
+            _ => Work::AnswerSignal(d, c, Some(endpoint)),
         });
         wait_for_watchers(4);
         kit.finish();
