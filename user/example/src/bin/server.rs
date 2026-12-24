@@ -1,5 +1,6 @@
 //! The program around the [example server](example). It needs the permission to offer
-//! `example`, and ends only if something goes wrong.
+//! `example`, and ends only if something goes wrong. If it may also connect to `log`, it prints
+//! what that was.
 #![no_std]
 #![no_main]
 

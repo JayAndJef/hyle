@@ -10,21 +10,21 @@ You need to know what an [Endpoint, a Reply and a Notification](../spec/messages
 
 ## 1. Write the page
 
-Every protocol has a page in `docs/spec` with its number, its operations and its errors. Write it first, because it is what the client and the tests rely on. Take the next free number from [the table of protocols](../spec/protocol.md#a-request), and add yours there. We take 4.
+Every protocol has a page in `docs/spec` with its number, its operations and its errors. Write it first, because it is what the client and the tests rely on. Take the next free number from [the table of protocols](../spec/protocol.md#a-request), and add yours there. We take 5.
 
 **`docs/spec/counter.md`**
 
 ```markdown
 # The counter
 
-The counter server keeps one number for each program. It speaks protocol 4, version 1.
+The counter server keeps one number for each program. It speaks protocol 5, version 1.
 
 **Not done:** the numbers are gone when the server ends.
 
 | Number | Label | Operation | Request | Answer |
 |---|---|---|---|---|
-| 0 | `0x4_0000` | `describe` | | The same for every protocol |
-| 16 | `0x4_0010` | `add` | Word 1: how much to add | Word 1: the new number of the caller |
+| 0 | `0x5_0000` | `describe` | | The same for every protocol |
+| 16 | `0x5_0010` | `add` | Word 1: how much to add | Word 1: the new number of the caller |
 
 Before its first `add`, a program has the number 0.
 
@@ -46,7 +46,7 @@ The crate `protocol` has one module for each protocol. It turns requests and ans
 **`crates/protocol/src/counter.rs`**
 
 ```rust,ignore
-//! Protocol 4, one number for each program. `docs/spec/counter.md` specifies it.
+//! Protocol 5, one number for each program. `docs/spec/counter.md` specifies it.
 
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -55,7 +55,7 @@ use crate::error::{Error, ErrorNumber, Failure};
 use crate::message::{Message, TypedAnswer, TypedRequest};
 
 /// The number of this protocol.
-pub const NUMBER: NonZeroU16 = NonZeroU16::new(4).unwrap();
+pub const NUMBER: NonZeroU16 = NonZeroU16::new(5).unwrap();
 
 /// The version that this module describes.
 pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
@@ -418,6 +418,8 @@ fn count() -> Result<Answer, Failure> {
 }
 ```
 
+**`println!` goes to [the log server](../spec/log-server.md),** which writes `[7] ERROR …` if the program has the number 7. A program can only print if its creator lets it connect to `log`. Without that, or without a log server, `println!` does nothing. The code that `main` returns reaches the creator in any case.
+
 Compile both:
 
 ```sh
@@ -428,7 +430,7 @@ The target has the name of Linux, but [nothing of Linux gets in](../design/boot.
 
 **To run them,** they must be in [the archive](../spec/archive.md), and `init` has to start them:
 
-1. In `xtask/src/run.rs`, add `"-p"`, `"counter"`, `"--features"` and `"counter/program"` to `INIT_PACKAGES`.
+1. In `xtask/src/run.rs`, add `"-p"`, `"counter"`, `"--features"` and `"counter/program"` to `INIT_PACKAGES`, and make the number in its type higher by 4.
 2. In `xtask/src/qemu.rs`, add `counter-server` and `counter-client` to the names in `files_for_system`.
 3. Add this function to the `impl Init` in `user/init/src/bin/init/services.rs`, and call it in `main` with `init.count();`, next to `init.exchange();`:
 
@@ -448,7 +450,9 @@ The target has the name of Linux, but [nothing of Linux gets in](../design/boot.
     }
 ```
 
-4. Boot it with `cargo xtask qemu --os`. Run only one virtual machine at a time.
+`load` and `start_server` also let the program connect to `log`, so both can print.
+
+4. Boot it with `cargo xtask qemu --os`. Run only one virtual machine at a time. The line of `passed!` starts with `[1]`, because `init` has the number 1.
 
 At the end, run `cargo fmt` and then `cargo xtask check`. It shows whether anything is missing, such as a comment or a page in the list.
 
@@ -478,6 +482,7 @@ At the end, run `cargo fmt` and then `cargo xtask check`. It shows whether anyth
 |---|---|
 | A buffer for more than 32 bytes | `user/example/src/capitals.rs` for the protocol, and `Clients::open_buffer` |
 | Two protocols in one server | `Either` in `user/example/src/lib.rs` |
+| A device, behind a trait so that tests can take its place | `user/log`: `src/output.rs`, `src/bin/server.rs` and `tests/server.rs` |
 | Requests that are answered later | `user/init/src/bin/helper/post_server.rs`, and [keeping a request](../design/runtime.md#keeping-a-request) |
 | `Vec` and `String` | The feature `heap` of the runtime |
 | What the stand-ins can do | [Testing a server](../design/runtime.md#testing-a-server) |
