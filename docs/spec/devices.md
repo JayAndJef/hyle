@@ -25,9 +25,9 @@ Two kinds of capability name a range of numbers instead of an object in RAM:
 |---|---|
 | 0 to 15 | The numbers that the original PC gave to its devices, such as 0 for the old timer, 1 for the keyboard and 4 for the first serial port. The kernel finds out on which line each one arrives |
 | 16 to 127 | The line with this number at the interrupt controllers for devices (I/O APICs). PCI devices use these |
-| 128 to 175 | Messages. A modern PCI device sends one by writing a value to an address, instead of using a line |
+| 128 to 175 | Messages. A modern PCI device sends one by writing a value to an address, instead of using a line. The driver must first allow it to write to memory by itself |
 
-**Each line has one number.** If one of the numbers 0 to 15 arrives on a line whose own number is another one, that other number does not exist. In QEMU, for example, number 0 arrives on line 2, so there is no number 2.
+**Each line has one number.** If one of the numbers 0 to 15 arrives on a line whose own number is another one, that other number does not exist. If two of them name the same line, only the first one counts, and the second keeps the line with its own number. In QEMU, for example, number 0 arrives on line 2, so there is no number 2.
 
 **An interrupt arrives as a signal.** `bind` connects a number with a Notification and switches the interrupt on. When it comes, the kernel sets the bits of the badge there, as `signal` does. So one Thread can wait for several devices, and knows which of them called.
 
@@ -44,10 +44,10 @@ What comes between the signal and `acknowledge` is not lost: if the device needs
 
 **Connections:**
 
-- A number has at most one. A new `bind` replaces the old one.
+- A number has at most one. A new `bind` replaces the old one and starts afresh: the first interrupt gives a signal, whatever the driver before has left open.
 - `bind` puts a copy of the capability for the Notification into a table of the kernel. The copy is a child of the one given, so *revoking* that one ends the connection. *Deleting* it does not, because the copy keeps the Notification alive.
 - `bind` with 0 instead of a Notification ends the connection.
-- Without a connection, a line is switched off, and a message is ignored. `acknowledge` then does nothing.
+- Without a connection, nobody hears an interrupt. `bind` with 0 switches the line off at once. If the capability was revoked, the kernel does it when the next interrupt comes. Messages are ignored. `acknowledge` then does nothing.
 - The connection stays if the capability for the Interrupts is deleted. A driver that has lost it can get one more signal, but cannot `acknowledge` it.
 
 **Several devices can share a line.** Then a server must hold the connection, signal all their drivers, wait until each has served its device, and only then `acknowledge`. One driver that never answers silences the others.

@@ -2,7 +2,7 @@
 
 An address space is the map from the addresses a program uses to the Pages behind them. Programs build their own maps from three kinds of objects, and the kernel checks every step.
 
-**Not done:** large Pages (2 MiB and 1 GiB), and device memory, which needs different caching. M5 adds the second.
+**Not done:** large Pages (2 MiB and 1 GiB).
 
 ## The parts
 
