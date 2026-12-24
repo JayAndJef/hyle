@@ -179,7 +179,7 @@ pub fn prepare() -> Result<Booted, Failure> {
             start: PhysAddr::new(0),
             len: 0,
         }
-    }; 16];
+    }; FreeRam::MAX_BLOCKS];
     let (taken, count) = {
         // The answers lie in RAM that the kernel's page tables do not map, so
         // they must not leave this block.
