@@ -23,6 +23,7 @@ jobs:
         with:
           # The trust report compares with the last milestone tag.
           fetch-depth: 0
+      # The same version as in pages.yml and README.md.
       - name: Install mdBook
         run: cargo install --locked mdbook@0.5.4
       - run: cargo xtask check
