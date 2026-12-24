@@ -21,6 +21,7 @@ mod kit;
 mod maps;
 mod messages;
 mod threads;
+mod vectors;
 
 program!(main);
 
@@ -54,6 +55,7 @@ fn main(info: &'static BootInfo) -> ! {
     threads::run(info);
     messages::run();
     devices::run(info);
+    vectors::run(info);
     say!("ktest: passed");
     kernel::debug_exit(true)
 }

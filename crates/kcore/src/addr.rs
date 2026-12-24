@@ -32,8 +32,12 @@ impl SizeBits {
     /// The size of an Endpoint, a Notification and a Reply: 64 bytes.
     pub const SMALL_OBJECT: Self = Self(6);
 
-    /// The size of a Thread: 2,048 bytes.
+    /// The size of an ordinary Thread: 2,048 bytes. Every Thread starts at a multiple
+    /// of this.
     pub const THREAD: Self = Self(11);
+
+    /// The size of a Thread with room for the registers of AVX-512: 4,096 bytes.
+    pub const LARGE_THREAD: Self = Self(12);
 
     /// The size of a Page: 4,096 bytes.
     pub const PAGE: Self = Self(12);

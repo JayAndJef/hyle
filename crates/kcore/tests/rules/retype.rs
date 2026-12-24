@@ -53,7 +53,8 @@ fn each_type_number_makes_its_type_with_full_rights_and_no_badge() {
 }
 
 /// objects.md: Untyped sizes go from 2^6 to 2^47, CapTable sizes from 64 × 2^1
-/// to 64 × 2^41. "For types with one fixed size it must be 0."
+/// to 64 × 2^41. "For types with one fixed size it must be 0. For a Thread it is 11,
+/// or 12", and "0 means 11".
 #[test]
 #[cfg_attr(miri, ignore = "it only decodes numbers, which touches no RAM")]
 fn only_the_listed_sizes_are_allowed() {
@@ -63,6 +64,7 @@ fn only_the_listed_sizes_are_allowed() {
                 let allowed = match kind {
                     0 => (6..=47).contains(&size),
                     1 => (7..=47).contains(&size),
+                    2 => matches!(size, 0 | 11 | 12),
                     _ => size == 0,
                 };
                 // With a count of 0, no other check comes between.

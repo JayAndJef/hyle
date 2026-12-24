@@ -319,10 +319,23 @@ extern "C" fn read_number(address: u64) -> ! {
     }
 }
 
-/// Jumps to an address that cannot exist.
+/// The address of the jump in [`jump_nowhere`].
+static JUMP: AtomicU64 = AtomicU64::new(0);
+
+/// Stores the address of its jump, and jumps to an address that cannot exist.
 extern "C" fn jump_nowhere(_: u64) -> ! {
     // SAFETY: none. The kernel tells the handler.
-    unsafe { core::arch::asm!("jmp {}", in(reg) 1_u64 << 63, options(noreturn)) }
+    unsafe {
+        core::arch::asm!(
+            "lea {jump}, [rip + 2f]",
+            "mov [rip + {place}], {jump}",
+            "2: jmp {target}",
+            jump = in(reg) 0_u64,
+            place = sym JUMP,
+            target = in(reg) 1_u64 << 63,
+            options(noreturn),
+        )
+    }
 }
 
 /// A handler maps the Page that a Thread needs, and the Thread notices nothing.
@@ -360,14 +373,20 @@ fn pager() {
     let first = kernel::recv(endpoint, reply.raw(), 0).unwrap_or_else(fail);
     let again = kernel::reply_recv(endpoint, reply, Message::default(), 0);
     let again = again.unwrap_or_else(fail);
-    assert_eq!((first.label, first.words[3]), (FAULT, 1 << 63));
-    // The kernel does not go back to an address that cannot exist. It chooses one
-    // where nothing can be mapped.
-    let nowhere = 0x7fff_ffff_f000;
-    assert_eq!(
-        (again.label, again.words),
-        (FAULT, [14, nowhere, 0x14, nowhere])
-    );
+    assert_eq!((first.label, first.words[0]), (FAULT, 13));
+    if first.words[3] == 1 << 63 {
+        // This processor has jumped before it noticed. The kernel does not go back to an
+        // address that cannot exist. It chooses one where nothing can be mapped.
+        let nowhere = 0x7fff_ffff_f000;
+        assert_eq!(
+            (again.label, again.words),
+            (FAULT, [14, nowhere, 0x14, nowhere])
+        );
+    } else {
+        // This one has not jumped, so it tries again.
+        assert_eq!(first.words[3], JUMP.load(Ordering::SeqCst));
+        assert_eq!((again.label, again.words), (FAULT, first.words));
+    }
     assert_eq!(kernel::reply(reply, Message::new(1, &[])), Ok(()));
     assert!(is_stopped(lost));
     kit.finish();
@@ -489,7 +508,8 @@ fn everybody_waits() {
     let mut kit = Kit::new();
     let endpoint = kit.object(object::ENDPOINT, 0);
     let argument = kit.next_slot().raw() << 32 | endpoint.raw();
-    let other = kit.thread(HIGHEST, delete_and_stop, argument);
+    // With a lower priority, it cannot run before this Thread waits.
+    let other = kit.thread(HIGHEST - 1, delete_and_stop, argument);
     assert_eq!(kernel::start(other), Ok(()));
     assert_eq!(kernel::recv(endpoint, 0, 0), Err(Error::Cancelled));
     kit.finish();

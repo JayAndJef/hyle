@@ -142,13 +142,13 @@ impl ObjectType {
 }
 pub enum ObjectType {
     Untyped(SizeBits), CapTable(SizeBits),
-    Thread, Endpoint, Notification, Reply, PageTable, Page, AddressSpace,
+    Thread(ThreadSize), Endpoint, Notification, Reply, PageTable, Page, AddressSpace,
 }
 
 /// An object with slots inside.
 /// The last two have no slots. They are here only when they die while Threads
 /// wait there.
-pub enum Container { CapTable(SizeBits), Thread, Endpoint, Notification }
+pub enum Container { CapTable(SizeBits), Thread(ThreadSize), Endpoint, Notification }
 
 pub enum Cap {
     Empty,
@@ -159,7 +159,7 @@ pub enum Cap {
         older: Option<SlotAddr>, newer: Option<SlotAddr> },
     Untyped { start: PhysAddr, size: SizeBits, used: u64, device: bool },
     CapTable { object: PhysAddr, size: SizeBits },
-    Thread { object: PhysAddr },
+    Thread { object: PhysAddr, size: ThreadSize },
     Endpoint { object: PhysAddr, rights: Rights, badge: u64 },
     Notification { object: PhysAddr, rights: Rights, badge: u64 },
     Reply { object: PhysAddr },

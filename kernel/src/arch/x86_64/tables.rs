@@ -60,6 +60,9 @@ struct Gate {
     reserved: u32,
 }
 
+/// The number of the fault for breakpoints.
+const BREAKPOINT: usize = 3;
+
 impl Gate {
     /// An entry that is not in use.
     const NONE: Self = Self {
@@ -88,6 +91,12 @@ impl Gate {
             high: (handler >> 32) as u32,
             reserved: 0,
         }
+    }
+
+    /// The same entry, but programs can trigger it.
+    const fn for_programs(mut self) -> Self {
+        self.kind |= 3 << 5;
+        self
     }
 }
 
@@ -213,6 +222,8 @@ fn fill() {
         };
         interrupts[vector] = Gate::new(handler, stack);
     }
+    // Otherwise `int3` in a program would be a general protection fault.
+    interrupts[BREAKPOINT] = interrupts[BREAKPOINT].for_programs();
     for (vector, gate) in interrupts.iter_mut().enumerate().skip(entry::FAULT_COUNT) {
         *gate = Gate::new(entry::interrupt_handler(vector), FaultStack::Main);
     }

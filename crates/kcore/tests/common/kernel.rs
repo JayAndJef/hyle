@@ -11,9 +11,9 @@ use std::num::NonZeroU32;
 use abi::Error;
 use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::calls::handle;
-use kcore::cap::{Cap, Container, ObjectType, Rights};
+use kcore::cap::{Cap, Container, ObjectType, Rights, ThreadSize};
 use kcore::invariants::check_all;
-use kcore::machine::{Machine, REGISTERS, RegisterFormat};
+use kcore::machine::{Machine, REGISTERS, RegisterFormat, VECTOR_BYTES, VectorFormat};
 use kcore::ops::{BootObject, Budget, Core, Count, Progress};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
@@ -22,8 +22,8 @@ use super::device::Work;
 use super::machine::{ADDRESS, BootSpace, fill_boot_tables};
 use super::mem::Ram;
 use super::model::{
-    Access, By, Capability, Entry, Found, Held, Kind, Model, Picture, Place, Priorities, SLOT,
-    State, Step, Thread, Tree, entry_address,
+    Access, By, Capability, Contents, Entry, Found, Held, Kind, Model, Picture, Place, Priorities,
+    SLOT, State, Step, Thread, Tree, Vectors, entry_address,
 };
 use super::wires::{interrupt, sources};
 use super::{ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, RECV, REPLY_RECV, SIGNAL};
@@ -59,6 +59,10 @@ pub trait Kernel {
     fn set_port_value(&mut self, value: u32);
     fn has_connection(&self) -> bool;
     fn schedule(&mut self) -> Option<u64>;
+    /// Lets the program of the current Thread run: it looks at its vector registers,
+    /// and then puts `mark` into every word of them. Does nothing without a current
+    /// Thread.
+    fn use_vectors(&mut self, mark: u64) -> Option<Vectors>;
     fn take_flush(&mut self) -> bool;
     /// Runs a long call once. Also returns how many steps are left.
     fn run(&mut self, call: &Found, steps: u32) -> (Result<Progress, Error>, u32);
@@ -117,12 +121,18 @@ pub struct Real {
     /// The address of every entry that was not empty at some moment since the
     /// last `take_flush`. The processor may remember those.
     remembered: BTreeSet<u64>,
+    /// The vector registers, and for which size of Thread they were loaded last.
+    processor: [u8; VECTOR_BYTES],
+    loaded: ThreadSize,
+    /// What the kernel and the core exchange. It keeps what is in it, as in the
+    /// kernel.
+    buffer: [u8; VECTOR_BYTES],
     /// The buffer behind the window in `core`, which is declared, and so
     /// dropped, before it.
     ram: Ram,
 }
 
-/// Where a Thread keeps what, from "A Thread's 2,048 bytes" in
+/// Where a Thread keeps what, from "The bytes of a Thread" in
 /// `docs/design/threads.md` and "One waiting place per Thread" in
 /// `docs/design/messages.md`.
 pub mod offset {
@@ -141,8 +151,10 @@ pub mod offset {
     pub const WORDS: u64 = 512;
     /// The Notification that it uses in `recv`, plus 1.
     pub const NOTIFICATION: u64 = 544;
-    pub const UNUSED: u64 = 552;
-    pub const END: u64 = 2048;
+    /// 0 for 2,048 bytes, 1 for 4,096.
+    pub const SIZE: u64 = 552;
+    pub const UNUSED: u64 = 560;
+    pub const VECTORS: u64 = 576;
     /// In an Endpoint or Notification: the first Thread that waits, plus 1. In a
     /// Notification also the one that uses it in `recv`. In a Reply: its Thread,
     /// plus 1.
@@ -173,6 +185,9 @@ impl Real {
             machine,
             boot_tables: Vec::new(),
             remembered: BTreeSet::new(),
+            processor: [0xee; VECTOR_BYTES],
+            loaded: ThreadSize::Small,
+            buffer: [0xdd; VECTOR_BYTES],
             ram,
         }
     }
@@ -419,6 +434,20 @@ impl Real {
         wrong.then(|| format!("Thread {thread:#x} is {state:x?} and has other fields set"))
     }
 
+    /// Reports whether a Thread has something other than zeros in the bytes that it
+    /// does not use: before the vector registers and after them.
+    fn has_unused_bytes_set(&self, thread: u64, is_large: bool) -> bool {
+        let (size, end) = if is_large {
+            (ThreadSize::Large, 4096)
+        } else {
+            (ThreadSize::Small, 2048)
+        };
+        let saved = u64::try_from(vector_bytes(&self.machine.vectors, size)).unwrap();
+        let before = (offset::UNUSED..offset::VECTORS).step_by(8);
+        let after = (offset::VECTORS + saved..end).step_by(8);
+        { before.chain(after) }.any(|byte| self.ram.read(thread + byte) != 0)
+    }
+
     fn slot(&self, address: u64) -> SlotAddr {
         if let Some(slot) = self.known.borrow().get(&address) {
             return *slot;
@@ -474,6 +503,41 @@ impl Real {
     }
 }
 
+/// Returns how many bytes of vector registers a Thread of this size has.
+fn vector_bytes(format: &VectorFormat, size: ThreadSize) -> usize {
+    match size {
+        ThreadSize::Small => format.small,
+        ThreadSize::Large => format.large,
+    }
+}
+
+/// Says what these vector registers hold.
+fn contents(format: &VectorFormat, bytes: &[u8]) -> Contents {
+    let (words, []) = bytes.as_chunks::<8>() else {
+        return Contents::Rubbish;
+    };
+    let words: Vec<u64> = words.iter().map(|word| u64::from_le_bytes(*word)).collect();
+    let mut first = vec![0; words.len()];
+    for (position, value) in format.initial {
+        first[position] = value;
+    }
+    if words == first {
+        Contents::First
+    } else if words.iter().all(|word| *word == words[0]) {
+        Contents::Mark(words[0])
+    } else {
+        Contents::Rubbish
+    }
+}
+
+/// Returns the power of two that is the size of such a Thread.
+fn thread_bits(size: ThreadSize) -> u8 {
+    match size {
+        ThreadSize::Small => 11,
+        ThreadSize::Large => 12,
+    }
+}
+
 /// Translates a capability of the core into the terms of the model.
 fn held(cap: Cap) -> Held {
     let new = |kind: Kind, object: PhysAddr| {
@@ -488,7 +552,7 @@ fn held(cap: Cap) -> Held {
         Cap::Dying { container, .. } => {
             let (kind, bits) = match container {
                 Container::CapTable(size) => (Kind::CapTable, size.bits()),
-                Container::Thread => (Kind::Thread, 11),
+                Container::Thread(size) => (Kind::Thread, thread_bits(size)),
                 Container::Endpoint => (Kind::Endpoint, 6),
                 Container::Notification => (Kind::Notification, 6),
             };
@@ -509,7 +573,10 @@ fn held(cap: Cap) -> Held {
             bits: size.bits(),
             ..new(Kind::CapTable, object)
         },
-        Cap::Thread { object } => new(Kind::Thread, object),
+        Cap::Thread { object, size } => Capability {
+            bits: thread_bits(size),
+            ..new(Kind::Thread, object)
+        },
         Cap::Endpoint {
             object,
             rights,
@@ -690,6 +757,34 @@ impl Kernel for Real {
         self.core.schedule().map(PhysAddr::raw)
     }
 
+    fn use_vectors(&mut self, mark: u64) -> Option<Vectors> {
+        let format = self.machine.vectors;
+        if let Some(size) = self.core.vectors_to_save() {
+            assert_eq!(size, self.loaded, "the owner has another size now");
+            // `xsave` leaves the rest of the buffer as it is.
+            let own = vector_bytes(&format, size);
+            self.buffer[..own].copy_from_slice(&self.processor[..own]);
+            self.core.save_vectors(&self.buffer);
+        }
+        if let Some(size) = self.core.load_vectors(&mut self.buffer) {
+            // `xrstor` clears what the saved values do not mention.
+            let own = vector_bytes(&format, size);
+            self.processor.fill(0);
+            self.processor[..own].copy_from_slice(&self.buffer[..own]);
+            self.loaded = size;
+        }
+        self.core.current()?;
+        let own = &mut self.processor[..vector_bytes(&format, self.loaded)];
+        let contents = contents(&format, own);
+        for word in own.as_chunks_mut::<8>().0 {
+            *word = mark.to_le_bytes();
+        }
+        Some(Vectors {
+            is_large: self.loaded == ThreadSize::Large,
+            contents,
+        })
+    }
+
     fn take_flush(&mut self) -> bool {
         self.remembered.clear();
         self.core.take_flush()
@@ -771,9 +866,8 @@ impl Kernel for Real {
         for (at, thread) in &threads {
             nonsense.extend(self.unused_fields(*at, thread.state));
         }
-        for at in &named {
-            let rest = (offset::UNUSED..offset::END).step_by(8);
-            if rest.into_iter().any(|byte| self.ram.read(at + byte) != 0) {
+        for (at, thread) in &threads {
+            if self.has_unused_bytes_set(*at, thread.is_large) {
                 nonsense.push(format!("unused bytes of Thread {at:#x} are not zero"));
             }
         }
@@ -799,14 +893,20 @@ impl Kernel for Real {
                 panic!("{at:#x} is on the list of dying objects, but is not dying");
             };
             let held = tree.iter().find(|(_, header, _)| *header == at);
-            let Some((_, _, Held::Dying { kind, .. })) = held else {
+            let Some((_, _, Held::Dying { kind, bits })) = held else {
                 panic!("{at:#x} is dying and not in the tree");
             };
             if *kind == Kind::Thread {
-                let fields = (offset::AT..offset::UNUSED).step_by(8);
+                let fields = (offset::AT..offset::SIZE).step_by(8);
                 let mut fields = fields.chain([offset::STATE, offset::NEXT, offset::PREVIOUS]);
                 if fields.any(|byte| self.ram.read(at + byte) != 0) {
                     nonsense.push(format!("the dying Thread {at:#x} is not Stopped"));
+                }
+                let is_large = *bits == 12;
+                if self.ram.read(at + offset::SIZE) != u64::from(is_large)
+                    || self.has_unused_bytes_set(at, is_large)
+                {
+                    nonsense.push(format!("the dying Thread {at:#x} has another size"));
                 }
             }
             // `Cap::Dying` promises this about `position`. For an Endpoint or
@@ -880,6 +980,11 @@ impl Kernel for Real {
             priority: word(offset::PRIORITY),
             left: (state != State::Stopped).then(|| word(offset::TURN)),
             registers,
+            is_large: match word(offset::SIZE) {
+                0 => false,
+                1 => true,
+                other => panic!("Thread {address:#x} has the size {other}"),
+            },
         }
     }
 
@@ -1049,11 +1154,21 @@ pub enum Bug {
     LostConnectionMasksNothing,
     /// `acknowledge` lets the line come again, but does not signal.
     AcknowledgeIsSilent,
+    /// A Thread finds the vector registers of the one that ran before it.
+    VectorsAreNotExchanged,
+    /// A new Thread finds the vector registers of a dead one that was in its place.
+    DeadThreadLeavesVectors,
+    /// `set_registers` leaves the vector registers as they are.
+    SetRegistersKeepsVectors,
+    /// The vector registers of a Thread are not saved if it is not Ready any more.
+    StoppedThreadLosesVectors,
+    /// Every Thread gets the registers of a small one.
+    LargeThreadIsSmall,
 }
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 56] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -1105,12 +1220,19 @@ impl Bug {
         Self::SecondInterruptMasksNothing,
         Self::LostConnectionMasksNothing,
         Self::AcknowledgeIsSilent,
+        Self::VectorsAreNotExchanged,
+        Self::DeadThreadLeavesVectors,
+        Self::SetRegistersKeepsVectors,
+        Self::StoppedThreadLosesVectors,
+        Self::LargeThreadIsSmall,
     ];
 
-    /// Returns the milestone whose calls can show the bug: 2 to 5.
+    /// Returns the milestone whose calls can show the bug: 2 to 5, or 7.
     pub fn milestone(self) -> u32 {
         let place = |bug| Self::ALL.iter().position(|other| *other == bug);
-        if place(self) >= place(Self::DevicePageIsCached) {
+        if place(self) >= place(Self::VectorsAreNotExchanged) {
+            7
+        } else if place(self) >= place(Self::DevicePageIsCached) {
             5
         } else if place(self) >= place(Self::LastIsServedFirst) {
             4
@@ -1131,6 +1253,8 @@ pub struct Pretend {
     manner: Manner,
     format: RegisterFormat,
     turn: u64,
+    /// The Thread that used the vector registers last, and the mark it put there.
+    last_user: Option<(u64, u64)>,
 }
 
 /// How a stand-in behaves.
@@ -1158,6 +1282,7 @@ impl Pretend {
             manner,
             format: machine.registers,
             turn: machine.turn,
+            last_user: None,
         }
     }
 
@@ -1497,6 +1622,15 @@ impl Kernel for Pretend {
                     self.model.sabotage().queue(priority).rotate_right(1);
                 }
             }
+            Deed::SetRegisters { thread, .. } => {
+                let address = before.cap(thread).unwrap().address;
+                if bug(Bug::SetRegistersKeepsVectors) {
+                    self.model
+                        .sabotage()
+                        .set_mark(address, before.mark(address));
+                }
+                self.last_user = self.last_user.filter(|(user, _)| *user != address);
+            }
             Deed::Attach { thread, index, .. } if bug(Bug::AttachKeepsOld) => {
                 let slot = before.cap(thread).unwrap().address + index * SLOT;
                 if before.cap(slot).is_some() {
@@ -1599,6 +1733,33 @@ impl Kernel for Pretend {
             }
         }
         now
+    }
+
+    fn use_vectors(&mut self, mark: u64) -> Option<Vectors> {
+        let user = self.model.current()?;
+        let own = self.model.mark(user);
+        if let Some((last, found)) = self.last_user {
+            let is_stopped = self
+                .model
+                .thread(last)
+                .is_some_and(|thread| !matches!(thread.state, State::Ready | State::Running));
+            if self.has(Bug::VectorsAreNotExchanged)
+                // The new Thread has the address of the dead one, and nothing else
+                // of it.
+                || (self.has(Bug::DeadThreadLeavesVectors) && last == user && own.is_none())
+            {
+                self.model.sabotage().set_mark(user, Some(found));
+            }
+            if self.has(Bug::StoppedThreadLosesVectors) && is_stopped {
+                self.model.sabotage().set_mark(last, None);
+            }
+        }
+        self.last_user = Some((user, mark));
+        let mut found = self.model.use_vectors(mark);
+        if let (true, Some(found)) = (self.has(Bug::LargeThreadIsSmall), &mut found) {
+            found.is_large = false;
+        }
+        found
     }
 
     fn take_flush(&mut self) -> bool {

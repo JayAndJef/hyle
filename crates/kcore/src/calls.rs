@@ -254,6 +254,7 @@ fn find_unless_0(core: &Core, name: u64) -> Result<Option<SlotAddr>, Error> {
 fn retype(core: &mut Core, arguments: [u64; 5], budget: &mut Budget) -> Result<Progress, Error> {
     let [source, kind, size, count, target] = arguments;
     let kind = ObjectType::new(kind, size)?;
+    core.check_size(kind)?;
     let count = Count::new(count)?;
     let source = core.find(SlotName::from_raw(source))?;
     let target = SlotName::from_raw(target);
@@ -410,7 +411,7 @@ fn port_out(core: &Core, arguments: [u64; 5]) -> Result<DeviceWork, Error> {
 mod tests {
     use super::*;
     use crate::addr::PhysAddr;
-    use crate::cap::Cap;
+    use crate::cap::{Cap, ThreadSize};
     use crate::machine::PROGRAM_END;
     use crate::testing::{MACHINE, Numbers, Program, steps, with_program};
     use abi::number;
@@ -601,7 +602,7 @@ mod tests {
     #[test]
     fn a_program_can_build_and_start_another_thread() {
         with_program(|mut program| {
-            program.retype(ObjectType::Thread, 1, 10);
+            program.retype(ObjectType::Thread(ThreadSize::Small), 1, 10);
             program.retype(ObjectType::Page, 1, 11);
             let thread = program.object(10);
             for (number, arguments) in [

@@ -20,7 +20,7 @@
 //!   only see that it does not hold both Pages and PageTables.
 
 use crate::addr::{PhysAddr, SizeBits};
-use crate::cap::{Cap, Container, ObjectType, Rights};
+use crate::cap::{Cap, Container, ObjectType, Rights, ThreadSize};
 use crate::machine::target;
 use crate::message;
 use crate::ops::Core;
@@ -57,6 +57,7 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
     ensure(visited == expected, 9, core.root())?;
     check_dying_list(core, contents.dying)?;
     let threads = check_threads(core)?;
+    check_vector_owner(core)?;
     check_queues(core, threads.ready)?;
     check_waiting(core, threads)?;
     check_tables(core)?;
@@ -108,7 +109,7 @@ const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
             ..
         } => (start, size, Some(device)),
         Cap::CapTable { object, size } => (object, size, None),
-        Cap::Thread { object } => (object, SizeBits::THREAD, None),
+        Cap::Thread { object, size } => (object, thread_size(size), None),
         Cap::Endpoint { object, .. } | Cap::Notification { object, .. } | Cap::Reply { object } => {
             (object, SizeBits::SMALL_OBJECT, None)
         }
@@ -129,11 +130,25 @@ const fn is_range(cap: Cap) -> bool {
     matches!(cap, Cap::Interrupts { .. } | Cap::Ports { .. })
 }
 
+/// Returns the size of a Thread in bytes.
+const fn thread_size(size: ThreadSize) -> SizeBits {
+    match size {
+        ThreadSize::Small => SizeBits::THREAD,
+        ThreadSize::Large => SizeBits::LARGE_THREAD,
+    }
+}
+
+/// Reports whether a capability names the Thread that starts at `thread`, of either
+/// size.
+fn is_thread(cap: Option<Cap>, thread: PhysAddr) -> bool {
+    matches!(cap, Some(Cap::Thread { object, .. }) if object == thread)
+}
+
 /// Returns the size of a container in bytes.
 const fn container_size(container: Container) -> SizeBits {
     match container {
         Container::CapTable(size) => size,
-        Container::Thread => SizeBits::THREAD,
+        Container::Thread(size) => thread_size(size),
         Container::Endpoint | Container::Notification => SizeBits::SMALL_OBJECT,
     }
 }
@@ -142,7 +157,7 @@ const fn container_size(container: Container) -> SizeBits {
 const fn slot_count(container: Container) -> u64 {
     match container {
         Container::CapTable(size) => (size.bytes() / SlotAddr::SIZE).saturating_sub(1),
-        Container::Thread => 3,
+        Container::Thread(_) => 3,
         Container::Endpoint | Container::Notification => 0,
     }
 }
@@ -153,7 +168,7 @@ const fn slot_count(container: Container) -> u64 {
 fn same_object(a: Cap, b: Cap) -> bool {
     match (a, b) {
         (Cap::CapTable { object: a, .. }, Cap::CapTable { object: b, .. })
-        | (Cap::Thread { object: a }, Cap::Thread { object: b })
+        | (Cap::Thread { object: a, .. }, Cap::Thread { object: b, .. })
         | (Cap::Endpoint { object: a, .. }, Cap::Endpoint { object: b, .. })
         | (Cap::Notification { object: a, .. }, Cap::Notification { object: b, .. })
         | (Cap::Reply { object: a }, Cap::Reply { object: b })
@@ -580,7 +595,7 @@ fn check_containers(core: &Core) -> Result<Contents, Violation> {
 const fn live_container(cap: Cap) -> Option<(PhysAddr, Container)> {
     match cap {
         Cap::CapTable { object, size } => Some((object, Container::CapTable(size))),
-        Cap::Thread { object } => Some((object, Container::Thread)),
+        Cap::Thread { object, size } => Some((object, Container::Thread(size))),
         _ => None,
     }
 }
@@ -658,7 +673,7 @@ struct Threads {
     receivers: u64,
 }
 
-/// Checks every Thread by itself (rules 16 to 18), and counts them.
+/// Checks every Thread by itself (rules 13 and 16 to 18), and counts them.
 fn check_threads(core: &Core) -> Result<Threads, Violation> {
     let mut threads = Threads {
         ready: 0,
@@ -671,16 +686,18 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
     while let Some(at) = place {
         let cap = core.cap(at.slot);
         let state = match cap {
-            Cap::Thread { object } if is_first_for_object(core, at, cap) => {
+            Cap::Thread { object, size } if is_first_for_object(core, at, cap) => {
+                check_size(core, object, size)?;
                 let state = check_thread(core, object)?;
                 check_wait(core, object, state, &mut threads)?;
                 state
             }
             Cap::Dying {
-                container: Container::Thread,
+                container: Container::Thread(size),
                 ..
             } => {
                 let thread = at.slot.address();
+                check_size(core, thread, size)?;
                 let state = check_thread(core, thread)?;
                 ensure(state == State::Stopped, 16, at.slot)?;
                 check_wait(core, thread, state, &mut threads)?;
@@ -701,6 +718,28 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
     let expected = u64::from(core.current().is_some());
     ensure(running == expected, 16, core.root())?;
     Ok(threads)
+}
+
+/// Checks that a live or dying Thread itself says the same size as its capability or
+/// its header (rule 13).
+fn check_size(core: &Core, thread: PhysAddr, size: ThreadSize) -> Result<(), Violation> {
+    let expected = match size {
+        ThreadSize::Small => 0,
+        ThreadSize::Large => 1,
+    };
+    let stored = thread::load_raw_size(core.mem(), thread);
+    ensure(stored == expected, 13, SlotAddr::in_container(thread, 0))
+}
+
+/// Checks that the Thread whose vector registers the processor holds is live
+/// (rule 26). The kernel reads its size from the Thread, where [`check_size`] has
+/// checked it.
+fn check_vector_owner(core: &Core) -> Result<(), Violation> {
+    let Some(owner) = core.vector_owner() else {
+        return Ok(());
+    };
+    let is_live = is_thread(covering(core, owner.raw()), owner);
+    ensure(is_live, 26, SlotAddr::in_container(owner, 0))
 }
 
 /// Checks the fields of one live or dying Thread that rule 16 is about, and
@@ -793,7 +832,7 @@ fn check_queue(
         ensure(found < expected, 16, header)?;
         found = found.saturating_add(1);
         let cap = covering(core, thread.raw());
-        ensure(cap == Some(Cap::Thread { object: thread }), 16, header)?;
+        ensure(is_thread(cap, thread), 16, header)?;
         let place = thread::load_raw_place(core.mem(), thread);
         ensure(place.state == 1, 16, header)?;
         ensure(place.priority == priority.get(), 16, header)?;
@@ -863,7 +902,7 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
 /// or if it names none. Then the word must lead to a queue.
 fn receiver_names(core: &Core, notification: PhysAddr) -> Option<u64> {
     let thread = linked(message::load_raw_waiting(core.mem(), notification))?;
-    if covering(core, thread.raw()) != Some(Cap::Thread { object: thread })
+    if !is_thread(covering(core, thread.raw()), thread)
         || thread::load_state(core.mem(), thread) != State::Receiving
     {
         return None;
@@ -903,7 +942,7 @@ fn check_ring(
         ensure(found < expected, 17, place)?;
         found = found.saturating_add(1);
         let cap = covering(core, thread.raw());
-        ensure(cap == Some(Cap::Thread { object: thread }), 17, place)?;
+        ensure(is_thread(cap, thread), 17, place)?;
         let header = SlotAddr::in_container(thread, 0);
         let names = message::load_raw_wait(core.mem(), thread).place;
         ensure(names == encode_address(Some(object)), 17, header)?;
@@ -949,7 +988,7 @@ fn check_reply(core: &Core, reply: PhysAddr) -> Result<bool, Violation> {
         return Ok(false);
     };
     let cap = covering(core, thread.raw());
-    ensure(cap == Some(Cap::Thread { object: thread }), 18, place)?;
+    ensure(is_thread(cap, thread), 18, place)?;
     let names = message::load_raw_wait(core.mem(), thread).reply;
     ensure(names == encode_address(Some(reply)), 18, place)?;
     Ok(true)
@@ -1759,7 +1798,7 @@ mod tests {
     #[test]
     fn rule_13_a_root_or_a_dying_header_in_an_ordinary_slot() {
         let dying = Cap::Dying {
-            container: Container::Thread,
+            container: Container::Thread(ThreadSize::Small),
             position: 1,
             older: None,
             newer: None,
@@ -2025,6 +2064,62 @@ mod tests {
             ] {
                 breaks(&mut program, thread.plus(field), value, 16);
             }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_13_a_thread_says_another_size_than_its_capability() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::Thread(ThreadSize::Large), 2, 20);
+            let [small, large, dying] = [10, 20, 21].map(|index| program.object(index));
+            let source = program.slot(20);
+            let copy = program.slot(22);
+            program.core.copy(source, copy, Rights::ALL, 0).unwrap();
+            program.core.delete(program.slot(21));
+            assert_eq!(program.broken_rule(), None);
+            for (thread, wrong) in [(small, 1), (large, 0), (dying, 0)] {
+                for value in [wrong, 2, 1 << 32, u64::MAX] {
+                    breaks(&mut program, thread.plus(552), value, 13);
+                }
+            }
+            // Two capabilities for one Thread that say different sizes.
+            let size = ThreadSize::Small;
+            let cap = Cap::Thread {
+                object: large,
+                size,
+            };
+            breaks_with(&mut program, copy, cap, 13);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_26_the_owner_of_the_vector_registers_is_no_live_thread() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::Thread(ThreadSize::Large), 2, 20);
+            let [first, large, dying] = [2, 20, 21].map(|index| program.object(index));
+            program.core.delete(program.slot(21));
+            let page = program.object(16);
+            for (owner, broken) in [
+                (first, None),
+                (large, None),
+                (dying, Some(26)),
+                (large.plus(2048), Some(26)),
+                (page, Some(26)),
+                // Nothing the program knows of is here.
+                (PhysAddr::new(crate::testing::CONNECTIONS), Some(26)),
+                (PhysAddr::new(1 << 40), Some(26)),
+            ] {
+                program.core.parts().1.owner = Some(owner);
+                assert_eq!(program.broken_rule(), broken, "{owner:?}");
+            }
+            // A finished Thread is as wrong as a dying one.
+            program.core.parts().1.owner = None;
+            assert_eq!(program.core.sweep(&mut steps(10)), Progress::Done);
+            assert_eq!(program.broken_rule(), None);
+            program.core.parts().1.owner = Some(dying);
+            assert_eq!(program.broken_rule(), Some(26));
         });
     }
 
@@ -2409,7 +2504,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
     fn rule_16_a_ready_thread_in_no_queue() {
         with_mappings(|mut program| {
-            program.retype(ObjectType::Thread, 1, 20);
+            program.retype(ObjectType::Thread(ThreadSize::Small), 1, 20);
             let thread = program.object(20);
             breaks(&mut program, thread.plus(256), 1, 16);
         });

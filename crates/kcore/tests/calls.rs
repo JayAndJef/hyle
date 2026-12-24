@@ -24,7 +24,7 @@ use std::num::NonZeroU32;
 
 use kcore::addr::{PhysAddr, SizeBits};
 use kcore::calls::{Outcome, call, handle};
-use kcore::cap::{Cap, Rights};
+use kcore::cap::{Cap, Rights, ThreadSize};
 use kcore::device::{DeviceWork, PortSize};
 use kcore::invariants::check_all;
 use kcore::machine::{Machine, REGISTERS, RegisterFormat};
@@ -279,6 +279,13 @@ fn page(object: u64, rights: Rights) -> Cap {
     }
 }
 
+fn thread(object: u64, size: ThreadSize) -> Cap {
+    Cap::Thread {
+        object: PhysAddr::new(object),
+        size,
+    }
+}
+
 fn endpoint(object: u64, rights: Rights, badge: u64) -> Cap {
     Cap::Endpoint {
         object: PhysAddr::new(object),
@@ -312,7 +319,9 @@ fn retype_makes_each_type_of_object() {
                 size: bits(7),
             },
         ),
-        ((THREAD, 0), Cap::Thread { object }),
+        ((THREAD, 0), thread(FREE, ThreadSize::Small)),
+        ((THREAD, 11), thread(FREE, ThreadSize::Small)),
+        ((THREAD, 12), thread(FREE, ThreadSize::Large)),
         ((ENDPOINT, 0), endpoint(FREE, Rights::ALL, 0)),
         (
             (4, 0),
@@ -339,6 +348,25 @@ fn retype_makes_each_type_of_object() {
         assert_eq!(os.cap(10), expected);
         assert_eq!(os.cap(11), Cap::Empty);
     }
+}
+
+/// syscalls.md, "retype": "12 is allowed only if" the processor has AVX-512. Check 1
+/// comes before all others, and in it the size before the count.
+#[test]
+fn a_large_thread_needs_a_processor_with_avx_512() {
+    let mut machine = X86;
+    machine.vectors.large = 0;
+    let mut os = Os::boot_on(machine);
+    for arguments in [
+        [4, THREAD, 12, 1, 10],
+        // Every other argument is wrong too.
+        [0, THREAD, 12, 0, 0],
+    ] {
+        assert_eq!(os.call(RETYPE, &arguments, 1), INVALID_SIZE);
+    }
+    os.succeeds(RETYPE, &[4, THREAD, 11, 1, 10]);
+    let mut os = Os::boot_on(X86);
+    assert_eq!(os.call(RETYPE, &[0, THREAD, 12, 0, 0], 1), INVALID_COUNT);
 }
 
 #[test]
@@ -958,7 +986,7 @@ fn new_thread(os: &mut Os, slot: u64, priority: u64) -> u64 {
     os.succeeds(ATTACH, &[slot, 2, 3]);
     os.succeeds(SET_PRIORITY, &[slot, priority]);
     match os.cap(slot) {
-        Cap::Thread { object } => object.raw(),
+        Cap::Thread { object, .. } => object.raw(),
         other => panic!("{other:?} is no Thread"),
     }
 }

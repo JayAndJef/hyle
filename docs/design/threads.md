@@ -49,10 +49,11 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 288 to 479 | 24 words of saved registers. On x86-64, the last two are the bases of `fs` and `gs` |
 | 480 | The rest of its turn, in units of the timer |
 | 488 to 551 | [What it waits for](messages.md#one-waiting-place-per-thread) |
-| 552 to 575 | Not used, all zero |
+| 552 | Its size: 0 for 2,048 bytes, 1 for 4,096. Written when the Thread is made, and never changed. `load_vectors` reads it here, because the queues and the owner name a Thread only by its address |
+| 560 to 575 | Not used, all zero |
 | 576 to the end | The [vector registers](#vector-registers), and zeros after them. The end is 2,048 or 4,096 |
 
-A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
+A Thread made by retype starts as zeros, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write its size, and the initial registers from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
 
 ## Queues
 
@@ -127,13 +128,13 @@ The kernel never waits for the first use of such a register to exchange them. Pr
 
 Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` for the position and size of each one. If the last one ends after 3,520 bytes, which is what a Thread of 4,096 bytes has room for, the kernel does without AVX-512.
 
-**AMD's x87 addresses.** Processors of AMD do not save the record of the last x87 instruction (its opcode, its address and that of its data), unless it has caused a fault. Older ones leave the old bytes in the buffer and in the processor. The kernel therefore clears the bytes 6 to 23 of the buffer before it saves, and overwrites the record in the processor before it loads. Otherwise a Thread could see where another one has calculated.
+**AMD's x87 addresses.** Processors of AMD do not save the record of the last x87 instruction (its opcode, its address and that of its data), unless it has caused a fault. Older ones leave the old bytes in the buffer and in the processor. The kernel therefore clears the bytes 6 to 23 of the buffer before it saves. Before it loads, it sets the record in the processor to 0 with `fninit`. Otherwise a Thread could see where another one has calculated. The kernel does this on every processor, because it costs little.
 
-**Never `fninit`.** It marks the x87 registers as empty but leaves their old values, which MMX instructions can read. The first values of a new Thread are loaded from its RAM like any others. There, zeros mean "empty and 0" to `xrstor` and `fxrstor`. Only the control word and `mxcsr` are not 0.
+**`fninit` is not enough** for a new Thread. It marks the x87 registers as empty but leaves their old values, which MMX instructions can read. So the first values of a new Thread are loaded from its RAM like any others. There, zeros mean "empty and 0" to `xrstor` and `fxrstor`. Only the control word and `mxcsr` are not 0.
 
 **The bases of `fs` and `gs`** are ordinary words of a Thread. The kernel reads them at every entry. It writes them in step 8, after it has cleared `fs` and `gs`: on some processors that sets the base to 0, and on others it leaves the one of the Thread before. A processor without the instructions for that is reported at boot, and the words stay 0. The kernel itself uses neither `fs` nor `gs`.
 
-**Setting it up,** in `cpu.rs`: `cr0` keeps `MP` and `NE`, and loses `TS`, which made every use a fault. `cr4` gets `OSFXSR`, `OSXMMEXCPT`, and where they exist `OSXSAVE` and `FSGSBASE`.
+**Setting it up,** in `cpu.rs`: `cr0` keeps `MP` and `NE`, and loses `TS`, which made every use a fault. `cr4` gets `OSFXSR`, `OSXMMEXCPT`, and where it exists `FSGSBASE`. It gets `OSXSAVE` only if the processor has both XSAVE and AVX, so that `cpuid` tells programs the truth. `EFER` loses `FFXSR`, a setting of AMD with which `fxsave` leaves out the registers of SSE. The bases of `fs` and `gs` become 0, whatever the firmware has left there. `vectors.rs` then asks for the positions and sets `XCR0`, and the kernel reports what programs can use.
 
 **Programs** are built for `x86_64-unknown-linux-gnu`, without the standard library and with a linker script of their own. The target `x86_64-unknown-none`, which the kernel stays on, cannot use SSE.
 
@@ -261,7 +262,8 @@ impl Core {
     pub fn save_vectors(&mut self, buffer: &[u8; VECTOR_BYTES]);
     /// Copies the vector registers of the current Thread to the start of the buffer,
     /// and makes it their owner. Returns `None` if it is the owner already, or if there
-    /// is no current Thread. Call `save_vectors` before.
+    /// is no current Thread. Call `save_vectors` before: with another owner, this stops
+    /// the kernel.
     pub fn load_vectors(&mut self, buffer: &mut [u8; VECTOR_BYTES]) -> Option<ThreadSize>;
 }
 pub enum BootObject { Thread, AddressSpace }
@@ -305,3 +307,5 @@ The kernel remembers what the timer showed when it last looked. Step 3 charges t
 7. Set up the timer.
 
 The old interrupt controller (PIC) is moved to the numbers 32 to 47, away from those of faults, and then masked. The timer uses number 48. All 256 numbers get a handler, so that an unexpected interrupt is not mistaken for a fault of the running Thread. The debug registers are cleared, so that no old breakpoint can hit in the kernel.
+
+Programs can use the handler for breakpoints (3) with the instruction `int3`. For every other number, `int` is fault 13.

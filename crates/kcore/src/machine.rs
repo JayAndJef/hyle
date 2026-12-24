@@ -6,11 +6,18 @@
 //! tests can use any format.
 
 use crate::addr::PhysAddr;
-use crate::cap::Rights;
+use crate::cap::{Rights, ThreadSize};
 use crate::device::INTERRUPTS;
 
 /// How many words of registers a Thread holds.
 pub const REGISTERS: usize = 24;
+
+/// How many bytes of vector registers a Thread of 4,096 bytes has room for. The
+/// buffer that the kernel and the core exchange has this size.
+pub const VECTOR_BYTES: usize = 3520;
+
+/// The same for a Thread of 2,048 bytes.
+const SMALL_VECTOR_BYTES: usize = 1472;
 
 /// The first address that programs cannot use.
 ///
@@ -29,6 +36,8 @@ pub struct Machine {
     pub tables: TableFormat,
     /// Where the kernel saves which register.
     pub registers: RegisterFormat,
+    /// How the processor saves its registers for floating point and vectors.
+    pub vectors: VectorFormat,
     /// The length of a turn, in units of the timer.
     pub turn: u64,
     /// The address to which a device writes to send an interrupt as a message.
@@ -89,12 +98,65 @@ pub struct RegisterFormat {
     pub call_length: u64,
 }
 
+/// How the processor saves its vector registers. The core only copies the bytes and
+/// never learns what they mean.
+#[derive(Clone, Copy, Debug)]
+pub struct VectorFormat {
+    /// How many bytes they take in a Thread of 2,048 bytes: a multiple of 8.
+    pub small: usize,
+    /// How many bytes they take in a Thread of 4,096 bytes: a multiple of 8, or 0 if
+    /// there are no such Threads.
+    pub large: usize,
+    /// The first values: words that are not 0, by their position. Every other byte
+    /// of a new Thread's vector registers is 0.
+    pub initial: [(usize, u64); 2],
+}
+
+impl VectorFormat {
+    /// Returns how many bytes a Thread of this size saves.
+    pub(crate) const fn bytes(&self, size: ThreadSize) -> usize {
+        match size {
+            ThreadSize::Small => self.small,
+            ThreadSize::Large => self.large,
+        }
+    }
+
+    /// Stops the kernel if a number cannot be right.
+    ///
+    /// # Panics
+    /// If a size is not a multiple of 8 or does not fit in its Thread, if a large
+    /// Thread would save less than a small one, or if a first value lies outside of
+    /// what both save.
+    fn assert_valid(&self) {
+        let is_small_right = self.small.is_multiple_of(8) && self.small <= SMALL_VECTOR_BYTES;
+        assert!(
+            is_small_right,
+            "a small Thread cannot save {} bytes",
+            self.small
+        );
+        let is_large_right =
+            self.large.is_multiple_of(8) && self.large >= self.small && self.large <= VECTOR_BYTES;
+        assert!(
+            self.large == 0 || is_large_right,
+            "a large Thread cannot save {} bytes",
+            self.large
+        );
+        for (position, _) in self.initial {
+            assert!(
+                position < self.small / 8,
+                "word {position} is not in the vector registers"
+            );
+        }
+    }
+}
+
 impl Machine {
     /// Stops the kernel if a number cannot be right.
     ///
     /// # Panics
-    /// If a position is out of range, if a format uses bits of the address, if a
-    /// turn has no length, or if the value for an interrupt does not fit in 64 bits.
+    /// If a position is out of range, if a format uses bits of the address, if the
+    /// vector registers do not fit in a Thread, if a turn has no length, or if the
+    /// value for an interrupt does not fit in 64 bits.
     pub(crate) fn assert_valid(&self) {
         let registers = &self.registers;
         for position in [
@@ -127,6 +189,7 @@ impl Machine {
         let pages = read | write | execute | both | tables.device;
         let bits = tables.table | tables.set_by_processor | pages;
         assert!(bits & ADDRESS == 0, "{bits:#x} overlaps the address");
+        self.vectors.assert_valid();
         assert!(self.turn > 0, "a turn needs a length");
         assert!(
             self.first_vector.checked_add(INTERRUPTS).is_some(),
@@ -244,6 +307,45 @@ mod tests {
     #[should_panic(expected = "a turn needs a length")]
     fn a_turn_without_length_is_refused() {
         check(|machine| machine.turn = 0);
+    }
+
+    #[test]
+    fn the_largest_vector_registers_fit() {
+        check(|machine| machine.vectors.large = 0);
+        check(|machine| {
+            machine.vectors.small = SMALL_VECTOR_BYTES;
+            machine.vectors.large = VECTOR_BYTES;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a small Thread cannot save 1480 bytes")]
+    fn vector_registers_larger_than_a_small_thread_are_refused() {
+        check(|machine| machine.vectors.small = SMALL_VECTOR_BYTES + 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "a large Thread cannot save 3528 bytes")]
+    fn vector_registers_larger_than_a_large_thread_are_refused() {
+        check(|machine| machine.vectors.large = VECTOR_BYTES + 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "a small Thread cannot save 100 bytes")]
+    fn half_a_word_of_vector_registers_is_refused() {
+        check(|machine| machine.vectors.small = 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "a large Thread cannot save 8 bytes")]
+    fn a_large_thread_saves_at_least_as_much_as_a_small_one() {
+        check(|machine| machine.vectors.large = 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not in the vector registers")]
+    fn a_first_value_past_the_vector_registers_is_refused() {
+        check(|machine| machine.vectors.initial[1].0 = machine.vectors.small / 8);
     }
 
     #[test]

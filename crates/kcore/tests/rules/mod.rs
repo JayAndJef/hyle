@@ -38,6 +38,7 @@ mod signals;
 mod start;
 mod threads;
 mod turns;
+mod vectors;
 mod waking;
 
 use abi::Error;

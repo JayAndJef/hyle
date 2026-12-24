@@ -3,6 +3,8 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 
+use crate::cell::KernelCell;
+
 /// A model-specific register: a setting of the CPU with a number.
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -55,7 +57,15 @@ pub enum Msr {
     Lstar = 0xc000_0082,
     /// The flags that `syscall` clears.
     Fmask = 0xc000_0084,
+    /// What the CPU adds to an address that uses the segment `fs`.
+    FsBase = 0xc000_0100,
+    /// The same for `gs`.
+    GsBase = 0xc000_0101,
 }
+
+/// Whether the CPU has the instructions for the bases of `fs` and `gs`, and
+/// [`protect`] has allowed them.
+static HAS_BASES: KernelCell<bool> = KernelCell::new(false);
 
 /// Reads a model-specific register.
 pub fn read_msr(msr: Msr) -> u64 {
@@ -119,6 +129,12 @@ pub struct Features {
     pub machine_check: bool,
     /// Programs can be kept from reading where the CPU's tables are.
     pub umip: bool,
+    /// Programs can use AVX, and the kernel can save its registers with `xsave`.
+    pub avx: bool,
+    /// The CPU has AVX-512.
+    pub avx_512: bool,
+    /// Programs can set the bases of `fs` and `gs`.
+    pub fsgsbase: bool,
 }
 
 /// How often two things count in one second.
@@ -179,6 +195,62 @@ pub fn end_of_addresses() -> u64 {
     1 << bits.min(47)
 }
 
+/// Returns the bases of `fs` and `gs`. Both are 0 if programs cannot set them.
+pub fn bases() -> [u64; 2] {
+    if !has_bases() {
+        return [0; 2];
+    }
+    let (fs, gs);
+    // SAFETY: `protect` has allowed these instructions, and they only read.
+    unsafe {
+        asm!("rdfsbase {}", "rdgsbase {}", out(reg) fs, out(reg) gs,
+            options(nomem, nostack, preserves_flags));
+    };
+    [fs, gs]
+}
+
+/// Sets the bases of `fs` and `gs` to values from [`bases`], or to 0. Call this after
+/// [`clear_segments`], which can change them.
+pub fn set_bases([fs, gs]: [u64; 2]) {
+    if has_bases() {
+        // SAFETY: `protect` has allowed these instructions, and the kernel uses neither
+        // segment. The CPU accepts every value that a program could set.
+        unsafe {
+            asm!("wrfsbase {}", "wrgsbase {}", in(reg) fs, in(reg) gs,
+                options(nomem, nostack, preserves_flags));
+        };
+    }
+}
+
+/// Reports whether [`bases`] can work.
+fn has_bases() -> bool {
+    // SAFETY: only `protect` writes this, during boot. No reference to it exists.
+    unsafe { HAS_BASES.get().read() }
+}
+
+/// Makes `fxsave` save all registers. AMD has a setting with which it leaves out those
+/// of SSE when the kernel uses it.
+pub fn save_everything() {
+    let value = read_msr(Msr::Efer) & !(1 << 14);
+    // SAFETY: the kernel does not use that setting, and the other bits stay.
+    unsafe { write_msr(Msr::Efer, value) };
+}
+
+/// Sets `XCR0`: the registers that programs can use, and that `xsave` saves.
+///
+/// # Safety
+/// The CPU must have all of them, x87 must be among them, and [`protect`] must have
+/// found that [`Features::avx`] is true.
+pub unsafe fn set_allowed_registers(parts: u64) {
+    let [high, low] = [parts >> 32, parts & 0xffff_ffff];
+    // SAFETY: the caller promises that the CPU accepts the value. The kernel uses none
+    // of these registers.
+    unsafe {
+        asm!("xsetbv", in("ecx") 0, in("rax") low, in("rdx") high,
+            options(nostack, preserves_flags));
+    };
+}
+
 /// Clears the segment registers that a program can change and no Thread saves.
 pub fn clear_segments() {
     // SAFETY: the kernel does not use these segments.
@@ -212,6 +284,10 @@ pub fn features() -> Features {
         smep: b & 1 << 7 != 0,
         smap: b & 1 << 20 != 0,
         umip: c & 1 << 2 != 0,
+        // AVX without XSAVE cannot exist, but a virtual machine may claim it.
+        avx: basic.ecx & 1 << 26 != 0 && basic.ecx & 1 << 28 != 0,
+        avx_512: b & 1 << 16 != 0,
+        fsgsbase: b & 1 != 0,
     }
 }
 
@@ -227,14 +303,19 @@ pub fn allow_no_execute() {
 /// else the bootloader or the firmware had turned on is off afterwards.
 pub fn protect(features: &Features) {
     // 64-bit mode and paging, which are on already. The kernel obeys read-only
-    // pages. A program that uses floating point causes a fault, because nothing
-    // saves those registers yet.
-    let cr0: u64 = 1 << 31 | 1 << 16 | 1 << 5 | 1 << 4 | 1 << 3 | 1 << 1 | 1;
-    // Page tables with 64-bit entries, which are on already.
-    let mut cr4: u64 = 1 << 5;
+    // pages. Programs can use floating point, and a mistake in x87 is a fault and not
+    // an interrupt.
+    let cr0: u64 = 1 << 31 | 1 << 16 | 1 << 5 | 1 << 4 | 1 << 1 | 1;
+    // Page tables with 64-bit entries, which are on already. Programs can use SSE, and
+    // a mistake there is a fault of its own.
+    let mut cr4: u64 = 1 << 5 | 1 << 9 | 1 << 10;
     for (wanted, bit) in [
         (features.machine_check, 6),
         (features.umip, 11),
+        (features.fsgsbase, 16),
+        // Without AVX, `fxsave` is enough. Programs then see that `xgetbv` does not
+        // exist.
+        (features.avx, 18),
         (features.smep, 20),
         (features.smap, 21),
     ] {
@@ -243,11 +324,19 @@ pub fn protect(features: &Features) {
         }
     }
     // SAFETY: the CPU has these features. The kernel's own pages are not marked
-    // as a program's, it writes only to writable ones, and it uses no floating
-    // point. Limine uses page tables of four levels unless asked for five, so
+    // as a program's, it writes only to writable ones, and it uses neither floating
+    // point nor `fs` and `gs`. Limine uses page tables of four levels unless asked for five, so
     // the bit for five was off before.
     unsafe {
         asm!("mov cr0, {}", "mov cr4, {}", in(reg) cr0, in(reg) cr4,
             options(nostack, preserves_flags));
     };
+    // The firmware may have left something there, which no program may see. Without the
+    // instructions for it, nothing sets the bases again.
+    for msr in [Msr::FsBase, Msr::GsBase] {
+        // SAFETY: the kernel uses neither `fs` nor `gs`.
+        unsafe { write_msr(msr, 0) };
+    }
+    // SAFETY: this runs once, during boot, and nothing keeps a reference.
+    unsafe { HAS_BASES.get().write(features.fsgsbase) };
 }
