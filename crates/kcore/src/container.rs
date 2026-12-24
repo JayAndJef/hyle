@@ -7,7 +7,8 @@
 //!
 //! An Endpoint or Notification with Threads in its queue dies in the same way, and
 //! each step ends the wait of one Thread. The same goes for an Endpoint if a Thread
-//! waits for the answer to a message that came through it. All other objects are finished at once.
+//! waits for the answer to a message that came through it. All other objects are
+//! finished at once.
 //!
 //! A PageTable or AddressSpace is finished at once. That unmaps what is mapped
 //! directly in it, at most 512 short steps. The functions here report it, so that
@@ -156,8 +157,8 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) ->
 
 /// Returns the object that `cap` names and its kind, if emptying it can take many
 /// steps: a container, or an Endpoint or Notification where a Thread waits. The callers
-/// of an Endpoint count.
-/// The receiver of a Notification is not in its queue.
+/// of an Endpoint count, but not the receiver of a Notification, which is in no queue
+/// there.
 fn dies_slowly(mem: &Window, cap: Cap) -> Option<(PhysAddr, Container)> {
     let (object, container) = match cap {
         Cap::Endpoint { object, .. } => (object, Container::Endpoint),
