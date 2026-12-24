@@ -220,6 +220,8 @@ fn it_watches_only_programs_with_an_unfinished_line() {
     write(&server, 8, "b").unwrap();
     write(&server, 7, "c").unwrap();
     assert_eq!(watched(&root), [7, 8]);
+    // It asks once for each line, and not for each part of it.
+    assert_eq!(root.server().requests().len(), before + 2);
     write(&server, 7, "\n").unwrap();
     assert_eq!(watched(&root), [8]);
     // Nobody tells the server that 7 has ended, and it does not matter.
@@ -243,6 +245,21 @@ fn a_program_that_has_ended_leaves_no_line() {
     assert_eq!(write(&server, 7, "late\n"), Ok(Answer::Write));
     assert_eq!(wire.take(), "[7] late\n");
     assert_eq!(watched(&root), []);
+}
+
+#[test]
+fn it_asks_to_be_signalled() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let notification = root.notification();
+    let calls = Root::with_calls(root.client(SERVER));
+    let server = LogServer::new(calls, notification, wire.clone()).unwrap();
+    let server = StandIn::new(server);
+    // The signal at the start. The server then looks, and finds nobody.
+    assert_eq!(root.signals(notification), 1);
+    server.signal(1);
+    write(&server, 7, "a").unwrap();
+    root.end(7);
+    assert_eq!(root.signals(notification), 2);
 }
 
 #[test]
