@@ -17,7 +17,7 @@ pub const DATA: u64 = rights::READ | rights::WRITE;
 pub const PAGE: u64 = 4096;
 
 /// The RAM of every object here.
-const UNTYPED: SlotName = SlotName::own(BootInfo::FIRST_UNTYPED);
+pub const UNTYPED: SlotName = SlotName::own(BootInfo::FIRST_UNTYPED);
 
 /// Hands out slots and addresses that nothing uses yet.
 pub struct Kit {
@@ -53,8 +53,13 @@ impl Kit {
 
     /// Makes one object.
     pub fn object(&mut self, kind: u64, size: u64) -> SlotName {
+        self.object_from(UNTYPED, kind, size)
+    }
+
+    /// Makes one object from the Untyped in the slot `source`.
+    pub fn object_from(&mut self, source: SlotName, kind: u64, size: u64) -> SlotName {
         let slot = self.slot();
-        assert_eq!(kernel::retype(UNTYPED, kind, size, 1, slot), Ok(()));
+        assert_eq!(kernel::retype(source, kind, size, 1, slot), Ok(()));
         slot
     }
 
@@ -98,8 +103,21 @@ impl Kit {
         entry: extern "C" fn(u64) -> !,
         argument: u64,
     ) -> SlotName {
+        self.thread_from(UNTYPED, 0, priority, entry, argument)
+    }
+
+    /// Makes a Thread like [`Kit::thread`], but from the Untyped in the slot `source`,
+    /// and with the size that `retype` gets. 12 stands for 4,096 bytes.
+    pub fn thread_from(
+        &mut self,
+        source: SlotName,
+        size: u64,
+        priority: u64,
+        entry: extern "C" fn(u64) -> !,
+        argument: u64,
+    ) -> SlotName {
         const PAGES: u64 = 4;
-        let thread = self.object(object::THREAD, 0);
+        let thread = self.object_from(source, object::THREAD, size);
         let stack = self.address(PAGES);
         for page in 0..PAGES {
             let slot = self.object(object::PAGE, 0);
