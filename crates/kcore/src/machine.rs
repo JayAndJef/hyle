@@ -82,7 +82,8 @@ pub struct RegisterFormat {
     pub target: usize,
     /// The position of the slot name of the Reply, for calls that receive.
     pub reply: usize,
-    /// The position of what has arrived: the bits in [`abi::arrived`].
+    /// The position of what has arrived: the bits in [`abi::arrived`]. Before a call
+    /// that receives, it holds the slot name of the Notification.
     pub arrived: usize,
     /// The length of the instruction that makes a call.
     pub call_length: u64,

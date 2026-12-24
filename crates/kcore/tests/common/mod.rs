@@ -261,6 +261,9 @@ pub struct Request {
     pub target: u64,
     /// The slot of the Reply for `recv` and `reply_recv`.
     pub reply: u64,
+    /// The slot of the Notification for `recv` and `reply_recv`. The other calls find
+    /// rubbish in its register.
+    pub notification: u64,
 }
 
 pub const SEND: u64 = 15;
@@ -339,6 +342,9 @@ impl Request {
         registers[format.capability] = self.capability;
         registers[format.target] = self.target;
         registers[format.reply] = self.reply;
+        if matches!(self.number, RECV | REPLY_RECV) {
+            registers[format.arrived] = self.notification;
+        }
         registers[format.arguments[0]] = self.first;
         registers[format.number] = self.number;
         registers
