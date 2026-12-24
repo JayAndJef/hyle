@@ -18,6 +18,8 @@
 - [Invariants](spec/invariants.md)
 - [The protocol for servers](spec/protocol.md)
 - [The example server](spec/example-server.md)
+- [The memory server](spec/memory-server.md)
+- [The process server](spec/process-server.md)
 
 # Design
 

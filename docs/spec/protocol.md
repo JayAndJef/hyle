@@ -33,8 +33,8 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no 
 
 | Number | Protocol |
 |---|---|
-| 1 | Memory, at the root program |
-| 2 | Programs, at the root program |
+| 1 | [Memory](memory-server.md), at the root program |
+| 2 | [Programs](process-server.md), at the root program |
 | 3 | [The example server](example-server.md) |
 
 ### Operations that every protocol has
@@ -164,7 +164,7 @@ When it happens, the server calls `signal`, which never waits. The client then a
 
 Only the root program knows when a program ends, whether by itself, by a fault, or because somebody has stopped it. Other programs hear of it in two ways: a `call` returns, or they have asked to be told.
 
-**To be told,** a program gives the root program a Notification once. Then it names the programs of which it wants to hear. If one of them ends, the root program signals, and the program asks which one it was. If the named program has ended already, the root program says so at once.
+**[To be told](process-server.md#hearing-that-a-program-has-ended),** a program gives the root program a Notification once. Then it names the programs of which it wants to hear. If one of them ends, the root program signals, and the program asks which one it was. If the named program has ended already, the root program says so at once.
 
 **A server ends:**
 
