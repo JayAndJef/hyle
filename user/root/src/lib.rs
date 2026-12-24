@@ -10,5 +10,6 @@
 
 #[cfg(feature = "fake")]
 pub mod fake;
+pub mod frames;
 pub mod machine;
 pub mod memory;

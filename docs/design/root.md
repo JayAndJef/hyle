@@ -85,11 +85,19 @@ The first three tables are made at the start, from the largest Untyped. With the
 
 **Borrowed Pages** are those that another program shares. Each mapping needs a capability of its own, which is a copy. They lie in CapTables of 4 KiB with 63 places each. A share has at most 256 Pages, so it needs at most 5 of them. A program can borrow 32 ranges, so 160 slots for each program are enough for these tables.
 
+When a share ends, the root program clears the frames of these CapTables. That ends all mappings of the range with at most 5 calls, instead of one for each Page. The frames are free from then on. By [the limit](../spec/memory-server.md#map_shared) they still count for the program until its range is gone.
+
+If the owner ends or frees a Page first, clearing the frame of the Page destroys the copies too. So both orders are right.
+
 ## Finding the Page for an address
 
-One hash table for all programs leads from a program and a Page number to a frame. It has a place for each frame, and the notes of a frame hold its key and the next one in the same place. PageTables are in the same table, with their level in the key. So all of it has a fixed size, whatever programs do.
+One hash table for all programs leads from a program and a Page number to a frame. It has a place for each frame, and the notes of a frame hold its key and the next one in the same place. PageTables are in the same table, with their level in the key. So all of it has a fixed size, whatever programs do: 23 bytes for each frame, together with the notes about chunks. What the root program knows about the programs takes 1.2 MiB more, on every computer.
 
-A borrowed Page has no note. The range says which share it belongs to, the share says where the owner has it, and the owner's note says which frame it is.
+Pages in a row are in places in a row. So each range adds at most one Page and three PageTables to a place, and a lookup never takes time by the number of Pages. A program that chooses its addresses badly on purpose can make one take 520 steps longer.
+
+A borrowed Page has no note. The range says which share it belongs to, the share says where the owner has it, and the owner's note says which frame it is. If the share has ended, a Page that replaces it has a note like any other.
+
+The number of a share is the place of its owner + 128 × a number that grows. So the root program finds the owner without a search, and looks only at the shares of that program.
 
 The notes of a PageTable also count what lies in it: each Page of a range, used or not, and each PageTable below. At 0 it is taken away.
 
@@ -104,7 +112,7 @@ For the archive, step 3 also copies the contents. The root program maps the new 
 
 ## Copying Pages
 
-For `fill`, the root program maps copies of both Pages at two fixed addresses of its own, copies 4 KiB, and deletes both copies. Only one module does this. A source Page that has never been used is skipped, because the new one is empty too.
+For `fill`, the root program maps copies of both Pages at two fixed addresses of its own, copies 4 KiB, and deletes both copies. Only one module does this. A source Page that has never been used is skipped, because the new one is empty too. One of the archive is not empty even then, so the new Page is filled from the archive.
 
 ## A program
 
@@ -141,4 +149,5 @@ The root program uses the loop of the runtime, with 129 Replies: one for each pr
 
 - **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it.
 - **At the end of each sequence,** all programs end, and every chunk must be free again.
+- **The specification,** sentence by sentence, in single tests. One tries every order in which the owner and the borrower of a Page use it, give it back, and end.
 - **In QEMU,** `init` is a test program.

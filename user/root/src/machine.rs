@@ -14,6 +14,9 @@ pub const PLACES: usize = protocol::programs::MAX_PROGRAMS as usize;
 pub struct Place(u8);
 
 impl Place {
+    /// The place with the index 0.
+    pub const FIRST: Self = Self(0);
+
     /// Returns the place with this index, if there is one.
     pub fn new(index: usize) -> Option<Self> {
         let index = u8::try_from(index).ok()?;
