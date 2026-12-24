@@ -4,32 +4,32 @@ use std::format;
 
 use super::*;
 
-fn stop(program: u64) -> Request {
-    Request::Stop { program }
-}
-
 #[test]
-fn there_are_128_programs_in_all_states() {
-    let mut world = World::new();
-    let ended = world.spawn(1, &[]);
+fn there_are_at_most_4096_programs_in_all_states() {
+    // The limit of `init` would be enough for more, and most of these need no RAM any more.
+    let mut world = World::on(computer(1000, 5000 * 80));
+    world.is_checked = false;
+    let ended = world.spawn_with(1, 80);
     world.ok(1, stop(ended));
-    let new = world.child(1);
-    for _ in 0..125 {
-        world.spawn(1, &[]);
+    let new = world.child_with(1, 80);
+    for _ in 0..4093 {
+        let child = world.child_with(1, 80);
+        world.ok(1, stop(child));
     }
+    world.is_checked = true;
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
     // A result counts until somebody has asked for it.
     world.ok(1, stop(new));
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
     world.ok(1, wait(ended));
-    assert_eq!(world.child(1), 129);
+    assert_eq!(world.child_with(1, 80), 4097);
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
 }
 
 #[test]
 fn numbers_end_at_48_bits() {
     let mut world = World::new();
-    world.programs.next_number = ProgramNumber::MAX;
+    world.subject.set_next_number(ProgramNumber::MAX);
     assert_eq!(world.child(1), ProgramNumber::MAX);
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
 }
@@ -110,59 +110,27 @@ fn a_program_watches_128_with_those_that_have_ended() {
     let ended: Vec<u64> = (0..127)
         .map(|_| {
             let child = world.spawn(1, &[]);
-            world.ok(1, Request::Watch { program: child });
+            world.ok(1, watch(child));
             world.ok(1, stop(child));
             world.ok(1, wait(child));
             child
         })
         .collect();
     let [last, one_more] = [world.spawn(1, &[]), world.spawn(1, &[])];
-    world.ok(1, Request::Watch { program: last });
-    let watch = Request::Watch { program: one_more };
-    assert_eq!(world.refused(1, watch), Error::LimitReached);
+    world.ok(1, watch(last));
+    assert_eq!(world.refused(1, watch(one_more)), Error::LimitReached);
     // Asking twice changes nothing, also here.
-    world.ok(1, Request::Watch { program: last });
+    world.ok(1, watch(last));
     // A program that does not run counts before the limit.
-    let missing = Request::Watch { program: ended[0] };
-    assert_eq!(world.refused(1, missing), Error::NotFound);
+    assert_eq!(world.refused(1, watch(ended[0])), Error::NotFound);
     world.ok(1, stop(last));
-    assert_eq!(world.refused(1, watch), Error::LimitReached);
+    assert_eq!(world.refused(1, watch(one_more)), Error::LimitReached);
 
     let program = Some(number(ended[0]));
     let next = world.ok(1, Request::NextGone);
     assert_eq!(next, Answer::NextGone { program });
-    world.ok(1, watch);
+    world.ok(1, watch(one_more));
     let mut rest = ended[1..].to_vec();
     rest.push(last);
     assert_eq!(world.news(1), rest);
-}
-
-#[test]
-fn the_most_work_for_one_message() {
-    let mut world = World::new();
-    let names = [(Permission::Connect, "programs"), (Permission::Offer, "x")];
-    let creator = world.spawn(1, &names);
-    let clients: Vec<u64> = (0..125).map(|_| world.child(creator)).collect();
-    world.ok(creator, offer("x"));
-    assert_eq!(clients.len(), 125);
-    world.ok(1, stop(creator));
-    // Everything that `creator` has made is gone, with 3 actions and the end of the memory
-    // for each.
-    assert_eq!(world.machine.threads.len(), 1);
-    let events = world.answers.events.borrow().len();
-    assert_eq!(events, 126 * 4 + 1);
-
-    let mut world = World::new();
-    for _ in 0..126 {
-        let client = world.spawn(1, &[(Permission::Connect, "late")]);
-        world.kept(client, connect_later("late"));
-    }
-    world.ok(1, offer("late"));
-    assert_eq!(world.last.len(), 127);
-}
-
-#[test]
-fn the_size_in_the_comment_is_right() {
-    let size = size_of::<Programs>() / 1024;
-    assert!((220..=240).contains(&size), "{size} KiB");
 }
