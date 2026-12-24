@@ -127,15 +127,15 @@ impl AfterFault {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "the client waits for its answer"]
 pub struct Kept {
-    /// The Reply to which the client is connected.
-    reply: SlotName,
+    /// The index of the Reply to which the client is connected.
+    reply: usize,
     /// Which of the requests this is that were kept with this Reply.
     count: u64,
 }
 
-/// A Reply of the server.
+/// What a loop knows about a Reply of the server.
 #[derive(Clone, Copy, Debug)]
-struct ReplyState {
+pub struct ReplyState {
     /// Its slot.
     slot: SlotName,
     /// Whose request is kept with it. Without one, the Reply is free, or belongs to the
@@ -145,12 +145,81 @@ struct ReplyState {
     count: u64,
 }
 
+impl ReplyState {
+    /// Starts with a Reply that is free, in this slot.
+    #[must_use]
+    pub const fn new(slot: SlotName) -> Self {
+        Self {
+            slot,
+            client: None,
+            count: 0,
+        }
+    }
+}
+
+/// All Replies of a server. A request always gets the first one that is free. So those with
+/// a kept request are at the front, and nobody has to search behind them.
+struct Replies<'a> {
+    /// What is known about each.
+    states: &'a mut [ReplyState],
+    /// How many Replies at the front there are, behind which all are free. The one of the
+    /// message that is being handled can lie behind them too.
+    front: &'a mut usize,
+}
+
+impl Replies<'_> {
+    /// Returns the first Reply that is free.
+    fn first_free(&mut self) -> Option<usize> {
+        // The last ones may have become free since the last message.
+        while self
+            .front
+            .checked_sub(1)
+            .is_some_and(|last| !self.is_kept(last))
+        {
+            *self.front -= 1;
+        }
+        self.states.iter().position(|state| state.client.is_none())
+    }
+
+    /// Returns whether a request is kept with this Reply.
+    fn is_kept(&self, index: usize) -> bool {
+        let state = self.states.get(index);
+        state.is_some_and(|state| state.client.is_some())
+    }
+
+    /// Notes that a request is kept. Returns which one it is with this Reply, or `None` if no
+    /// other Reply is free.
+    fn keep(&mut self, index: usize, client: ProgramNumber) -> Option<u64> {
+        // Most of those at the end are free.
+        let mut others = self.states.iter().enumerate().rev();
+        others.find(|(other, state)| *other != index && state.client.is_none())?;
+        let state = self.states.get_mut(index)?;
+        state.client = Some(client);
+        state.count = state.count.wrapping_add(1);
+        *self.front = (*self.front).max(index + 1);
+        Some(state.count)
+    }
+
+    /// Frees a Reply, whether or not a request is kept with it. Returns its slot.
+    fn free(&mut self, index: usize) -> Option<SlotName> {
+        let state = self.states.get_mut(index)?;
+        state.client = None;
+        Some(state.slot)
+    }
+
+    /// Returns the Reply with the kept request of this client.
+    fn of(&self, client: ProgramNumber) -> Option<usize> {
+        let mut kept = self.states.iter().take(*self.front);
+        kept.position(|state| state.client == Some(client))
+    }
+}
+
 /// What a server can do at any time.
 pub struct Context<'a, R> {
     /// What carries it out.
     calls: &'a mut dyn ServerCalls,
     /// All Replies.
-    replies: &'a mut [ReplyState],
+    replies: Replies<'a>,
     /// Says which answers fit.
     requests: PhantomData<fn(R)>,
 }
@@ -162,13 +231,10 @@ impl<R: TypedRequest> Context<'_, R> {
     /// answer has disappeared, the client gets [`Error::Gone`].
     pub fn answer(&mut self, kept: Kept, answer: Result<R::Answer, Error>) {
         let Kept { reply, count } = kept;
-        let found = self
-            .replies
-            .iter_mut()
-            .find(|state| state.slot == reply && state.count == count && state.client.is_some());
-        if let Some(state) = found {
-            state.client = None;
-            send(self.calls, reply, encode(answer));
+        let state = self.replies.states.get(reply);
+        let is_right = state.is_some_and(|state| state.count == count && state.client.is_some());
+        if is_right && let Some(slot) = self.replies.free(reply) {
+            send(self.calls, slot, encode(answer));
         }
     }
 
@@ -191,15 +257,11 @@ impl<R: TypedRequest> Context<'_, R> {
     /// Answers the kept request of this client with [`Error::Gone`]. Returns whether there
     /// was one.
     fn give_up(&mut self, client: ProgramNumber) -> bool {
-        let found = self
-            .replies
-            .iter_mut()
-            .find(|state| state.client == Some(client));
-        let Some(state) = found else {
+        let kept = self.replies.of(client);
+        let Some(slot) = kept.and_then(|reply| self.replies.free(reply)) else {
             return false;
         };
-        state.client = None;
-        send(self.calls, state.slot, Error::Gone.encode());
+        send(self.calls, slot, Error::Gone.encode());
         true
     }
 }
@@ -211,8 +273,8 @@ pub struct Call<'a, R> {
     context: Context<'a, R>,
     /// Who asks.
     client: ProgramNumber,
-    /// The Reply that belongs to the request.
-    reply: SlotName,
+    /// The index of the Reply that belongs to the request.
+    reply: usize,
     /// Where the capability of the request is, until the server takes it.
     arrived: Option<SlotName>,
 }
@@ -252,20 +314,10 @@ impl<R: TypedRequest> Call<'_, R> {
     /// [`Error::LimitReached`] if no other Reply is free. Without one, the server could not
     /// even refuse the next request.
     pub fn keep(&mut self) -> Result<Kept, Error> {
-        let reply = self.reply;
-        let mut others = self.context.replies.iter();
-        if !others.any(|state| state.slot != reply && state.client.is_none()) {
-            return Err(Error::LimitReached);
-        }
-        let mut states = self.context.replies.iter_mut();
-        let own = states.find(|state| state.slot == reply);
-        let state = own.ok_or(Error::LimitReached)?;
-        state.client = Some(self.client);
-        state.count = state.count.wrapping_add(1);
-        Ok(Kept {
-            reply,
-            count: state.count,
-        })
+        let (reply, client) = (self.reply, self.client);
+        let count = self.context.replies.keep(reply, client);
+        let count = count.ok_or(Error::LimitReached)?;
+        Ok(Kept { reply, count })
     }
 
     /// Moves the capability of the request to the slot `to`, and deletes what was there. A
@@ -358,18 +410,10 @@ pub struct Slots<const REPLIES: usize> {
 /// ```
 #[derive(Debug)]
 pub struct Loop<const REPLIES: usize> {
-    /// What the server names each time it waits, apart from the Reply.
-    endpoint: SlotName,
-    /// As above.
-    notification: Option<SlotName>,
-    /// As above.
-    target: Option<SlotName>,
     /// All Replies.
     replies: [ReplyState; REPLIES],
-    /// The answer to the last message, with its Reply. It is sent with the next call.
-    answer: Option<(SlotName, Message)>,
-    /// The capability of the last message, if the server has not taken it.
-    arrived: Option<SlotName>,
+    /// Everything else.
+    core: Core,
 }
 
 impl<const REPLIES: usize> Loop<REPLIES> {
@@ -384,16 +428,8 @@ impl<const REPLIES: usize> Loop<REPLIES> {
             target,
         } = slots;
         Self {
-            endpoint,
-            notification,
-            target,
-            replies: replies.map(|slot| ReplyState {
-                slot,
-                client: None,
-                count: 0,
-            }),
-            answer: None,
-            arrived: None,
+            replies: replies.map(ReplyState::new),
+            core: Core::new(endpoint, notification, target),
         }
     }
 
@@ -402,28 +438,131 @@ impl<const REPLIES: usize> Loop<REPLIES> {
     ///
     /// Called again, it goes on where it has stopped.
     pub fn run<S: Server>(&mut self, server: &mut S, calls: &mut impl ServerCalls) -> abi::Error {
+        self.core.run(&mut self.replies, server, calls)
+    }
+}
+
+/// The same as [`Loop`], for a server that knows only when it starts how many Replies it
+/// needs. It keeps what it knows about them in memory from its caller.
+///
+/// # Examples
+/// ```no_run
+/// use abi::SlotName;
+/// use runtime::calls::SystemCalls;
+/// use runtime::example::ExampleServer;
+/// use runtime::server::{LargeLoop, ReplyState};
+///
+/// let mut replies = [ReplyState::new(SlotName::own(11)); 1];
+/// let mut server = ExampleServer::<100>::new();
+/// let server_loop = LargeLoop::new(SlotName::own(10), &mut replies, None, None);
+/// let error = server_loop
+///     .expect("a Reply")
+///     .run(&mut server, &mut SystemCalls);
+/// panic!("the Endpoint is gone: {error:?}");
+/// ```
+#[derive(Debug)]
+pub struct LargeLoop<'a> {
+    /// All Replies.
+    replies: &'a mut [ReplyState],
+    /// Everything else.
+    core: Core,
+}
+
+impl<'a> LargeLoop<'a> {
+    /// The arguments have the same meaning as the fields of [`Slots`]. Returns `None` without
+    /// a Reply.
+    #[must_use]
+    pub fn new(
+        endpoint: SlotName,
+        replies: &'a mut [ReplyState],
+        notification: Option<SlotName>,
+        target: Option<SlotName>,
+    ) -> Option<Self> {
+        (!replies.is_empty()).then(|| Self {
+            replies,
+            core: Core::new(endpoint, notification, target),
+        })
+    }
+
+    /// Does the same as [`Loop::run`].
+    pub fn run<S: Server>(&mut self, server: &mut S, calls: &mut impl ServerCalls) -> abi::Error {
+        self.core.run(self.replies, server, calls)
+    }
+}
+
+/// What both loops have in common: everything but the space for the Replies.
+#[derive(Debug)]
+struct Core {
+    /// What the server names each time it waits, apart from the Reply.
+    endpoint: SlotName,
+    /// As above.
+    notification: Option<SlotName>,
+    /// As above.
+    target: Option<SlotName>,
+    /// The number for [`Replies::front`].
+    front: usize,
+    /// The answer to the last message, with the index of its Reply. It is sent with the next
+    /// call.
+    answer: Option<(usize, Message)>,
+    /// The capability of the last message, if the server has not taken it.
+    arrived: Option<SlotName>,
+}
+
+impl Core {
+    /// Starts before the first message.
+    const fn new(
+        endpoint: SlotName,
+        notification: Option<SlotName>,
+        target: Option<SlotName>,
+    ) -> Self {
+        Self {
+            endpoint,
+            notification,
+            target,
+            front: 0,
+            answer: None,
+            arrived: None,
+        }
+    }
+
+    /// Carries out [`Loop::run`] with these Replies, which are the same ones each time.
+    fn run<S: Server>(
+        &mut self,
+        replies: &mut [ReplyState],
+        server: &mut S,
+        calls: &mut impl ServerCalls,
+    ) -> abi::Error {
         loop {
-            match self.receive(calls) {
-                Ok((reply, received)) => self.handle(server, calls, reply, received),
+            match self.receive(replies, calls) {
+                Ok((reply, received)) => self.handle(replies, server, calls, reply, received),
                 Err(error) => return error,
             }
         }
     }
 
-    /// Sends the last answer and waits. Returns the Reply that belongs to the message.
+    /// Sends the last answer and waits. Returns the index of the Reply that belongs to the
+    /// message.
     ///
     /// # Errors
     /// Whatever the kernel returns.
-    fn receive(&mut self, calls: &mut dyn ServerCalls) -> Result<(SlotName, Received), abi::Error> {
+    fn receive(
+        &mut self,
+        states: &mut [ReplyState],
+        calls: &mut dyn ServerCalls,
+    ) -> Result<(usize, Received), abi::Error> {
         let answer = self.answer.take();
         let arrived = self.arrived.take();
-        let mut replies = self.replies.iter();
-        let free = replies.find(|state| state.client.is_none());
-        let reply = answer
-            .map(|(reply, _)| reply)
-            .or(free.map(|state| state.slot))
-            // Does not happen, because `keep` leaves one free.
-            .ok_or(abi::Error::ReplyInUse)?;
+        let mut replies = Replies {
+            states,
+            front: &mut self.front,
+        };
+        // Both exist, because `keep` leaves one free.
+        let index = match answer {
+            Some((index, _)) => index,
+            None => replies.first_free().ok_or(abi::Error::ReplyInUse)?,
+        };
+        let state = states.get(index).ok_or(abi::Error::ReplyInUse)?;
+        let reply = state.slot;
         let receiver = Receiver {
             endpoint: self.endpoint,
             reply,
@@ -454,20 +593,24 @@ impl<const REPLIES: usize> Loop<REPLIES> {
                 calls.recv(receiver)
             }
         };
-        result.map(|received| (reply, received))
+        result.map(|received| (index, received))
     }
 
     /// Passes a message or a signal to the server, and stores the answer.
     fn handle<S: Server>(
         &mut self,
+        states: &mut [ReplyState],
         server: &mut S,
         calls: &mut dyn ServerCalls,
-        reply: SlotName,
+        reply: usize,
         received: Received,
     ) {
         let mut context = Context {
             calls,
-            replies: &mut self.replies,
+            replies: Replies {
+                states,
+                front: &mut self.front,
+            },
             requests: PhantomData,
         };
         if received.is_signal {
@@ -495,9 +638,10 @@ impl<const REPLIES: usize> Loop<REPLIES> {
                 let outcome = S::Request::decode(&message)
                     .and_then(|request| server.request(request, &mut call));
                 self.arrived = call.arrived;
+                context = call.context;
                 match outcome {
                     Ok(Outcome::Answer(answer)) => answer.encode(),
-                    Ok(Outcome::Kept) if self.is_kept(reply) => return,
+                    Ok(Outcome::Kept) if context.replies.is_kept(reply) => return,
                     Ok(Outcome::Kept | Outcome::NoAnswer) => Error::Gone.encode(),
                     Err(error) => error.encode(),
                 }
@@ -518,16 +662,7 @@ impl<const REPLIES: usize> Loop<REPLIES> {
             _ => Error::NotAllowed.encode(),
         };
         // The server can have kept the request and then refused it.
-        let mut states = self.replies.iter_mut();
-        if let Some(state) = states.find(|state| state.slot == reply) {
-            state.client = None;
-        }
+        context.replies.free(reply);
         self.answer = Some((reply, answer));
-    }
-
-    /// Returns whether a request is kept with this Reply.
-    fn is_kept(&self, reply: SlotName) -> bool {
-        let mut states = self.replies.iter();
-        states.any(|state| state.slot == reply && state.client.is_some())
     }
 }

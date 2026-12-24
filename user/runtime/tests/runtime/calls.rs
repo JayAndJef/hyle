@@ -8,7 +8,7 @@ use abi::{Error, SlotName};
 use protocol::{Message, TypedRequest};
 use runtime::calls::{Receiver, ServerCalls};
 use runtime::kernel::Received;
-use runtime::server::{Loop, Slots};
+use runtime::server::{LargeLoop, Loop, ReplyState, Slots};
 
 /// A call that the loop has made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,4 +270,69 @@ fn a_loop_can_go_on_after_an_error() {
         Made::Recv(with(FIRST)),
     ];
     assert_eq!(script.made, expected);
+}
+
+/// Many programs wait, give up and get answers, in an order that looks random. The two loops
+/// make the same calls, and a request always gets the first Reply that is free.
+#[test]
+fn both_loops_do_the_same_with_many_replies() {
+    const REPLIES: usize = 40;
+    let slots: [SlotName; REPLIES] =
+        std::array::from_fn(|index| SlotName::own(100 + u32::try_from(index).unwrap()));
+    let mut dice: u64 = 5;
+    let mut messages = VecDeque::new();
+    for _ in 0..2_000 {
+        dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(9);
+        let (choice, program) = ((dice >> 40) % 8, 1 + (dice >> 50) % 60);
+        messages.push_back(match choice {
+            0..=4 => from(program, Request::Wait(program)),
+            5 => signal(1),
+            _ => from(program, Request::Echo(7)),
+        });
+    }
+    let script = || Script {
+        received: messages.clone(),
+        ..Script::default()
+    };
+    let (mut small, mut large) = (script(), script());
+    Loop::new(Slots {
+        endpoint: SLOTS.endpoint,
+        replies: slots,
+        notification: SLOTS.notification,
+        target: SLOTS.target,
+    })
+    .run(&mut Tester::new(), &mut small);
+    let mut replies = slots.map(ReplyState::new);
+    let (notification, target) = (SLOTS.notification, SLOTS.target);
+    LargeLoop::new(SLOTS.endpoint, &mut replies, notification, target)
+        .unwrap()
+        .run(&mut Tester::new(), &mut large);
+    assert_eq!(small.made, large.made);
+
+    // `recv` always names the first Reply that is free.
+    let mut used = std::collections::BTreeSet::new();
+    let mut messages = messages.iter();
+    // The Reply of the last message, if that is a request and has no answer yet.
+    let mut last = None;
+    let mut most = 0;
+    for made in &small.made {
+        if let Made::Recv(receiver) | Made::ReplyRecv(receiver, _) = made {
+            if let Made::Recv(_) = made {
+                used.extend(last);
+                let is_free = |slot: &&SlotName| !used.contains(&slot.index());
+                assert_eq!(slots.iter().find(is_free), Some(&receiver.reply));
+            }
+            let is_request = matches!(messages.next(), Some(Ok(message)) if !message.is_signal);
+            last = is_request.then_some(receiver.reply.index());
+        } else if let Made::Reply(slot, _) = made {
+            assert!(used.remove(&slot.index()), "nobody waits at {slot:?}");
+        }
+        most = most.max(used.len());
+    }
+    assert!(most > REPLIES / 2, "{most}");
+}
+
+#[test]
+fn a_loop_without_a_reply_is_refused() {
+    assert!(LargeLoop::new(SLOTS.endpoint, &mut [], None, None).is_none());
 }
