@@ -48,7 +48,7 @@ The kernel sets the control registers `cr0` and `cr4` completely, clears the reg
 
 The free RAM of a computer is not one block. A 16 GiB machine typically has one below 3 GiB and one above 4 GiB, and device registers in between. So a `Window` covers up to 16 blocks, and an address in a hole is outside it. If there are more than 16 blocks, the kernel uses the 16 largest. The others are usually a few pages each, and stay unused.
 
-RAM that Limine used for itself also stays unused. It is a few MiB. The QEMU gate boots once with half of the RAM above 4 GiB.
+RAM that Limine used for itself also stays unused. It is a few MiB. The QEMU gate boots twice with half of the RAM above 4 GiB, through BIOS and through UEFI.
 
 ## Entering the kernel
 

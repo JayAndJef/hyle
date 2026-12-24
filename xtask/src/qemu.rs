@@ -146,8 +146,11 @@ pub fn boot_all() -> Result<String> {
     boot(1, Firmware::Uefi)?;
     let _lock = lock()?;
     let iso = build_iso(KTEST)?;
-    boot_once(&iso, Firmware::Bios, PC_WITH_HOLE, &ktest_passes())
-        .map_err(|reason| format!("RAM with a hole: {reason}"))?;
+    // The firmware says where the hole is, and each kind has its own way.
+    for (firmware, name) in [(Firmware::Bios, "BIOS"), (Firmware::Uefi, "UEFI")] {
+        boot_once(&iso, firmware, PC_WITH_HOLE, &ktest_passes())
+            .map_err(|reason| format!("RAM with a hole, {name}: {reason}"))?;
+    }
 
     let stopped = |program: &str, start, end| {
         let expected = Expected {
@@ -166,7 +169,7 @@ pub fn boot_all() -> Result<String> {
     }
     let count = FORBIDDEN.len();
     Ok(format!(
-        "BIOS, UEFI, RAM with a hole, {count} forbidden programs stopped"
+        "BIOS and UEFI, each also with a hole in RAM, {count} forbidden programs stopped"
     ))
 }
 
