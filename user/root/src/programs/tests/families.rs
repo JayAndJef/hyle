@@ -853,3 +853,30 @@ fn results_and_news_come_in_the_order_of_the_cleaning() {
         }
     }
 }
+
+#[test]
+fn a_server_counts_until_its_services_are_taken_back() {
+    // With more clients, the notes about them could take the root program several steps.
+    for clients in [0, 100] {
+        let mut world = World::on(computer(150 * 84, 150 * 100 + 5000));
+        let names: Vec<_> = (0..33).map(|index| std::format!("s{index}")).collect();
+        let servers: Vec<_> = names.iter().map(|text| world.server(text)).collect();
+        for _ in 0..clients {
+            let client = world.spawn_large(1, 80, &[(Permission::Connect, &names[0])]);
+            world.ok(client, connect(&names[0]));
+        }
+        for text in &names[..32] {
+            world.ok(1, connect(text));
+        }
+        world.is_patient = false;
+        world.ok(1, stop(servers[0]));
+        while world.seen().endpoints.contains(&servers[0]) {
+            assert_eq!(world.refused(1, connect(&names[32])), Error::LimitReached);
+            world.step();
+        }
+        // Its services are gone, although its memory is not.
+        assert_eq!(world.refused(1, connect(&names[0])), Error::NotFound);
+        assert!(world.seen().memory.contains(&servers[0]));
+        world.ok(1, connect(&names[32]));
+    }
+}
