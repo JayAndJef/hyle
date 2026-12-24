@@ -133,7 +133,7 @@ struct Taken {
     /// The Thread.
     thread: PhysAddr,
     /// The top page table.
-    space: AddressSpace,
+    space: PhysAddr,
     /// The top page table of the kernel alone.
     kernel_table: PhysAddr,
     /// How page tables look, with the entries for the kernel.
@@ -236,7 +236,7 @@ pub fn prepare() -> Result<Booted, Failure> {
     cpu::protect(&features);
     // SAFETY: the new tables map the kernel's code, variables and stacks where
     // they are now. Nothing from Limine is used after this.
-    unsafe { cpu::set_top_table(taken.space.top().raw()) };
+    unsafe { cpu::set_top_table(taken.space.raw()) };
 
     cpu::set_caching_types();
     pic::disable();
@@ -381,7 +381,7 @@ fn load_program(
         root: ram.take(SizeBits::PAGE)?,
         table: (table, size),
         thread: ram.take(SizeBits::THREAD)?,
-        space,
+        space: space.top(),
         kernel_table: kernel.top(),
         format: kernel.format().map_err(Failure::Cpu)?,
         info,
@@ -493,7 +493,7 @@ fn build_core(
     let thread = slot(&core, BootInfo::THREAD)?;
     core.boot_object(thread, BootObject::Thread, taken.thread);
     let space = slot(&core, BootInfo::ADDRESS_SPACE)?;
-    core.boot_object(space, BootObject::AddressSpace, taken.space.top());
+    core.boot_object(space, BootObject::AddressSpace, taken.space);
     for (index, source) in [(1, table), (2, space)] {
         core.attach(thread, index, source)?;
     }

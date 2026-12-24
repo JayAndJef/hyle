@@ -62,9 +62,9 @@ pub mod number {
     pub const PORT_IN: u64 = 26;
     /// Writes to an I/O port.
     pub const PORT_OUT: u64 = 27;
-    /// Sends one byte to the serial port. Only in debug builds of the kernel.
+    /// Sends one byte to the serial port. Only in kernels with the feature `testing`.
     pub const DEBUG_WRITE: u64 = 0xd000;
-    /// Ends QEMU and reports a result. Only in debug builds of the kernel.
+    /// Ends QEMU and reports a result. Only in kernels with the feature `testing`.
     pub const DEBUG_EXIT: u64 = 0xd001;
 }
 
