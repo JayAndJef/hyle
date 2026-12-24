@@ -387,8 +387,8 @@ fn kani() -> Result<String> {
 }
 
 /// Returns how many proofs may run at once: one for each 8 GiB of RAM, from 1 to 3.
-/// The largest proof needs about 5 GiB. `memory` is the text of `/proc/meminfo`.
-/// Where that does not exist, proofs run one at a time.
+/// The largest proof needs about 600 MB, which leaves room for larger ones. `memory` is
+/// the text of `/proc/meminfo`. Where that does not exist, proofs run one at a time.
 fn proofs_at_once(memory: &str) -> u64 {
     let total = memory
         .lines()
