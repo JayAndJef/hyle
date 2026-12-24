@@ -1,13 +1,13 @@
 //! Programs that find and use each other.
 
 use example::capitals;
-use orders::{Order, failure, name, post};
+use orders::{LIMIT, Order, PRINT, PROGRAMS, failure, name, post};
 use protocol::memory::{CHOICE_START, SharedAccess};
-use protocol::programs::{PRINT_NAME, PROGRAMS_NAME, Permission};
+use protocol::programs::Permission;
 use protocol::{Argument, Error, ProgramNumber};
 use runtime::kernel;
 
-use crate::{HELPER, Init, LIMIT, passed};
+use crate::{HELPER, Init, passed};
 
 impl Init {
     /// Starts clients before their server.
@@ -51,21 +51,18 @@ impl Init {
         passed!("example-client and example-server work as programs");
     }
 
-    /// What a program may not do, and what not even `init` may do.
+    /// What a program may not do.
     pub fn try_services(&mut self) {
-        let not_allowed = failure(Error::NotAllowed);
-        let not_found = failure(Error::NotFound);
-        for permission in [PROGRAMS_NAME, PRINT_NAME] {
-            let offered = self.root.offer(name(permission), &mut self.slots);
-            assert_eq!(offered, Err(not_allowed));
-            let connected = self.root.connect(name(permission), &mut self.slots);
-            assert_eq!(connected.unwrap_err(), not_found);
-            let connected = self.root.connect_later(name(permission), &mut self.slots);
-            assert_eq!(connected.unwrap_err(), not_found);
+        for service in [PROGRAMS, PRINT] {
+            let connected = self.root.connect(name(service), &mut self.slots);
+            assert_eq!(connected.unwrap_err(), failure(Error::NotFound));
         }
 
-        let services = [example::SERVICE, PROGRAMS_NAME];
-        let services = services.map(|service| (name(service), Permission::Connect));
+        let services = [
+            (name(example::SERVICE), Permission::Connect),
+            (name(PROGRAMS), Permission::Connect),
+            (name(PRINT), Permission::Offer),
+        ];
         // Without the permission to print, so that it can be tested too. If a check in this
         // helper fails, only its code 101 tells.
         let settings = runtime::root::Settings {
@@ -81,7 +78,7 @@ impl Init {
             .begin(loaded.program, loaded.start, order)
             .unwrap();
         self.expect(loaded.program, 0);
-        passed!("NotAllowed for every service, limit and priority that is not allowed");
+        passed!("a program gets no service, limit or priority that it may not have");
     }
 
     /// Stops a client while the server keeps its request.
@@ -175,6 +172,12 @@ impl Init {
         assert_eq!(root.next_gone(), Ok(None));
         assert_eq!(root.listen(second), Ok(()));
         assert_eq!(kernel::wait(second), Ok(1));
+
+        // Whoever stops watching hears nothing more.
+        let program = watched(self);
+        assert_eq!(root.unwatch(program), Ok(()));
+        self.stop(program);
+        assert_eq!(root.next_gone(), Ok(None));
         passed!("a program can change and take back the Notification with which it listens");
     }
 

@@ -100,22 +100,21 @@ impl Server for Post {
 }
 
 impl Helper {
-    /// Waits for an answer until the server ends.
-    pub fn lose_post(&mut self) {
-        let post = self
+    /// Asks whoever offers this service, and waits for the answer until that one ends.
+    pub fn lose_server(&mut self, service: &str) {
+        let server = self
             .root
-            .connect_later(name(post::SERVICE), &mut self.slots)
+            .connect_later(name(service), &mut self.slots)
             .unwrap();
-        let answer = post.ask(&post::Request::Fetch);
+        let answer = server.ask(&post::Request::Fetch);
         assert_eq!(answer, Err(failure(Error::Gone)));
     }
 
-    /// Offers the service, and leaves all clients in the queue until somebody stops this
-    /// program.
-    pub fn ignore_post(&mut self) {
+    /// Offers a service, and leaves all clients in the queue until somebody stops this program.
+    pub fn offer_and_ignore(&mut self, service: &str) {
         let (root, slots) = (self.root, &mut self.slots);
         let notification = root.make_notification(slots).unwrap();
-        let _endpoint = root.offer(name(post::SERVICE), slots).unwrap();
+        let _endpoint = root.offer(name(service), slots).unwrap();
         let bits = runtime::kernel::wait(notification);
         panic!("nobody has this Notification, but a signal has come: {bits:?}");
     }

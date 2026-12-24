@@ -138,12 +138,14 @@ impl Image {
                 start: "ktest: passed",
                 end: String::new(),
                 registers,
+                lines: &[],
             },
             Self::System => Expected {
                 code: None,
                 start: INIT_PASSED,
                 end: INIT_PASSED.to_owned(),
                 registers,
+                lines: &LINES,
             },
         }
     }
@@ -196,6 +198,25 @@ const INIT_ENDED: &str = "root: init ended";
 /// The line that the root program prints if `init` has ended with 0.
 const INIT_PASSED: &str = "root: init ended with code 0";
 
+/// What programs must print in the whole system, through the log server and in this order. In
+/// front of each line is the number of its program. The programs cannot see the serial port,
+/// so only this shows whether lines mix, and whether the log server ends those that nobody
+/// ends.
+const LINES: [&str; 6] = [
+    // Printed between the two parts of the next line, by another program.
+    "lines: hello",
+    "lines: one, two",
+    // Its program has ended without ending the line.
+    "lines: bye",
+    // The log server is started again between these two.
+    "restart: before",
+    "restart: after",
+    "init: all checks passed",
+];
+
+/// What programs print while there is no log server. It must never appear.
+const LOST: &str = "restart: lost";
+
 /// What must happen when a program is booted.
 struct Expected {
     /// QEMU's exit code. `None` if the system does not end by itself. Then the line below
@@ -208,6 +229,8 @@ struct Expected {
     end: String,
     /// The end of the line that starts with [`REPORT`], if it matters.
     registers: Option<&'static str>,
+    /// What programs must print through the log server, as in [`LINES`].
+    lines: &'static [&'static str],
 }
 
 /// The program that tests the kernel, and its package.
@@ -337,6 +360,7 @@ pub fn boot_all() -> Result<String> {
             start,
             end,
             registers,
+            lines: &[],
         };
         let iso = build_iso(Image::Ktest(program), Build::Debug)?;
         boot_once(&iso, pc(Image::Ktest(program), cpu), &expected)
@@ -506,6 +530,8 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let code = status.and_then(|status| status.code());
     let is_code_right = expected.code.is_none() || code == expected.code;
     if is_code_right && text.lines().any(is_expected) {
+        check_lines(&text, expected.lines)
+            .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
         let mut reports = text.lines().filter_map(|line| line.strip_prefix(REPORT));
         return match expected.registers {
             Some(end) if !reports.any(|report| report.ends_with(end)) => Err(format!(
@@ -522,6 +548,29 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         clue.map_or_else(|| format!("missing: {}", expected.start), str::to_owned),
         serial.display()
     ))
+}
+
+/// Checks that programs have printed these lines in this order. Others can come between them.
+fn check_lines(text: &str, expected: &[&str]) -> Result {
+    if text.contains(LOST) {
+        return Err(format!("printed without a log server: {LOST}"));
+    }
+    let mut lines = text.lines().filter_map(without_number);
+    match expected
+        .iter()
+        .find(|wanted| !lines.any(|line| line == **wanted))
+    {
+        Some(missing) => Err(format!(
+            "missing, or at the wrong place: [number] {missing}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Returns what stands behind the number of the program in a line of the log server.
+fn without_number(line: &str) -> Option<&str> {
+    let (number, text) = line.strip_prefix('[')?.split_once("] ")?;
+    number.parse::<u64>().ok().map(|_| text)
 }
 
 /// Returns what the serial port has printed until now.
@@ -737,7 +786,7 @@ fn copy(from: &Path, to: &Path) -> Result {
 mod tests {
     use archive::Archive;
 
-    use super::{files_for_ktest, init_has_ended};
+    use super::{LINES, check_lines, files_for_ktest, init_has_ended};
 
     /// The test in `ktest` relies on these files.
     #[test]
@@ -750,18 +799,53 @@ mod tests {
         assert_eq!((name, numbers.len()), ("numbers", 10_000));
         assert!((0..10_000).all(|i| usize::from(numbers[i]) == i % 251));
     }
+
+    /// What the serial port prints if all is well, with other lines before and between.
+    const PRINTED: &str = "locOS: programs can use x87\n[1] init: ok: a\n[9] lines: hello\n\
+        [8] lines: one, two\n[10] lines: bye\n[1] init: ok: b\n[20] restart: before\n\
+        [20] restart: after\r\n[1] init: all checks passed\nroot: init ended with code 0\n";
+
+    #[test]
+    fn the_lines_of_programs_have_an_order() {
+        assert_eq!(check_lines(PRINTED, &LINES), Ok(()));
+        assert_eq!(check_lines("anything", &[]), Ok(()));
+        for (from, to) in [
+            // Mixed.
+            ("[8] lines: one, two", "[8] lines: one, [9] lines: hello"),
+            // In the wrong order.
+            (
+                "lines: hello\n[8] lines: one, two",
+                "lines: one, two\n[8] lines: hello",
+            ),
+            // Without the number of the program, or with something else.
+            ("[1] init: all", "init: all"),
+            ("[1] init: all", "[] init: all"),
+            ("[1] init: all", "[a] init: all"),
+            // Not a whole line.
+            ("bye\n", "bye[1] \n"),
+            (
+                "[20] restart: after",
+                "[20] restart: lost\n[20] restart: after",
+            ),
+        ] {
+            assert!(PRINTED.contains(from), "{from}");
+            let changed = PRINTED.replace(from, to);
+            assert!(check_lines(&changed, &LINES).is_err(), "{to}");
+        }
+    }
+
     #[test]
     fn only_a_whole_line_of_the_root_program_ends_a_boot() {
         for text in [
             "",
-            "init: ok: something\n",
-            "init: root: init ended with code 0\n",
+            "[1] init: ok: something\n",
+            "[1] root: init ended with code 0\n",
             "root: init ended with code 0",
         ] {
             assert!(!init_has_ended(text), "{text}");
         }
         for text in [
-            "init: all checks passed\nroot: init ended with code 0\n",
+            "[1] init: all checks passed\nroot: init ended with code 0\n",
             "root: init ended with code 101\r\n",
         ] {
             assert!(init_has_ended(text), "{text}");
