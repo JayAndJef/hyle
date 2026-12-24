@@ -20,6 +20,10 @@
 //! | `unmap` | The 256 Pages of the request. Up to 128 shares end, with 5 frames each. Up to 32 borrowed ranges disappear, with 5 frames, and 256 Pages if their shares have ended before |
 //! | A page fault | 1 frame |
 //!
+//! A frame can hold up to 63 mappings, and the kernel removes each of them. So if several
+//! programs have borrowed the same 256 Pages through 128 shares, one `unmap` removes about
+//! 32,000 mappings.
+//!
 //! Only [`Memory::end`] and [`Memory::add_archive`] take time by the number of Pages of a
 //! program, and only [`Memory::new`] by the size of the RAM.
 

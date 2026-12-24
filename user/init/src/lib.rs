@@ -89,6 +89,10 @@ pub enum Order {
     Survive,
     /// Reads from the buffer after the example server has ended.
     ReadAfterEnd,
+    /// Asks the post for something, and gets `Gone` because the post ends.
+    LosePost,
+    /// Offers the post, but never receives anything.
+    IgnorePost,
     /// Uses AVX-512, and ends with 0 if the registers hold what was put there.
     UseAvx512,
 }
@@ -123,6 +127,8 @@ impl Order {
             Self::Survive => (20, 0),
             Self::ReadAfterEnd => (21, 0),
             Self::UseAvx512 => (22, 0),
+            Self::LosePost => (23, 0),
+            Self::IgnorePost => (24, 0),
         };
         number | (parameter << PARAMETER)
     }
@@ -154,6 +160,8 @@ impl Order {
             20 => Self::Survive,
             21 => Self::ReadAfterEnd,
             22 => Self::UseAvx512,
+            23 => Self::LosePost,
+            24 => Self::IgnorePost,
             _ => return None,
         })
     }

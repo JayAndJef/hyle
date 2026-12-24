@@ -4,7 +4,7 @@ use example::capitals;
 use orders::{Order, failure, name, post};
 use protocol::memory::{CHOICE_START, SharedAccess};
 use protocol::programs::{PRINT_NAME, PROGRAMS_NAME, Permission};
-use protocol::{Error, ProgramNumber};
+use protocol::{Argument, Error, ProgramNumber};
 use runtime::kernel;
 
 use crate::{HELPER, Init, LIMIT, passed};
@@ -131,6 +131,70 @@ impl Init {
         self.root.unmap(buffer).unwrap();
         self.hang_up(&example);
         passed!("programs learn nothing about others that they do not know");
+    }
+
+    /// Listens with something wrong, with another Notification, and with one that it takes
+    /// back.
+    pub fn change_notification(&mut self) {
+        let root = self.root;
+        let [first, second] = [(); 2].map(|()| root.make_notification(&mut self.slots).unwrap());
+        // Returns a program that waits, after `init` has asked to be told about its end.
+        let watched = |init: &Self| {
+            let program = init.start(Order::Fetch);
+            init.settle();
+            assert_eq!(root.watch(program), Ok(()));
+            program
+        };
+        // Each time, there is a signal at the start.
+        assert_eq!(root.listen(first), Ok(()));
+        assert_eq!(kernel::wait(first), Ok(1));
+
+        // An Endpoint cannot be signalled. The first Notification stays.
+        let post = self.connect(post::SERVICE);
+        let wrong = failure(Error::InvalidArgument(Argument::Capability));
+        assert_eq!(root.listen(post.slot()), Err(wrong));
+        self.hang_up(&post);
+        let program = watched(self);
+        self.stop(program);
+        assert_eq!(kernel::wait(first), Ok(1));
+        assert_eq!(root.next_gone(), Ok(Some(program)));
+
+        // The second one replaces the first.
+        assert_eq!(root.listen(second), Ok(()));
+        assert_eq!(kernel::wait(second), Ok(1));
+        let program = watched(self);
+        self.stop(program);
+        assert_eq!(kernel::wait(second), Ok(1));
+        assert_eq!(root.next_gone(), Ok(Some(program)));
+
+        // Without a Notification, there is no signal, but the end is still noted.
+        let program = watched(self);
+        assert_eq!(kernel::revoke(second), Ok(()));
+        self.stop(program);
+        assert_eq!(root.next_gone(), Ok(Some(program)));
+        assert_eq!(root.next_gone(), Ok(None));
+        assert_eq!(root.listen(second), Ok(()));
+        assert_eq!(kernel::wait(second), Ok(1));
+        passed!("a program can change and take back the Notification with which it listens");
+    }
+
+    /// Ends the post while one client waits for its answer, and then a server that has not
+    /// even received the request.
+    pub fn end_server_in_call(&mut self, post: ProgramNumber) {
+        let client = self.start(Order::LosePost);
+        self.settle();
+        let news = self.ask_post(&post::Request::News);
+        assert!(matches!(news, post::Answer::News { waiting: 1, .. }));
+        self.stop(post);
+        self.expect(client, 0);
+
+        let order = Order::IgnorePost.encode();
+        let server = self.start_server(self.helper, order, post::SERVICE);
+        let client = self.start(Order::LosePost);
+        self.settle();
+        self.stop(server);
+        self.expect(client, 0);
+        passed!("whoever waits for a server gets Gone when it ends, with or without a Reply");
     }
 
     /// Ends the example server while two clients have a buffer of it. Returns the next one.

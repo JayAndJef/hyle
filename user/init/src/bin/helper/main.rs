@@ -66,6 +66,8 @@ fn main(argument: u64) -> u64 {
         Order::Leave(priority) => return helper.leave(priority),
         Order::Survive => helper.survive(),
         Order::ReadAfterEnd => helper.read_after_end(),
+        Order::LosePost => helper.lose_post(),
+        Order::IgnorePost => helper.ignore_post(),
         Order::UseAvx512 => forbidden::use_avx512(),
     }
     0

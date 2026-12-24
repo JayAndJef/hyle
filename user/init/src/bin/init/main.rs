@@ -109,15 +109,15 @@ fn main(archive_size: u64) -> u64 {
     init.stop_waiting_client();
     init.leave_children();
     init.ask_about_strangers();
+    init.change_notification();
     init.lend_endpoint();
     init.share();
     let example = init.end_server(example);
     init.reach_count_of_programs(3);
     init.use_avx512();
 
-    for server in [post, example] {
-        init.stop(server);
-    }
+    init.end_server_in_call(post);
+    init.stop(example);
     assert!(root.wait_for_any().is_err(), "a program is left");
     let at_end = init.free_ram();
     assert!(

@@ -8,6 +8,9 @@
 //! and at the short lists of the programs there. Apart from the work of the memory server,
 //! it takes at most 3 actions of the machine, with these exceptions:
 //!
+//! - `connect` to a server to which the program is connected already takes back the old
+//!   capability, and all copies of it. That is one action, but the kernel removes each copy.
+//!   Programs that work together can have as many as fit into their slots, about 32,000.
 //! - `offer` also answers those that wait for the service. These are at most 127, with 2
 //!   actions each.
 //! - `exit`, `stop` and a crash end one program. That takes at most 36 actions, and one
