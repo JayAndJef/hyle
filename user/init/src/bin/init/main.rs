@@ -120,6 +120,7 @@ fn main(archive_size: u64) -> u64 {
 
     let post = init.start_server(init.helper, Order::ServePost.encode(), post::SERVICE);
     init.print_lines();
+    init.wait_for_first();
     init.use_ram();
     init.reach_limit();
     init.wait_for_late_server();

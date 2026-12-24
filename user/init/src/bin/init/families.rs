@@ -113,7 +113,9 @@ impl Init {
             }
         };
         let count = programs.len() as u64;
-        // With less than 1.25 GiB, the RAM runs out first.
+        // With less than 1.25 GiB, the RAM runs out first. `xtask` boots with 160 MiB, so in
+        // QEMU nobody ever sees `LimitReached` here. That is left to the tests of the root
+        // program on the host.
         let reason = if count + running == MAX_PROGRAMS {
             Error::LimitReached
         } else {
