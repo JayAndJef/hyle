@@ -2,6 +2,8 @@
 
 `user/runtime` is the library on which every program is built. It holds the start of a program, the system calls, and the rules of [the protocol for servers](../spec/protocol.md) that are the same for all of them.
 
+[Write your first server](../guide/first-server.md) shows how to use it. This page explains how it works and why.
+
 **Not done:** more than one Thread in a program. The heap never gives memory back to the root program, and searches a list for each allocation. The parts that ask the root program are tested only with a stand-in, until the root program runs.
 
 ## Parts

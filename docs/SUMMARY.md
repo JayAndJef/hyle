@@ -31,6 +31,10 @@
 - [The root program](design/root.md)
 - [The runtime](design/runtime.md)
 
+# Guide
+
+- [Write your first server](guide/first-server.md)
+
 # Working on locOS
 
 - [Decisions](decisions/index.md)
