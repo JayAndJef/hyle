@@ -115,7 +115,7 @@ impl Programs<'_> {
     }
 
     /// Takes back all capabilities that a program has got from the root program, apart from
-    /// its objects. It also hears of nothing any more. That takes at most 35 actions.
+    /// its objects. It also hears of nothing any more. That takes at most 39 actions.
     pub(super) fn take_capabilities(&mut self, machine: &mut impl ProgramMachine, place: Place) {
         machine.take_root(place);
         let Some(program) = self.table.get_mut(place) else {
@@ -123,6 +123,11 @@ impl Programs<'_> {
         };
         if core::mem::take(&mut program.has_ports) {
             machine.take_ports(place);
+        }
+        let interrupts = core::mem::take(&mut program.interrupts);
+        // They lie in a row from the first index on.
+        for index in 0..interrupts.iter().flatten().count() {
+            machine.take_interrupt(place, index);
         }
         if core::mem::take(&mut program.listens) {
             machine.drop_notification(place);

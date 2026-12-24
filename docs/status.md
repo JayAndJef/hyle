@@ -27,7 +27,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - A Thread cannot send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
-- Programs can use the ports of a device if `init` gives them away, but not its interrupts or its memory. The root program keeps those for itself.
+- Programs can use the ports and interrupts of a device if `init` gives them away, but not its memory. The root program keeps that for itself.
 - If the root program crashes, nobody can go on for long: each program stops at its next request or its next new Page. One that only computes goes on. If `init` ends, all other programs end too.
 - **Nothing limits processor time.** A program that always computes keeps all with a lower priority from running, and one that always prints holds up those with [the same priority](spec/log-server.md#write).
 - A program has one Thread, and cannot learn its own number.

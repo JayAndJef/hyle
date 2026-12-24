@@ -80,6 +80,16 @@ pub(super) enum Mistake {
     EverybodyGivesPorts,
     /// A second range of ports replaces the first.
     PortsTwice,
+    /// The interrupts stay.
+    KeepsInterrupts,
+    /// Everybody can hand out interrupts.
+    EverybodyGivesInterrupts,
+    /// A program can get an interrupt that it has already.
+    InterruptTwice,
+    /// A program can get more than 4 interrupts.
+    FifthInterrupt,
+    /// The newest interrupt is in slot 3.
+    InterruptsAreBackwards,
     /// The kept request of an ended program gets no answer.
     LeavesSomebodyWaiting,
     /// A service stays after the end of its server.
@@ -109,7 +119,7 @@ pub(super) enum Mistake {
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 43] = [
+    pub(super) const ALL: [Self; 48] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -140,6 +150,11 @@ impl Mistake {
         Self::KeepsPorts,
         Self::EverybodyGivesPorts,
         Self::PortsTwice,
+        Self::KeepsInterrupts,
+        Self::EverybodyGivesInterrupts,
+        Self::InterruptTwice,
+        Self::FifthInterrupt,
+        Self::InterruptsAreBackwards,
         Self::LeavesSomebodyWaiting,
         Self::KeepsService,
         Self::AnswersTheDead,
@@ -217,6 +232,7 @@ struct Program {
     servers: BTreeSet<u64>,
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
+    interrupts: Vec<u64>,
     notification: Option<u64>,
     watched: BTreeSet<u64>,
     news: VecDeque<u64>,
@@ -248,6 +264,7 @@ impl Program {
             servers: BTreeSet::new(),
             objects: Vec::new(),
             ports: None,
+            interrupts: Vec::new(),
             notification: None,
             watched: BTreeSet::new(),
             news: VecDeque::new(),
@@ -597,12 +614,17 @@ impl Tiny {
 
     fn take_capabilities(&mut self, number: u64) {
         let keeps_ports = self.does(Mistake::KeepsPorts);
+        let keeps_interrupts = self.does(Mistake::KeepsInterrupts);
         let keeps_connections = self.does(Mistake::KeepsConnections);
         let program = self.at(number);
         program.has_root = false;
         let mut events = Vec::from([Event::TakeRoot(number)]);
         if !keeps_ports && program.ports.take().is_some() {
             events.push(Event::TakePorts(number));
+        }
+        if !keeps_interrupts {
+            let interrupts = core::mem::take(&mut program.interrupts);
+            events.extend(interrupts.iter().map(|_| Event::TakeInterrupt(number)));
         }
         if !keeps_connections {
             let servers = core::mem::take(&mut program.servers);
@@ -887,6 +909,25 @@ impl Tiny {
                     return Err(Error::AlreadyExists);
                 }
                 *entry = Some((ports.first(), ports.count()));
+                nothing
+            }
+            Request::GiveInterrupt { program, interrupt } => {
+                self.new_child(who, program)?;
+                if who != 1 && !self.does(Mistake::EverybodyGivesInterrupts) {
+                    return Err(Error::NotAllowed);
+                }
+                let is_twice = self.does(Mistake::InterruptTwice);
+                let is_too_many = self.does(Mistake::FifthInterrupt);
+                let is_backwards = self.does(Mistake::InterruptsAreBackwards);
+                let interrupts = &mut self.at(program).interrupts;
+                if interrupts.contains(&interrupt.get()) && !is_twice {
+                    return Err(Error::AlreadyExists);
+                }
+                if interrupts.len() == 4 && !is_too_many {
+                    return Err(Error::LimitReached);
+                }
+                let index = if is_backwards { 0 } else { interrupts.len() };
+                interrupts.insert(index, interrupt.get());
                 nothing
             }
             Request::Begin {
@@ -1385,6 +1426,9 @@ impl Subject for Tiny {
                 .extend(program.notification.map(|kept| (number, kept)));
             seen.ports
                 .extend(program.ports.map(|ports| (number, ports)));
+            if !program.interrupts.is_empty() {
+                seen.interrupts.insert(number, program.interrupts.clone());
+            }
         }
         seen
     }

@@ -101,6 +101,7 @@ fn a_new_program_does_not_run_and_has_what_the_page_says() {
     // `check` has seen that its number is the badge of the Endpoint in slot 1.
     let seen = world.seen();
     assert!(seen.roots.contains(&2) && !seen.ports.contains_key(&2));
+    assert!(!seen.interrupts.contains_key(&2));
     assert_eq!(seen.threads[&2], new_thread(5, true));
 
     world.ok(1, begin(2));
@@ -374,6 +375,7 @@ fn only_the_creator_can_name_a_program() {
                 allow(program, Permission::Connect, "a"),
                 begin(program),
                 give_ports(program, 0x3f8, 8),
+                give_interrupt(program, 4),
                 stop(program),
                 wait(program),
             ];

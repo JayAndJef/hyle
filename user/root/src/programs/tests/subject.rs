@@ -65,6 +65,8 @@ pub(super) enum Event {
     TakeRoot(u64),
     /// The capability in slot 2, with every copy.
     TakePorts(u64),
+    /// A capability in one of the slots 3 to 6, with every copy.
+    TakeInterrupt(u64),
     /// A capability for a server, with every copy.
     Disconnect(u64),
     DropNotification(u64),
@@ -98,6 +100,8 @@ pub(super) struct Seen {
     pub(super) kept: BTreeMap<u64, u64>,
     /// The first port and how many there are.
     pub(super) ports: BTreeMap<u64, (u64, u64)>,
+    /// The numbers of the interrupts, from slot 3 on.
+    pub(super) interrupts: BTreeMap<u64, Vec<u64>>,
     /// Who has an AddressSpace.
     pub(super) memory: BTreeSet<u64>,
     /// How many Pages of RAM belong to nobody.
@@ -115,6 +119,7 @@ impl Seen {
             && !self.objects.contains_key(&program)
             && !self.kept.contains_key(&program)
             && !self.ports.contains_key(&program)
+            && !self.interrupts.contains_key(&program)
             && !self.memory.contains(&program)
             && !self
                 .connections

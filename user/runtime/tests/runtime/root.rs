@@ -3,7 +3,7 @@
 
 use abi::SlotName;
 use protocol::memory::{self, Access, Address, CHOICE_START, MAP_END, MAP_START, SharedAccess};
-use protocol::programs::{self, Ending, Permission, PortRange, Priority, StartAddress};
+use protocol::programs::{self, Ending, Interrupt, Permission, PortRange, Priority, StartAddress};
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
 use runtime::either::Either;
 use runtime::root::{Root, RootCalls};
@@ -297,29 +297,29 @@ fn objects_and_services_go_into_free_slots() {
     let stand_in = StandIn::root();
     let [server, client] = [7, 12].map(|n| Root::with_calls(stand_in.client(n)));
     let mut slots = FreeSlots::new();
-    assert_eq!(server.make_notification(&mut slots), Ok(SlotName::own(3)));
-    assert_eq!(server.make_reply(&mut slots), Ok(SlotName::own(4)));
-    assert_eq!(server.offer(name("echo"), &mut slots), Ok(SlotName::own(5)));
+    assert_eq!(server.make_notification(&mut slots), Ok(SlotName::own(7)));
+    assert_eq!(server.make_reply(&mut slots), Ok(SlotName::own(8)));
+    assert_eq!(server.offer(name("echo"), &mut slots), Ok(SlotName::own(9)));
     // A failure uses up no slot.
     let again = server.offer(name("echo"), &mut slots);
     assert_eq!(again, Err(failure(Error::AlreadyExists)));
-    assert_eq!(slots.count(), 249);
+    assert_eq!(slots.count(), 245);
 
     let mut slots = FreeSlots::new();
     let missing = client.connect(name("other"), &mut slots);
     assert_eq!(missing.unwrap_err(), failure(Error::NotFound));
     let connection = client.connect(name("echo"), &mut slots).unwrap();
     assert_eq!(connection.server(), Some(number(7)));
-    assert_eq!(connection.slot(), SlotName::own(3));
+    assert_eq!(connection.slot(), SlotName::own(7));
     let later = client.connect_later(name("echo"), &mut slots).unwrap();
     assert_eq!(
         (later.server(), later.slot()),
-        (Some(number(7)), SlotName::own(4))
+        (Some(number(7)), SlotName::own(8))
     );
     assert_eq!(client.connection().server(), None);
 
     slots.delete(&mut stand_in.client(12), connection.slot());
-    assert_eq!(slots.take(), Some(SlotName::own(3)));
+    assert_eq!(slots.take(), Some(SlotName::own(7)));
 }
 
 #[test]
@@ -339,11 +339,11 @@ fn a_slot_that_is_not_empty_is_not_given_out_again() {
     let stand_in = StandIn::root();
     let root = Root::with_calls(stand_in.client(7));
     let first = root.make_reply(&mut FreeSlots::new());
-    assert_eq!(first, Ok(SlotName::own(3)));
-    // A second list does not know that slot 3 is in use.
+    assert_eq!(first, Ok(SlotName::own(7)));
+    // A second list does not know that slot 7 is in use.
     let mut slots = FreeSlots::new();
     assert_eq!(root.make_reply(&mut slots), Err(Failure::Malformed));
-    assert_eq!(root.make_reply(&mut slots), Ok(SlotName::own(4)));
+    assert_eq!(root.make_reply(&mut slots), Ok(SlotName::own(8)));
 }
 
 #[test]
@@ -412,6 +412,37 @@ fn only_init_gives_ports_and_only_once() {
     );
     assert_eq!(stand_in.server().ports(first), Some(ports));
     assert_eq!(stand_in.server().ports(second), None);
+}
+
+#[test]
+fn only_init_gives_interrupts_and_only_four() {
+    let stand_in = StandIn::root();
+    let [init, other] = [1, 7].map(|n| Root::with_calls(stand_in.client(n)));
+    let limit = memory::Limit::new(80).unwrap();
+    let priority = Priority::new(5).unwrap();
+    let [first, second] = [init, other].map(|root| root.create(limit, priority, false).unwrap());
+    let interrupt = |number| Interrupt::new(number).unwrap();
+    let refused = |error| Err(failure(error));
+    let result = other.give_interrupt(second, interrupt(1));
+    assert_eq!(result, refused(Error::NotAllowed));
+    let result = other.give_interrupt(first, interrupt(1));
+    assert_eq!(result, refused(Error::NotFound));
+    let numbers = [12, 1, 175, 0].map(interrupt);
+    for number in numbers {
+        assert_eq!(init.give_interrupt(first, number), Ok(()));
+        let twice = init.give_interrupt(first, number);
+        assert_eq!(twice, refused(Error::AlreadyExists));
+    }
+    let fifth = init.give_interrupt(first, interrupt(2));
+    assert_eq!(fifth, refused(Error::LimitReached));
+    assert_eq!(stand_in.server().interrupts(first), numbers);
+    assert!(stand_in.server().interrupts(second).is_empty());
+    // A program that has begun gets none, also if there is room.
+    let third = init.create(limit, priority, false).unwrap();
+    init.begin(third, StartAddress::new(0x40_0000).unwrap(), 0)
+        .unwrap();
+    let late = init.give_interrupt(third, interrupt(1));
+    assert_eq!(late, refused(Error::NotAllowed));
 }
 
 /// The example about limits in `docs/spec/process-server.md`.

@@ -112,6 +112,8 @@ pub(super) struct Program {
     pub(super) servers: BTreeSet<u64>,
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
+    /// In the order in which `init` has given them.
+    interrupts: Vec<u64>,
     notification: Option<u64>,
     /// The programs that it watches, and those that have ended and that it has not asked
     /// for yet.
@@ -207,6 +209,7 @@ impl Model {
             servers: BTreeSet::new(),
             objects: Vec::new(),
             ports: None,
+            interrupts: Vec::new(),
             notification: None,
             watched: BTreeSet::new(),
             signals: (0, 0),
@@ -665,6 +668,27 @@ impl Model {
                     self.program(program).ports = Some(ports);
                 }
             }
+            Request::GiveInterrupt { program, interrupt } => {
+                let number = interrupt.get();
+                let expected = match self.new_child(who, program) {
+                    Err(error) => fails(error),
+                    Ok(()) if who != 1 => fails(Error::NotAllowed),
+                    Ok(()) => {
+                        let interrupts = &self.programs[&program].interrupts;
+                        if interrupts.contains(&number) {
+                            fails(Error::AlreadyExists)
+                        } else if interrupts.len() == 4 {
+                            fails(Error::LimitReached)
+                        } else {
+                            done
+                        }
+                    }
+                };
+                Self::check(reply, &[expected]);
+                if reply == done {
+                    self.program(program).interrupts.push(number);
+                }
+            }
             Request::Begin { program, .. } => match self.new_child(who, program) {
                 Err(error) => Self::check(reply, &[fails(error)]),
                 Ok(()) => {
@@ -999,6 +1023,7 @@ impl Model {
             Rest::All
         } else if seen.roots.contains(&number)
             || seen.ports.contains_key(&number)
+            || seen.interrupts.contains_key(&number)
             || seen.kept.get(&number).is_some_and(is_kept)
             || seen.connections.iter().any(|(client, _)| *client == number)
         {
@@ -1051,6 +1076,7 @@ impl Model {
                 Event::StopThread(number) => (*number, 1),
                 Event::TakeRoot(number)
                 | Event::TakePorts(number)
+                | Event::TakeInterrupt(number)
                 | Event::Disconnect(number)
                 | Event::DropNotification(number) => (*number, 2),
                 Event::DestroyObjects(number) => (*number, 3),
@@ -1079,6 +1105,7 @@ impl Model {
             program.names.clear();
             program.servers.clear();
             program.ports = None;
+            program.interrupts.clear();
             program.notification = None;
             program.watched.clear();
             program.signals = (0, 0);
@@ -1190,6 +1217,9 @@ impl Model {
             let objects = seen.objects.get(number);
             assert_eq!(objects.map_or(&[][..], |objects| objects), program.objects);
             assert_eq!(seen.ports.get(number), program.ports.as_ref());
+            let interrupts = seen.interrupts.get(number);
+            let interrupts = interrupts.map_or(&[][..], |interrupts| interrupts);
+            assert_eq!(interrupts, program.interrupts);
             assert!(seen.endpoints.contains(number) && seen.roots.contains(number));
             let connections = seen.connections.iter();
             let servers = connections.filter(|(client, _)| client == number);

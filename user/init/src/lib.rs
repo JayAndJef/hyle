@@ -46,6 +46,19 @@ pub const PROGRAMS: &str = "programs";
 /// Another such name, which a helper may offer.
 pub const PRINT: &str = "print";
 
+/// The interrupt of the old PC timer.
+pub const TIMER: u64 = 0;
+
+/// What the program of [`Order::HearTimer`] gets from `init`, in this order. The others are those
+/// of the keyboard, the first serial port and the mouse. Nobody connects them.
+pub const INTERRUPTS: [u64; 4] = [TIMER, 1, 4, 12];
+
+/// The first port of the old PC timer.
+pub const TIMER_PORT: u64 = 0x40;
+
+/// How many ports it has.
+pub const TIMER_PORTS: u64 = 4;
+
 /// What a helper has to do. The argument of `begin` holds the number of the order in its
 /// lowest 8 bits, and a parameter above them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +125,10 @@ pub enum Order {
     PrintAround,
     /// Uses the ports that `init` has given it.
     UsePorts,
+    /// Lets the old PC timer run, and hears its interrupts. Then it ends, while the timer goes on.
+    HearTimer,
+    /// Has got no interrupt, and tries to connect one.
+    BindNothing,
     /// Goes on after the example server has ended, and finds the next one.
     Survive,
     /// Reads from the buffer after the example server has ended.
@@ -165,6 +182,8 @@ impl Order {
             Self::PrintUnfinished => (31, 0),
             Self::PrintAround => (32, 0),
             Self::UsePorts => (33, 0),
+            Self::HearTimer => (34, 0),
+            Self::BindNothing => (35, 0),
         };
         number | (parameter << PARAMETER)
     }
@@ -207,6 +226,8 @@ impl Order {
             31 => Self::PrintUnfinished,
             32 => Self::PrintAround,
             33 => Self::UsePorts,
+            34 => Self::HearTimer,
+            35 => Self::BindNothing,
             _ => return None,
         })
     }

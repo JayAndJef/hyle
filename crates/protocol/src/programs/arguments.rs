@@ -79,6 +79,43 @@ impl PortRange {
     }
 }
 
+/// The number of an interrupt, from 0 to 175.
+///
+/// `docs/spec/devices.md` says what each one stands for. Some do not exist on a computer. Only
+/// the kernel knows which, and `bind` then fails.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::Interrupt;
+///
+/// // The keyboard.
+/// assert_eq!(Interrupt::new(1).unwrap().get(), 1);
+/// assert_eq!(Interrupt::new(176), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Interrupt(u64);
+
+impl Interrupt {
+    /// The last interrupt of a computer.
+    pub const LAST: u64 = 175;
+
+    /// Returns `None` for numbers above [`Interrupt::LAST`].
+    #[must_use]
+    pub const fn new(number: u64) -> Option<Self> {
+        if number <= Self::LAST {
+            Some(Self(number))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the number itself.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// A [`Range`] of at most [`MAX_FILL_PAGES`] Pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FillRange(Range);

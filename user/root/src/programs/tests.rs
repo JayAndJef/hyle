@@ -11,6 +11,7 @@ mod creating;
 mod ending;
 mod families;
 mod hearing;
+mod interrupts;
 mod library;
 mod limits;
 mod messages;
@@ -29,7 +30,8 @@ use std::vec::Vec;
 
 use protocol::memory::{Limit, Request as MemoryRequest};
 use protocol::programs::{
-    Answer, Ending, LAST_SLOT, ObjectKind, Permission, PortRange, Priority, Request, StartAddress,
+    Answer, Ending, Interrupt, LAST_SLOT, ObjectKind, Permission, PortRange, Priority, Request,
+    StartAddress,
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
@@ -139,6 +141,13 @@ fn give_ports(program: u64, first: u64, count: u64) -> Request {
     Request::GivePorts {
         program,
         ports: PortRange::new(first, count).unwrap(),
+    }
+}
+
+fn give_interrupt(program: u64, interrupt: u64) -> Request {
+    Request::GiveInterrupt {
+        program,
+        interrupt: Interrupt::new(interrupt).unwrap(),
     }
 }
 
@@ -515,7 +524,7 @@ impl<'a> World<'a> {
             assert!(seen.endpoints.contains(client) && seen.endpoints.contains(server));
         }
         let small = seen.objects.keys().chain(seen.kept.keys());
-        for number in small.chain(seen.ports.keys()) {
+        for number in small.chain(seen.ports.keys()).chain(seen.interrupts.keys()) {
             assert!(seen.endpoints.contains(number), "{number} is gone");
         }
         // A kept request gets its answer as soon as the Thread is gone.

@@ -15,6 +15,7 @@ extern crate alloc;
 mod clients;
 mod families;
 mod forbidden;
+mod interrupts;
 mod memory;
 mod post_server;
 mod printing;
@@ -80,6 +81,8 @@ fn main(argument: u64) -> u64 {
         Order::PrintUnfinished => printing::print("lines: bye"),
         Order::PrintAround => helper.print_around(),
         Order::UsePorts => printing::use_ports(),
+        Order::HearTimer => helper.hear_timer(),
+        Order::BindNothing => helper.bind_nothing(),
         Order::UseAvx512 => forbidden::use_avx512(),
     }
     0

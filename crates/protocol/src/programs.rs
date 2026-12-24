@@ -11,7 +11,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use abi::SlotName;
 
 pub use arguments::{
-    FillRange, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
+    FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
 };
 pub use ending::{Crash, Ending};
 
@@ -76,6 +76,9 @@ pub const GIVE_PORTS: u16 = 31;
 /// The number of [`Request::Unwatch`].
 pub const UNWATCH: u16 = 32;
 
+/// The number of [`Request::GiveInterrupt`].
+pub const GIVE_INTERRUPT: u16 = 33;
+
 /// The slot in which every program finds the Endpoint of the root program when it starts.
 /// Both of its protocols use it.
 pub const ROOT_SLOT: SlotName = SlotName::own(1);
@@ -84,7 +87,17 @@ pub const ROOT_SLOT: SlotName = SlotName::own(1);
 /// is empty, and is used for nothing else.
 pub const PORTS_SLOT: SlotName = SlotName::own(2);
 
-/// The last slot of every program. Those after [`PORTS_SLOT`] are empty when it starts.
+/// The slots in which a program finds the interrupts from [`Request::GiveInterrupt`], in the
+/// order in which they were given. Those that hold none are empty, and are used for nothing
+/// else.
+pub const INTERRUPT_SLOTS: [SlotName; 4] = [
+    SlotName::own(3),
+    SlotName::own(4),
+    SlotName::own(5),
+    SlotName::own(6),
+];
+
+/// The last slot of every program. Those after [`INTERRUPT_SLOTS`] are empty when it starts.
 pub const LAST_SLOT: SlotName = SlotName::own(255);
 
 /// The priority of the root program, which is above those of all others.
@@ -116,6 +129,9 @@ pub const MAX_CONNECTIONS: u64 = 32;
 /// The most programs that a program can watch, together with those that have ended and
 /// that it has not asked for yet.
 pub const MAX_WATCHED: u64 = 128;
+
+/// The most interrupts that a program can have: one for each of [`INTERRUPT_SLOTS`].
+pub const MAX_INTERRUPTS: u64 = 4;
 
 /// Where the number of the permission starts in word 1 of [`Request::Allow`].
 const PERMISSION_SHIFT: u32 = 48;
@@ -248,6 +264,13 @@ pub enum Request {
         /// The number of the program.
         program: u64,
     },
+    /// Hands one interrupt to a new program.
+    GiveInterrupt {
+        /// The number of the new program.
+        program: u64,
+        /// The interrupt.
+        interrupt: Interrupt,
+    },
 }
 
 /// Reads the arguments of [`Request::Fill`].
@@ -344,6 +367,9 @@ impl TypedRequest for Request {
                 (GIVE_PORTS, [*program, ports.first(), ports.count(), 0])
             }
             Self::Unwatch { program } => (UNWATCH, [*program, 0, 0, 0]),
+            Self::GiveInterrupt { program, interrupt } => {
+                (GIVE_INTERRUPT, [*program, interrupt.get(), 0, 0])
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -444,6 +470,12 @@ impl TypedRequest for Request {
                 let [program] = message.arguments()?;
                 Ok(Self::Unwatch { program })
             }
+            GIVE_INTERRUPT => {
+                let [program, interrupt] = message.arguments()?;
+                let interrupt =
+                    Interrupt::new(interrupt).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::GiveInterrupt { program, interrupt })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -536,6 +568,8 @@ pub enum Answer {
     GivePorts,
     /// The caller does not watch the program any more.
     Unwatch,
+    /// The new program has the interrupt.
+    GiveInterrupt,
 }
 
 /// Reads the number of a program that can end while others go on. That is never `init`.
@@ -585,7 +619,8 @@ impl TypedAnswer for Answer {
             | Self::Listen
             | Self::Watch
             | Self::GivePorts
-            | Self::Unwatch => Message::success([0; 4]),
+            | Self::Unwatch
+            | Self::GiveInterrupt => Message::success([0; 4]),
         }
     }
 
@@ -653,6 +688,7 @@ impl TypedAnswer for Answer {
             }
             Request::GivePorts { .. } => done(Self::GivePorts),
             Request::Unwatch { .. } => done(Self::Unwatch),
+            Request::GiveInterrupt { .. } => done(Self::GiveInterrupt),
         }
     }
 }

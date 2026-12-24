@@ -6,7 +6,7 @@
 //! moment.
 
 use protocol::ProgramNumber;
-use protocol::programs::{ObjectKind, PortRange, Priority, StartAddress};
+use protocol::programs::{Interrupt, ObjectKind, PortRange, Priority, StartAddress};
 
 use crate::machine::{Frame, Machine, Place};
 
@@ -84,6 +84,15 @@ pub trait ProgramMachine: Machine {
 
     /// Undoes [`give_ports`](Self::give_ports), and takes away every copy.
     fn take_ports(&mut self, place: Place);
+
+    /// Puts a capability for this interrupt into a slot of a new program: the one with this
+    /// index in [`INTERRUPT_SLOTS`](protocol::programs::INTERRUPT_SLOTS). It is empty until
+    /// then.
+    fn give_interrupt(&mut self, place: Place, index: usize, interrupt: Interrupt);
+
+    /// Undoes [`give_interrupt`](Self::give_interrupt) for one index, and takes away every
+    /// copy.
+    fn take_interrupt(&mut self, place: Place, index: usize);
 
     /// Starts the Thread of a new program with these values in `rip`, `rsp` and `rdi`.
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64);

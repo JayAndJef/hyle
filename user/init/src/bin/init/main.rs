@@ -24,6 +24,7 @@ extern crate alloc;
 
 mod crashes;
 mod families;
+mod interrupts;
 mod log;
 mod memory;
 mod services;
@@ -133,6 +134,7 @@ fn main(archive_size: u64) -> u64 {
         return NO_LOG;
     };
     init.give_ports();
+    init.give_interrupts();
     init.give_away();
     init.end_family();
     init.ask_about_strangers();
