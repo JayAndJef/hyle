@@ -258,6 +258,8 @@ enum What {
     Meet,
     /// Several Threads wait in one place.
     Gather,
+    /// Several Threads wait for the answers of one server.
+    ServeMany,
     /// A wait ends early.
     EndWait,
     /// A Thread runs and dies, and a new one takes its place.
@@ -333,6 +335,7 @@ fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
         3 => Just(What::Fault),
         11 => Just(What::Meet),
         6 => Just(What::Gather),
+        1 => Just(What::ServeMany),
         9 => Just(What::EndWait),
         2 => Just(What::Replace),
     ];
@@ -669,6 +672,7 @@ impl Run {
             What::Ask(call) => self.ask_alone(call, op),
             What::Meet => self.meet(op),
             What::Gather => self.gather(op),
+            What::ServeMany => self.serve_many(op),
             What::EndWait => self.end_something(op),
             What::Replace => self.replace_thread(op),
             What::Demand(call) => self.demand_alone(call, op),
@@ -1550,6 +1554,7 @@ fn the_sequences_with_messages_reach_every_case() {
         "answer to a fault: goes on",
         "answer to a fault: stops",
         "answer after the Endpoint has died",
+        "an Endpoint dies with two callers and a queue",
         "reply_recv without a caller",
         "signal wakes a Thread",
         "signal sets bits",

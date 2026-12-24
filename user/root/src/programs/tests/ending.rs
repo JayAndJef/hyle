@@ -6,20 +6,10 @@ use protocol::programs::Crash;
 
 use super::*;
 
-fn stop(program: u64) -> Request {
-    Request::Stop { program }
-}
-
-fn exit(world: &mut World, program: u64, code: u64) {
-    let answer = world.ask(program, Request::Exit { code });
-    // Nobody but a borrower of the capability can see it.
-    assert_eq!(answer, Some(Err(Error::Gone)));
-}
-
-/// `init` and a program that may create others.
-fn with_creator() -> (World, u64) {
+/// `init` and a program with enough for four others.
+fn with_creator() -> (World<'static>, u64) {
     let mut world = World::new();
-    let creator = world.spawn(1, &[]);
+    let creator = world.spawn_large(1, 500, &[]);
     (world, creator)
 }
 
@@ -29,7 +19,7 @@ fn wait_says_how_a_program_has_ended() {
     let children = [(); 6].map(|()| world.spawn(1, &[]));
     let [exited, stopped, page_fault, crashed, second, _] = children;
     let new = world.child(1);
-    exit(&mut world, exited, 42);
+    world.exit(exited, 42);
     world.ok(1, stop(stopped));
     world.fault(page_fault, [14, 8, 4, 0x1_2345]);
     // The address counts only for a page fault.
@@ -67,38 +57,50 @@ fn everything_is_taken_back_in_order() {
         (Permission::Connect, "other"),
         (Permission::Connect, "none"),
     ];
+    let before = world.seen().free;
     let server = world.spawn(1, &names);
     world.ok(server, offer("echo"));
     world.ok(server, connect("other"));
     world.listen_with(server, server);
+    let with_server = world.seen().free;
     let client = world.client("echo");
-    world.ok(client, Request::Watch { program: server });
-    world.listen_with(client, client);
+    let client_pages = with_server - world.seen().free;
+    world.ok(client, watch(server));
+    let heard = world.listen_with(client, client);
     world.kept(server, connect_later("none"));
     world.kept(1, wait(server));
-    world.fault(server, [6, 0, 0, START]);
+    world.crash(server);
 
-    let events = world.answers.events.borrow().clone();
-    let (place, watcher) = (2, 3);
+    // The order of the page. It leaves open what comes first among the capabilities.
+    let gone = Error::Gone.encode();
+    let result = world.last[&1];
     let expected = [
-        Event::DestroyThread(place),
-        Event::Answer(server),
-        Event::TakeRoot(place),
-        Event::DropNotification(place),
-        Event::Disconnect(place),
-        Event::DestroyObjects(place),
-        Event::FreeMemory(place),
-        Event::Signal(watcher),
-        Event::Answer(1),
+        Event::StopThread(server),
+        Event::Answer(server, gone, None),
+        Event::TakeRoot(server),
+        Event::DropNotification(server),
+        Event::Disconnect(server),
+        Event::DestroyObjects(server),
+        Event::FreeMemory(server),
+        Event::Signal {
+            program: client,
+            notification: heard,
+        },
+        Event::Answer(1, result.0, result.1),
     ];
-    assert_eq!(events, expected);
+    assert_eq!(world.events, expected);
+    let answer = world.answer_to(server, &connect_later("none"));
+    assert_eq!(answer, Some(Err(Error::Gone)));
+    assert_eq!(world.result(1, &wait(server)).0, server);
+    assert!(world.seen().has_nothing_of(server));
+    assert_eq!(world.seen().free, before - client_pages);
 }
 
 #[test]
 fn stop_keeps_an_older_result() {
     let mut world = World::new();
     let child = world.spawn(1, &[]);
-    exit(&mut world, child, 3);
+    world.exit(child, 3);
     assert_eq!(world.ok(1, stop(child)), Answer::Stop);
     world.ok(1, wait(child));
     let result = world.result(1, &wait(child));
@@ -114,12 +116,12 @@ fn wait_for_a_program_that_runs_is_answered_at_its_end() {
         if wanted != 0 {
             // The end of another one does not count.
             world.kept(1, wait(wanted));
-            exit(&mut world, other, 1);
+            world.exit(other, 1);
             assert_eq!(world.answer_to(1, &wait(wanted)), None);
         } else {
             world.kept(1, wait(wanted));
         }
-        exit(&mut world, child, 5);
+        world.exit(child, 5);
         let result = world.result(1, &wait(wanted));
         assert_eq!(result, (child, Ending::Exited { code: 5 }));
         assert_eq!(world.refused(1, wait(child)), Error::NotFound);
@@ -131,7 +133,7 @@ fn wait_for_any_returns_the_first_end_first() {
     let mut world = World::new();
     let [first, second, third] = [(); 3].map(|()| world.spawn(1, &[]));
     for child in [third, first, second] {
-        exit(&mut world, child, 0);
+        world.exit(child, 0);
     }
     for child in [third, first, second] {
         world.ok(1, wait(0));
@@ -159,10 +161,12 @@ fn a_program_that_waits_can_end() {
     world.ok(1, stop(creator));
     let answer = world.answer_to(creator, &wait(child));
     assert_eq!(answer, Some(Err(Error::Gone)));
-    // The child has ended too, and nobody gets a result for it.
+    // The child ends with it, and nobody gets a result for that.
+    assert!(!world.seen().threads.contains_key(&child));
     assert_eq!(world.refused(1, wait(child)), Error::NotFound);
     world.ok(1, wait(creator));
-    assert_eq!(world.memory.limits.len(), 1);
+    assert_eq!(world.result(1, &wait(creator)), (creator, Ending::Stopped));
+    assert_eq!(world.refused(1, wait(0)), Error::NotFound);
 }
 
 #[test]
@@ -171,9 +175,9 @@ fn a_family_ends_with_its_first_program() {
     let running = world.spawn(creator, &[]);
     let new = world.child(creator);
     let ended = world.spawn(creator, &[]);
-    exit(&mut world, ended, 4);
+    world.exit(ended, 4);
     world.kept(1, wait(0));
-    exit(&mut world, creator, 0);
+    world.exit(creator, 0);
     // There is only one result, and only the place of that one is still used.
     let result = world.result(1, &wait(0));
     assert_eq!(result, (creator, Ending::Exited { code: 0 }));
@@ -181,8 +185,8 @@ fn a_family_ends_with_its_first_program() {
         assert_eq!(world.refused(1, wait(program)), Error::NotFound);
     }
     assert_eq!(world.refused(1, wait(0)), Error::NotFound);
-    assert_eq!(world.memory.limits.len(), 1);
-    assert_eq!(world.programs.table.iter().count(), 1);
+    assert!(world.seen().memory.iter().eq([&1]));
+    assert_eq!(world.usage(1), (INIT_PAGES, 0));
 }
 
 #[test]
@@ -190,30 +194,33 @@ fn a_borrowed_capability_ends_its_owner() {
     // The caller of `exit` is another program with the number of this one.
     let mut world = World::new();
     let child = world.spawn(1, &[]);
-    exit(&mut world, child, 0);
-    assert_eq!(world.machine.threads.len(), 1);
+    world.exit(child, 0);
+    assert!(world.seen().threads.keys().eq([&1]));
 }
 
 #[test]
 fn everything_ends_with_init() {
     let crash = [14, 8, 4, 0x1_2345];
-    for how in 0..3 {
-        let mut world = World::new();
-        let creator = world.spawn(1, &[]);
+    // With single steps, and with all of them at once, as the root program does it.
+    for (how, at_once) in [0, 1, 2]
+        .into_iter()
+        .flat_map(|how| [(how, false), (how, true)])
+    {
+        let mut world = World::in_steps();
+        let creator = world.spawn_large(1, 500, &[]);
         world.child(creator);
         let ended = world.spawn(creator, &[]);
-        exit(&mut world, ended, 0);
+        world.exit(ended, 0);
+        world.settle();
         world.server("echo");
         let client = world.client("echo");
         world.listen_with(client, client);
         let waiting = world.spawn(1, &[(Permission::Connect, "none")]);
         world.kept(waiting, connect_later("none"));
-        assert!(!world.programs.is_over());
-
-        assert_eq!(world.programs.init_ending(), None);
+        assert_eq!(world.subject.init_ending(), None);
         let ending = match how {
             0 => {
-                exit(&mut world, 1, 7);
+                world.exit(1, 7);
                 Ending::Exited { code: 7 }
             }
             1 => {
@@ -223,6 +230,7 @@ fn everything_ends_with_init() {
                 world.kept(1, wait(0));
                 world.fault(1, crash);
                 assert_eq!(world.answer_to(1, &wait(0)), Some(Err(Error::Gone)));
+                world.finish_steps();
                 let answer = world.answer_to(creator, &wait(running));
                 assert_eq!(answer, Some(Err(Error::Gone)));
                 Ending::Crashed(Crash::new(14, 8, 0x1_2345).unwrap())
@@ -232,29 +240,25 @@ fn everything_ends_with_init() {
                 Ending::Crashed(Crash::new(6, 0, 0x1_2345).unwrap())
             }
         };
-        assert_eq!(world.programs.init_ending(), Some(ending));
-        assert!(world.programs.is_over());
-        assert!(world.answers.open.is_empty());
+        // This is known at once.
+        assert_eq!(world.subject.init_ending(), Some(ending));
+        if at_once {
+            assert_eq!(world.subject.end_all(), Some(ending));
+            world.take_events();
+        }
+        world.finish_steps();
+        assert_eq!(world.subject.init_ending(), Some(ending));
+        assert!(world.open.is_empty());
         let answer = world.answer_to(waiting, &connect_later("none"));
         assert_eq!(answer, Some(Err(Error::Gone)));
         // `check` has seen that nothing else is left.
-        assert!(world.machine.threads.is_empty());
-        assert_eq!(world.memory.free, PAGES);
-        for program in 1..world.programs.next_number {
+        assert!(world.seen().threads.is_empty());
+        assert_eq!(world.seen().free, COMPUTER.pages);
+        for program in 1..12 {
             let answer = world.ask(program, Request::NextGone);
             assert_eq!(answer, Some(Err(Error::Gone)));
         }
     }
-}
-
-/// Asks for all news, but leaves the answers of the last message for the test.
-fn news_later(world: &mut World, program: u64) -> Vec<u64> {
-    let last = world.last.clone();
-    let signals = world.machine.signals.clone();
-    let news = world.news(program);
-    world.last = last;
-    world.machine.signals = signals;
-    news
 }
 
 /// Who is who in the test of all orders.
@@ -282,86 +286,90 @@ fn programs_can_end_in_every_order() {
     let mut orders = 0;
     all_orders(&mut |order| {
         orders += 1;
-        // A creator with a server and a client, and a watcher that knows both.
+        // A creator with a server, a client and another child, and a watcher that knows two
+        // of them.
         let mut world = World::new();
-        let creator = world.spawn(
-            1,
-            &[
-                (Permission::ConnectAndOffer, "echo"),
-                (Permission::ConnectAndOffer, "watcher"),
-            ],
-        );
+        let names = [
+            (Permission::ConnectAndOffer, "echo"),
+            (Permission::ConnectAndOffer, "watcher"),
+        ];
+        let creator = world.spawn_large(1, 500, &names);
         let watcher = world.server("watcher");
-        let server = world.spawn(
-            creator,
-            &[
-                (Permission::Offer, "echo"),
-                (Permission::Connect, "watcher"),
-            ],
-        );
+        let names = [
+            (Permission::Offer, "echo"),
+            (Permission::Connect, "watcher"),
+        ];
+        let server = world.spawn(creator, &names);
         world.ok(server, offer("echo"));
-        let client = world.spawn(
-            creator,
-            &[
-                (Permission::Connect, "echo"),
-                (Permission::Connect, "watcher"),
-            ],
-        );
+        let names = [
+            (Permission::Connect, "echo"),
+            (Permission::Connect, "watcher"),
+        ];
+        let client = world.spawn(creator, &names);
         for (program, text) in [(client, "echo"), (client, "watcher"), (server, "watcher")] {
             world.ok(program, connect(text));
         }
         let child = world.spawn(creator, &[]);
         let heard = world.listen_with(watcher, watcher);
         for program in [server, client] {
-            world.ok(watcher, Request::Watch { program });
+            world.ok(watcher, watch(program));
         }
-        world.ok(client, Request::Watch { program: server });
-        world.ok(server, Request::Watch { program: client });
+        world.ok(client, watch(server));
+        world.ok(server, watch(client));
         world.kept(creator, wait(0));
         world.kept(1, wait(0));
 
         let programs = [creator, watcher, server, client, child];
-        let family = [server, client, child];
         let mut living: BTreeSet<u64> = programs.into();
         let mut results = vec![];
         for role in order {
             let program = programs[*role];
             if !living.contains(&program) {
                 // It has ended with its creator.
+                world.crash(program);
+                assert!(world.events.is_empty());
                 assert_eq!(world.refused(1, stop(program)), Error::NotFound);
                 continue;
             }
-            let creator_waits = world.answers.open.contains(&creator);
-            world.fault(program, [6, 0, 0, START]);
-            let mut ended = vec![program];
+            let creator_waits = living.contains(&creator) && world.open.contains(&creator);
+            let is_child = [server, client, child].contains(&program);
+            let mut ends = BTreeSet::from([program]);
             if program == creator {
-                ended.extend(family.iter().filter(|other| living.contains(other)));
+                ends.extend(
+                    [server, client, child]
+                        .into_iter()
+                        .filter(|p| living.contains(p)),
+                );
             }
-            living.retain(|other| !ended.contains(other));
+            world.crash(program);
+            living.retain(|program| !ends.contains(program));
+            assert!(world.stopped().into_iter().collect::<BTreeSet<_>>() == ends);
 
             // The watcher hears of both, as long as it lives.
-            let is_watched = |other: &&u64| [server, client].contains(other);
-            let mut expected: Vec<u64> = ended.iter().filter(is_watched).copied().collect();
-            if living.contains(&watcher) {
-                assert_eq!(world.machine.signals, vec![heard; expected.len()]);
-                let mut news = news_later(&mut world, watcher);
-                news.sort_unstable();
-                expected.sort_unstable();
-                assert_eq!(news, expected);
+            let signals = world.signals();
+            let mut watched = ends.clone();
+            watched.retain(|program| [server, client].contains(program));
+            if living.contains(&watcher) && !watched.is_empty() {
+                assert_eq!(signals, vec![heard; watched.len()]);
             } else {
-                assert!(world.machine.signals.is_empty());
+                assert!(signals.is_empty());
             }
-            // The creator gets the result. Nobody gets one for its family.
-            if family.contains(&program) && creator_waits {
+            // The creator gets the result of a child, and nobody after its end.
+            if is_child && creator_waits {
                 assert_eq!(world.result(creator, &wait(0)).0, program);
                 assert_eq!(world.answer_to(1, &wait(0)), None);
-            } else if let Some(answer) = world.answer_to(1, &wait(0)) {
-                answer.unwrap();
+            } else if !is_child && results.is_empty() {
                 results.push(world.result(1, &wait(0)).0);
+            } else {
+                assert_eq!(world.answer_to(1, &wait(0)), None);
             }
             if program == creator && creator_waits {
                 let answer = world.answer_to(creator, &wait(0));
                 assert_eq!(answer, Some(Err(Error::Gone)));
+            }
+            if living.contains(&watcher) {
+                let news: BTreeSet<u64> = world.news(watcher).into_iter().collect();
+                assert_eq!(news, watched);
             }
             for (other, partner) in [(server, client), (client, server)] {
                 if program == partner && living.contains(&other) {
@@ -369,14 +377,17 @@ fn programs_can_end_in_every_order() {
                 }
             }
         }
+        // `init` gets one result for each of its two children.
         while let Some(Ok(_)) = world.ask(1, wait(0)) {
-            assert!(results.len() < ROLES, "a result comes twice");
+            assert!(results.len() < 2, "a result comes twice");
             results.push(world.result(1, &wait(0)).0);
         }
         results.sort_unstable();
-        assert_eq!(results, [creator, watcher], "{order:?}");
-        assert_eq!(world.machine.threads.len(), 1);
-        assert_eq!(world.programs.table.iter().count(), 1);
+        let mut all = [creator, watcher];
+        all.sort_unstable();
+        assert_eq!(results, all, "{order:?}");
+        assert!(world.seen().memory.iter().eq([&1]));
+        assert_eq!(world.usage(1), (INIT_PAGES, 0));
     });
     assert_eq!(orders, 120);
 }

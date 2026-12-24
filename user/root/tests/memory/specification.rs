@@ -349,6 +349,7 @@ fn shared_pages_count_for_their_owner_and_two_for_every_127() {
     for (pages, rooms) in [
         (1, 1),
         (63, 1),
+        (126, 1),
         (127, 1),
         (128, 2),
         (254, 2),

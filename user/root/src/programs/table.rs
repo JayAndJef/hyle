@@ -946,21 +946,11 @@ impl<'a> Table<'a> {
 }
 
 #[cfg(test)]
-impl<'a> Table<'a> {
+impl Table<'_> {
     /// Returns all programs with their places.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Place, &Program)> {
         let places = (0..self.programs.len()).filter_map(Place::new);
         places.filter_map(|place| Some((place, self.get(place)?)))
-    }
-
-    /// Gives the storage back, so that another test can use it.
-    pub(super) fn take_storage(&mut self) -> Storage<'a> {
-        Storage {
-            programs: core::mem::take(&mut self.programs),
-            numbers: core::mem::take(&mut self.numbers),
-            services: core::mem::take(&mut self.services.items),
-            waiting: core::mem::take(&mut self.waiting.items),
-        }
     }
 
     /// Returns the links of a program in one of the two lists of those that are ending.

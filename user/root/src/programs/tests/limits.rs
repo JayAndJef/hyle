@@ -2,28 +2,82 @@
 
 use std::format;
 
+use super::super::{Program, Programs, Sizes, Storage};
 use super::*;
 
-fn stop(program: u64) -> Request {
-    Request::Stop { program }
-}
-
 #[test]
-fn there_are_128_programs_in_all_states() {
-    let mut world = World::new();
-    let ended = world.spawn(1, &[]);
+fn there_are_at_most_4096_programs_in_all_states() {
+    // The limit of `init` would be enough for more, and most of these need no RAM any more.
+    let mut world = World::on(computer(1000, 5000 * 80));
+    world.is_checked = false;
+    let ended = world.spawn_with(1, 80);
     world.ok(1, stop(ended));
-    let new = world.child(1);
-    for _ in 0..125 {
-        world.spawn(1, &[]);
+    let new = world.child_with(1, 80);
+    for _ in 0..4093 {
+        let child = world.child_with(1, 80);
+        world.ok(1, stop(child));
     }
+    world.is_checked = true;
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
     // A result counts until somebody has asked for it.
     world.ok(1, stop(new));
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
     world.ok(1, wait(ended));
-    assert_eq!(world.child(1), 129);
+    assert_eq!(world.child_with(1, 80), 4097);
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
+}
+
+#[test]
+fn places_can_run_out_before_everything_else() {
+    // RAM and limits for 40 programs, but places for 8. So `LimitReached` can only mean that
+    // there is no place, and both others would come only after that.
+    let narrow = Computer {
+        places: 8,
+        ..COMPUTER
+    };
+    let mut world = World::on(narrow);
+    let full = |world: &mut World| {
+        // Nobody can create anything, whoever asks and however small it is.
+        let (used, _) = world.usage(1);
+        assert!(COMPUTER.given - used > 1000 && world.seen().free > 1000);
+        let error = world.refused(1, create(80, 0));
+        assert_eq!(error, Error::LimitReached);
+    };
+    let creator = world.spawn_with(1, 1000);
+    let own = world.spawn_with(creator, 500);
+    let below = world.spawn_with(own, 100);
+    let ended = world.spawn(1, &[]);
+    world.exit(ended, 0);
+    let news = [(); 3].map(|()| world.child(1));
+    full(&mut world);
+    assert_eq!(world.refused(creator, create(80, 0)), Error::LimitReached);
+    // What the caller may not do counts first.
+    assert_eq!(world.refused(creator, create(80, 11)), Error::NotAllowed);
+
+    // A result takes a place until somebody has asked for it.
+    world.ok(1, stop(news[0]));
+    full(&mut world);
+    world.ok(1, wait(ended));
+    world.child(1);
+    full(&mut world);
+    world.ok(1, wait(news[0]));
+    world.child(1);
+    full(&mut world);
+
+    // A program further down has its place until it is cleaned up, and no result. The first
+    // one of the family keeps its own.
+    world.is_patient = false;
+    world.ok(creator, stop(own));
+    while world.seen().memory.contains(&below) {
+        full(&mut world);
+        world.step();
+    }
+    world.settle();
+    world.child(1);
+    full(&mut world);
+    world.ok(creator, wait(own));
+    world.child_with(creator, 80);
+    full(&mut world);
 }
 
 #[test]
@@ -31,7 +85,7 @@ fn numbers_end_at_48_bits() {
     let mut world = World::new();
     // The highest number belongs to the root program's own Thread.
     assert_eq!(super::super::CLEANER.get(), ProgramNumber::MAX);
-    world.programs.next_number = ProgramNumber::MAX - 1;
+    world.subject.set_next_number(ProgramNumber::MAX - 1);
     assert_eq!(world.child(1), ProgramNumber::MAX - 1);
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
 }
@@ -112,28 +166,26 @@ fn a_program_watches_128_with_those_that_have_ended() {
     let ended: Vec<u64> = (0..127)
         .map(|_| {
             let child = world.spawn(1, &[]);
-            world.ok(1, Request::Watch { program: child });
+            world.ok(1, watch(child));
             world.ok(1, stop(child));
             world.ok(1, wait(child));
             child
         })
         .collect();
     let [last, one_more] = [world.spawn(1, &[]), world.spawn(1, &[])];
-    world.ok(1, Request::Watch { program: last });
-    let watch = Request::Watch { program: one_more };
-    assert_eq!(world.refused(1, watch), Error::LimitReached);
+    world.ok(1, watch(last));
+    assert_eq!(world.refused(1, watch(one_more)), Error::LimitReached);
     // Asking twice changes nothing, also here.
-    world.ok(1, Request::Watch { program: last });
+    world.ok(1, watch(last));
     // A program that does not run counts before the limit.
-    let missing = Request::Watch { program: ended[0] };
-    assert_eq!(world.refused(1, missing), Error::NotFound);
+    assert_eq!(world.refused(1, watch(ended[0])), Error::NotFound);
     world.ok(1, stop(last));
-    assert_eq!(world.refused(1, watch), Error::LimitReached);
+    assert_eq!(world.refused(1, watch(one_more)), Error::LimitReached);
 
     let program = Some(number(ended[0]));
     let next = world.ok(1, Request::NextGone);
     assert_eq!(next, Answer::NextGone { program });
-    world.ok(1, watch);
+    world.ok(1, watch(one_more));
     let mut rest = ended[1..].to_vec();
     rest.push(last);
     assert_eq!(world.news(1), rest);

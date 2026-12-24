@@ -5,6 +5,9 @@
 //! step, or kept until there is work. The Endpoint serves messages in the order in which they
 //! came, so all requests that wait already get their turn between two steps.
 //!
+//! Programs with the same priority that compute send no messages. They get their turn because
+//! the cleaner gives up its own after a few steps.
+//!
 //! It uses no memory but its own stack, and nothing that the first Thread changes.
 
 use abi::{BootInfo, SlotName, object, rights};
@@ -16,6 +19,13 @@ use runtime::kernel::{self, Message};
 use crate::supply::Supply;
 use crate::window::Once;
 use root::slots::{CLEANER, CLEANER_CALL, CLEANER_FAULT, ENDPOINT};
+
+/// After how many steps it lets others of its priority run.
+///
+/// The time of a step counts for the root program. So without this, the cleaner's own turn
+/// would last for thousands of steps. A step frees up to 256 Pages, which takes less than a
+/// millisecond, so this is about as long as the turn of any other program.
+const STEPS: u32 = 16;
 
 /// How large its stack is. It is enough to print a message about a mistake.
 const STACK_SIZE: usize = 16 * 1024;
@@ -30,8 +40,11 @@ static STACK: Once<Stack> = Once::new(Stack([0; STACK_SIZE]));
 /// Asks for the next step, again and again.
 extern "C" fn clean(_: u64) -> ! {
     loop {
-        let answer = kernel::call_endpoint(CLEANER_CALL, Message::default(), 0);
-        assert!(answer.is_ok(), "the cleaner is not heard: {answer:?}");
+        for _ in 0..STEPS {
+            let answer = kernel::call_endpoint(CLEANER_CALL, Message::default(), 0);
+            assert!(answer.is_ok(), "the cleaner is not heard: {answer:?}");
+        }
+        kernel::yield_now();
     }
 }
 

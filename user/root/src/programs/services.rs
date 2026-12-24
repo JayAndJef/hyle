@@ -165,11 +165,20 @@ impl Programs<'_> {
         let (number, servers) = (own.number, &own.servers);
         let older = servers.iter().position(|entry| entry.server == Some(place));
         let free = servers.iter().position(|entry| entry.server.is_none());
-        let index = older.or(free).ok_or(Error::LimitReached)?;
+        // An ending server whose services are gone does not count any more, although the
+        // cleaning may not have come to this entry yet. Its capability is gone already.
+        let gone = || {
+            servers.iter().position(|entry| {
+                let server = entry.server.and_then(|server| self.table.get(server));
+                server.is_some_and(|server| !server.has_endpoint)
+            })
+        };
+        let index = older.or(free).or_else(gone).ok_or(Error::LimitReached)?;
         let connection = Connection { client, index };
         if older.is_some() {
             machine.disconnect(connection);
         } else {
+            self.table.remove_connection(connection);
             let added = self.table.add_connection(connection, place);
             added.ok_or(Error::Gone)?;
         }

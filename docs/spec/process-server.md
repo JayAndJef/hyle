@@ -64,7 +64,7 @@ The root program starts one program by itself: the ELF file with the name `init`
 - Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never use that much itself. But the limits that it gives to others count at once, so its requests can fail with `LimitReached` while RAM is free.
 - `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
 - If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
-- If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more. No other program runs again or gets an answer, and nothing is cleaned up.
+- If `init` ends, all other programs end too. None of them runs again. Then the root program writes to the serial port how `init` has ended, and does nothing more.
 
 ### How a program ends
 
@@ -87,7 +87,7 @@ In all three cases, the whole family ends, in two rounds. From the start on, the
 
 When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
 
-**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, with the PageTables and slots that belonged to them, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
+**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, in which the PageTables are counted, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
 
 **The cleaning needs processor time,** at the priority of the creator of the family. If several creators wait, all of it is done at the highest of their priorities. Programs with a lower one get their answers meanwhile, but do not run until everything is clean. So the end of a large family still holds them up.
 
@@ -154,7 +154,7 @@ Errors, in order:
 3. The computer has no AVX-512: `NotFound`.
 4. There is no room for another program: `LimitReached`.
 5. The caller has less left of its own limit: `LimitReached`.
-6. There is not enough free RAM for an empty program: `OutOfMemory`. The root program hands out RAM in pieces of 4 Pages, so this can happen although up to 83 Pages are free.
+6. There is not enough free RAM for an empty program: `OutOfMemory`. The root program hands out RAM in pieces of 4 Pages, and some parts of a program need 2 or 4 Pages next to each other. 21 pieces that are free as a whole are always enough. With fewer, this can happen although 80 or more Pages are free.
 
 The limit is no promise that so much RAM is free. The root program itself has the priority 63.
 

@@ -53,7 +53,9 @@ There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-
 
 **The priority of the cleaner** is that of the creator who waits for the memory, and the highest one if there are several. With 63, no program could run until everything was clean. With 0, a busy program could keep the cleaner from ever running. For clients that wait for a service, it is that of the server. Watchers and clients of a program that ends do not count. `work_priority` returns it, and the root program sets it after each message. **This has a price:** the lists are not sorted by priority. So if a creator with a high priority waits, all the work that is left is done at that priority, also what others have caused. The badge of the cleaner is the highest number that a program can have, which no program ever gets.
 
-If `init` ends, the root program does not clean up. It says how `init` has ended, and stops.
+A program of the same priority that computes, and sends no messages, gets its turn because the cleaner calls `yield` after every 16 steps. The time of the steps themselves counts for the root program.
+
+**If `init` ends,** `end_all` takes all steps at once. Only then does the root program say how `init` has ended, and stop. If it stopped before that, all others would go on, because they do not need the root program to run.
 
 ## Between the two modules
 
@@ -89,7 +91,7 @@ impl Memory {
 
 `create` chooses the frames for the Thread and the objects, but `programs` makes them. Before `end`, it destroys them with `Machine::clear` on both frames. `end` then only marks the frames as free. The kept table goes last, because the capabilities for everything else lie in it.
 
-`programs` uses these functions through the trait `MemoryServer`, which also has a version on paper for its tests.
+`programs` uses these functions through the trait `MemoryServer`. The tests use the real memory server too.
 
 `Others` is a trait with one question, which only `programs` can answer: under which place does the program with this number run, if the caller may share something with it?
 
@@ -214,7 +216,7 @@ The Endpoint is made with the program, also if it never offers a service. So `of
 5. End its shares and those it has borrowed, and free all other blocks, 256 Pages in each step.
 6. Signal those that have watched it, 64 in each step. Then its creator gets the result and the rest of the limit, or a `wait` of the creator is answered. If the creator is ending too, nobody gets the result.
 
-If `init` ends, `is_over` says at once that the loop can stop, and `init_ending` what the root program has to print. The library could go on with `step` until every program is gone, and the tests do that. The root program does not.
+If `init` ends, `is_over` is true at once, and `init_ending` says what the root program has to print. The root program calls `end_all` after each message, which then ends all others.
 
 ## What `programs` knows
 
@@ -255,7 +257,7 @@ The root program uses [the loop of the runtime](runtime.md#many-replies) for man
 
 - **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it.
 - **At the end of each sequence,** all programs end, and every chunk must be free again.
-- **The process server** has a model and random sequences of its own. Most run with a memory server on paper. In others the real one does the work on `Fake`, with 1 to 4 MiB of RAM. There, the model takes over what it says about RAM, and checks everything else.
+- **The process server** has a model and random sequences of its own. The real memory server does the work on `Fake`. The model takes over what it says about RAM, and checks everything else.
 - **Families** of random shape end in random order, while requests come between the steps. After each step, all links must fit together. At the end, nothing may be left.
 - **The specification,** sentence by sentence, in single tests. One tries every order in which the owner and the borrower of a Page use it, give it back, and end.
 - **In QEMU,** `init` is a test program.
