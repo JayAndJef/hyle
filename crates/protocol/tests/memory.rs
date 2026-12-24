@@ -175,7 +175,8 @@ fn is_answer(request: &Message, words: [u64; 4]) -> bool {
             3,
             is_place(request.words[1], second) && [1, 3].contains(&third),
         ),
-        _ => (2, first >= 80 && first <= second),
+        // What is given away, and the program itself.
+        _ => (3, third <= first && first - third >= 80 && first <= second),
     };
     right && words[used..].iter().all(|word| *word == 0)
 }
@@ -303,7 +304,7 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(memory::ARCHIVE_START, 0x7800_0000_0000);
     // The parts that the page lists.
     assert_eq!(memory::PROGRAM_PAGES, 64 + 6 + 4 + 2 + 1 + 1 + 2);
-    assert_eq!(memory::SHARED_PAGES_PER_PAGE, 63);
+    assert_eq!(memory::SHARED_PAGES_PER_TABLE, 127);
     assert_eq!(memory::MAX_PAGES, 256);
     assert_eq!((memory::MAX_RANGES, memory::MAX_SHARES), (128, 128));
     assert_eq!(memory::MAX_BORROWED, 32);
@@ -493,9 +494,10 @@ fn every_answer_of_the_page_has_its_numbers() {
         access: SharedAccess::ReadWrite,
         program: 12,
     };
-    let usage = |used, limit| Answer::Usage {
+    let usage = |used, limit, given| Answer::Usage {
         used,
         limit: Limit::new(limit).unwrap(),
+        given,
     };
     for (request, answer, words) in [
         (
@@ -555,10 +557,11 @@ fn every_answer_of_the_page_has_its_numbers() {
             shared(range(last_256, 256), SharedAccess::ReadWrite),
             [last_256, 256, 3, 0],
         ),
-        (Request::Usage, usage(80, 80), [80, 80, 0, 0]),
+        (Request::Usage, usage(80, 80, 0), [80, 80, 0, 0]),
+        (Request::Usage, usage(1000, 1000, 920), [1000, 1000, 920, 0]),
         (
             Request::Usage,
-            usage(u64::MAX, u64::MAX),
+            usage(u64::MAX, u64::MAX, 0),
             [u64::MAX, u64::MAX, 0, 0],
         ),
     ] {

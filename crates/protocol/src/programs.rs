@@ -5,15 +5,15 @@
 
 mod arguments;
 mod ending;
-mod text;
 
 use core::num::{NonZeroU16, NonZeroU64};
 
 use abi::SlotName;
 
-pub use arguments::{FillRange, ObjectKind, Permission, Priority, SourceAddress, StartAddress};
+pub use arguments::{
+    FillRange, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
+};
 pub use ending::{Crash, Ending};
-pub use text::Text;
 
 use crate::badge::ProgramNumber;
 use crate::common::{DESCRIBE, Description};
@@ -70,14 +70,21 @@ pub const WATCH: u16 = 28;
 /// The number of [`Request::NextGone`].
 pub const NEXT_GONE: u16 = 29;
 
-/// The number of [`Request::Print`].
-pub const PRINT: u16 = 30;
+/// The number of [`Request::GivePorts`]. There is no operation 30.
+pub const GIVE_PORTS: u16 = 31;
+
+/// The number of [`Request::Unwatch`].
+pub const UNWATCH: u16 = 32;
 
 /// The slot in which every program finds the Endpoint of the root program when it starts.
 /// Both of its protocols use it.
 pub const ROOT_SLOT: SlotName = SlotName::own(1);
 
-/// The last slot of every program. Those after [`ROOT_SLOT`] are empty when it starts.
+/// The slot in which a program finds the ports from [`Request::GivePorts`]. Without them, it
+/// is empty, and is used for nothing else.
+pub const PORTS_SLOT: SlotName = SlotName::own(2);
+
+/// The last slot of every program. Those after [`PORTS_SLOT`] are empty when it starts.
 pub const LAST_SLOT: SlotName = SlotName::own(255);
 
 /// The priority of the root program, which is above those of all others.
@@ -86,14 +93,10 @@ pub const ROOT_PRIORITY: u64 = 63;
 /// The name of the file in the archive that becomes the first program.
 pub const INIT_NAME: &str = "init";
 
-/// Whoever may connect to this name can use [`Request::Create`]. It is no real service.
-pub const PROGRAMS_NAME: &str = "programs";
-
-/// Whoever may connect to this name can use [`Request::Print`]. It is no real service.
-pub const PRINT_NAME: &str = "print";
-
-/// The most programs that there can be at once: new, running and ended ones, with `init`.
-pub const MAX_PROGRAMS: u64 = 128;
+/// The most programs that there can be at once, in all states and with `init`. With less than
+/// 1.25 GiB of RAM there are fewer: one for every
+/// [`PROGRAM_PAGES`](crate::memory::PROGRAM_PAGES).
+pub const MAX_PROGRAMS: u64 = 4096;
 
 /// The most Pages that one [`Request::Fill`] can copy.
 pub const MAX_FILL_PAGES: u64 = 64;
@@ -167,9 +170,6 @@ pub enum Request {
         access: Access,
     },
     /// Lets a new program use or offer a service.
-    ///
-    /// Decoding does not look for [`PROGRAMS_NAME`] and [`PRINT_NAME`], which nobody can
-    /// offer. The server has to answer `NotAllowed`, after it has checked the program.
     Allow {
         /// The number of the new program. The message has only 48 bits for it, and `None`
         /// if they are 0, which is the number of no program.
@@ -193,12 +193,12 @@ pub enum Request {
         /// What the creator of the caller gets to know. 0 means success.
         code: u64,
     },
-    /// Ends a program that the caller has created.
+    /// Ends a program that the caller has created, with its family.
     Stop {
         /// The number of the program.
         program: u64,
     },
-    /// Returns how a program of the caller has ended. Waits until it has.
+    /// Returns how a program of the caller has ended. Waits until its whole family is gone.
     Wait {
         /// The number of the program. `None` is for whichever ends first.
         program: Option<NonZeroU64>,
@@ -236,10 +236,17 @@ pub enum Request {
     },
     /// Asks for a program that has ended and that the caller has watched.
     NextGone,
-    /// Writes text to the serial port.
-    Print {
-        /// The text.
-        text: Text,
+    /// Hands I/O ports to a new program.
+    GivePorts {
+        /// The number of the new program.
+        program: u64,
+        /// The ports.
+        ports: PortRange,
+    },
+    /// Asks not to hear any more when a program ends.
+    Unwatch {
+        /// The number of the program.
+        program: u64,
     },
 }
 
@@ -333,7 +340,10 @@ impl TypedRequest for Request {
             }
             Self::Watch { program } => (WATCH, [*program, 0, 0, 0]),
             Self::NextGone => (NEXT_GONE, [0; 4]),
-            Self::Print { text } => (PRINT, text.words()),
+            Self::GivePorts { program, ports } => {
+                (GIVE_PORTS, [*program, ports.first(), ports.count(), 0])
+            }
+            Self::Unwatch { program } => (UNWATCH, [*program, 0, 0, 0]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -421,10 +431,18 @@ impl TypedRequest for Request {
                 let [] = message.arguments()?;
                 Ok(Self::NextGone)
             }
-            PRINT => {
-                let text = Text::from_words(message.arguments()?)
-                    .ok_or(Error::InvalidArgument(Argument::Word1))?;
-                Ok(Self::Print { text })
+            GIVE_PORTS => {
+                let [program, first, count] = message.arguments()?;
+                if first > PortRange::LAST {
+                    return Err(Error::InvalidArgument(Argument::Word2));
+                }
+                let ports =
+                    PortRange::new(first, count).ok_or(Error::InvalidArgument(Argument::Word3))?;
+                Ok(Self::GivePorts { program, ports })
+            }
+            UNWATCH => {
+                let [program] = message.arguments()?;
+                Ok(Self::Unwatch { program })
             }
             _ => Err(Error::UnknownOperation),
         }
@@ -471,7 +489,7 @@ pub enum Answer {
     Allow,
     /// The program runs.
     Begin,
-    /// The program has ended.
+    /// The program and its family are ending, or have ended already.
     Stop,
     /// A program has ended. Its number names nothing any more.
     Wait {
@@ -514,8 +532,10 @@ pub enum Answer {
         /// Its number, or `None` if there is no other.
         program: Option<ProgramNumber>,
     },
-    /// The text is written.
-    Print,
+    /// The new program has the ports.
+    GivePorts,
+    /// The caller does not watch the program any more.
+    Unwatch,
 }
 
 /// Reads the number of a program that can end while others go on. That is never `init`.
@@ -564,7 +584,8 @@ impl TypedAnswer for Answer {
             | Self::Stop
             | Self::Listen
             | Self::Watch
-            | Self::Print => Message::success([0; 4]),
+            | Self::GivePorts
+            | Self::Unwatch => Message::success([0; 4]),
         }
     }
 
@@ -630,7 +651,8 @@ impl TypedAnswer for Answer {
                 };
                 Ok(Self::NextGone { program })
             }
-            Request::Print { .. } => done(Self::Print),
+            Request::GivePorts { .. } => done(Self::GivePorts),
+            Request::Unwatch { .. } => done(Self::Unwatch),
         }
     }
 }

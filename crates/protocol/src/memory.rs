@@ -64,9 +64,9 @@ pub const PROGRAM_PAGES: u64 = 80;
 /// How many Pages count towards the limit for each PageTable.
 pub const TABLE_PAGES: u64 = 2;
 
-/// For how many Pages of a range that another program shares one Page counts towards the
-/// limit. A part of this number counts like all of it.
-pub const SHARED_PAGES_PER_PAGE: u64 = 63;
+/// For how many Pages of a range that another program shares [`TABLE_PAGES`] count towards
+/// the limit. A part of this number counts like all of it.
+pub const SHARED_PAGES_PER_TABLE: u64 = 127;
 
 /// The most Pages that one request can name.
 pub const MAX_PAGES: u64 = 256;
@@ -313,6 +313,8 @@ pub enum Answer {
         used: u64,
         /// How many may count.
         limit: Limit,
+        /// How many of those in `used` count for programs that it has created.
+        given: u64,
     },
 }
 
@@ -344,7 +346,7 @@ impl TypedAnswer for Answer {
                 let (address, pages) = (range.address().get(), range.pages().get());
                 Message::success([address, pages, access.bits(), 0])
             }
-            Self::Usage { used, limit } => Message::success([*used, limit.get(), 0, 0]),
+            Self::Usage { used, limit, given } => Message::success([*used, limit.get(), *given, 0]),
         }
     }
 
@@ -384,10 +386,12 @@ impl TypedAnswer for Answer {
                 Ok(Self::MapShared { range, access })
             }
             Request::Usage => {
-                let [used, limit] = message.results()?;
+                let [used, limit, given] = message.results()?;
                 let limit = Limit::new(limit).ok_or(Failure::Malformed)?;
-                if (PROGRAM_PAGES..=limit.get()).contains(&used) {
-                    Ok(Self::Usage { used, limit })
+                // The program itself always counts too.
+                let own = used.checked_sub(given).ok_or(Failure::Malformed)?;
+                if own >= PROGRAM_PAGES && used <= limit.get() {
+                    Ok(Self::Usage { used, limit, given })
                 } else {
                     Err(Failure::Malformed)
                 }

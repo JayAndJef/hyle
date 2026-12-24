@@ -1,8 +1,8 @@
-//! Tests of text for `print`, against `docs/spec/process-server.md`.
+//! Tests of text for `write`, against `docs/spec/log-server.md`.
 
 use proptest::prelude::*;
 use proptest::test_runner::Config;
-use protocol::programs::Text;
+use protocol::log::Text;
 
 /// Puts bytes into words by hand, the first one lowest.
 fn words(bytes: [u8; 32]) -> [u64; 4] {
@@ -20,15 +20,17 @@ fn filled(text: &[u8]) -> [u8; 32] {
     bytes
 }
 
-/// Whether the page allows a character.
-fn is_allowed(byte: u8) -> bool {
-    byte == 10 || (0x20..=0x7e).contains(&byte)
+/// Whether the page allows a character at any place.
+fn is_visible(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
 }
 
 /// What the page says about 32 bytes.
 fn is_text(bytes: [u8; 32]) -> bool {
     (1..=32).any(|length| {
-        bytes[..length].iter().copied().all(is_allowed)
+        let last = bytes[length - 1];
+        bytes[..length - 1].iter().copied().all(is_visible)
+            && (last == 10 || is_visible(last))
             && bytes[length..].iter().all(|byte| *byte == 0)
     })
 }
@@ -68,13 +70,14 @@ fn text_of_every_length() {
 #[test]
 fn text_with_a_forbidden_character_is_refused() {
     for character in (0..=0x2ff).filter_map(char::from_u32) {
-        let valid = character == '\n' || (' '..='~').contains(&character);
-        for text in [
-            format!("{character}"),
-            format!("{character}b"),
-            format!("a{character}"),
-            format!("a{character}b"),
+        let visible = (' '..='~').contains(&character);
+        for (text, is_last) in [
+            (format!("{character}"), true),
+            (format!("{character}b"), false),
+            (format!("a{character}"), true),
+            (format!("a{character}b"), false),
         ] {
+            let valid = visible || is_last && character == '\n';
             assert_eq!(Text::new(&text).is_some(), valid, "{text:?}");
         }
     }
@@ -99,7 +102,7 @@ proptest! {
     }
 
     #[test]
-    fn random_text_is_checked_like_the_page(text in "[ -~\n]{0,40}") {
+    fn random_text_is_checked_like_the_page(text in "[ -~]{0,40}\n?") {
         let printed = Text::new(&text);
         prop_assert_eq!(printed.is_some(), (1..=32).contains(&text.len()));
         if let Some(printed) = printed {

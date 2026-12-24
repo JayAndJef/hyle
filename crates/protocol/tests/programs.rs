@@ -9,8 +9,8 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 use protocol::memory::{Access, Address, Limit, Pages, Range};
 use protocol::programs::{
-    self, Answer, Crash, Ending, FillRange, ObjectKind, Permission, Priority, Request,
-    SourceAddress, StartAddress, Text, VERSION,
+    self, Answer, Crash, Ending, FillRange, ObjectKind, Permission, PortRange, Priority, Request,
+    SourceAddress, StartAddress, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -29,9 +29,10 @@ const CONNECT_LATER: u64 = 0x2_001a;
 const LISTEN: u64 = 0x2_001b;
 const WATCH: u64 = 0x2_001c;
 const NEXT_GONE: u64 = 0x2_001d;
-const PRINT: u64 = 0x2_001e;
+const GIVE_PORTS: u64 = 0x2_001f;
+const UNWATCH: u64 = 0x2_0020;
 
-const LABELS: [u64; 16] = [
+const LABELS: [u64; 17] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -47,7 +48,8 @@ const LABELS: [u64; 16] = [
     LISTEN,
     WATCH,
     NEXT_GONE,
-    PRINT,
+    GIVE_PORTS,
+    UNWATCH,
 ];
 
 /// The part that is free for `map`.
@@ -94,7 +96,7 @@ fn wrong(number: u64) -> Error {
 
 /// Values for a word: both sides of every limit, parts of names and text, and Pages
 /// together with access.
-const WORDS: [u64; 28] = [
+const WORDS: [u64; 30] = [
     0,
     1,
     2,
@@ -107,6 +109,9 @@ const WORDS: [u64; 28] = [
     80,
     START,
     0x2000_0000_0800,
+    // The last port, and the number of all ports.
+    0xffff,
+    0x1_0000,
     // Room for 65, 64 and 1 Pages.
     END - 0x4_1000,
     END - 0x4_0000,
@@ -147,10 +152,6 @@ fn is_name(words: &[u64]) -> bool {
     are_characters(words, |byte| (0x21..=0x7e).contains(&byte))
 }
 
-fn is_text(words: &[u64]) -> bool {
-    are_characters(words, |byte| byte == 10 || (0x20..=0x7e).contains(&byte))
-}
-
 /// Returns the number of the first condition that does not hold.
 fn first_wrong(conditions: &[(u64, bool)]) -> Option<u64> {
     conditions
@@ -164,9 +165,9 @@ fn expected_error(message: &Message) -> Option<Error> {
     let words = message.words;
     let used = match message.label {
         DESCRIBE | LISTEN | NEXT_GONE => 0,
-        EXIT | STOP | WAIT | MAKE | WATCH => 1,
-        CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER => 3,
-        FILL | ALLOW | PRINT => 4,
+        EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
+        CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS => 3,
+        FILL | ALLOW => 4,
         _ => return Some(Error::UnknownOperation),
     };
     if words[used..].iter().any(|word| *word != 0) {
@@ -194,7 +195,10 @@ fn expected_error(message: &Message) -> Option<Error> {
         MAKE => first_wrong(&[(1, first == 2 || first == 3)]),
         OFFER | CONNECT | CONNECT_LATER => first_wrong(&[(1, is_name(&words[..3]))]),
         LISTEN => first_wrong(&[(5, message.capability.is_some())]),
-        PRINT => first_wrong(&[(1, is_text(&words))]),
+        GIVE_PORTS => first_wrong(&[
+            (2, second <= 0xffff),
+            (3, third > 0 && third <= 0x1_0000 - second.min(0xffff)),
+        ]),
         _ => None,
     };
     argument.map(wrong)
@@ -306,9 +310,10 @@ fn wait(program: u64) -> Request {
     }
 }
 
-fn print(text: &str) -> Request {
-    Request::Print {
-        text: Text::new(text).unwrap(),
+fn give_ports(program: u64, first: u64, count: u64) -> Request {
+    Request::GivePorts {
+        program,
+        ports: PortRange::new(first, count).unwrap(),
     }
 }
 
@@ -411,12 +416,14 @@ fn requests() -> Vec<(Request, Message)> {
         ),
         // Step 11.
         (Request::NextGone, NEXT_GONE, [0; 4]),
-        (print("\n"), PRINT, [10, 0, 0, 0]),
-        (print(" ~"), PRINT, [0x7e20, 0, 0, 0]),
+        (give_ports(4, 0x3f8, 8), GIVE_PORTS, [4, 0x3f8, 8, 0]),
+        (give_ports(0, 0, 0x1_0000), GIVE_PORTS, [0, 0, 0x1_0000, 0]),
+        (give_ports(2, 0xffff, 1), GIVE_PORTS, [2, 0xffff, 1, 0]),
+        (Request::Unwatch { program: 2 }, UNWATCH, [2, 0, 0, 0]),
         (
-            print("abcdefghijklmnopqrstuvwxabcdefgh"),
-            PRINT,
-            [first, second, third, first],
+            Request::Unwatch { program: u64::MAX },
+            UNWATCH,
+            [u64::MAX, 0, 0, 0],
         ),
     ]
     .into_iter()
@@ -466,28 +473,24 @@ fn the_constants_are_those_of_the_page() {
         programs::LISTEN,
         programs::WATCH,
         programs::NEXT_GONE,
-        programs::PRINT,
+        programs::GIVE_PORTS,
+        programs::UNWATCH,
     ];
-    assert!(operations.into_iter().eq(16..=30));
+    // There is no operation 30.
+    assert!(operations.into_iter().eq((16..=29).chain(31..=32)));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
+    assert_eq!(programs::PORTS_SLOT.raw(), 2);
     assert_eq!(programs::LAST_SLOT.raw(), 255);
     assert_eq!(programs::ROOT_PRIORITY, 63);
     assert_eq!((Priority::MAX, Priority::INIT.get()), (62, 62));
-    assert_eq!(programs::MAX_PROGRAMS, 128);
+    assert_eq!(programs::MAX_PROGRAMS, 4096);
     assert_eq!(programs::MAX_FILL_PAGES, 64);
     assert_eq!(programs::MAX_NAMES, 16);
     assert_eq!(programs::MAX_SERVICES, 4);
     assert_eq!(programs::MAX_OBJECTS, 32);
     assert_eq!(programs::MAX_CONNECTIONS, 32);
     assert_eq!(programs::MAX_WATCHED, 128);
-    let names = [
-        (programs::INIT_NAME, "init"),
-        (programs::PROGRAMS_NAME, "programs"),
-        (programs::PRINT_NAME, "print"),
-    ];
-    for (constant, text) in names {
-        assert_eq!(name(constant).as_str(), text);
-    }
+    assert_eq!(programs::INIT_NAME, "init");
 }
 
 /// For each word of each request, every kind of wrong value and its number.
@@ -528,7 +531,6 @@ fn every_wrong_value_gives_its_number() {
     let permissions = [0, 2, HIGHEST, (4 << 48) + 2, (0x8001 << 48) + 2, u64::MAX];
     // No characters, a space, a character after a zero, and one that is not ASCII.
     let names = [0, 0x2061, 0x6100_6161, 0x6100, 0x7f61, 0x8061, u64::MAX];
-    let texts = [0, 0x6100_6161, 0x6100, 0x0961, 0x0d61, 0x7f61, 0x8061];
     let valid_fill = [2, START, 0, READ_WRITE + 1];
     let valid_allow = [(1 << 48) + 2, ECHO, 0, 0];
     let valid_begin = [2, START, 7, 0];
@@ -564,10 +566,10 @@ fn every_wrong_value_gives_its_number() {
     }
     check_word(ALLOW, valid_allow, 2, &[0x61, u64::MAX], 2);
     check_word(ALLOW, valid_allow, 3, &[0x61, u64::MAX], 2);
-    check_word(PRINT, valid_name, 0, &texts, 1);
-    for position in 1..4 {
-        check_word(PRINT, valid_name, position, &[0x61, u64::MAX], 1);
-    }
+    let valid_ports = [4, 0x3f8, 8, 0];
+    let too_many = [0, 0x1_0000 - 0x3f8 + 1, 0x1_0000, u64::MAX];
+    check_word(GIVE_PORTS, valid_ports, 1, &[0x1_0000, u64::MAX], 2);
+    check_word(GIVE_PORTS, valid_ports, 2, &too_many, 3);
 
     for (label, valid, unused) in [
         (DESCRIBE, [0; 4], 0..4),
@@ -582,6 +584,8 @@ fn every_wrong_value_gives_its_number() {
         (CONNECT_LATER, valid_name, 3..4),
         (LISTEN, [0; 4], 0..4),
         (WATCH, [2, 0, 0, 0], 1..4),
+        (UNWATCH, [2, 0, 0, 0], 1..4),
+        (GIVE_PORTS, valid_ports, 3..4),
         (NEXT_GONE, [0; 4], 0..4),
     ] {
         for position in unused {
@@ -785,7 +789,12 @@ fn every_answer_of_the_page_has_its_numbers() {
             gone(HIGHEST),
             without([HIGHEST, 0, 0, 0]),
         ),
-        (print("a"), Answer::Print, without([0; 4])),
+        (give_ports(4, 0x3f8, 8), Answer::GivePorts, without([0; 4])),
+        (
+            Request::Unwatch { program: 2 },
+            Answer::Unwatch,
+            without([0; 4]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));

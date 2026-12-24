@@ -33,6 +33,52 @@ impl Priority {
     }
 }
 
+/// I/O ports in a row, at least one.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::PortRange;
+///
+/// // The first serial port.
+/// let ports = PortRange::new(0x3f8, 8).unwrap();
+/// assert_eq!((ports.first(), ports.count()), (0x3f8, 8));
+///
+/// assert_eq!(PortRange::new(0xffff, 2), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PortRange {
+    /// The first one.
+    first: u64,
+    /// How many there are.
+    count: u64,
+}
+
+impl PortRange {
+    /// The last port of a computer.
+    pub const LAST: u64 = 0xffff;
+
+    /// Returns `None` if `count` is 0, or if the range goes beyond [`PortRange::LAST`].
+    #[must_use]
+    pub const fn new(first: u64, count: u64) -> Option<Self> {
+        match first.checked_add(count) {
+            Some(end) if count > 0 && end <= Self::LAST + 1 => Some(Self { first, count }),
+            _ => None,
+        }
+    }
+
+    /// Returns the first port.
+    #[must_use]
+    pub const fn first(self) -> u64 {
+        self.first
+    }
+
+    /// Returns how many ports there are.
+    #[must_use]
+    pub const fn count(self) -> u64 {
+        self.count
+    }
+}
+
 /// A [`Range`] of at most [`MAX_FILL_PAGES`] Pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FillRange(Range);

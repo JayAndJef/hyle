@@ -71,10 +71,12 @@ mod badge;
 pub mod common;
 mod error;
 pub mod example;
+pub mod log;
 pub mod memory;
 mod message;
 mod name;
 pub mod programs;
+mod text;
 
 pub use badge::{Badge, ProgramNumber, ThreadNumber};
 pub use error::{Argument, Error, ErrorNumber, Failure};

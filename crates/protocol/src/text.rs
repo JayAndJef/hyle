@@ -1,15 +1,15 @@
-//! Text for the serial port.
+//! Text for the log server.
 
 use core::fmt;
 
 use crate::name::split;
 
-/// 1 to 32 characters for [`Request::Print`](super::Request::Print): those from space to
-/// `~`, and the end of a line. They take four words.
+/// 1 to 32 characters for [`Request::Write`](crate::log::Request::Write): those from space
+/// to `~`. The last one can also be the end of a line. They take four words.
 ///
 /// # Examples
 /// ```
-/// use protocol::programs::Text;
+/// use protocol::log::Text;
 ///
 /// let text = Text::new("two words\n").unwrap();
 /// assert_eq!(text.words(), [0x6472_6f77_206f_7774, 0x0a73, 0, 0]);
@@ -17,6 +17,7 @@ use crate::name::split;
 /// assert_eq!(text.as_str(), "two words\n");
 ///
 /// assert_eq!(Text::new("a tab\t"), None);
+/// assert_eq!(Text::new("two\nlines"), None);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Text {
@@ -29,7 +30,7 @@ impl Text {
     pub const MAX_LENGTH: usize = 32;
 
     /// Returns `None` if `text` is empty, too long, or has a character that is not
-    /// allowed.
+    /// allowed at its place.
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
         let mut bytes = [[0; 8]; 4];
@@ -53,11 +54,10 @@ impl Text {
     /// Checks the characters and the zeros after them.
     fn from_bytes(bytes: [[u8; 8]; 4]) -> Option<Self> {
         let (characters, rest) = split(bytes.as_flattened());
-        let valid = !characters.is_empty()
-            && characters
-                .iter()
-                .all(|byte| matches!(byte, b' '..=b'~' | b'\n'))
-            && rest.iter().all(|byte| *byte == 0);
+        let valid = characters.split_last().is_some_and(|(last, others)| {
+            let is_visible = |byte: &u8| matches!(byte, b' '..=b'~');
+            (is_visible(last) || *last == b'\n') && others.iter().all(is_visible)
+        }) && rest.iter().all(|byte| *byte == 0);
         valid.then_some(Self { bytes })
     }
 
