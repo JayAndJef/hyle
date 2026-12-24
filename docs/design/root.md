@@ -22,6 +22,34 @@ The library has no `unsafe` and makes no system call. It decides, and `Machine` 
 
 `memory` never calls `programs`. A page fault that ends a program is only returned as a result.
 
+## Many programs
+
+There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-server.md#the-life-of-a-program). So their number is known only at the start.
+
+- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes about 12 KiB, which is 4 % of the RAM.
+- **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, objects and connections. The own table of the root program needs one slot for each place.
+- **Rooms for borrowed Pages** are CapTables of 8 KiB with 127 places. Each needs a slot in the own table, which follows from the number of its block. The kernel's table has about one slot for each Page of RAM, so there is room for one for every 2 Pages. The root program checks that at the start.
+- **No request looks at everything known about all programs.** The numbers of all programs lie in one short list, which can be searched. Whoever has created, watched or connected to a program is found through links between the programs, and not by looking at all of them.
+
+## Ending a family
+
+[The specification](../spec/process-server.md#how-a-program-ends) promises small steps. `Programs` has a list of the programs that still have to be stopped, and one of those that have to be cleaned up. The function `step` takes the next piece of work:
+
+| Step | Does at most |
+|---|---|
+| Stop | Destroys one Thread, and adds the children of the program to the first list |
+| Clean | One of these for one program: take back its capabilities, end its Endpoint, tell 64 watchers, or free 256 Pages |
+
+All programs of a family are stopped before the first one is cleaned up. The order in the first list is from the top down. Nobody can be added behind the last one, because a program without a Thread creates nothing.
+
+`offer` uses `step` too, if more than 64 programs wait for the service.
+
+**Who calls `step`:** the root program waits for messages, so somebody has to wake it. It has a second Thread, the **cleaner**, which only sends one request again and again. The root program does one step for each, and answers. If there is nothing to do, it keeps the request until there is. The Endpoint serves messages in the order in which they came, so every other request that is waiting gets its turn between two steps.
+
+**The priority of the cleaner** is that of the creator who waits for the memory, and the highest one if there are several. With 63, no program could run until everything was clean. With 0, a busy program could keep the cleaner from ever running. The badge of the cleaner is the highest number that a program can have, which no program ever gets.
+
+If `init` ends, the root program does not clean up. It says how `init` has ended, and stops.
+
 ## Between the two modules
 
 `programs` gets every message first. It turns the badge into a place, and gives requests of protocol 1 and page faults to `memory`.
