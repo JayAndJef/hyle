@@ -15,7 +15,7 @@ use super::threads::started;
 use super::{make, object_in};
 use crate::common::kernel::offset;
 use crate::common::model::{Kind, SLOT, State};
-use crate::common::{Os, at, on_core, own};
+use crate::common::{Os, Request, at, on_core, own};
 
 /// A Thread in each state in which it waits, and one that is Ready:
 ///
@@ -281,6 +281,8 @@ fn bits_and_a_waiting_thread_break_rule_17() {
 fn a_field_that_the_state_does_not_use_breaks_rule_17() {
     on_core(|os| {
         let all = everybody_waits(os);
+        make(os, Kind::Notification, 1, 40);
+        let quiet = object_in(os, 40);
         let everybody = all.threads().into_iter().chain([all.ready]);
         for thread in everybody {
             let sender = [all.sends, all.calls, all.faulted].contains(&thread);
@@ -290,7 +292,7 @@ fn a_field_that_the_state_does_not_use_breaks_rule_17() {
             } else {
                 breaks(os, thread + offset::BADGE, 42, &[17]);
             }
-            for word in (offset::WORDS..offset::UNUSED).step_by(8) {
+            for word in (offset::WORDS..offset::NOTIFICATION).step_by(8) {
                 if thread == all.faulted {
                     is_fine(os, thread + word, 1);
                 } else {
@@ -302,7 +304,51 @@ fn a_field_that_the_state_does_not_use_breaks_rule_17() {
                 let reply = all.unused_reply + 1;
                 breaks(os, thread + offset::REPLY, reply, &[17, 18]);
             }
+            // Only a receiver can name one, and this one does not name it back.
+            let names = thread + offset::NOTIFICATION;
+            breaks(os, names, quiet + 1, &[17, 18]);
+            breaks(os, names, all.bell + 1, &[17, 18]);
         }
+    });
+}
+
+/// "The same goes for a Notification and its receiver: […] The Thread names the
+/// Notification, and waits to receive. The other way round, a Thread that names a
+/// Notification in this way is named by it."
+#[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
+fn a_notification_and_a_receiver_that_disagree_break_a_rule() {
+    on_core(|os| {
+        let [_, server, other] = scene(os);
+        make(os, Kind::Endpoint, 1, SPARE);
+        make(os, Kind::Notification, 1, 40);
+        let get = Request {
+            notification: BELL,
+            ..recv(ENDPOINT, REPLIES[0])
+        };
+        waits(os, server, get);
+        waits(os, other, recv(ENDPOINT, 0));
+        let [bell, quiet, endpoint] = objects(os, [BELL, 40, ENDPOINT]);
+        let ram = os.ram().unwrap();
+        assert_eq!(ram.read(bell + offset::FIRST), server + 1);
+        assert_eq!(ram.read(server + offset::NOTIFICATION), bell + 1);
+        // Nobody, somebody else, and no Thread at all.
+        for value in [0, other + 1, bell + 1, u64::MAX] {
+            breaks(os, bell + offset::FIRST, value, &[17, 18]);
+        }
+        for value in [0, quiet + 1, endpoint + 1, 5, u64::MAX] {
+            breaks(os, server + offset::NOTIFICATION, value, &[17, 18]);
+        }
+        breaks(os, other + offset::NOTIFICATION, bell + 1, &[18]);
+        breaks(os, quiet + offset::FIRST, server + 1, &[18]);
+        breaks(os, bell + offset::BITS, 1, &[17]);
+        for state in (0..=9).filter(|state| *state != 6) {
+            breaks(os, server + offset::STATE, state, &[16, 17, 18]);
+        }
+        // The other receiver can have one too, if both agree.
+        ram.write(quiet + offset::FIRST, other + 1);
+        ram.write(other + offset::NOTIFICATION, quiet + 1);
+        assert_eq!(os.check_all(), Ok(()));
     });
 }
 

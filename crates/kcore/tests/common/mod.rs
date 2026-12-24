@@ -294,7 +294,13 @@ impl Demand {
     fn registers(&self, format: &RegisterFormat) -> [u64; REGISTERS] {
         let mut registers = Request::new(self.number, 0).registers(format);
         // On x86-64 these are shared with parts of a message, which come first there.
-        for place in [format.label, format.capability, format.target, format.reply] {
+        for place in [
+            format.label,
+            format.capability,
+            format.target,
+            format.reply,
+            format.arrived,
+        ] {
             registers[place] = 0xbad0_0000_0000_0000 | self.number;
         }
         for (place, argument) in format.arguments.into_iter().zip(self.arguments) {
