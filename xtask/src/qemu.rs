@@ -1,5 +1,6 @@
 //! Builds a bootable disc image and runs it in QEMU.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -138,14 +139,14 @@ impl Image {
                 start: "ktest: passed",
                 end: String::new(),
                 registers,
-                lines: &[],
+                has_log_server: false,
             },
             Self::System => Expected {
                 code: None,
                 start: INIT_PASSED,
                 end: INIT_PASSED.to_owned(),
                 registers,
-                lines: &LINES,
+                has_log_server: true,
             },
         }
     }
@@ -198,21 +199,38 @@ const INIT_ENDED: &str = "root: init ended";
 /// The line that the root program prints if `init` has ended with 0.
 const INIT_PASSED: &str = "root: init ended with code 0";
 
-/// What programs must print in the whole system, through the log server and in this order. In
-/// front of each line is the number of its program. The programs cannot see the serial port,
-/// so only this shows whether lines mix, and whether the log server ends those that nobody
-/// ends.
-const LINES: [&str; 6] = [
-    // Printed between the two parts of the next line, by another program.
-    "lines: hello",
-    "lines: one, two",
+/// The number of `init` as a program.
+const INIT: u64 = 1;
+
+/// What programs other than `init` must print in the whole system, in this order, and nothing
+/// else. The log server puts the number of the program in front of each line. Lines with the
+/// same letter here come from one program, and all others from different ones.
+///
+/// The programs cannot see the serial port, so only this shows whether lines mix, and whether
+/// the log server ends those that nobody ends.
+const LINES: [(char, &str); 5] = [
+    // Printed between the two parts of the next line.
+    ('a', "lines: hello"),
+    ('b', "lines: one, two"),
     // Its program has ended without ending the line.
-    "lines: bye",
+    ('c', "lines: bye"),
     // The log server is started again between these two.
-    "restart: before",
-    "restart: after",
-    "init: all checks passed",
+    ('d', "restart: before"),
+    ('d', "restart: after"),
 ];
+
+/// What a line of `init` starts with that says what it has checked.
+const CHECKED: &str = "init: ok: ";
+
+/// What a line of `init` starts with that says what this computer cannot test.
+const NOT_TESTED: &str = "init: NOT TESTED: ";
+
+/// The start of the last line of `init`. The number of lines with [`CHECKED`] follows.
+const ALL_CHECKED: &str = "init: all checks passed: ";
+
+/// How often `init` starts the log server again. Each time, there is an empty line, because a
+/// new server first ends the line in which the old one may have ended.
+const RESTARTS: usize = 2;
 
 /// What programs print while there is no log server. It must never appear.
 const LOST: &str = "restart: lost";
@@ -229,8 +247,8 @@ struct Expected {
     end: String,
     /// The end of the line that starts with [`REPORT`], if it matters.
     registers: Option<&'static str>,
-    /// What programs must print through the log server, as in [`LINES`].
-    lines: &'static [&'static str],
+    /// Whether programs print through the log server, so that [`check_lines`] applies.
+    has_log_server: bool,
 }
 
 /// The program that tests the kernel, and its package.
@@ -360,7 +378,7 @@ pub fn boot_all() -> Result<String> {
             start,
             end,
             registers,
-            lines: &[],
+            has_log_server: false,
         };
         let iso = build_iso(Image::Ktest(program), Build::Debug)?;
         boot_once(&iso, pc(Image::Ktest(program), cpu), &expected)
@@ -530,8 +548,10 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let code = status.and_then(|status| status.code());
     let is_code_right = expected.code.is_none() || code == expected.code;
     if is_code_right && text.lines().any(is_expected) {
-        check_lines(&text, expected.lines)
-            .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
+        if expected.has_log_server {
+            check_lines(&text)
+                .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
+        }
         let mut reports = text.lines().filter_map(|line| line.strip_prefix(REPORT));
         return match expected.registers {
             Some(end) if !reports.any(|report| report.ends_with(end)) => Err(format!(
@@ -550,27 +570,102 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     ))
 }
 
-/// Checks that programs have printed these lines in this order. Others can come between them.
-fn check_lines(text: &str, expected: &[&str]) -> Result {
+/// Checks everything that the serial port has printed in the whole system.
+///
+/// From the first line of a program on, each line must be a whole one: of `init`, one of
+/// [`LINES`], of the kernel or of the root program.
+///
+/// **The kernel and the root program write without the log server,** so they could write into
+/// the middle of a line. In this run, they do so only after a mistake, and then the check may
+/// fail. The root program prints once more when `init` has ended. By then, the last line of
+/// `init` is complete, because the log server answers only after that. The kernel prints
+/// nothing after the boot but errors, and that an interrupt has come which nobody expects. All
+/// of those are turned off here.
+fn check_lines(text: &str) -> Result {
+    // No check in `init` causes one on purpose.
+    if let Some(error) = text.lines().find(|line| line.contains("ERROR")) {
+        return Err(error.to_owned());
+    }
     if text.contains(LOST) {
         return Err(format!("printed without a log server: {LOST}"));
     }
-    let mut lines = text.lines().filter_map(without_number);
-    match expected
-        .iter()
-        .find(|wanted| !lines.any(|line| line == **wanted))
-    {
-        Some(missing) => Err(format!(
-            "missing, or at the wrong place: [number] {missing}"
-        )),
-        None => Ok(()),
+    let mut printed = Vec::new();
+    let mut empty = 0;
+    // What the bootloader prints before does not matter.
+    let lines = text.lines().skip_while(|line| numbered(line).is_none());
+    for line in lines {
+        match numbered(line) {
+            Some((_, text)) if has_number(text) => return Err(format!("mixed lines: {line}")),
+            Some(line) => printed.push(line),
+            None if line.is_empty() => empty += 1,
+            None if line.starts_with("locOS: ") || line.starts_with("root: ") => {}
+            None => return Err(format!("not a whole line of anybody: {line}")),
+        }
+    }
+    if empty != RESTARTS {
+        return Err(format!("{empty} empty lines instead of {RESTARTS}"));
+    }
+    let (init, others): (Vec<_>, Vec<_>) =
+        printed.into_iter().partition(|(number, _)| *number == INIT);
+    check_init(&init)?;
+    check_others(&others)
+}
+
+/// Checks the lines of `init`: the last one says how many checks there were.
+fn check_init(lines: &[(u64, &str)]) -> Result {
+    let mut seen = BTreeSet::new();
+    let mut checked = 0;
+    let mut end = None;
+    for (_, line) in lines {
+        if let Some(line) = end {
+            return Err(format!("init has printed more after: {line}"));
+        }
+        if !seen.insert(line) {
+            return Err(format!("init has printed twice: {line}"));
+        }
+        if line.starts_with(CHECKED) {
+            checked += 1;
+        } else if line.starts_with(ALL_CHECKED) {
+            end = Some(line);
+        } else if !line.starts_with(NOT_TESTED) {
+            return Err(format!("not a whole line of init: {line}"));
+        }
+    }
+    match end {
+        Some(line) if **line == format!("{ALL_CHECKED}{checked}") => Ok(()),
+        Some(line) => Err(format!("{checked} lines with \"{CHECKED}\", but: {line}")),
+        None => Err(format!("missing: {ALL_CHECKED}")),
     }
 }
 
-/// Returns what stands behind the number of the program in a line of the log server.
-fn without_number(line: &str) -> Option<&str> {
+/// Checks that all other programs have printed [`LINES`].
+fn check_others(lines: &[(u64, &str)]) -> Result {
+    let found = lines.iter().map(|(_, text)| *text);
+    if !found.eq(LINES.map(|(_, text)| text)) {
+        return Err(format!("programs have printed something else: {lines:?}"));
+    }
+    let programs: Vec<_> = LINES.iter().map(|(letter, _)| letter).zip(lines).collect();
+    for (letter, (number, _)) in &programs {
+        for (other_letter, (other_number, _)) in &programs {
+            if (letter == other_letter) != (number == other_number) {
+                return Err(format!("lines of the wrong programs: {lines:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the number of the program in a line of the log server, and what stands behind it.
+fn numbered(line: &str) -> Option<(u64, &str)> {
     let (number, text) = line.strip_prefix('[')?.split_once("] ")?;
-    number.parse::<u64>().ok().map(|_| text)
+    let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+    Some((number.parse().ok().filter(|_| is_number)?, text))
+}
+
+/// Returns whether the start of another line is within this text.
+fn has_number(text: &str) -> bool {
+    let mut places = text.match_indices('[');
+    places.any(|(place, _)| text.get(place..).and_then(numbered).is_some())
 }
 
 /// Returns what the serial port has printed until now.
@@ -786,7 +881,7 @@ fn copy(from: &Path, to: &Path) -> Result {
 mod tests {
     use archive::Archive;
 
-    use super::{LINES, check_lines, files_for_ktest, init_has_ended};
+    use super::{check_lines, files_for_ktest, init_has_ended};
 
     /// The test in `ktest` relies on these files.
     #[test]
@@ -800,38 +895,101 @@ mod tests {
         assert!((0..10_000).all(|i| usize::from(numbers[i]) == i % 251));
     }
 
-    /// What the serial port prints if all is well, with other lines before and between.
-    const PRINTED: &str = "locOS: programs can use x87\n[1] init: ok: a\n[9] lines: hello\n\
-        [8] lines: one, two\n[10] lines: bye\n[1] init: ok: b\n[20] restart: before\n\
-        [20] restart: after\r\n[1] init: all checks passed\nroot: init ended with code 0\n";
+    /// What the serial port prints if all is well.
+    const PRINTED: &str = "bootloader\nlocOS: booted\nroot: 9 Pages of RAM are free\n\n\
+        [1] init: ok: a\n[9] lines: hello\n[8] lines: one, two\n[10] lines: bye\n\
+        [1] init: ok: b\n[20] restart: before\n\n[20] restart: after\r\n\
+        [1] init: NOT TESTED: c\n[1] init: ok: d\n\n[1] init: ok: e\n\
+        [1] init: all checks passed: 4\nroot: init ended with code 0\n";
 
     #[test]
-    fn the_lines_of_programs_have_an_order() {
-        assert_eq!(check_lines(PRINTED, &LINES), Ok(()));
-        assert_eq!(check_lines("anything", &[]), Ok(()));
+    fn a_boot_without_mistakes_is_accepted() {
+        assert_eq!(check_lines(PRINTED), Ok(()));
+        // With AVX-512, everything can be tested. A whole line of the kernel does no harm.
         for (from, to) in [
-            // Mixed.
+            ("[1] init: NOT TESTED: c\n", ""),
+            ("[9] lines", "locOS: something\n[9] lines"),
+        ] {
+            assert!(PRINTED.contains(from), "{from}");
+            assert_eq!(check_lines(&PRINTED.replace(from, to)), Ok(()), "{to}");
+        }
+    }
+
+    #[test]
+    fn every_line_is_checked() {
+        for (from, to) in [
+            // Mixed, with and without the number of the second line.
             ("[8] lines: one, two", "[8] lines: one, [9] lines: hello"),
+            ("[1] init: ok: a", "[1] init: o[9] k: a"),
+            ("[1] init: ok: a", "[1] init: ok: a[9] b"),
+            (
+                "[1] init: ok: a\n[9] lines: hello",
+                "[1] init: ok: a[9] lines: hello\n",
+            ),
+            ("[1] init: ok: b", "[1] init: olocOS: something\nk: b"),
             // In the wrong order.
             (
-                "lines: hello\n[8] lines: one, two",
-                "lines: one, two\n[8] lines: hello",
+                "[9] lines: hello\n[8] lines: one, two",
+                "[8] lines: one, two\n[9] lines: hello",
             ),
-            // Without the number of the program, or with something else.
-            ("[1] init: all", "init: all"),
+            (
+                "[1] init: all checks passed: 4\n",
+                "[1] init: all checks passed: 4\n[1] init: NOT TESTED: f\n",
+            ),
+            // The number of the program is missing, or is no number.
+            ("[1] init: ok: b", "init: ok: b"),
             ("[1] init: all", "[] init: all"),
             ("[1] init: all", "[a] init: all"),
+            ("[1] init: all", "[+1] init: all"),
+            // It is that of another program.
+            ("[1] init: ok: a", "[2] init: ok: a"),
+            ("[1] init: ok: b", "[4] init: ok: b"),
+            ("[1] init: all", "[4] init: all"),
+            ("[9] lines: hello", "[1] lines: hello"),
+            ("[9] lines: hello", "[8] lines: hello"),
+            ("[10] lines: bye", "[9] lines: bye"),
+            ("[10] lines: bye", "[20] lines: bye"),
+            ("[20] restart: after", "[21] restart: after"),
+            // A line is missing.
+            ("[1] init: ok: a\n", ""),
+            ("[1] init: ok: b\n", ""),
+            ("[1] init: all checks passed: 4\n", ""),
+            ("[10] lines: bye\n", ""),
+            // There is one too many.
+            ("[1] init: ok: b\n", "[1] init: ok: b\n[1] init: ok: b\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\n[10] lines: bye\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\n[5] hello\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\n[5] \n"),
+            ("[1] init: ok: a\n", "[5] hello\n[1] init: ok: a\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\nhello\n"),
+            ("[1] init: ok: b\n", "[1] init: ok: b\n[1] init: hello\n"),
+            // One line instead of another.
+            ("[1] init: ok: b\n", "[1] init: ok: a\n"),
             // Not a whole line.
             ("bye\n", "bye[1] \n"),
+            ("[1] init: ok: b", "[1] init"),
+            ("passed: 4", "passed: "),
+            ("passed: 4", "passed: 5"),
+            // The log server does not end the line of the one before it, or was not started
+            // again.
+            ("before\n\n", "before\n"),
+            ("[10]", "\n[10]"),
+            // Errors of a program, of the kernel and of the root program.
+            ("[10] lines: bye\n", "[10] lines: bye\n[5] ERROR x\n"),
+            ("[1] init: ok: a\n", "ERROR x\n[1] init: ok: a\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\nERROR root: x\n"),
+            // Printed without a log server.
             (
                 "[20] restart: after",
                 "[20] restart: lost\n[20] restart: after",
             ),
+            ("[1] init: ok: d", "[1] init: ok: drestart: lost"),
         ] {
             assert!(PRINTED.contains(from), "{from}");
             let changed = PRINTED.replace(from, to);
-            assert!(check_lines(&changed, &LINES).is_err(), "{to}");
+            assert!(check_lines(&changed).is_err(), "{from} -> {to}");
         }
+        assert!(check_lines("").is_err());
     }
 
     #[test]
@@ -845,7 +1003,7 @@ mod tests {
             assert!(!init_has_ended(text), "{text}");
         }
         for text in [
-            "[1] init: all checks passed\nroot: init ended with code 0\n",
+            "[1] init: all checks passed: 4\nroot: init ended with code 0\n",
             "root: init ended with code 101\r\n",
         ] {
             assert!(init_has_ended(text), "{text}");
