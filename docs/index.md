@@ -18,7 +18,9 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `crates/archive` | Writing and reading the [archive](spec/archive.md), the file with other programs |
 | `crates/protocol` | What all servers and clients share: [requests, answers and errors](spec/protocol.md) as Rust types |
 | `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
-| `user/runtime` | The library on which every program is built: its start, the system calls, and [the loop of a server](design/runtime.md) |
+| `user/runtime` | The library on which every program is built: its start, the system calls, [the requests to the root program, and the loop of a server](design/runtime.md) |
+| `user/example` | A small server with a client and tests, to copy. |
+| `user/init` | The first program that the root program starts, and its helper. For now, both are a test of the whole system |
 | `user/ktest` | The program that tests the kernel in QEMU |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
 | `legacy` | The previous kernel, where drivers and memory management ran inside the kernel. It still builds and is kept for reference |
@@ -31,10 +33,11 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 |---|---|
 | `cargo xtask check` | Runs the quick checks |
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
-| `cargo xtask qemu` | Boots the kernel in QEMU |
+| `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
+| `cargo xtask qemu --os` | Boots the whole system in QEMU |
 | `cargo xtask docs` | Builds this site into `target/site` |
 | `cargo xtask trust` | Lists what the checks accept without proof: assumptions, skipped tests and silenced warnings |
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`init`](api-init/init/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).

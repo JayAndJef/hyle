@@ -26,9 +26,11 @@ pub fn build() -> Result<String> {
             "kernel",
             "--exclude",
             "ktest",
-            // For tests only, but whoever writes a server needs its pages.
+            "--exclude",
+            "init",
+            // Nothing here uses them, but whoever writes a server needs their pages.
             "--features",
-            "runtime/stand-in",
+            "runtime/stand-in,runtime/heap",
         ],
     );
     logged(
@@ -39,7 +41,11 @@ pub fn build() -> Result<String> {
     )?;
     let target = root().join("target");
     copy_dir(&target.join("doc"), &target.join("site/api"))?;
-    for (package, triple) in [("kernel", KERNEL_TARGET), ("ktest", PROGRAM_TARGET)] {
+    for (package, triple) in [
+        ("kernel", KERNEL_TARGET),
+        ("ktest", PROGRAM_TARGET),
+        ("init", PROGRAM_TARGET),
+    ] {
         let mut bare = command("cargo", &["doc", "-p", package, "--target", triple]);
         logged(
             &format!("docs-{package}"),
@@ -86,7 +92,7 @@ fn check_links(site: &Path) -> Result {
         let name = page.strip_prefix(site).unwrap_or(&page).to_path_buf();
         // rustdoc checks the links of its own pages. The other two repeat or
         // move the contents of the real pages.
-        let references = ["api", "api-kernel", "api-ktest"];
+        let references = ["api", "api-kernel", "api-ktest", "api-init"];
         if references.iter().any(|folder| name.starts_with(folder)) {
             continue;
         }
