@@ -1,70 +1,70 @@
 # Decisions
 
-Each entry says what was decided, why, and what it costs. A change to a decision is a commit of its own, and the milestone report mentions it. "Owner" means the person who runs the project; "proposed" decisions were suggested by an agent and approved by the owner. The [glossary](../spec/glossary.md) explains the terms.
+Each entry says what was decided, why, and what it costs. A change to a decision is a commit of its own, and the milestone report mentions it. The [glossary](../spec/glossary.md) explains the terms.
 
 ## 1. The kernel never allocates memory after boot
 
-Programs supply the RAM for every kernel object, as in seL4. The kernel cannot run out of memory, and one program cannot use up another's share. The cost is that starting a program takes several steps. *Owner.*
+Programs supply the RAM for every kernel object, as in seL4. The kernel cannot run out of memory, and one program cannot use up another's share. The cost is that starting a program takes several steps.
 
 ## 2. The code is written with formal verification in mind
 
-Adding proofs to finished code usually means rewriting it. Two tools check proofs about Rust code here. **Kani** tries every input up to a chosen size. **Verus** proves a statement for all inputs, but needs more help and supports only part of Rust. The core therefore avoids Rust features that proof tools handle badly. No proof of the whole kernel is promised. *Owner.*
+Adding proofs to finished code usually means rewriting it. Two tools check proofs about Rust code here. **Kani** tries every input up to a chosen size. **Verus** proves a statement for all inputs, but needs more help and supports only part of Rust. The core therefore avoids Rust features that proof tools handle badly. No proof of the whole kernel is promised.
 
 ## 3. New code follows strict lint and documentation rules
 
-`legacy/` is exempt, because it is being replaced. *Owner.*
+`legacy/` is exempt, because it is being replaced.
 
 ## 4. The USB code is deleted
 
-Nothing called it. It stays in git under the tag `legacy-monolith`. *Owner.*
+Nothing called it. It stays in git under the tag `legacy-monolith`.
 
 ## 5. The new kernel is written beside the old one
 
-Almost nothing in the old kernel can be swapped for a new part one piece at a time, because every part assumes a shared kernel heap. *Proposed.*
+Almost nothing in the old kernel can be swapped for a new part one piece at a time, because every part assumes a shared kernel heap.
 
 ## 6. The old kernel gets only build fixes
 
-Known bugs in `legacy/` stay. Effort goes into the replacement. *Proposed.*
+Known bugs in `legacy/` stay. Effort goes into the replacement.
 
 ## 7. One kernel stack, one CPU, and no interrupts inside the kernel
 
-Nothing else runs while the kernel is working, so it needs no locks and cannot deadlock on one. The cost is that long operations delay interrupts. They therefore work in short steps and let interrupts in between two steps. *Proposed.*
+Nothing else runs while the kernel is working, so it needs no locks and cannot deadlock on one. The cost is that long operations delay interrupts. They therefore work in short steps and let interrupts in between two steps.
 
 ## 8. The kernel never follows a pointer from a program
 
-A message is a label, four 64-bit words in registers, and at most one capability. Larger data goes through pages that two programs share. This removes a whole class of bugs. If four words prove too few, each thread can get a buffer page, as in seL4. *Proposed.*
+A message is a label, four 64-bit words in registers, and at most one capability. Larger data goes through pages that two programs share. This removes a whole class of bugs. If four words prove too few, each thread can get a buffer page, as in seL4.
 
 ## 9. Capability tables are flat
 
-A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server keeps one capability for each 4 KiB page it hands out, so that it can take the page back. Its slots use about 1.6% of that RAM. *Proposed.*
+A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server keeps one capability for each 4 KiB page it hands out, so that it can take the page back. Its slots use about 1.6% of that RAM.
 
 ## 10. Deleting a capability leaves its copies working
 
-A copy of a capability works on its own. The object is destroyed when its last capability is deleted. `revoke` deletes every copy made from a capability, and every copy of those. This follows seL4, so a server that dies does not take down everything it handed out. The cost is that the kernel must detect the last capability correctly. *Proposed.*
+A copy of a capability works on its own. The object is destroyed when its last capability is deleted. `revoke` deletes every copy made from a capability, and every copy of those. This follows seL4, so a server that dies does not take down everything it handed out. The cost is that the kernel must detect the last capability correctly.
 
 ## 11. Large objects are destroyed step by step
 
-Destroying a CapTable means deleting every capability in it, which can destroy further tables. The kernel puts such an object on a list and empties it one slot at a time. This handles tables that contain each other without recursion, which could overflow the kernel stack. Whoever owns the RAM can finish the job by revoking it, and the kernel does the rest in the background. A review showed that one shared queue, which every caller had to finish, would let one program block the others. *Proposed.*
+Destroying a CapTable means deleting every capability in it, which can destroy further tables. The kernel puts such an object on a list and empties it one slot at a time. This handles tables that contain each other without recursion, which could overflow the kernel stack. Whoever owns the RAM can finish the job by revoking it, and the kernel does the rest in the background. A review showed that one shared queue, which every caller had to finish, would let one program block the others.
 
 ## 12. Replies go through Reply objects
 
-When a server receives a request, the kernel records the waiting caller in a Reply object that the server supplies. The server can then answer later, or answer several callers in any order. *Proposed.*
+When a server receives a request, the kernel records the waiting caller in a Reply object that the server supplies. The server can then answer later, or answer several callers in any order.
 
 ## 13. Scheduling uses 64 fixed priorities
 
-The highest priority runs first, and threads of equal priority take turns. No thread has a limit on its CPU time, and messages have no timeout at first, so a server that hangs can block its callers. Servers must have a higher priority than their clients. *Proposed.*
+The highest priority runs first, and threads of equal priority take turns. No thread has a limit on its CPU time, and messages have no timeout at first, so a server that hangs can block its callers. Servers must have a higher priority than their clients.
 
 ## 14. New crates use stable Rust
 
-The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use other compilers, so they test the same source but not the same compiled program: Miri, which finds undefined behaviour, needs a nightly one, and Kani brings its own beta. The old kernel keeps its own nightly. *Proposed.*
+The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use other compilers, so they test the same source but not the same compiled program: Miri, which finds undefined behaviour, needs a nightly one, and Kani brings its own beta. The old kernel keeps its own nightly.
 
 ## 15. CPU-specific code lives only in `kernel/src/arch`
 
-`kcore` and `abi` must also compile for ARM, which keeps a port possible. *Proposed.*
+`kcore` and `abi` must also compile for ARM, which keeps a port possible.
 
 ## 16. seL4's manual is a reference; its kernel source is not copied
 
-seL4's kernel code is licensed under GPLv2, and locOS under GPLv3 or later. The two cannot be mixed. *Proposed; licence confirmed on 2026-12-23.*
+seL4's kernel code is licensed under GPLv2, and locOS under GPLv3 or later. The two cannot be mixed. The licence was confirmed on 2026-12-23.
 
 ## 17. Memory allocators belong in the future memory server
 
@@ -76,15 +76,15 @@ Servers build those from kernel objects. A server tells its callers apart by bad
 
 ## 19. The documentation is a local website
 
-`cargo xtask docs` builds it. It is not published. *Owner.*
+`cargo xtask docs` builds it. It is not published.
 
 ## 20. Agents are used mainly to check each other
 
-At most three run at once. The core is small and tightly connected, so more would get in each other's way. *Owner.*
+At most three run at once. The core is small and tightly connected, so more would get in each other's way.
 
 ## 21. All documentation follows one writing guide
 
-See the [writing guide](../style.md). *Owner.*
+See the [writing guide](../style.md).
 
 ## 22. RAM is cleared when an Untyped is reset, not during each retype
 
