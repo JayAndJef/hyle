@@ -108,6 +108,12 @@ fn tables(pages: impl Iterator<Item = u64>) -> BTreeSet<(u32, u64)> {
         .collect()
 }
 
+/// Returns how many CapTables the capabilities for this many borrowed Pages need. Each has
+/// 8 KiB, so it counts as 2 Pages.
+fn rooms(pages: u64) -> u64 {
+    pages.div_ceil(127)
+}
+
 impl Program {
     /// Returns every Page of its memory, used or not.
     fn pages(&self) -> impl Iterator<Item = u64> + '_ {
@@ -120,21 +126,25 @@ impl Program {
 
     /// Returns how many frames it has, without those for its Thread and its objects.
     fn frames(&self) -> u64 {
-        let borrowed = self.borrowed.iter().map(|range| {
-            let rooms = if range.share.is_some() {
-                range.count.div_ceil(63)
-            } else {
-                0
-            };
-            rooms + range.replaced.len() as u64
-        });
-        64 + self.own.len() as u64 + self.archive + borrowed.sum::<u64>()
+        let replaced = self
+            .borrowed
+            .iter()
+            .map(|range| range.replaced.len() as u64);
+        64 + self.own.len() as u64 + self.archive + replaced.sum::<u64>()
+    }
+
+    /// Returns how many CapTables of 8 KiB it has: one for what the root program keeps for
+    /// it, and those with the capabilities for borrowed Pages.
+    fn cap_tables(&self) -> u64 {
+        let borrowed = self.borrowed.iter();
+        let borrowed = borrowed.filter(|range| range.share.is_some());
+        1 + borrowed.map(|range| rooms(range.count)).sum::<u64>()
     }
 
     /// Returns how many Pages count.
     fn used(&self) -> u64 {
         let borrowed = self.borrowed.iter();
-        let borrowed = borrowed.map(|b| b.count.div_ceil(63) + b.replaced.len() as u64);
+        let borrowed = borrowed.map(|b| 2 * rooms(b.count) + b.replaced.len() as u64);
         let more_tables = tables(self.pages()).len() as u64 - 3;
         let own = self.own.len() as u64 + self.archive;
         80 + own + borrowed.sum::<u64>() + 2 * more_tables
@@ -234,10 +244,11 @@ impl Model {
         };
         let programs = || self.programs.values();
         let tables: usize = programs().map(|p| tables(p.pages()).len() + 1).sum();
+        let cap_tables: u64 = programs().map(Program::cap_tables).sum();
         let frames: u64 = programs().map(|program| program.frames() + 2).sum();
         Room {
             chunks: count(ChunkState::Free),
-            halves: 2 * count(ChunkState::Split(Parts::Halves)) - tables as u64,
+            halves: 2 * count(ChunkState::Split(Parts::Halves)) - tables as u64 - cap_tables,
             quarters: 4 * count(ChunkState::Split(Parts::Quarters)) - frames,
         }
     }
@@ -284,7 +295,8 @@ impl Model {
         }
         let old = tables(self.programs[&who].pages()).len();
         let more = tables(changed.pages()).len() - old;
-        if self.room(fake).fits(0, more as u64, frames) {
+        let cap_tables = changed.cap_tables() - self.programs[&who].cap_tables();
+        if self.room(fake).fits(0, more as u64 + cap_tables, frames) {
             Ok(())
         } else {
             Err(Error::OutOfMemory)
@@ -417,7 +429,7 @@ impl Model {
             replaced: BTreeSet::new(),
         });
         let access = share.access.bits();
-        self.check(fake, who, &changed, count.div_ceil(63))?;
+        self.check(fake, who, &changed, 0)?;
         self.programs.insert(who, changed);
         Ok([first * PAGE_SIZE, count, access])
     }
@@ -787,7 +799,7 @@ fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
     let limit = limits[index];
     let expected = if model.programs.contains_key(&who) {
         Err(Error::AlreadyExists)
-    } else if model.room(&world.fake).fits(1, 4, 66) {
+    } else if model.room(&world.fake).fits(1, 5, 66) {
         Ok(())
     } else {
         Err(Error::OutOfMemory)
@@ -872,7 +884,7 @@ proptest! {
 
     #[test]
     fn random_sequences_follow_the_model(
-        // An empty program takes 20 chunks.
+        // An empty program takes 21 chunks.
         chunks in prop_oneof![50..100_usize, 90..250_usize],
         limits in prop::array::uniform4(prop_oneof![
             1 => 80..120_u64,

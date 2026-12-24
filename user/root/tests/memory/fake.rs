@@ -97,13 +97,19 @@ refused! {
     borrow_without_room, "no room", |fake| {
         fake.map_borrowed(Frame(0), FIRST, A, Access::Read);
     };
+    borrow_beyond_the_room, "no room", |fake| {
+        fake.make_borrowed(Frame(12), at(1), 0, 0);
+        let to = Borrowed { place: at(1), page: 127, ..FIRST };
+        fake.map_borrowed(Frame(0), to, A, Access::Read);
+    };
+    a_room_in_quarters, "wrong size", |fake| fake.make_borrowed(Frame(2), at(1), 0, 0);
     the_same_room_twice, "SlotInUse", |fake| {
-        fake.make_borrowed(Frame(2), at(1), 0, 0);
-        fake.make_borrowed(Frame(3), at(1), 0, 0);
+        fake.make_borrowed(Frame(12), at(1), 0, 0);
+        fake.make_borrowed(Frame(14), at(1), 0, 0);
     };
     borrow_twice, "AlreadyMapped", |fake| {
         let to = Borrowed { place: at(1), ..FIRST };
-        fake.make_borrowed(Frame(2), at(1), 0, 0);
+        fake.make_borrowed(Frame(12), at(1), 0, 0);
         fake.map_borrowed(Frame(0), to, A, Access::Read);
         fake.map_borrowed(Frame(1), to, A + 4096, Access::Read);
     };
@@ -113,22 +119,22 @@ refused! {
 fn clearing_a_page_or_a_room_ends_the_mappings() {
     let mut fake = start();
     fake.map_page(Frame(0), at(1), A, Access::ReadWrite);
-    fake.make_borrowed(Frame(2), at(1), 0, 0);
+    fake.make_borrowed(Frame(12), at(1), 0, 0);
     let to = Borrowed {
         place: at(1),
         range: 0,
-        page: 62,
+        page: 126,
     };
     fake.map_borrowed(Frame(0), to, A + 4096, Access::Read);
     assert!(fake.write(at(1), A, 5));
     assert!(!fake.write(at(1), A + 4096, 6));
     assert_eq!(fake.read(at(1), A + 4096), Some(5));
     // The capability is gone, and the Page stays.
-    fake.clear(Frame(2));
+    fake.clear(Frame(12));
     assert_eq!(fake.read(at(1), A + 4096), None);
     assert_eq!(fake.read(at(1), A), Some(5));
     // The Page is gone, and with it all copies.
-    fake.make_borrowed(Frame(2), at(1), 0, 0);
+    fake.make_borrowed(Frame(12), at(1), 0, 0);
     fake.map_borrowed(Frame(0), to, A + 4096, Access::Read);
     fake.clear(Frame(0));
     assert_eq!(fake.mapped(at(1)).count(), 0);

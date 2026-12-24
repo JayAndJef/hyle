@@ -47,9 +47,15 @@ pub struct World<'a> {
     pub is_checked: bool,
 }
 
+/// How large the lists of the memory server have to be. These tests need the places 0 to 20,
+/// also on a computer with little RAM.
+pub fn sizes(chunks: usize) -> Sizes {
+    Sizes::new(chunks).unwrap()
+}
+
 /// Runs a test on a computer with this much RAM and an archive of 3 Pages.
 pub fn with_ram(chunks: usize, test: impl FnOnce(&mut World)) {
-    let sizes = Sizes::new(chunks).unwrap();
+    let sizes = sizes(chunks);
     let memory = Memory::new(Storage {
         chunks: &mut vec![ChunkNote::EMPTY; sizes.chunks],
         frames: &mut vec![FrameNote::EMPTY; sizes.frames],
