@@ -294,7 +294,7 @@ The kernel uses the timer in the processor's own interrupt controller (APIC), th
 
 The kernel remembers what the timer showed when it last looked. Step 3 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
 
-**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the smallest result. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
+**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the middle result. If something outside the kernel holds up the processor, a result can be too large or too small. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
 
 **Turning the controller on**, in this order, because the processor refuses or ignores other orders:
 

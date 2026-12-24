@@ -2197,8 +2197,11 @@ mod tests {
         registers[format.number] = abi::number::RECV;
         registers[format.arguments[0]] = endpoint;
         registers[format.reply] = reply;
+        let receiver = program.core.current().unwrap();
         program.core.save_registers(&registers);
         assert_eq!(handle(&mut program.core, &mut steps(1)), None);
+        let result = thread::load_register(program.core.mem(), receiver, format.number);
+        assert_eq!(result, 0, "the call failed");
     }
 
     /// The same as [`with_waiting`], and these besides:
