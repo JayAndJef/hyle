@@ -23,11 +23,6 @@ impl<T: Copy, const N: usize> List<T, N> {
         self.items.get(..self.length).unwrap_or_default()
     }
 
-    /// Returns all items, to change them.
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        self.items.get_mut(..self.length).unwrap_or_default()
-    }
-
     /// Returns whether there is no space for another item.
     pub(crate) fn is_full(&self) -> bool {
         self.length >= N

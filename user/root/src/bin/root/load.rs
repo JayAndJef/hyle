@@ -12,7 +12,9 @@ use root::program_machine::Capability;
 use root::programs::{Answers, Outside};
 
 use crate::service::Service;
-use crate::{slots, window};
+use root::slots;
+
+use crate::window;
 
 /// The size of a Page.
 const PAGE: u64 = 4096;

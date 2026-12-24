@@ -1,8 +1,13 @@
 //! Tests of the process server against `docs/spec/process-server.md`.
 //!
 //! [`World`] plays the loop of the root program, the kernel and the memory server. After
-//! every message, [`World::check`] looks whether a capability is left of an ended program,
-//! and whether the notes about all programs agree with each other.
+//! every message, and after every step of the work that is left, [`World::check`] looks
+//! whether a capability is left of an ended program, and whether the notes about all programs
+//! agree with each other.
+//!
+//! **Not a part of this branch at the moment:** `tests/model.rs` and `tests/sequences.rs`, the
+//! model with its random sequences. They describe the rules from before families, and their
+//! new version comes from another branch.
 
 mod connecting;
 mod creating;
@@ -11,10 +16,9 @@ mod fake;
 mod hearing;
 mod limits;
 mod messages;
-mod model;
-mod sequences;
+mod steps;
 
-use std::boxed::Box;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
@@ -26,9 +30,9 @@ use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
 };
 
-use super::table::{Kept, Program, State};
-use super::{Answers, Outside, Programs};
-use crate::memory::{Memory, Storage};
+use super::table::{Kept, Phase, Program, State};
+use super::{Answers, Outside, Programs, Sizes, Storage};
+use crate::memory::{self, Memory};
 use crate::program_machine::Capability;
 use fake::{Arrived, Checked, Event, Events, Fake, FakeMemory, Given};
 
@@ -62,14 +66,48 @@ impl Answers for Loop {
 /// The process server with everything around it. The memory server is the one on paper,
 /// or the real one.
 #[derive(Debug)]
-struct World<M = FakeMemory> {
-    programs: Box<Programs>,
+struct World<M: Checked = FakeMemory> {
+    programs: Programs<'static>,
     memory: M,
     machine: Fake,
     answers: Loop,
     /// The answers of the last message, by program, with what came along.
     last: BTreeMap<u64, (Message, Option<Given>)>,
     next_notification: u64,
+    /// Whether the work that a message leaves is done before the next one. Tests of the steps
+    /// switch that off.
+    works_at_once: bool,
+}
+
+std::thread_local! {
+    /// The storage of all worlds that are gone. It lives as long as the tests, so that a world
+    /// needs no lifetime.
+    static STORAGE: RefCell<Vec<Storage<'static>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Returns space for 128 programs. It can still hold anything from another test.
+fn storage() -> Storage<'static> {
+    fn space<T: Clone>(value: T, count: usize) -> &'static mut [T] {
+        std::vec![value; count].leak()
+    }
+    let used = STORAGE.with_borrow_mut(Vec::pop);
+    used.unwrap_or_else(|| {
+        let sizes = Sizes::new(128).unwrap();
+        Storage {
+            programs: space(Program::EMPTY, sizes.programs),
+            numbers: space(7, sizes.numbers),
+            services: space(7, sizes.services),
+            waiting: space(7, sizes.waiting),
+        }
+    })
+}
+
+impl<M: Checked> Drop for World<M> {
+    fn drop(&mut self) {
+        let storage = self.programs.table.take_storage();
+        // At the end of a thread, it can be too late for this.
+        let _ = STORAGE.try_with(|all| all.borrow_mut().push(storage));
+    }
 }
 
 /// The size of the archive in all tests: 3 Pages, the last one not full.
@@ -78,8 +116,8 @@ const ARCHIVE: u64 = 0x2001;
 /// Where `init` starts in all tests.
 const START: u64 = 0x40_1000;
 
-/// RAM for 128 programs, and some more.
-const PAGES: u64 = 128 * 80 + 100;
+/// RAM for 128 programs with a limit of 1,000 Pages, and some more.
+const PAGES: u64 = 200_000;
 
 fn number(number: u64) -> ProgramNumber {
     ProgramNumber::new(number).unwrap()
@@ -169,7 +207,7 @@ impl World {
 impl<'a> World<Memory<'a>> {
     /// Starts the root program without `init`, with the real memory server. The computer
     /// has one chunk of 16 KiB for each of `storage`.
-    fn real(storage: Storage<'a>, avx512: bool) -> Self {
+    fn real(storage: memory::Storage<'a>, avx512: bool) -> Self {
         let pages = u32::try_from(ARCHIVE.div_ceil(4096)).unwrap();
         let ram = crate::fake::Fake::new(storage.chunks.len(), pages);
         let memory = Memory::new(storage).unwrap();
@@ -180,7 +218,7 @@ impl<'a> World<Memory<'a>> {
 impl<M: Checked> World<M> {
     fn around(memory: M, ram: Option<crate::fake::Fake>, events: Events, avx512: bool) -> Self {
         Self {
-            programs: Box::new(Programs::new()),
+            programs: Programs::new(storage()).unwrap(),
             memory,
             machine: Fake {
                 avx512,
@@ -194,13 +232,14 @@ impl<M: Checked> World<M> {
             },
             last: BTreeMap::new(),
             next_notification: 0,
+            works_at_once: true,
         }
     }
 
     /// Calls a function of the process server with everything around it.
     fn with<T>(
         &mut self,
-        action: impl FnOnce(&mut Programs, &mut Outside<'_, M, Fake, Loop>) -> T,
+        action: impl FnOnce(&mut Programs<'static>, &mut Outside<'_, M, Fake, Loop>) -> T,
     ) -> T {
         let mut outside = Outside {
             memory: &mut self.memory,
@@ -225,7 +264,6 @@ impl<M: Checked> World<M> {
         self.last.clear();
         self.answers.resumed.clear();
         self.machine.signals.clear();
-        self.machine.printed.clear();
         self.answers.events.borrow_mut().clear();
         self.machine.arrived = arrived;
         message.capability = arrived.map(|_| LAST_SLOT);
@@ -235,11 +273,29 @@ impl<M: Checked> World<M> {
         }
         self.with(|programs, outside| programs.handle(outside, badge, &message));
         assert_eq!(self.machine.arrived, None, "its slot has to be empty");
+        self.collect_answers();
+        self.check();
+        while self.works_at_once && self.step() {}
+    }
+
+    /// Lets the process server do one step of the work that is left. Returns whether there was
+    /// something to do.
+    fn step(&mut self) -> bool {
+        let had_work = self.programs.work_priority().is_some();
+        let worked = self.with(Programs::step);
+        assert_eq!(worked, had_work);
+        self.collect_answers();
+        self.check();
+        worked
+    }
+
+    /// Turns the answers from the library into those that the programs get.
+    fn collect_answers(&mut self) {
         for (program, (answer, capability)) in std::mem::take(&mut self.answers.given) {
             let given = capability.map(|capability| self.machine.describe(capability));
-            self.last.insert(program, (answer, given));
+            let older = self.last.insert(program, (answer, given));
+            assert_eq!(older, None, "{program} gets two answers");
         }
-        self.check();
     }
 
     /// Returns the answer that this program has got to `request` with the last message, or
@@ -315,9 +371,11 @@ impl<M: Checked> World<M> {
         self.handle(badge, message, None);
     }
 
-    /// Makes a new program with a limit of 100 Pages and priority 10. Returns its number.
+    /// Makes a new program with priority 10. It has a limit of 1,000 Pages if `init` creates
+    /// it, and otherwise of 100. Returns its number.
     fn child(&mut self, creator: u64) -> u64 {
-        match self.ok(creator, create(100, 10)) {
+        let limit = if creator == 1 { 1000 } else { 100 };
+        match self.ok(creator, create(limit, 10)) {
             Answer::Create { program } => program.get(),
             other => panic!("{other:?}"),
         }
@@ -370,66 +428,93 @@ impl<M: Checked> World<M> {
 
     /// Checks everything that has to hold between two messages.
     fn check(&self) {
+        self.programs.check();
         let table = &self.programs.table;
-        let programs: Vec<(usize, &Program)> = table
-            .iter()
-            .map(|(place, program)| (place.index(), program))
-            .collect();
         let at = |place: crate::machine::Place| table.get(place).expect("a program");
 
-        let numbers: BTreeSet<u64> = programs.iter().map(|(_, p)| p.number.get()).collect();
-        assert_eq!(numbers.len(), programs.len(), "a number is used twice");
-        assert!(numbers.iter().all(|n| *n < self.programs.next_number));
-
-        // What the kernel and the memory server have belongs to programs that live.
-        let mut threads = BTreeMap::new();
-        let mut objects = BTreeSet::new();
+        // What the kernel and the memory server have belongs to programs that still need it.
+        let (mut threads, mut roots) = (BTreeMap::new(), BTreeMap::new());
+        let (mut ports, mut listening) = (BTreeSet::new(), BTreeSet::new());
+        let (mut endpoints, mut objects) = (BTreeMap::new(), BTreeSet::new());
         let mut connections = BTreeMap::new();
         let mut services = BTreeSet::new();
         let mut waiting = BTreeSet::new();
-        let mut listening = BTreeSet::new();
-        for (index, program) in &programs {
-            let number = program.number.get();
-            if let State::Ended { .. } = program.state {
-                let empty = Program::new(
-                    program.number,
-                    program.creator,
-                    program.limit,
-                    program.priority,
-                );
-                let mut own = std::format!("{program:?}");
-                own = own.replace(&std::format!("{:?}", program.state), "New");
-                assert_eq!(own, std::format!("{empty:?}"), "something is left");
-                continue;
-            }
-            threads.insert(*index, (number, program.state == State::Running));
-            objects.extend((0..program.objects).map(|object| (*index, object)));
-            for (slot, server) in program.servers.iter().enumerate() {
-                if let Some(server) = server {
-                    assert_eq!(at(*server).state, State::Running);
-                    connections.insert((*index, slot), (server.index(), number));
+        let mut with_memory = BTreeSet::new();
+        for (place, program) in table.iter() {
+            let (index, number) = (place.index(), program.number.get());
+            // How far the end of the program has come: which phases are still to come.
+            let (lives, comes) = match program.state {
+                State::New | State::Running => (true, 7),
+                State::Ending(phase) => {
+                    let phases = [
+                        Phase::Watchers,
+                        Phase::Memory,
+                        Phase::Clients,
+                        Phase::Objects,
+                        Phase::Capabilities,
+                        Phase::Waiting,
+                        Phase::Children,
+                    ];
+                    (false, phases.iter().position(|p| *p == phase).unwrap())
                 }
+                State::Free | State::Ended => {
+                    assert!(program.watchers.is_empty() && program.children.is_empty());
+                    (false, 0)
+                }
+            };
+            if lives {
+                threads.insert(index, (number, program.state == State::Running));
             }
-            let servers: BTreeSet<_> = program.servers.iter().flatten().collect();
-            assert_eq!(servers.len(), program.servers.iter().flatten().count());
-            for service in program.services.iter().flatten() {
-                assert!(program.may_offer(service));
-                assert!(
-                    services.insert(service.words()),
-                    "two servers for {service}"
-                );
+            if comes >= 1 {
+                with_memory.insert(index);
             }
-            if program.kept.is_some() {
-                waiting.insert(number);
+            assert_eq!(program.has_endpoint, comes >= 3);
+            if comes >= 3 {
+                endpoints.insert(index, number);
+                objects.extend((0..program.objects).map(|object| (index, object)));
+            } else {
+                assert_eq!(program.services, [None; 4]);
+            }
+            if comes >= 4 {
+                roots.insert(index, number);
+            } else {
+                let servers = program.servers.iter();
+                assert!(servers.copied().all(|entry| entry.server.is_none()));
+                assert!(program.watched.iter().all(|entry| entry.number.is_none()));
+                assert!(!program.listens && !program.has_ports);
+            }
+            if comes < 2 {
+                assert!(program.clients.is_empty());
+            }
+            if program.has_ports {
+                ports.insert(index);
             }
             if program.listens {
-                listening.insert(*index);
+                listening.insert(index);
+            }
+            let mut servers = BTreeSet::new();
+            for (slot, server) in program.servers.iter().enumerate() {
+                if let Some(server) = server.server {
+                    assert!(servers.insert(server), "two connections with one server");
+                    if at(server).has_endpoint {
+                        connections.insert((index, slot), (server.index(), number));
+                    }
+                }
+            }
+            for service in program.services.iter().flatten() {
+                assert!(program.may_offer(&service.name));
+                services.insert(service.name.words());
+                let waits = table.first_waiting(&service.name);
+                assert!(waits.is_none() || !service.is_announced);
+            }
+            if program.kept.is_some() {
+                assert_eq!(program.state, State::Running);
+                waiting.insert(number);
             }
             if program.state == State::New {
-                assert!(program.kept.is_none() && !program.listens && program.objects == 0);
-                assert!(servers.is_empty() && program.services.iter().all(Option::is_none));
+                assert!(!program.listens && program.objects == 0);
+                assert!(servers.is_empty() && program.services == [None; 4]);
             }
-            self.check_news(program, &numbers);
         }
         let real = self.machine.threads.iter().map(|(place, thread)| {
             let number = thread.new.number.get();
@@ -437,78 +522,45 @@ impl<M: Checked> World<M> {
         });
         let real: BTreeMap<_, _> = real.collect();
         assert_eq!(real, threads);
-        let badges = threads.iter().map(|(place, (number, _))| (*place, *number));
-        let badges: BTreeMap<_, _> = badges.collect();
-        assert_eq!(self.machine.roots, badges);
-        assert_eq!(self.machine.endpoints, badges);
-        let places = threads.keys().copied().collect();
-        self.memory.check(&self.machine, &places);
+        assert_eq!(self.machine.roots, roots);
+        assert_eq!(self.machine.endpoints, endpoints);
+        assert!(self.machine.ports.keys().eq(ports.iter()));
+        self.memory.check(&self.machine, &with_memory);
         assert!(self.machine.objects.keys().eq(objects.iter()));
         assert_eq!(self.machine.connections, connections);
         assert!(self.machine.kept.keys().eq(listening.iter()));
         assert_eq!(self.answers.open, waiting, "who waits for an answer");
 
-        for (_, program) in &programs {
-            let Some(creator) = program.creator else {
-                assert_eq!(program.number, ProgramNumber::INIT);
-                continue;
-            };
-            let creator = at(creator);
-            assert_eq!(creator.state, State::Running);
+        for (place, program) in table.iter() {
             // No program can do more than the one that has created it.
-            assert!(program.limit <= creator.limit && program.priority <= creator.priority);
-            for allowed in program.names.iter().flatten() {
-                if allowed.connect {
-                    assert!(creator.may_pass_on(Permission::Connect, &allowed.name));
-                }
-                if allowed.offer {
-                    assert!(creator.may_pass_on(Permission::Offer, &allowed.name));
+            if let Some(creator) = program.creator.map(at) {
+                assert!(program.limit <= creator.limit && program.priority <= creator.priority);
+                for allowed in program.names.iter().flatten() {
+                    if allowed.connect {
+                        assert!(creator.may_pass_on(Permission::Connect, &allowed.name));
+                    }
+                    if allowed.offer {
+                        assert!(creator.may_pass_on(Permission::Offer, &allowed.name));
+                    }
                 }
             }
-        }
-        for (_, program) in &programs {
             // Nobody waits for something that is there already, or can never come.
-            let is_mine = |child: &Program| {
-                child.creator.map(|creator| at(creator).number) == Some(program.number)
-            };
             match program.kept {
                 Some(Kept::Wait(Some(child))) => {
-                    assert!(is_mine(at(child)) && at(child).state == State::Running);
+                    let child = at(child);
+                    assert_eq!(child.creator, Some(place));
+                    assert!(matches!(child.state, State::Running | State::Ending(_)));
                 }
                 Some(Kept::Wait(None)) => {
-                    let mine = || programs.iter().filter(|(_, child)| is_mine(child));
-                    assert!(mine().any(|(_, child)| child.state == State::Running));
-                    let ended = |child: &Program| matches!(child.state, State::Ended { .. });
-                    assert!(!mine().any(|(_, child)| ended(child)));
+                    assert!(program.begun > 0 && program.results.is_empty());
                 }
-                Some(Kept::Connect(name)) => assert!(!services.contains(&name.words())),
+                Some(Kept::Connect(name)) => {
+                    let server = table.server(&name).map(at);
+                    let announces = |server: &Program| server.next_announcement().is_some();
+                    assert!(server.is_none_or(announces));
+                }
                 None => {}
             }
         }
-    }
-
-    /// Checks what a program watches, and what it can still ask for.
-    fn check_news(&self, program: &Program, numbers: &BTreeSet<u64>) {
-        for (index, watched) in program.watched.iter().enumerate() {
-            if *watched {
-                let place = crate::machine::Place::new(index).unwrap();
-                let watched = self.programs.table.get(place).expect("a program");
-                assert_eq!(watched.state, State::Running);
-            }
-        }
-        let news: Vec<u64> = program.news.iter().flatten().map(|n| n.get()).collect();
-        let is_first = |index| {
-            program
-                .news
-                .get::<usize>(index)
-                .is_some_and(Option::is_some)
-        };
-        assert!((0..news.len()).all(is_first), "a gap in the news");
-        assert_eq!(news.iter().collect::<BTreeSet<_>>().len(), news.len());
-        for ended in news.iter().filter(|number| numbers.contains(number)) {
-            assert_eq!(self.programs.table.running(*ended), None);
-        }
-        let watched = program.watched.iter().filter(|watched| **watched).count();
-        assert!(watched + news.len() <= 128);
     }
 }

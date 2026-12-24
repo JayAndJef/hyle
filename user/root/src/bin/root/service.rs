@@ -1,14 +1,15 @@
 //! Connects the library with the loop of the runtime.
 
-use protocol::programs::Ending;
+use protocol::programs::{Ending, Priority};
 use protocol::{Badge, Error, Failure, Message, ProgramNumber, TypedAnswer, TypedRequest};
-use root::machine::PLACES;
+use root::machine::Place;
 use root::memory::Memory;
 use root::program_machine::Capability;
-use root::programs::{Answers, Outside, Programs};
+use root::programs::{Answers, CLEANER, Outside, Programs};
 use runtime::kernel;
 use runtime::server::{AfterFault, Call, Context, Fault, Kept, Outcome, Server};
 
+use crate::cleaner;
 use crate::real::{Real, slot_of};
 use crate::serial::say;
 
@@ -40,19 +41,23 @@ impl TypedAnswer for Raw {
     }
 }
 
-/// The requests that are answered later, with the programs that wait.
-type Waiting = [Option<(ProgramNumber, Kept)>; PLACES];
+/// The requests that are answered later, by the places of the programs that wait.
+type Waiting = [Option<Kept>];
 
 /// The whole root program.
 pub struct Service {
     /// The process server.
-    pub programs: &'static mut Programs,
+    pub programs: Programs<'static>,
     /// The memory server.
     pub memory: Memory<'static>,
     /// The kernel.
     pub machine: Real,
     /// Who waits for an answer.
-    waiting: Waiting,
+    waiting: &'static mut Waiting,
+    /// The request of the cleaner, if it waits for work.
+    cleaner: Option<Kept>,
+    /// The priority of the cleaner.
+    priority: Priority,
 }
 
 /// The answers that the library gives while it handles one message.
@@ -65,29 +70,46 @@ struct Replies<'a, 'b> {
     asking: Option<ProgramNumber>,
     /// The answer for that program.
     answer: Option<Message>,
+    /// Where that program is, if it gets its answer later.
+    kept_at: Option<Place>,
     /// Whether the Thread with the fault continues.
     continues: bool,
 }
 
-/// Takes the request of a program out of the list.
-fn take(waiting: &mut Waiting, program: ProgramNumber) -> Option<Kept> {
-    let is_wanted = |entry: &&mut Option<(ProgramNumber, Kept)>| {
-        entry.as_ref().is_some_and(|(number, _)| *number == program)
-    };
-    let entry = waiting.iter_mut().find(is_wanted)?;
-    entry.take().map(|(_, kept)| kept)
+/// Adds the capability that comes with an answer.
+fn with_capability(answer: Message, capability: Option<Capability>) -> Message {
+    Message {
+        capability: capability.map(slot_of),
+        ..answer
+    }
+}
+
+/// Takes the kept request of the program at a place out of the list.
+fn take(waiting: &mut Waiting, place: Place) -> Option<Kept> {
+    waiting.get_mut(place.index())?.take()
 }
 
 impl Answers for Replies<'_, '_> {
     fn answer(&mut self, program: ProgramNumber, answer: Message, capability: Option<Capability>) {
-        let answer = Message {
-            capability: capability.map(slot_of),
-            ..answer
-        };
         if self.asking == Some(program) {
             self.asking = None;
-            self.answer = Some(answer);
-        } else if let Some(kept) = take(self.waiting, program) {
+            self.answer = Some(with_capability(answer, capability));
+        }
+    }
+
+    fn keep(&mut self, place: Place, _: ProgramNumber) {
+        self.kept_at = Some(place);
+    }
+
+    fn answer_kept(
+        &mut self,
+        place: Place,
+        _: ProgramNumber,
+        answer: Message,
+        capability: Option<Capability>,
+    ) {
+        if let Some(kept) = take(self.waiting, place) {
+            let answer = with_capability(answer, capability);
             self.context.answer(kept, Ok(Raw(answer)));
         }
     }
@@ -97,33 +119,51 @@ impl Answers for Replies<'_, '_> {
     }
 }
 
+/// What the library has decided about one message.
+struct Decision {
+    /// The answer for the program that asks, if there is one now.
+    answer: Option<Message>,
+    /// Where that program is, if it gets its answer later.
+    kept_at: Option<Place>,
+    /// Whether the Thread with a fault continues.
+    continues: bool,
+}
+
 impl Service {
-    /// Puts the parts together.
-    pub fn new(programs: &'static mut Programs, memory: Memory<'static>, machine: Real) -> Self {
+    /// Puts the parts together. `waiting` has an entry for each place, and all are empty.
+    pub fn new(
+        programs: Programs<'static>,
+        memory: Memory<'static>,
+        machine: Real,
+        waiting: &'static mut Waiting,
+    ) -> Self {
         Self {
             programs,
             memory,
             machine,
-            waiting: [const { None }; PLACES],
+            waiting,
+            cleaner: None,
+            priority: Priority::INIT,
         }
     }
 
-    /// Lets the library handle a message. Returns the answer for the program that asks, if
-    /// there is one now, and whether the Thread with a fault continues.
-    fn handle(
+    /// Lets the library do something, with everything around it. `asking` is the program
+    /// whose request is being handled.
+    fn with_library(
         &mut self,
         context: &mut Context<'_, Raw>,
-        badge: Badge,
-        message: &Message,
-    ) -> (Option<Message>, bool) {
+        asking: Option<ProgramNumber>,
+        action: impl FnOnce(
+            &mut Programs<'static>,
+            &mut Outside<'_, Memory<'static>, Real, Replies<'_, '_>>,
+        ),
+    ) -> Decision {
         let mut replies = Replies {
             context,
-            waiting: &mut self.waiting,
-            asking: match badge {
-                Badge::Request(program) => Some(program),
-                Badge::Fault { .. } => None,
-            },
+            waiting: self.waiting,
+            asking,
             answer: None,
+            kept_at: None,
             continues: false,
         };
         let mut outside = Outside {
@@ -131,14 +171,63 @@ impl Service {
             machine: &mut self.machine,
             answers: &mut replies,
         };
-        self.programs.handle(&mut outside, badge, message);
-        let result = (replies.answer, replies.continues);
+        action(&mut self.programs, &mut outside);
+        let decision = Decision {
+            answer: replies.answer,
+            kept_at: replies.kept_at,
+            continues: replies.continues,
+        };
         if let Some(ending) = self.programs.init_ending() {
             finish(ending);
         }
-        result
+        // The cleaner is only as urgent as whoever waits for its work.
+        if let Some(priority) = self.programs.work_priority() {
+            if priority != self.priority {
+                cleaner::set_priority(priority);
+                self.priority = priority;
+            }
+            if let Some(kept) = self.cleaner.take() {
+                context.answer(kept, Ok(Raw(NOTHING)));
+            }
+        }
+        decision
+    }
+
+    /// Lets the library handle a message.
+    fn handle(
+        &mut self,
+        context: &mut Context<'_, Raw>,
+        badge: Badge,
+        message: &Message,
+    ) -> Decision {
+        let asking = match badge {
+            Badge::Request(program) => Some(program),
+            Badge::Fault { .. } => None,
+        };
+        self.with_library(context, asking, |programs, outside| {
+            programs.handle(outside, badge, message);
+        })
+    }
+
+    /// Does one step of the work that is left. If there is more, the cleaner gets its answer
+    /// at once, and asks again behind everybody who waits already.
+    ///
+    /// # Errors
+    /// [`Error::LimitReached`] if the request cannot be kept, which never happens.
+    fn clean(&mut self, call: &mut Call<'_, Raw>) -> Result<Outcome<Raw>, Error> {
+        self.with_library(call, None, |programs, outside| {
+            programs.step(outside);
+        });
+        if self.programs.work_priority().is_some() {
+            return Ok(Outcome::Answer(Raw(NOTHING)));
+        }
+        self.cleaner = Some(call.keep()?);
+        Ok(Outcome::Kept)
     }
 }
+
+/// The answer for the cleaner, which does not look at it.
+const NOTHING: Message = Message::success([0; 4]);
 
 /// Says how `init` has ended. Nothing is left to do then.
 fn finish(ending: Ending) -> ! {
@@ -159,23 +248,35 @@ impl Server for Service {
 
     fn request(&mut self, request: Raw, call: &mut Call<'_, Raw>) -> Result<Outcome<Raw>, Error> {
         let client = call.client();
-        let (answer, _) = self.handle(call, Badge::Request(client), &request.0);
-        if let Some(answer) = answer {
+        if client == CLEANER {
+            return self.clean(call);
+        }
+        let decision = self.handle(call, Badge::Request(client), &request.0);
+        if let Some(answer) = decision.answer {
             return Ok(Outcome::Answer(Raw(answer)));
         }
-        // There is one more Reply than programs, so this cannot fail.
-        let kept = call.keep()?;
-        // The loop has given up the last request of this program, so there is a free place.
-        let free = self.waiting.iter_mut().find(|entry| entry.is_none());
-        *free.ok_or(Error::LimitReached)? = Some((client, kept));
+        // The library always says where the program is if it gives no answer. And there are two
+        // more Replies than places: one for the cleaner, and one that is always free. So both
+        // of these cannot fail.
+        let place = decision.kept_at.ok_or(Error::Gone)?;
+        let entry = self.waiting.get_mut(place.index()).ok_or(Error::Gone)?;
+        *entry = Some(call.keep()?);
         Ok(Outcome::Kept)
     }
 
     fn given_up(&mut self, client: ProgramNumber) {
-        take(&mut self.waiting, client);
+        if client == CLEANER {
+            self.cleaner = None;
+        } else if let Some(place) = self.programs.place(client) {
+            take(self.waiting, place);
+        }
     }
 
     fn fault(&mut self, fault: Fault, context: &mut Context<'_, Raw>) -> AfterFault {
+        assert!(
+            fault.program != CLEANER,
+            "the cleaner has crashed: {fault:?}"
+        );
         let badge = Badge::Fault {
             program: fault.program,
             thread: fault.thread,
@@ -185,9 +286,10 @@ impl Server for Service {
             words: [fault.number, fault.address, fault.code, fault.instruction],
             capability: None,
         };
-        match self.handle(context, badge, &message) {
-            (_, true) => AfterFault::Continue,
-            (_, false) => AfterFault::NoAnswer,
+        if self.handle(context, badge, &message).continues {
+            AfterFault::Continue
+        } else {
+            AfterFault::NoAnswer
         }
     }
 }

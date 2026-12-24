@@ -4,14 +4,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::string::String;
 use std::vec::Vec;
 
 use protocol::memory::{Access, Answer, Limit, PROGRAM_PAGES, Request, VERSION};
-use protocol::programs::{ObjectKind, StartAddress};
+use protocol::programs::{ObjectKind, PortRange, StartAddress};
 use protocol::{Error, ProgramNumber};
 
-use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, PLACES, Parts, Place};
+use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
 use crate::memory::Memory;
 use crate::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
 use crate::programs::memory::{Fill, MemoryServer, ObjectFrames, Others, Outcome};
@@ -21,6 +20,7 @@ use crate::programs::memory::{Fill, MemoryServer, ObjectFrames, Others, Outcome}
 pub(super) enum Event {
     DestroyThread(usize),
     TakeRoot(usize),
+    TakePorts(usize),
     Disconnect(usize),
     DropNotification(usize),
     DestroyObjects(usize),
@@ -92,7 +92,8 @@ pub(super) struct Fake {
     pub(super) arrived: Option<Arrived>,
     /// Which Notifications were signalled.
     pub(super) signals: Vec<u64>,
-    pub(super) printed: String,
+    /// The ports of each program that has some.
+    pub(super) ports: BTreeMap<usize, PortRange>,
     pub(super) events: Events,
 }
 
@@ -174,6 +175,17 @@ impl ProgramMachine for Fake {
         assert!(self.roots.remove(&place.index()).is_some());
     }
 
+    fn give_ports(&mut self, place: Place, ports: PortRange) {
+        let thread = self.threads[&place.index()];
+        assert_eq!(thread.started, None, "slot 2 belongs to the program now");
+        assert_eq!(self.ports.insert(place.index(), ports), None);
+    }
+
+    fn take_ports(&mut self, place: Place) {
+        self.note(Event::TakePorts(place.index()));
+        assert!(self.ports.remove(&place.index()).is_some());
+    }
+
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64) {
         let thread = self.threads.get_mut(&place.index()).unwrap();
         assert_eq!(thread.started, None);
@@ -243,10 +255,6 @@ impl ProgramMachine for Fake {
     fn discard_arrived(&mut self) {
         assert!(self.arrived.take().is_some());
     }
-
-    fn print(&mut self, text: &str) {
-        self.printed.push_str(text);
-    }
 }
 
 impl Machine for Fake {
@@ -284,6 +292,10 @@ impl Machine for Fake {
         self.ram().make_page(frame, contents);
     }
 
+    fn make_kept_table(&mut self, block: Frame, place: Place) {
+        self.ram().make_kept_table(block, place);
+    }
+
     fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
         self.ram().make_cap_table(chunk, place);
     }
@@ -311,29 +323,22 @@ impl Machine for Fake {
 
 /// What the tests need to know about a memory server.
 pub(super) trait Checked: MemoryServer {
-    /// Whether this is the real one, whose decisions the model does not know.
-    const IS_REAL: bool;
-
     /// Checks its notes, and that it has a program at exactly these places.
     fn check(&self, machine: &Fake, places: &BTreeSet<usize>);
 }
 
 impl Checked for FakeMemory {
-    const IS_REAL: bool = false;
-
     fn check(&self, _: &Fake, places: &BTreeSet<usize>) {
         assert!(self.limits.keys().eq(places));
     }
 }
 
 impl Checked for Memory<'_> {
-    const IS_REAL: bool = true;
-
     fn check(&self, machine: &Fake, places: &BTreeSet<usize>) {
         // This also checks that nothing is left at an empty place.
         self.check(machine.ram.as_ref().unwrap());
         let has_frames = |place: &usize| self.object_frames(Place::new(*place).unwrap()).is_some();
-        let found: BTreeSet<usize> = (0..PLACES).filter(has_frames).collect();
+        let found: BTreeSet<usize> = (0..self.places()).filter(has_frames).collect();
         assert_eq!(found, *places);
     }
 }
@@ -342,6 +347,11 @@ impl Checked for Memory<'_> {
 #[derive(Debug, Default)]
 pub(super) struct FakeMemory {
     pub(super) free: u64,
+    /// How many more steps the end of the memory of each program takes. Without an entry, it
+    /// is one.
+    pub(super) steps: BTreeMap<usize, u32>,
+    /// How many Pages count for a program because of those that it has created, by place.
+    pub(super) given: BTreeMap<usize, u64>,
     /// The limit of each program, by place.
     pub(super) limits: BTreeMap<usize, Limit>,
     /// How many Pages of archive each program has, by place.
@@ -366,13 +376,32 @@ impl MemoryServer for FakeMemory {
         self.free
     }
 
-    fn create(&mut self, _: &mut impl Machine, place: Place, limit: Limit) -> Result<(), Error> {
-        self.free = self
-            .free
-            .checked_sub(PROGRAM_PAGES)
-            .ok_or(Error::OutOfMemory)?;
+    fn create(
+        &mut self,
+        _: &mut impl Machine,
+        place: Place,
+        limit: Limit,
+        creator: Option<Place>,
+    ) -> Result<(), Error> {
+        if let Some(creator) = creator {
+            let given = self.given[&creator.index()] + limit.get();
+            if PROGRAM_PAGES + given > self.limits[&creator.index()].get() {
+                return Err(Error::LimitReached);
+            }
+        }
+        let free = self.free.checked_sub(PROGRAM_PAGES);
+        self.free = free.ok_or(Error::OutOfMemory)?;
         assert_eq!(self.limits.insert(place.index(), limit), None);
+        assert_eq!(self.given.insert(place.index(), 0), None);
+        if let Some(creator) = creator {
+            *self.given.get_mut(&creator.index()).unwrap() += limit.get();
+        }
         Ok(())
+    }
+
+    fn count_less(&mut self, creator: Place, pages: u64) {
+        let given = self.given.get_mut(&creator.index()).unwrap();
+        *given = given.checked_sub(pages).expect("it has not given so much");
     }
 
     fn add_archive(&mut self, _: &mut impl Machine, place: Place, pages: u32) -> Result<(), Error> {
@@ -417,8 +446,9 @@ impl MemoryServer for FakeMemory {
         match request {
             Request::Describe => Ok(Answer::Describe { version: VERSION }),
             Request::Usage => Ok(Answer::Usage {
-                used: PROGRAM_PAGES,
+                used: PROGRAM_PAGES + self.given[&place.index()],
                 limit,
+                given: self.given[&place.index()],
             }),
             Request::Share { program, .. } => {
                 let other = others.find(place, program).ok_or(Error::NotFound)?;
@@ -445,11 +475,20 @@ impl MemoryServer for FakeMemory {
         }
     }
 
-    fn end(&mut self, _: &mut impl Machine, place: Place) {
+    fn end(&mut self, _: &mut impl Machine, place: Place) -> bool {
+        if let Some(steps) = self.steps.get_mut(&place.index()) {
+            *steps -= 1;
+            if *steps == 0 {
+                self.steps.remove(&place.index());
+            }
+            return false;
+        }
         let event = Event::FreeMemory(place.index());
         self.events.borrow_mut().push(event);
         assert!(self.limits.remove(&place.index()).is_some());
+        assert_eq!(self.given.remove(&place.index()), Some(0));
         self.archives.remove(&place.index());
         self.free += PROGRAM_PAGES;
+        true
     }
 }

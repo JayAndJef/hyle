@@ -7,7 +7,7 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use protocol::memory::{MAX_BORROWED, MAX_RANGES, MAX_SHARES};
+use protocol::memory::{MAX_BORROWED, MAX_RANGES};
 
 use super::index::FrameNote;
 use super::*;
@@ -48,14 +48,19 @@ impl Memory<'_> {
     /// If something is wrong.
     pub fn check(&self, fake: &Fake) {
         let mut owners = Owners::default();
-        for place in (0..PLACES).filter_map(Place::new) {
-            match self.program(place) {
-                Some(program) => self.check_program(place, program, fake, &mut owners),
-                None => assert!(fake.is_empty(place), "{place:?} has left something"),
+        let mut used_places = Vec::new();
+        for place in (0..self.programs.len()).filter_map(Place::new) {
+            if let Some(program) = self.program(place) {
+                used_places.push(place);
+                let entries = self.index.entries(program.tree);
+                self.check_program(place, program, &entries, fake, &mut owners);
+                for (key, frame, note) in entries {
+                    self.check_note(place, program, key, frame, note, &mut owners);
+                }
             }
         }
-        for (key, frame, note) in self.index.entries() {
-            self.check_note(key, frame, note, &mut owners);
+        for place in fake.places() {
+            assert!(used_places.contains(&place), "{place:?} has left something");
         }
         self.check_blocks(fake, &owners);
         self.frames.check();
@@ -64,25 +69,36 @@ impl Memory<'_> {
     /// Writes down all notes, so that a test can see whether something has changed.
     #[must_use]
     pub fn notes(&self) -> String {
-        let programs: Vec<_> = (0..PLACES)
+        let programs: Vec<_> = (0..self.programs.len())
             .filter_map(|index| self.program(Place::new(index)?))
             .map(|program| {
                 let borrowed: Vec<_> = program.borrowed.iter().flatten().collect();
-                let numbers = (program.limit, program.used, program.archive_pages);
+                let numbers = (program.limit, program.used, program.given);
+                let numbers = (numbers, program.archive_pages, program.offered);
                 let ranges = program.ranges.as_slice();
-                let shares = program.shares.as_slice();
-                format!("{numbers:?} {ranges:?} {shares:?} {borrowed:?}")
+                let shares: Vec<_> = program.shares.iter().flatten().collect();
+                let tree = self.index.entries(program.tree);
+                format!("{numbers:?} {ranges:?} {shares:?} {borrowed:?} {tree:?}")
             })
             .collect();
-        let rest = (&self.frames, &self.index, self.next_share);
+        let rest = (&self.frames, self.next_share);
         format!("{programs:?} {rest:?}")
     }
 
     /// Checks one program, and notes the blocks that it has outside the index.
-    fn check_program(&self, place: Place, program: &Program, fake: &Fake, owners: &mut Owners) {
+    fn check_program(
+        &self,
+        place: Place,
+        program: &Program,
+        entries: &[(Key, Frame, FrameNote)],
+        fake: &Fake,
+        owners: &mut Owners,
+    ) {
         if let Some(core) = program.core {
             let space = Some(Object::AddressSpace(place));
             owners.claim(core.address_space, Parts::Halves, space);
+            let kept = Some(Object::KeptTable(place));
+            owners.claim(core.kept_table, Parts::Halves, kept);
             let old = owners.chunks.insert(core.cap_table, place);
             assert_eq!(old, None, "a CapTable has two owners");
             // The module for programs decides what is in these two.
@@ -102,19 +118,19 @@ impl Memory<'_> {
             }
         }
         let borrowed: Vec<_> = ranges.iter().filter_map(|range| range.borrowed).collect();
-        let entries = program.borrowed.iter().flatten().count();
-        assert_eq!(borrowed.len(), entries, "borrowed ranges of {place:?}");
+        let known = program.borrowed.iter().flatten().count();
+        assert_eq!(borrowed.len(), known, "borrowed ranges of {place:?}");
         assert!(ranges.len() as u64 <= MAX_RANGES, "too many ranges");
-        assert!(entries as u64 <= MAX_BORROWED, "too many borrowed ranges");
-        assert!(program.shares.as_slice().len() as u64 <= MAX_SHARES);
+        assert!(known as u64 <= MAX_BORROWED, "too many borrowed ranges");
 
-        let mut used = CORE_PAGES;
+        // Only the module for programs knows whether `given` is right.
+        let mut used = CORE_PAGES + program.given;
         for range in ranges {
             let Some(number) = range.borrowed else {
                 self.check_pages(place, range.span);
                 continue;
             };
-            used += rooms_for(range.span.count);
+            used += room_pages(range.span.count);
             self.check_borrow(place, program, *range, number, owners);
         }
         self.check_pages(place, STACK);
@@ -123,23 +139,22 @@ impl Memory<'_> {
             count: program.archive_pages,
         };
         self.check_pages(place, archive);
-        for (key, _, _) in self.index.entries() {
+        for (key, _, _) in entries {
             used += match key.parts() {
-                (Some(owner), 0, _) if owner == place => 1,
-                (Some(owner), _, _) if owner == place => TABLE_PAGES,
-                _ => 0,
+                (0, _) => 1,
+                _ => TABLE_PAGES,
             };
         }
         assert_eq!(program.used, used, "what counts for {place:?}");
         assert!(used <= program.limit, "{place:?} exceeds its limit");
         self.check_shares(place, program);
-        self.check_mapped(place, program, fake);
+        self.check_mapped(place, program, entries, fake);
     }
 
     /// Checks that each of these Pages has a frame.
     fn check_pages(&self, place: Place, span: Span) {
         for page in span.first..span.end() {
-            let frame = self.index.find(Key::new(place, 0, page));
+            let frame = self.find(place, Key::new(0, page));
             assert!(frame.is_some(), "{place:?} has no frame for Page {page:#x}");
         }
     }
@@ -168,21 +183,42 @@ impl Memory<'_> {
                 range: number,
                 number: part,
             };
-            owners.claim(*room, Parts::Quarters, Some(object));
+            owners.claim(*room, Parts::Halves, Some(object));
         }
-        let owner = number_of_share
-            .owner()
-            .and_then(|place| self.program(place));
-        let share = owner.and_then(|owner| owner.share(number_of_share));
+        let share = self.share_with(number_of_share);
         let found = share.map(|s| (s.borrower, s.mapped, s.span.count, s.access.into()));
         let expected = (place, Some(number), range.span.count, range.access);
         assert_eq!(found, Some(expected), "the share of {range:?}");
     }
 
+    /// Returns the share with this number.
+    fn share_with(&self, number: ShareNumber) -> Option<Share> {
+        let share = self.share_at(number.entry()?);
+        share.filter(|share| share.number == number)
+    }
+
+    /// Returns the entries of everything that others share with this program.
+    fn offered_to(&self, program: &Program) -> Vec<u32> {
+        let share = |item| self.share_at(ShareEntry::from_number(item)?);
+        program.offered.items(|item| Some(share(item)?.links))
+    }
+
     /// Checks that a program shares only Pages of its own, and that the others know of it.
     fn check_shares(&self, place: Place, program: &Program) {
-        for share in program.shares.as_slice() {
-            assert_eq!(share.number.owner(), Some(place));
+        if !program.offered.is_empty() {
+            for item in self.offered_to(program) {
+                let share = ShareEntry::from_number(item).and_then(|entry| self.share_at(entry));
+                let borrower = share.map(|share| share.borrower);
+                assert_eq!(borrower, Some(place), "a list with a wrong share");
+            }
+        }
+        for (index, share) in program.shares.iter().enumerate() {
+            let Some(share) = share else { continue };
+            let entry = ShareEntry {
+                owner: place,
+                index,
+            };
+            assert_eq!(share.number.entry(), Some(entry));
             for page in share.span.first..share.span.end() {
                 let range = program.ranges.find(page);
                 let is_right = range.is_some_and(|range| {
@@ -191,7 +227,14 @@ impl Memory<'_> {
                 assert!(is_right, "{place:?} shares Page {page:#x} of {range:?}");
             }
             let borrower = self.program(share.borrower);
-            assert!(borrower.is_some(), "{share:?} is for nobody");
+            let offered = borrower.map(|borrower| self.offered_to(borrower));
+            let is_listed = offered
+                .zip(entry.number())
+                .is_some_and(|(all, n)| all.contains(&n));
+            assert!(
+                is_listed,
+                "{share:?} is for nobody, or that one does not know"
+            );
             if let Some(number) = share.mapped {
                 let borrow = borrower.and_then(|program| program.borrow(number));
                 let back = borrow.and_then(|borrow| borrow.share);
@@ -201,11 +244,16 @@ impl Memory<'_> {
     }
 
     /// Checks that a program can use exactly the Pages that the notes say.
-    fn check_mapped(&self, place: Place, program: &Program, fake: &Fake) {
+    fn check_mapped(
+        &self,
+        place: Place,
+        program: &Program,
+        entries: &[(Key, Frame, FrameNote)],
+        fake: &Fake,
+    ) {
         let mut mapped: BTreeMap<u64, (Frame, Access)> = BTreeMap::new();
-        for (key, frame, note) in self.index.entries() {
-            if let (Some(owner), 0, page) = key.parts()
-                && owner == place
+        for &(key, frame, note) in entries {
+            if let (0, page) = key.parts()
                 && note.progress == Progress::Mapped
             {
                 let access = match self.area(place, page) {
@@ -221,15 +269,13 @@ impl Memory<'_> {
             let Some((borrow, number)) = borrow.and_then(|b| Some((b, b.share?))) else {
                 continue;
             };
-            let owner = number.owner();
-            let share = owner.and_then(|owner| self.program(owner)?.share(number));
-            let Some((owner, share)) = owner.zip(share) else {
+            let Some((entry, share)) = number.entry().zip(self.share_with(number)) else {
                 continue;
             };
             let pages = (range.span.first..range.span.end()).zip(share.span.first..);
             for ((page, theirs), offset) in pages.zip(0..=u8::MAX) {
                 if borrow.is_mapped(offset) {
-                    let frame = self.index.find(Key::new(owner, 0, theirs));
+                    let frame = self.find(entry.owner, Key::new(0, theirs));
                     let frame = frame.unwrap_or(Frame(u32::MAX));
                     let old = mapped.insert(page * PAGE_SIZE, (frame, range.access));
                     assert_eq!(old, None, "Page {page:#x} is mapped twice");
@@ -246,18 +292,18 @@ impl Memory<'_> {
         );
     }
 
-    /// Checks one entry of the index, and notes its frame.
-    fn check_note(&self, key: Key, frame: Frame, note: FrameNote, owners: &mut Owners) {
-        let (place, level, page) = key.parts();
-        let owner = place.and_then(|place| Some((place, self.program(place)?)));
-        assert!(
-            owner.is_some(),
-            "{frame:?} belongs to {place:?}, which is empty"
-        );
-        let Some((place, program)) = owner else {
-            return;
-        };
-        assert_eq!(self.index.find(key), Some(frame), "two frames for {key:?}");
+    /// Checks one entry of a tree, and notes its frame.
+    fn check_note(
+        &self,
+        place: Place,
+        program: &Program,
+        key: Key,
+        frame: Frame,
+        note: FrameNote,
+        owners: &mut Owners,
+    ) {
+        let (level, page) = key.parts();
+        assert_eq!(self.find(place, key), Some(frame), "two frames for {key:?}");
         if level == 0 {
             let area = self.area(place, page);
             assert!(

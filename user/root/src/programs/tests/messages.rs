@@ -46,7 +46,9 @@ fn other_labels_are_unknown_operations() {
         // There is no `buffer`.
         0x2_0001,
         0x2_000f,
-        0x2_001f,
+        // Nor an operation 30.
+        0x2_001e,
+        0x2_0021,
         0x3_0000,
         0x1_0002_0000,
         u64::MAX,
@@ -62,7 +64,7 @@ fn other_labels_are_unknown_operations() {
 fn words_that_are_not_used_have_to_be_0() {
     let mut world = World::new();
     // The number of words that each operation uses, from 16 on.
-    let used = [3, 4, 4, 3, 1, 1, 1, 1, 3, 3, 3, 0, 1, 0, 4];
+    let used = [3, 4, 4, 3, 1, 1, 1, 1, 3, 3, 3, 0, 1, 0, 4, 3, 1];
     for (operation, used) in (0x2_0010..).zip(used) {
         for word in used..4 {
             // All other words are wrong too, but this counts first.
@@ -214,7 +216,7 @@ fn requests_of_protocol_1_go_to_the_memory_server() {
     let mut world = World::new();
     let child = world.spawn(1, &[]);
     let answer = send(&mut world, child, 0x1_0014, [0; 4]);
-    assert_eq!(answer, Message::success([80, 100, 0, 0]));
+    assert_eq!(answer, Message::success([80, 1000, 0, 0]));
     let answer = send(&mut world, child, 0x1_0014, [0, 1, 0, 0]);
     let expected = Error::InvalidArgument(Argument::Unused);
     assert_eq!(answer, expected.encode());
@@ -256,26 +258,4 @@ fn memory_is_shared_only_with_clients_servers_and_children() {
     world.ok(1, Request::Stop { program: server });
     assert_eq!(allowed(&mut world, client), []);
     assert_eq!(allowed(&mut world, 1), [client, stranger]);
-}
-
-#[test]
-fn print_is_a_permission() {
-    let mut world = World::new();
-    let text = |text| Request::Print {
-        text: protocol::programs::Text::new(text).unwrap(),
-    };
-    let quiet = world.spawn(1, &[(Permission::Connect, "programs")]);
-    let loud = world.spawn(1, &[(Permission::Connect, "print")]);
-    world.ok(1, text("one\n"));
-    assert_eq!(world.machine.printed, "one\n");
-    world.ok(loud, text("32 characters are not too many.\n"));
-    assert_eq!(world.machine.printed, "32 characters are not too many.\n");
-    assert_eq!(world.refused(quiet, text("no")), Error::NotAllowed);
-    assert_eq!(world.machine.printed, "");
-    // What is wrong with the text counts first.
-    let wrong = Error::InvalidArgument(Argument::Word1).encode();
-    for words in [[0; 4], [9, 0, 0, 0], [0x41, 0x41, 0, 0], [0x7f, 0, 0, 0]] {
-        assert_eq!(send(&mut world, quiet, 0x2_001e, words), wrong);
-        assert_eq!(send(&mut world, 1, 0x2_001e, words), wrong);
-    }
 }

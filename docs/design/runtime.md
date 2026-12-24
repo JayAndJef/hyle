@@ -63,6 +63,12 @@ What the loop does so that no server has to:
 | Every request gets an answer | See the next section |
 | The Notification is named in each call | The trait below the loop takes it as an argument of every call that waits |
 
+### Many Replies
+
+A request always gets the first Reply that is free. So those with a kept request are at the front, and the loop remembers how many Replies that are. To find the older request of a program, it looks only at those. This takes time by the number of programs that wait, and not by the number of Replies.
+
+**`LargeLoop`** does the same as `Loop`, but gets its Replies as a slice. The root program uses it, because it knows only at the start how many programs there can be. Everything but the space for the Replies is in one type that both use.
+
 ### No answer gets lost
 
 - **The client has disappeared.** `reply` then fails with `NoCaller`, and `reply_recv` does not even report it. Both mean that the Reply is free again.
@@ -72,7 +78,7 @@ What the loop does so that no server has to:
 
 ### Keeping a request
 
-`keep` returns a `Kept`, which is used up by answering. It holds the slot of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
+`keep` returns a `Kept`, which is used up by answering. It holds the index of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
 
 **Example:** a server has the Replies in the slots 11 and 12.
 

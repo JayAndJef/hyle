@@ -123,36 +123,119 @@ fn a_new_program_does_not_run_and_has_what_the_page_says() {
 fn create_has_its_errors_in_order() {
     // RAM for `init` and two other programs.
     let mut world = World::with_pages(3 * 80);
-    let creator = world.spawn(1, &[(Permission::Connect, "programs")]);
-    let other = world.spawn(1, &[]);
     let mut create = |program, words| error(&mut world, program, 16, words);
+    // `init` has 160 left. That is enough for both, but not for a third one.
+    assert_eq!(create(1, [80, 10, 0, 0]), None);
+    assert_eq!(create(1, [80, 10, 0, 0]), None);
     // Each line has all later mistakes too.
     let cases = [
-        (other, [79, 63, 2, 0], invalid(Argument::Word1)),
-        (other, [80, 63, 2, 0], invalid(Argument::Word2)),
-        (other, [80, 62, 2, 0], invalid(Argument::Word3)),
-        (other, [80, 1, 1, 0], Error::NotAllowed),
-        (creator, [101, 10, 1, 0], Error::NotAllowed),
-        (creator, [100, 11, 1, 0], Error::NotAllowed),
-        (creator, [100, 10, 1, 0], Error::NotFound),
-        (creator, [100, 10, 0, 0], Error::OutOfMemory),
+        ([79, 63, 2, 0], invalid(Argument::Word1)),
+        ([80, 63, 2, 0], invalid(Argument::Word2)),
+        ([80, 62, 2, 0], invalid(Argument::Word3)),
+        ([80, 10, 1, 0], Error::NotFound),
+        ([80, 10, 0, 0], Error::LimitReached),
     ];
-    for (program, words, expected) in cases {
-        assert_eq!(create(program, words), Some(expected), "{words:?}");
+    for (words, expected) in cases {
+        assert_eq!(create(1, words), Some(expected), "{words:?}");
     }
+
+    // With RAM for `init` and one other program, but a limit for more.
+    let mut world = World::new();
+    let creator = world.spawn(1, &[]);
+    world.memory.free = 80;
+    let mut create = |words| error(&mut world, creator, 16, words);
+    let cases = [
+        ([921, 11, 1, 0], Error::NotAllowed),
+        ([921, 10, 1, 0], Error::NotFound),
+        ([921, 10, 0, 0], Error::LimitReached),
+    ];
+    for (words, expected) in cases {
+        assert_eq!(create(words), Some(expected), "{words:?}");
+    }
+    // 80 + 100 leaves enough of the limit, but then there is no RAM.
+    assert_eq!(create([100, 10, 0, 0]), None);
+    assert_eq!(create([821, 10, 0, 0]), Some(Error::LimitReached));
+    assert_eq!(create([820, 10, 0, 0]), Some(Error::OutOfMemory));
     // A program that ends makes room, and no number was lost.
-    world.ok(1, Request::Stop { program: other });
-    assert_eq!(world.child(creator), other + 1);
+    let child = creator + 1;
+    world.ok(creator, Request::Stop { program: child });
+    assert_eq!(world.child(creator), child + 1);
+}
+
+/// Returns what `usage` says about a program: how many Pages count for it, and how many of
+/// them for the programs that it has created.
+fn usage(world: &mut World, program: u64) -> (u64, u64) {
+    let message = protocol::memory::Request::Usage.encode();
+    world.handle(Badge::Request(number(program)), message, None);
+    let [used, _, given, _] = world.last[&program].0.words;
+    (used, given)
+}
+
+/// The table in "What a program gives to others".
+#[test]
+fn the_example_of_what_a_program_gives_to_others() {
+    let mut world = World::new();
+    world.ok(1, create(5000, 10));
+    world.ok(1, begin(2));
+    let (five, six, seven) = (2, 3, 4);
+    assert_eq!(usage(&mut world, five), (80, 0));
+    world.ok(five, create(1000, 10));
+    world.ok(five, begin(six));
+    assert_eq!(usage(&mut world, five), (1080, 1000));
+    world.ok(six, create(600, 10));
+    assert_eq!(usage(&mut world, five), (1080, 1000));
+    assert_eq!(usage(&mut world, six), (680, 600));
+
+    // It still counts while the family is being cleaned up.
+    world.works_at_once = false;
+    assert_eq!(world.ask(six, EXIT), Some(Err(Error::Gone)));
+    while world.step() {
+        if world.programs.work_priority().is_some() {
+            assert_eq!(usage(&mut world, five), (1080, 1000));
+        }
+    }
+    assert_eq!(world.memory.limits.len(), 2, "{seven} is gone too");
+    assert_eq!(usage(&mut world, five), (160, 80));
+    world.ok(five, wait(six));
+    assert_eq!(usage(&mut world, five), (80, 0));
 }
 
 #[test]
-fn offering_programs_is_not_the_permission_to_create() {
+fn give_ports_has_its_errors_in_order() {
     let mut world = World::new();
-    let child = world.child(1);
-    let refused = world.refused(1, allow(child, Permission::Offer, "programs"));
-    assert_eq!(refused, Error::NotAllowed);
-    world.ok(1, begin(child));
-    assert_eq!(world.refused(child, create(80, 0)), Error::NotAllowed);
+    let creator = world.spawn(1, &[]);
+    let new = world.child(creator);
+    let ports = |program, first, count| [program, first, count, 0];
+    let cases = [
+        (creator, ports(99, 0x1_0000, 0), invalid(Argument::Word2)),
+        (creator, ports(99, 0xffff, 0), invalid(Argument::Word3)),
+        (creator, ports(99, 0xffff, 2), invalid(Argument::Word3)),
+        (creator, ports(99, 0x3f8, 8), Error::NotFound),
+        (creator, ports(creator, 0x3f8, 8), Error::NotFound),
+        (creator, ports(new, 0x3f8, 8), Error::NotAllowed),
+        // `init` has not created this one.
+        (1, ports(new, 0x3f8, 8), Error::NotFound),
+        (1, ports(creator, 0x3f8, 8), Error::NotAllowed),
+    ];
+    for (program, words, expected) in cases {
+        let answer = error(&mut world, program, 31, words);
+        assert_eq!(answer, Some(expected), "{words:x?}");
+    }
+    let own = world.child(1);
+    assert_eq!(error(&mut world, 1, 31, ports(own, 0xffff, 1)), None);
+    let again = error(&mut world, 1, 31, ports(own, 0, 1));
+    assert_eq!(again, Some(Error::AlreadyExists));
+    // Another program can have the same ones.
+    let other = world.child(1);
+    assert_eq!(error(&mut world, 1, 31, ports(other, 0xffff, 1)), None);
+    let given: Vec<_> = world.machine.ports.values().collect();
+    assert!(given.iter().all(|p| (p.first(), p.count()) == (0xffff, 1)));
+    assert_eq!(given.len(), 2);
+
+    world.ok(1, begin(own));
+    world.ok(1, Request::Stop { program: own });
+    world.ok(1, Request::Stop { program: other });
+    assert!(world.machine.ports.is_empty());
 }
 
 #[test]
@@ -202,7 +285,7 @@ fn fill_has_its_errors_in_order() {
 #[test]
 fn allow_has_its_errors_in_order() {
     let mut world = World::new();
-    let creator = world.spawn(1, &[(Permission::Connect, "programs")]);
+    let creator = world.spawn(1, &[]);
     let running = world.spawn(creator, &[]);
     let new = world.child(creator);
     let cases = [
@@ -230,7 +313,6 @@ fn a_program_passes_on_only_what_it_may_do() {
     let creator = world.spawn(
         1,
         &[
-            (Permission::Connect, "programs"),
             (Permission::Connect, "in"),
             (Permission::Offer, "out"),
             (Permission::ConnectAndOffer, "both"),
@@ -252,15 +334,13 @@ fn a_program_passes_on_only_what_it_may_do() {
         (both, "out"),
         (both, "both"),
         (both, &own),
-        (connect, "programs"),
     ];
     let refused = [
         (offer, "in"),
         (both, "in"),
         (connect, "other"),
         (connect, "print"),
-        (offer, "programs"),
-        (both, "programs"),
+        (connect, "programs"),
         (connect, &foreign),
         // What the new program may offer by itself, its creator may not.
         (connect, &theirs),
@@ -273,14 +353,10 @@ fn a_program_passes_on_only_what_it_may_do() {
         let error = world.refused(creator, allow(new, permission, text));
         assert_eq!(error, Error::NotAllowed, "{permission:?} {text}");
     }
-    // `init` may do everything but offer the two that are no services.
+    // `init` may do everything.
     let new = world.child(1);
     for text in ["programs", "print"] {
-        world.ok(1, allow(new, connect, text));
-        for permission in [offer, both] {
-            let error = world.refused(1, allow(new, permission, text));
-            assert_eq!(error, Error::NotAllowed);
-        }
+        world.ok(1, allow(new, both, text));
     }
     world.ok(1, allow(new, both, &own));
 }
@@ -327,7 +403,7 @@ fn begin_has_its_errors_in_order() {
 #[test]
 fn only_the_creator_can_name_a_program() {
     let mut world = World::new();
-    let creator = world.spawn(1, &[(Permission::Connect, "programs")]);
+    let creator = world.spawn(1, &[]);
     let new = world.child(creator);
     let running = world.spawn(creator, &[]);
     let ended = world.spawn(creator, &[]);

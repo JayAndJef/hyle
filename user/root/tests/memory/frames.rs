@@ -2,7 +2,7 @@
 
 use root::fake::Fake;
 use root::frames::{ChunkNote, Frames, Need};
-use root::machine::{Chunk, Frame, Parts};
+use root::machine::{Chunk, Frame, Machine, Parts};
 
 /// Takes blocks, and returns whether there were enough. `taken` gets the halves and the
 /// quarters.
@@ -84,9 +84,8 @@ fn fits_says_exactly_what_can_be_taken() {
                 frames.give_back(&mut fake, block);
             }
             for chunk in chunks {
-                // `Fake` knows a chunk as used only after it has become a CapTable.
-                use root::machine::{Machine, Place};
-                fake.make_cap_table(chunk, Place::new(chunk.0 as usize).unwrap());
+                // `Fake` knows a chunk as used only after something was made from it.
+                fake.split(chunk, Parts::Halves);
                 frames.give_back_chunk(&mut fake, chunk);
             }
             assert_eq!(frames.free_frames(), 16);

@@ -29,8 +29,10 @@ fn there_are_128_programs_in_all_states() {
 #[test]
 fn numbers_end_at_48_bits() {
     let mut world = World::new();
-    world.programs.next_number = ProgramNumber::MAX;
-    assert_eq!(world.child(1), ProgramNumber::MAX);
+    // The highest number belongs to the root program's own Thread.
+    assert_eq!(super::super::CLEANER.get(), ProgramNumber::MAX);
+    world.programs.next_number = ProgramNumber::MAX - 1;
+    assert_eq!(world.child(1), ProgramNumber::MAX - 1);
     assert_eq!(world.refused(1, create(80, 0)), Error::LimitReached);
 }
 
@@ -138,31 +140,27 @@ fn a_program_watches_128_with_those_that_have_ended() {
 }
 
 #[test]
-fn the_most_work_for_one_message() {
-    let mut world = World::new();
-    let names = [(Permission::Connect, "programs"), (Permission::Offer, "x")];
-    let creator = world.spawn(1, &names);
-    let clients: Vec<u64> = (0..125).map(|_| world.child(creator)).collect();
-    world.ok(creator, offer("x"));
-    assert_eq!(clients.len(), 125);
-    world.ok(1, stop(creator));
-    // Everything that `creator` has made is gone, with 3 actions and the end of the memory
-    // for each.
-    assert_eq!(world.machine.threads.len(), 1);
-    let events = world.answers.events.borrow().len();
-    assert_eq!(events, 126 * 4 + 1);
-
-    let mut world = World::new();
-    for _ in 0..126 {
-        let client = world.spawn(1, &[(Permission::Connect, "late")]);
-        world.kept(client, connect_later("late"));
+fn storage_of_a_wrong_size_is_refused() {
+    for places in [0, 4097] {
+        assert_eq!(Sizes::new(places), None);
     }
-    world.ok(1, offer("late"));
-    assert_eq!(world.last.len(), 127);
+    let sizes = Sizes::new(2).unwrap();
+    for wrong in 0..5 {
+        let less = |part: usize, size: usize| if part == wrong { size - 1 } else { size };
+        let is_right = Programs::new(Storage {
+            programs: &mut std::vec![Program::EMPTY; less(0, sizes.programs)],
+            numbers: &mut std::vec![0; less(1, sizes.numbers)],
+            services: &mut std::vec![0; less(2, sizes.services)],
+            waiting: &mut std::vec![0; less(3, sizes.waiting)],
+        })
+        .is_some();
+        assert_eq!(is_right, wrong == 4);
+    }
 }
 
+/// `docs/design/root.md` gives this number.
 #[test]
-fn the_size_in_the_comment_is_right() {
-    let size = size_of::<Programs>() / 1024;
-    assert!((220..=240).contains(&size), "{size} KiB");
+fn notes_are_small() {
+    let size = size_of::<Program>();
+    assert!((3 * 1024..=5 * 1024).contains(&size), "{size}");
 }
