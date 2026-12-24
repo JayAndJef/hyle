@@ -60,7 +60,7 @@ A new version may add operations and errors. It never changes what an operation 
 
 **A server answers every message,** also one that it does not understand. It cannot see whether a message came from `call` or from `send`. If nobody waits for the answer, because it was a `send` or because the client has ended, `reply` fails with `NoCaller`, and the server ignores that.
 
-If the capability for an answer has disappeared, `reply` sends nothing. The server then answers with an error instead. Otherwise the client would wait for ever.
+If the capability for an answer has disappeared, `reply` sends nothing. The server then answers `Gone` instead. Otherwise the client would wait for ever.
 
 ### Errors
 
@@ -156,7 +156,7 @@ A server never sends a message to a client. If a client wants to hear of somethi
 
 When it happens, the server calls `signal`, which never waits. The client then asks with an ordinary request what has happened. Several events can lead to one signal, so the client asks until there is nothing more. A signal can also come without an event.
 
-- **The server signals once at the start,** when it takes the capability. So the client asks once in any case, and misses nothing that happened before. It also shows the server whether this is a Notification that it can signal. If not, it deletes the capability and answers `InvalidArgument` with 5 in word 1.
+- **The server signals once at the start,** when it takes the capability. So the client asks once in any case, and misses nothing that happened before. It also shows the server whether this is a Notification that it can signal. If not, it deletes the capability and answers `InvalidArgument` with 5 in word 1. An older Notification then stays.
 - **It goes on until the client ends.** Every event gives a signal, not only the first one. If the client sends another capability with the same request, that one replaces the first.
 - **The client can take the Notification back at any time.** `signal` then fails. The server deletes what it has kept for this, and goes on.
 
@@ -169,7 +169,7 @@ Only the root program knows when a program ends, whether by itself, by a fault, 
 **A server ends:**
 
 1. The root program takes back the memory from which it has made the server's Endpoint and Replies. That also takes away every client's capability for the server. The memory must not hold anything else, and the kernel wakes nobody before this happens.
-2. Each waiting `call` returns `Cancelled` or `NoReply`, and later ones fail with `EmptySlot`. The runtime turns all three into `Gone`. Only if the request carried a capability can `EmptySlot` also mean that this one is missing, so the runtime looks there first.
+2. Each waiting `call` returns `Cancelled` or `NoReply`, and later ones fail with `EmptySlot`. The runtime turns all three into `Gone`. Only if the request carried a capability can `EmptySlot` also mean that this one is missing, so the runtime looks there first. If it is missing or cannot be sent, the runtime returns `InvalidArgument` with 5 without asking the server.
 3. The request may or may not have been carried out.
 
 A client that waits for a *signal* from the server is not in a `call`, so nothing wakes it. That is why it asks to be told when the server ends. To connect gives it the number of the server.
