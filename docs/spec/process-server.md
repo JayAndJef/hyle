@@ -86,7 +86,9 @@ In all three cases, the whole family ends, in two rounds. From the start on, the
 
 When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
 
-**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, with the PageTables and slots that belonged to them, or telling 64 others. Between two steps, the root program answers every request that has come before. So a large family takes longer to end, but holds nobody else up.
+**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, with the PageTables and slots that belonged to them, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
+
+**The cleaning needs processor time,** at the priority of the creator of the family. If several creators wait, all of it is done at the highest of their priorities. Programs with a lower one get their answers meanwhile, but do not run until everything is clean. So the end of a large family still holds them up.
 
 If the root program still keeps a request with the number of the ended program, it answers `Gone` as soon as the Thread is destroyed. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of a program whose Thread has been destroyed also gets `Gone`.
 
@@ -273,7 +275,7 @@ A service ends with its server.
 
 The capability has the rights Write and Extra, and the number of the caller as its badge. If the caller has connected to the same server before, the older capability disappears.
 
-Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers that have not ended: `LimitReached`.
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers whose services have not been [taken back](#how-a-program-ends): `LimitReached`.
 
 ## connect_later
 
