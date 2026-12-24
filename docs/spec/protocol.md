@@ -29,7 +29,7 @@ A client sends every request with `call`, so it always waits for an answer.
 | Words | The arguments, as the page of the protocol says. Words that the request does not use are 0 |
 | Capability | None, unless the page says so |
 
-Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no label of a request can equal `0xfa17`, the label of a fault. Any other label, below 65,536 or from 2^32 on, gets the answer `UnknownOperation`. A server can offer several protocols on one Endpoint.
+Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The protocols from 65,000 on are for tests and examples: they have no page here, and two of them can have the same number. So no label of a request can equal `0xfa17`, the label of a fault. Any other label, below 65,536 or from 2^32 on, gets the answer `UnknownOperation`. A server can offer several protocols on one Endpoint.
 
 | Number | Protocol |
 |---|---|
