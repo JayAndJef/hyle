@@ -353,7 +353,7 @@ Errors, in order:
 
 The new program gets a capability for this one [interrupt](devices.md#interrupts), in the first of its slots 3 to 6 that is empty. It can have up to 4, because one driver can need several: the old controller for keyboard and mouse uses 1 and 12. Each capability is taken back when the program ends, with every copy.
 
-The program connects the interrupt itself, with `bind` and a Notification from [`make`](#make). The root program takes no part in that, and does not see the interrupts. The connection ends with the program, because its Notification does.
+The program connects the interrupt itself, with `bind` and a Notification from [`make`](#make). The root program takes no part in that, and does not see the interrupts. The connection ends with the program if the Notification is its own. If another program has lent it, the [connection stays](devices.md#interrupts) until that Notification is gone, or somebody connects the interrupt again.
 
 **Only `init` can do this,** as for the ports. The root program does not check whether two programs get the same interrupt. Only the last one that calls `bind` hears it, so `init` should give each to one program only.
 
