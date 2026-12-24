@@ -35,7 +35,7 @@ A program has no capability for its own Thread, CapTable, AddressSpace or Pages.
 The root program starts one program by itself: the ELF file with the name `init` in [the archive](archive.md). All others are started by `init`, or by programs that it has started.
 
 - It has the number 1, the priority 62, and a Thread without AVX-512.
-- Its limit is the number of Pages that were free when the root program started. That is more than it can ever get.
+- Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never get that much: it runs out of RAM before it reaches its limit.
 - `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
 - If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
 - If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more.
@@ -233,7 +233,7 @@ A service ends with its server.
 
 The capability has the rights Write and Extra, and the number of the caller as its badge. If the caller has connected to the same server before, the older capability disappears.
 
-Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 servers that have not ended: `LimitReached`.
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers that have not ended: `LimitReached`.
 
 For `programs` and `print`, the answer is `NotFound` if the caller has the permission.
 
