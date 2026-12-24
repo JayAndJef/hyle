@@ -257,7 +257,8 @@ pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: Phys
 }
 
 /// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply and
-/// the Notification whose receiver it is are free then. No register changes. Returns what it was waiting for.
+/// the Notification whose receiver it is are free then. No register changes. Returns
+/// what it was waiting for.
 pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
     let wait = load_wait(mem, thread);
     if let Some(place) = wait.place {
