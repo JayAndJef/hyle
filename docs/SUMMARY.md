@@ -16,6 +16,7 @@
 - [Calling the kernel](spec/abi.md)
 - [The archive](spec/archive.md)
 - [Invariants](spec/invariants.md)
+- [The protocol for servers](spec/protocol.md)
 
 # Design
 
