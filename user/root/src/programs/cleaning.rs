@@ -104,6 +104,22 @@ impl Programs<'_> {
         true
     }
 
+    /// Ends all other programs at once if `init` has ended, and returns how that was. The
+    /// root program calls this after each message. Then it writes the result to the serial
+    /// port and stops.
+    ///
+    /// Without this, the other programs would go on without anybody who supplies them with
+    /// memory or ends them, because they do not need the root program to run. Nobody is left
+    /// who could be held up, so all steps come at once.
+    pub fn end_all(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+    ) -> Option<Ending> {
+        let ending = self.init_ending()?;
+        while self.step(outside) {}
+        Some(ending)
+    }
+
     /// Returns which priority the work for [`step`](Self::step) has, or `None` if there is
     /// none. It is that of the creator that waits for the memory, or of the server whose
     /// clients wait. If there are several, it is the highest one.

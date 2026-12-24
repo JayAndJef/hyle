@@ -85,6 +85,12 @@ impl Memory<'_> {
         format!("{programs:?} {rest:?}")
     }
 
+    /// How many Pages of a program count for others that it has created.
+    #[must_use]
+    pub fn given(&self, place: Place) -> Option<u64> {
+        Some(self.program(place)?.given)
+    }
+
     /// Checks one program, and notes the blocks that it has outside the index.
     fn check_program(
         &self,
