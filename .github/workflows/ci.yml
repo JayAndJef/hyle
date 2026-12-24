@@ -1,8 +1,7 @@
 name: CI
 
-# Runs every check when a pull request is merged into main. That takes hours of paid
-# machine time, so nothing runs before. To check a branch, start it by hand:
-# gh workflow run ci.yml --ref <branch>
+# Runs the quick checks when a pull request is merged into main. The others take hours
+# of paid machine time, so they run locally: cargo xtask ci
 on:
   push:
     branches: [main]
@@ -29,49 +28,3 @@ jobs:
       - run: cargo xtask check
       - name: List what the checks take on trust
         run: cargo xtask trust
-
-  miri:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Miri
-        run: rustup toolchain install nightly-2026-12-01 --profile minimal -c miri,rust-src
-      - run: cargo xtask gate miri
-
-  sequences:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-      - run: cargo xtask gate sequences
-
-  kani:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Kani
-        run: |
-          cargo install --locked kani-verifier@0.69.0
-          cargo kani setup
-      - run: cargo xtask gate kani
-
-  qemu:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install QEMU and xorriso
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 xorriso
-      - run: cargo xtask gate qemu
-      - name: Show what the failed boot printed
-        if: failure()
-        run: cat target/xtask/serial.log
-
-  legacy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: cargo xtask gate legacy

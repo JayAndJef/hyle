@@ -6,7 +6,7 @@ Read `docs/status.md` first. Read `docs/style.md` before writing docs or comment
 
 - `cargo xtask check` before a commit: the quick gates, about a minute. For docs alone, the gates `prose` and `docs` are enough.
 - `cargo xtask gate miri` only after a major change to Rust code, about 10 minutes. Major means new features, changes to `unsafe` code or `mem.rs`, and changes to how objects are made, linked or destroyed. Renames, new types, tests, tools and docs are not.
-- `cargo xtask ci` before a milestone closes: every gate, about half an hour. Adds Miri, Kani, the random sequences, QEMU and the legacy build.
+- `cargo xtask ci` before a milestone closes or a pull request is merged, because GitHub does not run it: every gate, about half an hour. Adds Miri, Kani, the random sequences, QEMU and the legacy build.
 - `cargo xtask gate <name>` for one gate. Full logs are in `target/xtask/<name>.log`.
 
 ## Rules
