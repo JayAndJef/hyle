@@ -9,6 +9,7 @@
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
 //! | [`clients`] | What a server keeps for each client, with buffers, until the client ends |
 //! | [`buffer`] | Copying in and out of memory that a client and a server share |
+//! | `heap` | Memory for `Box` and `Vec` |
 //! | [`stand_in`] | A kernel and a root program on paper, to test servers on any system |
 //! | [`example`] | The smallest server |
 //!
@@ -20,6 +21,7 @@
 //!   system, they would exist twice.
 //! - `panic-handler`: prints the reason of a panic, and ends the program. Not for the first
 //!   program, which has nobody to ask for that.
+//! - `heap`: the module `heap`.
 //! - `stand-in`: the module [`stand_in`], which needs the standard library.
 #![no_std]
 #![cfg_attr(
@@ -40,6 +42,8 @@ pub mod client;
 pub mod clients;
 pub mod either;
 pub mod example;
+#[cfg(feature = "heap")]
+pub mod heap;
 pub mod kernel;
 #[cfg(feature = "program")]
 mod memory;

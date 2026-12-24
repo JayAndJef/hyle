@@ -2,7 +2,7 @@
 
 `user/runtime` is the library on which every program is built. It holds the start of a program, the system calls, and the rules of [the protocol for servers](../spec/protocol.md) that are the same for all of them.
 
-**Not done:** more than one Thread in a program. The parts that ask the root program are tested only with a stand-in, until the root program runs.
+**Not done:** more than one Thread in a program. The heap never gives memory back to the root program, and searches a list for each allocation. The parts that ask the root program are tested only with a stand-in, until the root program runs.
 
 ## Parts
 
@@ -13,6 +13,7 @@
 | `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
 | `slots` | Knows which of the slots 2 to 255 are empty | On the host |
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
+| `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
 | `panic` | Prints the reason of a panic, and ends the program with the code 101 | |
 | `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
 | `calls` | Two small traits: the system calls that `client` and `server` need | |
@@ -22,7 +23,7 @@
 
 "On the host" means with `cargo test`, on the system where locOS is compiled.
 
-Unsafe code is only in `kernel`, `buffer`, `root::memory`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
+Unsafe code is only in `kernel`, `buffer`, `heap`, `root::memory`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
 
 ## A server is a struct
 
@@ -143,6 +144,25 @@ The check is `kcore::elf`, which the kernel uses for the first program. So every
 | `forget_ended`, after each signal | It asks `next_gone` until nobody is left. For each one, it hands out what was kept, and unmaps the buffer |
 
 Every client gets new Pages, which are full of zeros. So no client sees what another one has written.
+
+## The heap
+
+`Heap` keeps a list of free blocks, sorted by address. The list lies in the free blocks themselves. All sizes are multiples of 16 bytes.
+
+1. **An allocation** takes the first block that is large enough. What is left of it before and after stays in the list.
+2. **If there is none,** the heap asks for more Pages: at least 16, so that it does not ask for every small thing. If the root program refuses that, the heap asks for no more than it needs. If that fails too, it returns null.
+3. **Freeing** puts the block back, and joins it with its neighbours if they are free too.
+
+**Example:** a new heap gets a request for 100 bytes. It maps 16 Pages, which are 65,536 bytes, and hands out the first 112. One block of 65,424 bytes is left. After the 112 bytes are freed, there is one block of 65,536 bytes again.
+
+A program puts it to use with two lines, and the feature `heap`:
+
+```rust,ignore
+#[global_allocator]
+static HEAP: Heap = Heap::new();
+```
+
+Tests give the heap memory of their own, through the trait `PageSource`.
 
 ## Testing a server
 

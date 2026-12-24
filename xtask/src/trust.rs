@@ -36,7 +36,7 @@ const UNSAFE: [(&str, &[&str]); 2] = [
     ("crates", &["mem.rs"]),
     (
         "user/runtime",
-        &["buffer.rs", "kernel.rs", "memory.rs", "start.rs"],
+        &["buffer.rs", "heap.rs", "kernel.rs", "memory.rs", "start.rs"],
     ),
 ];
 
