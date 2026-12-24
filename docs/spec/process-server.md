@@ -4,7 +4,7 @@ The process server starts programs, ends them, and connects them with each other
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing interrupts and device memory to a program, handing over a running program to another creator, and a setting for the largest number of programs. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
+**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing device memory to a program, handing over a running program to another creator, and a setting for the largest number of programs. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
 
 ## The life of a program
 
@@ -51,7 +51,8 @@ So a family never has more than the limit of its first program.
 | All other registers | What `set_registers` of [the kernel](abi.md#the-first-program) puts there |
 | Slot 1 | The Endpoint of the root program, for both of its protocols, with the rights Write and Extra and the program's number as the badge |
 | Slot 2 | The ports from [`give_ports`](#give_ports), or nothing. The runtime uses this slot for nothing else |
-| Slots 3 to 255 | Nothing |
+| Slots 3 to 6 | The interrupts from [`give_interrupt`](#give_interrupt), in the order in which `init` has given them, or nothing. The runtime uses these slots for nothing else |
+| Slots 7 to 255 | Nothing |
 
 A program has no capability for its own Thread, CapTable, AddressSpace or Pages. So it can use its slots with `copy`, `move` and `delete`, but cannot make kernel objects or Threads.
 
@@ -133,10 +134,11 @@ A server does this for its clients, and a client that waits for signals for its 
 | 29 | `0x2_001d` | [`next_gone`](#next_gone) | Returns one that has ended |
 | 31 | `0x2_001f` | [`give_ports`](#give_ports) | Hands I/O ports to a new program |
 | 32 | `0x2_0020` | [`unwatch`](#unwatch) | Ends a `watch` |
+| 33 | `0x2_0021` | [`give_interrupt`](#give_interrupt) | Hands an interrupt to a new program |
 
 There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -341,6 +343,29 @@ Errors, in order:
 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
 3. The caller is not `init`: `NotAllowed`.
 4. The program has ports already: `AlreadyExists`.
+
+## give_interrupt
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The number of the interrupt | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program gets a capability for this one [interrupt](devices.md#interrupts), in the first of its slots 3 to 6 that is empty. It can have up to 4, because one driver can need several: the old controller for keyboard and mouse uses 1 and 12. Each capability is taken back when the program ends, with every copy.
+
+The program connects the interrupt itself, with `bind` and a Notification from [`make`](#make). The root program takes no part in that, and does not see the interrupts. The connection ends with the program, because its Notification does.
+
+**Only `init` can do this,** as for the ports. The root program does not check whether two programs get the same interrupt. Only the last one that calls `bind` hears it, so `init` should give each to one program only.
+
+Errors, in order:
+
+1. The number is above 175: `InvalidArgument` with 2.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller is not `init`: `NotAllowed`.
+4. The program has this interrupt already: `AlreadyExists`.
+5. It has 4 others: `LimitReached`.
+
+Some numbers do not exist on a computer. The root program does not check that. The driver learns it from `bind`, which then fails with `InvalidInterrupt`.
 
 ## Example
 
