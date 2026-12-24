@@ -1,0 +1,121 @@
+//! What the process server can do with kernel objects, besides [`Machine`].
+//!
+//! The same rules hold: the library makes sure of everything that the kernel would check,
+//! so a refusal is a mistake in the root program, which must then stop. Only the two
+//! actions that signal can fail, because a program can take its Notification back at any
+//! moment.
+
+use protocol::ProgramNumber;
+use protocol::programs::{ObjectKind, Priority, StartAddress};
+
+use crate::machine::{Frame, Machine, Place};
+
+/// The Thread of a new program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewThread {
+    /// The number of its program.
+    pub number: ProgramNumber,
+    /// Its priority.
+    pub priority: Priority,
+    /// Whether it has 4,096 bytes, and so can use AVX-512. Otherwise it has 2,048.
+    pub avx512: bool,
+}
+
+/// Where the root program keeps its own capability for the connection of a client with a
+/// server. The client gets a copy of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Connection {
+    /// The client.
+    pub client: Place,
+    /// Which of its connections this is, from 0 to 31.
+    pub index: usize,
+}
+
+/// A capability of the root program from which an answer passes a copy to a program. The
+/// root program keeps its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Capability {
+    /// For the Endpoint of the program at this place, with only the Read right.
+    Endpoint(Place),
+    /// For an object from [`ProgramMachine::make_object`], with all rights and no badge.
+    Object {
+        /// The program that has it.
+        place: Place,
+        /// Which of its objects this is, from 0 to 31.
+        index: usize,
+    },
+    /// For the Endpoint of a server, as [`ProgramMachine::connect`] has made it.
+    Connection(Connection),
+}
+
+/// A Notification cannot be signalled: its owner has taken it back, or the capability is
+/// for something else, or lacks the Write right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CannotSignal;
+
+/// The actions about Threads, Endpoints and other small objects.
+///
+/// [`Machine::clear`] destroys what [`make_thread`](Self::make_thread),
+/// [`make_endpoint`](Self::make_endpoint) and [`make_object`](Self::make_object) have made
+/// in a frame, with every capability for it. Those in the slots of the root program
+/// disappear too.
+///
+/// **The arrived capability** is the one that has come with the message that is being
+/// handled. The library uses it only if [`Message::capability`](protocol::Message::capability)
+/// is not `None`.
+pub trait ProgramMachine: Machine {
+    /// Says whether the processor has AVX-512.
+    fn has_avx512(&self) -> bool;
+
+    /// Makes the Thread of a program in this frame, with the CapTable and the AddressSpace
+    /// that `Memory` has made for the same place. Its faults go to the Endpoint of the root
+    /// program, with [`Badge::Fault`](protocol::Badge::Fault). It does not run yet.
+    fn make_thread(&mut self, frame: Frame, place: Place, thread: NewThread);
+
+    /// Puts a capability for the Endpoint of the root program into slot 1 of a new program,
+    /// with the rights Write and Extra and this number as the badge.
+    fn give_root(&mut self, place: Place, number: ProgramNumber);
+
+    /// Undoes [`give_root`](Self::give_root), and takes away every copy.
+    fn take_root(&mut self, place: Place);
+
+    /// Starts the Thread of a new program with these values in `rip`, `rsp` and `rdi`.
+    fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64);
+
+    /// Makes the Endpoint of a program in this frame. It is the first object there.
+    fn make_endpoint(&mut self, frame: Frame, place: Place);
+
+    /// Makes another object of a program in this frame. `index` is from 0 to 31, and each
+    /// one is used once.
+    fn make_object(&mut self, frame: Frame, place: Place, index: usize, kind: ObjectKind);
+
+    /// Makes a capability for the Endpoint of `server`, with the rights Write and Extra and
+    /// the number of the client as the badge. The connection does not exist yet.
+    fn connect(&mut self, connection: Connection, server: Place, number: ProgramNumber);
+
+    /// Ends a connection, and takes away every copy of its capability. It exists.
+    fn disconnect(&mut self, connection: Connection);
+
+    /// Signals through the arrived capability. If that works, moves it to where the root program keeps the Notification of this program. What was kept
+    /// there before is deleted, if its owner has not taken it back already.
+    ///
+    /// # Errors
+    /// [`CannotSignal`] if signalling fails. Nothing has changed then.
+    fn keep_arrived(&mut self, place: Place) -> Result<(), CannotSignal>;
+
+    /// Signals the Notification that is kept for this program.
+    ///
+    /// # Errors
+    /// [`CannotSignal`] if its owner has taken it back. Then nothing is kept any more.
+    fn signal(&mut self, place: Place) -> Result<(), CannotSignal>;
+
+    /// Deletes the capability for the Notification that is kept for this program. Its owner
+    /// may have taken it back already.
+    fn drop_notification(&mut self, place: Place);
+
+    /// Deletes the arrived capability. It can be of any kind.
+    fn discard_arrived(&mut self);
+
+    /// Writes text to the serial port. What the port does not take in time is lost.
+    fn print(&mut self, text: &str);
+}
