@@ -23,10 +23,18 @@ const PIT_MODE: u64 = 0x43;
 /// How often it counts in a second.
 const PIT_CLOCK: u64 = 1_193_182;
 
+/// How often each measurement of time is repeated, from the start.
+///
+/// The computer that runs QEMU can stop it for a moment at any time, which makes a
+/// result worse but never better. So the best one counts. A mistake of the kernel
+/// would make all of them bad.
+const TRIES: usize = 3;
+
 /// Runs all tests of this module.
 pub fn run(info: &BootInfo) {
     refused();
     pit_ticks();
+    device_without_driver();
     sleeping_is_no_free_time();
     fast_device();
     cleaning_up_can_wait();
@@ -101,45 +109,55 @@ fn pit_ticks() {
     assert_eq!(copy, Ok(()));
     let bound = kernel::bind(interrupts, PIT, notification.raw());
     assert_eq!(bound, Ok(()));
-    start_pit(ports, 100);
     let wait = || {
         assert_eq!(kernel::wait(notification), Ok(1));
         assert_eq!(kernel::acknowledge(interrupts, PIT), Ok(()));
     };
-    // The first ones can be from before the new speed.
-    wait();
-    wait();
-    let start = cycles();
-    for _ in 0..20 {
+    let ticks = |per_second| {
+        start_pit(ports, per_second);
+        // The first ones can be from before the new speed.
         wait();
-    }
-    let slow = cycles() - start;
-    start_pit(ports, 400);
-    wait();
-    wait();
-    let start = cycles();
-    for _ in 0..20 {
         wait();
-    }
-    let fast = cycles() - start;
+        let start = cycles();
+        for _ in 0..20 {
+            wait();
+        }
+        cycles() - start
+    };
+    let slow = least(|| ticks(100));
+    let fast = least(|| ticks(400));
     say!("ktest: 20 ticks took {slow} cycles, and {fast} at four times the speed");
     assert!(slow > 2 * fast, "the interrupts do not follow the device");
 
-    // Taking the Notification back ends the connection, and the line is switched off
-    // at the next interrupt. If it was not, these would take most of the time.
-    wait();
-    assert_eq!(kernel::revoke(original), Ok(()));
-    // Only now. Otherwise the line would be off because nobody serves the device.
-    start_pit(ports, 50_000);
-    let disturbed = spin();
     stop_pit();
-    let undisturbed = spin();
-    say!("ktest: {disturbed} rounds next to a device without a driver, {undisturbed} usually");
-    assert!(is_calm(disturbed, undisturbed), "the line is still on");
-    assert_eq!(kernel::acknowledge(interrupts, PIT), Ok(()));
     for slot in [ports, interrupts] {
         assert_eq!(kernel::delete(slot), Ok(()));
     }
+    kit.finish();
+}
+
+/// Taking the Notification back ends the connection, and the line is switched off at
+/// the next interrupt. If it was not, the interrupts would take most of the time.
+fn device_without_driver() {
+    let mut kit = Kit::new();
+    let disturbed = most(|| {
+        let notification = connect_pit(&mut kit);
+        start_pit(PORTS, 100);
+        assert_eq!(kernel::wait(notification), Ok(1));
+        assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
+        // Deleting it would leave the kernel's copy.
+        assert_eq!(kernel::revoke(notification), Ok(()));
+        // Only now. Otherwise the line would be off because nobody serves the
+        // device.
+        start_pit(PORTS, 50_000);
+        let rounds = spin();
+        stop_pit();
+        rounds
+    });
+    let undisturbed = most(spin);
+    say!("ktest: {disturbed} rounds next to a device without a driver, {undisturbed} usually");
+    assert!(is_calm(disturbed, undisturbed), "the line is still on");
+    assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
     kit.finish();
 }
 
@@ -184,6 +202,16 @@ fn spin() -> u64 {
     rounds
 }
 
+/// Returns the largest result of a measurement that is repeated.
+fn most(mut measure: impl FnMut() -> u64) -> u64 {
+    (0..TRIES).map(|_| measure()).max().unwrap_or(0)
+}
+
+/// Returns the smallest result of a measurement that is repeated.
+fn least(mut measure: impl FnMut() -> u64) -> u64 {
+    (0..TRIES).map(|_| measure()).min().unwrap_or(0)
+}
+
 /// Reports whether the kernel can have handled only a few interrupts, by the rounds
 /// that [`spin`] has managed with and without them.
 const fn is_calm(disturbed: u64, undisturbed: u64) -> bool {
@@ -205,11 +233,13 @@ fn cleaning_up_can_wait() {
         cycles() - start
     };
     wait_often();
-    let usual = wait_often();
-    // It has 65,535 slots, and the kernel looks at each one.
-    let table = kit.object(object::CAP_TABLE, 22);
-    assert_eq!(kernel::delete(table), Ok(()));
-    let meanwhile = wait_often();
+    let usual = least(wait_often);
+    let meanwhile = least(|| {
+        // It has 65,535 slots, and the kernel looks at each one.
+        let table = kit.object(object::CAP_TABLE, 22);
+        assert_eq!(kernel::delete(table), Ok(()));
+        wait_often()
+    });
     say!("ktest: 20 ticks took {usual} cycles, and {meanwhile} while the kernel cleaned up");
     assert!(meanwhile < 3 * usual, "the device had to wait");
     stop_pit();
@@ -221,20 +251,24 @@ fn cleaning_up_can_wait() {
 fn fast_device() {
     let mut kit = Kit::new();
     let notification = connect_pit(&mut kit);
-    let undisturbed = spin();
+    let undisturbed = most(spin);
     // The timer can fire 600,000 times per second, but then QEMU itself has no time
     // left. At this speed, handling every interrupt would already take most of it.
-    start_pit(PORTS, 50_000);
-    let disturbed = spin();
+    let disturbed = most(|| {
+        start_pit(PORTS, 50_000);
+        let rounds = spin();
+        // What came meanwhile is not lost, and more can come.
+        for _ in 0..2 {
+            assert_eq!(kernel::wait(notification), Ok(1));
+            assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
+        }
+        rounds
+    });
     say!("ktest: {disturbed} rounds next to a fast device, {undisturbed} without it");
     assert!(
         is_calm(disturbed, undisturbed),
         "the device takes too much time"
     );
-    // What came meanwhile is not lost.
-    assert_eq!(kernel::wait(notification), Ok(1));
-    assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
-    assert_eq!(kernel::wait(notification), Ok(1));
     stop_pit();
     kit.finish();
 }

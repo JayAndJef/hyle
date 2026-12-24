@@ -77,6 +77,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 xorriso
       - run: cargo xtask gate qemu
+      - name: Show what the failed boot printed
+        if: failure()
+        run: cat target/xtask/serial.log
 
   legacy:
     runs-on: ubuntu-latest
