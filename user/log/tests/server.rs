@@ -347,9 +347,11 @@ fn a_port_that_is_stuck_does_not_stop_the_server() {
     assert_eq!(write(&server, 7, "hello\n"), Ok(Answer::Write));
     let asked = wire.0.borrow().asked;
     assert_eq!(asked, u64::from(TRIES));
-    // As long as it is stuck, each line is lost after the same time.
     assert_eq!(write(&server, 8, "lost\n"), Ok(Answer::Write));
-    assert_eq!(wire.0.borrow().asked, asked + u64::from(TRIES));
+    // As long as it is stuck, the server only looks once for each line.
+    assert_eq!(wire.0.borrow().asked, asked + 1);
+    assert_eq!(write(&server, 8, "lost too\n"), Ok(Answer::Write));
+    assert_eq!(wire.0.borrow().asked, asked + 2);
     assert_eq!(wire.take(), "[7] he");
 
     wire.set_room(None);

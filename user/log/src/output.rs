@@ -43,8 +43,15 @@ impl<P: Port> Output<P> {
     /// Writes the number of the program, the text and the end of the line. If the port is
     /// not ready for too long, the rest is lost, and the next line starts with the end of
     /// this one.
+    ///
+    /// After such a line, the port gets one chance before each further one. If it is still
+    /// stuck, the whole line is lost at once, because no program with a lower priority runs
+    /// while the server waits.
     pub(crate) fn write_line(&mut self, program: ProgramNumber, text: &[u8]) {
         let was_cut = self.is_cut;
+        if was_cut && !self.port.can_take() {
+            return;
+        }
         let mut line = Bytes {
             port: &mut self.port,
             tries: TRIES,
