@@ -65,6 +65,8 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 ## Known problems
 
+- **A client can go on waiting although its server has ended.** [The protocol](spec/protocol.md#when-somebody-ends) and [the process server](spec/process-server.md#how-a-program-ends) promise that it gets `Gone`. That is true for servers that answer with their own Replies. But a server can also receive with a Reply that another program has lent to it. The caller then waits until that other program answers or ends, or until somebody stops the caller. The root program cannot see this. Only the client is harmed, and only by two programs that work together.
+- **One request can hold up all other programs for longer than the protocol wants.** Programs that work together can prepare an `unmap` or a `connect` for which the kernel removes about 32,000 capabilities. Nobody has measured how long that takes.
 - The old kernel in `legacy/` sometimes hangs while booting. Our checks build it but do not run it.
 
 ## Tried and failed
