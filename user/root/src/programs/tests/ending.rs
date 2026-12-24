@@ -170,6 +170,26 @@ fn a_program_that_waits_can_end() {
 }
 
 #[test]
+fn a_family_ends_with_its_first_program() {
+    let (mut world, creator) = with_creator();
+    let running = world.spawn(creator, &[]);
+    let new = world.child(creator);
+    let ended = world.spawn(creator, &[]);
+    world.exit(ended, 4);
+    world.kept(1, wait(0));
+    world.exit(creator, 0);
+    // There is only one result, and only the place of that one is still used.
+    let result = world.result(1, &wait(0));
+    assert_eq!(result, (creator, Ending::Exited { code: 0 }));
+    for program in [running, new, ended, creator] {
+        assert_eq!(world.refused(1, wait(program)), Error::NotFound);
+    }
+    assert_eq!(world.refused(1, wait(0)), Error::NotFound);
+    assert!(world.seen().memory.iter().eq([&1]));
+    assert_eq!(world.usage(1), (INIT_PAGES, 0));
+}
+
+#[test]
 fn a_borrowed_capability_ends_its_owner() {
     // The caller of `exit` is another program with the number of this one.
     let mut world = World::new();

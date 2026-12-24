@@ -365,7 +365,6 @@ fn one_step_looks_at_64_programs_of_one_creator() {
     for (ending, results) in [(100, 0), (0, 100), (50, 50)] {
         let mut world = for_programs(110);
         let creator = world.spawn_with(1, 104 * 80);
-        world.is_patient = true;
         for _ in 0..results {
             let child = world.child_with(creator, 80);
             world.ok(creator, stop(child));
