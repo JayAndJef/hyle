@@ -14,6 +14,9 @@ pub const PLACES: usize = protocol::programs::MAX_PROGRAMS as usize;
 pub struct Place(u8);
 
 impl Place {
+    /// The place with the index 0.
+    pub const FIRST: Self = Self(0);
+
     /// Returns the place with this index, if there is one.
     pub fn new(index: usize) -> Option<Self> {
         let index = u8::try_from(index).ok()?;
@@ -71,10 +74,12 @@ pub trait Machine {
     /// Splits a free chunk into blocks.
     fn split(&mut self, chunk: Chunk, parts: Parts);
 
-    /// Undoes [`split`](Self::split). Nothing in the chunk is in use.
+    /// Makes a chunk free again, by destroying everything that was made from it. Either it
+    /// is split and nothing in it is in use, or it is a CapTable.
     fn join(&mut self, chunk: Chunk);
 
-    /// Destroys everything that was made from a block, with all copies and mappings.
+    /// Destroys everything that was made from a block of a split chunk, with all copies
+    /// and mappings. The block can then become something else.
     fn clear(&mut self, block: Frame);
 
     /// Makes a frame of a chunk in quarters a Page.
@@ -97,9 +102,7 @@ pub trait Machine {
     /// `number` is from 0 to 4, and each one has room for 63 Pages.
     fn make_borrowed(&mut self, frame: Frame, place: Place, range: u8, number: u8);
 
-    /// Maps a Page of another program.
+    /// Maps a Page of another program. It stays until the Page, or the frame with the room
+    /// for its capability, is cleared.
     fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access);
-
-    /// Ends one such mapping. It exists.
-    fn unmap_borrowed(&mut self, from: Borrowed);
 }
