@@ -1787,12 +1787,12 @@ mod tests {
             }
             program.map_three_tables(1 << 40, 12);
             program.retype(ObjectType::Page, 2, 15);
-            let (page, space) = (program.slot(15), program.slot(3));
+            let page = program.slot(15);
             let access = Rights {
                 extra: false,
                 ..Rights::ALL
             };
-            program.core.map_page(page, space, 1 << 40, access).unwrap();
+            program.map_page(page, 1 << 40, access).unwrap();
             program.check_rules();
             test(program);
         });
@@ -2508,7 +2508,7 @@ mod tests {
     #[test]
     fn rule_6_device_memory_is_mapped_like_ram() {
         with_program(|mut program| {
-            let (untyped, page, space) = (program.slot(10), program.slot(11), program.slot(3));
+            let (untyped, page) = (program.slot(10), program.slot(11));
             let start = PhysAddr::new(1 << 40);
             program
                 .core
@@ -2520,10 +2520,7 @@ mod tests {
                 .core
                 .retype(untyped, ObjectType::Page, target, &mut budget);
             assert_eq!(run, Ok(Progress::Done));
-            program
-                .core
-                .map_page(page, space, 0x5000, Rights::ALL)
-                .unwrap();
+            program.map_page(page, 0x5000, Rights::ALL).unwrap();
             assert_eq!(program.broken_rule(), None);
             let entry = mapped(&program, 11);
             let as_ram = MACHINE.tables.page_entry(start, Rights::ALL, false);
