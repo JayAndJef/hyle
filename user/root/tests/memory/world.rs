@@ -8,7 +8,9 @@ use protocol::{Error, Message, TypedAnswer, TypedRequest};
 use root::fake::Fake;
 use root::frames::ChunkNote;
 use root::machine::{Machine, Place};
-use root::memory::{Bucket, Fill, FrameNote, Memory, Others, Outcome, Program, Sizes, Storage};
+use root::memory::{
+    Fill, FrameNote, Memory, Others, Outcome, PAGES_PER_STEP, Program, Sizes, Storage,
+};
 
 /// The access for reading.
 pub const R: Access = Access::Read;
@@ -53,8 +55,8 @@ pub fn with_ram(chunks: usize, test: impl FnOnce(&mut World)) {
     let memory = Memory::new(Storage {
         chunks: &mut vec![ChunkNote::EMPTY; sizes.chunks],
         frames: &mut vec![FrameNote::EMPTY; sizes.frames],
-        buckets: &mut vec![Bucket::EMPTY; sizes.buckets],
-        programs: &mut vec![Program::EMPTY; sizes.programs],
+        // More than a computer with so little RAM would have.
+        programs: &mut vec![Program::EMPTY; 128],
     })
     .map(|memory| {
         test(&mut World {
@@ -82,8 +84,21 @@ impl World<'_> {
 
     /// Makes a program. It gets a Thread and objects like a real one.
     pub fn create(&mut self, index: usize, limit: u64) -> Result<(), Error> {
+        self.create_for(None, index, limit)
+    }
+
+    /// The same, for a program that another one has created.
+    pub fn create_for(
+        &mut self,
+        creator: Option<usize>,
+        index: usize,
+        limit: u64,
+    ) -> Result<(), Error> {
         let limit = Limit::new(limit).unwrap();
-        self.checked(|world| world.memory.create(&mut world.fake, at(index), limit))?;
+        self.checked(|world| {
+            let (place, creator) = (at(index), creator.map(at));
+            world.memory.create(&mut world.fake, place, limit, creator)
+        })?;
         let frames = self.memory.object_frames(at(index)).unwrap();
         self.fake.make_other(frames.thread);
         self.fake.make_other(frames.objects);
@@ -91,14 +106,22 @@ impl World<'_> {
         Ok(())
     }
 
-    /// Ends a program, like the module for programs.
+    /// Ends a program in as many steps as it takes, like the module for programs.
     pub fn end(&mut self, index: usize) {
         if let Some(frames) = self.memory.object_frames(at(index)) {
             self.fake.clear(frames.thread);
             self.fake.clear(frames.objects);
         }
-        self.memory.end(&mut self.fake, at(index));
-        self.check();
+        // After each step, the notes agree with the kernel, and no step does too much.
+        loop {
+            let before = self.memory.free_pages();
+            let is_gone = self.memory.end(&mut self.fake, at(index));
+            self.check();
+            assert!(self.memory.free_pages() - before <= PAGES_PER_STEP);
+            if is_gone {
+                break;
+            }
+        }
         assert!(self.fake.is_empty(at(index)));
     }
 

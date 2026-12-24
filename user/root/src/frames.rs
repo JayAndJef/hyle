@@ -10,6 +10,14 @@ use crate::machine::{Chunk, Frame, Machine, Parts};
 /// How many frames a chunk has.
 pub const FRAMES_PER_CHUNK: u32 = 4;
 
+/// Returns how many frames this many chunks have, or `None` if there are no numbers for so
+/// many. All numbers are below 2^31, which is 8 TiB of RAM. So whoever keeps one in 32 bits
+/// has a bit left.
+pub(crate) fn frames_in(chunks: usize) -> Option<u32> {
+    let frames = u32::try_from(chunks).ok()?.checked_mul(FRAMES_PER_CHUNK)?;
+    (frames < 1 << 31).then_some(frames)
+}
+
 /// The number of a chunk or a frame, or none. It needs 4 bytes, and an `Option<u32>` 8.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Link(u32);
@@ -131,8 +139,8 @@ impl<'a> Frames<'a> {
     /// Goes through all chunks. Nothing else here does.
     pub fn new(notes: &'a mut [ChunkNote]) -> Option<Self> {
         let count = u32::try_from(notes.len()).ok()?;
-        // So the highest number of a frame is below `Link::NONE`.
-        count.checked_mul(FRAMES_PER_CHUNK)?;
+        // So the highest number of a frame is far below `Link::NONE`.
+        frames_in(notes.len())?;
         for (number, note) in (0..count).zip(notes.iter_mut()) {
             let next = number + 1;
             *note = ChunkNote {

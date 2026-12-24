@@ -6,7 +6,7 @@
 //! moment.
 
 use protocol::ProgramNumber;
-use protocol::programs::{ObjectKind, Priority, StartAddress};
+use protocol::programs::{ObjectKind, PortRange, Priority, StartAddress};
 
 use crate::machine::{Frame, Machine, Place};
 
@@ -79,6 +79,12 @@ pub trait ProgramMachine: Machine {
     /// Undoes [`give_root`](Self::give_root), and takes away every copy.
     fn take_root(&mut self, place: Place);
 
+    /// Puts a capability for these ports into slot 2 of a new program, which has none yet.
+    fn give_ports(&mut self, place: Place, ports: PortRange);
+
+    /// Undoes [`give_ports`](Self::give_ports), and takes away every copy.
+    fn take_ports(&mut self, place: Place);
+
     /// Starts the Thread of a new program with these values in `rip`, `rsp` and `rdi`.
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64);
 
@@ -115,7 +121,4 @@ pub trait ProgramMachine: Machine {
 
     /// Deletes the arrived capability. It can be of any kind.
     fn discard_arrived(&mut self);
-
-    /// Writes text to the serial port. What the port does not take in time is lost.
-    fn print(&mut self, text: &str);
 }

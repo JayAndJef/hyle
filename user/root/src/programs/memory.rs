@@ -17,16 +17,23 @@ pub trait MemoryServer {
     fn free_pages(&self) -> u64;
 
     /// Makes the memory of a new program: AddressSpace, stack and CapTable, and chooses the
-    /// frames for its Thread and objects.
+    /// frames for its Thread and objects. Its whole limit counts for `creator`. Only `init`
+    /// has none.
     ///
     /// # Errors
-    /// [`Error::OutOfMemory`] if there is not enough free RAM. Nothing has changed then.
+    /// Nothing has changed then.
+    /// - [`Error::LimitReached`] if the creator has less left of its own limit.
+    /// - [`Error::OutOfMemory`] if there is not enough free RAM.
     fn create(
         &mut self,
         machine: &mut impl Machine,
         place: Place,
         limit: Limit,
+        creator: Option<Place>,
     ) -> Result<(), Error>;
+
+    /// Counts this many Pages less for the programs that `creator` has created.
+    fn count_less(&mut self, creator: Place, pages: u64);
 
     /// Gives a program the archive, which has this many Pages. Only `init` gets it, right
     /// after [`create`](Self::create).
@@ -82,10 +89,14 @@ pub trait MemoryServer {
         access: Access,
     ) -> Outcome;
 
-    /// Ends the shares of a program and frees its memory. Its Thread and objects have been
-    /// destroyed before, with [`Machine::clear`] on both
-    /// [`object_frames`](Self::object_frames).
-    fn end(&mut self, machine: &mut impl Machine, place: Place);
+    /// Does the next step of ending a program: ends its shares, or frees some of its memory.
+    /// Returns whether nothing is left of it. Until then, it has to be called again.
+    ///
+    /// Its Thread and objects have been destroyed before, with [`Machine::clear`] on both
+    /// [`object_frames`](Self::object_frames). One step frees at most
+    /// [`PAGES_PER_STEP`](crate::memory::PAGES_PER_STEP) Pages.
+    #[must_use = "the program is only gone if this returns `true`"]
+    fn end(&mut self, machine: &mut impl Machine, place: Place) -> bool;
 }
 
 /// Every function is the one of [`Memory`] with the same name.
@@ -99,8 +110,13 @@ impl MemoryServer for Memory<'_> {
         machine: &mut impl Machine,
         place: Place,
         limit: Limit,
+        creator: Option<Place>,
     ) -> Result<(), Error> {
-        self.create(machine, place, limit)
+        self.create(machine, place, limit, creator)
+    }
+
+    fn count_less(&mut self, creator: Place, pages: u64) {
+        self.count_less(creator, pages);
     }
 
     fn add_archive(
@@ -146,7 +162,7 @@ impl MemoryServer for Memory<'_> {
         self.fault(machine, place, address, access)
     }
 
-    fn end(&mut self, machine: &mut impl Machine, place: Place) {
-        self.end(machine, place);
+    fn end(&mut self, machine: &mut impl Machine, place: Place) -> bool {
+        self.end(machine, place)
     }
 }

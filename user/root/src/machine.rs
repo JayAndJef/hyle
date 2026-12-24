@@ -3,15 +3,34 @@
 //! An action cannot fail. The library makes sure of everything that the kernel would
 //! check, so a refusal is a mistake in the root program, which must then stop.
 
-use protocol::memory::Access;
+use protocol::memory::{Access, PROGRAM_PAGES};
 
-/// How many programs there can be at once.
+/// The most programs that there can be at once. A computer with less RAM has room for fewer,
+/// as [`places_for`] says.
 pub const PLACES: usize = protocol::programs::MAX_PROGRAMS as usize;
 
-/// Where the root program keeps what it knows about one program: from 0 to 127. Another
+/// Returns how many programs there can be, if the kernel has given the root program this many
+/// Pages of RAM. It is at least 1, so that there can be an `init`.
+///
+/// # Examples
+/// ```
+/// use root::machine::places_for;
+///
+/// // 128 MiB.
+/// assert_eq!(places_for(32_768), 409);
+/// // 2 GiB.
+/// assert_eq!(places_for(524_288), 4096);
+/// ```
+#[must_use]
+pub fn places_for(pages: u64) -> usize {
+    let places = usize::try_from(pages / PROGRAM_PAGES).unwrap_or(PLACES);
+    places.clamp(1, PLACES)
+}
+
+/// Where the root program keeps what it knows about one program: from 0 to 4,095. Another
 /// program can get the place later, but never the same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Place(u8);
+pub struct Place(u16);
 
 impl Place {
     /// The place with the index 0.
@@ -19,13 +38,23 @@ impl Place {
 
     /// Returns the place with this index, if there is one.
     pub fn new(index: usize) -> Option<Self> {
-        let index = u8::try_from(index).ok()?;
+        let index = u16::try_from(index).ok()?;
         (usize::from(index) < PLACES).then_some(Self(index))
     }
 
-    /// Returns its index in a list of [`PLACES`] entries.
+    /// Returns its index in a list with an entry for each place.
     pub fn index(self) -> usize {
         usize::from(self.0)
+    }
+
+    /// Returns its index, for a list that runs through the notes.
+    pub(crate) fn number(self) -> u32 {
+        u32::from(self.0)
+    }
+
+    /// Undoes [`number`](Self::number).
+    pub(crate) fn from_number(number: u32) -> Option<Self> {
+        Self::new(usize::try_from(number).ok()?)
     }
 }
 
@@ -52,6 +81,8 @@ pub enum Parts {
 pub struct Borrowed {
     /// The program that borrows it.
     pub place: Place,
+    /// The block with the room for its capability, from [`Machine::make_borrowed`].
+    pub room: Frame,
     /// Which of its borrowed ranges it is in, from 0 to 31.
     pub range: u8,
     /// Which Page of the range it is, from 0 to 255.
@@ -85,6 +116,11 @@ pub trait Machine {
     /// Makes a frame of a chunk in quarters a Page.
     fn make_page(&mut self, frame: Frame, contents: Contents);
 
+    /// Makes a block of 8 KiB the CapTable in which the root program keeps its own
+    /// capabilities for a program, such as the one for its AddressSpace. This comes before
+    /// everything else that is made for the program.
+    fn make_kept_table(&mut self, block: Frame, place: Place);
+
     /// Makes a chunk that is not split the CapTable of a program.
     fn make_cap_table(&mut self, chunk: Chunk, place: Place);
 
@@ -98,11 +134,11 @@ pub trait Machine {
     /// Maps a Page of the program itself.
     fn map_page(&mut self, page: Frame, place: Place, address: u64, access: Access);
 
-    /// Makes room for the capabilities of a borrowed range, from this frame.
-    /// `number` is from 0 to 4, and each one has room for 63 Pages.
-    fn make_borrowed(&mut self, frame: Frame, place: Place, range: u8, number: u8);
+    /// Makes room for the capabilities of a borrowed range, from a block of 8 KiB.
+    /// `number` is from 0 to 2, and each one has room for 127 Pages.
+    fn make_borrowed(&mut self, block: Frame, place: Place, range: u8, number: u8);
 
-    /// Maps a Page of another program. It stays until the Page, or the frame with the room
+    /// Maps a Page of another program. It stays until the Page, or the block with the room
     /// for its capability, is cleared.
     fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access);
 }

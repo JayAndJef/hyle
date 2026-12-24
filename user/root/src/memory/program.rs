@@ -1,11 +1,15 @@
 //! What the memory server knows about one program.
 
-use protocol::memory::{MAX_BORROWED, MAX_PAGES, MAX_SHARES, SHARED_PAGES_PER_PAGE, SharedAccess};
+use protocol::memory::{MAX_BORROWED, MAX_PAGES, MAX_SHARES, SHARED_PAGES_PER_TABLE, SharedAccess};
 
 use super::ObjectFrames;
-use super::list::List;
+use super::index::Tree;
 use super::ranges::{Ranges, Span};
+use crate::chain::{Chain, Links};
 use crate::machine::{Chunk, Frame, PLACES, Place};
+
+/// How many shares a program can have.
+pub(crate) const SHARES: usize = MAX_SHARES as usize;
 
 /// Pages that a program shares with another one.
 #[derive(Clone, Copy, Debug)]
@@ -20,30 +24,60 @@ pub(crate) struct Share {
     pub(crate) borrower: Place,
     /// If that one has mapped it, which of its borrowed ranges it is.
     pub(crate) mapped: Option<u8>,
+    /// Its neighbours in the list of everything that is shared with the same program.
+    pub(crate) links: Links,
 }
 
-/// The number of a share. It is the place of the owner + 128 × a number that grows with
-/// each share, so nobody has to search through the shares of all programs.
+/// How many entries for shares there are at all places together.
+const ENTRIES: u64 = (PLACES * SHARES) as u64;
+
+/// The number of a share. It is the number of its entry + 2^19 × a number that grows with
+/// each share. So nobody has to search for a share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShareNumber(pub(crate) u64);
 
 impl ShareNumber {
-    /// Joins the two parts. Returns `None` after 2^57 shares.
-    pub(crate) fn new(owner: Place, counter: u64) -> Option<Self> {
-        let owner = u64::try_from(owner.index()).ok()?;
-        let start = counter.checked_mul(PLACES as u64)?;
-        start.checked_add(owner).map(Self)
+    /// Joins the two parts. Returns `None` after 2^45 shares, which is 11 years with 100,000
+    /// new ones per second.
+    pub(crate) fn new(entry: ShareEntry, counter: u64) -> Option<Self> {
+        let start = counter.checked_mul(ENTRIES)?;
+        start.checked_add(u64::from(entry.number()?)).map(Self)
     }
 
-    /// Returns the place of the program that would own a share with this number. There may
-    /// be none.
-    pub(crate) fn owner(self) -> Option<Place> {
-        Place::new(usize::try_from(self.0 % PLACES as u64).ok()?)
+    /// Returns the entry where a share with this number would be. There may be none.
+    pub(crate) fn entry(self) -> Option<ShareEntry> {
+        ShareEntry::from_number(u32::try_from(self.0 % ENTRIES).ok()?)
     }
 }
 
-/// How many frames the capabilities for the largest borrowed range need.
-const MAX_ROOMS: usize = MAX_PAGES.div_ceil(SHARED_PAGES_PER_PAGE) as usize;
+/// Where a share is noted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShareEntry {
+    /// The owner of the share.
+    pub(crate) owner: Place,
+    /// Which of its shares it is, from 0 to 127.
+    pub(crate) index: usize,
+}
+
+impl ShareEntry {
+    /// Counts the entries of all places in a row.
+    pub(crate) fn number(self) -> Option<u32> {
+        let before = self.owner.index().checked_mul(SHARES)?;
+        u32::try_from(before.checked_add(self.index)?).ok()
+    }
+
+    /// Undoes [`number`](Self::number).
+    pub(crate) fn from_number(number: u32) -> Option<Self> {
+        let number = usize::try_from(number).ok()?;
+        Some(Self {
+            owner: Place::new(number / SHARES)?,
+            index: number % SHARES,
+        })
+    }
+}
+
+/// How many blocks the capabilities for the largest borrowed range need.
+const MAX_ROOMS: usize = MAX_PAGES.div_ceil(SHARED_PAGES_PER_TABLE) as usize;
 
 /// How many ranges a program can borrow.
 const BORROWED: usize = MAX_BORROWED as usize;
@@ -53,7 +87,7 @@ const BORROWED: usize = MAX_BORROWED as usize;
 pub(crate) struct Borrow {
     /// The share, or `None` if it has ended.
     pub(crate) share: Option<ShareNumber>,
-    /// The frames for the capabilities. They are there as long as the share.
+    /// The blocks for the capabilities. They are there as long as the share.
     pub(crate) rooms: [Option<Frame>; MAX_ROOMS],
     /// One bit for each Page of the range that the program can use through the share.
     mapped: [u64; 4],
@@ -67,6 +101,12 @@ impl Borrow {
             rooms: [None; MAX_ROOMS],
             mapped: [0; 4],
         }
+    }
+
+    /// Returns the block for the capability of a Page of the range.
+    pub(crate) fn room(&self, page: u8) -> Option<Frame> {
+        let number = u64::from(page) / SHARED_PAGES_PER_TABLE;
+        *self.rooms.get(usize::try_from(number).ok()?)?
     }
 
     /// Returns whether the program can use this Page of the range.
@@ -90,12 +130,14 @@ pub(crate) struct Core {
     pub(crate) address_space: Frame,
     /// For its CapTable.
     pub(crate) cap_table: Chunk,
+    /// For the CapTable with what the root program keeps for it.
+    pub(crate) kept_table: Frame,
     /// For its Thread and its objects.
     pub(crate) objects: ObjectFrames,
 }
 
-/// What the memory server knows about one program.
-#[derive(Clone, Debug)]
+/// What the memory server knows about one program. It takes about 10 KiB.
+#[derive(Clone, Copy, Debug)]
 pub struct Program {
     /// Its own blocks, or `None` if there is no program at this place.
     pub(crate) core: Option<Core>,
@@ -103,12 +145,18 @@ pub struct Program {
     pub(crate) limit: u64,
     /// How many Pages count at the moment.
     pub(crate) used: u64,
+    /// How many of them count for the programs that it has created.
+    pub(crate) given: u64,
+    /// Its Pages and PageTables.
+    pub(crate) tree: Tree,
     /// Its ranges, without stack and archive.
     pub(crate) ranges: Ranges,
     /// How many Pages the archive has in its memory. 0 for all but `init`.
     pub(crate) archive_pages: u64,
-    /// What it shares with others.
-    pub(crate) shares: List<Share, { MAX_SHARES as usize }>,
+    /// What it shares with others. Each share stays where it is until it ends.
+    pub(crate) shares: [Option<Share>; SHARES],
+    /// What others share with it, mapped or not. Its items are the numbers of entries.
+    pub(crate) offered: Chain,
     /// The ranges that others share with it. [`ProgramRange::borrowed`] is an index here.
     ///
     /// [`ProgramRange::borrowed`]: super::ranges::ProgramRange::borrowed
@@ -121,40 +169,40 @@ impl Program {
         core: None,
         limit: 0,
         used: 0,
+        given: 0,
+        tree: Tree::EMPTY,
         ranges: Ranges::EMPTY,
         archive_pages: 0,
-        shares: List::new(Share {
-            number: ShareNumber(0),
-            span: Span { first: 0, count: 0 },
-            access: SharedAccess::Read,
-            borrower: Place::FIRST,
-            mapped: None,
-        }),
+        shares: [None; SHARES],
+        offered: Chain::EMPTY,
         borrowed: [None; BORROWED],
     };
 
-    /// Forgets the program. This does not use [`Program::EMPTY`], whose 10 KiB would go over
-    /// the stack.
+    /// Forgets the program. This does not use [`Program::EMPTY`], which would go over the
+    /// stack.
     pub(crate) fn reset(&mut self) {
         self.core = None;
         self.limit = 0;
         self.used = 0;
+        self.given = 0;
+        self.tree = Tree::EMPTY;
         self.ranges.clear();
         self.archive_pages = 0;
-        self.shares.clear();
+        self.shares.fill(None);
+        self.offered = Chain::EMPTY;
         self.borrowed.fill(None);
     }
 
-    /// Returns the share with this number.
-    pub(crate) fn share(&self, number: ShareNumber) -> Option<&Share> {
-        let mut shares = self.shares.as_slice().iter();
-        shares.find(|share| share.number == number)
+    /// Returns the share with this number, if it is at this index.
+    pub(crate) fn share(&self, index: usize, number: ShareNumber) -> Option<&Share> {
+        let share = self.shares.get(index)?.as_ref()?;
+        (share.number == number).then_some(share)
     }
 
-    /// Returns the share with this number, to change it.
-    pub(crate) fn share_mut(&mut self, number: ShareNumber) -> Option<&mut Share> {
-        let mut shares = self.shares.as_mut_slice().iter_mut();
-        shares.find(|share| share.number == number)
+    /// The same as [`share`](Self::share), to change it.
+    pub(crate) fn share_mut(&mut self, index: usize, number: ShareNumber) -> Option<&mut Share> {
+        let share = self.shares.get_mut(index)?.as_mut()?;
+        (share.number == number).then_some(share)
     }
 
     /// Returns what is known about a borrowed range.

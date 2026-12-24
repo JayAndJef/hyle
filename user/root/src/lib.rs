@@ -8,9 +8,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fake"))]
 extern crate std;
 
+mod chain;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod frames;
@@ -18,3 +19,4 @@ pub mod machine;
 pub mod memory;
 pub mod program_machine;
 pub mod programs;
+pub mod slots;

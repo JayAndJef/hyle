@@ -130,7 +130,7 @@ fn only_partners_that_run_can_be_watched() {
     let mut world = World::new();
     let server = world.server("echo");
     let client = world.client("echo");
-    let creator = world.spawn(1, &[(Permission::Connect, "programs")]);
+    let creator = world.spawn(1, &[]);
     let child = world.spawn(creator, &[]);
     let new = world.child(creator);
     let ended = world.spawn(creator, &[]);
@@ -168,14 +168,65 @@ fn only_partners_that_run_can_be_watched() {
 }
 
 #[test]
-fn a_program_can_watch_what_it_has_inherited() {
+fn unwatch_ends_a_watch_before_and_after_the_end() {
     let mut world = World::new();
-    let creator = world.spawn(1, &[(Permission::Connect, "programs")]);
-    let child = world.spawn(creator, &[]);
-    world.ok(1, stop(creator));
-    world.ok(1, watch(child));
-    world.ok(1, stop(child));
-    assert_eq!(world.news(1), [child]);
+    let children = [(); 5].map(|()| world.spawn(1, &[]));
+    let [first, second, third, fourth, stranger] = children;
+    for child in [first, second, third, fourth] {
+        world.ok(1, watch(child));
+    }
+    let unwatch = |program| Request::Unwatch { program };
+    assert_eq!(world.ok(1, unwatch(first)), Answer::Unwatch);
+    let own = world.listen_with(1, 1);
+    world.ok(1, stop(first));
+    assert!(world.machine.signals.is_empty());
+    for child in [second, third, fourth] {
+        world.ok(1, stop(child));
+        assert_eq!(world.machine.signals, [own]);
+    }
+    // One in the middle of the news.
+    world.ok(1, unwatch(third));
+    assert_eq!(world.news(1), [second, fourth]);
+
+    // The answer never says whether there is such a program.
+    let before = std::format!("{:?}", world.programs);
+    for program in [0, 1, second, third, stranger, 99, u64::MAX] {
+        assert_eq!(world.ok(1, unwatch(program)), Answer::Unwatch);
+    }
+    assert_eq!(std::format!("{:?}", world.programs), before);
+    // It can watch it again.
+    world.ok(1, watch(stranger));
+    world.ok(1, unwatch(stranger));
+    world.ok(1, watch(stranger));
+    world.ok(1, stop(stranger));
+    assert_eq!(world.news(1), [stranger]);
+}
+
+#[test]
+fn unwatch_makes_room() {
+    let mut world = World::new();
+    let children: Vec<u64> = (0..127).map(|_| world.spawn(1, &[])).collect();
+    let more = |world: &mut World| {
+        world.ok(1, stop(children[0]));
+        world.ok(1, wait(children[0]));
+        world.spawn(1, &[])
+    };
+    for child in &children {
+        world.ok(1, watch(*child));
+    }
+    let last = more(&mut world);
+    world.ok(1, watch(last));
+    world.ok(1, stop(last));
+    world.ok(1, wait(last));
+    let refused = world.spawn(1, &[]);
+    assert_eq!(world.refused(1, watch(refused)), Error::LimitReached);
+    // Of one that has ended, and of one that runs.
+    for old in [last, children[5]] {
+        world.ok(1, Request::Unwatch { program: old });
+        world.ok(1, watch(refused));
+        world.ok(1, Request::Unwatch { program: refused });
+        world.ok(1, watch(children[5]));
+    }
 }
 
 #[test]

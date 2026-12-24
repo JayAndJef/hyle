@@ -59,7 +59,10 @@ fn three(test: impl FnOnce(&mut World)) {
 fn free_frames(world: &World) -> u64 {
     let halves = |&&chunk: &&ChunkState| chunk == ChunkState::Split(Parts::Halves);
     let halves = 2 * world.fake.chunks().iter().filter(halves).count();
-    let in_use = |object: Object| matches!(object, Object::AddressSpace(_) | Object::PageTable(_));
+    let in_use = |object: Object| {
+        let is_table = matches!(object, Object::KeptTable(_) | Object::BorrowedRoom { .. });
+        is_table || matches!(object, Object::AddressSpace(_) | Object::PageTable(_))
+    };
     let used = world.fake.objects().filter(|(_, object)| in_use(*object));
     world.memory.free_pages() - 2 * (halves - used.count()) as u64
 }
@@ -120,7 +123,7 @@ fn map_fails_if_ram_is_free_only_in_pieces_that_are_too_small() {
     with_ram(64, |world| {
         world.create(7, PLENTY).unwrap();
         // The 8th block of 8 KiB, so that no other is left over.
-        world.map(7, A + LEVEL_1, 1, RW).unwrap();
+        world.map(7, A, 1, RW).unwrap();
         while world.memory.free_pages() > 3 {
             world.map(7, 0, 1, RW).unwrap();
         }
@@ -342,19 +345,27 @@ fn the_limit_holds_for_every_kind_of_page() {
 }
 
 #[test]
-fn shared_pages_count_for_their_owner_and_one_for_every_63() {
-    for (pages, rooms) in [(1, 1), (63, 1), (64, 2), (126, 2), (127, 3), (256, 5)] {
+fn shared_pages_count_for_their_owner_and_two_for_every_127() {
+    for (pages, rooms) in [
+        (1, 1),
+        (63, 1),
+        (127, 1),
+        (128, 2),
+        (254, 2),
+        (255, 3),
+        (256, 3),
+    ] {
         three(|world| {
             world.map(7, A, 256, RW).unwrap();
             let before = world.used(7);
             let share = world.share(7, A, pages, RW, 12).unwrap();
             world.map_shared(12, share, A).unwrap();
             assert_eq!(world.used(7), before);
-            assert_eq!(world.used(12), 80 + rooms + 6);
+            assert_eq!(world.used(12), 80 + 2 * rooms + 6);
             for page in 0..pages {
                 assert!(world.write(12, A + page * P, 1));
             }
-            assert_eq!(world.used(12), 80 + rooms + 6);
+            assert_eq!(world.used(12), 80 + 2 * rooms + 6);
             world.unmap(12, A, 1).unwrap();
             assert_eq!(world.used(12), 80);
         });
@@ -776,7 +787,7 @@ fn a_program_borrows_at_most_32_ranges() {
             let mapped = world.map_shared(12, *share, 0);
             assert_eq!(mapped, Ok([A + index * P, 1, 3]));
         }
-        assert_eq!(world.used(12), 80 + 32 + 6);
+        assert_eq!(world.used(12), 80 + 32 * 2 + 6);
         assert_eq!(
             world.map_shared(12, shares[0], 0),
             Err(Error::AlreadyExists)
@@ -814,20 +825,20 @@ fn borrowed_ranges_count_towards_the_128() {
 
 #[test]
 fn map_shared_respects_the_limit_and_then_the_ram() {
-    with_ram(64, |world| {
+    with_ram(96, |world| {
         world.befriend(7, 12);
         world.create(7, PLENTY).unwrap();
-        world.create(12, 80 + 7).unwrap();
-        world.map(7, A, 64, RW).unwrap();
-        let small = world.share(7, A, 63, RW, 12).unwrap();
-        let large = world.share(7, A, 64, RW, 12).unwrap();
+        world.create(12, 80 + 8).unwrap();
+        world.map(7, A, 128, RW).unwrap();
+        let small = world.share(7, A, 127, RW, 12).unwrap();
+        let large = world.share(7, A, 128, RW, 12).unwrap();
         while world.map(7, 0, 1, RW).is_ok() {}
         assert_eq!(free_frames(world), 0);
         assert_eq!(world.map_shared(12, large, 0), Err(Error::LimitReached));
         assert_eq!(world.map_shared(12, small, 0), Err(Error::OutOfMemory));
         // The stack of program 7 is full of promises, but these frames come back.
-        world.unmap(7, A + 64 * P, 48).unwrap();
-        assert_eq!(world.map_shared(12, small, 0), Ok([A, 63, 3]));
+        world.unmap(7, A + 128 * P, 48).unwrap();
+        assert_eq!(world.map_shared(12, small, 0), Ok([A, 127, 3]));
     });
 }
 
@@ -897,7 +908,7 @@ fn a_new_page_needs_write_a_limit_and_ram() {
     with_ram(64, |world| {
         world.befriend(7, 12);
         world.create(7, PLENTY).unwrap();
-        world.create(12, 80 + 8).unwrap();
+        world.create(12, 80 + 9).unwrap();
         world.map(7, A, 2, RW).unwrap();
         let share = world.share(7, A, 2, RW, 12).unwrap();
         world.map_shared(12, share, A).unwrap();
@@ -908,7 +919,7 @@ fn a_new_page_needs_write_a_limit_and_ram() {
         world.unmap(7, A, 4).unwrap();
         // The first new Page fits into the limit, and the second one does not.
         assert!(world.write(12, A, 1));
-        assert_eq!(world.used(12), 88);
+        assert_eq!(world.used(12), 89);
         assert!(!world.touch(12, A + P, RW));
         assert!(world.write(12, A, 2));
     });
@@ -1042,19 +1053,19 @@ fn two_programs_can_share_with_each_other() {
 
 #[test]
 fn a_program_needs_80_pages_of_ram() {
-    // One chunk for the CapTable, two for AddressSpace and PageTables, and 17 for 66 frames.
-    with_ram(20, |world| {
-        assert_eq!(world.memory.free_pages(), 80);
+    // One chunk for the CapTable, 3 for the 5 blocks of 8 KiB, and 17 for 66 frames.
+    with_ram(21, |world| {
+        assert_eq!(world.memory.free_pages(), 84);
         world.create(7, 80).unwrap();
-        // Two frames are left over. The other 2 of the 80 stand for slots.
-        assert_eq!(world.memory.free_pages(), 2);
+        // One block of 8 KiB and two frames are left over.
+        assert_eq!(world.memory.free_pages(), 4);
         assert_eq!(world.create(7, 80), Err(Error::AlreadyExists));
         assert_eq!(world.create(8, 80), Err(Error::OutOfMemory));
         world.end(7);
         world.end(7);
         world.assert_all_free();
     });
-    with_ram(19, |world| {
+    with_ram(20, |world| {
         assert_eq!(world.create(7, 80), Err(Error::OutOfMemory));
         world.assert_all_free();
     });
@@ -1200,9 +1211,9 @@ fn the_largest_requests_need_few_actions() {
             assert!(world.write(12, A + page * P, 1));
         }
         world.is_checked = true;
-        // For each of the 32 shares, 5 frames with the capabilities of 256 Pages.
+        // For each of the 32 shares, 3 blocks with the capabilities of 256 Pages.
         let unmap = count(world, &mut |world| world.unmap(7, start, 1).unwrap());
-        assert!(unmap <= 32 * (5 + 2) + 2, "{unmap}");
+        assert!(unmap <= 32 * (3 + 2) + 2, "{unmap}");
         let rest = count(world, &mut |world| world.unmap(7, start, 256).unwrap());
         assert!(rest <= 255 + 64 + 6 + 6, "{rest}");
         world.end(7);
@@ -1219,7 +1230,7 @@ fn a_cap_table_is_a_whole_chunk() {
             chunks.filter(|&&chunk| chunk == state).count()
         };
         assert_eq!(count(world, ChunkState::CapTable(at(7))), 1);
-        assert_eq!(count(world, ChunkState::Split(Parts::Halves)), 2);
+        assert_eq!(count(world, ChunkState::Split(Parts::Halves)), 3);
         assert_eq!(count(world, ChunkState::Split(Parts::Quarters)), 17);
     });
 }
@@ -1228,29 +1239,152 @@ fn a_cap_table_is_a_whole_chunk() {
 #[test]
 fn notes_are_small() {
     use root::frames::ChunkNote;
-    use root::memory::{Bucket, FrameNote, Program};
-    assert_eq!(size_of::<FrameNote>() + size_of::<Bucket>(), 20);
+    use root::memory::{FrameNote, Program};
+    assert_eq!(size_of::<FrameNote>(), 20);
     assert_eq!(size_of::<ChunkNote>(), 12);
-    let all_programs = 128 * size_of::<Program>();
-    assert!(all_programs <= 1_310_720, "{all_programs}");
+    let program = size_of::<Program>();
+    assert!((8 * 1024..=11 * 1024).contains(&program), "{program}");
 }
 
 #[test]
 fn storage_of_a_wrong_size_is_refused() {
     use root::frames::ChunkNote;
-    use root::memory::{Bucket, FrameNote, Memory, Program, Sizes, Storage};
-    let sizes = Sizes::new(4).unwrap();
-    assert_eq!((sizes.frames, sizes.buckets, sizes.programs), (16, 16, 128));
+    use root::memory::{FrameNote, Memory, Program, Sizes, Storage};
+    let sizes = Sizes::new(40).unwrap();
+    assert_eq!((sizes.frames, sizes.programs), (160, 2));
     for wrong in 0..4 {
         let less = |part: usize, size: usize| if part == wrong { size - 1 } else { size };
         let memory = Memory::new(Storage {
             chunks: &mut vec![ChunkNote::EMPTY; less(0, sizes.chunks)],
             frames: &mut vec![FrameNote::EMPTY; less(1, sizes.frames)],
-            buckets: &mut vec![Bucket::EMPTY; less(2, sizes.buckets)],
-            programs: &mut vec![Program::EMPTY; less(3, sizes.programs)],
+            // There can be fewer than usual, but not none.
+            programs: &mut vec![Program::EMPTY; if wrong == 2 { 0 } else { 1 }],
         })
         .is_some();
-        assert!(!memory);
+        assert_eq!(memory, wrong == 3);
     }
     assert_eq!(Sizes::new(1 << 30), None);
+}
+
+// Limits of programs that others have created.
+
+/// Returns what `usage` says: how many Pages count, the limit, and how many of them count for
+/// the programs that this one has created.
+fn usage(world: &mut World, index: usize) -> [u64; 3] {
+    let [used, limit, given, zero] = world.ask(index, USAGE, [0; 4]).unwrap();
+    assert_eq!(zero, 0);
+    [used, limit, given]
+}
+
+#[test]
+fn a_new_program_takes_its_limit_from_its_creator() {
+    with_ram(256, |world| {
+        world.create(7, 1000).unwrap();
+        world.create_for(Some(7), 12, 600).unwrap();
+        // The whole limit counts, and not only what the program uses.
+        assert_eq!(usage(world, 7), [680, 1000, 600]);
+        assert_eq!(usage(world, 12), [80, 600, 0]);
+        // 320 are left. The limit counts before the RAM.
+        let answer = world.create_for(Some(7), 13, 321);
+        assert_eq!(answer, Err(Error::LimitReached));
+        world.create_for(Some(7), 13, 320).unwrap();
+        assert_eq!(usage(world, 7), [1000, 1000, 920]);
+        assert_eq!(world.map(7, 0, 1, RW), Err(Error::LimitReached));
+        // What a program uses comes out of its own limit.
+        world.map(12, 0, 256, RW).unwrap();
+        assert_eq!(usage(world, 7), [1000, 1000, 920]);
+
+        world.end(13);
+        world.memory.count_less(at(7), 240);
+        assert_eq!(usage(world, 7), [760, 1000, 680]);
+        world.memory.count_less(at(7), 80);
+        assert_eq!(usage(world, 7), [680, 1000, 600]);
+        world.end(12);
+        world.memory.count_less(at(7), 600);
+        assert_eq!(usage(world, 7), [80, 1000, 0]);
+        world.end(7);
+        world.assert_all_free();
+    });
+}
+
+#[test]
+fn a_creator_has_to_be_there() {
+    with_ram(64, |world| {
+        assert_eq!(world.create_for(Some(3), 4, 80), Err(Error::Gone));
+        assert_eq!(world.create(128, 80), Err(Error::Gone));
+    });
+}
+
+#[test]
+fn others_can_go_on_between_two_steps_of_an_end() {
+    three(|world| {
+        world.map(7, A, 256, RW).unwrap();
+        world.map(7, A + LEVEL_1, 200, RW).unwrap();
+        let share = world.share(7, A, 256, RW, 12).unwrap();
+        world.map_shared(12, share, A).unwrap();
+        assert!(world.write(7, A, 1));
+        assert!(world.write(12, A + P, 2));
+        // Program 12 also shares something with the one that ends.
+        world.map(12, A + LEVEL_2, 1, RW).unwrap();
+        let back = world.share(12, A + LEVEL_2, 1, RW, 7).unwrap();
+        world.map_shared(7, back, A + LEVEL_3).unwrap();
+        world.share(12, A + LEVEL_2, 1, RW, 7).unwrap();
+
+        let frames = world.memory.object_frames(at(7)).unwrap();
+        for frame in [frames.thread, frames.objects] {
+            root::machine::Machine::clear(&mut world.fake, frame);
+        }
+        let mut steps = 0;
+        while !world.memory.end(&mut world.fake, at(7)) {
+            world.check();
+            steps += 1;
+            // The borrower gets new Pages, uses its own, and asks for more.
+            assert!(world.write(12, A + steps * P, steps));
+            assert!(world.write(12, A + LEVEL_2, steps));
+            world.map(12, 0, 1, RW).unwrap();
+            assert_eq!(
+                world.share(12, A + LEVEL_2, 1, RW, 13),
+                Err(Error::NotFound)
+            );
+        }
+        assert!(steps >= 3, "{steps}");
+        world.check();
+        assert!(world.fake.is_empty(at(7)));
+        // Both shares with it are over, so there is room for 128 again.
+        world.create(7, PLENTY).unwrap();
+        for _ in 0..128 {
+            world.share(12, A + LEVEL_2, 1, RW, 7).unwrap();
+        }
+    });
+}
+
+#[test]
+fn many_shares_end_in_several_steps() {
+    three(|world| {
+        world.is_checked = false;
+        world.map(7, A, 256, RW).unwrap();
+        for index in 0..32 {
+            let share = world.share(7, A, 256, RW, 12).unwrap();
+            world.map_shared(12, share, A + 256 * index * P).unwrap();
+        }
+        world.is_checked = true;
+        // One share with 256 Pages is as much as one step may do.
+        let frames = world.memory.object_frames(at(7)).unwrap();
+        for frame in [frames.thread, frames.objects] {
+            root::machine::Machine::clear(&mut world.fake, frame);
+        }
+        let mut steps = 0;
+        loop {
+            let before = world.fake.actions();
+            let is_gone = world.memory.end(&mut world.fake, at(7));
+            let actions = world.fake.actions() - before;
+            assert!(actions <= 256 + 64 + 12, "{actions}");
+            steps += 1;
+            if is_gone {
+                break;
+            }
+        }
+        assert!((33..40).contains(&steps), "{steps}");
+        world.create(7, PLENTY).unwrap();
+    });
 }
