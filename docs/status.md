@@ -26,7 +26,7 @@
 
 - **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, and how a capability is stored. It also covers parts of planning RAM and of reading a program's file. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
 - **One step about device memory is an argument, not a proof.** Kani proves that keeping a range takes exactly its pages away, and that each piece of the rest starts where the last one ended. A comment in `boot.rs` argues that therefore no device memory touches RAM. The proofs also allow at most three gaps before each range, while the kernel allows 128. Tests try the whole.
-- **Trees and queues are tested up to a size:** every derivation tree of up to 6 slots, and every queue of up to 3 Threads. Larger ones appear only in single examples and in random tests.
+- **Trees and queues are tested up to a size:** every derivation tree of up to 6 slots, and every way to fill a queue with 3 Threads and take one out. Larger ones appear only in single examples and in random tests.
 - **The random tests are small:** 28 KiB of RAM and at most 60 calls in a row, or 256 KiB and 80 calls with Threads and address spaces. Under Miri there is one sequence of up to 12 calls, without Threads. They try only what their authors thought of. A fuzzer that watches which code it reaches could find more.
 - **Use of an object after its end** shows only in debug builds and under Miri, not in release builds.
 - **`check_all` runs once in the kernel,** at boot. It cannot see whether the processor has forgotten old translations (rule 22). Tests in QEMU cover that. Only the tests of the core run it after every step.

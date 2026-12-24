@@ -165,12 +165,12 @@ Checks: 64-bit, little-endian, x86-64, format version 1, segment table entries o
 
 ## A `Window` with several blocks
 
-`Window::new` describes the first block. A second function adds more:
+`Window::new` describes one block, so a `Window` always has at least one. A second function adds more:
 
 ```rust,ignore
 impl Window {
-    /// Adds another block. Returns `false` if there are 16 already, or if it
-    /// overlaps one of them.
+    /// Adds another block. Returns `false` and changes nothing if there are 16
+    /// already, or if it overlaps one of them.
     ///
     /// # Safety
     /// As for `Window::new`.
@@ -179,3 +179,15 @@ impl Window {
 ```
 
 An access must lie completely in one block, even if two blocks touch.
+
+Every access searches the blocks one after the other, so their order decides how long that takes. `FreeRam::blocks` gives them in address order, and on a PC the lowest one has less than 640 KiB. So `add` keeps the blocks sorted by length, the largest first. That one usually holds most of the objects, because boot takes RAM from the largest piece and makes the largest Untypeds from it.
+
+An example with three blocks, added in address order:
+
+| Added | Start | Length | Place in the `Window` |
+|---|---|---|---|
+| First | `0x1000` | 636 KiB | 3 |
+| Second | `0x10_0000` | 3,071 MiB | 2 |
+| Third | `0x1_0000_0000` | 13 GiB | 1 |
+
+An access at `0x1_2345_6000` finds its block at the first place. One at `0x2000` compares three blocks.
