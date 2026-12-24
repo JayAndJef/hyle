@@ -100,7 +100,7 @@ Other programs can send a message with the label `0xfa17` too. A handler must us
 | Another Thread stops it | It is Stopped. The call returns `Cancelled` or `NoReply`, as above, once it is started again | It is Stopped |
 | Another Thread destroys it | It is gone | It is gone |
 
-A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. So the first row is about that Endpoint, and not about a Notification that the call has named too. However the wait ends, that Notification is free afterwards.
+A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. So the first row is about that Endpoint, and not about a Notification that the call has named too. However the wait ends, that Notification is free afterwards. Until the kernel has ended the wait at a dying Endpoint, the Thread still uses the Notification: a signal wakes it as usual, and others get `NotificationInUse`.
 
 Apart from the result of the call, no register changes. After a fault, none does.
 

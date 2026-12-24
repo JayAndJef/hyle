@@ -25,13 +25,12 @@ An entry:
 | 32 to 39 | Its length in bytes. It can be 0 |
 
 - **A name** has 1 to 24 characters from `!` to `~` in ASCII, so no space. No two files have the same name.
-- **Every file starts at a multiple of 4,096,** after the last entry, and lies completely inside the archive. So a Page never holds parts of two files, and a program can be mapped from the archive directly.
-- The files lie in the order of their entries and do not overlap. A file of length 0 can start where the next one does.
-- The bytes between the entries and the files, and between two files, are 0. A reader need not check that.
+- **Every file starts at a multiple of 4,096.** So a Page never holds parts of two files. The Pages of the archive have no capability, so whoever starts a program copies it into Pages of its own.
+- **The files lie in the order of their entries.** The first one starts at or after the end of the last entry. Every other one starts at or after the end of the file before it, which is its start plus its length. This also goes for files of length 0.
+- **The size of the archive** is the start plus the length of the last file, or 16 if there are no files.
+- The bytes between the entries and the first file, and between two files, are 0.
 
-The archive ends with the last byte of its last file. Without any file, it ends after the header.
-
-A reader must refuse an archive that breaks one of these rules, apart from the one about bytes that are 0. It must never read outside the bytes it was given, whatever they hold.
+A reader checks an archive completely before it gives out any file. It refuses the whole archive if one of these rules is broken: also for a wrong first number, more than 256 files, a name with anything but zeros after its end, a sum that does not fit into 64 bits, or bytes missing or left over at the end. The only exception is the last rule, about bytes that are 0: a reader does not check that. It never reads outside the bytes it was given, whatever they hold.
 
 ## Example
 

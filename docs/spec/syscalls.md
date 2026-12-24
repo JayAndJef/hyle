@@ -236,7 +236,7 @@ After the checks, `send` can still fail with `Cancelled`, `recv` with `Cancelled
 
 Checks, in order: `reply` holds a Reply (`EmptySlot`, `WrongKind`). If `capability` is not 0, its slot holds a capability that can be copied (`EmptySlot`, `CannotCopy`). A caller is connected (`NoCaller`).
 
-`reply_recv(endpoint, reply, message, capability, target, notification)` is `reply` followed by `recv` with the same Reply, in one call. It first makes the checks 1 and 2 of `recv`, then those of `reply`, then check 4 of `recv`. A missing caller is not an error here, because a caller can disappear at any time and the server must go on. But if another Thread waits to receive with this Reply, the error is `ReplyInUse`. If any check fails, nothing has been sent. If bits of the Notification are set already, the answer is sent first, and then the call returns the signal.
+`reply_recv(endpoint, reply, message, capability, target, notification)` is `reply` followed by `recv` with the same Reply, in one call. It first makes the checks 1 and 2 of `recv`, then those of `reply`, then check 4 of `recv`. A missing caller is not an error here, because a caller can disappear at any time and the server must go on. But if another Thread waits to receive with this Reply, the error is `ReplyInUse`, in the place of `NoCaller`: after the checks of `capability`, and before check 4. If any check fails, nothing has been sent. If bits of the Notification are set already, the answer is sent first, and then the call returns the signal.
 
 ## signal and wait
 

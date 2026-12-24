@@ -5,7 +5,7 @@ A device driver is an ordinary program. It needs three things from the kernel: t
 **Not done:**
 
 - **Nothing limits what a device does by itself.** A device that writes to RAM on its own (DMA) can overwrite any RAM, also the kernel's. A device that sends interrupts as messages can send so many that nothing else runs, or one that stops the computer. So whoever controls such a device must be trusted like the kernel. Hardware that could limit this (an IOMMU) is not used.
-- A driver cannot ask for the physical address of a Page, which DMA needs.
+- No call returns the physical address of a Page, which DMA needs. A server can work it out from the [boot information](abi.md#boot-information) and the order in which it has made its Pages.
 - Large Pages, and caching that suits a screen's memory.
 
 ## Permissions without an object

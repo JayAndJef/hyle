@@ -29,7 +29,7 @@ A Thread with a high priority that never stops keeps all lower ones from running
 
 ## Faults
 
-If a Thread does something the processor refuses, such as reading an address that is not mapped, the kernel sends a [message](messages.md#faults) to the Endpoint in slot 3 of the Thread. Without one, it stops the Thread. The same goes for a debug exception, which a program can cause on purpose. A hardware error is nobody's fault, so the kernel reports it and stops the computer. Debug builds describe a fault that nobody is told about on the serial port. All other Threads keep running. A stopped Thread can be given new registers and started again.
+If a Thread does something the processor refuses, such as reading an address that is not mapped, the kernel sends a [message](messages.md#faults) to the Endpoint in slot 3 of the Thread. Without one, it stops the Thread. The same goes for a debug exception, which a program can cause on purpose. A hardware error is nobody's fault, so the kernel reports it and stops the computer. If nobody is told about a fault, the kernel describes it on the serial port. All other Threads keep running. A stopped Thread can be given new registers and started again.
 
 If no Thread is Ready or Running, the kernel empties [dying objects](objects.md#who-empties-a-dying-object), because that can wake a Thread. If there is none left and still no Thread is Ready, it waits for an interrupt, because its [signal](devices.md#interrupts) can wake a Thread. If no interrupt is connected either, nothing can ever happen again. The kernel reports this and stops the computer.
 

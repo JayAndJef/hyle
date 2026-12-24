@@ -158,11 +158,13 @@ Every field is a 64-bit number, in this order:
 | `firmware` | The physical address of the firmware's root table (RSDP), or 0 if there is none |
 | `archive` | The address of the [archive](archive.md) in the program's memory, or 0 if there is none |
 | `archive_size` | Its size in bytes, or 0 |
-| `clock_rate` | How often the processor's counter, which `rdtsc` reads, counts in one second. Never 0 |
-| `clock_is_steady` | 1 if the processor promises that the counter always runs at this speed. Otherwise 0 |
+| `clock_rate` | How often the processor's counter counts in one second. Programs read it with `rdtsc`. The number comes from the processor, or from a measurement of 10 ms, which is not exact. It is never 0: the kernel does not start if it cannot find out |
+| `clock_is_steady` | 1 if the processor promises that the counter always runs at the same speed ("invariant TSC"). Otherwise 0 |
 | `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
 | `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
 | `devices` | 150 pairs of numbers: the same for each Untyped of device memory |
+
+The rest of the two Pages is 0.
 
 The Untyped at position 0 of `untyped` is in slot 6, the next one in slot 7, and so on. Those of device memory follow: the first is in slot 6 + `untyped_count`.
 
@@ -176,6 +178,7 @@ The bootloader can load a second file for the first program, the [archive](archi
 
 - The bytes from `archive` + `archive_size` to the end of the last Page can be anything.
 - The archive can have at most 512 MiB. The kernel does not start with a larger one.
+- A file of 0 bytes counts as none: `archive` and `archive_size` are both 0.
 - Like the program's own Pages, those of the archive have no capability and come from no Untyped. Their RAM is never used for something else.
 
 ### The screen
@@ -184,11 +187,11 @@ Each pixel is one number of `bits_per_pixel` bits, in which every colour has som
 
 | Field | Meaning |
 |---|---|
-| `address` | The physical address of the first pixel, at the top left. It lies in one of the Untypeds of device memory, but not always at the start of a Page |
+| `address` | The physical address of the first pixel, at the top left. It need not be at the start of a Page. The screen lies in the device memory that the program gets, unless that part [was left out](#the-first-program), and can cover several Untypeds |
 | `width`, `height` | How many pixels there are in a row, and how many rows |
 | `row_size` | How many bytes there are from the start of one row to the start of the next |
 | `bits_per_pixel` | The size of a pixel |
 | `red_shift`, `red_size` | The position of the lowest bit of red, and how many bits it has |
 | `green_shift`, `green_size`, `blue_shift`, `blue_size` | The same for the other colours |
 
-If the bootloader reports several screens, this is the first one. A screen that does not work in this way counts as none.
+Only the first screen that the bootloader reports counts. If its pixels do not work in this way, all fields are 0.
