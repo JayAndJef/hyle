@@ -47,6 +47,28 @@ fn stopped(steps: &[Vec<Event>]) -> Vec<usize> {
     threads.collect()
 }
 
+/// The root program calls `end_all` after each message, and stops if it returns something.
+#[test]
+fn nobody_runs_after_the_end_of_init() {
+    let mut world = lazy();
+    world.ok(1, create(1000, 10));
+    world.ok(1, begin(2));
+    world.ok(2, create(100, 10));
+    world.ok(2, begin(3));
+    // New, and already ending.
+    world.ok(1, create(100, 10));
+    world.ok(1, create(100, 10));
+    world.ok(1, stop(5));
+    assert_eq!(world.with(Programs::end_all), None);
+    assert_eq!(world.machine.threads.len(), 4);
+    world.fault(1, [6, 0, 0, START]);
+    let ending = world.with(Programs::end_all);
+    assert_eq!(ending, world.programs.init_ending());
+    assert!(ending.is_some());
+    assert_eq!(world.machine.threads.len(), 0);
+    assert!(!world.step(), "something is left to do");
+}
+
 #[test]
 fn a_family_stops_from_the_top_down_before_anything_is_taken_back() {
     let mut world = lazy();
