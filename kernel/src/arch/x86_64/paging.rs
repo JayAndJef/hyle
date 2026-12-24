@@ -115,7 +115,7 @@ impl BootRam {
     ///
     /// # Errors
     /// If no RAM is left.
-    fn take(self, ram: &mut FreeRam, size: SizeBits) -> Result<PhysAddr, BootError> {
+    pub fn take(self, ram: &mut FreeRam, size: SizeBits) -> Result<PhysAddr, BootError> {
         let start = ram.take(size)?;
         // SAFETY: `new` was promised that free RAM is mapped here. This piece was
         // free, so nothing else uses it.

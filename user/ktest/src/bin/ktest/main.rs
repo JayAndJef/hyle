@@ -12,7 +12,7 @@
     reason = "a test fails by panicking"
 )]
 
-use abi::{BootInfo, Error, SlotName, object, rights};
+use abi::{BootInfo, Error, Screen, SlotName, UntypedBlock, object, rights};
 use ktest::{kernel, program, say};
 
 mod devices;
@@ -41,12 +41,14 @@ fn main(info: &'static BootInfo) -> ! {
     say!("ktest: started");
     memory();
     boot_information(info);
+    addresses(info);
+    computer(info);
     errors(info);
     objects();
     tables();
     long_calls();
     registers();
-    maps::run();
+    maps::run(info);
     threads::run();
     messages::run();
     devices::run(info);
@@ -74,12 +76,74 @@ fn boot_information(info: &BootInfo) {
     assert_eq!(info.magic, BootInfo::MAGIC);
     assert!((info.slots + 1).is_power_of_two() && info.slots >= 511);
     let count = usize::try_from(info.untyped_count).unwrap_or(usize::MAX);
-    let sizes = &info.untyped[..count];
-    assert!(sizes.is_sorted_by(|a, b| a >= b), "not sorted by size");
-    assert!(sizes.iter().all(|size| (12..48).contains(size)));
-    let bytes: u64 = sizes.iter().map(|size| 1 << size).sum();
+    let blocks = &info.untyped[..count];
+    assert!(blocks.is_sorted_by(|a, b| a.size >= b.size), "not sorted");
+    let bytes: u64 = blocks.iter().map(|block| 1 << block.size).sum();
     say!("ktest: {count} Untypeds, {} MiB", bytes >> 20);
     assert!(bytes >> 20 >= 400, "most of the 512 MiB should be free");
+}
+
+/// The Untypeds of RAM and of device memory are where they can be, and the rest of the
+/// boot information is 0.
+fn addresses(info: &BootInfo) {
+    let (ram, no_ram) = info.untyped.split_at(info.untyped_count as usize);
+    let (devices, no_devices) = info.devices.split_at(info.device_count as usize);
+    let end = |block: &UntypedBlock| block.start + (1 << block.size);
+    for (index, block) in ram.iter().chain(devices).enumerate() {
+        assert!((12..48).contains(&block.size), "{block:?}");
+        assert!(block.start.is_multiple_of(1 << block.size), "{block:?}");
+        for other in ram.iter().chain(devices).skip(index + 1) {
+            let is_apart = end(block) <= other.start || end(other) <= block.start;
+            assert!(is_apart, "{block:?} overlaps {other:?}");
+        }
+    }
+    assert!(devices.is_sorted_by_key(|block| block.start));
+    let mut unused = no_ram.iter().chain(no_devices);
+    assert!(unused.all(|block| *block == UntypedBlock::default()));
+
+    let start = &raw const *info as usize;
+    for offset in (size_of::<BootInfo>()..BootInfo::SPACE).step_by(8) {
+        let word = (start + offset) as *const u64;
+        // SAFETY: the kernel has mapped two Pages here, and nobody writes to them.
+        assert_eq!(unsafe { word.read_volatile() }, 0, "byte {offset}");
+    }
+}
+
+/// What the boot information says about the archive, the clock and the screen makes
+/// sense.
+fn computer(info: &BootInfo) {
+    assert_eq!(info.archive == 0, info.archive_size == 0);
+    assert!(info.archive.is_multiple_of(4096));
+    say!("ktest: the archive has {} bytes", info.archive_size);
+
+    assert_ne!(info.clock_rate, 0);
+    assert!(info.clock_is_steady <= 1);
+
+    let screen = &info.screen;
+    if *screen == Screen::default() {
+        say!("ktest: no screen");
+        return;
+    }
+    say!("ktest: {screen:?}");
+    let colours = [
+        (screen.red_shift, screen.red_size),
+        (screen.green_shift, screen.green_size),
+        (screen.blue_shift, screen.blue_size),
+    ];
+    for (shift, size) in colours {
+        assert!(size > 0 && shift + size <= screen.bits_per_pixel);
+    }
+    assert!(screen.width > 0 && screen.height > 0);
+    assert!(screen.row_size * 8 >= screen.width * screen.bits_per_pixel);
+    // Only the smallest Untypeds can be left out, and in QEMU the screen lies in large
+    // ones.
+    let devices = &info.devices[..info.device_count as usize];
+    let last = screen.address + screen.height * screen.row_size - 1;
+    for address in [screen.address, last] {
+        let mut blocks = devices.iter();
+        let is_there = blocks.any(|block| address >> block.size == block.start >> block.size);
+        assert!(is_there, "no device memory at {address:#x}");
+    }
 }
 
 /// Each kind of mistake gives the specified error.

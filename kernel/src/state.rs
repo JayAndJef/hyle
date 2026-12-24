@@ -81,7 +81,8 @@ pub extern "C" fn enter(registers: &mut Registers) {
         report!("ERROR interrupt {} in the kernel", registers.cause);
         exit(debug_exit::Outcome::Failure);
     }
-    if cfg!(debug_assertions) && registers.cause == SYSCALL && debug_call(registers) {
+    let is_testing = cfg!(feature = "testing");
+    if is_testing && registers.cause == SYSCALL && debug_call(registers) {
         return;
     }
     // SAFETY: only entries from a program get here, and none can start before
@@ -114,7 +115,7 @@ impl State {
             }
             cause if cause < FAULT_COUNT as u64 => {
                 let is_told = self.core.fault(fault_words(registers));
-                if cfg!(debug_assertions) && !is_told {
+                if !is_told {
                     report!("ERROR program stopped: {}", describe(registers));
                 }
             }
@@ -277,8 +278,8 @@ fn stop_computer(registers: &Registers) -> ! {
     exit(debug_exit::Outcome::Failure);
 }
 
-/// Handles the calls that exist only in debug builds. Returns `false` if this is
-/// another one.
+/// Handles the two debug calls, which exist only with the feature `testing`. Returns
+/// `false` if this is another call.
 fn debug_call(registers: &mut Registers) -> bool {
     let argument = registers.rdi;
     match registers.rax {
