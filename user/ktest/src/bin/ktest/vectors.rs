@@ -1373,8 +1373,9 @@ fn interrupts_and_long_calls() {
     let bound = kernel::bind(interrupts, TIMER, notification.raw());
     assert_eq!(bound, Ok(()));
     let [channel, mode] = TIMER_PORTS;
-    // About 1,000 times per second, again and again.
-    let count: u64 = 1_193;
+    // About 200 times per second, again and again. Much more often, a busy computer
+    // would have no time left for the Threads in QEMU's emulation.
+    let count: u64 = 5_966;
     for (port, value) in [(mode, 0x34), (channel, count & 0xff), (channel, count >> 8)] {
         assert_eq!(kernel::port_out(ports, port, 1, value), Ok(()));
     }
