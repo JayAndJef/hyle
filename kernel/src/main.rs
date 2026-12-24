@@ -1,7 +1,5 @@
 //! The locOS microkernel binary: boot, hardware access and the wiring around
 //! `kcore`.
-//!
-//! **Not done:** interrupts of devices (M5).
 #![no_std]
 #![no_main]
 #![deny(clippy::missing_docs_in_private_items)]
@@ -10,6 +8,7 @@ mod arch;
 mod boot;
 mod bootloader;
 mod cell;
+mod firmware;
 mod state;
 
 use core::arch::naked_asm;
@@ -48,6 +47,10 @@ extern "C" fn start() -> ! {
         }
     };
     let registers = state::start(booted);
+    if cfg!(debug_assertions) {
+        let used = stacks::MAIN.most_used() / 1024;
+        report!("locOS: boot has used {used} KiB of its stack");
+    }
     // SAFETY: these are the registers of the first program, and `start` has
     // switched to its address space.
     unsafe { resume(&raw const registers) }

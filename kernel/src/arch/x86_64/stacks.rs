@@ -5,8 +5,9 @@ use core::cell::UnsafeCell;
 /// The size of a page.
 const PAGE: usize = 4096;
 
-/// The size of the stack for ordinary work.
-const MAIN_SIZE: usize = 64 * 1024;
+/// The size of the stack for ordinary work. Boot needs the most, because it builds
+/// large lists and a debug build copies them several times.
+const MAIN_SIZE: usize = 128 * 1024;
 
 /// The size of the stack for each fault that can strike at any moment.
 const FAULT_SIZE: usize = 16 * 1024;
@@ -37,6 +38,24 @@ impl<const SIZE: usize> Stack<SIZE> {
     /// Returns the address after the last byte, where an empty stack starts.
     pub fn top(&self) -> u64 {
         self.bytes.get() as u64 + SIZE as u64
+    }
+
+    /// Returns how many bytes of the stack have been used at most, since the kernel
+    /// has started.
+    pub fn most_used(&self) -> usize {
+        // The bootloader has filled it with zeros, and it grows downwards. So the
+        // first word that is not zero is the deepest one that was used.
+        let start = self.bytes.get().cast::<u64>();
+        let words = SIZE / 8;
+        let unused = (0..words)
+            .take_while(|index| {
+                let word = start.wrapping_add(*index);
+                // SAFETY: the word lies inside the stack, which is always mapped. It
+                // is volatile because the stack changes while this runs.
+                unsafe { word.read_volatile() == 0 }
+            })
+            .count();
+        SIZE - unused * 8
     }
 
     /// Returns the address of the page that must not be mapped.

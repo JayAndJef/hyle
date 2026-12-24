@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M4 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. Next is M5, the last one.
+**M0 to M4 are finished, and M5, the last one, is nearly so.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts. What is left of M5 is a review and repeated boots.
 
 | Milestone | Adds |
 |---|---|
@@ -13,10 +13,12 @@
 
 ## Not done
 
-- Everything in M5: programs cannot use devices yet.
+- Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel.
+- A driver cannot learn the physical address of a Page, which such devices need.
+- Interrupt 9 is ACPI's own on many computers, and wired in another way than the kernel assumes.
 - A Thread cannot wait for a message and a signal at the same time, send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread.
-- When no Thread can run, the kernel stops the computer.
+- When no Thread can run and no interrupt is connected, the kernel stops the computer.
 - Programs cannot use floating point: trying to is a fault.
 
 ## What the checks do not cover
@@ -27,6 +29,7 @@
 - **`check_all` runs once in the kernel,** at boot. It cannot see whether the processor has forgotten old translations (rule 22). Tests in QEMU cover that. Only the tests of the core run it after every step.
 - **The kernel's own fault handling has no automatic test:** overflowing a kernel stack, a fault while reporting one, and hardware errors. The first two worked when tried by hand at the end of M2.
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
+- **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
 - **Only the debug build of the kernel is booted,** with 512 MiB of RAM, in QEMU without hardware virtualisation. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
@@ -35,7 +38,6 @@
 - The CI workflow has never run, because the branch has not been pushed.
 - The kernel runs in QEMU: the serial port needs no setup there, and the exit device is present.
 - The processor says how fast its timer runs, or the old PC timer works. Otherwise the kernel does not start. Only the second way has been tried.
-- The bootloader has turned off all device interrupts in the I/O APIC.
 - Nothing protects against Meltdown, Spectre and similar flaws of processors.
 
 ## Known problems

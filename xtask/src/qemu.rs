@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use crate::Result;
 use crate::run::{command, logged, root, work_dir};
 
-/// The Limine bootloader, `v9.x-binary` at a fixed commit.
+/// The Limine bootloader, `v10.x-binary` at a fixed commit.
 const LIMINE_URL: &str = "https://github.com/limine-bootloader/limine.git";
-const LIMINE_COMMIT: &str = "ee5d29cd0a8034612dcd1df3f00052480db785c5";
+const LIMINE_COMMIT: &str = "7a9013f305de0bea1f6310e76e7baba30499fef0";
 
 /// UEFI firmware for QEMU, checked against its published SHA-256 checksum.
 const OVMF_URL: &str = "https://github.com/rust-osdev/ovmf-prebuilt/releases/download/edk2-stable202611-r1/edk2-stable202611-r1-bin.tar.xz";
@@ -232,6 +232,8 @@ fn boot_once(iso: &Path, firmware: Firmware, machine: &str, expected: &Expected)
         "-no-reboot",
     ])
     .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+    // A device made for testing drivers.
+    .args(["-device", "edu"])
     .arg("-serial")
     .arg(format!("file:{}", serial.display()))
     .arg("-cdrom")

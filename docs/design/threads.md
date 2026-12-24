@@ -2,8 +2,6 @@
 
 This page says how the kernel does what [Threads](../spec/threads.md) and [Address spaces](../spec/address-spaces.md) specify: where it keeps what, and which part of the code decides.
 
-**Assumed:** the bootloader has masked the I/O APIC, so no device interrupts the processor. The kernel masks everything it can reach without the I/O APIC itself.
-
 ## Who does what
 
 `kcore` decides which Thread runs and what is mapped, and writes both into its objects. `kernel` moves registers between the processor and the current Thread, loads the address space that `kcore` names, and removes old translations when `kcore` says so. `kcore` never learns what the registers mean.
@@ -14,7 +12,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 2. The kernel copies them into the current Thread: `save_registers`. If the instruction address is not one that programs can have, it stores one that is never mapped instead. `iretq` would fault in the kernel otherwise.
 3. It tells `kcore` how much time has passed since the program ran last: `charge`. This only subtracts from the turn. It comes before the next step, because a Thread that starts to wait there would get its time for nothing.
 4. It handles the cause, as the table below says. Whenever a whole turn of 10 ms has passed since the last time, it then calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
-5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it reports that no Thread is left and stops.
+5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it [waits for an interrupt](devices.md#waiting-for-interrupts), or stops if none is connected.
 6. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
 7. It sets the timer to the rest of the Thread's turn, unless it already shows that. The time that the kernel has taken since step 3 is kept and charged at the next entry. Otherwise two Threads that only wake each other would get most of their time for nothing.
 8. It clears `ds`, `es`, `fs` and `gs`, copies the Thread's registers to the stack, and returns to the program.

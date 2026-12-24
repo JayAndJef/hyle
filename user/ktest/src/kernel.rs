@@ -327,6 +327,83 @@ pub fn wait(notification: SlotName) -> Result<u64, Error> {
     message_call(number::WAIT, object, Message::default(), 0, 0).map(|received| received.badge)
 }
 
+/// Puts a capability for a part of a range of interrupts or ports into a slot.
+///
+/// # Errors
+/// As the specification of `narrow` says.
+pub fn narrow(source: SlotName, target: SlotName, first: u64, count: u64) -> Result<(), Error> {
+    call(
+        number::NARROW,
+        [source.raw(), target.raw(), first, count, 0],
+    )
+}
+
+/// Connects an interrupt with a Notification. 0 ends the connection.
+///
+/// # Errors
+/// As the specification of `bind` says.
+pub fn bind(interrupts: SlotName, number: u64, notification: u64) -> Result<(), Error> {
+    call(number::BIND, [interrupts.raw(), number, notification, 0, 0])
+}
+
+/// Says that the device behind an interrupt has been served.
+///
+/// # Errors
+/// As the specification of `acknowledge` says.
+pub fn acknowledge(interrupts: SlotName, number: u64) -> Result<(), Error> {
+    call(number::ACKNOWLEDGE, [interrupts.raw(), number, 0, 0, 0])
+}
+
+/// Returns the address and the value that a device must write to send an interrupt.
+///
+/// # Errors
+/// As the specification of `message_of` says.
+pub fn message_of(interrupts: SlotName, number: u64) -> Result<(u64, u64), Error> {
+    returning_call(number::MESSAGE_OF, [interrupts.raw(), number, 0, 0])
+}
+
+/// Reads 1, 2 or 4 bytes from a port.
+///
+/// # Errors
+/// As the specification of `port_in` says.
+pub fn port_in(ports: SlotName, port: u64, size: u64) -> Result<u64, Error> {
+    returning_call(number::PORT_IN, [ports.raw(), port, size, 0]).map(|(value, _)| value)
+}
+
+/// Writes 1, 2 or 4 bytes to a port.
+///
+/// # Errors
+/// As the specification of `port_out` says.
+pub fn port_out(ports: SlotName, port: u64, size: u64, value: u64) -> Result<(), Error> {
+    call(number::PORT_OUT, [ports.raw(), port, size, value, 0])
+}
+
+/// Makes a system call that returns up to two numbers, in `rdi` and `rsi`.
+///
+/// # Errors
+/// Whatever the kernel returns.
+fn returning_call(number: u64, arguments: [u64; 4]) -> Result<(u64, u64), Error> {
+    let [mut a, mut b, c, d] = arguments;
+    let result: u64;
+    // SAFETY: the kernel changes no register but these, and no memory that this
+    // Thread uses.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            inlateout("rdi") a,
+            inlateout("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    };
+    check(result)?;
+    Ok((a, b))
+}
+
 /// Prints one byte.
 ///
 /// # Errors

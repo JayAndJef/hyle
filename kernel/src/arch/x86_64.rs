@@ -4,6 +4,8 @@ pub mod apic;
 pub mod cpu;
 pub mod debug_exit;
 pub mod entry;
+pub mod halt;
+pub mod io_apic;
 pub mod paging;
 pub mod pic;
 pub mod port;

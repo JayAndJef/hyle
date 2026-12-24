@@ -1,9 +1,11 @@
 //! The interrupt controller inside the CPU (APIC) and its timer.
 //!
-//! **Assumed:** the bootloader has turned off all device interrupts in the other
-//! controller, the I/O APIC. M5 takes that one over.
+//! `io_apic` is about the other kind of controller, which collects the interrupts of
+//! devices.
 
 use core::arch::x86_64::_rdtsc;
+
+use kcore::device::Interrupt;
 
 use super::cpu::{self, Msr, read_msr};
 use super::port;
@@ -12,6 +14,9 @@ use crate::cell::KernelCell;
 
 /// The number of the timer's interrupt.
 pub const TIMER: u64 = 48;
+
+/// The number that interrupt 0 of a device has for the CPU. The others follow.
+pub const FIRST_DEVICE: u64 = 64;
 
 /// The number of the interrupt that the APIC sends when the real one went away.
 pub const SPURIOUS: u64 = 255;
@@ -80,6 +85,31 @@ pub fn start() -> Result<u64, &'static str> {
     // SAFETY: fires once each time it is started. The interrupt has a handler.
     unsafe { write(Msr::LvtTimer, TIMER) };
     Ok(turn)
+}
+
+/// Returns the number of this controller, for those who send it interrupts.
+///
+/// # Errors
+/// If it does not fit into the 8 bits that they have. 255 means all controllers.
+pub fn number() -> Result<u8, &'static str> {
+    match u8::try_from(read_msr(Msr::ApicNumber)) {
+        Ok(number) if number != u8::MAX => Ok(number),
+        _ => Err("the number of the CPU's interrupt controller is too large"),
+    }
+}
+
+/// Returns the number that a device's interrupt has for the CPU.
+pub fn vector_of(interrupt: Interrupt) -> u32 {
+    (FIRST_DEVICE + interrupt.get()) as u32
+}
+
+/// Ends an interrupt with the number [`SPURIOUS`], if it was a real one. It would
+/// block all others otherwise.
+pub fn acknowledge_if_real() {
+    // The last of the 256 bits.
+    if cpu::read_msr_after(Msr::ApicInService, 7) & 1 << 31 != 0 {
+        acknowledge();
+    }
 }
 
 /// Turns off every source of interrupts in the controller itself.

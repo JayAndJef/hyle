@@ -7,13 +7,15 @@ use core::num::NonZeroU32;
 use abi::number;
 use kcore::addr::PhysAddr;
 use kcore::calls;
+use kcore::device::{DeviceWork, Interrupt};
 use kcore::machine::PROGRAM_END;
 use kcore::ops::{Budget, Core, Progress};
 
 use crate::arch::x86_64::debug_exit::{self, exit};
 use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe, fault_words};
+use crate::arch::x86_64::io_apic::IoApics;
 use crate::arch::x86_64::serial::{Serial, report};
-use crate::arch::x86_64::{apic, cpu};
+use crate::arch::x86_64::{apic, cpu, halt, port};
 use crate::boot::Booted;
 use crate::cell::KernelCell;
 
@@ -33,6 +35,8 @@ struct State {
     turn: u64,
     /// The time that programs have used since the last [`Core::sweep`].
     since_sweep: u64,
+    /// The interrupt controllers for devices.
+    io_apics: IoApics,
 }
 
 /// The state. Empty until the end of boot.
@@ -53,6 +57,7 @@ pub fn start(booted: Booted) -> Registers {
         kernel_table: booted.kernel_table,
         turn: booted.turn,
         since_sweep: 0,
+        io_apics: booted.io_apics,
     });
     state.choose()
 }
@@ -69,6 +74,9 @@ pub extern "C" fn enter(registers: &mut Registers) {
         stop_computer(registers);
     }
     if !registers.is_program() {
+        if halt::note(registers) {
+            return;
+        }
         // An interrupt, although they are off in the kernel.
         report!("ERROR interrupt {} in the kernel", registers.cause);
         exit(debug_exit::Outcome::Failure);
@@ -99,23 +107,60 @@ impl State {
     /// Does what a program or a device asked for by entering the kernel.
     fn handle(&mut self, registers: &Registers) {
         match registers.cause {
-            SYSCALL => calls::handle(&mut self.core, &mut Budget::new(STEPS)),
-            // The time that has passed is handled after every entry.
-            apic::TIMER => apic::acknowledge(),
-            // This one must not be acknowledged.
-            apic::SPURIOUS => {}
+            SYSCALL => {
+                if let Some(work) = calls::handle(&mut self.core, &mut Budget::new(STEPS)) {
+                    self.work_on(work);
+                }
+            }
             cause if cause < FAULT_COUNT as u64 => {
                 let is_told = self.core.fault(fault_words(registers));
                 if cfg!(debug_assertions) && !is_told {
                     report!("ERROR program stopped: {}", describe(registers));
                 }
             }
-            cause => {
-                apic::acknowledge();
-                if cfg!(debug_assertions) {
-                    report!("locOS: unexpected interrupt {cause}");
+            interrupt => self.handle_interrupt(interrupt),
+        }
+    }
+
+    /// Handles an interrupt with this number for the CPU.
+    fn handle_interrupt(&mut self, vector: u64) {
+        match vector {
+            // The time that has passed is handled after every entry.
+            apic::TIMER => {}
+            // A false one must not be acknowledged.
+            apic::SPURIOUS => return apic::acknowledge_if_real(),
+            _ => {
+                let number = vector.checked_sub(apic::FIRST_DEVICE);
+                if let Some(interrupt) = number.and_then(|number| Interrupt::new(number).ok()) {
+                    // The line must be off before the interrupt ends. Otherwise it
+                    // comes again at once.
+                    if self.core.interrupt(interrupt) {
+                        self.io_apics.mask(interrupt);
+                    }
+                } else if cfg!(debug_assertions) {
+                    report!("locOS: unexpected interrupt {vector}");
                 }
             }
+        }
+        apic::acknowledge();
+    }
+
+    /// Does what only this crate can do for a call.
+    fn work_on(&mut self, work: DeviceWork) {
+        match work {
+            DeviceWork::PortIn { port, size } => {
+                // SAFETY: the program has a capability for this port. Whoever gave it
+                // away answers for what the device does, as the specification says.
+                let value = unsafe { port::read(port, size) };
+                self.core.set_port_value(value);
+            }
+            DeviceWork::PortOut { port, size, value } => {
+                // SAFETY: as above.
+                unsafe { port::write(port, size, value) };
+            }
+            DeviceWork::Connect(interrupt) => self.io_apics.connect(interrupt),
+            DeviceWork::Unmask(interrupt) => self.io_apics.unmask(interrupt),
+            DeviceWork::Mask(interrupt) => self.io_apics.mask(interrupt),
         }
     }
 
@@ -162,14 +207,29 @@ impl State {
         }
     }
 
-    /// Empties dying objects while no Thread can run, because that can wake one.
-    /// Stops the computer if there is nothing left to empty.
+    /// Does something that can wake a Thread, while none can run: empties dying
+    /// objects, or waits for an interrupt. Stops the computer if neither can help.
     fn wake_somebody(&mut self) {
-        let progress = self.core.sweep(&mut Budget::new(STEPS));
-        if progress == Progress::Done && self.core.schedule().is_none() {
+        let is_clean = self.core.sweep(&mut Budget::new(STEPS)) == Progress::Done;
+        if is_clean && self.core.schedule().is_some() {
+            return;
+        }
+        if is_clean && !self.core.has_connection() {
             report!("ERROR no Thread is left to run");
             exit(debug_exit::Outcome::Failure);
         }
+        // A device must not have to wait until everything is empty.
+        let interrupt = if is_clean {
+            Some(halt::until_interrupt())
+        } else {
+            halt::waiting_interrupt()
+        };
+        if let Some(vector) = interrupt {
+            self.handle_interrupt(vector);
+        }
+        // Nobody pays for this time. But the timer may have run out meanwhile, so the
+        // kernel must know what it shows now.
+        apic::elapsed();
     }
 
     /// Makes the CPU use the page tables of the current Thread, and forget old

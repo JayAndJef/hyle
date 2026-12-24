@@ -1,0 +1,150 @@
+//! The interrupt controllers for devices (I/O APICs).
+//!
+//! Each one has two registers in memory: the first selects one of many inner
+//! registers, and the second reads or writes that one. Each line has an entry of 64
+//! bits, in two inner registers. `docs/design/devices.md` explains the steps.
+
+use kcore::acpi::{Controllers, Line};
+use kcore::device::Interrupt;
+
+use super::apic;
+
+/// Where the kernel maps the registers of the first controller. The others follow,
+/// one page each.
+pub const REGISTERS: u64 = 0xffff_ffff_c000_0000;
+
+/// The size of a page.
+const PAGE: u64 = 4096;
+
+/// The inner register that says how many lines there are.
+const VERSION: u32 = 1;
+
+/// The first inner register of the entry for line 0.
+const FIRST_ENTRY: u32 = 0x10;
+
+/// In the lower half of an entry: the line is switched off.
+const MASKED: u32 = 1 << 16;
+/// The line stays active until the device has been served.
+const STAYS_ACTIVE: u32 = 1 << 15;
+/// The line is active when it is low.
+const ACTIVE_LOW: u32 = 1 << 13;
+
+/// All controllers of the computer.
+pub struct IoApics {
+    /// Which interrupt has which line.
+    wiring: Controllers,
+    /// The number of the controller in the processor that gets all interrupts.
+    processor: u8,
+}
+
+impl IoApics {
+    /// Switches every line off, and finds out how many there are.
+    ///
+    /// # Safety
+    /// The registers of controller `n` of `wiring` must be mapped, uncached and
+    /// writable, in page `n` from [`REGISTERS`] on, for good. Nothing else may use
+    /// them.
+    ///
+    /// # Errors
+    /// If the entries cannot name this processor.
+    pub unsafe fn start(mut wiring: Controllers) -> Result<Self, &'static str> {
+        let processor = apic::number()?;
+        let mut index = 0;
+        while let Some(base) = registers(&wiring, index) {
+            let last = read(base, VERSION) >> 16 & 0xff;
+            for pin in 0..=last {
+                // As a line that reports changes, because that also clears a state
+                // that the firmware can have left behind.
+                write(base, FIRST_ENTRY + 2 * pin, MASKED);
+            }
+            let count = u8::try_from(last + 1).map_err(|_| "an I/O APIC has too many lines")?;
+            wiring.set_lines(index, count);
+            index += 1;
+        }
+        Ok(Self { wiring, processor })
+    }
+
+    /// Returns which interrupt has which line.
+    pub const fn wiring(&self) -> &Controllers {
+        &self.wiring
+    }
+
+    /// Sets a line up for an interrupt and switches it on.
+    pub fn connect(&self, interrupt: Interrupt) {
+        let Some((base, line)) = self.find(interrupt) else {
+            return;
+        };
+        let mut low = apic::vector_of(interrupt);
+        if line.stays_active {
+            low |= STAYS_ACTIVE;
+        }
+        if line.active_low {
+            low |= ACTIVE_LOW;
+        }
+        let register = entry_of(&line);
+        // Nothing may come while only one half is written.
+        write(base, register, low | MASKED);
+        write(base, register + 1, u32::from(self.processor) << 24);
+        write(base, register, low);
+    }
+
+    /// Switches a line off. When this returns, the controller has done it.
+    pub fn mask(&self, interrupt: Interrupt) {
+        self.change(interrupt, |low| low | MASKED);
+    }
+
+    /// Switches a line on again, as [`IoApics::connect`] has set it up.
+    pub fn unmask(&self, interrupt: Interrupt) {
+        self.change(interrupt, |low| low & !MASKED);
+    }
+
+    /// Changes the lower half of a line's entry. Does nothing for a message.
+    fn change(&self, interrupt: Interrupt, change: impl Fn(u32) -> u32) {
+        if let Some((base, line)) = self.find(interrupt) {
+            let register = entry_of(&line);
+            write(base, register, change(read(base, register)));
+            // The write may still be on its way. Reading waits for it.
+            read(base, register);
+        }
+    }
+
+    /// Finds the registers and the line of an interrupt.
+    fn find(&self, interrupt: Interrupt) -> Option<(*mut u32, Line)> {
+        let line = self.wiring.line(interrupt)?;
+        Some((registers(&self.wiring, line.controller)?, line))
+    }
+}
+
+/// Returns the first inner register of a line's entry.
+fn entry_of(line: &Line) -> u32 {
+    FIRST_ENTRY + 2 * u32::from(line.pin)
+}
+
+/// Returns where the registers of a controller are mapped, or `None` if there is no
+/// such controller.
+fn registers(wiring: &Controllers, index: usize) -> Option<*mut u32> {
+    let physical = wiring.address(index)?.raw();
+    Some((REGISTERS + index as u64 * PAGE + physical % PAGE) as *mut u32)
+}
+
+/// Selects an inner register, and returns the address where it can be used then.
+fn select(base: *mut u32, register: u32) -> *mut u32 {
+    // SAFETY: `IoApics::start` was promised that the registers are mapped here. Only
+    // one thing runs in the kernel at a time, so nobody selects another one now.
+    unsafe { base.write_volatile(register) };
+    base.wrapping_byte_add(0x10)
+}
+
+/// Reads an inner register.
+fn read(base: *mut u32, register: u32) -> u32 {
+    let window = select(base, register);
+    // SAFETY: as in `select`. Reading has no side effect.
+    unsafe { window.read_volatile() }
+}
+
+/// Writes an inner register.
+fn write(base: *mut u32, register: u32, value: u32) {
+    let window = select(base, register);
+    // SAFETY: as in `select`. An entry can only cause interrupts that have a handler.
+    unsafe { window.write_volatile(value) };
+}

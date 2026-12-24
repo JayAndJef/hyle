@@ -15,6 +15,7 @@
 use abi::{BootInfo, Error, SlotName, object, rights};
 use ktest::{kernel, program, say};
 
+mod devices;
 mod kit;
 mod maps;
 mod messages;
@@ -48,6 +49,7 @@ fn main(info: &'static BootInfo) -> ! {
     maps::run();
     threads::run();
     messages::run();
+    devices::run(info);
     say!("ktest: passed");
     kernel::debug_exit(true)
 }

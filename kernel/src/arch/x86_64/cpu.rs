@@ -9,6 +9,12 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 pub enum Msr {
     /// Whether the interrupt controller of this CPU is on.
     ApicBase = 0x1b,
+    /// Which kinds of caching page tables can choose from.
+    Pat = 0x277,
+    /// Whether RAM is encrypted, and how many address bits choose the key.
+    TmeActivate = 0x982,
+    /// The number of that controller.
+    ApicNumber = 0x802,
     /// The version of that controller, and how many of the `Lvt` ones exist.
     ApicVersion = 0x803,
     /// Interrupts of at most this importance wait.
@@ -126,6 +132,31 @@ pub fn timer_clock() -> Option<u64> {
     // the one of its cycle counter.
     let is_complete = leaf.eax != 0 && leaf.ebx != 0 && leaf.ecx != 0;
     is_complete.then_some(u64::from(leaf.ecx))
+}
+
+/// Chooses the kinds of caching that page tables can ask for. With both caching bits
+/// set in an entry, the CPU does not cache the page.
+pub fn set_caching_types() {
+    // SAFETY: this is the value after a reset. Limine changes only kinds that the
+    // kernel's page tables do not use.
+    unsafe { write_msr(Msr::Pat, 0x0007_0406_0007_0406) };
+}
+
+/// Returns the first physical address that the CPU cannot use.
+pub fn end_of_addresses() -> u64 {
+    let known = __cpuid(0x8000_0000).eax >= 0x8000_0008;
+    let mut bits = if known {
+        __cpuid(0x8000_0008).eax & 0xff
+    } else {
+        36
+    };
+    // With encryption by several keys, the upper bits choose the key. The same RAM
+    // then has many addresses.
+    let has_keys = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & 1 << 13 != 0;
+    if has_keys {
+        bits -= (read_msr(Msr::TmeActivate) >> 32 & 0xf) as u32;
+    }
+    1 << bits.min(47)
 }
 
 /// Clears the segment registers that a program can change and no Thread saves.

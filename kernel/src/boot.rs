@@ -5,8 +5,9 @@
 use core::fmt;
 
 use abi::{BootInfo, DeviceBlock};
+use kcore::acpi::Controllers;
 use kcore::addr::{PhysAddr, SizeBits};
-use kcore::boot::{Block, BootError, FreeRam, table_size};
+use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
 use kcore::elf::{Program, Segment};
 use kcore::invariants::{Violation, check_all};
 use kcore::machine::{Machine, TableFormat};
@@ -16,10 +17,12 @@ use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
 use crate::arch::x86_64::entry::register_format;
+use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
 use crate::bootloader::{self, Answers};
+use crate::firmware::{self, Firmware, Problem};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
 /// address at which the kernel reaches it.
@@ -30,6 +33,12 @@ const STACK_END: u64 = 0x7fff_4000_0000;
 
 /// The size of that stack.
 const STACK_SIZE: u64 = 64 * 1024;
+
+/// Where a device writes to send an interrupt as a message.
+const MESSAGES: u64 = 0xfee0_0000;
+
+/// How many addresses from there on lead to interrupt controllers.
+const MESSAGES_SIZE: u64 = 1024 * 1024;
 
 /// Where the first program finds the boot information.
 const INFO: u64 = 0x7fff_8000_0000;
@@ -52,6 +61,8 @@ unsafe extern "C" {
 pub enum Failure {
     /// Something from the bootloader is missing.
     Bootloader(&'static str),
+    /// The firmware's tables are missing or damaged.
+    Firmware(Problem),
     /// The CPU lacks something the kernel needs.
     Cpu(&'static str),
     /// The RAM or the program's file has a problem.
@@ -68,6 +79,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bootloader(reason) | Self::Cpu(reason) => f.write_str(reason),
+            Self::Firmware(reason) => write!(f, "{reason}"),
             Self::Input(reason) => write!(f, "{reason:?}"),
             Self::Map(reason) => write!(f, "{reason}"),
             Self::Core(reason) => write!(f, "the core refused a boot object: {reason:?}"),
@@ -94,6 +106,14 @@ impl From<abi::Error> for Failure {
     }
 }
 
+/// What boot has found out about the computer.
+struct Hardware {
+    /// What the firmware's tables say.
+    firmware: Firmware,
+    /// The addresses that belong to devices.
+    devices: DeviceMemory,
+}
+
 /// RAM taken for the first program.
 struct Taken {
     /// The top of the derivation tree.
@@ -110,6 +130,10 @@ struct Taken {
     format: TableFormat,
     /// The page with the boot information.
     info: PhysAddr,
+    /// The kernel's table with the Notifications for interrupts.
+    connections: PhysAddr,
+    /// What is known about the computer.
+    hardware: Hardware,
     /// The address of the first instruction.
     entry: u64,
 }
@@ -122,6 +146,8 @@ pub struct Booted {
     pub kernel_table: PhysAddr,
     /// The length of a turn, in units of the timer.
     pub turn: u64,
+    /// The interrupt controllers for devices.
+    pub io_apics: IoApics,
 }
 
 /// Builds everything the first program needs, and turns the timer on. Interrupts
@@ -176,7 +202,11 @@ pub fn prepare() -> Result<Booted, Failure> {
         // stay in use until this block ends.
         let boot_ram = unsafe { BootRam::new(answers.ram_offset) };
         let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
-        let taken = load_program(&answers, boot_ram, kernel, &mut ram, blocks)?;
+        let firmware = firmware::read(&answers).map_err(Failure::Firmware)?;
+        let devices = find_devices(&answers, &firmware.controllers)?;
+        map_controllers(&firmware.controllers, kernel, &mut ram, blocks)?;
+        let hardware = Hardware { firmware, devices };
+        let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
         (taken, count)
     };
     let blocks = &all_blocks[..count];
@@ -187,17 +217,71 @@ pub fn prepare() -> Result<Booted, Failure> {
     // they are now. Nothing from Limine is used after this.
     unsafe { cpu::set_top_table(taken.space.top().raw()) };
 
+    cpu::set_caching_types();
     pic::disable();
+    let turn = apic::start().map_err(Failure::Cpu)?;
+    // SAFETY: `map_controllers` has mapped the registers there, and `find_devices`
+    // keeps them from programs.
+    let io_apics =
+        unsafe { IoApics::start(taken.hardware.firmware.controllers) }.map_err(Failure::Cpu)?;
+    let processor = u64::from(apic::number().map_err(Failure::Cpu)?);
     let machine = Machine {
         tables: taken.format,
         registers: register_format(),
-        turn: apic::start().map_err(Failure::Cpu)?,
+        turn,
+        message_address: MESSAGES | processor << 12,
+        first_vector: apic::FIRST_DEVICE,
     };
     Ok(Booted {
-        core: build_core(&taken, &mut ram, blocks, machine)?,
+        core: build_core(&taken, &mut ram, blocks, machine, io_apics.wiring())?,
+        io_apics,
         kernel_table: taken.kernel_table,
         turn: machine.turn,
     })
+}
+
+/// Finds the addresses that belong to devices, and that programs may use.
+///
+/// # Errors
+/// If they lie in too many separate places.
+fn find_devices(answers: &Answers, controllers: &Controllers) -> Result<DeviceMemory, Failure> {
+    let mut devices = DeviceMemory::new(cpu::end_of_addresses());
+    for (start, len) in answers.kept() {
+        devices.keep(start, len)?;
+    }
+    devices.keep(MESSAGES, MESSAGES_SIZE)?;
+    let mut index = 0;
+    while let Some(registers) = controllers.address(index) {
+        devices.keep(registers.raw(), 1)?;
+        index += 1;
+    }
+    Ok(devices)
+}
+
+/// Maps the registers of the interrupt controllers for devices.
+///
+/// # Errors
+/// If there is no RAM left for a table, or a controller lies in RAM.
+fn map_controllers(
+    controllers: &Controllers,
+    space: AddressSpace,
+    ram: &mut FreeRam,
+    blocks: &[Block],
+) -> Result<(), Failure> {
+    let mut index = 0;
+    while let Some(registers) = controllers.address(index) {
+        let page = registers.raw() & !(PAGE - 1);
+        let is_ram =
+            |block: &Block| page < block.start.raw() + block.len && block.start.raw() < page + PAGE;
+        if blocks.iter().any(is_ram) {
+            let reason = Problem::Missing("the firmware puts an interrupt controller into RAM");
+            return Err(Failure::Firmware(reason));
+        }
+        let address = io_apic::REGISTERS + index as u64 * PAGE;
+        space.map_device(ram, address, PhysAddr::new(page))?;
+        index += 1;
+    }
+    Ok(())
 }
 
 /// Builds an address space with the kernel and all RAM, but no program.
@@ -241,6 +325,7 @@ fn map_kernel(
 /// If the program's file is not valid, or there is not enough RAM for it.
 fn load_program(
     answers: &Answers,
+    hardware: Hardware,
     boot_ram: BootRam,
     kernel: AddressSpace,
     ram: &mut FreeRam,
@@ -274,6 +359,8 @@ fn load_program(
         kernel_table: kernel.top(),
         format: kernel.format().map_err(Failure::Cpu)?,
         info,
+        connections: ram.take(SizeBits::CONNECTIONS)?,
+        hardware,
         entry: program.entry(),
     })
 }
@@ -347,6 +434,7 @@ fn build_core(
     ram: &mut FreeRam,
     blocks: &[Block],
     machine: Machine,
+    wiring: &Controllers,
 ) -> Result<Core, Failure> {
     let mut core = Core::new(window(blocks)?, taken.root, machine);
     let (table, size) = taken.table;
@@ -363,13 +451,16 @@ fn build_core(
     core.set_registers(thread, taken.entry, STACK_END, INFO)?;
     core.boot_start(thread, Priority::HIGHEST)?;
 
+    core.boot_interrupts(taken.connections, wiring.sources());
+    let [interrupts, ports] = [BootInfo::INTERRUPTS, BootInfo::PORTS];
+    core.boot_ranges(slot(&core, interrupts)?, slot(&core, ports)?);
+
     let mut info = BootInfo {
         magic: BootInfo::MAGIC,
         slots: size.bytes() / SlotAddr::SIZE - 1,
         untyped_count: 0,
-        // M5 fills in the fields about devices.
         device_count: 0,
-        firmware: 0,
+        firmware: taken.hardware.firmware.root.raw(),
         untyped: [0; BootInfo::MAX_UNTYPED],
         devices: [DeviceBlock::default(); BootInfo::MAX_DEVICES],
     };
@@ -382,6 +473,22 @@ fn build_core(
         core.boot_untyped(target, start, size, false);
         *entry = u64::from(size.bits());
         info.untyped_count += 1;
+    }
+    let first = BootInfo::FIRST_UNTYPED + info.untyped_count as u32;
+    for (index, block) in info.devices.iter_mut().enumerate() {
+        let Some((start, size)) = taken.hardware.devices.piece(index, BootInfo::MAX_DEVICES) else {
+            break;
+        };
+        let target = slot(&core, first + index as u32)?;
+        core.boot_untyped(target, start, size, true);
+        block.start = start.raw();
+        block.size = u64::from(size.bits());
+        info.device_count += 1;
+    }
+    let count = taken.hardware.devices.count();
+    if count > BootInfo::MAX_DEVICES {
+        let most = BootInfo::MAX_DEVICES;
+        report!("locOS: device memory has {count} pieces, and the smallest above {most} are lost");
     }
     let page = (RAM_START + taken.info.raw()) as *mut BootInfo;
     // SAFETY: this page was taken for the boot information, is mapped here, and

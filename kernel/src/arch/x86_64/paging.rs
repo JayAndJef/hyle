@@ -26,6 +26,9 @@ const WRITABLE: u64 = 1 << 1;
 const PROGRAM: u64 = 1 << 2;
 /// The entry maps a large page instead of leading to another table.
 const LARGE: u64 = 1 << 7;
+/// The CPU does not cache the page. Both bits together mean that nothing else can
+/// change that.
+const UNCACHED: u64 = 1 << 3 | 1 << 4;
 /// Execution is forbidden.
 const NO_EXECUTE: u64 = 1 << 63;
 /// The bits that hold a physical address.
@@ -183,6 +186,7 @@ impl AddressSpace {
                 page,
                 page | WRITABLE,
             ],
+            device: UNCACHED,
             set_by_processor: SET_BY_CPU,
             kernel,
         })
@@ -206,6 +210,21 @@ impl AddressSpace {
         access: Access,
     ) -> Result<(), MapError> {
         self.map(ram, address, page.raw() | access.bits(), 1)
+    }
+
+    /// Maps one page with the registers of a device for the kernel.
+    ///
+    /// # Errors
+    /// If there is no RAM left for a table.
+    /// If something is mapped at the address already.
+    pub fn map_device(
+        self,
+        ram: &mut FreeRam,
+        address: u64,
+        page: PhysAddr,
+    ) -> Result<(), MapError> {
+        let entry = page.raw() | Access::Write.bits() | UNCACHED;
+        self.map(ram, address, entry, 1)
     }
 
     /// Maps one page for a program.

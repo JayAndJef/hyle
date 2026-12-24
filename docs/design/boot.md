@@ -4,8 +4,6 @@ This page says how the kernel gets from the bootloader to the first instruction 
 
 What happens on every later entry into the kernel is in [Threads and address spaces](threads.md).
 
-**Not done:** interrupts of devices (M5).
-
 ## What the kernel starts with
 
 Limine, the bootloader, loads the kernel and the first program into RAM and switches the processor to 64-bit mode. It leaves a list of which RAM is free, and its own page tables, stack and descriptor tables. The kernel replaces all of these before it runs a program, because it cannot check them.
@@ -34,6 +32,7 @@ Step 5 still reaches RAM through Limine's page tables. The kernel switches to th
 | `0xffff_ffff_8000_0000` and up | The kernel's code | Read and execute |
 | After the code | Constants | Read |
 | After the constants | Variables and stacks | Read and write |
+| `0xffff_ffff_c000_0000` and up | The registers of the interrupt controllers for devices | Read and write, not cached |
 
 No mapping is both writable and executable. The kernel can still write to a program's code, through its mapping of all RAM. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
 

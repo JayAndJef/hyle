@@ -2,7 +2,7 @@
 
 This page says how `kcore` implements [retype, copy, move, delete and revoke](../spec/syscalls.md). It fixes the types and function signatures, so that the code and its tests can be written separately.
 
-**Status:** implemented in `kcore`. The tests compare it with a model written separately from the specification. What later milestones still have to add is at the end of this page.
+**Status:** implemented in `kcore`. The tests compare it with a model written separately from the specification.
 
 ## The derivation tree
 
@@ -111,6 +111,7 @@ For a PageTable or AddressSpace, the mark goes into the second half, which the p
 | `elf.rs` | Reading the file of the first program | No |
 | `machine.rs`, `thread.rs`, `paging.rs` | [Threads and address spaces](threads.md) | No |
 | `message.rs` | [Messages](messages.md) | No |
+| `device.rs`, `acpi.rs`, `bytes.rs` | [Devices](devices.md) | No |
 | `invariants.rs` | `check_all` | No |
 
 `abi` holds `Error`, because programs see it.
@@ -252,9 +253,5 @@ It needs no extra memory. It is slow, because step 2 takes time that grows with 
 - A copy that became a sibling of its source instead of a child looks like an ordinary tree.
 
 The tests against the reference model cover the first and the last. For the second they notice only Pages, whose contents they compare. A unit test checks the comparison that decides it, for every kind of object.
-
-## What later milestones have to add
-
-**M5, for interrupts and devices:** permissions for one interrupt or a range of I/O ports are capabilities without an object in RAM. So the rules that compare addresses, such as finding the last capability, need another way to tell them apart.
 
 **The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state, of which [288 are used](threads.md#a-threads-2048-bytes). The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.

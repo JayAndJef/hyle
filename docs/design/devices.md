@@ -2,8 +2,6 @@
 
 This page says how the kernel does what [Devices](../spec/devices.md) specifies.
 
-**Status:** design for milestone M5, checked by a reviewer. No code yet.
-
 ## Capabilities for ranges
 
 `Cap::Interrupts { first, count }` and `Cap::Ports { first, count }` have no address. The derivation tree compares addresses in two places, so both need a rule for them:
@@ -25,7 +23,8 @@ So nothing new is needed when a capability for a Notification is revoked: the sl
 
 | Source | An interrupt comes | `acknowledge` |
 |---|---|---|
-| A line that stays active until served | Signal, set *waiting*, mask the line | Clear *waiting*, unmask |
+| A line that stays active until served, not *waiting* | Signal, set *waiting*, mask the line | Clear *waiting*, unmask |
+| The same, already *waiting*: it was too late to mask it | Mask the line | As above |
 | A line that reports a change, not *waiting* | Signal, set *waiting* | Clear *waiting* |
 | The same, already *waiting* | Set *came again*, mask the line | Clear both, signal again, set *waiting*, unmask |
 | A message | Signal | Nothing |
@@ -41,7 +40,7 @@ The firmware describes the interrupt hardware in ACPI tables. The kernel needs o
 
 `kcore::acpi` reads these tables. Like the ELF reader, it only looks at bytes and must never leave them, whatever they contain. It checks lengths and checksums, and nothing in these tables is aligned. How many lines a controller has is not in the table: the `kernel` crate reads it from the controller and tells `kcore`.
 
-**One number for each line:** an override for one of the numbers 0 to 15 wins. The number that the line would have by itself, below 16 or above, then does not exist. If two overrides name one line, only the first one counts. Lines that the table reserves for non-maskable interrupts have no number either.
+**One number for each line:** an override for one of the numbers 0 to 15 wins. The number that the line would have by itself, below 16 or above, then does not exist. If two overrides name one line, only the first one counts, and the second number keeps its own line. Lines that the table reserves for non-maskable interrupts have no number either. The kernel ignores entries that are about other numbers or another bus. It does not start if the table is damaged, or describes controllers or lines that cannot exist.
 
 Numbers 0 to 15 report changes and are active high, unless the table says otherwise. Numbers from 16 on stay active until served and are active low, as PCI requires.
 
@@ -197,5 +196,5 @@ impl DeviceMemory {
 
 - `kcore`: as for the other milestones, by an agent that knows only the specification.
 - QEMU has a device made for testing drivers, `edu`. It has memory, an interrupt line and messages. `ktest` finds it through ports, maps its memory, and lets it interrupt in both ways.
-- The old PC timer tests ports, a line that reports changes, and an interrupt number that arrives on another line. Set to its highest speed, it also tests that a device cannot keep programs from running.
+- The old PC timer tests ports, a line that reports changes, and an interrupt number that arrives on another line. Set to 50,000 interrupts per second, it also tests that a device cannot keep programs from running. At its highest speed, QEMU itself comes to a halt.
 - **Not covered:** QEMU ignores whether a line is active high or low. A mistake there shows only on a real computer.
