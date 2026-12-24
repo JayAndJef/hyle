@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Adds the module `fake`, with which tests run the library without a kernel.
+fake = []
+
 [dependencies]
+abi = { path = "../../crates/abi" }
 protocol = { path = "../../crates/protocol" }
 
 [dev-dependencies]
+# The crate itself once more, so that its tests always have the feature.
+root = { path = ".", features = ["fake"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]

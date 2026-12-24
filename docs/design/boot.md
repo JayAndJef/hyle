@@ -83,7 +83,7 @@ Interrupts are on while a program runs, and off in the kernel. Before the first 
 
 ## The speed of the clock
 
-Programs read the time with `rdtsc`, which the processor allows them. The boot information says how fast this counter runs. The kernel gets the number in the same way as the speed of its timer: from the processor (`cpuid` leaf `0x15`), if that says all of it, and otherwise by measuring both in the same 10 ms of the old PC timer. As for the timer, the smallest of three results counts. A leaf that gives only a part is ignored.
+Programs read the time with `rdtsc`, which the processor allows them. The boot information says how fast this counter runs. The kernel gets the number in the same way as the speed of its timer: from the processor (`cpuid` leaf `0x15`), if that says all of it, and otherwise by measuring both in the same 10 ms of the old PC timer. As for the timer, the middle one of three results counts. A leaf that gives only a part is ignored.
 
 ## Kernels for tests
 
@@ -188,7 +188,7 @@ pub struct Segment<'a> {
 
 Checks: 64-bit, little-endian, x86-64, format version 1, segment table entries of 56 bytes, fixed addresses. Each segment starts at a multiple of 4,096, lies between `0x1000` and `0x7fff_0000_0000`, shares no page with another one, and is not both writable and executable. The entry point lies in an executable segment.
 
-**A program needs its own linker script** to pass these checks. It must list three segments under `PHDRS` (code, constants, variables) and align each to 4,096. Without that, the linker starts segments in the middle of a page. `user/ktest/linker.ld` is an example. `user/ktest/build.rs` has the options that keep the start code and the C library of Linux out.
+**A program needs its own linker script** to pass these checks. It must list three segments under `PHDRS` (code, constants, variables) and align each to 4,096. Without that, the linker starts segments in the middle of a page. `user/runtime/linker.ld` does that for all our programs. `user/runtime/link.rs` has the options that keep the start code and the C library of Linux out.
 
 ## A `Window` with several blocks
 

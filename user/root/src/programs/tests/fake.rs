@@ -252,7 +252,6 @@ impl Machine for Fake {
     fn map_page(&mut self, _: Frame, _: Place, _: u64, _: Access) {}
     fn make_borrowed(&mut self, _: Frame, _: Place, _: u8, _: u8) {}
     fn map_borrowed(&mut self, _: Frame, _: Borrowed, _: u64, _: Access) {}
-    fn unmap_borrowed(&mut self, _: Borrowed) {}
 }
 
 /// The memory server on paper. Each program needs 80 Pages, and nothing else needs any.

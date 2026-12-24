@@ -29,7 +29,7 @@ A Thread with a high priority that never stops keeps all lower ones from running
 
 ## Faults
 
-If a Thread does something the processor refuses, such as reading an address that is not mapped, the kernel sends a [message](messages.md#faults) to the Endpoint in slot 3 of the Thread. Without one, it stops the Thread. The same goes for a debug exception, which a program can cause on purpose. A hardware error is nobody's fault, so the kernel reports it and stops the computer. If nobody is told about a fault, the kernel describes it on the serial port. All other Threads keep running. A stopped Thread can be given new registers and started again.
+If a Thread does something the processor refuses, such as reading an address that is not mapped, the kernel sends a [message](messages.md#faults) to the Endpoint in slot 3 of the Thread. Without one, it stops the Thread. The same goes for a debug exception, which a program can cause on purpose. A hardware error is nobody's fault, so the kernel reports it and stops the computer. If the Thread has no such Endpoint at that moment, the kernel also describes the fault in one line on the serial port. So whoever can make Threads can write such lines, also without a capability for Ports. All other Threads keep running. A stopped Thread can be given new registers and started again.
 
 If no Thread is Ready or Running, the kernel empties [dying objects](objects.md#who-empties-a-dying-object), because that can wake a Thread. If there is none left and still no Thread is Ready, it waits for an interrupt, because its [signal](devices.md#interrupts) can wake a Thread. If no interrupt is connected either, nothing can ever happen again. The kernel reports this and stops the computer.
 
@@ -69,7 +69,7 @@ If a handler answers one of these with the label 0, the same fault comes again, 
 
 An access such as `fs:8` goes to the address 8 bytes after the base of `fs`. C libraries let this base point to the data that belongs to one Thread. Every Thread has its own two bases, which the kernel keeps like its other registers.
 
-A program sets and reads them with the instructions `wrfsbase`, `wrgsbase`, `rdfsbase` and `rdgsbase`, without a call. If bits 47 to 63 of a new base are not all equal, that is fault 13, and the base stays as it was. Every other base is accepted, also an address of the kernel. Using that one is then a page fault.
+A program sets and reads them with the instructions `wrfsbase`, `wrgsbase`, `rdfsbase` and `rdgsbase`, without a call. If bits 47 to 63 of a new base are not all equal, that is fault 13, and the base stays as it was. On processors that can use addresses of 57 bits, only the bits 56 to 63 must be equal. `cpuid` shows that in bit 16 of `ecx`, for leaf 7 with `ecx` 0. The kernel does not use such long addresses, so using such a base is fault 13. Every other base is accepted, also an address of the kernel. Using that one is then a page fault.
 
 `cpuid` says whether the processor has these instructions: in bit 0 of `ebx` for leaf 7 with `ecx` 0, if leaf 0 returns at least 7 in `eax`. Without them, using one is fault 6, and both bases are always 0.
 

@@ -11,6 +11,10 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature = "fake")]
+pub mod fake;
+pub mod frames;
 pub mod machine;
+pub mod memory;
 pub mod program_machine;
 pub mod programs;

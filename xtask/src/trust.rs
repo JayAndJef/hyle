@@ -20,13 +20,24 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 6] = [
+const GUARDED: [&str; 7] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
     "crates/kcore/tests",
     "crates/kcore/proofs",
     "user/ktest",
+    "user/runtime/tests",
+];
+
+/// Where unsafe code may be. In every folder that starts with the first text, only files
+/// that end with one of the others may contain it.
+const UNSAFE: [(&str, &[&str]); 2] = [
+    ("crates", &["mem.rs"]),
+    (
+        "user/runtime",
+        &["buffer.rs", "kernel.rs", "memory.rs", "start.rs"],
+    ),
 ];
 
 /// One thing taken on trust.
@@ -89,7 +100,10 @@ fn entries_in(source: &Source) -> Vec<Entry> {
     let split = split(&source.text);
     let lines: Vec<&str> = source.text.lines().collect();
     let attributes = attributes(&split.code);
-    let core = source.path.starts_with("crates");
+    let safe = UNSAFE
+        .iter()
+        .find(|(folder, _)| source.path.starts_with(folder))
+        .filter(|(_, files)| !files.iter().any(|file| source.path.ends_with(file)));
     let mut found: Vec<(usize, Result<String>)> = Vec::new();
     for (at, word) in words(&split.code) {
         let line = line_of(&text, at);
@@ -100,8 +114,8 @@ fn entries_in(source: &Source) -> Vec<Entry> {
         // `assume_init` is an unsafe call, which needs a SAFETY comment instead.
         let reason = if trusted && !word.starts_with("assume_init") {
             reason_above(&lines[..line - 1], "//")
-        } else if word == "unsafe" && core && !source.path.ends_with("mem.rs") {
-            Err("unsafe code belongs in mem.rs".to_owned())
+        } else if let ("unsafe", Some((_, files))) = (word.as_str(), safe) {
+            Err(format!("unsafe code belongs in {}", files.join(", ")))
         } else if let Some((from, to)) = inside {
             if word == "allow" {
                 Err("use `expect`, which reports when it is no longer needed".to_owned())
@@ -334,13 +348,16 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_code_in_crates_belongs_in_mem() {
+    fn unsafe_code_belongs_in_few_files() {
         let source = |path: &str| Source {
             path: path.into(),
             text: "unsafe { f() }".to_owned(),
         };
         assert_eq!(entries_in(&source("crates/kcore/src/tree.rs")).len(), 1);
         assert!(entries_in(&source("crates/kcore/src/mem.rs")).is_empty());
+        assert_eq!(entries_in(&source("user/runtime/src/mem.rs")).len(), 1);
+        assert!(entries_in(&source("user/runtime/src/buffer.rs")).is_empty());
+        assert!(entries_in(&source("user/ktest/src/lib.rs")).is_empty());
     }
 
     #[test]

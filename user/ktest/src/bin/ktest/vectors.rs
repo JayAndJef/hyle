@@ -176,8 +176,8 @@ impl Features {
     }
 }
 
-/// Whether the processor meets the conditions for a Thread of 4,096 bytes: it has the
-/// three parts of AVX-512's registers, and `xsave` stores all parts up to them within
+/// Whether the processor meets the conditions for a Thread of 4,096 bytes: it has
+/// AVX-512 with the three parts of AVX-512's registers, and `xsave` stores all parts up to them within
 /// 3,520 bytes.
 fn large_threads_work() -> bool {
     let parts = __cpuid_count(0xd, 0).eax;
@@ -185,7 +185,8 @@ fn large_threads_work() -> bool {
         let place = __cpuid_count(0xd, part);
         parts & 1 << part == 0 || place.eax + place.ebx <= 3520
     };
-    parts & 0xe0 == 0xe0 && (2..=7).all(ends_in_time)
+    let has_it = __cpuid_count(0, 0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 << 16 != 0;
+    has_it && parts & 0xe0 == 0xe0 && (2..=7).all(ends_in_time)
 }
 
 /// The sizes that a Thread can have, as `retype` gets them.
@@ -2786,11 +2787,15 @@ fn bad_bases() {
         unsafe { (writable as *mut u64).write_volatile(instructions) };
     };
 
-    let one_wrong_bit = (47..64).flat_map(|bit| [1 << bit, !(1 << bit)]);
+    // The processor checks the bits that its longest addresses do not have, also if the
+    // kernel does not use such long ones.
+    let has_long_addresses = __cpuid_count(7, 0).ecx & 1 << 16 != 0;
+    let first = if has_long_addresses { 56 } else { 47 };
+    let one_wrong_bit = (first..64).flat_map(|bit| [1 << bit, !(1 << bit)]);
     let others = [
         0x7fff_ffff_ffff_ffff,
         0x8000_0000_0000_1000,
-        0xffff_0000_0000_0000,
+        0xfe00_0000_0000_0000,
         0xdead_beef_dead_beef,
     ];
     let good = [0x1111_2222_3333, u64::MAX - 0xfff];

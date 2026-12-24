@@ -20,6 +20,7 @@ mod devices;
 mod kit;
 mod maps;
 mod messages;
+mod servers;
 mod threads;
 mod vectors;
 
@@ -54,6 +55,7 @@ fn main(info: &'static BootInfo) -> ! {
     maps::run(info);
     threads::run(info);
     messages::run();
+    servers::run();
     devices::run(info);
     vectors::run(info);
     say!("ktest: passed");
@@ -124,10 +126,8 @@ fn computer(info: &BootInfo) {
     assert!(info.clock_is_steady <= 1);
 
     let screen = &info.screen;
-    if *screen == Screen::default() {
-        say!("ktest: no screen");
-        return;
-    }
+    // QEMU always has one.
+    assert_ne!(*screen, Screen::default(), "the screen is missing");
     say!("ktest: {screen:?}");
     let colours = [
         (screen.red_shift, screen.red_size),

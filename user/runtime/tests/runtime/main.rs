@@ -1,0 +1,11 @@
+//! Tests of the runtime on an ordinary system. Only what makes the real system calls is
+//! missing here. `ktest` tests that.
+
+mod buffer;
+mod calls;
+mod client;
+mod common;
+mod either;
+mod example;
+mod random;
+mod rules;
