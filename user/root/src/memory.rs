@@ -217,8 +217,7 @@ impl<'a> Memory<'a> {
         })
     }
 
-    /// Returns how many Pages of RAM belong to nobody. At the start, this is the limit of
-    /// `init`.
+    /// Returns how many Pages of RAM belong to nobody.
     #[must_use]
     pub fn free_pages(&self) -> u64 {
         self.frames.free_frames()
@@ -807,6 +806,16 @@ impl<'a> Memory<'a> {
             Progress::Promised => unused,
             Progress::Made | Progress::Mapped => Contents::CopyOf(frame),
         })
+    }
+
+    /// Returns the frame of the Page at an address of a program, if there is a Page already.
+    /// Borrowed ones do not count.
+    #[must_use]
+    pub fn page(&self, place: Place, address: u64) -> Option<Frame> {
+        match self.contents(place, address / PAGE_SIZE) {
+            Ok(Contents::CopyOf(frame)) => Some(frame),
+            _ => None,
+        }
     }
 
     /// Lets a program use a Page. Returns `None` if it may not.

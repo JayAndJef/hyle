@@ -1103,6 +1103,26 @@ fn fill_copies_from_ranges_stack_and_archive() {
 }
 
 #[test]
+fn only_own_pages_that_exist_have_a_frame() {
+    three(|world| {
+        world.map(7, A, 2, RW).unwrap();
+        assert_eq!(world.memory.page(at(7), A), None);
+        assert!(world.write(7, A, 1));
+        let frame = world.memory.page(at(7), A).unwrap();
+        // Every address in the Page leads to it.
+        assert_eq!(world.memory.page(at(7), A + P - 1), Some(frame));
+        assert_eq!(world.memory.page(at(7), A + P), None);
+        assert_eq!(world.memory.page(at(7), A - 1), None);
+        assert_eq!(world.memory.page(at(8), A), None);
+
+        let share = world.share(7, A, 1, RW, 12).unwrap();
+        world.map_shared(12, share, A).unwrap();
+        assert_eq!(world.read(12, A), Some(1));
+        assert_eq!(world.memory.page(at(12), A), None);
+    });
+}
+
+#[test]
 fn errors_of_fill_in_order() {
     with_ram(64, |world| {
         world.create(7, PLENTY).unwrap();

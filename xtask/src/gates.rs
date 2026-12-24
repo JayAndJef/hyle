@@ -208,7 +208,9 @@ fn clippy_kernel() -> Result<String> {
     cargo(
         "clippy-init",
         &[&args[..], &INIT_PACKAGES, &strict].concat(),
-    )
+    )?;
+    let root = ["-p", "root", "--features", "program"];
+    cargo("clippy-root", &[&args[..], &root, &strict].concat())
 }
 
 fn test() -> Result<String> {

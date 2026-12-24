@@ -39,12 +39,14 @@ impl Memory {
     /// Takes back everything but the Thread and the objects, which `programs` has ended before.
     fn end(&mut self, machine: &mut impl Machine, place: Place);
 
-    /// How many Pages of RAM belong to nobody. At the start, that is the limit of `init`.
+    /// How many Pages of RAM belong to nobody.
     fn free_pages(&self) -> u64;
     /// Gives `init` the archive, after `create`.
     fn add_archive(&mut self, machine: &mut impl Machine, place: Place, pages: u32) -> Result<(), Error>;
     /// The frames for the Thread and the objects of a program.
     fn object_frames(&self, place: Place) -> Option<ObjectFrames>;
+    /// The frame of a Page that exists already.
+    fn page(&self, place: Place, address: u64) -> Option<Frame>;
 }
 ```
 
@@ -113,6 +115,19 @@ The notes of a PageTable also count what lies in it: each Page of a range, used 
 
 For the archive, step 3 also copies the contents. The root program maps the new Page and reads the archive, which lies in its own memory.
 
+## The start
+
+1. Make the three large tables, the Endpoint and the Replies, from the largest Untyped with enough room.
+2. Make Pages for the notes, and map them. How many it takes follows from the size of the RAM.
+3. Cut everything that is left into chunks. The kernel clears each Untyped here, so this takes time by the size of the RAM: about 4 seconds for 512 MiB in a debug build in QEMU, and far less than one second in a release build. Untypeds below 16 KiB are not used.
+4. Make `init`, and give it the archive. Its limit is all RAM from the kernel, also what steps 1 and 2 have used. So it always gets `OutOfMemory`, and never `LimitReached` for its Pages.
+5. Copy its segments with `fill`, from the archive in its own memory. The last Page of a segment also has what follows in the file, so the root program writes zeros there. Then add empty Pages for the rest of the segment.
+6. Start it, and serve.
+
+Any mistake up to here, such as an archive without `init`, is printed, and the root program stops.
+
+**Text** goes to the serial port directly, through the capability for the ports. So it also works in a kernel without the calls for tests. The root program waits a limited time for the port, and what it has not taken by then is lost.
+
 ## Copying Pages
 
 For `fill`, the root program maps copies of both Pages at two fixed addresses of its own, copies 4 KiB, and deletes both copies. Only one module does this. A source Page that has never been used is skipped, because the new one is empty too. One of the archive is not empty even then, so the new Page is filled from the archive.
@@ -180,7 +195,7 @@ If `handle` returns and the request has no answer yet, the loop keeps it. A faul
 
 ## The loop
 
-The root program uses the loop of the runtime, with 129 Replies: one for each program, and one that is always free. It names no Notification, because it waits for nothing else. Faults come through the same Endpoint, with bit 63 in the badge.
+The root program uses the loop of the runtime, with 129 Replies: one for each program, and one that is always free. It passes every message on as it is, and the library decodes it. It names no Notification, because it waits for nothing else. Faults come through the same Endpoint, with bit 63 in the badge.
 
 ## Tests
 

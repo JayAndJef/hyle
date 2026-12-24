@@ -597,10 +597,12 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
         compile
     };
     let (package, first_program) = image.first_program();
-    let mut compile = vec![
-        ("kernel-build", kernel),
-        ("first-program-build", build_programs(&["-p", package])),
-    ];
+    let first = match image {
+        Image::Ktest(_) => build_programs(&["-p", package]),
+        // Without the feature, there is only the library.
+        Image::System => build_programs(&["-p", package, "--features", "program"]),
+    };
+    let mut compile = vec![("kernel-build", kernel), ("first-program-build", first)];
     if image == Image::System {
         let mut others = build_programs(&INIT_PACKAGES);
         // The archive lies in RAM, and names of functions would make up most of it.
