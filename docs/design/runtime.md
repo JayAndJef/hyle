@@ -232,7 +232,7 @@ fn a_program_finds_its_number_again() {
 
 `user/example/tests/server.rs` has a complete example. `user/log/tests/server.rs` shows how to test a server that drives a device: the device is behind a trait.
 
-**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended, as the pages say. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
+**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended and in which order, as the pages say. Whoever still waits when it is stopped gets `Gone`. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables, services or connections. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
 
 **What it cannot show:** priorities, rights, messages that wait while the server works, and whether the system calls are right. `ktest` tests the last one with a real server.
 

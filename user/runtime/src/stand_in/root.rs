@@ -10,7 +10,7 @@
 //!   [`LIMIT`], and may connect to and offer everything.
 //! - Every program counts as a client of every other one. So nobody is a stranger.
 //! - PageTables and shared ranges do not count towards the limit, and there is no limit for
-//!   the number of ranges, programs and services.
+//!   the number of ranges, programs, services and connections.
 //! - It never reports a fault. Memory can still be used after `unmap` and after the end of a
 //!   share.
 //! - Services exist, but nobody can send a request to their Endpoints.
@@ -44,7 +44,7 @@ use protocol::memory::{
     self, Access, Address, CHOICE_START, Limit, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range,
     SharedAccess,
 };
-use protocol::programs::{self, Ending, ObjectKind, Permission, PortRange};
+use protocol::programs::{self, Ending, MAX_WATCHED, ObjectKind, Permission, PortRange};
 use protocol::{Argument, Error, Name, ProgramNumber};
 
 use super::{Client, StandIn};
@@ -98,6 +98,8 @@ struct Page {
 struct Program {
     /// How it has ended. `None` as long as it is new or runs.
     ending: Option<Ending>,
+    /// How many programs had ended before it, if it has ended.
+    ended_after: u64,
     /// Whether it runs, and is not new.
     has_begun: bool,
     /// Who has created it, until that one knows how it has ended.
@@ -125,6 +127,7 @@ impl Program {
     const fn new(creator: Option<ProgramNumber>, limit: u64) -> Self {
         Self {
             ending: None,
+            ended_after: 0,
             has_begun: creator.is_none(),
             creator,
             limit,
@@ -224,6 +227,8 @@ pub struct RootStandIn {
     share_count: u64,
     /// How many programs have been created.
     created: u64,
+    /// How many programs have ended.
+    ended: u64,
     /// The services, and who offers them.
     services: Vec<(Name, ProgramNumber)>,
     /// The requests that wait.
@@ -620,10 +625,10 @@ impl RootStandIn {
                 programs::Answer::Offer { capability }
             }
             programs::Request::Connect { name } => {
-                let (server, capability) = self.connect(name)?;
+                let (server, capability) = self.connect(client, name)?;
                 programs::Answer::Connect { server, capability }
             }
-            programs::Request::ConnectLater { name } => match self.connect(name) {
+            programs::Request::ConnectLater { name } => match self.connect(client, name) {
                 Err(Error::NotFound) => {
                     let waiting = Waiting::Service(client, name, call.keep()?);
                     self.waiting.push(waiting);
@@ -642,7 +647,12 @@ impl RootStandIn {
             programs::Request::Watch { program } => {
                 let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
                 self.running(number)?;
-                self.running(client)?.watched.insert(number);
+                let client = self.running(client)?;
+                let watched = count(client.watched.iter().chain(&client.gone));
+                if watched >= MAX_WATCHED && !client.watched.contains(&number) {
+                    return Err(Error::LimitReached);
+                }
+                client.watched.insert(number);
                 programs::Answer::Watch
             }
             programs::Request::NextGone => programs::Answer::NextGone {
@@ -668,11 +678,18 @@ impl RootStandIn {
         }))
     }
 
-    /// Returns a service, with a capability for it.
-    fn connect(&mut self, name: Name) -> Result<(ProgramNumber, SlotName), Error> {
+    /// Returns a service for `client`, with a capability for it.
+    fn connect(
+        &mut self,
+        client: ProgramNumber,
+        name: Name,
+    ) -> Result<(ProgramNumber, SlotName), Error> {
         let mut services = self.services.iter();
         let service = services.find(|(service, _)| *service == name);
         let (_, server) = *service.ok_or(Error::NotFound)?;
+        if server == client {
+            return Err(Error::NotAllowed);
+        }
         Ok((server, self.object(false)?))
     }
 
@@ -691,14 +708,16 @@ impl RootStandIn {
         Ok(SlotName::own(first + *given - 1))
     }
 
-    /// Returns how a program of `client` has ended, and forgets it.
+    /// Returns how a program of `client` has ended, and forgets it. If several fit, it is the
+    /// one that has ended first.
     fn result(&mut self, client: ProgramNumber, wanted: Option<u64>) -> Option<programs::Answer> {
-        let mut programs = self.programs.iter_mut();
-        let (number, program) = programs.find(|(number, program)| {
+        let programs = self.programs.iter_mut();
+        let ended = programs.filter(|(number, program)| {
             program.creator == Some(client)
                 && program.ending.is_some()
                 && wanted.is_none_or(|wanted| wanted == number.get())
-        })?;
+        });
+        let (number, program) = ended.min_by_key(|(_, program)| program.ended_after)?;
         program.creator = None;
         Some(programs::Answer::Wait {
             program: *number,
@@ -727,7 +746,7 @@ impl RootStandIn {
         self.end_one(number, ending, call);
     }
 
-    /// Ends one program.
+    /// Ends one program. If it waits for something, it gets [`Error::Gone`].
     fn end_one(&mut self, number: ProgramNumber, ending: Ending, call: &mut Call<'_, Request>) {
         let Some(program) = self.programs.get_mut(&number) else {
             return;
@@ -736,6 +755,8 @@ impl RootStandIn {
             return;
         }
         program.ending = Some(ending);
+        program.ended_after = self.ended;
+        self.ended += 1;
         program.pages.clear();
         self.services.retain(|(_, server)| *server != number);
         self.shares
@@ -747,7 +768,14 @@ impl RootStandIn {
             }
         }
         for index in (0..self.waiting.len()).rev() {
-            let Some(Waiting::End(client, wanted, _)) = self.waiting.get(index) else {
+            let waiting = self.waiting.get(index);
+            if waiting.is_some_and(|waiting| waiting.client() == number) {
+                let (Waiting::End(_, _, kept) | Waiting::Service(_, _, kept)) =
+                    self.waiting.remove(index);
+                call.answer(kept, Err(Error::Gone));
+                continue;
+            }
+            let Some(Waiting::End(client, wanted, _)) = waiting else {
                 continue;
             };
             let (client, wanted) = (*client, *wanted);
