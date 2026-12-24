@@ -45,10 +45,6 @@ struct Buffer([u8; VECTOR_BYTES]);
 /// The only one. Bytes that the processor never writes stay 0.
 static BUFFER: KernelCell<Buffer> = KernelCell::new(Buffer([0; VECTOR_BYTES]));
 
-/// An x87 environment as `fldenv` reads it: the control word, the status, which
-/// registers are empty (all), and the record of the last instruction, which is 0.
-static EMPTY_ENVIRONMENT: [u32; 7] = [0x037f, 0, 0xffff, 0, 0, 0, 0];
-
 /// How this processor saves the registers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -166,15 +162,13 @@ impl VectorRegisters {
     /// what they held before is left.
     fn load(&mut self, buffer: &Buffer, size: ThreadSize) {
         // The same processors do not load the record of the last x87 instruction
-        // either. This sets it to 0. `fldenv` would report a mistake of the Thread
-        // before, so the first instruction makes the processor forget it.
+        // either, and neither does QEMU. This sets it to 0. It does not clear the
+        // registers, but all of them are loaded below.
         //
         // SAFETY: the kernel uses no x87 registers, and those of the program have been
-        // saved, or belong to nobody. `fldenv` reads 28 bytes, which the constant has.
-        unsafe {
-            asm!("fnclex", "fldenv [{}]", in(reg) &raw const EMPTY_ENVIRONMENT,
-                options(nostack, preserves_flags, readonly));
-        };
+        // saved, or belong to nobody. A mistake that waits to be reported is no problem
+        // for this instruction.
+        unsafe { asm!("fninit", options(nomem, nostack, preserves_flags)) };
         let from = &raw const buffer.0;
         if self.way == Way::Legacy {
             // SAFETY: as in `save`. The bytes come from `fxsave` or are the first

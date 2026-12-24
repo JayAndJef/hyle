@@ -128,9 +128,9 @@ The kernel never waits for the first use of such a register to exchange them. Pr
 
 Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` for the position and size of each one. If the last one ends after 3,520 bytes, which is what a Thread of 4,096 bytes has room for, the kernel does without AVX-512.
 
-**AMD's x87 addresses.** Processors of AMD do not save the record of the last x87 instruction (its opcode, its address and that of its data), unless it has caused a fault. Older ones leave the old bytes in the buffer and in the processor. The kernel therefore clears the bytes 6 to 23 of the buffer before it saves. Before it loads, it sets the record in the processor to 0, with `fnclex` and then `fldenv` from an empty environment. Otherwise a Thread could see where another one has calculated. The kernel does this on every processor, because it costs little.
+**AMD's x87 addresses.** Processors of AMD do not save the record of the last x87 instruction (its opcode, its address and that of its data), unless it has caused a fault. Older ones leave the old bytes in the buffer and in the processor. The kernel therefore clears the bytes 6 to 23 of the buffer before it saves. Before it loads, it sets the record in the processor to 0 with `fninit`. Otherwise a Thread could see where another one has calculated. The kernel does this on every processor, because it costs little.
 
-**Never `fninit`.** It marks the x87 registers as empty but leaves their old values, which MMX instructions can read. The first values of a new Thread are loaded from its RAM like any others. There, zeros mean "empty and 0" to `xrstor` and `fxrstor`. Only the control word and `mxcsr` are not 0.
+**`fninit` is not enough** for a new Thread. It marks the x87 registers as empty but leaves their old values, which MMX instructions can read. So the first values of a new Thread are loaded from its RAM like any others. There, zeros mean "empty and 0" to `xrstor` and `fxrstor`. Only the control word and `mxcsr` are not 0.
 
 **The bases of `fs` and `gs`** are ordinary words of a Thread. The kernel reads them at every entry. It writes them in step 8, after it has cleared `fs` and `gs`: on some processors that sets the base to 0, and on others it leaves the one of the Thread before. A processor without the instructions for that is reported at boot, and the words stay 0. The kernel itself uses neither `fs` nor `gs`.
 
@@ -307,3 +307,5 @@ The kernel remembers what the timer showed when it last looked. Step 3 charges t
 7. Set up the timer.
 
 The old interrupt controller (PIC) is moved to the numbers 32 to 47, away from those of faults, and then masked. The timer uses number 48. All 256 numbers get a handler, so that an unexpected interrupt is not mistaken for a fault of the running Thread. The debug registers are cleared, so that no old breakpoint can hit in the kernel.
+
+Programs can use the handler for breakpoints (3) with the instruction `int3`. For every other number, `int` is fault 13.
