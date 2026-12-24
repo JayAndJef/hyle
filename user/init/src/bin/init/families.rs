@@ -73,7 +73,12 @@ impl Init {
         let Ok(Ending::Exited { code }) = ending else {
             panic!("{ending:?}");
         };
-        assert_eq!(used_after, used);
+        // The client may have ended meanwhile. Then only its result still counts.
+        let client_ended = orders::LIMIT - PROGRAM_PAGES;
+        assert!(
+            used_after == used || used_after + client_ended == used,
+            "{used} Pages counted before, {used_after} after"
+        );
         assert!(ram_after >= ram, "{ram} Pages before, {ram_after} after");
         assert_eq!(root.next_gone(), Ok(Some(youngest)));
         let missing = root.connect(name(FAMILY), &mut self.slots);
@@ -84,6 +89,7 @@ impl Init {
             assert_eq!(root.wait(child), Err(not_found));
         }
         self.expect(client.program, 0);
+        assert_eq!(root.usage().unwrap().used + orders::LIMIT, used);
         self.hang_up(&service);
         assert_eq!(root.unmap(file), Ok(()));
         passed!("a program ends with its children and theirs, and all their memory is free");
