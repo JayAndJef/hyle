@@ -11,15 +11,21 @@
 //! | 496 | The Reply whose answer it awaits, or with which it waits to receive |
 //! | 504 | The badge of its message |
 //! | 512 to 543 | The four words of the message about its fault |
+//! | 544 | The Notification that it uses while it waits to receive |
 //!
 //! | Bytes | Of an Endpoint | Of a Notification | Of a Reply |
 //! |---|---|---|---|
 //! | 0 to 47 | Zero while it lives | Zero while it lives | Zero |
-//! | 48 | The first waiting Thread | The first waiting Thread | Its Thread |
+//! | 48 | The first waiting Thread | The first waiting Thread, or its receiver | Its Thread |
 //! | 56 | Zero while it lives | The bits while it lives | Zero |
 //!
 //! Addresses are stored plus 1, and 0 means none. The rules 16 to 18 of the
 //! invariants say how all of this fits together.
+//!
+//! The **receiver** of a Notification is a Thread that waits for a message and has
+//! named the Notification too, so that a signal also ends its wait. It is in the
+//! queue of the Endpoint, and there is at most one. Its state tells it apart from a
+//! Thread in the queue of the Notification: `Receiving`, not `AwaitingSignal`.
 
 use abi::{Error, SlotName};
 
@@ -41,10 +47,13 @@ const REPLY: u64 = 496;
 const BADGE: u64 = 504;
 /// Where the words about its fault are.
 const WORD_OFFSETS: [u64; 4] = [512, 520, 528, 536];
+/// Where the Notification is whose receiver it is.
+const NOTIFICATION: u64 = 544;
 
-/// Where an Endpoint or Notification remembers its first waiting Thread, and a
-/// Reply its Thread. The header of a dying object has its `position` there, so a
-/// Thread can leave a dying object in the same way as a live one.
+/// Where an Endpoint or Notification remembers its first waiting Thread, a
+/// Notification its receiver, and a Reply its Thread. The header of a dying object has
+/// its `position` there, so a Thread can leave a dying object in the same way as a live
+/// one.
 pub(crate) const WAITING: u64 = 48;
 /// Where a Notification has its bits.
 const BITS: u64 = 56;
@@ -62,6 +71,8 @@ pub(crate) struct Wait {
     pub badge: u64,
     /// The words of the message about its fault.
     pub words: [u64; 4],
+    /// The Notification whose signals also end the wait, if it waits to receive.
+    pub notification: Option<PhysAddr>,
 }
 
 impl Wait {
@@ -72,6 +83,7 @@ impl Wait {
         reply: None,
         badge: 0,
         words: [0; 4],
+        notification: None,
     };
 }
 
@@ -84,6 +96,7 @@ pub(crate) fn load_wait(mem: &Window, thread: PhysAddr) -> Wait {
         reply: decode_address(raw.reply, SizeBits::SMALL_OBJECT),
         badge: raw.badge,
         words: raw.words,
+        notification: decode_address(raw.notification, SizeBits::SMALL_OBJECT),
     }
 }
 
@@ -96,11 +109,17 @@ fn store_wait(mem: &mut Window, thread: PhysAddr, wait: Wait) {
     for (offset, word) in WORD_OFFSETS.into_iter().zip(wait.words) {
         mem.write_word(thread.plus(offset), word);
     }
+    store_notification(mem, thread, wait.notification);
 }
 
 /// Changes which Reply a Thread names, and nothing else.
 fn store_reply(mem: &mut Window, thread: PhysAddr, reply: Option<PhysAddr>) {
     mem.write_word(thread.plus(REPLY), encode_address(reply));
+}
+
+/// Changes which Notification a Thread names as its receiver, and nothing else.
+fn store_notification(mem: &mut Window, thread: PhysAddr, notification: Option<PhysAddr>) {
+    mem.write_word(thread.plus(NOTIFICATION), encode_address(notification));
 }
 
 /// The fields about waiting, as they are stored. For `check_all`, which must not
@@ -115,6 +134,8 @@ pub(crate) struct RawWait {
     pub badge: u64,
     /// The words of the message about its fault.
     pub words: [u64; 4],
+    /// The address of the Notification whose receiver it is plus 1, or 0 for none.
+    pub notification: u64,
 }
 
 /// Reads the fields about waiting.
@@ -128,19 +149,28 @@ pub(crate) fn load_raw_wait(mem: &Window, thread: PhysAddr) -> RawWait {
         reply: mem.read_word(thread.plus(REPLY)),
         badge: mem.read_word(thread.plus(BADGE)),
         words,
+        notification: mem.read_word(thread.plus(NOTIFICATION)),
     }
 }
 
-/// Reads the first Thread that waits at an Endpoint or Notification, or the Thread
-/// of a Reply, as it is stored.
+/// Reads the first Thread that waits at an Endpoint or Notification, the receiver of
+/// a Notification, or the Thread of a Reply, as it is stored.
 pub(crate) fn load_raw_waiting(mem: &Window, object: PhysAddr) -> u64 {
     mem.read_word(object.plus(WAITING))
 }
 
-/// Returns the first Thread that waits at an Endpoint or Notification, or the
-/// Thread of a Reply.
+/// Returns the first Thread that waits at an Endpoint or Notification, the receiver
+/// of a Notification, or the Thread of a Reply.
 pub(crate) fn load_waiting(mem: &Window, object: PhysAddr) -> Option<PhysAddr> {
     decode_address(load_raw_waiting(mem, object), SizeBits::THREAD)
+}
+
+/// Reports whether a Notification has a receiver. Then nobody is in its queue.
+pub(crate) fn has_receiver(mem: &Window, notification: PhysAddr) -> bool {
+    match load_waiting(mem, notification) {
+        Some(thread) => load_state(mem, thread) == State::Receiving,
+        None => false,
+    }
 }
 
 /// Changes what [`load_waiting`] returns, and nothing else.
@@ -217,13 +247,16 @@ pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: Phys
     if let Some(reply) = wait.reply {
         store_waiting(mem, reply, Some(thread));
     }
+    if let Some(notification) = wait.notification {
+        store_waiting(mem, notification, Some(thread));
+    }
     if let Some(place) = wait.place {
         join_ring(mem, place, thread);
     }
 }
 
-/// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply is
-/// free then. No register changes. Returns what it was waiting for.
+/// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply and
+/// the Notification whose receiver it is are free then. No register changes. Returns what it was waiting for.
 pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
     let wait = load_wait(mem, thread);
     if let Some(place) = wait.place {
@@ -231,6 +264,9 @@ pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
     }
     if let Some(reply) = wait.reply {
         store_waiting(mem, reply, None);
+    }
+    if let Some(notification) = wait.notification {
+        store_waiting(mem, notification, None);
     }
     store_wait(mem, thread, Wait::NONE);
     wait
@@ -274,6 +310,16 @@ pub(crate) fn forget_reply(mem: &mut Window, threads: &mut Scheduler, reply: Phy
         store_waiting(mem, reply, None);
     } else {
         cancel(mem, threads, thread);
+    }
+}
+
+/// Lets a Notification that is finished and its receiver, if it has one, forget each
+/// other. The receiver goes on waiting for messages alone. Nobody is in the queue of
+/// the Notification.
+pub(crate) fn forget_receiver(mem: &mut Window, notification: PhysAddr) {
+    if let Some(thread) = load_waiting(mem, notification) {
+        store_notification(mem, thread, None);
+        store_waiting(mem, notification, None);
     }
 }
 
@@ -473,9 +519,9 @@ impl Core {
             let wait = Wait {
                 state: State::Faulting,
                 place: Some(object),
-                reply: None,
                 badge,
                 words,
+                ..Wait::NONE
             };
             // Only a `call` can fail here.
             return self.pass_or_wait(thread, object, wait).is_ok();
@@ -1987,9 +2033,10 @@ mod tests {
         PhysAddr::new(0x1800),
         PhysAddr::new(0x2000),
     ];
-    /// An Endpoint or Notification, and a Reply.
+    /// An Endpoint or Notification, a Reply, and a Notification for a receiver.
     const OBJECT: PhysAddr = PhysAddr::new(0x2800);
     const ITS_REPLY: PhysAddr = PhysAddr::new(0x2840);
+    const ITS_NOTIFICATION: PhysAddr = PhysAddr::new(0x2880);
 
     fn with_clear_ram(test: impl FnOnce(Window)) {
         with_window(0x1000, 2, |mut mem| {
@@ -2035,10 +2082,10 @@ mod tests {
 
     /// Returns every wait that rules 17 and 18 allow. The badges and the words are only
     /// samples of all numbers there are.
-    fn every_wait() -> [Wait; 8] {
+    fn every_wait() -> [Wait; 10] {
         let place = Some(OBJECT);
         let reply = Some(ITS_REPLY);
-        [
+        let waits = [
             (State::Sending, place, None, 42, [0; 4]),
             (State::Calling, place, None, u64::MAX, [0; 4]),
             (State::Faulting, place, None, 43, [14, 0, u64::MAX, 15]),
@@ -2054,17 +2101,26 @@ mod tests {
             reply,
             badge,
             words,
-        })
+            notification: None,
+        });
+        // A receiver can have a Notification too, with and without a Reply.
+        let notification = Some(ITS_NOTIFICATION);
+        let [_, _, _, alone, with_reply, _, _, _] = waits;
+        let [alone, with_reply] = [alone, with_reply].map(|wait| Wait {
+            notification,
+            ..wait
+        });
+        let [a, b, c, d, e, f, g, h] = waits;
+        [a, b, c, d, e, alone, with_reply, f, g, h]
     }
 
-    /// Checks that a Thread waits for nothing, is in no queue, and neither object
-    /// names it.
+    /// Checks that a Thread waits for nothing, is in no queue, and no object names it.
     fn check_free(mem: &Window, thread: PhysAddr) {
         assert_eq!(load_wait(mem, thread), Wait::NONE);
         for link in [NEXT, PREVIOUS] {
             assert_eq!(load_link(mem, thread, link), None);
         }
-        for object in [OBJECT, ITS_REPLY] {
+        for object in [OBJECT, ITS_REPLY, ITS_NOTIFICATION] {
             assert_eq!(load_waiting(mem, object), None);
         }
     }
@@ -2089,6 +2145,10 @@ mod tests {
                     let named = |by: Option<PhysAddr>| by.and(Some(thread));
                     assert_eq!(load_waiting(&mem, OBJECT), named(wait.place));
                     assert_eq!(load_waiting(&mem, ITS_REPLY), named(wait.reply));
+                    let receiver = load_waiting(&mem, ITS_NOTIFICATION);
+                    assert_eq!(receiver, named(wait.notification));
+                    let is_used = wait.notification.is_some();
+                    assert_eq!(has_receiver(&mem, ITS_NOTIFICATION), is_used);
 
                     let was_in_a_call = end_wait(&mut mem, thread, result);
                     check_free(&mem, thread);
@@ -2106,7 +2166,7 @@ mod tests {
 
     /// When a Reply dies, it and its Thread forget each other. A Thread that waits to
     /// receive stays in its queue. Any other is Ready after a call and Stopped after
-    /// a fault. These are all three waits with a Reply.
+    /// a fault. These are all waits with a Reply.
     #[test]
     fn a_dying_reply_lets_go_of_its_thread() {
         let [thread, _, _] = THREE;
@@ -2143,9 +2203,36 @@ mod tests {
         }
         let expected = [
             State::Receiving,
+            State::Receiving,
             State::AwaitingAnswer,
             State::AwaitingFaultAnswer,
         ];
         assert_eq!(states, expected);
+    }
+
+    /// When a Notification dies, it and its receiver forget each other, and nothing
+    /// else about the wait changes. Without a receiver, nothing happens.
+    #[test]
+    fn a_dying_notification_lets_go_of_its_receiver() {
+        let [thread, _, _] = THREE;
+        for wait in every_wait() {
+            with_clear_ram(|mut mem| {
+                let mut threads = Scheduler::new(1000, 0);
+                start_wait(&mut mem, &mut threads, thread, wait);
+                forget_receiver(&mut mem, ITS_NOTIFICATION);
+                assert_eq!(load_waiting(&mem, ITS_NOTIFICATION), None);
+                let expected = Wait {
+                    notification: None,
+                    ..wait
+                };
+                assert_eq!(load_wait(&mem, thread), expected);
+                if wait.place.is_some() {
+                    check_ring(&mem, &[thread]);
+                }
+                if wait.reply.is_some() {
+                    assert_eq!(load_waiting(&mem, ITS_REPLY), Some(thread));
+                }
+            });
+        }
     }
 }

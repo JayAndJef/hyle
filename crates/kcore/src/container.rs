@@ -5,8 +5,8 @@
 //! the derivation tree and joins a list, and each later step empties one slot. A
 //! container that dies on the way gets its own place, so there is no recursion.
 //!
-//! An Endpoint or Notification where Threads wait dies in the same way, and each
-//! step ends the wait of one Thread. All other objects are finished at once.
+//! An Endpoint or Notification with Threads in its queue dies in the same way, and
+//! each step ends the wait of one Thread. All other objects are finished at once.
 //!
 //! A PageTable or AddressSpace is finished at once. That unmaps what is mapped
 //! directly in it, at most 512 short steps. The functions here report it, so that
@@ -142,10 +142,12 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) ->
 }
 
 /// Returns the object that `cap` names and its kind, if emptying it can take many
-/// steps: a container, or an Endpoint or Notification where a Thread waits.
+/// steps: a container, or an Endpoint or Notification with a Thread in its queue.
+/// The receiver of a Notification is not in its queue.
 fn dies_slowly(mem: &Window, cap: Cap) -> Option<(PhysAddr, Container)> {
     let (object, container) = match cap {
         Cap::Endpoint { object, .. } => (object, Container::Endpoint),
+        Cap::Notification { object, .. } if message::has_receiver(mem, object) => return None,
         Cap::Notification { object, .. } => (object, Container::Notification),
         _ => return cap.container(),
     };
@@ -187,7 +189,8 @@ fn names_object_of(mem: &Window, slot: Option<SlotAddr>, cap: Cap) -> bool {
 }
 
 /// Finishes an object that holds nothing more, after its last capability is gone,
-/// and marks its RAM as dead. The Thread of a Reply learns of it first.
+/// and marks its RAM as dead. The Thread of a Reply and the receiver of a
+/// Notification forget it first.
 /// Returns `true` if it was a PageTable or AddressSpace. The RAM of an Untyped can
 /// still hold live objects, and device memory is never touched, so those stay as
 /// they are. A range of interrupts or ports is no object, so nothing ends with it.
@@ -220,6 +223,9 @@ fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
         | Cap::Page { .. } => {
             if let Cap::Reply { object } = cap {
                 message::forget_reply(mem, &mut watched.threads, object);
+            }
+            if let Cap::Notification { object, .. } = cap {
+                message::forget_receiver(mem, object);
             }
             if let Some((start, size)) = cap.object() {
                 mem.retire(start, size.bytes());
