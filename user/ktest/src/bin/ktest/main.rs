@@ -13,6 +13,7 @@
 )]
 
 use abi::{BootInfo, Error, Screen, SlotName, UntypedBlock, object, rights};
+use archive::Archive;
 use ktest::{kernel, program, say};
 
 mod devices;
@@ -43,13 +44,14 @@ fn main(info: &'static BootInfo) -> ! {
     boot_information(info);
     addresses(info);
     computer(info);
+    read_archive(info);
     errors(info);
     objects();
     tables();
     long_calls();
     registers();
     maps::run(info);
-    threads::run();
+    threads::run(info);
     messages::run();
     devices::run(info);
     say!("ktest: passed");
@@ -144,6 +146,25 @@ fn computer(info: &BootInfo) {
         let is_there = blocks.any(|block| address >> block.size == block.start >> block.size);
         assert!(is_there, "no device memory at {address:#x}");
     }
+}
+
+/// The archive holds the files that `xtask` has put there.
+fn read_archive(info: &BootInfo) {
+    assert_ne!(info.archive, 0, "the bootloader has loaded no archive");
+    let start = info.archive as *const u8;
+    // SAFETY: the kernel has mapped so many bytes there, and nobody writes to them.
+    let bytes = unsafe { core::slice::from_raw_parts(start, info.archive_size as usize) };
+    let archive = match Archive::new(bytes) {
+        Ok(archive) => archive,
+        Err(rule) => panic!("the archive is damaged: {rule:?}"),
+    };
+    assert_eq!(archive.files().count(), 2);
+    assert_eq!(archive.file("hello"), Some(&b"Hello, locOS!"[..]));
+    let numbers = archive.file("numbers").unwrap_or_default();
+    assert_eq!(numbers.len(), 10_000);
+    // No two Pages of this file are the same, so a wrong one would be noticed.
+    let mut expected = (0..251_u8).cycle();
+    assert!(numbers.iter().all(|byte| Some(*byte) == expected.next()));
 }
 
 /// Each kind of mistake gives the specified error.
