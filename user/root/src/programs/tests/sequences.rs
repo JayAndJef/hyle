@@ -8,13 +8,17 @@ use std::vec;
 use std::vec::Vec;
 
 use proptest::prelude::*;
+use protocol::memory::{ARCHIVE_START, Access, CHOICE_START, PAGE_SIZE, STACK_START};
 use protocol::programs::{ObjectKind, Permission, Request};
 use protocol::{Badge, Message, Name, TypedRequest};
 
-use super::fake::Arrived;
-use super::model::{Effects, Life, Model};
+use super::fake::{Arrived, Checked, Given};
+use super::model::{Effects, Expected, Life, Model};
 use super::{EXIT, LISTEN, World, allow, begin, connect, connect_later, create, number, offer};
 use super::{PAGES, wait};
+use crate::fake::{ChunkState, Fake};
+use crate::frames::ChunkNote;
+use crate::memory::{Bucket, FrameNote, Program, Sizes, Storage};
 
 /// One step: what happens, and random numbers that choose the details.
 #[derive(Clone, Debug)]
@@ -48,6 +52,10 @@ enum What {
     NextGone,
     Print,
     Share,
+    Map,
+    Unmap,
+    MapShared,
+    Usage,
     /// Any label and words.
     Anything,
     PageFault,
@@ -55,7 +63,17 @@ enum What {
     EndInit,
 }
 
-fn steps(length: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Step>> {
+/// `memory` says how often a step is about memory. The one on paper refuses most of them.
+fn steps(length: std::ops::Range<usize>, memory: u32) -> impl Strategy<Value = Vec<Step>> {
+    let about_memory = prop_oneof![
+        4 => Just(What::Map),
+        2 => Just(What::Unmap),
+        5 => Just(What::Share),
+        5 => Just(What::MapShared),
+        3 => Just(What::Fill),
+        6 => Just(What::PageFault),
+        1 => Just(What::Usage),
+    ];
     let what = prop_oneof![
         8 => Just(What::Spawn),
         4 => Just(What::Create),
@@ -81,16 +99,24 @@ fn steps(length: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Step>> {
         1 => Just(What::PageFault),
         2 => Just(What::Crash),
     ];
-    let what = prop_oneof![300 => what, 1 => Just(What::EndInit)];
+    let what = prop_oneof![
+        300 - memory => what,
+        memory => about_memory,
+        1 => Just(What::EndInit),
+    ];
     let step = (what, any::<u8>(), any::<[u8; 4]>());
     let step = step.prop_map(|(what, who, dice)| Step { what, who, dice });
     proptest::collection::vec(step, length)
 }
 
 /// The process server and its model, side by side.
-struct Run {
-    world: World,
+struct Run<M> {
+    world: World<M>,
     model: Model,
+    /// The ranges that there have been: the program, the address, and the bits of the access.
+    ranges: Vec<(u64, u64, u64)>,
+    /// The shares that there have been: the owner, the borrower, and the number.
+    shares: Vec<(u64, u64, u64)>,
 }
 
 /// Picks one of these, if there is any.
@@ -108,12 +134,28 @@ const PERMISSIONS: [Permission; 3] = [
     Permission::ConnectAndOffer,
 ];
 
-impl Run {
-    fn new(free: u64, avx512: bool) -> Self {
-        let mut world = World::empty(free, avx512);
+/// An address in the first 48 Pages that the memory server gives out.
+fn near(dice: u8) -> u64 {
+    CHOICE_START + PAGE_SIZE * u64::from(dice % 48)
+}
+
+/// An access that `map` allows.
+fn access(dice: u8) -> u64 {
+    [3, 3, 1, 5][usize::from(dice % 4)]
+}
+
+impl<M: Checked> Run<M> {
+    /// Starts `init` in a world without programs.
+    fn new(mut world: World<M>) -> Self {
+        let free = world.memory.free_pages();
         world.boot();
-        let model = Model::new(free, avx512);
-        Self { world, model }
+        let model = Model::new(free, world.machine.avx512, M::IS_REAL);
+        Self {
+            world,
+            model,
+            ranges: Vec::new(),
+            shares: Vec::new(),
+        }
     }
 
     /// Picks a program: mostly one that runs, and sometimes any number.
@@ -152,6 +194,26 @@ impl Run {
         Name::new(&text).unwrap()
     }
 
+    /// Which programs of `who` have not begun.
+    fn new_children(&self, who: u64) -> impl Iterator<Item = u64> {
+        let children = self.model.children(who).into_iter();
+        children.filter(|child| self.model.programs[child].life == Life::New)
+    }
+
+    /// Picks the address of a range of `who`, or any near those.
+    fn range_of(&self, who: u64, dice: u8, other: u8) -> u64 {
+        let ranges = self.ranges.iter().filter(|(owner, ..)| *owner == who);
+        let ranges: Vec<u64> = ranges.map(|(_, address, _)| *address).collect();
+        let range = one_of(&ranges, dice / 4).filter(|_| !dice.is_multiple_of(4));
+        range.unwrap_or_else(|| near(other))
+    }
+
+    /// Whether the last request of `who` has succeeded. Returns word 1 of the answer.
+    fn result(&self, who: u64) -> Option<u64> {
+        let (message, _) = self.world.last.get(&who)?;
+        (message.label == 0).then_some(message.words[0])
+    }
+
     /// Picks a name, mostly one for which `is_good` holds.
     fn good_name(&self, dice: u8, is_good: impl Fn(&str) -> bool) -> Name {
         let mut good = NAMES.into_iter().filter(|name| is_good(name));
@@ -175,6 +237,7 @@ impl Run {
         if !step.who.is_multiple_of(4) {
             running.retain(|who| match step.what {
                 What::Spawn | What::Create => self.model.may_connect(*who, "programs"),
+                What::Fill => self.new_children(*who).next().is_some(),
                 What::Allow | What::Begin | What::Stop | What::Wait | What::WaitAny => {
                     !self.model.children(*who).is_empty()
                 }
@@ -198,7 +261,12 @@ impl Run {
         match step.what {
             What::Spawn => {
                 // A child of a child needs a limit and a priority that are not above these.
-                let limit = 80 + u64::from(second % 4) / 3;
+                let mut limit = 80 + u64::from(second % 4) / 3;
+                if M::IS_REAL {
+                    // Room for some ranges.
+                    let own = self.model.programs.get(&who).map_or(80, |own| own.limit);
+                    limit = own.min(100 + 20 * u64::from(second % 4));
+                }
                 self.ask(who, &create(limit, u64::from(third % 4) / 3));
                 let created = self.model.next - 1;
                 let rounds = [(first, second), (second, third), (third, fourth)];
@@ -233,9 +301,18 @@ impl Run {
                 self.ask(who, &begin(child));
             }
             What::Fill => {
-                let child = self.child_of(who, first, Some(Life::New));
-                let source = 4096 * u64::from(second % 3);
-                self.words(who, 0x2_0011, [child, 0x1_0000, source, 1 << 32 | 1]);
+                let new: Vec<u64> = self.new_children(who).collect();
+                let child = one_of(&new, first).filter(|_| first < 224);
+                let child = child.unwrap_or_else(|| self.child_of(who, first, None));
+                let source = match second % 8 {
+                    0 => 0,
+                    1 | 2 => STACK_START + PAGE_SIZE * u64::from(third % 66),
+                    3 | 4 => ARCHIVE_START + PAGE_SIZE * u64::from(third % 4),
+                    _ => self.range_of(who, third, first),
+                };
+                let pages = 1 + u64::from(second / 8 % 3);
+                let words = [child, near(fourth), source, access(third) << 32 | pages];
+                self.words(who, 0x2_0011, words);
             }
             What::Stop => {
                 let child = self.child_of(who, first, Some(Life::Running));
@@ -315,9 +392,75 @@ impl Run {
             What::NextGone => self.ask(who, &Request::NextGone),
             What::Print => self.words(who, 0x2_001e, [u64::from(first), 0, 0, 0]),
             What::Share => {
-                let program = self.any_program(first);
-                self.words(who, 0x1_0012, [0x1_0000, 1 << 32 | 1, program, 0]);
+                // Mostly somebody who has a range and a partner.
+                let running = self.model.running();
+                let partners_of = |who: u64| -> Vec<u64> {
+                    let running = running.iter().copied();
+                    running
+                        .filter(|other| self.model.knows(who, *other))
+                        .collect()
+                };
+                let good = self.ranges.iter().filter(|(owner, ..)| {
+                    running.contains(owner) && !partners_of(*owner).is_empty()
+                });
+                let good: Vec<_> = good.collect();
+                let index = usize::from(second / 8).checked_rem(good.len());
+                let (who, address, bits) = match index {
+                    Some(index) if !second.is_multiple_of(8) => *good[index],
+                    _ => (who, near(third), 3),
+                };
+                let program = one_of(&partners_of(who), first / 4);
+                let program = program.filter(|_| !first.is_multiple_of(4));
+                let program = program.unwrap_or_else(|| self.any_program(first));
+                let access = if fourth < 128 { 1 } else { bits & 3 };
+                let pages = 1 + u64::from(fourth % 4) / 2;
+                let words = [address, access << 32 | pages, program, 0];
+                self.words(who, 0x1_0012, words);
+                if let Some(share) = self.result(who) {
+                    self.shares.push((who, program, share));
+                }
             }
+            What::Map => {
+                let address = if first.is_multiple_of(4) {
+                    near(second)
+                } else {
+                    0
+                };
+                let pages = 1 + u64::from(third % 12);
+                let access = access(fourth);
+                self.words(who, 0x1_0010, [address, pages, access, 0]);
+                if let Some(address) = self.result(who) {
+                    self.ranges.push((who, address, access));
+                }
+            }
+            What::Unmap => {
+                let pages = 1 + u64::from(second % 6);
+                let address = self.range_of(who, first, third);
+                self.words(who, 0x1_0011, [address, pages, 0, 0]);
+            }
+            What::MapShared => {
+                let running = self.model.running();
+                let good = self.shares.iter().filter(|(owner, borrower, _)| {
+                    running.contains(owner) && running.contains(borrower)
+                });
+                let good: Vec<_> = good.collect();
+                let index = usize::from(first).checked_rem(good.len());
+                let (who, share) = match index {
+                    Some(index) if second % 8 > 1 => (good[index].1, good[index].2),
+                    // The right share, but the wrong program.
+                    Some(index) if second % 8 == 1 => (who, good[index].2),
+                    _ => (who, u64::from(first)),
+                };
+                let address = match third % 4 {
+                    0 => near(fourth),
+                    _ => 0,
+                };
+                self.words(who, 0x1_0013, [share, address, 0, 0]);
+                if let Some(address) = self.result(who) {
+                    self.ranges.push((who, address, 3));
+                }
+            }
+            What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
                 let label = protocol << 16 | u64::from(second % 36);
@@ -338,8 +481,34 @@ impl Run {
                 }
             }
             What::PageFault => {
-                let address = 0x1000 + u64::from(first);
-                self.fault(who, [14, address, u64::from(second), 0x5000]);
+                // `init` only reads its stack and its archive, because the sequence would
+                // end with it.
+                let (kind, wanted) = match who {
+                    1 => (1 + first % 2, Access::Read),
+                    _ => (
+                        first % 8,
+                        [Access::Read, Access::ReadWrite][usize::from(fourth % 2)],
+                    ),
+                };
+                let address = match kind {
+                    0 => 0x1000 + u64::from(second),
+                    1 => STACK_START + PAGE_SIZE * u64::from(second % 64),
+                    2 => ARCHIVE_START + PAGE_SIZE * u64::from(second % 3),
+                    _ => self.range_of(who, second, third) + u64::from(third),
+                };
+                let is_mapped = |run: &Self| {
+                    let place = run.world.programs.table.running(who)?;
+                    let ram = run.world.machine.ram.as_ref()?;
+                    Some(ram.reach(place, address, wanted).is_some())
+                };
+                // A program can do what its Page allows without a fault.
+                if is_mapped(self) != Some(true) {
+                    let code = if wanted == Access::Read { 4 } else { 6 };
+                    self.fault(who, [14, address, code, 0x5000]);
+                    let continues = !self.world.answers.resumed.is_empty();
+                    let is_repaired = is_mapped(self) != Some(false);
+                    assert!(!continues || is_repaired, "the fault would come again");
+                }
             }
             What::Crash if who == 1 => {}
             What::Crash => {
@@ -384,10 +553,20 @@ impl Run {
     fn message(&mut self, who: u64, mut message: Message, arrived: Option<Arrived>) {
         message.capability = arrived.map(|_| super::LAST_SLOT);
         let is_share = message.label == 0x1_0012;
-        let mut expected = self.model.request(who, &message, arrived);
+        let actions = |run: &Self| run.world.machine.ram.as_ref().map(Fake::actions);
+        let before = actions(self);
         self.world
             .handle(Badge::Request(number(who)), message, arrived);
-        if is_share && let Some(Ok((words, _))) = expected.answers.get_mut(&who) {
+        self.model.memory_says = self.world.last.get(&who).map(answer_of);
+        if self.model.memory_says.is_some_and(|answer| answer.is_err()) && message.label != 0x2_0014
+        {
+            assert_eq!(actions(self), before, "a failed request changes no memory");
+        }
+        let mut expected = self.model.request(who, &message, arrived);
+        if !M::IS_REAL
+            && is_share
+            && let Some(Ok((words, _))) = expected.answers.get_mut(&who)
+        {
             // The answer holds the place, which only the process server knows.
             let table = &self.world.programs.table;
             let place = table.running(words[0]).expect("a program");
@@ -397,24 +576,17 @@ impl Run {
     }
 
     fn fault(&mut self, who: u64, words: [u64; 4]) {
-        let expected = self.model.fault(who, words);
         self.world.fault(who, words);
+        let resumed = !self.world.answers.resumed.is_empty();
+        let expected = self.model.fault(who, words, resumed);
         self.compare(&expected);
     }
 
     /// Compares what has happened, and what is left.
     fn compare(&self, expected: &Effects) {
         let world = &self.world;
-        let answers = world.last.iter().map(|(who, (message, given))| {
-            let answer = match protocol::Error::decode(message) {
-                Some(error) => Err(error),
-                None => {
-                    assert_eq!(message.label, 0);
-                    Ok((message.words, *given))
-                }
-            };
-            (*who, answer)
-        });
+        let answers = world.last.iter();
+        let answers = answers.map(|(who, answer)| (*who, answer_of(answer)));
         let mut signals = world.machine.signals.clone();
         signals.sort_unstable();
         let effects = Effects {
@@ -460,7 +632,11 @@ impl Run {
             self.ask(1, &EXIT);
         }
         assert!(self.world.programs.is_over());
-        assert_eq!(self.world.memory.free, free);
+        assert_eq!(self.world.memory.free_pages(), free);
+        if let Some(ram) = &self.world.machine.ram {
+            let mut chunks = ram.chunks().iter();
+            assert!(chunks.all(|chunk| *chunk == ChunkState::Free));
+        }
         let machine = &self.world.machine;
         assert!(machine.threads.is_empty() && machine.roots.is_empty());
         assert!(machine.endpoints.is_empty() && machine.objects.is_empty());
@@ -469,6 +645,17 @@ impl Run {
         // Whoever still asks gets `Gone`.
         self.ask(1, &EXIT);
         self.ask(self.model.next, &Request::NextGone);
+    }
+}
+
+/// Reads an answer.
+fn answer_of((message, given): &(Message, Option<Given>)) -> Expected {
+    match protocol::Error::decode(message) {
+        Some(error) => Err(error),
+        None => {
+            assert_eq!(message.label, 0);
+            Ok((message.words, *given))
+        }
     }
 }
 
@@ -489,12 +676,12 @@ proptest! {
     /// Little RAM makes `create` fail with `OutOfMemory`.
     #[test]
     fn few_programs_behave_like_the_model(
-        steps in steps(1..150),
+        steps in steps(1..150, 10),
         room in 4_u64..20,
         avx512: bool,
     ) {
         let free = room * 80 + 7;
-        let mut run = Run::new(free, avx512);
+        let mut run = Run::new(World::empty(free, avx512));
         for step in &steps {
             run.step(step);
         }
@@ -507,8 +694,8 @@ proptest! {
 
     /// With nearly 128 programs at the start, the table is often full.
     #[test]
-    fn many_programs_behave_like_the_model(steps in steps(1..100), crowd in 118_u64..128) {
-        let mut run = Run::new(PAGES, false);
+    fn many_programs_behave_like_the_model(steps in steps(1..100, 10), crowd in 118_u64..128) {
+        let mut run = Run::new(World::empty(PAGES, false));
         for index in 0..crowd {
             run.ask(1, &create(100, 5));
             if index % 8 != 0 {
@@ -521,5 +708,31 @@ proptest! {
             run.step(step);
         }
         run.finish(PAGES);
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(150))]
+
+    /// The real memory server does the work, on a computer with 1 to 4 MiB of RAM. An empty
+    /// program needs about 320 KiB.
+    #[test]
+    fn both_servers_work_together(
+        steps in steps(1..200, 120),
+        chunks in 60_usize..250,
+        avx512: bool,
+    ) {
+        let sizes = Sizes::new(chunks).unwrap();
+        let storage = Storage {
+            chunks: &mut vec![ChunkNote::EMPTY; sizes.chunks],
+            frames: &mut vec![FrameNote::EMPTY; sizes.frames],
+            buckets: &mut vec![Bucket::EMPTY; sizes.buckets],
+            programs: &mut vec![Program::EMPTY; sizes.programs],
+        };
+        let mut run = Run::new(World::real(storage, avx512));
+        for step in &steps {
+            run.step(step);
+        }
+        run.finish(u64::try_from(4 * chunks).unwrap());
     }
 }

@@ -48,7 +48,7 @@ pub(super) struct Program {
     /// 0 for `init`.
     pub(super) creator: u64,
     pub(super) life: Life,
-    limit: u64,
+    pub(super) limit: u64,
     priority: u64,
     /// The names from `allow`, with whether it may connect and offer.
     names: BTreeMap<String, (bool, bool)>,
@@ -67,8 +67,11 @@ pub(super) struct Model {
     /// All that have ended and still have a result, in the order in which they ended.
     ended: Vec<u64>,
     pub(super) next: u64,
-    /// How many programs the RAM is enough for.
-    room: usize,
+    /// How many programs the RAM is enough for, or `None` with the real memory server. Its
+    /// decisions about RAM are not a part of this model, so `memory_says` holds them.
+    room: Option<usize>,
+    /// The answer that the real process server has given to the request at hand.
+    pub(super) memory_says: Option<Expected>,
     avx512: bool,
     pub(super) revoked: BTreeSet<u64>,
     owners: BTreeMap<u64, u64>,
@@ -77,13 +80,14 @@ pub(super) struct Model {
 }
 
 impl Model {
-    /// Starts with `init` running.
-    pub(super) fn new(free: u64, avx512: bool) -> Self {
+    /// Starts with `init` running, and with the memory server on paper or the real one.
+    pub(super) fn new(free: u64, avx512: bool, is_real: bool) -> Self {
         let mut model = Self {
             programs: BTreeMap::new(),
             ended: Vec::new(),
             next: 1,
-            room: usize::try_from(free / 80).unwrap(),
+            room: (!is_real).then(|| usize::try_from(free / 80).unwrap()),
+            memory_says: None,
             avx512,
             revoked: BTreeSet::new(),
             owners: BTreeMap::new(),
@@ -182,14 +186,17 @@ impl Model {
     }
 
     /// Whether `who` may watch `other`, and share memory with it.
-    fn knows(&self, who: u64, other: u64) -> bool {
+    pub(super) fn knows(&self, who: u64, other: u64) -> bool {
         let Some(program) = self.programs.get(&other) else {
             return false;
         };
         program.life == Life::Running
             && (program.creator == who
                 || program.servers.contains(&who)
-                || self.programs[&who].servers.contains(&other))
+                || self
+                    .programs
+                    .get(&who)
+                    .is_some_and(|own| own.servers.contains(&other)))
     }
 
     fn signal(&mut self, who: u64, effects: &mut Effects) {
@@ -362,7 +369,10 @@ impl Model {
             } => {
                 let own = &self.programs[&who];
                 let (limit, priority) = (limit.get(), priority.get());
-                let living = self.objects().len();
+                let has_room = match self.room {
+                    Some(room) => self.objects().len() < room,
+                    None => self.memory_says != Some(Err(Error::OutOfMemory)),
+                };
                 if !self.may_connect(who, "programs")
                     || limit > own.limit
                     || priority > own.priority
@@ -372,7 +382,7 @@ impl Model {
                     Err(Error::NotFound)
                 } else if self.programs.len() == 128 {
                     Err(Error::LimitReached)
-                } else if living >= self.room {
+                } else if !has_room {
                     Err(Error::OutOfMemory)
                 } else {
                     Ok(([self.add(who, limit, priority), 0, 0, 0], None))
@@ -381,7 +391,20 @@ impl Model {
             Request::Fill {
                 program, source, ..
             } => self.new_child(who, program).and_then(|()| {
-                if source.get() == NO_SOURCE {
+                if self.room.is_none() {
+                    let answer = self.memory_says.expect("an answer");
+                    // The other errors count before those of the memory server.
+                    match answer {
+                        Err(
+                            Error::NotFound
+                            | Error::AlreadyExists
+                            | Error::LimitReached
+                            | Error::OutOfMemory,
+                        ) => {}
+                        _ => assert_eq!(answer, nothing),
+                    }
+                    answer
+                } else if source.get() == NO_SOURCE {
                     Err(Error::NotFound)
                 } else {
                     nothing
@@ -532,11 +555,28 @@ impl Model {
         })
     }
 
-    /// What the memory server on paper answers.
+    /// What the memory server answers.
     fn memory(&self, who: u64, message: &Message) -> Expected {
-        match MemoryRequest::decode(message)? {
+        let request = MemoryRequest::decode(message)?;
+        let limit = self.programs[&who].limit;
+        if self.room.is_none() {
+            let answer = self.memory_says.expect("an answer");
+            match (request, answer) {
+                (MemoryRequest::Share { program, .. }, Ok(_)) => {
+                    assert!(self.knows(who, program), "{who} shares with {program}");
+                }
+                (MemoryRequest::Usage, _) => {
+                    let used = answer.unwrap().0[0];
+                    assert!((80..=limit).contains(&used));
+                    assert_eq!(answer, Ok(([used, limit, 0, 0], None)));
+                }
+                _ => assert_ne!(answer, Err(Error::Gone)),
+            }
+            return answer;
+        }
+        match request {
             MemoryRequest::Describe => Ok(([1, 1, 0, 0], None)),
-            MemoryRequest::Usage => Ok(([80, self.programs[&who].limit, 0, 0], None)),
+            MemoryRequest::Usage => Ok(([80, limit, 0, 0], None)),
             MemoryRequest::Share { program, .. } if self.knows(who, program) => {
                 // The place of the other program, which the model does not know.
                 Ok(([program, 0, 0, 0], None))
@@ -546,14 +586,19 @@ impl Model {
         }
     }
 
-    /// What a fault leads to.
-    pub(super) fn fault(&mut self, who: u64, words: [u64; 4]) -> Effects {
+    /// What a fault leads to. `resumed` is whether the program really continues, which only
+    /// the real memory server decides.
+    pub(super) fn fault(&mut self, who: u64, words: [u64; 4], resumed: bool) -> Effects {
         let mut effects = Effects::default();
         let [fault, address, _, instruction] = words;
         if !self.running().contains(&who) {
             return effects;
         }
-        if fault == 14 && address >= FORBIDDEN {
+        let is_allowed = match self.room {
+            Some(_) => address >= FORBIDDEN,
+            None => resumed,
+        };
+        if fault == 14 && is_allowed {
             effects.resumed.push(who);
             return effects;
         }

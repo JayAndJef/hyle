@@ -28,8 +28,9 @@ use protocol::{
 
 use super::table::{Kept, Program, State};
 use super::{Answers, Outside, Programs};
+use crate::memory::{Memory, Storage};
 use crate::program_machine::Capability;
-use fake::{Arrived, Event, Events, Fake, FakeMemory, Given};
+use fake::{Arrived, Checked, Event, Events, Fake, FakeMemory, Given};
 
 /// The loop of the root program, which knows who waits for an answer.
 #[derive(Debug, Default)]
@@ -58,11 +59,12 @@ impl Answers for Loop {
     }
 }
 
-/// The process server with everything around it.
+/// The process server with everything around it. The memory server is the one on paper,
+/// or the real one.
 #[derive(Debug)]
-struct World {
+struct World<M = FakeMemory> {
     programs: Box<Programs>,
-    memory: FakeMemory,
+    memory: M,
     machine: Fake,
     answers: Loop,
     /// The answers of the last message, by program, with what came along.
@@ -143,15 +145,46 @@ impl World {
     /// Starts the root program without `init`, on a computer with this many free Pages.
     fn empty(free: u64, avx512: bool) -> Self {
         let events = Events::default();
+        let memory = FakeMemory {
+            free,
+            events: events.clone(),
+            ..FakeMemory::default()
+        };
+        Self::around(memory, None, events, avx512)
+    }
+
+    /// Starts `init` too, on a computer with this many free Pages.
+    fn with_pages(free: u64) -> Self {
+        let mut world = Self::empty(free, false);
+        world.boot();
+        world
+    }
+
+    /// Starts `init` on a computer with enough RAM for 128 programs.
+    fn new() -> Self {
+        Self::with_pages(PAGES)
+    }
+}
+
+impl<'a> World<Memory<'a>> {
+    /// Starts the root program without `init`, with the real memory server. The computer
+    /// has one chunk of 16 KiB for each of `storage`.
+    fn real(storage: Storage<'a>, avx512: bool) -> Self {
+        let pages = u32::try_from(ARCHIVE.div_ceil(4096)).unwrap();
+        let ram = crate::fake::Fake::new(storage.chunks.len(), pages);
+        let memory = Memory::new(storage).unwrap();
+        Self::around(memory, Some(ram), Events::default(), avx512)
+    }
+}
+
+impl<M: Checked> World<M> {
+    fn around(memory: M, ram: Option<crate::fake::Fake>, events: Events, avx512: bool) -> Self {
         Self {
             programs: Box::new(Programs::new()),
-            memory: FakeMemory {
-                free,
-                events: events.clone(),
-                ..FakeMemory::default()
-            },
+            memory,
             machine: Fake {
                 avx512,
+                ram,
                 events: events.clone(),
                 ..Fake::default()
             },
@@ -167,7 +200,7 @@ impl World {
     /// Calls a function of the process server with everything around it.
     fn with<T>(
         &mut self,
-        action: impl FnOnce(&mut Programs, &mut Outside<'_, FakeMemory, Fake, Loop>) -> T,
+        action: impl FnOnce(&mut Programs, &mut Outside<'_, M, Fake, Loop>) -> T,
     ) -> T {
         let mut outside = Outside {
             memory: &mut self.memory,
@@ -177,13 +210,6 @@ impl World {
         action(&mut self.programs, &mut outside)
     }
 
-    /// Starts `init` too, on a computer with this many free Pages.
-    fn with_pages(free: u64) -> Self {
-        let mut world = Self::empty(free, false);
-        world.boot();
-        world
-    }
-
     fn boot(&mut self) {
         let start = StartAddress::new(START).unwrap();
         self.with(|programs, outside| {
@@ -191,11 +217,6 @@ impl World {
             programs.begin_init(outside, start, ARCHIVE).unwrap();
         });
         self.check();
-    }
-
-    /// Starts `init` on a computer with enough RAM for 128 programs.
-    fn new() -> Self {
-        Self::with_pages(PAGES)
     }
 
     /// Passes one message to the process server, as the loop does.
@@ -208,10 +229,7 @@ impl World {
         self.machine.arrived = arrived;
         message.capability = arrived.map(|_| LAST_SLOT);
         if let Badge::Request(program) = badge {
-            if self.answers.open.remove(&program.get()) {
-                // Nobody waits for this one any more.
-                self.last.clear();
-            }
+            // If an older one was kept, nobody waits for that any more.
             self.answers.open.insert(program.get());
         }
         self.with(|programs, outside| programs.handle(outside, badge, &message));
@@ -421,7 +439,8 @@ impl World {
         let badges: BTreeMap<_, _> = badges.collect();
         assert_eq!(self.machine.roots, badges);
         assert_eq!(self.machine.endpoints, badges);
-        assert!(self.memory.limits.keys().eq(threads.keys()));
+        let places = threads.keys().copied().collect();
+        self.memory.check(&self.machine, &places);
         assert!(self.machine.objects.keys().eq(objects.iter()));
         assert_eq!(self.machine.connections, connections);
         assert!(self.machine.kept.keys().eq(listening.iter()));

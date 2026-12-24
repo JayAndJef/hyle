@@ -50,6 +50,8 @@ impl Memory {
 
 `create` chooses the frames for the Thread and the objects, but `programs` makes them. Before `end`, it destroys them with `Machine::clear` on both frames. `end` then only marks the frames as free.
 
+`programs` uses these functions through the trait `MemoryServer`, which also has a version on paper for its tests.
+
 `Others` is a trait with one question, which only `programs` can answer: under which place does the program with this number run, if the caller may share something with it?
 
 ## RAM
@@ -184,5 +186,6 @@ The root program uses the loop of the runtime, with 129 Replies: one for each pr
 
 - **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it.
 - **At the end of each sequence,** all programs end, and every chunk must be free again.
+- **The process server** has a model and random sequences of its own. Most run with a memory server on paper. In others the real one does the work on `Fake`, with 1 to 4 MiB of RAM. There, the model takes over what it says about RAM, and checks everything else.
 - **The specification,** sentence by sentence, in single tests. One tries every order in which the owner and the borrower of a Page use it, give it back, and end.
 - **In QEMU,** `init` is a test program.

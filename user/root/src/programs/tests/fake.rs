@@ -11,7 +11,8 @@ use protocol::memory::{Access, Answer, Limit, PROGRAM_PAGES, Request, VERSION};
 use protocol::programs::{ObjectKind, StartAddress};
 use protocol::{Error, ProgramNumber};
 
-use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
+use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, PLACES, Parts, Place};
+use crate::memory::Memory;
 use crate::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
 use crate::programs::memory::{Fill, MemoryServer, ObjectFrames, Others, Outcome};
 
@@ -59,10 +60,21 @@ pub(super) struct Thread {
     pub(super) started: Option<(u64, u64, u64)>,
 }
 
+/// What is made in a frame that belongs to the process server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Block {
+    Thread(usize),
+    Objects(usize),
+}
+
 /// The kernel on paper. Every list is by place.
 #[derive(Debug, Default)]
 pub(super) struct Fake {
     pub(super) avx512: bool,
+    /// What the real memory server has made. With the one on paper, there is nothing.
+    pub(super) ram: Option<crate::fake::Fake>,
+    /// The frames of all Threads and objects.
+    pub(super) blocks: BTreeMap<Frame, Block>,
     pub(super) threads: BTreeMap<usize, Thread>,
     pub(super) roots: BTreeMap<usize, u64>,
     /// Which program has the Endpoint at this place.
@@ -98,6 +110,19 @@ impl Fake {
         self.events.borrow_mut().push(event);
     }
 
+    /// Notes what is made in a frame. It is free until then.
+    fn make(&mut self, frame: Frame, block: Block) {
+        assert_eq!(self.blocks.insert(frame, block), None);
+        if let Some(ram) = &mut self.ram {
+            ram.make_other(frame);
+        }
+    }
+
+    /// Returns what the real memory server uses.
+    fn ram(&mut self) -> &mut crate::fake::Fake {
+        self.ram.as_mut().expect("the real memory server")
+    }
+
     fn can_signal(&self, notification: u64) -> bool {
         !self.revoked.contains(&notification)
     }
@@ -131,7 +156,7 @@ impl ProgramMachine for Fake {
 
     fn make_thread(&mut self, frame: Frame, place: Place, thread: NewThread) {
         let place = place.index();
-        assert_eq!(frame, frames(place).thread);
+        self.make(frame, Block::Thread(place));
         assert!(!thread.avx512 || self.avx512);
         let thread = Thread {
             new: thread,
@@ -157,14 +182,14 @@ impl ProgramMachine for Fake {
 
     fn make_endpoint(&mut self, frame: Frame, place: Place) {
         let place = place.index();
-        assert_eq!(frame, frames(place).objects);
+        self.make(frame, Block::Objects(place));
         let number = self.threads[&place].new.number.get();
         assert_eq!(self.endpoints.insert(place, number), None);
     }
 
     fn make_object(&mut self, frame: Frame, place: Place, index: usize, kind: ObjectKind) {
         let place = place.index();
-        assert_eq!(frame, frames(place).objects);
+        assert_eq!(self.blocks.get(&frame), Some(&Block::Objects(place)));
         assert!(self.endpoints.contains_key(&place), "the Endpoint is first");
         assert!(index < 32);
         assert_eq!(self.objects.insert((place, index), kind), None);
@@ -226,32 +251,91 @@ impl ProgramMachine for Fake {
 
 impl Machine for Fake {
     fn clear(&mut self, block: Frame) {
-        let place = usize::try_from(block.0 / 3).unwrap();
-        if block == frames(place).thread {
-            self.note(Event::DestroyThread(place));
-            assert!(self.threads.remove(&place).is_some());
-        } else {
-            assert_eq!(block, frames(place).objects);
-            self.note(Event::DestroyObjects(place));
-            let number = self.endpoints.remove(&place).unwrap();
-            self.objects.retain(|(owner, _), _| *owner != place);
-            self.connections.retain(|_, (server, _)| *server != place);
-            let owned = self.owners.iter().filter(|(_, owner)| **owner == number);
-            self.revoked
-                .extend(owned.map(|(notification, _)| *notification));
+        match self.blocks.remove(&block) {
+            Some(Block::Thread(place)) => {
+                self.note(Event::DestroyThread(place));
+                assert!(self.threads.remove(&place).is_some());
+            }
+            Some(Block::Objects(place)) => {
+                self.note(Event::DestroyObjects(place));
+                let number = self.endpoints.remove(&place).unwrap();
+                self.objects.retain(|(owner, _), _| *owner != place);
+                self.connections.retain(|_, (server, _)| *server != place);
+                let owned = self.owners.iter().filter(|(_, owner)| **owner == number);
+                self.revoked
+                    .extend(owned.map(|(notification, _)| *notification));
+            }
+            None => {}
+        }
+        if let Some(ram) = &mut self.ram {
+            ram.clear(block);
         }
     }
 
-    // The memory server on paper needs none of these.
-    fn split(&mut self, _: Chunk, _: Parts) {}
-    fn join(&mut self, _: Chunk) {}
-    fn make_page(&mut self, _: Frame, _: Contents) {}
-    fn make_cap_table(&mut self, _: Chunk, _: Place) {}
-    fn make_address_space(&mut self, _: Frame, _: Place) {}
-    fn map_table(&mut self, _: Frame, _: Place, _: u64) {}
-    fn map_page(&mut self, _: Frame, _: Place, _: u64, _: Access) {}
-    fn make_borrowed(&mut self, _: Frame, _: Place, _: u8, _: u8) {}
-    fn map_borrowed(&mut self, _: Frame, _: Borrowed, _: u64, _: Access) {}
+    fn split(&mut self, chunk: Chunk, parts: Parts) {
+        self.ram().split(chunk, parts);
+    }
+
+    fn join(&mut self, chunk: Chunk) {
+        self.ram().join(chunk);
+    }
+
+    fn make_page(&mut self, frame: Frame, contents: Contents) {
+        self.ram().make_page(frame, contents);
+    }
+
+    fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
+        self.ram().make_cap_table(chunk, place);
+    }
+
+    fn make_address_space(&mut self, block: Frame, place: Place) {
+        self.ram().make_address_space(block, place);
+    }
+
+    fn map_table(&mut self, block: Frame, place: Place, address: u64) {
+        self.ram().map_table(block, place, address);
+    }
+
+    fn map_page(&mut self, page: Frame, place: Place, address: u64, access: Access) {
+        self.ram().map_page(page, place, address, access);
+    }
+
+    fn make_borrowed(&mut self, frame: Frame, place: Place, range: u8, number: u8) {
+        self.ram().make_borrowed(frame, place, range, number);
+    }
+
+    fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access) {
+        self.ram().map_borrowed(page, to, address, access);
+    }
+}
+
+/// What the tests need to know about a memory server.
+pub(super) trait Checked: MemoryServer {
+    /// Whether this is the real one, whose decisions the model does not know.
+    const IS_REAL: bool;
+
+    /// Checks its notes, and that it has a program at exactly these places.
+    fn check(&self, machine: &Fake, places: &BTreeSet<usize>);
+}
+
+impl Checked for FakeMemory {
+    const IS_REAL: bool = false;
+
+    fn check(&self, _: &Fake, places: &BTreeSet<usize>) {
+        assert!(self.limits.keys().eq(places));
+    }
+}
+
+impl Checked for Memory<'_> {
+    const IS_REAL: bool = true;
+
+    fn check(&self, machine: &Fake, places: &BTreeSet<usize>) {
+        // This also checks that nothing is left at an empty place.
+        self.check(machine.ram.as_ref().unwrap());
+        let has_frames = |place: &usize| self.object_frames(Place::new(*place).unwrap()).is_some();
+        let found: BTreeSet<usize> = (0..PLACES).filter(has_frames).collect();
+        assert_eq!(found, *places);
+    }
 }
 
 /// The memory server on paper. Each program needs 80 Pages, and nothing else needs any.
