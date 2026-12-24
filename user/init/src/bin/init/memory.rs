@@ -33,7 +33,10 @@ impl Init {
 
     /// A program uses all RAM that is free.
     pub fn use_ram(&self) {
-        let limit = self.root.usage().unwrap().limit.get();
+        // All that `init` can give away. This is still more than the RAM that is free, because
+        // the root program keeps a part of it for itself.
+        let usage = self.root.usage().unwrap();
+        let limit = usage.limit.get() - usage.used;
         let mut last = 0;
         // The second one gets the RAM that the first one has written to, and checks that it is
         // empty.

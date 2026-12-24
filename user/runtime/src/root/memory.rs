@@ -136,6 +136,8 @@ pub struct Usage {
     pub used: u64,
     /// How many may count.
     pub limit: Limit,
+    /// How many of those in `used` count for programs that this one has created.
+    pub given: u64,
 }
 
 /// Why a part of a range could not be mapped.
@@ -410,7 +412,7 @@ impl<C: RootCalls> Root<C> {
     /// ```
     pub fn usage(&self) -> Result<Usage, Failure> {
         match self.connection.ask(&Request::Usage)? {
-            Answer::Usage { used, limit } => Ok(Usage { used, limit }),
+            Answer::Usage { used, limit, given } => Ok(Usage { used, limit, given }),
             _ => Err(Failure::Malformed),
         }
     }

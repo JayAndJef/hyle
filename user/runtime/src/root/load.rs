@@ -31,7 +31,7 @@ pub struct Settings<'a> {
     pub priority: Priority,
     /// Whether it can use AVX-512.
     pub avx512: bool,
-    /// The services that it may connect to or offer, with `programs` and `print`.
+    /// The services that it may connect to or offer. To print, it needs `log`.
     pub services: &'a [(Name, Permission)],
 }
 
@@ -139,7 +139,7 @@ impl<C: RootCalls> Root<C> {
     ///     limit: Limit::new(1000).unwrap(),
     ///     priority: Priority::new(10).unwrap(),
     ///     avx512: false,
-    ///     services: &[(Name::new("print").unwrap(), Permission::Connect)],
+    ///     services: &[(Name::new("log").unwrap(), Permission::Connect)],
     /// };
     /// let program = root.start(file, &settings, 0).unwrap();
     /// assert_eq!(root.wait(program)?, Ending::Exited { code: 0 });

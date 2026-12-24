@@ -178,6 +178,8 @@ impl Helper {
             assert_eq!(root.share(&page, access, program), Err(not_found));
             assert_eq!(root.stop(program), Err(not_found));
             assert_eq!(root.wait(program), Err(not_found));
+            // This one never says whether there is such a program.
+            assert_eq!(root.unwatch(program), Ok(()));
         }
         // Shares of others. Some of these numbers exist.
         for share in 0..100 {

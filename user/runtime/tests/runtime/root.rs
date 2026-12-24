@@ -3,10 +3,10 @@
 
 use abi::SlotName;
 use protocol::memory::{self, Access, Address, CHOICE_START, MAP_END, MAP_START, SharedAccess};
-use protocol::programs::{self, Ending, Permission, Priority, StartAddress};
+use protocol::programs::{self, Ending, Permission, PortRange, Priority, StartAddress};
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
 use runtime::either::Either;
-use runtime::root::{Printer, Root, RootCalls};
+use runtime::root::{Root, RootCalls};
 use runtime::slots::FreeSlots;
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::{LIMIT, RootStandIn};
@@ -297,29 +297,29 @@ fn objects_and_services_go_into_free_slots() {
     let stand_in = StandIn::root();
     let [server, client] = [7, 12].map(|n| Root::with_calls(stand_in.client(n)));
     let mut slots = FreeSlots::new();
-    assert_eq!(server.make_notification(&mut slots), Ok(SlotName::own(2)));
-    assert_eq!(server.make_reply(&mut slots), Ok(SlotName::own(3)));
-    assert_eq!(server.offer(name("echo"), &mut slots), Ok(SlotName::own(4)));
+    assert_eq!(server.make_notification(&mut slots), Ok(SlotName::own(3)));
+    assert_eq!(server.make_reply(&mut slots), Ok(SlotName::own(4)));
+    assert_eq!(server.offer(name("echo"), &mut slots), Ok(SlotName::own(5)));
     // A failure uses up no slot.
     let again = server.offer(name("echo"), &mut slots);
     assert_eq!(again, Err(failure(Error::AlreadyExists)));
-    assert_eq!(slots.count(), 251);
+    assert_eq!(slots.count(), 249);
 
     let mut slots = FreeSlots::new();
     let missing = client.connect(name("other"), &mut slots);
     assert_eq!(missing.unwrap_err(), failure(Error::NotFound));
     let connection = client.connect(name("echo"), &mut slots).unwrap();
     assert_eq!(connection.server(), Some(number(7)));
-    assert_eq!(connection.slot(), SlotName::own(2));
+    assert_eq!(connection.slot(), SlotName::own(3));
     let later = client.connect_later(name("echo"), &mut slots).unwrap();
     assert_eq!(
         (later.server(), later.slot()),
-        (Some(number(7)), SlotName::own(3))
+        (Some(number(7)), SlotName::own(4))
     );
     assert_eq!(client.connection().server(), None);
 
     slots.delete(&mut stand_in.client(12), connection.slot());
-    assert_eq!(slots.take(), Some(SlotName::own(2)));
+    assert_eq!(slots.take(), Some(SlotName::own(3)));
 }
 
 #[test]
@@ -339,11 +339,11 @@ fn a_slot_that_is_not_empty_is_not_given_out_again() {
     let stand_in = StandIn::root();
     let root = Root::with_calls(stand_in.client(7));
     let first = root.make_reply(&mut FreeSlots::new());
-    assert_eq!(first, Ok(SlotName::own(2)));
-    // A second list does not know that slot 2 is in use.
+    assert_eq!(first, Ok(SlotName::own(3)));
+    // A second list does not know that slot 3 is in use.
     let mut slots = FreeSlots::new();
     assert_eq!(root.make_reply(&mut slots), Err(Failure::Malformed));
-    assert_eq!(root.make_reply(&mut slots), Ok(SlotName::own(3)));
+    assert_eq!(root.make_reply(&mut slots), Ok(SlotName::own(4)));
 }
 
 #[test]
@@ -367,49 +367,93 @@ fn a_program_hears_of_ended_programs_in_order() {
     assert_eq!(root.watch(number(13)), Err(failure(Error::NotFound)));
 }
 
-/// Returns the text of each request to print.
-fn printed(stand_in: &StandIn<RootStandIn>) -> Vec<String> {
-    let server = stand_in.server();
-    let requests = server.requests().iter();
-    requests
-        .filter_map(|(_, request)| match request {
-            Either::Second(programs::Request::Print { text }) => Some(text.as_str().to_owned()),
-            _ => None,
-        })
-        .collect()
+#[test]
+fn a_program_can_stop_watching() {
+    let stand_in = StandIn::root();
+    let root = Root::with_calls(stand_in.client(7));
+    root.listen(stand_in.notification()).unwrap();
+    for program in [12, 13, 14] {
+        root.watch(number(program)).unwrap();
+    }
+    assert_eq!(stand_in.server().watched(number(7)).len(), 3);
+    root.unwatch(number(12)).unwrap();
+    stand_in.end(12);
+    stand_in.end(13);
+    stand_in.end(14);
+    // Also if it has ended already.
+    root.unwatch(number(13)).unwrap();
+    // Nobody watches this one, and nothing happens.
+    root.unwatch(number(99)).unwrap();
+    assert_eq!(root.next_gone(), Ok(Some(number(14))));
+    assert_eq!(root.next_gone(), Ok(None));
+    assert!(stand_in.server().watched(number(7)).is_empty());
 }
 
 #[test]
-fn text_is_split_at_32_characters_and_at_the_end_of_a_line() {
+fn only_init_gives_ports_and_only_once() {
     let stand_in = StandIn::root();
-    let root = Root::with_calls(stand_in.client(1));
-    root.print("one\ntwo").unwrap();
-    let long = "abcdefghijklmnopqrstuvwxyz0123456789\n";
-    root.print(long).unwrap();
-    root.print("").unwrap();
-    root.print("a\tb\0\u{e9}\u{20ac}").unwrap();
-    let expected = ["one\n", "two", &long[..32], &long[32..], "a?b???"];
-    assert_eq!(printed(&stand_in), expected);
+    let [init, other] = [1, 7].map(|n| Root::with_calls(stand_in.client(n)));
+    let limit = memory::Limit::new(80).unwrap();
+    let priority = Priority::new(5).unwrap();
+    let [first, second] = [init, other].map(|root| root.create(limit, priority, false).unwrap());
+    let ports = PortRange::new(0x3f8, 8).unwrap();
+    assert_eq!(
+        other.give_ports(second, ports),
+        Err(failure(Error::NotAllowed))
+    );
+    assert_eq!(
+        other.give_ports(first, ports),
+        Err(failure(Error::NotFound))
+    );
+    assert_eq!(init.give_ports(first, ports), Ok(()));
+    assert_eq!(
+        init.give_ports(first, ports),
+        Err(failure(Error::AlreadyExists))
+    );
+    assert_eq!(stand_in.server().ports(first), Some(ports));
+    assert_eq!(stand_in.server().ports(second), None);
 }
 
+/// The example about limits in `docs/spec/process-server.md`.
 #[test]
-fn a_printer_joins_small_pieces() {
-    use std::fmt::Write;
+fn a_family_shares_one_limit_and_ends_together() {
     let stand_in = StandIn::root();
-    let mut printer = Printer::new(Root::with_calls(stand_in.client(1)));
-    write!(printer, "{} + {} = {}", 20, 22, 42).unwrap();
-    assert_eq!(printed(&stand_in), [""; 0]);
-    drop(printer);
-    assert_eq!(printed(&stand_in), ["20 + 22 = 42"]);
-}
+    let init = Root::with_calls(stand_in.client(1));
+    let create = |root: &Root<_>, limit| {
+        let limit = memory::Limit::new(limit).unwrap();
+        root.create(limit, Priority::new(5).unwrap(), false)
+    };
+    let begin = |root: &Root<_>, program| {
+        root.begin(program, StartAddress::new(0x40_0000).unwrap(), 0)
+            .unwrap();
+        Root::with_calls(stand_in.client(program.get()))
+    };
+    let given = |root: &Root<_>| {
+        let usage = root.usage().unwrap();
+        assert_eq!(usage.used, 80 + usage.given);
+        usage.given
+    };
+    let five = create(&init, 2000).unwrap();
+    let five = begin(&init, five);
+    assert_eq!(given(&five), 0);
+    let six_number = create(&five, 1000).unwrap();
+    assert_eq!(given(&five), 1000);
+    let six = begin(&five, six_number);
+    let seven_number = create(&six, 600).unwrap();
+    let _ = begin(&six, seven_number);
+    assert_eq!((given(&six), given(&five)), (600, 1000));
+    // 6 has 320 left, and `map` cannot use what it has given away.
+    assert_eq!(create(&six, 321), Err(failure(Error::LimitReached)));
+    let refused = six.map(321, Access::Read).unwrap_err();
+    assert_eq!(refused, failure(Error::LimitReached));
 
-#[test]
-fn printing_stops_at_the_first_error() {
-    let stand_in = StandIn::root();
-    let root = Root::with_calls(stand_in.client(1));
-    stand_in.server().refuse_after(1, Error::NotAllowed);
-    let result = root.print(&"x".repeat(100));
-    assert_eq!(result, Err(failure(Error::NotAllowed)));
-    assert_eq!(printed(&stand_in).len(), 2);
-    assert_eq!(stand_in.server().printed(), "x".repeat(32));
+    init.listen(stand_in.notification()).unwrap();
+    init.watch(seven_number).unwrap();
+    five.stop(six_number).unwrap();
+    assert_eq!(init.next_gone(), Ok(Some(seven_number)));
+    assert_eq!(given(&five), 80);
+    assert_eq!(five.wait(six_number), Ok(Ending::Stopped));
+    assert_eq!(given(&five), 0);
+    // Nobody gets a result for 7.
+    assert_eq!(five.wait(seven_number), Err(failure(Error::NotFound)));
 }
