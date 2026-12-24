@@ -2,3 +2,10 @@
 //! missing here. `ktest` tests that.
 
 mod buffer;
+mod calls;
+mod client;
+mod common;
+mod either;
+mod example;
+mod random;
+mod rules;

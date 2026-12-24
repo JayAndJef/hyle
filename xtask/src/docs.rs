@@ -26,6 +26,9 @@ pub fn build() -> Result<String> {
             "kernel",
             "--exclude",
             "ktest",
+            // For tests only, but whoever writes a server needs its pages.
+            "--features",
+            "runtime/stand-in",
         ],
     );
     logged(

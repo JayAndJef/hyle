@@ -8,9 +8,18 @@ publish.workspace = true
 [features]
 # What only a program for locOS needs, and what must not exist twice on another system.
 program = []
+# The stand-in for the kernel, with which servers are tested on another system.
+stand-in = []
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+# Turns the stand-in on for the tests here. Under the name `runtime`, cargo would take
+# `--features runtime/stand-in` for a feature of this entry, and not of the package.
+itself = { package = "runtime", path = ".", features = ["stand-in"] }
 
 [lints]
 workspace = true
