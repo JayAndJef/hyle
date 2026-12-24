@@ -27,6 +27,27 @@ pub enum Firmware {
     Uefi,
 }
 
+/// How the kernel and the programs are compiled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    /// Without optimisations and with all debug checks.
+    Debug,
+    /// With optimisations, as for real use.
+    Release,
+}
+
+impl Build {
+    /// Returns the name of the folder in which cargo puts the results. The files
+    /// of our images have it in their names too, so that a boot never uses an
+    /// image of the other kind.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+}
+
 /// How long one boot may take before it counts as a hang.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
@@ -35,6 +56,9 @@ const PASSED: i32 = 33;
 
 /// QEMU's exit code when the kernel reports failure.
 const FAILED: i32 = 35;
+
+/// Both kinds of firmware, with their names.
+const FIRMWARE: [(Firmware, &str); 2] = [(Firmware::Bios, "BIOS"), (Firmware::Uefi, "UEFI")];
 
 /// An ordinary PC.
 const PC: &str = "q35";
@@ -136,18 +160,22 @@ const FORBIDDEN: [Forbidden; 13] = [
     },
 ];
 
-/// Boots the test program in several ways, and then each program that the kernel
-/// must stop.
+/// Boots the test program in several ways, also in a release build, and then each
+/// program that the kernel must stop.
 ///
 /// # Errors
 /// Fails if any boot does not end as it should.
 pub fn boot_all() -> Result<String> {
-    boot(1, Firmware::Bios)?;
-    boot(1, Firmware::Uefi)?;
+    for build in [Build::Debug, Build::Release] {
+        for (firmware, name) in FIRMWARE {
+            boot(1, firmware, build)
+                .map_err(|reason| format!("{} build, {name}: {reason}", build.name()))?;
+        }
+    }
     let _lock = lock()?;
-    let iso = build_iso(KTEST)?;
+    let iso = build_iso(KTEST, Build::Debug)?;
     // The firmware says where the hole is, and each kind has its own way.
-    for (firmware, name) in [(Firmware::Bios, "BIOS"), (Firmware::Uefi, "UEFI")] {
+    for (firmware, name) in FIRMWARE {
         boot_once(&iso, firmware, PC_WITH_HOLE, &ktest_passes())
             .map_err(|reason| format!("RAM with a hole, {name}: {reason}"))?;
     }
@@ -158,7 +186,8 @@ pub fn boot_all() -> Result<String> {
             start,
             end,
         };
-        boot_once(&build_iso(program)?, Firmware::Bios, PC, &expected)
+        let iso = build_iso(program, Build::Debug)?;
+        boot_once(&iso, Firmware::Bios, PC, &expected)
             .map_err(|reason| format!("{program}: {reason}"))
     };
     let ended = "ERROR no Thread is left to run";
@@ -169,7 +198,8 @@ pub fn boot_all() -> Result<String> {
     }
     let count = FORBIDDEN.len();
     Ok(format!(
-        "BIOS and UEFI, each also with a hole in RAM, {count} forbidden programs stopped"
+        "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
+         {count} forbidden programs stopped"
     ))
 }
 
@@ -201,12 +231,12 @@ fn lock() -> Result<File> {
 /// # Errors
 /// Fails on the first boot that does not report success, or if another VM of
 /// ours is running.
-pub fn boot(times: u32, firmware: Firmware) -> Result<String> {
+pub fn boot(times: u32, firmware: Firmware, build: Build) -> Result<String> {
     if times == 0 {
         return Err("asked for 0 boots, which would prove nothing".to_owned());
     }
     let _lock = lock()?;
-    let iso = build_iso(KTEST)?;
+    let iso = build_iso(KTEST, build)?;
     let start = Instant::now();
     for run in 1..=times {
         boot_once(&iso, firmware, PC, &ktest_passes())
@@ -301,11 +331,24 @@ fn memory_limited(program: &str) -> Command {
     }
 }
 
+/// Returns the archive for the disc image. `ktest` checks that it can read exactly
+/// these files.
+fn programs() -> Result<Vec<u8>> {
+    // 251 does not divide 4,096, so no two Pages of this file are the same.
+    let numbers: Vec<u8> = (0..251).cycle().take(10_000).collect();
+    let files: [(&str, &[u8]); 2] = [("hello", b"Hello, locOS!"), ("numbers", &numbers)];
+    let fail = |e| format!("cannot write the archive: {e:?}");
+    let mut archive = vec![0; archive::size(&files).map_err(fail)?];
+    archive::write(&files, &mut archive).map_err(fail)?;
+    Ok(archive)
+}
+
 /// Builds the kernel, the test programs, and a disc image that boots the kernel
-/// through BIOS or UEFI with `program` as the first program.
-fn build_iso(program: &str) -> Result<PathBuf> {
+/// through BIOS or UEFI with `program` as the first program. The image also has the
+/// archive.
+fn build_iso(program: &str, build: Build) -> Result<PathBuf> {
     let limine = fetch_limine()?;
-    let mut build = command(
+    let mut compile = command(
         "cargo",
         &[
             "build",
@@ -313,24 +356,33 @@ fn build_iso(program: &str) -> Result<PathBuf> {
             "kernel",
             "-p",
             "ktest",
+            // The kernel ends QEMU and prints for programs only with this.
+            "--features",
+            "kernel/testing",
             "--target",
             "x86_64-unknown-none",
         ],
     );
-    build.env(
+    if build == Build::Release {
+        compile.arg("--release");
+    }
+    compile.env(
         "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
         "-C relocation-model=static",
     );
-    logged("kernel-build", &mut build)?;
+    logged("kernel-build", &mut compile)?;
 
-    let disc = work_dir()?.join("disc");
+    let disc = work_dir()?.join(format!("disc-{}", build.name()));
     let boot = disc.join("boot/limine");
     // Leftovers from an earlier image would end up in this one.
     let _ = fs::remove_dir_all(&disc);
     fs::create_dir_all(&boot).map_err(|e| format!("cannot create {}: {e}", boot.display()))?;
-    let built = root().join("target/x86_64-unknown-none/debug");
+    let built = root().join("target/x86_64-unknown-none").join(build.name());
     copy(&built.join("kernel"), &disc.join("boot/kernel.elf"))?;
     copy(&built.join(program), &disc.join("boot/program.elf"))?;
+    let archive = disc.join("boot/programs.archive");
+    fs::write(&archive, programs()?)
+        .map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
     copy(
         &root().join("kernel/limine.conf"),
         &boot.join("limine.conf"),
@@ -343,7 +395,7 @@ fn build_iso(program: &str) -> Result<PathBuf> {
         copy(&limine.join(name), &boot.join(name))?;
     }
 
-    let iso = work_dir()?.join("locos.iso");
+    let iso = work_dir()?.join(format!("locos-{}.iso", build.name()));
     let mut image = command(
         "xorriso",
         &["-as", "mkisofs", "-b", "boot/limine/limine-bios-cd.bin"],
@@ -406,4 +458,23 @@ fn copy(from: &Path, to: &Path) -> Result {
     fs::copy(from, to)
         .map(drop)
         .map_err(|e| format!("cannot copy {}: {e}", from.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use archive::Archive;
+
+    use super::programs;
+
+    /// The test in `ktest` relies on these files.
+    #[test]
+    fn the_archive_holds_the_files_for_ktest() {
+        let bytes = programs().unwrap();
+        let files: Vec<_> = Archive::new(&bytes).unwrap().files().collect();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0], ("hello", &b"Hello, locOS!"[..]));
+        let (name, numbers) = files[1];
+        assert_eq!((name, numbers.len()), ("numbers", 10_000));
+        assert!((0..10_000).all(|i| usize::from(numbers[i]) == i % 251));
+    }
 }

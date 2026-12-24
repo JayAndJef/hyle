@@ -57,6 +57,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -349,5 +356,6 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "archive",
  "clap",
 ]
