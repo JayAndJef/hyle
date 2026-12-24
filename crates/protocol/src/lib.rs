@@ -71,6 +71,7 @@ mod badge;
 pub mod common;
 mod error;
 pub mod example;
+pub mod memory;
 mod message;
 mod name;
 
