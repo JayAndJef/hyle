@@ -10,6 +10,7 @@ mod either;
 mod example;
 mod heap;
 mod load;
+mod log;
 mod random;
 mod root;
 mod rules;

@@ -141,8 +141,8 @@ fn a_good_file_becomes_a_program() {
     let root = Root::with_calls(stand_in.client(1));
     let file = elf(ENTRY, &parts(), PAGE, 0);
     let file = Aligned::new(&file);
-    let print = Name::new("print").unwrap();
-    let services = [(print, Permission::Connect)];
+    let log = Name::new("log").unwrap();
+    let services = [(log, Permission::Connect)];
     let settings = Settings {
         services: &services,
         ..settings(200)

@@ -9,11 +9,12 @@ use crate::root::Root;
 /// systems.
 const CODE: u64 = 101;
 
-/// Prints the reason, if the program may use `print`, and ends the program with the code 101.
+/// Prints the reason, if the program may use the log server and there is one, and ends the
+/// program with the code 101.
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     static HAS_PANICKED: AtomicBool = AtomicBool::new(false);
-    // Printing the reason can panic too. Then nothing is printed.
+    // Printing the reason can panic too. Then the program ends without another attempt.
     if !HAS_PANICKED.swap(true, Ordering::Relaxed) {
         crate::println!("ERROR program {info}");
     }

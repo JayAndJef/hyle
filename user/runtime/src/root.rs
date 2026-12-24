@@ -21,7 +21,6 @@ pub use load::{Loaded, MAX_ENTRIES, Settings, StartError};
 #[cfg(feature = "stand-in")]
 pub(crate) use memory::sealed::Sealed;
 pub use memory::{Mapping, RootCalls, Usage};
-pub use programs::Printer;
 
 /// The root program, as one of its clients sees it.
 ///

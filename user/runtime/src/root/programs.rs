@@ -1,19 +1,17 @@
 //! Protocol 2: programs, services, and news about ended programs.
 
-use core::fmt;
 use core::num::NonZeroU64;
 
 use abi::SlotName;
 use protocol::memory::{Access, Address, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Answer, Ending, FillRange, MAX_FILL_PAGES, ObjectKind, Permission, Priority, Request,
-    SourceAddress, StartAddress, Text,
+    Answer, Ending, FillRange, MAX_FILL_PAGES, ObjectKind, Permission, PortRange, Priority,
+    Request, SourceAddress, StartAddress,
 };
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
 
 use super::memory::in_64_bits;
 use super::{Root, RootCalls, pieces};
-use crate::calls::SystemCalls;
 use crate::client::Connection;
 use crate::kernel;
 use crate::slots::FreeSlots;
@@ -42,10 +40,11 @@ impl<C: RootCalls> Root<C> {
     ///
     /// # Errors
     /// In this order:
-    /// - [`Error::NotAllowed`] if this program may not use `programs`, or if the limit or the
-    ///   priority is above its own.
+    /// - [`Error::NotAllowed`] if the priority is above that of this program.
     /// - [`Error::NotFound`] if `avx512` is set, and the computer does not have it.
-    /// - [`Error::LimitReached`] if there are 128 programs.
+    /// - [`Error::LimitReached`] if the root program has no room for another program, or if
+    ///   this program has less left of its own limit. The whole `limit` counts for it from now
+    ///   on, as [`usage`](Self::usage) says.
     /// - [`Error::OutOfMemory`] if there is not enough free RAM.
     ///
     /// # Examples
@@ -154,7 +153,7 @@ impl<C: RootCalls> Root<C> {
     /// In this order:
     /// - [`Error::NotFound`] if this program has not created the other one.
     /// - [`Error::NotAllowed`] if that one is not new any more, or if this program may not do
-    ///   it itself. Nobody can offer `programs` and `print`.
+    ///   it itself.
     /// - [`Error::LimitReached`] if the new program has 16 names already.
     ///
     /// # Examples
@@ -203,8 +202,9 @@ impl<C: RootCalls> Root<C> {
         })
     }
 
-    /// Ends a program. Its result stays until [`wait`](Self::wait) returns it. If it has ended
-    /// before, nothing changes.
+    /// Ends a program, with all that it has created, and so on. They can still be ending when
+    /// this returns. The result stays until [`wait`](Self::wait) returns it. If the program has
+    /// ended before, nothing changes.
     ///
     /// # Errors
     /// [`Error::NotFound`] if this program has not created the other one.
@@ -227,7 +227,8 @@ impl<C: RootCalls> Root<C> {
         })
     }
 
-    /// Waits until a program has ended, and returns how. Its number names nothing any more.
+    /// Waits until a program has ended, with all that it has created, and returns how. Its
+    /// number names nothing any more.
     ///
     /// **Waits**, so a server must not use it.
     ///
@@ -401,8 +402,7 @@ impl<C: RootCalls> Root<C> {
     /// **Waits**, so a server must not use it.
     ///
     /// # Errors
-    /// As for [`connect`](Self::connect). [`Error::NotFound`] comes only for `programs` and
-    /// `print`, which are no services.
+    /// As for [`connect`](Self::connect), but without [`Error::NotFound`].
     ///
     /// # Examples
     /// See [`connect`](Self::connect).
@@ -481,6 +481,31 @@ impl<C: RootCalls> Root<C> {
         })
     }
 
+    /// Ends a [`watch`](Self::watch). If the program has ended already,
+    /// [`next_gone`](Self::next_gone) does not return it any more. A signal for it can still
+    /// come. If this program does not watch the other one, nothing changes.
+    ///
+    /// # Errors
+    /// Only those that every function has.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use protocol::ProgramNumber;
+    /// use runtime::root::Root;
+    ///
+    /// # let program = ProgramNumber::new(2).unwrap();
+    /// let root = Root::new();
+    /// root.watch(program)?;
+    /// // Whatever had to be kept for it is not needed any more.
+    /// root.unwatch(program)?;
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn unwatch(&self, program: ProgramNumber) -> Result<(), Failure> {
+        self.done(&Request::Unwatch {
+            program: program.get(),
+        })
+    }
+
     /// Returns a watched program that has ended, or `None` if there is no other. Each one
     /// comes once, in the order in which they have ended.
     ///
@@ -496,25 +521,33 @@ impl<C: RootCalls> Root<C> {
         }
     }
 
-    /// Writes text to the serial port. [`println!`](crate::println) also formats it.
-    ///
-    /// More than 32 characters take several requests, so the text of another program can
-    /// come between them. If one fails, those before it are written. Characters that are not
-    /// allowed become `?`.
+    /// Hands I/O ports to a new program, which finds a capability for them in the slot
+    /// [`PORTS_SLOT`](protocol::programs::PORTS_SLOT). Only `init` may do this.
     ///
     /// # Errors
-    /// [`Error::NotAllowed`] if this program may not use `print`.
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
+    ///   `init`.
+    /// - [`Error::AlreadyExists`] if the new program has ports already.
     ///
     /// # Examples
     /// ```no_run
-    /// runtime::root::Root::new().print("Hello, locOS!\n")?;
+    /// # use protocol::ProgramNumber;
+    /// use protocol::log::{FIRST_PORT, PORT_COUNT};
+    /// use protocol::programs::PortRange;
+    /// use runtime::root::Root;
+    ///
+    /// # let new_program = ProgramNumber::new(2).unwrap();
+    /// let ports = PortRange::new(FIRST_PORT, PORT_COUNT).unwrap();
+    /// Root::new().give_ports(new_program, ports)?;
     /// # Ok::<(), protocol::Failure>(())
     /// ```
-    pub fn print(&self, text: &str) -> Result<(), Failure> {
-        let mut printer = Printer::new(*self);
-        printer.add(text);
-        printer.flush();
-        printer.result
+    pub fn give_ports(&self, program: ProgramNumber, ports: PortRange) -> Result<(), Failure> {
+        self.done(&Request::GivePorts {
+            program: program.get(),
+            ports,
+        })
     }
 
     /// Sends a request whose answer says nothing but success.
@@ -540,107 +573,4 @@ impl<C: RootCalls> Root<C> {
         }
         answer
     }
-}
-
-/// Text output through [`Root::print`], for use with `write!`. [`println!`](crate::println)
-/// uses it.
-///
-/// It collects up to 32 characters for one request, and sends them at the end of a line, or
-/// when the value is dropped. If the program may not print, the text is lost.
-///
-/// # Examples
-/// ```no_run
-/// use core::fmt::Write;
-/// use runtime::root::{Printer, Root};
-///
-/// let mut printer = Printer::new(Root::new());
-/// for number in 1..=3 {
-///     let _ = write!(printer, "{number} ");
-/// }
-/// let _ = writeln!(printer);
-/// ```
-#[derive(Debug)]
-pub struct Printer<C: RootCalls = SystemCalls> {
-    /// Who prints.
-    root: Root<C>,
-    /// What is collected.
-    text: [u8; Text::MAX_LENGTH],
-    /// How many characters there are.
-    length: usize,
-    /// The first error.
-    result: Result<(), Failure>,
-}
-
-impl<C: RootCalls> Printer<C> {
-    /// Has collected nothing yet.
-    #[must_use]
-    pub const fn new(root: Root<C>) -> Self {
-        Self {
-            root,
-            text: [0; Text::MAX_LENGTH],
-            length: 0,
-            result: Ok(()),
-        }
-    }
-
-    /// Adds text, and sends what is full or ends with a line.
-    fn add(&mut self, text: &str) {
-        for character in text.chars() {
-            let byte = u8::try_from(character).ok();
-            let byte = byte.filter(|byte| matches!(byte, b' '..=b'~' | b'\n'));
-            let byte = byte.unwrap_or(b'?');
-            if let Some(place) = self.text.get_mut(self.length) {
-                *place = byte;
-                self.length += 1;
-            }
-            if self.length == self.text.len() || byte == b'\n' {
-                self.flush();
-            }
-        }
-    }
-
-    /// Sends what is collected. After an error, it is lost.
-    fn flush(&mut self) {
-        let text = self.text.get(..self.length).unwrap_or_default();
-        // There is none if nothing is collected.
-        let text = str::from_utf8(text).ok().and_then(Text::new);
-        self.length = 0;
-        if let Some(text) = text
-            && self.result.is_ok()
-        {
-            self.result = self.root.done(&Request::Print { text });
-        }
-    }
-}
-
-impl<C: RootCalls> fmt::Write for Printer<C> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.add(text);
-        Ok(())
-    }
-}
-
-impl<C: RootCalls> Drop for Printer<C> {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
-/// Prints a line on the serial port, through the root program. Nothing happens if this
-/// program may not use `print`.
-///
-/// [`say!`](crate::say) asks the kernel instead, which works only in tests of the kernel.
-///
-/// # Examples
-/// ```no_run
-/// runtime::println!("20 + 22 = {}", 20 + 22);
-/// ```
-#[macro_export]
-macro_rules! println {
-    ($($text:tt)*) => {{
-        use core::fmt::Write as _;
-        let mut printer = $crate::root::Printer::new($crate::root::Root::new());
-        // `Printer` never returns an error.
-        let _ = writeln!(printer, $($text)*);
-    }};
 }
