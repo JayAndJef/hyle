@@ -40,6 +40,8 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+# A wrong number must stop the kernel, and not be used.
+overflow-checks = true
 
 # Tests keep all debug checks, but some of them make millions of calls.
 [profile.test]
