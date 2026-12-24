@@ -392,6 +392,7 @@ fn programs_can_end_in_every_order() {
         }
         // `init` gets the rest. Every program has given one result.
         while let Some(Ok(_)) = world.ask(1, wait(0)) {
+            assert!(results.len() < ROLES, "a result comes twice");
             results.push(world.result(1, &wait(0)).0);
         }
         results.sort_unstable();

@@ -361,6 +361,7 @@ impl<M: Checked> World<M> {
             program: Some(ended),
         } = self.ok(program, Request::NextGone)
         {
+            assert!(news.len() < 128, "a program is returned twice");
             news.push(ended.get());
         }
         news
