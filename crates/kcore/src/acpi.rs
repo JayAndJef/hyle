@@ -270,8 +270,8 @@ impl Controllers {
     ///   the same first line.
     /// - `TooManyControllers` if there are more than 8, and `NoController` if there
     ///   is none.
-    /// - `WrongWiring` if an entry about the numbers 0 to 15 has another number, or
-    ///   describes a kind of line that does not exist.
+    /// - `WrongWiring` if an entry about the numbers 0 to 15 describes a kind of line
+    ///   that does not exist.
     pub fn new(table: &[u8]) -> Result<Self, BootError> {
         Self::read(whole_table(table, *b"APIC")?)
     }
@@ -468,14 +468,16 @@ impl Controllers {
     }
 
     /// Adds what an entry says about one of the numbers 0 to 15. If an earlier entry
-    /// has the same number or names the same line, only that one counts.
+    /// has the same number or names the same line, only that one counts. An entry
+    /// about another number or another bus means nothing to the kernel, so it is no
+    /// reason not to start.
     fn add_override(&mut self, entry: &[u8]) -> Result<(), BootError> {
         let [bus, number] = or_cut_short(bytes_at(entry, 2))?;
         let line = or_cut_short(u32_at(entry, 4))?;
         let flags = or_cut_short(u16_at(entry, 8))?;
         // Bus 0 is the one of the original PC. There are no others.
-        if bus != 0 {
-            return Err(BootError::WrongWiring);
+        if bus != 0 || usize::from(number) >= self.overrides.len() {
+            return Ok(());
         }
         // 0 means "as usual on this bus", which is the same as 1 here.
         let active_low = match flags & 3 {
@@ -490,7 +492,7 @@ impl Controllers {
         };
         let is_named = self.is_named(line);
         let Some(place) = self.overrides.get_mut(usize::from(number)) else {
-            return Err(BootError::WrongWiring);
+            return Ok(());
         };
         if place.is_none() && !is_named {
             *place = Some(Wire {
@@ -752,14 +754,18 @@ mod tests {
         let good = controller(0x1000, 0);
         let mut other_bus = wiring(3, 3, 0);
         other_bus[2] = 1;
-        for wrong in [
-            wiring(16, 3, 0),
-            wiring(255, 3, 0),
-            wiring(3, 3, 2),
-            wiring(3, 3, 8),
-            other_bus,
-        ] {
+        for wrong in [wiring(3, 3, 2), wiring(3, 3, 8)] {
             assert_eq!(error(&[&good, &wrong]), BootError::WrongWiring);
+        }
+        // These are about something else, so number 3 keeps its own line.
+        for other in [wiring(16, 5, 0xf), wiring(255, 5, 0xf), other_bus] {
+            let mut controllers = Controllers::new(&madt(&[&good, &other])).unwrap();
+            controllers.set_lines(0, 24);
+            let line = controllers.line(Interrupt::new(3).unwrap()).unwrap();
+            assert_eq!(
+                (line.pin, line.stays_active, line.active_low),
+                (3, false, false)
+            );
         }
         // The four ways that exist, and bits that mean nothing.
         for (flags, stays_active, active_low) in [

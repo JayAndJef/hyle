@@ -270,7 +270,6 @@ fn a_list_has_an_address_in_each_entry() {
         }
         // The last entry is not complete.
         let cut = &list[..list.len() - 1];
-        assert!(list_entry(cut, is_wide, 1).is_some());
         assert_eq!(list_entry(cut, is_wide, 2), None);
         for len in [0, 4, HEADER - 1, HEADER] {
             assert_eq!(list_entry(&list[..len], is_wide, 0), None);

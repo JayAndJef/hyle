@@ -96,8 +96,8 @@ pub enum BootError {
     /// The firmware lists an interrupt controller at an impossible address, or two
     /// with the same registers or the same first line.
     WrongController,
-    /// The firmware describes a line for one of the numbers 0 to 15 that cannot
-    /// exist, or for a number above 15.
+    /// The firmware describes a kind of line for one of the numbers 0 to 15 that does
+    /// not exist.
     WrongWiring,
 }
 

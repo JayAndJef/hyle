@@ -53,9 +53,9 @@ impl From<DeviceWork> for Work {
                 size: bytes(size),
                 value: fitting(value.into(), bytes(size)),
             },
-            DeviceWork::Connect(interrupt) => Self::Connect(interrupt.number()),
-            DeviceWork::Unmask(interrupt) => Self::Unmask(interrupt.number()),
-            DeviceWork::Mask(interrupt) => Self::Mask(interrupt.number()),
+            DeviceWork::Connect(interrupt) => Self::Connect(interrupt.get()),
+            DeviceWork::Unmask(interrupt) => Self::Unmask(interrupt.get()),
+            DeviceWork::Mask(interrupt) => Self::Mask(interrupt.get()),
         }
     }
 }

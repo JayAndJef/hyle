@@ -126,8 +126,8 @@ fn a_part_outside_its_range_breaks_rule_10() {
         replacing_breaks(os, of_ports, at(50), &[10, 1, 9]);
         assert_eq!(os.copy(own(50), own(51), Rights::ALL, 0), Ok(()));
         replacing_breaks(os, at(51), of_ports, &[10]);
-        // Also directly below an Untyped, which has only objects as children.
-        replacing_breaks(os, at(ENDPOINT + 3), of_ports, &[10, 4]);
+        // Rule 11: "Interrupts and Ports are never below an Untyped".
+        replacing_breaks(os, at(ENDPOINT + 3), of_ports, &[11]);
     });
 }
 
