@@ -3,7 +3,7 @@
 //! - [`Notes`] makes new memory for what the root program has to remember.
 //! - [`write`] and [`copy`] change Pages of other programs. They map a copy of the
 //!   capability for a moment, at an address that nothing else uses.
-//! - [`Once`] gives out a large variable, which would not fit on the stack.
+//! - [`Once`] gives out a variable that would not fit on the stack, or that is one.
 //! - [`archive`] finds the archive.
 
 use core::cell::UnsafeCell;
@@ -15,8 +15,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use abi::{BootInfo, SlotName, object, rights};
 use runtime::kernel;
 
-use crate::slots::TEMPORARY;
 use crate::supply::Supply;
+use root::slots::{SECOND, TEMPORARY};
 
 /// The size of a Page.
 const PAGE: usize = 4096;
@@ -115,12 +115,53 @@ impl Notes {
         self.next = self.next.saturating_add(PAGE);
     }
 
-    /// Makes a list with `count` copies of `value`.
-    pub fn list<T: Copy>(
+    /// Returns how many Pages a list takes with so many values of this type.
+    pub fn pages<T>(count: usize) -> usize {
+        count.saturating_mul(size_of::<T>()).div_ceil(PAGE)
+    }
+
+    /// Makes a list with `count` values. `make` gets the index of each. A large value goes
+    /// over the stack, so there is also [`copies`](Self::copies).
+    pub fn list<T>(
         &mut self,
         supply: &mut Supply,
         count: usize,
-        value: T,
+        make: impl Fn(usize) -> T,
+    ) -> &'static mut [T] {
+        let write = |index, place: *mut T| {
+            // SAFETY: `fill` promises memory for one value at `place`.
+            unsafe { place.write(make(index)) }
+        };
+        // SAFETY: `write` writes a whole value.
+        unsafe { self.fill(supply, count, write) }
+    }
+
+    /// Makes a list with `count` copies of `value`, which never goes over the stack.
+    pub fn copies<T: Copy>(
+        &mut self,
+        supply: &mut Supply,
+        count: usize,
+        value: &T,
+    ) -> &'static mut [T] {
+        let write = |_, place| {
+            // SAFETY: `fill` promises memory for one value at `place`. It is new, so `value`
+            // does not lie there.
+            unsafe { ptr::copy_nonoverlapping(value, place, 1) }
+        };
+        // SAFETY: `write` writes a whole value, which can be copied.
+        unsafe { self.fill(supply, count, write) }
+    }
+
+    /// Makes a list with `count` values, which `write` writes one after the other.
+    ///
+    /// # Safety
+    /// `write` gets the index of a value and its place, which is new, aligned and large
+    /// enough. It must write a valid value there.
+    unsafe fn fill<T>(
+        &mut self,
+        supply: &mut Supply,
+        count: usize,
+        write: impl Fn(usize, *mut T),
     ) -> &'static mut [T] {
         assert!(align_of::<T>() <= PAGE, "Pages are not aligned enough");
         let start = self.next;
@@ -132,9 +173,9 @@ impl Notes {
         }
         let first: *mut T = ptr::with_exposed_provenance_mut(start);
         for index in 0..count {
-            // SAFETY: `add_page` has mapped all these bytes, at addresses that
-            // nothing has used before.
-            unsafe { first.wrapping_add(index).write(value) };
+            // `add_page` has mapped all these bytes, at addresses that nothing has used
+            // before.
+            write(index, first.wrapping_add(index));
         }
         // SAFETY: all values are written, `start` is a multiple of 4,096, and the memory
         // stays. Nobody else knows these addresses, because `next` lies behind them.
@@ -163,16 +204,14 @@ fn with_page(page: SlotName, slot: SlotName, address: usize, access: u64, use_it
     let _ = kernel::delete(slot);
 }
 
-/// The slot for the second Page of [`copy`].
-const SECOND: SlotName = SlotName::own(406);
-
 /// Copies bytes to the start of a Page. Those that do not fit are left out.
 pub fn write(page: SlotName, bytes: &[u8]) {
     let count = bytes.len().min(PAGE);
     with_page(page, TEMPORARY, TARGET, READ_WRITE, || {
         let target: *mut u8 = ptr::with_exposed_provenance_mut(TARGET);
-        // SAFETY: a Page is mapped at `TARGET`, where no reference leads to. No other Thread
-        // runs, because this one has the highest priority and does not wait.
+        // SAFETY: a Page is mapped at `TARGET`, where no reference leads to. No program runs
+        // that could use the same Page, because this Thread has the highest priority and does
+        // not wait. The cleaner has a lower one too, and uses nothing but its stack.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), target, count) };
     });
 }
