@@ -4,7 +4,7 @@ The process server starts programs, ends them, and connects them with each other
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing device memory to a program, handing over a running program to another creator, and a setting for the largest number of programs. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
+**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing device memory to a program, handing over a running program to another creator, and a file with settings: the largest number of programs, and which program gets which ports and interrupts. For now, the ports and interrupts are in the code of `init`. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
 
 ## The life of a program
 
