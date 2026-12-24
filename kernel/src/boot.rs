@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use abi::{BootInfo, DeviceBlock};
+use abi::{BootInfo, Screen, UntypedBlock};
 use kcore::acpi::Controllers;
 use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
@@ -42,6 +42,11 @@ const MESSAGES_SIZE: u64 = 1024 * 1024;
 
 /// Where the first program finds the boot information.
 const INFO: u64 = 0x7fff_8000_0000;
+
+/// The size of the boot information: two Pages.
+const INFO_SIZE: SizeBits = SizeBits::new(13).unwrap();
+
+const _: () = assert!(INFO_SIZE.bytes() == BootInfo::SPACE as u64);
 
 // These lie in the kernel's own file, and `linker.ld` defines them. Only their
 // addresses mean anything.
@@ -128,7 +133,7 @@ struct Taken {
     kernel_table: PhysAddr,
     /// How page tables look, with the entries for the kernel.
     format: TableFormat,
-    /// The page with the boot information.
+    /// The two pages with the boot information.
     info: PhysAddr,
     /// The kernel's table with the Notifications for interrupts.
     connections: PhysAddr,
@@ -224,7 +229,7 @@ pub fn prepare() -> Result<Booted, Failure> {
 
     cpu::set_caching_types();
     pic::disable();
-    let turn = apic::start().map_err(Failure::Cpu)?;
+    let time = apic::start().map_err(Failure::Cpu)?;
     // SAFETY: `map_controllers` has mapped the registers there, and `find_devices`
     // keeps them from programs.
     let io_apics =
@@ -233,12 +238,13 @@ pub fn prepare() -> Result<Booted, Failure> {
     let machine = Machine {
         tables: taken.format,
         registers: register_format(),
-        turn,
+        turn: time.turn,
         message_address: MESSAGES | processor << 12,
         first_vector: apic::FIRST_DEVICE,
     };
+    let wiring = io_apics.wiring();
     Ok(Booted {
-        core: build_core(&taken, &mut ram, blocks, machine, io_apics.wiring())?,
+        core: build_core(&taken, &mut ram, blocks, machine, wiring, time.clock_rate)?,
         io_apics,
         kernel_table: taken.kernel_table,
         turn: machine.turn,
@@ -353,8 +359,9 @@ fn load_program(
         let page = boot_ram.take_page(ram)?;
         space.map_program(ram, address, page, Access::Write)?;
     }
-    let info = boot_ram.take_page(ram)?;
-    space.map_program(ram, ProgramAddr::new(INFO)?, info, Access::Read)?;
+    // One piece, because the kernel writes both pages at once.
+    let info = boot_ram.take(ram, INFO_SIZE)?;
+    map_for_reading(space, ram, INFO, info, INFO_SIZE.bytes())?;
 
     Ok(Taken {
         root: ram.take(SizeBits::PAGE)?,
@@ -368,6 +375,26 @@ fn load_program(
         hardware,
         entry: ProgramAddr::new(program.entry())?,
     })
+}
+
+/// Maps the pages with `len` bytes of RAM from `start` on for the first program, which
+/// can only read them.
+///
+/// # Errors
+/// If there is not enough RAM for the tables, or an address is in use.
+fn map_for_reading(
+    space: AddressSpace,
+    ram: &mut FreeRam,
+    address: u64,
+    start: PhysAddr,
+    len: u64,
+) -> Result<(), Failure> {
+    for page in 0..len.div_ceil(PAGE) {
+        let address = ProgramAddr::new(address + page * PAGE)?;
+        let page = PhysAddr::new(start.raw() + page * PAGE);
+        space.map_program(ram, address, page, Access::Read)?;
+    }
+    Ok(())
 }
 
 /// Copies one segment of the program into new Pages and maps them.
@@ -441,6 +468,7 @@ fn build_core(
     blocks: &[Block],
     machine: Machine,
     wiring: &Controllers,
+    clock_rate: u64,
 ) -> Result<Core, Failure> {
     let mut core = Core::new(window(blocks)?, taken.root, machine);
     let (table, size) = taken.table;
@@ -467,17 +495,23 @@ fn build_core(
         untyped_count: 0,
         device_count: 0,
         firmware: taken.hardware.firmware.root.raw(),
-        untyped: [0; BootInfo::MAX_UNTYPED],
-        devices: [DeviceBlock::default(); BootInfo::MAX_DEVICES],
+        archive: 0,
+        archive_size: 0,
+        clock_rate,
+        clock_is_steady: u64::from(cpu::is_counter_steady()),
+        screen: Screen::default(),
+        untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],
+        devices: [UntypedBlock::default(); BootInfo::MAX_DEVICES],
     };
-    for (index, entry) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
+    for (index, block) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
         let target = slot(&core, index);
         let Ok(target) = target else { break };
         let Some((start, size)) = ram.next_untyped() else {
             break;
         };
         core.boot_untyped(target, start, size, false);
-        *entry = u64::from(size.bits());
+        block.start = start.raw();
+        block.size = u64::from(size.bits());
         info.untyped_count += 1;
     }
     let first = BootInfo::FIRST_UNTYPED + info.untyped_count as u32;
@@ -497,8 +531,8 @@ fn build_core(
         report!("locOS: device memory has {count} pieces, and the smallest above {most} are lost");
     }
     let page = (RAM_START + taken.info.raw()) as *mut BootInfo;
-    // SAFETY: this page was taken for the boot information, is mapped here, and
-    // is large enough and aligned. The program does not run yet.
+    // SAFETY: these two pages were taken in one piece for the boot information, are
+    // mapped here, and are large enough and aligned. The program does not run yet.
     unsafe { page.write(info) };
 
     check_all(&core).map_err(Failure::Rule)?;
