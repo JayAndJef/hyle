@@ -113,7 +113,7 @@ A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. S
 
 Apart from the result of the call, no register changes. After a fault, none does.
 
-The kernel empties [dying objects](objects.md#when-an-object-dies) bit by bit, so the waiting Threads can get their error later than the object dies. Until then, whoever has the Reply can still answer a caller of a dying Endpoint. If the Endpoint and the Reply both die, the caller gets the same error, whichever dies first. A Reply whose last capability is in a dying CapTable has to wait for that table.
+The kernel empties [dying objects](objects.md#when-an-object-dies) bit by bit, so the waiting Threads can get their error later than the object dies. Until then, whoever has the Reply can still answer a caller of a dying Endpoint. If the Endpoint and the Reply both die, the caller gets the same error, whichever dies first. A Reply or an Endpoint whose last capability is in a dying CapTable has to wait for that table.
 
 Deleting or revoking one capability for an Endpoint does not end the wait of a Thread that used it, as long as the Endpoint lives. **So a message with an old badge can still arrive after the capability with it is gone.** A server should never use a badge twice. For Notifications that is not possible, because each bit is a badge. There, the receiver can signal the bit itself and call `wait` to clear what is left of an old source.
 

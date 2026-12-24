@@ -1,6 +1,6 @@
 # Invariants
 
-These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules under "Rules that `check_all` cannot see". Of rule 26 it checks a part.
+These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, whether a caller is at the Endpoint through which its message came (rule 17), because nothing else records that one, and the rules under "Rules that `check_all` cannot see". Of rule 26 it checks a part.
 
 ## Memory
 
