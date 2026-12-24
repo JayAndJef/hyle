@@ -73,6 +73,15 @@ impl Cpu {
         }
     }
 
+    /// Returns how much RAM the computer gets. A real processor clears 128 MiB in about
+    /// two turns, which is too fast for the test that wants to interrupt a long call.
+    const fn ram(self) -> &'static str {
+        match self {
+            Self::Host => "2G",
+            Self::Max | Self::NoAvx | Self::NoXsave => "512M",
+        }
+    }
+
     /// Returns the end of the line in which the kernel says what programs can use.
     /// Without it, a boot could pass although it has tested other registers. The
     /// processor of this computer can be any, so [`boot_all`] uses it only if it has
@@ -343,8 +352,7 @@ pub fn boot(times: u32, firmware: Firmware, build: Build, cpu: Cpu) -> Result<St
     Ok(format!("boots passed: {times}, {average:.1}s each"))
 }
 
-/// Boots the image once with 512 MB of RAM. Only [`Cpu::Host`] uses hardware
-/// virtualisation.
+/// Boots the image once. Only [`Cpu::Host`] uses hardware virtualisation.
 fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let serial = work_dir()?.join("serial.log");
     // An old log must not be mistaken for output of this boot.
@@ -352,7 +360,8 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let mut qemu = memory_limited("qemu-system-x86_64");
     qemu.args(["-M", computer.machine])
         .args(computer.cpu.arguments())
-        .args(["-m", "512M", "-display", "none", "-no-reboot"])
+        .args(["-m", computer.cpu.ram()])
+        .args(["-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         // A device made for testing drivers.
         .args(["-device", "edu"])
@@ -409,10 +418,10 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     ))
 }
 
-/// Describes a call to `program` that the system stops if it uses over 2 GB of
+/// Describes a call to `program` that the system stops if it uses over 3 GB of
 /// memory. Without a systemd user session, as in CI, there is no limit.
 fn memory_limited(program: &str) -> Command {
-    let limits = ["--user", "--scope", "--quiet", "-p", "MemoryMax=2G"];
+    let limits = ["--user", "--scope", "--quiet", "-p", "MemoryMax=3G"];
     let available = Command::new("systemd-run")
         .args(limits)
         .arg("true")
