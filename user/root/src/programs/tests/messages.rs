@@ -3,10 +3,11 @@
 use std::vec;
 
 use protocol::Argument;
-use protocol::memory::Access;
+use protocol::memory::{
+    Access, Address, Pages, Place, Range, Request as MemoryRequest, STACK_START,
+};
 use protocol::programs::{Crash, Ending};
 
-use super::fake::Arrived;
 use super::*;
 
 fn message(label: u64, words: [u64; 4]) -> Message {
@@ -17,19 +18,13 @@ fn message(label: u64, words: [u64; 4]) -> Message {
     }
 }
 
-/// Sends any message and returns the answer.
-fn send(world: &mut World, program: u64, label: u64, words: [u64; 4]) -> Message {
-    world.handle(Badge::Request(number(program)), message(label, words), None);
-    world.last[&program].0
-}
-
 #[test]
 fn describe_names_the_protocol_and_its_version() {
     let mut world = World::new();
-    let answer = send(&mut world, 1, 0x2_0000, [0; 4]);
+    let answer = world.send(1, 0x2_0000, [0; 4]);
     assert_eq!(answer, Message::success([2, 1, 0, 0]));
     // The memory server speaks another one, at the same Endpoint.
-    let answer = send(&mut world, 1, 0x1_0000, [0; 4]);
+    let answer = world.send(1, 0x1_0000, [0; 4]);
     assert_eq!(answer, Message::success([1, 1, 0, 0]));
 }
 
@@ -43,10 +38,9 @@ fn other_labels_are_unknown_operations() {
         0x1_0001,
         0x1_000f,
         0x1_0015,
-        // There is no `buffer`.
+        // There is no `buffer`, and no operation 30.
         0x2_0001,
         0x2_000f,
-        // Nor an operation 30.
         0x2_001e,
         0x2_0021,
         0x3_0000,
@@ -55,7 +49,7 @@ fn other_labels_are_unknown_operations() {
     ];
     for label in unknown {
         // An operation that does not exist counts before a wrong word.
-        let answer = send(&mut world, 1, label, [u64::MAX; 4]);
+        let answer = world.send(1, label, [u64::MAX; 4]);
         assert_eq!(answer, Error::UnknownOperation.encode(), "{label:#x}");
     }
 }
@@ -63,15 +57,16 @@ fn other_labels_are_unknown_operations() {
 #[test]
 fn words_that_are_not_used_have_to_be_0() {
     let mut world = World::new();
-    // The number of words that each operation uses, from 16 on.
-    let used = [3, 4, 4, 3, 1, 1, 1, 1, 3, 3, 3, 0, 1, 0, 4, 3, 1];
-    for (operation, used) in (0x2_0010..).zip(used) {
+    // The number of words that each operation uses, from 16 to 29.
+    let used = [3, 4, 4, 3, 1, 1, 1, 1, 3, 3, 3, 0, 1, 0];
+    let others = [(0x2_001f, 3), (0x2_0020, 1)];
+    for (operation, used) in (0x2_0010..).zip(used).chain(others) {
         for word in used..4 {
             // All other words are wrong too, but this counts first.
             let mut words = [u64::MAX; 4];
             words[used..].fill(0);
             words[word] = 1;
-            let answer = send(&mut world, 1, operation, words);
+            let answer = world.send(1, operation, words);
             let expected = Error::InvalidArgument(Argument::Unused);
             assert_eq!(answer, expected.encode(), "{operation:#x}, word {word}");
         }
@@ -86,12 +81,12 @@ fn a_new_message_ends_a_kept_request() {
     world.kept(1, wait(child));
     world.kept(child, connect_later("echo"));
     // One is not even a request, and one goes to the memory server.
-    send(&mut world, 1, 0, [0; 4]);
-    send(&mut world, child, 0x1_0014, [0; 4]);
+    world.send(1, 0, [0; 4]);
+    world.send(child, 0x1_0014, [0; 4]);
 
     world.ok(server, offer("echo"));
     assert_eq!(world.answer_to(child, &connect_later("echo")), None);
-    assert!(world.machine.connections.is_empty());
+    assert!(world.seen().connections.is_empty());
     assert_eq!(world.ask(child, EXIT), Some(Err(Error::Gone)));
     assert_eq!(world.answer_to(1, &wait(child)), None);
     // The result is still there.
@@ -104,8 +99,8 @@ fn a_fault_does_not_end_a_kept_request() {
     let child = world.spawn(1, &[(Permission::Connect, "echo")]);
     // Another program has asked with a borrowed capability.
     world.kept(child, connect_later("echo"));
-    world.fault(child, [14, 0x5000, 0, START]);
-    assert_eq!(world.answers.resumed, [child]);
+    world.fault(child, [14, STACK_START, 4, START]);
+    assert_eq!(world.resumed(), [child]);
     let server = world.server("echo");
     let answer = world.answer_to(child, &connect_later("echo"));
     assert!(matches!(answer, Some(Ok(Answer::ConnectLater { .. }))));
@@ -125,7 +120,7 @@ fn a_program_that_ends_gets_gone_for_its_kept_request() {
         let child = world.spawn(1, &[(Permission::Connect, "echo")]);
         world.kept(child, connect_later("echo"));
         match how {
-            0 => assert_eq!(world.ok(1, Request::Stop { program: child }), Answer::Stop),
+            0 => assert_eq!(world.ok(1, stop(child)), Answer::Stop),
             1 => world.fault(child, [6, 0, 0, START]),
             _ => world.handle(Badge::Request(number(1)), EXIT.encode(), None),
         }
@@ -142,14 +137,14 @@ fn an_ended_program_gets_gone() {
     // Its result is kept, and then it is forgotten.
     for _ in 0..2 {
         for label in [0x1_0014, 0x2_0000, 0x2_0014, 0x2_0099, 7] {
-            let answer = send(&mut world, child, label, [0, 0, 0, 1]);
+            let answer = world.send(child, label, [0, 0, 0, 1]);
             assert_eq!(answer, Error::Gone.encode());
         }
         let _ = world.ask(1, wait(child));
     }
     // Nothing happens after a fault of a Thread that is gone.
-    world.fault(child, [14, 0x5000, 0, START]);
-    assert!(world.answers.resumed.is_empty() && world.last.is_empty());
+    world.fault(child, [14, STACK_START, 4, START]);
+    assert!(world.events.is_empty());
 }
 
 #[test]
@@ -176,58 +171,84 @@ fn capabilities_that_nobody_wants_are_deleted() {
                 assert_eq!(world.last, plain);
             }
             plain.clone_from(&world.last);
-            assert!(world.machine.signals.is_empty());
+            assert!(world.signals().is_empty());
         }
+    }
+}
+
+/// Asks for one Page at this address.
+fn map(address: u64, access: Access) -> MemoryRequest {
+    let (address, pages) = (Address::new(address), Pages::new(1));
+    let range = Range::new(address.unwrap(), pages.unwrap());
+    MemoryRequest::Map {
+        place: Place::At(range.unwrap()),
+        access,
     }
 }
 
 #[test]
 fn page_faults_go_to_the_memory_server() {
-    let mut world = World::new();
-    let child = world.spawn(1, &[]);
     // The bits of the code: 0 for a Page that is there, 1 for a write, 2 for a program,
     // 4 for an instruction.
     let codes = [
         (0b0_0100, Access::Read),
-        (0b0_0101, Access::Read),
         (0b0_0110, Access::ReadWrite),
-        (0b0_0111, Access::ReadWrite),
         (0b1_0100, Access::ReadExecute),
-        (0b1_0101, Access::ReadExecute),
     ];
-    for (code, access) in codes {
-        world.fault(child, [14, 0x5008, code, START]);
-        assert_eq!(world.memory.faults.pop(), Some((1, 0x5008, access)));
-        assert_eq!(world.answers.resumed, [child]);
+    let accesses = [Access::Read, Access::ReadWrite, Access::ReadExecute];
+    for allowed in accesses {
+        for (code, wanted) in codes {
+            let mut world = World::new();
+            let child = world.spawn(1, &[]);
+            world.memory(child, map(0x2_0000, allowed)).unwrap();
+            // Another Page is never there.
+            for address in [0x2_0008, 0x2_1008] {
+                world.fault(child, [14, address, code, START]);
+                let is_allowed = wanted == Access::Read || wanted == allowed;
+                if address == 0x2_0008 && is_allowed {
+                    assert_eq!(world.resumed(), [child]);
+                    assert!(world.subject.can_reach(child, address, wanted));
+                    continue;
+                }
+                assert!(world.resumed().is_empty());
+                world.ok(1, wait(child));
+                let ending = Ending::Crashed(Crash::new(14, address, START).unwrap());
+                assert_eq!(world.result(1, &wait(child)), (child, ending));
+                break;
+            }
+        }
     }
     // Other faults have no address, and nobody can repair them.
-    world.fault(child, [13, 0x5008, 0, START]);
-    assert!(world.memory.faults.is_empty() && world.answers.resumed.is_empty());
+    let mut world = World::new();
+    let child = world.spawn(1, &[]);
+    world.fault(child, [13, STACK_START, 4, START]);
+    assert!(world.resumed().is_empty());
     world.ok(1, wait(child));
-    let crash = Crash::new(13, 0, START).unwrap();
-    assert_eq!(
-        world.result(1, &wait(child)),
-        (child, Ending::Crashed(crash))
-    );
+    let ending = Ending::Crashed(Crash::new(13, 0, START).unwrap());
+    assert_eq!(world.result(1, &wait(child)), (child, ending));
 }
 
 #[test]
 fn requests_of_protocol_1_go_to_the_memory_server() {
     let mut world = World::new();
     let child = world.spawn(1, &[]);
-    let answer = send(&mut world, child, 0x1_0014, [0; 4]);
-    assert_eq!(answer, Message::success([80, 1000, 0, 0]));
-    let answer = send(&mut world, child, 0x1_0014, [0, 1, 0, 0]);
+    let answer = world.send(child, 0x1_0014, [0; 4]);
+    assert_eq!(answer, Message::success([80, 100, 0, 0]));
+    let answer = world.send(child, 0x1_0014, [0, 1, 0, 0]);
     let expected = Error::InvalidArgument(Argument::Unused);
     assert_eq!(answer, expected.encode());
-    let answer = send(&mut world, child, 0x1_0010, [0, 1, 3, 0]);
+    // One Page and three PageTables.
+    let answer = world.send(child, 0x1_0010, [0, 1, 3, 0]);
+    assert_eq!(answer, Message::success([0x2000_0000_0000, 0, 0, 0]));
+    assert_eq!(world.usage(child), (87, 0));
+    let answer = world.send(child, 0x1_0010, [0, 14, 3, 0]);
     assert_eq!(answer, Error::LimitReached.encode());
 }
 
-/// Asks whether `program` may share memory with `other`.
+/// Asks whether `program` may share its memory with `other`.
 fn may_share(world: &mut World, program: u64, other: u64) -> bool {
     let words = [0x1_0000, 1 << 32 | 1, other, 0];
-    let answer = send(world, program, 0x1_0012, words);
+    let answer = world.send(program, 0x1_0012, words);
     assert!([0, 3].contains(&answer.label));
     answer.label == 0
 }
@@ -239,6 +260,10 @@ fn memory_is_shared_only_with_clients_servers_and_children() {
     let client = world.client("echo");
     let stranger = world.spawn(1, &[(Permission::Connect, "echo")]);
     let new = world.child(1);
+    for program in [1, server, client, stranger] {
+        let request = map(0x1_0000, Access::ReadWrite);
+        world.memory(program, request).unwrap();
+    }
     let programs = [1, server, client, stranger, new, 99, 0, u64::MAX];
     let allowed = |world: &mut World, program| {
         let mut others = vec![];
@@ -255,7 +280,7 @@ fn memory_is_shared_only_with_clients_servers_and_children() {
     // Its creator is neither a client nor a server.
     assert_eq!(allowed(&mut world, stranger), []);
 
-    world.ok(1, Request::Stop { program: server });
+    world.ok(1, stop(server));
     assert_eq!(allowed(&mut world, client), []);
     assert_eq!(allowed(&mut world, 1), [client, stranger]);
 }

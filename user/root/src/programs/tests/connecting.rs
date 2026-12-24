@@ -1,5 +1,7 @@
 //! `make`, `offer`, `connect` and `connect_later`, and the example of the page.
 
+use std::format;
+
 use protocol::Argument;
 
 use super::*;
@@ -42,11 +44,11 @@ fn the_example_of_the_page() {
     };
     assert_eq!(world.given(3), Some(object));
     let notification = world.listen_with(3, 3);
-    assert_eq!(world.machine.signals, [notification]);
+    assert_eq!(world.signals(), [notification]);
     world.ok(3, Request::Watch { program: 2 });
     // 10 and 11.
     assert_eq!(world.ask(2, EXIT), Some(Err(Error::Gone)));
-    assert_eq!(world.machine.signals, [notification]);
+    assert_eq!(world.signals(), [notification]);
     assert_eq!(world.news(3), [2]);
     // 12.
     world.ok(1, wait(0));
@@ -67,9 +69,9 @@ fn objects_live_until_their_program_ends() {
         };
         assert_eq!(world.given(child), Some(given));
     }
-    assert_eq!(world.machine.objects.len(), 2);
-    world.ok(1, Request::Stop { program: child });
-    assert!(world.machine.objects.is_empty());
+    assert_eq!(world.seen().objects[&child].len(), 2);
+    world.ok(1, stop(child));
+    assert!(world.seen().objects.is_empty());
 }
 
 #[test]
@@ -92,7 +94,7 @@ fn a_program_offers_only_what_it_may() {
         1,
         &[(Permission::Offer, "yes"), (Permission::Connect, "no")],
     );
-    let own = |text| std::format!("{child}{text}");
+    let own = |text| format!("{child}{text}");
     for text in ["yes", &own("/"), &own("/shell"), &own("//")] {
         world.ok(child, offer(text));
         assert_eq!(world.given(child), Some(Given::Endpoint { of: child }));
@@ -102,11 +104,13 @@ fn a_program_offers_only_what_it_may() {
         "other",
         "1/shell",
         "/shell",
+        "programs",
+        "print",
         &own(""),
         &own("0/shell"),
         &own("shell"),
-        &std::format!("0{child}/shell"),
-        &std::format!("+{child}/shell"),
+        &format!("0{child}/shell"),
+        &format!("+{child}/shell"),
         // This is the number plus 2^64.
         "18446744073709551618/x",
     ];
@@ -114,11 +118,31 @@ fn a_program_offers_only_what_it_may() {
         let error = world.refused(child, offer(text));
         assert_eq!(error, Error::NotAllowed, "{text}");
     }
-    // No name has a special meaning.
+    // `init` may offer everything, also what an earlier version kept for itself.
     for text in ["programs", "print", "anything"] {
-        assert_eq!(world.refused(child, offer(text)), Error::NotAllowed);
         world.ok(1, offer(text));
     }
+}
+
+#[test]
+fn no_name_has_a_special_meaning() {
+    // These two had one in an earlier version.
+    for text in ["programs", "print"] {
+        let mut world = World::new();
+        let client = world.spawn(1, &[(Permission::Connect, text)]);
+        let stranger = world.spawn(1, &[]);
+        assert_eq!(world.refused(client, connect(text)), Error::NotFound);
+        assert_eq!(world.refused(client, offer(text)), Error::NotAllowed);
+        world.kept(client, connect_later(text));
+        let server = world.server(text);
+        let connection = |badge| Some(Given::Connection { server, badge });
+        assert_eq!(world.given(client), connection(client));
+        world.ok(1, connect(text));
+        assert_eq!(world.given(1), connection(1));
+        assert_eq!(world.refused(stranger, connect(text)), Error::NotAllowed);
+    }
+    let mut world = World::new();
+    world.ok(1, offer("programs"));
 }
 
 #[test]
@@ -131,7 +155,7 @@ fn a_service_belongs_to_one_server_until_that_ends() {
     assert_eq!(world.refused(second, offer("echo")), Error::AlreadyExists);
     // Whoever may not offer it does not find out that it exists.
     assert_eq!(world.refused(stranger, offer("echo")), Error::NotAllowed);
-    world.ok(1, Request::Stop { program: first });
+    world.ok(1, stop(first));
     world.ok(second, offer("echo"));
 }
 
@@ -176,7 +200,7 @@ fn connecting_again_replaces_the_older_capability() {
     // Also through another service of the same server.
     for text in ["a", "a", "b"] {
         world.ok(client, connect(text));
-        assert_eq!(world.machine.connections.len(), 1);
+        assert_eq!(world.seen().connections.len(), 1);
     }
 }
 
@@ -199,6 +223,7 @@ fn connect_has_its_errors_in_order() {
         }
     }
     assert_eq!(world.refused(client, connect("missing")), Error::NotFound);
+    assert_eq!(world.refused(1, connect("missing")), Error::NotFound);
 }
 
 #[test]
@@ -235,7 +260,7 @@ fn everybody_who_waits_for_a_service_gets_it() {
         assert_eq!(world.given(client), Some(connection));
     }
     assert_eq!(world.last.len(), 3);
-    assert!(world.answers.open.contains(&third));
+    assert!(world.open.contains(&third));
 }
 
 #[test]
@@ -244,7 +269,7 @@ fn a_waiting_client_gets_the_next_server_after_one_has_ended() {
     let client = world.spawn(1, &[(Permission::Connect, "echo")]);
     let first = world.server("echo");
     world.ok(client, connect("echo"));
-    world.ok(1, Request::Stop { program: first });
+    world.ok(1, stop(first));
     assert_eq!(world.refused(client, connect("echo")), Error::NotFound);
     world.kept(client, connect_later("echo"));
     let second = world.server("echo");

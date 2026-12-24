@@ -1,0 +1,174 @@
+//! What the tests ask the process server, and what they can see of it.
+//!
+//! A [`Subject`] is the root program without its loop: both servers, with a kernel on
+//! paper. There are two. `library.rs` holds the real one, and `tiny.rs` a small one that
+//! follows the pages word by word. The tests name programs by their numbers only, so
+//! nothing here depends on how the real one keeps its notes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::string::String;
+use std::vec::Vec;
+
+use protocol::memory::Access;
+use protocol::programs::{Ending, ObjectKind};
+use protocol::{Badge, Error, Message};
+
+/// A computer, and how much of it the kernel has given to the root program.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Computer {
+    /// How many Pages the programs can use together: a multiple of 4.
+    pub(super) pages: u64,
+    /// The limit of `init`. The root program needs a part of it for itself, so this can be
+    /// more than `pages`.
+    pub(super) given: u64,
+    /// How many programs there can be. On a real computer, this is `given / 80`, but at most
+    /// 4,096. The limits then nearly always run out first, so some tests have fewer.
+    pub(super) places: u64,
+    pub(super) avx512: bool,
+}
+
+/// A capability that comes with a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Arrived {
+    /// For a Notification with this number, with the Write right.
+    Notification(u64),
+    /// For anything that cannot be signalled.
+    Useless,
+}
+
+/// What a program gets with an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Given {
+    /// The Read side of its own Endpoint.
+    Endpoint { of: u64 },
+    /// An object of its own.
+    Object { of: u64, index: usize, kind: u64 },
+    /// The Write side of the Endpoint of a server.
+    Connection { server: u64, badge: u64 },
+}
+
+/// Something that the subject has done. Programs are named by their numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Event {
+    /// A program has got an answer.
+    Answer(u64, Message, Option<Given>),
+    /// The Thread of a program continues after a fault.
+    Resume(u64),
+    /// The Notification that is kept for a program was signalled.
+    Signal {
+        program: u64,
+        notification: u64,
+    },
+    StopThread(u64),
+    /// The capability in slot 1, with every copy.
+    TakeRoot(u64),
+    /// The capability in slot 2, with every copy.
+    TakePorts(u64),
+    /// A capability for a server, with every copy.
+    Disconnect(u64),
+    DropNotification(u64),
+    /// The Endpoint and the objects of a program.
+    DestroyObjects(u64),
+    /// The last thing in the memory of a program is gone.
+    FreeMemory(u64),
+}
+
+/// A Thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Thread {
+    pub(super) priority: u64,
+    pub(super) avx512: bool,
+    /// `rip`, `rsp` and `rdi`, after it has started.
+    pub(super) started: Option<(u64, u64, u64)>,
+}
+
+/// What the kernel has at the moment. Programs are named by their numbers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) threads: BTreeMap<u64, Thread>,
+    /// Who has the Endpoint of the root program.
+    pub(super) roots: BTreeSet<u64>,
+    pub(super) endpoints: BTreeSet<u64>,
+    /// What each program has from `make`, in this order.
+    pub(super) objects: BTreeMap<u64, Vec<ObjectKind>>,
+    /// Clients with their servers.
+    pub(super) connections: BTreeSet<(u64, u64)>,
+    /// The Notifications that are kept.
+    pub(super) kept: BTreeMap<u64, u64>,
+    /// The first port and how many there are.
+    pub(super) ports: BTreeMap<u64, (u64, u64)>,
+    /// Who has an AddressSpace.
+    pub(super) memory: BTreeSet<u64>,
+    /// How many Pages of RAM belong to nobody.
+    pub(super) free: u64,
+}
+
+impl Seen {
+    /// Whether nothing at all is left of a program.
+    pub(super) fn has_nothing_of(&self, program: u64) -> bool {
+        !self.threads.contains_key(&program)
+            && !self.roots.contains(&program)
+            && !self.endpoints.contains(&program)
+            && !self.objects.contains_key(&program)
+            && !self.kept.contains_key(&program)
+            && !self.ports.contains_key(&program)
+            && !self.memory.contains(&program)
+            && !self
+                .connections
+                .iter()
+                .any(|(a, b)| program == *a || program == *b)
+    }
+}
+
+/// The root program without its loop.
+pub(super) trait Subject: Debug {
+    /// Makes `init`, with this limit and an archive of this many bytes.
+    fn create_init(&mut self, limit: u64, archive: u64) -> Result<(), Error>;
+
+    /// Starts `init` at this address.
+    fn begin_init(&mut self, start: u64, archive: u64) -> Result<(), Error>;
+
+    /// Handles one message.
+    fn handle(&mut self, badge: Badge, message: &Message, arrived: Option<Arrived>);
+
+    /// Does the next piece of work for programs that end. Returns whether there may be more.
+    fn step(&mut self) -> bool;
+
+    /// Which priority the work has that is left. `None` is for no work, and for a subject
+    /// that does not know it, because the page says nothing about this.
+    fn work_priority(&self) -> Option<u64>;
+
+    /// How `init` has ended, if it has.
+    fn init_ending(&self) -> Option<Ending>;
+
+    /// Returns what has happened since the last call, in this order.
+    fn events(&mut self) -> Vec<Event>;
+
+    fn seen(&self) -> Seen;
+
+    /// Returns all notes, to find out whether a request has changed them.
+    fn notes(&self) -> String;
+
+    /// Checks the notes against each other and against the kernel. `is_settled` is whether no
+    /// step is left.
+    fn check(&self, is_settled: bool);
+
+    /// Notes to which program a Notification belongs.
+    fn own(&mut self, notification: u64, owner: u64);
+
+    /// Lets the owner of a Notification take it back.
+    fn take_back(&mut self, notification: u64);
+
+    /// Whether a program can use an address without a fault.
+    fn can_reach(&self, program: u64, address: u64, access: Access) -> bool;
+
+    /// Writes to the start of a Page, as a program. Returns `false` for a fault.
+    fn write(&mut self, program: u64, address: u64, value: u64) -> bool;
+
+    /// What a program finds at the start of a Page, or `None` for a fault.
+    fn read(&self, program: u64, address: u64) -> Option<u64>;
+
+    /// The next program gets this number.
+    fn set_next_number(&mut self, number: u64);
+}
