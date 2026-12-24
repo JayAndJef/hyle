@@ -106,6 +106,8 @@ A service is a name under which clients find a server. A program can offer up to
 
 A server does this for its clients, and a client that waits for signals for its server. The creator can also use `wait`.
 
+`watch` and `next_gone` work without `listen` too. The caller then gets no signal, and has to ask.
+
 ## Operations
 
 | Number | Label | Operation | Does |

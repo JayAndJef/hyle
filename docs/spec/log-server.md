@@ -41,9 +41,9 @@ Allowed are the characters from space to `~`, and the end of a line, which is 10
 Errors, in order:
 
 1. The text has any other character, the end of a line before the last character, a character after a zero, or none at all: `InvalidArgument` with 1.
-2. The program has ended, and the text would leave an unfinished line: `Gone`.
+2. The program has ended, and the text would start an unfinished line: `Gone`. If it has one already, the server adds the text, and ends the line when it hears of the end.
 
-The serial port is slow: a line of 120 characters takes about 10 ms. If the port is not ready for a long time, the rest of the line is lost, and the next line starts with the character 10. Until a line is written, no program with a lower priority than the server runs. So a program that writes all the time slows down others.
+The serial port is slow: a line of 120 characters takes about 10 ms. If the port is not ready for a long time, about 0.2 s, the rest of the line is lost. From then on, the server looks only once whether the port is ready before it starts a line. If not, the whole line is lost, so a stuck port does not stop the computer. The first line after that starts with the character 10. Until a line is written, no program with a lower priority than the server runs. So a program that writes all the time slows down others.
 
 ## Example
 
