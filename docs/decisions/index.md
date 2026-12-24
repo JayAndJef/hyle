@@ -1,0 +1,281 @@
+# Decisions
+
+Each entry says what was decided, why, and what it costs. A change to a decision is a commit of its own, and the milestone report mentions it. The [glossary](../spec/glossary.md) explains the terms.
+
+## 1. The kernel never allocates memory after boot
+
+Programs supply the RAM for every kernel object, as in seL4. The kernel cannot run out of memory, and one program cannot use up another's share. The cost is that starting a program takes several steps.
+
+## 2. The code is written with formal verification in mind
+
+Adding proofs to finished code usually means rewriting it. Two tools check proofs about Rust code here. **Kani** tries every input up to a chosen size. **Verus** proves a statement for all inputs, but needs more help and supports only part of Rust. The core therefore avoids Rust features that proof tools handle badly. No proof of the whole kernel is promised.
+
+## 3. New code follows strict lint and documentation rules
+
+`legacy/` is exempt, because it is being replaced.
+
+## 4. The USB code is deleted
+
+Nothing called it. It stays in git under the tag `legacy-monolith`.
+
+## 5. The new kernel is written beside the old one
+
+Almost nothing in the old kernel can be swapped for a new part one piece at a time, because every part assumes a shared kernel heap.
+
+## 6. The old kernel gets only build fixes
+
+Known bugs in `legacy/` stay. Effort goes into the replacement.
+
+## 7. One kernel stack, one CPU, and no interrupts inside the kernel
+
+Nothing else runs while the kernel is working, so it needs no locks and cannot deadlock on one. The cost is that long operations delay interrupts. They therefore work in short steps and let interrupts in between two steps.
+
+## 8. The kernel never follows a pointer from a program
+
+A message is a label, four 64-bit words in registers, and at most one capability. Larger data goes through pages that two programs share. This removes a whole class of bugs. If four words prove too few, each thread can get a buffer page, as in seL4.
+
+## 9. Capability tables are flat
+
+A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server keeps one capability for each 4 KiB page it hands out, so that it can take the page back. Its slots use about 1.6% of that RAM.
+
+## 10. Deleting a capability leaves its copies working
+
+A copy of a capability works on its own. The object is destroyed when its last capability is deleted. `revoke` deletes every copy made from a capability, and every copy of those. This follows seL4, so a server that dies does not take down everything it handed out. The cost is that the kernel must detect the last capability correctly.
+
+## 11. Large objects are destroyed step by step
+
+Destroying a CapTable means deleting every capability in it, which can destroy further tables. The kernel puts such an object on a list and empties it one slot at a time. This handles tables that contain each other without recursion, which could overflow the kernel stack. Whoever owns the RAM can finish the job by revoking it, and the kernel does the rest in the background. A review showed that one shared queue, which every caller had to finish, would let one program block the others.
+
+## 12. Replies go through Reply objects
+
+When a server receives a request, the kernel records the waiting caller in a Reply object that the server supplies. The server can then answer later, or answer several callers in any order.
+
+## 13. Scheduling uses 64 fixed priorities
+
+The highest priority runs first, and threads of equal priority take turns. No thread has a limit on its CPU time, and messages have no timeout at first, so a server that hangs can block its callers. Servers must have a higher priority than their clients.
+
+## 14. New crates use stable Rust
+
+The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use other compilers, so they test the same source but not the same compiled program: Miri, which finds undefined behaviour, needs a nightly one, and Kani brings its own beta. The old kernel keeps its own nightly.
+
+## 15. CPU-specific code lives only in `kernel/src/arch`
+
+`kcore` and `abi` must also compile for ARM, which keeps a port possible.
+
+## 16. seL4's manual is a reference; its kernel source is not copied
+
+seL4's kernel code is licensed under GPLv2, and locOS under GPLv3 or later. The two cannot be mixed. The licence was confirmed on 2026-12-23.
+
+## 17. Memory allocators belong in the future memory server
+
+The kernel needs only a small allocator during boot. *Follows from decision 1.*
+
+## 18. The kernel has no processes, files or shared regions
+
+Servers build those from kernel objects. A server tells its callers apart by badge: a number the kernel attaches to every message sent through a given capability. *Follows from decision 1.*
+
+## 19. The documentation is a local website
+
+`cargo xtask docs` builds it. It is not published.
+
+## 20. Agents are used mainly to check each other
+
+At most three run at once. The core is small and tightly connected, so more would get in each other's way.
+
+## 21. All documentation follows one writing guide
+
+See the [writing guide](../style.md).
+
+## 22. RAM is cleared when an Untyped is reset, not during each retype
+
+The plan was to clear each new object during retype. Clearing a 16 MiB table that way would keep interrupts off for milliseconds. A reset can work in small steps and continue later, so retype itself stays short. seL4 also clears during the reset. *Changed during M1.*
+
+## 23. Long operations take a budget of steps
+
+`kcore` does not ask whether an interrupt is waiting. It stops when its budget is used up and can be called again. A test can therefore stop an operation at every possible point. *Added in M1.*
+
+## 24. A copy is always a child of what it was copied from
+
+seL4 allows one level of copies, plus one for badges: a copy of a copy is a sibling. Here copies can be nested to any depth, so whoever hands out a copy can also take it back. *Differs from seL4; added in M1.*
+
+## 25. An Untyped cannot be copied
+
+Exactly one capability names each Untyped, so there is one `used` mark and no question of who may retype. To lend free RAM and be able to take it back, retype it into a smaller or equal Untyped and give that away. *Differs from seL4, which allows a copy while the Untyped has no children; added in M1.*
+
+## 26. Smaller differences from seL4
+
+- The size of a CapTable is given in bytes, as for an Untyped. seL4 counts slots.
+- A size given for a type with a fixed size is an error. seL4 ignores it.
+- The third right, Extra, also decides whether a Page can be executable. seL4 has no such right for Pages.
+- There is no separate right for sending only a reply capability, because replies use Reply objects.
+- There are no calls that move and change a capability at once, or swap two.
+- Deleting a CapTable does not wait until it is empty.
+
+*Added in M1.*
+
+## 27. `proptest` for the tests of the core
+
+The tests in `crates/kcore/tests` use the crate `proptest` to make random sequences of calls and to shorten one that fails. Writing that ourselves would be more code to trust. It is a dependency of the tests only, and never part of the kernel.
+
+*Added in M1.*
+
+## 28. The coding style suits Verus
+
+As a trial, Verus proved that new objects lie in free RAM, start at a multiple of their size, and never overlap, for every size and count. It took about a second and rejected a false claim. The functions needed no change beyond writing two `?` as `match`.
+
+**This does not protect the code.** The proof was about a copy of `untyped.rs`, made with Verus 0.2026.12.20, and no check runs it. Kani checks the same claims on the real functions in every full check. Moving Verus into the repository is worth it when a proof is needed that Kani cannot do, such as one about trees of any size.
+
+*Added in M1.*
+
+## 29. A slot name is one 64-bit number
+
+The upper 32 bits name a table and the lower 32 bits a slot in it. All calls then fit into five registers. The cost is a limit of 2^32 slots that can be named in one table, which would need a table of 256 GiB.
+
+*Added in M2.*
+
+## 30. The kernel returns to programs with `iretq`
+
+`sysretq` is faster, but faults in kernel mode on the program's stack if the return address is invalid. Several operating systems had security holes because of this. `iretq` can fault too if the return address is invalid, but it does so on the kernel's own stack. The kernel also checks the address before it returns. The choice can change once there are measurements.
+
+*Added in M2.*
+
+## 31. The first program's own objects come from no Untyped
+
+Its CapTable, Thread, page tables and Pages are children of the root and lie outside every Untyped. So their RAM can never be turned into something else while the program still uses it. The cost is that this RAM, a few MiB plus 1/64 of all RAM for the CapTable, can never be reused.
+
+*Added in M2.*
+
+## 32. Tables remember which capability filled each entry
+
+A PageTable takes 8 KiB instead of 4: the second half holds, for each entry, the address of the slot whose capability is mapped there. The capability in turn holds the address of the entry. So the kernel finds each from the other in one step, also when a table is deleted before the Pages in it.
+
+seL4 instead gives each address space a number and looks the mapping up again when it is needed. That saves the RAM, but the kernel must manage the numbers and check that an old one is not misused. Two links that must agree are easier to check and to prove. The cost is 4 KiB for each 2 MiB of mapped RAM, which is 0.2 %.
+
+*Added in M3.*
+
+## 33. The top of an address space is a kind of its own
+
+A PageTable has one capability and one place where it is mapped. The top table is never mapped anywhere, and several Threads share it, so it must be possible to copy its capability. With two kinds, neither needs exceptions, and a Thread cannot be given a lower table by mistake.
+
+*Added in M3.*
+
+## 34. A Thread can give away at most its own priority
+
+Otherwise any program with a Thread could keep every server from running. seL4 has a second number for each Thread, the highest priority it may give. That allows a Thread with a low priority to start one with a high one. We leave it out until something needs it: holding a capability for a Thread that already has a high priority is enough to start it.
+
+*Added in M3.*
+
+## 35. The timer needs an x2APIC
+
+This is the newer way to talk to the interrupt controller inside the processor, through registers of its own instead of memory. It avoids one mapping of device memory in the kernel. Intel processors have it since about 2008 and AMD ones since about 2019. On older ones, the kernel reports that it is missing and stops.
+
+*Added in M3.*
+
+## 36. The core gets the formats of the processor as numbers
+
+`kcore` decides what is mapped and which Thread runs, so it must write page table entries and saved registers. It contains no format of its own. The `kernel` crate hands it a structure of plain numbers at boot, such as the bits of an entry that can be written. So `kcore` stays the same for ARM, and tests can use any format.
+
+*Added in M3.*
+
+## 37. Smaller differences from seL4 in mapping
+
+- `map_page` fails if it asks for a right that the capability lacks. seL4 maps with fewer rights instead, and the program notices only when it faults.
+- To change the access of a mapping, a program unmaps and maps again. seL4 can do it in one call. A second call can come when something needs it.
+
+*Added in M3.*
+
+## 38. An Endpoint serves its senders in the order they came
+
+It ignores their priority. So nobody waits for ever because others with a higher priority keep coming. The cost is that an urgent client can wait behind others that are not. seL4 orders by priority in its newer version. We can change it when something needs it.
+
+*Added in M4.*
+
+## 39. No call cancels messages by badge
+
+After a server has revoked the capability of a client, a message that the client had already sent can still arrive. seL4 has a call that removes such senders. Badges have 64 bits, so a server can use each one only once and ignore messages with old ones. A Thread that waits in `recv` with a revoked capability is a second case, for which seL4 has no call either.
+
+*Added in M4.*
+
+## 40. Dying Endpoints use the list of dying containers
+
+Waking all Threads that wait at an Endpoint can take any number of steps, so it must be possible to interrupt it. Emptying a CapTable has the same problem, and its solution fits: the object keeps its place in the tree until it is empty, so its RAM cannot be reused too early. The objects on the list take turns, so that a large CapTable that somebody else has dropped does not hold up the waiting Threads.
+
+*Added in M4.*
+
+## 41. A fault is a `call` made by the kernel for the Thread
+
+The handler receives and answers faults like any other message. The answer says only whether to go on, because a handler that wants to change registers can stop the Thread and use `set_registers`.
+
+*Added in M4.*
+
+## 42. An answer can carry a capability without any right
+
+A server can send one with every `reply`, if the client offers a slot for it. In seL4, rights on the Endpoint control this, so that a system can keep two programs from passing capabilities at all. Here the client decides with each call. If we need such a separation, the Extra right can control it.
+
+*Added in M4.*
+
+## 43. A capability that arrives says nothing about itself
+
+In seL4, a capability for the very Endpoint that a message goes through arrives as its badge. So a server recognises a capability that it has given out before. Here the receiver only learns that something has arrived. The result register has room to say more later, without changing the calls.
+
+*Added in M4.*
+
+## 44. A `signal` without a badge sets bit 0
+
+In seL4 it only wakes the receiver. Setting a bit keeps one rule for all: something is waiting to be collected exactly if a bit is set.
+
+*Added in M4.*
+
+## 45. Limine 10 instead of 9
+
+The kernel must read the firmware's tables to find the interrupt controllers. Revision 5 of the bootloader's protocol maps them and says which memory belongs to the firmware. Limine 9 supports only revision 3. The version stays pinned to one commit.
+
+*Added in M5.*
+
+## 46. Permissions for devices are ranges
+
+One kind of capability covers any range of interrupts, and one any range of ports. seL4 has a capability that can create others, and those for a single interrupt or a range of ports. With ranges, `narrow` is the only new way to derive one, and holding all of them is nothing special.
+
+*Added in M5.*
+
+## 47. Connections of interrupts are slots of a table
+
+The kernel keeps a CapTable that no program can name, with one slot for each interrupt. So revoking the capability for the Notification ends the connection without any code of its own. The connection is a capability like others, so it also keeps the Notification alive. In seL4, too, a call ends it.
+
+*Added in M5.*
+
+## 48. The kernel knows how the old interrupts are wired
+
+It reads the firmware's table for the numbers 0 to 15, and takes PCI's rules for the others. In seL4, the program says for each interrupt how it is wired. That is more flexible, but every driver system would have to read the same table. If a device needs other settings, a later call can add them.
+
+*Added in M5.*
+
+## 49. Our own reader for the firmware's table
+
+The crate `acpi` can do much more than the one table that we need, and it would become part of what must be trusted. The reader is about as long as the one for ELF files, works without hardware and can be tested and proven in the same way.
+
+*Added in M5.*
+
+## 50. A program with all ports or all device memory is as powerful as the kernel
+
+It can make a device write to any RAM, or restart the computer. The kernel does not try to prevent single dangerous uses, because a list of them would never be complete. The first program must hand out narrow parts. An IOMMU could limit devices later.
+
+*Added in M5.*
+
+## 51. Interrupts and ports can have several holders
+
+In seL4, each interrupt and each port can be handed out only once. Here `copy` and `narrow` work as for other capabilities, so two programs can hold the same port. Whoever hands them out must take care. The kernel needs no list of what is taken.
+
+*Added in M5.*
+
+## 52. A line can interrupt twice for each `acknowledge`
+
+seL4 masks a line at the first interrupt, whatever its kind. The I/O APIC forgets changes that come while a line is masked, so a driver could wait for ever. We mask a line that reports changes only at the second interrupt. That loses nothing, and still limits how often a device can interrupt.
+
+*Added in M5.*
+
+## 53. Addresses of programs have their own type
+
+A program chooses the addresses that it gives to the kernel, so each must be checked to lie in the programs' half. A `ProgramAddr` can only be made by that check, so no function can forget it. There is no type for the kernel's own addresses. They are a few constants and what the kernel calculates from them, and nobody else can choose them.
+
+*Added after M5.*

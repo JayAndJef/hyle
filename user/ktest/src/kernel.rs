@@ -1,0 +1,421 @@
+//! The system calls, as `docs/spec/abi.md` specifies them.
+
+use core::arch::asm;
+
+use abi::{Error, SlotName, number};
+
+/// Makes a system call.
+///
+/// # Errors
+/// Whatever the kernel returns.
+fn call(number: u64, arguments: [u64; 5]) -> Result<(), Error> {
+    let [a, b, c, d, e] = arguments;
+    let result: u64;
+    // SAFETY: the kernel changes no register but these three. No call here
+    // changes memory that this program uses.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    };
+    check(result)
+}
+
+/// Turns the result of a call into an error, unless it is 0.
+///
+/// # Errors
+/// The one that the kernel returned.
+///
+/// # Panics
+/// If the kernel returned a number that is no error.
+fn check(result: u64) -> Result<(), Error> {
+    let error = Error::from_number(result);
+    assert!(
+        result == 0 || error.is_some(),
+        "the kernel returned the unknown error {result}"
+    );
+    error.map_or(Ok(()), Err)
+}
+
+/// Makes a call that need not exist.
+///
+/// # Errors
+/// Whatever the kernel returns.
+pub fn raw(number: u64) -> Result<(), Error> {
+    call(number, [0; 5])
+}
+
+/// Turns part of an Untyped into `count` objects.
+///
+/// # Errors
+/// As the specification of `retype` says.
+pub fn retype(
+    source: SlotName,
+    kind: u64,
+    size: u64,
+    count: u64,
+    target: SlotName,
+) -> Result<(), Error> {
+    let arguments = [source.raw(), kind, size, count, target.raw()];
+    call(number::RETYPE, arguments)
+}
+
+/// Makes a second capability for the same object.
+///
+/// # Errors
+/// As the specification of `copy` says.
+pub fn copy(source: SlotName, target: SlotName, rights: u64, badge: u64) -> Result<(), Error> {
+    call(number::COPY, [source.raw(), target.raw(), rights, badge, 0])
+}
+
+/// Moves a capability.
+///
+/// # Errors
+/// As the specification of `move` says.
+pub fn move_cap(source: SlotName, target: SlotName) -> Result<(), Error> {
+    call(number::MOVE, [source.raw(), target.raw(), 0, 0, 0])
+}
+
+/// Empties a slot.
+///
+/// # Errors
+/// As the specification of `delete` says.
+pub fn delete(slot: SlotName) -> Result<(), Error> {
+    call(number::DELETE, [slot.raw(), 0, 0, 0, 0])
+}
+
+/// Deletes everything made from a capability.
+///
+/// # Errors
+/// As the specification of `revoke` says.
+pub fn revoke(slot: SlotName) -> Result<(), Error> {
+    call(number::REVOKE, [slot.raw(), 0, 0, 0, 0])
+}
+
+/// Makes a Page visible in an address space.
+///
+/// # Errors
+/// As the specification of `map_page` says.
+pub fn map_page(page: SlotName, space: SlotName, address: u64, access: u64) -> Result<(), Error> {
+    call(
+        number::MAP_PAGE,
+        [page.raw(), space.raw(), address, access, 0],
+    )
+}
+
+/// Adds a PageTable to an address space.
+///
+/// # Errors
+/// As the specification of `map_table` says.
+pub fn map_table(table: SlotName, space: SlotName, address: u64) -> Result<(), Error> {
+    call(number::MAP_TABLE, [table.raw(), space.raw(), address, 0, 0])
+}
+
+/// Removes a mapping.
+///
+/// # Errors
+/// As the specification of `unmap` says.
+pub fn unmap(slot: SlotName) -> Result<(), Error> {
+    call(number::UNMAP, [slot.raw(), 0, 0, 0, 0])
+}
+
+/// Gives a Thread its CapTable (`index` 1) or its AddressSpace (`index` 2).
+///
+/// # Errors
+/// As the specification of `attach` says.
+pub fn attach(thread: SlotName, index: u64, source: SlotName) -> Result<(), Error> {
+    call(number::ATTACH, [thread.raw(), index, source.raw(), 0, 0])
+}
+
+/// Prepares a Stopped Thread to run.
+///
+/// # Errors
+/// As the specification of `set_registers` says.
+pub fn set_registers(thread: SlotName, entry: u64, stack: u64, argument: u64) -> Result<(), Error> {
+    call(
+        number::SET_REGISTERS,
+        [thread.raw(), entry, stack, argument, 0],
+    )
+}
+
+/// Changes the priority of a Thread.
+///
+/// # Errors
+/// As the specification of `set_priority` says.
+pub fn set_priority(thread: SlotName, priority: u64) -> Result<(), Error> {
+    call(number::SET_PRIORITY, [thread.raw(), priority, 0, 0, 0])
+}
+
+/// Lets a Thread run.
+///
+/// # Errors
+/// As the specification of `start` says.
+pub fn start(thread: SlotName) -> Result<(), Error> {
+    call(number::START, [thread.raw(), 0, 0, 0, 0])
+}
+
+/// Stops a Thread.
+///
+/// # Errors
+/// As the specification of `stop` says.
+pub fn stop(thread: SlotName) -> Result<(), Error> {
+    call(number::STOP, [thread.raw(), 0, 0, 0, 0])
+}
+
+/// Lets the next Thread of the same priority run.
+pub fn yield_now() {
+    // It always succeeds.
+    let _ = call(number::YIELD, [0; 5]);
+}
+
+/// A label and four words, with the slots that go with them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    /// What the message is about.
+    pub label: u64,
+    /// Its contents.
+    pub words: [u64; 4],
+    /// The slot of a capability to send along, or 0.
+    pub capability: u64,
+}
+
+impl Message {
+    /// Makes a message without a capability. Missing words are 0.
+    #[must_use]
+    pub fn new(label: u64, contents: &[u64]) -> Self {
+        let mut words = [0; 4];
+        for (word, content) in words.iter_mut().zip(contents) {
+            *word = *content;
+        }
+        Self {
+            label,
+            words,
+            capability: 0,
+        }
+    }
+}
+
+/// What a Thread has received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    /// The badge of the capability that the sender used, or 0 for an answer.
+    pub badge: u64,
+    /// What the message is about.
+    pub label: u64,
+    /// Its contents.
+    pub words: [u64; 4],
+    /// Whether a capability has arrived in the slot named for it.
+    pub has_capability: bool,
+}
+
+/// Makes a system call that uses the registers for messages. `object` is an
+/// Endpoint or a Reply, `target` the slot for a capability that arrives, and
+/// `reply` the slot of a Reply. Each of the last two can be 0.
+///
+/// # Errors
+/// Whatever the kernel returns.
+fn message_call(
+    number: u64,
+    object: SlotName,
+    message: Message,
+    target: u64,
+    reply: u64,
+) -> Result<Received, Error> {
+    let [mut a, mut b, mut c, mut d] = message.words;
+    let (mut badge, mut label) = (object.raw(), message.label);
+    let (result, arrived): (u64, u64);
+    // SAFETY: the kernel changes no register but these, and no memory that this
+    // Thread uses.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            inlateout("rdi") badge,
+            inlateout("rsi") label,
+            inlateout("rdx") a,
+            inlateout("r10") b,
+            inlateout("r8") c,
+            inlateout("r9") d,
+            inlateout("r12") message.capability => _,
+            in("r13") target,
+            in("r14") reply,
+            lateout("r15") arrived,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    };
+    check(result)?;
+    Ok(Received {
+        badge,
+        label,
+        words: [a, b, c, d],
+        has_capability: arrived & abi::arrived::CAPABILITY != 0,
+    })
+}
+
+/// Sends a message and waits until somebody has received it.
+///
+/// # Errors
+/// As the specification of `send` says.
+pub fn send(endpoint: SlotName, message: Message) -> Result<(), Error> {
+    message_call(number::SEND, endpoint, message, 0, 0).map(drop)
+}
+
+/// Sends a message and waits for the answer. A capability that comes with it goes
+/// into the slot `target`, unless that is 0.
+///
+/// # Errors
+/// As the specification of `call` says.
+pub fn call_endpoint(endpoint: SlotName, message: Message, target: u64) -> Result<Received, Error> {
+    message_call(number::CALL, endpoint, message, target, 0)
+}
+
+/// Waits for a message. `reply` is the slot of a Reply, or 0, and `target` as for
+/// [`call_endpoint`].
+///
+/// # Errors
+/// As the specification of `recv` says.
+pub fn recv(endpoint: SlotName, reply: u64, target: u64) -> Result<Received, Error> {
+    message_call(number::RECV, endpoint, Message::default(), target, reply)
+}
+
+/// Answers the caller that is connected to a Reply.
+///
+/// # Errors
+/// As the specification of `reply` says.
+pub fn reply(reply: SlotName, message: Message) -> Result<(), Error> {
+    message_call(number::REPLY, reply, message, 0, 0).map(drop)
+}
+
+/// Answers a message and waits for the next one.
+///
+/// # Errors
+/// As the specification of `reply_recv` says.
+pub fn reply_recv(
+    endpoint: SlotName,
+    reply: SlotName,
+    message: Message,
+    target: u64,
+) -> Result<Received, Error> {
+    message_call(number::REPLY_RECV, endpoint, message, target, reply.raw())
+}
+
+/// Sets the bits of the capability's badge in a Notification.
+///
+/// # Errors
+/// As the specification of `signal` says.
+pub fn signal(notification: SlotName) -> Result<(), Error> {
+    call(number::SIGNAL, [notification.raw(), 0, 0, 0, 0])
+}
+
+/// Waits until bits are set in a Notification, and returns them.
+///
+/// # Errors
+/// As the specification of `wait` says.
+pub fn wait(notification: SlotName) -> Result<u64, Error> {
+    let object = notification;
+    message_call(number::WAIT, object, Message::default(), 0, 0).map(|received| received.badge)
+}
+
+/// Puts a capability for a part of a range of interrupts or ports into a slot.
+///
+/// # Errors
+/// As the specification of `narrow` says.
+pub fn narrow(source: SlotName, target: SlotName, first: u64, count: u64) -> Result<(), Error> {
+    call(
+        number::NARROW,
+        [source.raw(), target.raw(), first, count, 0],
+    )
+}
+
+/// Connects an interrupt with a Notification. 0 ends the connection.
+///
+/// # Errors
+/// As the specification of `bind` says.
+pub fn bind(interrupts: SlotName, number: u64, notification: u64) -> Result<(), Error> {
+    call(number::BIND, [interrupts.raw(), number, notification, 0, 0])
+}
+
+/// Says that the device behind an interrupt has been served.
+///
+/// # Errors
+/// As the specification of `acknowledge` says.
+pub fn acknowledge(interrupts: SlotName, number: u64) -> Result<(), Error> {
+    call(number::ACKNOWLEDGE, [interrupts.raw(), number, 0, 0, 0])
+}
+
+/// Returns the address and the value that a device must write to send an interrupt.
+///
+/// # Errors
+/// As the specification of `message_of` says.
+pub fn message_of(interrupts: SlotName, number: u64) -> Result<(u64, u64), Error> {
+    returning_call(number::MESSAGE_OF, [interrupts.raw(), number, 0, 0])
+}
+
+/// Reads 1, 2 or 4 bytes from a port.
+///
+/// # Errors
+/// As the specification of `port_in` says.
+pub fn port_in(ports: SlotName, port: u64, size: u64) -> Result<u64, Error> {
+    returning_call(number::PORT_IN, [ports.raw(), port, size, 0]).map(|(value, _)| value)
+}
+
+/// Writes 1, 2 or 4 bytes to a port.
+///
+/// # Errors
+/// As the specification of `port_out` says.
+pub fn port_out(ports: SlotName, port: u64, size: u64, value: u64) -> Result<(), Error> {
+    call(number::PORT_OUT, [ports.raw(), port, size, value, 0])
+}
+
+/// Makes a system call that returns up to two numbers, in `rdi` and `rsi`.
+///
+/// # Errors
+/// Whatever the kernel returns.
+fn returning_call(number: u64, arguments: [u64; 4]) -> Result<(u64, u64), Error> {
+    let [mut a, mut b, c, d] = arguments;
+    let result: u64;
+    // SAFETY: the kernel changes no register but these, and no memory that this
+    // Thread uses.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            inlateout("rdi") a,
+            inlateout("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    };
+    check(result)?;
+    Ok((a, b))
+}
+
+/// Prints one byte.
+///
+/// # Errors
+/// `InvalidCall` in a release build of the kernel.
+pub fn debug_write(byte: u8) -> Result<(), Error> {
+    call(number::DEBUG_WRITE, [u64::from(byte), 0, 0, 0, 0])
+}
+
+/// Ends QEMU and reports whether the test passed.
+pub fn debug_exit(passed: bool) -> ! {
+    let _ = call(number::DEBUG_EXIT, [u64::from(!passed), 0, 0, 0, 0]);
+    // The kernel has no such call. An invalid instruction stops the program.
+    // SAFETY: `ud2` causes a fault and does nothing else.
+    unsafe { asm!("ud2", options(noreturn, nomem, nostack)) }
+}

@@ -1,0 +1,283 @@
+//! The steps of random sequences that are about devices: the calls 22 to 27,
+//! interrupts at any moment, and connections that end.
+//!
+//! What the kernel remembers of a line does not show in any slot. The comparison sees
+//! it in what the next interrupt and the next `acknowledge` do, so
+//! [`Run::probe_lines`] tries both at the end of every sequence.
+
+use super::talking::Dice;
+use super::{Op, Run};
+use crate::common::device::Work;
+use crate::common::model::{Capability, Kind};
+use crate::common::wires::{INTERRUPTS, Wire, wire};
+use crate::common::{ACKNOWLEDGE, BIND, Call, Demand, MESSAGE_OF, NARROW, Request, WAIT};
+
+/// Few numbers, so that the steps meet each other: three lines that report changes,
+/// three that stay active, two messages, and two numbers without a line.
+const NUMBERS: [u64; 10] = [0, 1, 4, 5, 9, 20, 130, 175, 2, 100];
+
+/// Ports of a real computer, and both ends.
+const REAL_PORTS: [u64; 7] = [0, 0x40, 0x43, 0x64, 0x3f8, 0xcfc, 0xffff];
+
+impl Run {
+    /// Returns the Thread that runs, if necessary after making one.
+    pub(super) fn somebody(&mut self, op: &Op) -> Option<u64> {
+        if self.os.model().current().is_none() && self.os.schedule().is_none() {
+            self.actors(op, 1);
+            self.os.schedule();
+        }
+        self.os.model().current()
+    }
+
+    /// Picks a range of this kind, as its name and its numbers. If there is none, the
+    /// call fails.
+    fn range_of(&self, caller: u64, kind: Kind, dice: &mut Dice) -> (u64, (u64, u64)) {
+        let name = self.name_of(caller, dice, |cap| cap.kind == kind);
+        let model = self.os.model();
+        let slot = name.and_then(|name| model.named(caller, name).ok());
+        let range = slot.and_then(|slot| model.cap(slot)?.range);
+        (name.unwrap_or(1), range.unwrap_or((0, 1)))
+    }
+
+    /// Picks a number in a range, preferring those in `from`.
+    fn number_in((first, count): (u64, u64), from: &[u64], dice: &mut Dice) -> u64 {
+        let inside = |number: &u64| (first..first + count).contains(number);
+        let known: Vec<u64> = from.iter().copied().filter(inside).collect();
+        let known = dice.one_of(&known).filter(|_| dice.roll(8) > 0);
+        known.unwrap_or_else(|| first + dice.roll(count))
+    }
+
+    /// One call of M5 by the current Thread, with arguments that make sense, unless
+    /// the operation is spoiled.
+    pub(super) fn demand_alone(&mut self, call: u64, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let Some(caller) = self.somebody(op) else {
+            return;
+        };
+        if call == BIND {
+            self.need(op, Kind::Notification, |_, cap| {
+                cap.rights.is_some_and(|rights| rights.write)
+            });
+        }
+        let is_wrong = op.spoiled || dice.roll(8) == 0;
+        let mut arguments = match call {
+            NARROW => self.narrow_arguments(caller, dice),
+            BIND => self.bind_arguments(caller, dice),
+            ACKNOWLEDGE | MESSAGE_OF => {
+                let (name, range) = self.range_of(caller, Kind::Interrupts, dice);
+                let model = self.os.model();
+                let mut liked = NUMBERS[..8].to_vec();
+                if call == ACKNOWLEDGE {
+                    let connected = |number: &u64| model.connection(*number).is_some();
+                    let connected: Vec<u64> = liked.iter().copied().filter(connected).collect();
+                    if !connected.is_empty() && dice.roll(6) > 0 {
+                        liked = connected;
+                    }
+                } else {
+                    liked.retain(|number| wire(*number) == Wire::Message);
+                }
+                [name, Self::number_in(range, &liked, dice), 0, 0]
+            }
+            _ => {
+                let (name, range) = self.range_of(caller, Kind::Ports, dice);
+                let port = Self::number_in(range, &REAL_PORTS, dice);
+                // The largest access that fits, or a smaller one.
+                let left = range.0 + range.1 - port;
+                let sizes: Vec<u64> = [1, 2, 4].into_iter().filter(|s| *s <= left).collect();
+                [name, port, dice.one_of(&sizes).unwrap(), dice.roll(1 << 40)]
+            }
+        };
+        if is_wrong {
+            self.spoil_arguments(caller, call, &mut arguments, dice);
+        }
+        self.demand(call, arguments, dice);
+    }
+
+    /// Makes a call, and carries out what it leaves to the kernel.
+    fn demand(&mut self, number: u64, arguments: [u64; 4], dice: &mut Dice) {
+        let (_, work) = self.os.demand(&Demand { number, arguments });
+        if let Some(Work::In { size, .. }) = work {
+            let value = dice.roll(1 << (8 * size).min(40));
+            self.os.set_port_value(u32::try_from(value).unwrap());
+        }
+    }
+
+    fn narrow_arguments(&self, caller: u64, dice: &mut Dice) -> [u64; 4] {
+        let kind = dice.one_of(&[Kind::Interrupts, Kind::Interrupts, Kind::Ports]);
+        let (name, range) = self.range_of(caller, kind.unwrap(), dice);
+        let end = range.0 + range.1;
+        let first = match dice.roll(3) {
+            0 => range.0,
+            1 => range.0 + dice.roll(range.1.min(6)),
+            _ => Self::number_in(range, &NUMBERS, dice),
+        };
+        // Half of them take everything to the end, so that there is something left to
+        // narrow.
+        let count = match dice.roll(4) {
+            0 | 1 => end - first,
+            2 => 1,
+            _ => 1 + dice.roll(end - first),
+        };
+        let target = self.empty_name(caller, dice).unwrap_or(1);
+        [name, target, first, count]
+    }
+
+    fn bind_arguments(&mut self, caller: u64, dice: &mut Dice) -> [u64; 4] {
+        let (name, range) = self.range_of(caller, Kind::Interrupts, dice);
+        let number = Self::number_in(range, &NUMBERS[..8], dice);
+        if dice.roll(6) == 0 {
+            return [name, number, 0, 0];
+        }
+        let bell = self.name_of(caller, dice, |cap| {
+            cap.kind == Kind::Notification && cap.rights.is_some_and(|rights| rights.write)
+        });
+        let bell = bell.unwrap_or(1);
+        let is_plain = |cap: Capability| cap.kind == Kind::Notification && cap.badge == 0;
+        let slot = self.os.model().named(caller, bell).ok();
+        let cap = slot.and_then(|slot| self.os.model().cap(slot));
+        let bell = if cap.is_some_and(is_plain) {
+            self.with_badge(caller, bell, dice)
+        } else {
+            bell
+        };
+        [name, number, bell, 0]
+    }
+
+    /// Makes one argument wrong, or one that is right somewhere else.
+    fn spoil_arguments(&mut self, caller: u64, call: u64, all: &mut [u64; 4], dice: &mut Dice) {
+        if dice.roll(3) == 0 {
+            all[0] = self.wrong_name(caller, dice);
+            return;
+        }
+        let far = dice.one_of(&[176, 65_536, u64::MAX, u64::MAX - 1, 1 << 32]);
+        let far = far.unwrap();
+        match call {
+            NARROW => match dice.roll(5) {
+                0 => all[3] = 0,
+                1 => all[1] = self.wrong_name(caller, dice),
+                2 => all[1] = self.name_of(caller, dice, |_| true).unwrap_or(1),
+                // Sums that do not fit into 64 bits.
+                3 => (all[2], all[3]) = (far, 1 + dice.roll(3)),
+                _ => all[3] = far,
+            },
+            BIND => match dice.roll(5) {
+                0 => all[1] = far,
+                1 => all[1] = dice.one_of(&NUMBERS[8..]).unwrap(),
+                2 => all[2] = self.wrong_name(caller, dice),
+                3 if all[2] != 0 => all[2] = self.weak_copy(caller, all[2], dice),
+                _ => {
+                    let others = |cap: Capability| cap.kind != Kind::Notification;
+                    all[2] = self.name_of(caller, dice, others).unwrap_or(1);
+                }
+            },
+            ACKNOWLEDGE | MESSAGE_OF => {
+                let near = dice.one_of(&NUMBERS).unwrap();
+                all[1] = if dice.roll(2) == 0 { far } else { near };
+            }
+            _ if dice.roll(2) == 0 => all[2] = dice.one_of(&[0, 3, 5, 8, u64::MAX]).unwrap(),
+            _ => (all[1], all[2]) = (far - 1, 4),
+        }
+    }
+
+    /// An interrupt comes, mostly one that is connected.
+    pub(super) fn cause_interrupt(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let model = self.os.model();
+        let mut choices: Vec<u64> = NUMBERS.into_iter().filter(|n| model.can_come(*n)).collect();
+        let connected = |number: &u64| model.connection(*number).is_some();
+        let better: Vec<u64> = choices.iter().copied().filter(connected).collect();
+        if !better.is_empty() && dice.roll(5) > 0 {
+            choices = better;
+        }
+        if let Some(number) = dice.one_of(&choices) {
+            for _ in 0..=dice.roll(2) {
+                if self.os.model().can_come(number) {
+                    self.os.interrupt(number);
+                }
+            }
+        }
+    }
+
+    /// A driver connects an interrupt, hears of it, and acknowledges it.
+    pub(super) fn drive(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let Some(caller) = self.somebody(op) else {
+            return;
+        };
+        self.need(op, Kind::Notification, |_, cap| {
+            cap.rights.is_some_and(|rights| rights.write)
+        });
+        let [name, number, bell, _] = self.bind_arguments(caller, dice);
+        self.demand(BIND, [name, number, bell, 0], dice);
+        for _ in 0..=dice.roll(3) {
+            if self.os.model().can_come(number) {
+                self.os.interrupt(number);
+            }
+        }
+        if bell != 0 && dice.roll(2) == 0 {
+            let _ = self.os.ask(&Request::new(WAIT, bell));
+        }
+        if self.os.model().can_come(number) && dice.roll(2) == 0 {
+            self.os.interrupt(number);
+        }
+        // Whoever runs now may have another table, and then the call fails.
+        if self.somebody(op).is_some() {
+            for _ in 0..dice.roll(3) {
+                self.demand(ACKNOWLEDGE, [name, number, 0, 0], dice);
+            }
+        }
+    }
+
+    /// Takes away a capability that a connection was made from, by `revoke` or by
+    /// `delete`. Then the interrupt comes once more.
+    pub(super) fn end_connection(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let model = self.os.model();
+        let connected: Vec<u64> = (0..INTERRUPTS)
+            .filter(|number| model.connection(*number).is_some())
+            .collect();
+        let Some(number) = dice.one_of(&connected) else {
+            return;
+        };
+        let above = model.parent(model.connection_slot(number).unwrap());
+        if let Some(slot) = above.and_then(|slot| self.place_of_slot(slot)) {
+            if dice.roll(3) > 0 {
+                let _ = self.os.finish(&Call::Revoke { slot }, op.steps);
+            } else {
+                let _ = self.os.delete(slot);
+            }
+        }
+        if self.os.model().can_come(number) {
+            self.os.interrupt(number);
+        }
+    }
+
+    /// Finds out in which state every line is, because the picture does not show it:
+    /// acknowledges each interrupt and lets it come again.
+    pub(super) fn probe_lines(&mut self) {
+        let Some(caller) = self.os.schedule() else {
+            return;
+        };
+        let model = self.os.model();
+        let is_whole = |cap: Capability| cap.range == Some((0, INTERRUPTS));
+        let Some((name, _)) = self
+            .names(caller)
+            .into_iter()
+            .find(|(_, slot)| model.cap(*slot).is_some_and(is_whole))
+        else {
+            return;
+        };
+        let dice = &mut Dice(0);
+        for number in NUMBERS {
+            if wire(number) == Wire::Changes {
+                self.os.interrupt(number);
+            }
+            for _ in 0..2 {
+                self.demand(ACKNOWLEDGE, [name, number, 0, 0], dice);
+            }
+            if self.os.model().can_come(number) {
+                self.os.interrupt(number);
+            }
+        }
+    }
+}

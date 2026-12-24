@@ -1,0 +1,361 @@
+//! What the kernel and userspace programs agree on: the numbers of calls and
+//! errors, slot names, and the boot information.
+//!
+//! `docs/spec/abi.md` specifies all of it.
+//!
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// The numbers of the calls, as a program puts them into `rax`.
+pub mod number {
+    /// Turns part of an Untyped into new objects.
+    pub const RETYPE: u64 = 1;
+    /// Makes a second capability for the same object.
+    pub const COPY: u64 = 2;
+    /// Moves a capability to another slot.
+    pub const MOVE: u64 = 3;
+    /// Empties a slot.
+    pub const DELETE: u64 = 4;
+    /// Deletes everything made from a capability.
+    pub const REVOKE: u64 = 5;
+    /// Makes a Page visible in an address space.
+    pub const MAP_PAGE: u64 = 6;
+    /// Adds a PageTable to an address space.
+    pub const MAP_TABLE: u64 = 7;
+    /// Removes the mapping of a Page or PageTable.
+    pub const UNMAP: u64 = 8;
+    /// Gives a Thread its CapTable, its AddressSpace or the Endpoint for its faults.
+    pub const ATTACH: u64 = 9;
+    /// Prepares a Stopped Thread to run from an address.
+    pub const SET_REGISTERS: u64 = 10;
+    /// Changes the priority of a Thread.
+    pub const SET_PRIORITY: u64 = 11;
+    /// Makes a Stopped Thread Ready.
+    pub const START: u64 = 12;
+    /// Makes a Thread Stopped.
+    pub const STOP: u64 = 13;
+    /// Lets the next Thread of the same priority run.
+    pub const YIELD: u64 = 14;
+    /// Sends a message and waits until somebody has received it.
+    pub const SEND: u64 = 15;
+    /// Sends a message and waits for the answer.
+    pub const CALL: u64 = 16;
+    /// Waits for a message.
+    pub const RECV: u64 = 17;
+    /// Answers a message.
+    pub const REPLY: u64 = 18;
+    /// Answers a message and waits for the next one.
+    pub const REPLY_RECV: u64 = 19;
+    /// Sets bits in a Notification.
+    pub const SIGNAL: u64 = 20;
+    /// Waits until bits are set in a Notification.
+    pub const WAIT: u64 = 21;
+    /// Makes a capability for a part of a range of interrupts or ports.
+    pub const NARROW: u64 = 22;
+    /// Connects an interrupt with a Notification.
+    pub const BIND: u64 = 23;
+    /// Says that a driver has served the device behind an interrupt.
+    pub const ACKNOWLEDGE: u64 = 24;
+    /// Returns what a device must write to send an interrupt as a message.
+    pub const MESSAGE_OF: u64 = 25;
+    /// Reads from an I/O port.
+    pub const PORT_IN: u64 = 26;
+    /// Writes to an I/O port.
+    pub const PORT_OUT: u64 = 27;
+    /// Sends one byte to the serial port. Only in debug builds of the kernel.
+    pub const DEBUG_WRITE: u64 = 0xd000;
+    /// Ends QEMU and reports a result. Only in debug builds of the kernel.
+    pub const DEBUG_EXIT: u64 = 0xd001;
+}
+
+/// The numbers of object types, as the `type` argument of `retype`.
+pub mod object {
+    /// Free RAM.
+    pub const UNTYPED: u64 = 0;
+    /// An array of slots.
+    pub const CAP_TABLE: u64 = 1;
+    /// Something that runs code.
+    pub const THREAD: u64 = 2;
+    /// A meeting point for messages.
+    pub const ENDPOINT: u64 = 3;
+    /// A record of signals.
+    pub const NOTIFICATION: u64 = 4;
+    /// A record of who waits for an answer.
+    pub const REPLY: u64 = 5;
+    /// Part of the map from addresses to Pages.
+    pub const PAGE_TABLE: u64 = 6;
+    /// 4 KiB of RAM for a program to use.
+    pub const PAGE: u64 = 7;
+    /// The top of the map from addresses to Pages.
+    pub const ADDRESS_SPACE: u64 = 8;
+}
+
+/// The bits of the `rights` argument of `copy` and of the `access` argument of
+/// `map_page`.
+pub mod rights {
+    /// Receive, wait or read.
+    pub const READ: u64 = 1;
+    /// Send, signal or write.
+    pub const WRITE: u64 = 2;
+    /// Send capabilities, or execute.
+    pub const EXTRA: u64 = 4;
+}
+
+/// The label of a message that the kernel sends about a fault.
+pub const FAULT: u64 = 0xfa17;
+
+/// The bits of the register that says what has arrived with a message. The others
+/// are 0 and may get a meaning later.
+pub mod arrived {
+    /// A capability is in the slot that the receiver has named.
+    pub const CAPABILITY: u64 = 1;
+}
+
+/// A slot as a program names it: `table:index`.
+///
+/// # Examples
+/// ```
+/// use abi::SlotName;
+///
+/// let name = SlotName::new(8, 5);
+/// assert_eq!(name.raw(), 0x0000_0008_0000_0005);
+/// assert_eq!(SlotName::own(5).raw(), 5);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotName(u64);
+
+impl SlotName {
+    /// Names slot `index` of the table in slot `table` of the caller's own table.
+    #[must_use]
+    pub const fn new(table: u32, index: u32) -> Self {
+        // Both fit, because each half has 32 bits.
+        Self(((table as u64) << 32) | index as u64)
+    }
+
+    /// Names slot `index` of the caller's own table.
+    #[must_use]
+    pub const fn own(index: u32) -> Self {
+        Self::new(0, index)
+    }
+
+    /// Reads a name from a register.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the number to put into a register.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the slot that holds the table, or 0 for the caller's own table.
+    #[must_use]
+    pub const fn table(self) -> u64 {
+        self.0 >> 32
+    }
+
+    /// Returns the slot in that table.
+    #[must_use]
+    pub const fn index(self) -> u64 {
+        self.0 & 0xffff_ffff
+    }
+}
+
+/// An Untyped of device memory in the boot information.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeviceBlock {
+    /// Its physical address.
+    pub start: u64,
+    /// Its size as a power of two.
+    pub size: u64,
+}
+
+/// What the kernel tells the first program about its capabilities. It fills one
+/// Page, whose address is in `rdi` when the program starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct BootInfo {
+    /// Always [`BootInfo::MAGIC`].
+    pub magic: u64,
+    /// The last valid index of the program's CapTable.
+    pub slots: u64,
+    /// How many Untypeds of RAM there are.
+    pub untyped_count: u64,
+    /// How many Untypeds of device memory there are.
+    pub device_count: u64,
+    /// The physical address of the firmware's root table (RSDP), or 0.
+    pub firmware: u64,
+    /// The size of each Untyped of RAM as a power of two. The first is in slot
+    /// [`BootInfo::FIRST_UNTYPED`], and the others follow.
+    pub untyped: [u64; Self::MAX_UNTYPED],
+    /// Each Untyped of device memory. They are in the slots after those of RAM.
+    pub devices: [DeviceBlock; Self::MAX_DEVICES],
+}
+
+impl BootInfo {
+    /// "locOS" and the version of this layout.
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0002;
+    /// The slot with the capability for the program's own CapTable.
+    pub const TABLE: u32 = 1;
+    /// The slot with the capability for the program's Thread.
+    pub const THREAD: u32 = 2;
+    /// The slot with the capability for its AddressSpace.
+    pub const ADDRESS_SPACE: u32 = 3;
+    /// The slot with the capability for all interrupts.
+    pub const INTERRUPTS: u32 = 4;
+    /// The slot with the capability for all I/O ports.
+    pub const PORTS: u32 = 5;
+    /// The slot with the largest Untyped of RAM.
+    pub const FIRST_UNTYPED: u32 = 6;
+    /// The most Untypeds of RAM that fit into the list.
+    pub const MAX_UNTYPED: usize = 200;
+    /// The most Untypeds of device memory that fit into the list.
+    pub const MAX_DEVICES: usize = 150;
+}
+
+/// Why the kernel refused a system call.
+///
+/// A call that returns one of these has changed nothing a program can observe.
+/// The exceptions are:
+/// - `revoke` can stop with part of its work done.
+/// - `retype` can empty dying objects before it fails.
+/// - `call` with [`Error::NoReply`] has delivered its message.
+/// - `reply_recv` with [`Error::Cancelled`] has sent its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Error {
+    /// There is no call with this number.
+    InvalidCall = 1,
+    /// A slot index is 0 or past the end of its table.
+    InvalidSlot,
+    /// A slot that must hold a capability is empty.
+    EmptySlot,
+    /// A slot that must be empty holds a capability.
+    SlotInUse,
+    /// The capability is for a different kind of object than the call needs.
+    WrongKind,
+    /// There is no object type with this number.
+    InvalidType,
+    /// The size is not allowed for this object type.
+    InvalidSize,
+    /// The number of objects is 0 or more than 256.
+    InvalidCount,
+    /// The new objects do not fit in the Untyped.
+    NotEnoughRam,
+    /// Device memory cannot be used in this way.
+    DeviceMemory,
+    /// This kind of capability cannot be copied.
+    CannotCopy,
+    /// A badge was given for a capability that already has one, or that cannot
+    /// have one.
+    InvalidBadge,
+    /// Programs cannot use this address, or it is not a multiple of 4,096.
+    InvalidAddress,
+    /// The access lacks Read, has an unknown bit, or asks for a right that the
+    /// capability lacks.
+    InvalidAccess,
+    /// The capability is mapped already.
+    AlreadyMapped,
+    /// Something is mapped at this address already.
+    AddressInUse,
+    /// A PageTable is missing on the way to this address.
+    NoPageTable,
+    /// Something is still mapped in the PageTable.
+    TableNotEmpty,
+    /// The priority is above 63 or above the caller's own.
+    InvalidPriority,
+    /// The Thread must be Stopped for this.
+    NotStopped,
+    /// The Thread has no CapTable or no AddressSpace.
+    NotConfigured,
+    /// The capability lacks the right that the call needs.
+    MissingRight,
+    /// The Reply is connected to a caller, or another Thread waits to receive
+    /// with it.
+    ReplyInUse,
+    /// No Thread waits for the answer of this Reply.
+    NoCaller,
+    /// The wait has ended early. Nothing was received.
+    Cancelled,
+    /// The message has arrived, but no answer will come.
+    NoReply,
+    /// A number is not in the range that the capability names.
+    OutOfRange,
+    /// The computer has no such interrupt, or it cannot be used in this way.
+    InvalidInterrupt,
+}
+
+impl Error {
+    /// Every error, in the order of their numbers.
+    pub const ALL: [Self; 28] = [
+        Self::InvalidCall,
+        Self::InvalidSlot,
+        Self::EmptySlot,
+        Self::SlotInUse,
+        Self::WrongKind,
+        Self::InvalidType,
+        Self::InvalidSize,
+        Self::InvalidCount,
+        Self::NotEnoughRam,
+        Self::DeviceMemory,
+        Self::CannotCopy,
+        Self::InvalidBadge,
+        Self::InvalidAddress,
+        Self::InvalidAccess,
+        Self::AlreadyMapped,
+        Self::AddressInUse,
+        Self::NoPageTable,
+        Self::TableNotEmpty,
+        Self::InvalidPriority,
+        Self::NotStopped,
+        Self::NotConfigured,
+        Self::MissingRight,
+        Self::ReplyInUse,
+        Self::NoCaller,
+        Self::Cancelled,
+        Self::NoReply,
+        Self::OutOfRange,
+        Self::InvalidInterrupt,
+    ];
+
+    /// Returns the number that the kernel puts into `rax`.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        self as u64
+    }
+
+    /// Undoes [`Error::number`]. Returns `None` for 0, which means success, and
+    /// for unknown numbers.
+    #[must_use]
+    pub fn from_number(number: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|error| error.number() == number)
+    }
+}
+
+/// Checked here, because programs may be compiled apart from the kernel.
+const _: () = assert!(size_of::<BootInfo>() <= 4096);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_are_numbered_as_in_the_specification() {
+        for (position, error) in Error::ALL.into_iter().enumerate() {
+            assert_eq!(error.number(), position as u64 + 1);
+            assert_eq!(Error::from_number(error.number()), Some(error));
+        }
+        assert_eq!(Error::from_number(0), None);
+        assert_eq!(Error::from_number(29), None);
+    }
+
+    #[test]
+    fn slot_names_keep_both_halves() {
+        let name = SlotName::new(u32::MAX, 7);
+        assert_eq!((name.table(), name.index()), (0xffff_ffff, 7));
+        assert_eq!(SlotName::from_raw(name.raw()), name);
+    }
+}

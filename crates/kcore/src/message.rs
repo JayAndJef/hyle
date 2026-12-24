@@ -1,0 +1,2186 @@
+//! Messages, signals and faults: who waits where, and how a wait ends.
+//!
+//! `docs/spec/messages.md` specifies them, and `docs/design/messages.md` explains
+//! what is kept where. A message stays in the saved registers of its sender. Only
+//! what the registers do not hold has fields of its own:
+//!
+//! | Bytes of a Thread | Hold |
+//! |---|---|
+//! | 272, 280 | The next and the previous Thread, also in the queues here |
+//! | 488 | The Endpoint or Notification where it waits |
+//! | 496 | The Reply whose answer it awaits, or with which it waits to receive |
+//! | 504 | The badge of its message |
+//! | 512 to 543 | The four words of the message about its fault |
+//!
+//! | Bytes | Of an Endpoint | Of a Notification | Of a Reply |
+//! |---|---|---|---|
+//! | 0 to 47 | Zero while it lives | Zero while it lives | Zero |
+//! | 48 | The first waiting Thread | The first waiting Thread | Its Thread |
+//! | 56 | Zero while it lives | The bits while it lives | Zero |
+//!
+//! Addresses are stored plus 1, and 0 means none. The rules 16 to 18 of the
+//! invariants say how all of this fits together.
+
+use abi::{Error, SlotName};
+
+use crate::addr::{PhysAddr, SizeBits};
+use crate::cap::{Cap, Rights};
+use crate::mem::Window;
+use crate::ops::Core;
+use crate::slot::{SlotAddr, decode_address, encode_address};
+use crate::thread::{
+    NEXT, PREVIOUS, Scheduler, State, load_link, load_register, load_state, store_link,
+    store_register, store_state,
+};
+
+/// Where in a Thread the object is at which it waits.
+const PLACE: u64 = 488;
+/// Where its Reply is.
+const REPLY: u64 = 496;
+/// Where the badge of its message is.
+const BADGE: u64 = 504;
+/// Where the words about its fault are.
+const WORD_OFFSETS: [u64; 4] = [512, 520, 528, 536];
+
+/// Where an Endpoint or Notification remembers its first waiting Thread, and a
+/// Reply its Thread. The header of a dying object has its `position` there, so a
+/// Thread can leave a dying object in the same way as a live one.
+pub(crate) const WAITING: u64 = 48;
+/// Where a Notification has its bits.
+const BITS: u64 = 56;
+
+/// What a Thread waits for, and what the kernel keeps for it until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wait {
+    /// What the Thread does. [`State::Stopped`] if it does not wait.
+    pub state: State,
+    /// The Endpoint or Notification in whose queue it is.
+    pub place: Option<PhysAddr>,
+    /// The Reply whose answer it awaits, or with which it waits to receive.
+    pub reply: Option<PhysAddr>,
+    /// The badge that the receiver of its message gets.
+    pub badge: u64,
+    /// The words of the message about its fault.
+    pub words: [u64; 4],
+}
+
+impl Wait {
+    /// It waits for nothing.
+    pub(crate) const NONE: Self = Self {
+        state: State::Stopped,
+        place: None,
+        reply: None,
+        badge: 0,
+        words: [0; 4],
+    };
+}
+
+/// Reads what a Thread waits for.
+pub(crate) fn load_wait(mem: &Window, thread: PhysAddr) -> Wait {
+    let raw = load_raw_wait(mem, thread);
+    Wait {
+        state: load_state(mem, thread),
+        place: decode_address(raw.place, SizeBits::SMALL_OBJECT),
+        reply: decode_address(raw.reply, SizeBits::SMALL_OBJECT),
+        badge: raw.badge,
+        words: raw.words,
+    }
+}
+
+/// Changes the state of a Thread and what it waits for, but no link.
+fn store_wait(mem: &mut Window, thread: PhysAddr, wait: Wait) {
+    store_state(mem, thread, wait.state);
+    mem.write_word(thread.plus(PLACE), encode_address(wait.place));
+    store_reply(mem, thread, wait.reply);
+    mem.write_word(thread.plus(BADGE), wait.badge);
+    for (offset, word) in WORD_OFFSETS.into_iter().zip(wait.words) {
+        mem.write_word(thread.plus(offset), word);
+    }
+}
+
+/// Changes which Reply a Thread names, and nothing else.
+fn store_reply(mem: &mut Window, thread: PhysAddr, reply: Option<PhysAddr>) {
+    mem.write_word(thread.plus(REPLY), encode_address(reply));
+}
+
+/// The fields about waiting, as they are stored. For `check_all`, which must not
+/// stop at a wrong value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawWait {
+    /// The address of the object where the Thread waits plus 1, or 0 for none.
+    pub place: u64,
+    /// The address of its Reply plus 1, or 0 for none.
+    pub reply: u64,
+    /// The badge of its message.
+    pub badge: u64,
+    /// The words of the message about its fault.
+    pub words: [u64; 4],
+}
+
+/// Reads the fields about waiting.
+pub(crate) fn load_raw_wait(mem: &Window, thread: PhysAddr) -> RawWait {
+    let mut words = [0; 4];
+    for (offset, word) in WORD_OFFSETS.into_iter().zip(&mut words) {
+        *word = mem.read_word(thread.plus(offset));
+    }
+    RawWait {
+        place: mem.read_word(thread.plus(PLACE)),
+        reply: mem.read_word(thread.plus(REPLY)),
+        badge: mem.read_word(thread.plus(BADGE)),
+        words,
+    }
+}
+
+/// Reads the first Thread that waits at an Endpoint or Notification, or the Thread
+/// of a Reply, as it is stored.
+pub(crate) fn load_raw_waiting(mem: &Window, object: PhysAddr) -> u64 {
+    mem.read_word(object.plus(WAITING))
+}
+
+/// Returns the first Thread that waits at an Endpoint or Notification, or the
+/// Thread of a Reply.
+pub(crate) fn load_waiting(mem: &Window, object: PhysAddr) -> Option<PhysAddr> {
+    decode_address(load_raw_waiting(mem, object), SizeBits::THREAD)
+}
+
+/// Changes what [`load_waiting`] returns, and nothing else.
+fn store_waiting(mem: &mut Window, object: PhysAddr, thread: Option<PhysAddr>) {
+    mem.write_word(object.plus(WAITING), encode_address(thread));
+}
+
+/// Reads the bits of a live Notification.
+pub(crate) fn load_bits(mem: &Window, notification: PhysAddr) -> u64 {
+    mem.read_word(notification.plus(BITS))
+}
+
+/// Changes the bits of a live Notification.
+pub(crate) fn store_bits(mem: &mut Window, notification: PhysAddr, bits: u64) {
+    mem.write_word(notification.plus(BITS), bits);
+}
+
+/// Adds a Thread at the end of the queue of an Endpoint or Notification. It must
+/// not be in any queue.
+///
+/// The queue is a ring: the last Thread's `next` is the first one, and the first
+/// one's `previous` is the last. So the object needs only one word for both ends.
+fn join_ring(mem: &mut Window, object: PhysAddr, thread: PhysAddr) {
+    let Some(first) = load_waiting(mem, object) else {
+        store_link(mem, thread, NEXT, Some(thread));
+        store_link(mem, thread, PREVIOUS, Some(thread));
+        store_waiting(mem, object, Some(thread));
+        return;
+    };
+    let last = ring_link(mem, first, PREVIOUS);
+    store_link(mem, thread, NEXT, Some(first));
+    store_link(mem, thread, PREVIOUS, Some(last));
+    store_link(mem, last, NEXT, Some(thread));
+    store_link(mem, first, PREVIOUS, Some(thread));
+}
+
+/// Takes a Thread out of the queue of the Endpoint or Notification where it is, and
+/// clears its links. The others keep their order.
+fn leave_ring(mem: &mut Window, object: PhysAddr, thread: PhysAddr) {
+    let next = ring_link(mem, thread, NEXT);
+    let previous = ring_link(mem, thread, PREVIOUS);
+    if next == thread {
+        store_waiting(mem, object, None);
+    } else {
+        store_link(mem, previous, NEXT, Some(next));
+        store_link(mem, next, PREVIOUS, Some(previous));
+        if load_waiting(mem, object) == Some(thread) {
+            store_waiting(mem, object, Some(next));
+        }
+    }
+    store_link(mem, thread, NEXT, None);
+    store_link(mem, thread, PREVIOUS, None);
+}
+
+/// Reads one link of a Thread that is in the queue of an Endpoint or Notification.
+/// Stops the kernel if there is none, because a ring has no end.
+fn ring_link(mem: &Window, thread: PhysAddr, link: u64) -> PhysAddr {
+    let to = load_link(mem, thread, link);
+    assert!(
+        to.is_some(),
+        "{thread:?} is not in the queue where it waits"
+    );
+    to.unwrap_or(thread)
+}
+
+/// Makes a Thread wait, in every place that `wait` names. The current Thread is not
+/// current any more then.
+///
+/// It is Stopped in between, so it is never in a queue while it is Running, and
+/// never in two queues.
+pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: PhysAddr, wait: Wait) {
+    threads.stop(mem, thread);
+    store_wait(mem, thread, wait);
+    if let Some(reply) = wait.reply {
+        store_waiting(mem, reply, Some(thread));
+    }
+    if let Some(place) = wait.place {
+        join_ring(mem, place, thread);
+    }
+}
+
+/// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply is
+/// free then. No register changes. Returns what it was waiting for.
+pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
+    let wait = load_wait(mem, thread);
+    if let Some(place) = wait.place {
+        leave_ring(mem, place, thread);
+    }
+    if let Some(reply) = wait.reply {
+        store_waiting(mem, reply, None);
+    }
+    store_wait(mem, thread, Wait::NONE);
+    wait
+}
+
+/// Ends the wait of a Thread early, and leaves it Stopped. Returns `true` if it
+/// waited in a call. That call then has an error as its result, in the register at
+/// position `result`. After a fault no register changes, because the Thread may
+/// still need all of them.
+pub(crate) fn end_wait(mem: &mut Window, thread: PhysAddr, result: usize) -> bool {
+    let error = match leave_wait(mem, thread).state {
+        State::Sending | State::Calling | State::Receiving | State::AwaitingSignal => {
+            Error::Cancelled
+        }
+        State::AwaitingAnswer => Error::NoReply,
+        State::Faulting | State::AwaitingFaultAnswer => return false,
+        // These wait for nothing.
+        State::Stopped | State::Ready | State::Running => return false,
+    };
+    store_register(mem, thread, result, error.number());
+    true
+}
+
+/// Ends the wait of a Thread because what it waits for is gone. If it waited in a
+/// call, that returns with an error. After a fault, the Thread is Stopped.
+pub(crate) fn cancel(mem: &mut Window, threads: &mut Scheduler, thread: PhysAddr) {
+    if end_wait(mem, thread, threads.result()) {
+        threads.make_ready(mem, thread);
+    }
+}
+
+/// Lets a dying Reply and its Thread forget each other. If the Thread waits for the
+/// answer, none will come any more. If it waits to receive, it goes on without a
+/// Reply.
+pub(crate) fn forget_reply(mem: &mut Window, threads: &mut Scheduler, reply: PhysAddr) {
+    let Some(thread) = load_waiting(mem, reply) else {
+        return;
+    };
+    if load_state(mem, thread) == State::Receiving {
+        store_reply(mem, thread, None);
+        store_waiting(mem, reply, None);
+    } else {
+        cancel(mem, threads, thread);
+    }
+}
+
+/// The calls that pass messages and signals, and faults. They work for the current
+/// Thread, and read the message and the slot names from its saved registers. If it
+/// has to wait, no Thread is current afterwards.
+///
+/// The caller has looked up the slots already: exactly those that the registers
+/// name. A `with_capability` of `None` means that the register for it holds 0. If it
+/// held a name, the message would carry that capability without the checks here.
+///
+/// Without a current Thread, every call fails with `EmptySlot`, as [`Core::find`]
+/// does.
+impl Core {
+    /// Passes the message of the current Thread to the first one that receives at
+    /// the Endpoint, or waits for one. `with_capability` is the slot that the
+    /// message names, if it names one.
+    ///
+    /// # Errors
+    /// In this order: `EmptySlot` or `WrongKind` if `endpoint` does not hold an
+    /// Endpoint, `MissingRight` without the Write right, `EmptySlot` or
+    /// `CannotCopy` for `with_capability`, `MissingRight` if there is one and the
+    /// Endpoint's capability lacks the Extra right.
+    pub fn send(
+        &mut self,
+        endpoint: SlotAddr,
+        with_capability: Option<SlotAddr>,
+    ) -> Result<(), Error> {
+        self.send_and(State::Sending, endpoint, with_capability)
+    }
+
+    /// Does the same as [`Core::send`], and then waits for the answer.
+    ///
+    /// # Errors
+    /// As [`Core::send`]. Also `NoReply` if the receiver has passed no Reply. The
+    /// message has arrived then.
+    pub fn call(
+        &mut self,
+        endpoint: SlotAddr,
+        with_capability: Option<SlotAddr>,
+    ) -> Result<(), Error> {
+        self.send_and(State::Calling, endpoint, with_capability)
+    }
+
+    /// Receives the first message that waits at the Endpoint, or waits for one. If
+    /// it comes from a `call` or a fault, `reply` is connected to its sender.
+    ///
+    /// # Errors
+    /// In this order: `EmptySlot` or `WrongKind` if `endpoint` does not hold an
+    /// Endpoint, `MissingRight` without the Read right, `EmptySlot` or `WrongKind`
+    /// if `reply` does not hold a Reply, `ReplyInUse` if a Thread uses it.
+    pub fn recv(&mut self, endpoint: SlotAddr, reply: Option<SlotAddr>) -> Result<(), Error> {
+        let receiver = self.current().ok_or(Error::EmptySlot)?;
+        let endpoint = self.endpoint_to_receive(endpoint)?;
+        let reply = match reply {
+            Some(slot) => Some(self.reply_object(slot)?),
+            None => None,
+        };
+        if let Some(reply) = reply
+            && load_waiting(self.mem(), reply).is_some()
+        {
+            return Err(Error::ReplyInUse);
+        }
+        self.receive(receiver, endpoint, reply);
+        Ok(())
+    }
+
+    /// Answers the caller that is connected to a Reply, which is free then. Never
+    /// waits.
+    ///
+    /// # Errors
+    /// In this order: `EmptySlot` or `WrongKind` if `reply` does not hold a Reply,
+    /// `EmptySlot` or `CannotCopy` for `with_capability`, `NoCaller`.
+    pub fn reply(
+        &mut self,
+        reply: SlotAddr,
+        with_capability: Option<SlotAddr>,
+    ) -> Result<(), Error> {
+        let sender = self.current().ok_or(Error::EmptySlot)?;
+        let reply = self.reply_object(reply)?;
+        self.ensure_can_send(with_capability)?;
+        match self.caller(reply) {
+            Ok(Some(caller)) => {
+                self.answer(sender, caller);
+                Ok(())
+            }
+            // A Thread that waits to receive has not asked anything.
+            Ok(None) | Err(_) => Err(Error::NoCaller),
+        }
+    }
+
+    /// Answers the caller of a Reply, if there is one, and then receives with the
+    /// same Reply.
+    ///
+    /// # Errors
+    /// First those that [`Core::recv`] has for `endpoint`. Then those that
+    /// [`Core::reply`] has, but `ReplyInUse` instead of `NoCaller`, and only if a
+    /// Thread waits to receive with this Reply.
+    pub fn reply_recv(
+        &mut self,
+        endpoint: SlotAddr,
+        reply: SlotAddr,
+        with_capability: Option<SlotAddr>,
+    ) -> Result<(), Error> {
+        let receiver = self.current().ok_or(Error::EmptySlot)?;
+        let endpoint = self.endpoint_to_receive(endpoint)?;
+        let reply = self.reply_object(reply)?;
+        self.ensure_can_send(with_capability)?;
+        if let Some(caller) = self.caller(reply)? {
+            self.answer(receiver, caller);
+        }
+        // The answer has only filled an empty slot at most. So the Endpoint and the
+        // Reply still live.
+        self.receive(receiver, endpoint, Some(reply));
+        Ok(())
+    }
+
+    /// Sets the bits of the capability's badge in a Notification, or gives them to
+    /// the first Thread that waits there. Never waits.
+    ///
+    /// # Errors
+    /// In this order: `EmptySlot` or `WrongKind` if the slot does not hold a
+    /// Notification, `MissingRight` without the Write right.
+    pub fn signal(&mut self, notification: SlotAddr) -> Result<(), Error> {
+        self.current().ok_or(Error::EmptySlot)?;
+        let (object, rights, badge) = self.notification(notification)?;
+        if !rights.write {
+            return Err(Error::MissingRight);
+        }
+        self.raise(object, badge);
+        Ok(())
+    }
+
+    /// Sets the bits of `badge` in a live Notification, or gives them to the first
+    /// Thread that waits there. Interrupts signal in this way too, so it needs
+    /// neither a current Thread nor a slot of a program.
+    pub(crate) fn raise(&mut self, object: PhysAddr, badge: u64) {
+        let bits = if badge == 0 { 1 } else { badge };
+        let format = self.machine().registers;
+        let (mem, watched) = self.parts();
+        if let Some(thread) = load_waiting(mem, object) {
+            leave_wait(mem, thread);
+            store_register(mem, thread, format.number, 0);
+            store_register(mem, thread, format.badge, bits);
+            watched.threads.make_ready(mem, thread);
+        } else {
+            let old = load_bits(mem, object);
+            store_bits(mem, object, old | bits);
+        }
+    }
+
+    /// Takes all bits that are set in a Notification, or waits until some are.
+    ///
+    /// # Errors
+    /// In this order: `EmptySlot` or `WrongKind` if the slot does not hold a
+    /// Notification, `MissingRight` without the Read right.
+    pub fn wait(&mut self, notification: SlotAddr) -> Result<(), Error> {
+        let thread = self.current().ok_or(Error::EmptySlot)?;
+        let (object, rights, _) = self.notification(notification)?;
+        if !rights.read {
+            return Err(Error::MissingRight);
+        }
+        let position = self.machine().registers.badge;
+        let (mem, watched) = self.parts();
+        let bits = load_bits(mem, object);
+        if bits == 0 {
+            let wait = Wait {
+                state: State::AwaitingSignal,
+                place: Some(object),
+                ..Wait::NONE
+            };
+            start_wait(mem, &mut watched.threads, thread, wait);
+        } else {
+            store_bits(mem, object, 0);
+            store_register(mem, thread, position, bits);
+        }
+        Ok(())
+    }
+
+    /// Reports a fault of the current Thread to the Endpoint in its slot 3, with
+    /// these words, and lets it wait for the answer. No Thread is current then.
+    ///
+    /// Returns `false` if nobody is told, because the slot holds no Endpoint with
+    /// the Write right. The Thread is Stopped then. Also returns `false` without a
+    /// current Thread.
+    pub fn fault(&mut self, words: [u64; 4]) -> bool {
+        let Some(thread) = self.current() else {
+            return false;
+        };
+        if let Cap::Endpoint {
+            object,
+            rights,
+            badge,
+        } = self.cap(SlotAddr::in_container(thread, 3))
+            && rights.write
+        {
+            let wait = Wait {
+                state: State::Faulting,
+                place: Some(object),
+                reply: None,
+                badge,
+                words,
+            };
+            // Only a `call` can fail here.
+            return self.pass_or_wait(thread, object, wait).is_ok();
+        }
+        let (mem, watched) = self.parts();
+        watched.threads.stop(mem, thread);
+        false
+    }
+
+    /// Checks what `send` and `call` have in common, and carries them out. `state`
+    /// says which of the two it is.
+    fn send_and(
+        &mut self,
+        state: State,
+        endpoint: SlotAddr,
+        with_capability: Option<SlotAddr>,
+    ) -> Result<(), Error> {
+        let sender = self.current().ok_or(Error::EmptySlot)?;
+        let (object, rights, badge) = self.endpoint(endpoint)?;
+        if !rights.write {
+            return Err(Error::MissingRight);
+        }
+        self.ensure_can_send(with_capability)?;
+        if with_capability.is_some() && !rights.extra {
+            return Err(Error::MissingRight);
+        }
+        let wait = Wait {
+            state,
+            place: Some(object),
+            badge,
+            ..Wait::NONE
+        };
+        self.pass_or_wait(sender, object, wait)
+    }
+
+    /// Passes the message of the current Thread `sender` to the first Thread that
+    /// receives at the Endpoint. If there is none, `sender` waits as `wait` says.
+    ///
+    /// # Errors
+    /// As [`Core::pass`].
+    fn pass_or_wait(
+        &mut self,
+        sender: PhysAddr,
+        endpoint: PhysAddr,
+        wait: Wait,
+    ) -> Result<(), Error> {
+        let (mem, watched) = self.parts();
+        match load_waiting(mem, endpoint) {
+            Some(receiver) if load_state(mem, receiver) == State::Receiving => {
+                let reply = leave_wait(mem, receiver).reply;
+                self.pass(sender, wait, receiver, reply)
+            }
+            _ => {
+                start_wait(mem, &mut watched.threads, sender, wait);
+                Ok(())
+            }
+        }
+    }
+
+    /// Lets the current Thread `receiver` take the message of the first Thread that
+    /// sends at the Endpoint. If there is none, `receiver` waits. No Thread uses
+    /// `reply`.
+    fn receive(&mut self, receiver: PhysAddr, endpoint: PhysAddr, reply: Option<PhysAddr>) {
+        let position = self.machine().registers.number;
+        let (mem, watched) = self.parts();
+        match load_waiting(mem, endpoint) {
+            Some(sender) if load_state(mem, sender) != State::Receiving => {
+                let wait = leave_wait(mem, sender);
+                if let Err(error) = self.pass(sender, wait, receiver, reply) {
+                    // This is the result of the sender's call, not of the receiver's.
+                    let (mem, _) = self.parts();
+                    store_register(mem, sender, position, error.number());
+                }
+            }
+            _ => {
+                let wait = Wait {
+                    state: State::Receiving,
+                    place: Some(endpoint),
+                    reply,
+                    ..Wait::NONE
+                };
+                start_wait(mem, &mut watched.threads, receiver, wait);
+            }
+        }
+    }
+
+    /// Passes a message and decides how both Threads go on. One of them is the
+    /// current one, and the other has left the queue and is Stopped. `wait` says
+    /// how `sender` waited or would have waited. No Thread uses `reply`.
+    ///
+    /// # Errors
+    /// `NoReply` if the sender made a `call` and there is no Reply. That is the
+    /// result of its call. It does not wait any more.
+    fn pass(
+        &mut self,
+        sender: PhysAddr,
+        wait: Wait,
+        receiver: PhysAddr,
+        reply: Option<PhysAddr>,
+    ) -> Result<(), Error> {
+        let is_fault = wait.state == State::Faulting;
+        let fault = is_fault.then_some(wait.words);
+        self.deliver(sender, receiver, wait.badge, fault);
+        let (mem, watched) = self.parts();
+        let threads = &mut watched.threads;
+        threads.make_ready(mem, receiver);
+        if wait.state == State::Sending {
+            threads.make_ready(mem, sender);
+            return Ok(());
+        }
+        if reply.is_some() {
+            let state = if is_fault {
+                State::AwaitingFaultAnswer
+            } else {
+                State::AwaitingAnswer
+            };
+            let wait = Wait {
+                state,
+                reply,
+                ..Wait::NONE
+            };
+            start_wait(mem, threads, sender, wait);
+            return Ok(());
+        }
+        if is_fault {
+            // Nobody can answer.
+            threads.stop(mem, sender);
+            return Ok(());
+        }
+        threads.make_ready(mem, sender);
+        Err(Error::NoReply)
+    }
+
+    /// Gives the answer of the current Thread `sender` to `caller`, which waits for
+    /// it. Its Reply is free then.
+    ///
+    /// After a fault, the label says whether the Thread goes on. None of its
+    /// registers changes, because it continues in the middle of its code.
+    fn answer(&mut self, sender: PhysAddr, caller: PhysAddr) {
+        let (mem, _) = self.parts();
+        let goes_on = match leave_wait(mem, caller).state {
+            State::AwaitingFaultAnswer => {
+                let label = self.machine().registers.label;
+                load_register(self.mem(), sender, label) == 0
+            }
+            _ => {
+                self.deliver(sender, caller, 0, None);
+                true
+            }
+        };
+        if goes_on {
+            let (mem, watched) = self.parts();
+            watched.threads.make_ready(mem, caller);
+        }
+    }
+
+    /// Writes a message into the registers of `to`, and copies the capability that
+    /// comes with it. This is the only place where a message moves. One of the two
+    /// Threads is the current one.
+    ///
+    /// The message is in the registers of `from`, unless it is about a `fault`.
+    /// Then those registers belong to the program that was interrupted, and mean
+    /// nothing here.
+    fn deliver(&mut self, from: PhysAddr, to: PhysAddr, badge: u64, fault: Option<[u64; 4]>) {
+        let format = self.machine().registers;
+        let (mem, _) = self.parts();
+        let (label, words) = match fault {
+            Some(words) => (abi::FAULT, words),
+            None => {
+                let mut words = [0; 4];
+                for (word, position) in words.iter_mut().zip(format.words) {
+                    *word = load_register(mem, from, position);
+                }
+                (load_register(mem, from, format.label), words)
+            }
+        };
+        store_register(mem, to, format.number, 0);
+        store_register(mem, to, format.badge, badge);
+        store_register(mem, to, format.label, label);
+        for (word, position) in words.into_iter().zip(format.words) {
+            store_register(mem, to, position, word);
+        }
+        let has_arrived = fault.is_none() && self.copy_with_message(from, to);
+        let arrived = if has_arrived {
+            abi::arrived::CAPABILITY
+        } else {
+            0
+        };
+        let (mem, _) = self.parts();
+        // A server that answers in a loop would send the old capability again.
+        store_register(mem, to, format.capability, 0);
+        store_register(mem, to, format.arrived, arrived);
+    }
+
+    /// Copies the capability that `from` names into the slot that `to` names, each
+    /// in its own CapTable. Returns whether one has arrived. If anything is wrong
+    /// with either slot, the message arrives without it.
+    fn copy_with_message(&mut self, from: PhysAddr, to: PhysAddr) -> bool {
+        let format = self.machine().registers;
+        let source = load_register(self.mem(), from, format.capability);
+        let target = load_register(self.mem(), to, format.target);
+        // 0 means none. No table has a slot 0, so it is not found either.
+        let source = self.find_for(from, SlotName::from_raw(source));
+        let target = self.find_for(to, SlotName::from_raw(target));
+        match (source, target) {
+            (Ok(source), Ok(target)) => self.copy(source, target, Rights::ALL, 0).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Returns the Thread that waits for the answer of a Reply, or `None` if no
+    /// Thread uses it.
+    ///
+    /// # Errors
+    /// `ReplyInUse` if a Thread waits to receive with it.
+    fn caller(&self, reply: PhysAddr) -> Result<Option<PhysAddr>, Error> {
+        match load_waiting(self.mem(), reply) {
+            Some(thread) if load_state(self.mem(), thread) == State::Receiving => {
+                Err(Error::ReplyInUse)
+            }
+            caller => Ok(caller),
+        }
+    }
+
+    /// Fails with `EmptySlot` or `CannotCopy` if the message names a slot whose
+    /// capability cannot be sent.
+    fn ensure_can_send(&self, with_capability: Option<SlotAddr>) -> Result<(), Error> {
+        if let Some(slot) = with_capability {
+            self.copyable(slot)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the Endpoint that the capability in `slot` names, its rights and its
+    /// badge, or `EmptySlot` or `WrongKind`.
+    fn endpoint(&self, slot: SlotAddr) -> Result<(PhysAddr, Rights, u64), Error> {
+        match self.cap(slot) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::Endpoint {
+                object,
+                rights,
+                badge,
+            } => Ok((object, rights, badge)),
+            _ => Err(Error::WrongKind),
+        }
+    }
+
+    /// Returns the Endpoint that the capability in `slot` names, or `EmptySlot`,
+    /// `WrongKind`, or `MissingRight` without the Read right.
+    fn endpoint_to_receive(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
+        let (object, rights, _) = self.endpoint(slot)?;
+        if rights.read {
+            Ok(object)
+        } else {
+            Err(Error::MissingRight)
+        }
+    }
+
+    /// Returns the Notification that the capability in `slot` names, its rights and
+    /// its badge, or `EmptySlot` or `WrongKind`.
+    pub(crate) fn notification(&self, slot: SlotAddr) -> Result<(PhysAddr, Rights, u64), Error> {
+        match self.cap(slot) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::Notification {
+                object,
+                rights,
+                badge,
+            } => Ok((object, rights, badge)),
+            _ => Err(Error::WrongKind),
+        }
+    }
+
+    /// Returns the Reply that the capability in `slot` names, or `EmptySlot` or
+    /// `WrongKind`.
+    fn reply_object(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
+        match self.cap(slot) {
+            Cap::Empty => Err(Error::EmptySlot),
+            Cap::Reply { object } => Ok(object),
+            _ => Err(Error::WrongKind),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calls::handle;
+    use crate::cap::ObjectType;
+    use crate::machine::REGISTERS;
+    use crate::ops::Progress;
+    use crate::testing::{MACHINE, Numbers, Program, steps, with_program};
+    use crate::thread::{Priority, load_registers, store_registers};
+    use abi::number;
+
+    /// The slots of three Threads with priority 40, which share the first program's
+    /// CapTable.
+    const CLIENT: u64 = 10;
+    const SERVER: u64 = 11;
+    const OTHER: u64 = 12;
+    /// An Endpoint with every right and no badge.
+    const ENDPOINT: u64 = 20;
+    /// The same Endpoint with badge 42: with the rights Write and Extra, with Write
+    /// alone, and with Read alone.
+    const BADGED: u64 = 21;
+    const WRITE_ONLY: u64 = 22;
+    const READ_ONLY: u64 = 23;
+    /// A Notification with every right and no badge.
+    const NOTIFICATION: u64 = 24;
+    /// The same Notification with badge 6 and Write, and with Read alone.
+    const SIGNAL_ONLY: u64 = 25;
+    const WAIT_ONLY: u64 = 26;
+    /// Two Replies.
+    const REPLY_ONE: u64 = 27;
+    const REPLY_TWO: u64 = 28;
+    /// Two Pages to send.
+    const PAGE_ONE: u64 = 30;
+    /// Empty slots.
+    const EMPTY: u64 = 40;
+    /// What all registers hold that a call does not use.
+    const FILL: u64 = 0x77;
+    /// Where the registers are.
+    const F: crate::machine::RegisterFormat = MACHINE.registers;
+
+    /// The registers of a call for messages. 0 for each part that it does not have.
+    #[derive(Clone, Copy, Default)]
+    struct Call {
+        number: u64,
+        first: u64,
+        label: u64,
+        words: [u64; 4],
+        capability: u64,
+        target: u64,
+        reply: u64,
+    }
+
+    impl Call {
+        fn registers(self) -> [u64; REGISTERS] {
+            let mut registers = [FILL; REGISTERS];
+            registers[F.number] = self.number;
+            registers[F.badge] = self.first;
+            registers[F.label] = self.label;
+            for (position, word) in F.words.into_iter().zip(self.words) {
+                registers[position] = word;
+            }
+            registers[F.capability] = self.capability;
+            registers[F.target] = self.target;
+            registers[F.reply] = self.reply;
+            registers
+        }
+    }
+
+    fn send(first: u64, label: u64) -> Call {
+        Call {
+            number: number::SEND,
+            first,
+            label,
+            words: [label + 1, label + 2, label + 3, label + 4],
+            ..Call::default()
+        }
+    }
+
+    fn call(first: u64, label: u64) -> Call {
+        Call {
+            number: number::CALL,
+            ..send(first, label)
+        }
+    }
+
+    fn recv(first: u64, reply: u64) -> Call {
+        Call {
+            number: number::RECV,
+            first,
+            reply,
+            ..Call::default()
+        }
+    }
+
+    fn reply(first: u64, label: u64) -> Call {
+        Call {
+            number: number::REPLY,
+            ..send(first, label)
+        }
+    }
+
+    fn reply_recv(first: u64, reply: u64, label: u64) -> Call {
+        Call {
+            number: number::REPLY_RECV,
+            reply,
+            ..send(first, label)
+        }
+    }
+
+    fn signal(first: u64) -> Call {
+        Call {
+            number: number::SIGNAL,
+            first,
+            ..Call::default()
+        }
+    }
+
+    fn wait(first: u64) -> Call {
+        Call {
+            number: number::WAIT,
+            first,
+            ..Call::default()
+        }
+    }
+
+    /// Runs `test` with the objects that the constants above name. All three
+    /// Threads are Ready.
+    fn with_threads(test: impl FnOnce(Program)) {
+        with_program(|mut program| {
+            for index in [CLIENT, SERVER, OTHER] {
+                program.make_thread(index, 40);
+                program.core.start(program.slot(index)).unwrap();
+            }
+            program.retype(ObjectType::Endpoint, 1, ENDPOINT);
+            program.retype(ObjectType::Notification, 1, NOTIFICATION);
+            program.retype(ObjectType::Reply, 2, REPLY_ONE);
+            program.retype(ObjectType::Page, 2, PAGE_ONE);
+            for (source, target, rights, badge) in [
+                (ENDPOINT, BADGED, 6, 42),
+                (ENDPOINT, WRITE_ONLY, 2, 42),
+                (ENDPOINT, READ_ONLY, 1, 0),
+                (NOTIFICATION, SIGNAL_ONLY, 2, 6),
+                (NOTIFICATION, WAIT_ONLY, 1, 0),
+            ] {
+                let (source, target) = (program.slot(source), program.slot(target));
+                let rights = Rights::from_bits(rights);
+                program.core.copy(source, target, rights, badge).unwrap();
+            }
+            program.check_rules();
+            test(program);
+        });
+    }
+
+    /// Makes a Ready Thread the current one. All have priority 40 before and after.
+    fn switch_to(program: &mut Program, index: u64) {
+        let thread = program.object(index);
+        let slot = program.slot(index);
+        if program.core.current() != Some(thread) {
+            assert_eq!(state(program, index), State::Ready);
+            program.core.set_priority(slot, Priority::HIGHEST).unwrap();
+            assert_eq!(program.core.schedule(), Some(thread));
+            let usual = Priority::new(40).unwrap();
+            program.core.set_priority(slot, usual).unwrap();
+        }
+    }
+
+    /// Lets a Thread make a call as the kernel does, and checks the rules.
+    fn make(program: &mut Program, index: u64, call: Call) {
+        switch_to(program, index);
+        program.core.save_registers(&call.registers());
+        handle(&mut program.core, &mut steps(100));
+        program.check_rules();
+    }
+
+    /// Lets a Thread make a call that fails at once, and changes nothing else.
+    fn fails(program: &mut Program, index: u64, call: Call, error: Error) {
+        make(program, index, call);
+        assert_eq!(program.core.current(), Some(program.object(index)));
+        let mut expected = call.registers();
+        expected[F.number] = error.number();
+        assert_eq!(registers(program, index), expected);
+    }
+
+    fn state(program: &Program, index: u64) -> State {
+        load_state(program.core.mem(), program.object(index))
+    }
+
+    fn registers(program: &Program, index: u64) -> [u64; REGISTERS] {
+        load_registers(program.core.mem(), program.object(index))
+    }
+
+    fn result(program: &Program, index: u64) -> u64 {
+        registers(program, index)[F.number]
+    }
+
+    /// Returns what a receiver must find in its registers after `call`.
+    fn received(
+        call: Call,
+        badge: u64,
+        label: u64,
+        words: [u64; 4],
+        arrived: u64,
+    ) -> [u64; REGISTERS] {
+        let mut registers = call.registers();
+        registers[F.number] = 0;
+        registers[F.badge] = badge;
+        registers[F.label] = label;
+        for (position, word) in F.words.into_iter().zip(words) {
+            registers[position] = word;
+        }
+        registers[F.capability] = 0;
+        registers[F.arrived] = arrived;
+        registers
+    }
+
+    /// Returns the Thread that a Reply names, or the first one that waits at an
+    /// object.
+    fn waiting(program: &Program, index: u64) -> Option<PhysAddr> {
+        load_waiting(program.core.mem(), program.object(index))
+    }
+
+    /// Lets the Thread have a fault with word 1 as its number.
+    fn fault(program: &mut Program, index: u64, number: u64) -> bool {
+        switch_to(program, index);
+        let is_told = program.core.fault([number, 0x5000, 6, 0x1234]);
+        program.check_rules();
+        is_told
+    }
+
+    /// Gives a Thread the Endpoint in slot `source` for its faults.
+    fn attach_handler(program: &mut Program, index: u64, source: u64) {
+        let (thread, source) = (program.slot(index), program.slot(source));
+        program.core.attach(thread, 3, source).unwrap();
+    }
+
+    #[test]
+    fn the_example_in_the_specification() {
+        with_threads(|mut program| {
+            let first = recv(ENDPOINT, REPLY_ONE);
+            make(&mut program, SERVER, first);
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            let question = Call {
+                words: [20, 22, 0, 0],
+                ..call(BADGED, 1)
+            };
+            make(&mut program, CLIENT, question);
+            assert_eq!(program.core.current(), None);
+            // The server runs next.
+            assert_eq!(program.core.schedule(), Some(program.object(SERVER)));
+            let expected = received(first, 42, 1, [20, 22, 0, 0], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(state(&program, CLIENT), State::AwaitingAnswer);
+            assert_eq!(waiting(&program, REPLY_ONE), Some(program.object(CLIENT)));
+
+            let answer = Call {
+                words: [42, 0, 0, 0],
+                ..reply_recv(ENDPOINT, REPLY_ONE, 0)
+            };
+            make(&mut program, SERVER, answer);
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            assert_eq!(program.core.schedule(), Some(program.object(CLIENT)));
+            let expected = received(question, 0, 0, [42, 0, 0, 0], 0);
+            assert_eq!(registers(&program, CLIENT), expected);
+
+            // The Reply dies before the next answer.
+            make(&mut program, CLIENT, question);
+            program.core.delete(program.slot(REPLY_ONE));
+            let mut expected = question.registers();
+            expected[F.number] = Error::NoReply.number();
+            assert_eq!(registers(&program, CLIENT), expected);
+            assert_eq!(state(&program, CLIENT), State::Ready);
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn senders_are_served_in_the_order_in_which_they_came() {
+        with_threads(|mut program| {
+            make(&mut program, CLIENT, send(ENDPOINT, 100));
+            make(&mut program, OTHER, call(BADGED, 200));
+            attach_handler(&mut program, 2, WRITE_ONLY);
+            assert!(fault(&mut program, 2, 14));
+            // A higher priority does not help.
+            let other = program.slot(OTHER);
+            let high = Priority::new(41).unwrap();
+            program.core.set_priority(other, high).unwrap();
+            assert_eq!(state(&program, CLIENT), State::Sending);
+            assert_eq!(state(&program, OTHER), State::Calling);
+            assert_eq!(state(&program, 2), State::Faulting);
+
+            let get = recv(READ_ONLY, REPLY_ONE);
+            make(&mut program, SERVER, get);
+            let expected = received(get, 0, 100, [101, 102, 103, 104], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(state(&program, CLIENT), State::Ready);
+            assert_eq!(result(&program, CLIENT), 0);
+            assert_eq!(waiting(&program, REPLY_ONE), None);
+
+            make(&mut program, SERVER, get);
+            let expected = received(get, 42, 200, [201, 202, 203, 204], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(state(&program, OTHER), State::AwaitingAnswer);
+
+            let get = recv(READ_ONLY, REPLY_TWO);
+            make(&mut program, SERVER, get);
+            let expected = received(get, 42, abi::FAULT, [14, 0x5000, 6, 0x1234], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(state(&program, 2), State::AwaitingFaultAnswer);
+            assert_eq!(waiting(&program, ENDPOINT), None);
+        });
+    }
+
+    #[test]
+    fn receivers_are_served_in_the_order_in_which_they_came() {
+        with_threads(|mut program| {
+            make(&mut program, SERVER, recv(ENDPOINT, 0));
+            make(&mut program, OTHER, recv(ENDPOINT, 0));
+            make(&mut program, CLIENT, send(BADGED, 1));
+            assert_eq!(state(&program, SERVER), State::Ready);
+            assert_eq!(state(&program, OTHER), State::Receiving);
+            // A sender that is done at once goes on running.
+            assert_eq!(program.core.current(), Some(program.object(CLIENT)));
+            assert_eq!(registers(&program, CLIENT), {
+                let mut expected = send(BADGED, 1).registers();
+                expected[F.number] = 0;
+                expected
+            });
+        });
+    }
+
+    #[test]
+    fn a_caller_learns_at_once_that_no_answer_will_come() {
+        // Whoever comes first, the message arrives.
+        for caller_first in [true, false] {
+            with_threads(|mut program| {
+                let (question, get) = (call(BADGED, 5), recv(ENDPOINT, 0));
+                if caller_first {
+                    make(&mut program, CLIENT, question);
+                    make(&mut program, SERVER, get);
+                    assert_eq!(program.core.current(), Some(program.object(SERVER)));
+                    assert_eq!(state(&program, CLIENT), State::Ready);
+                } else {
+                    make(&mut program, SERVER, get);
+                    make(&mut program, CLIENT, question);
+                    assert_eq!(program.core.current(), Some(program.object(CLIENT)));
+                    assert_eq!(state(&program, SERVER), State::Ready);
+                }
+                let mut expected = question.registers();
+                expected[F.number] = Error::NoReply.number();
+                assert_eq!(registers(&program, CLIENT), expected);
+                let expected = received(get, 42, 5, [6, 7, 8, 9], 0);
+                assert_eq!(registers(&program, SERVER), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn a_capability_comes_with_a_message_and_with_an_answer() {
+        for sender_first in [true, false] {
+            with_threads(|mut program| {
+                let question = Call {
+                    capability: PAGE_ONE,
+                    target: EMPTY + 1,
+                    ..call(BADGED, 5)
+                };
+                let get = Call {
+                    target: EMPTY,
+                    ..recv(ENDPOINT, REPLY_ONE)
+                };
+                if sender_first {
+                    make(&mut program, CLIENT, question);
+                    make(&mut program, SERVER, get);
+                } else {
+                    make(&mut program, SERVER, get);
+                    make(&mut program, CLIENT, question);
+                }
+                let expected = received(get, 42, 5, [6, 7, 8, 9], 1);
+                assert_eq!(registers(&program, SERVER), expected);
+                let copy = Some(program.slot(EMPTY));
+                assert_eq!(program.core.first_child(program.slot(PAGE_ONE)), copy);
+
+                let answer = Call {
+                    capability: PAGE_ONE + 1,
+                    ..reply(REPLY_ONE, 9)
+                };
+                make(&mut program, SERVER, answer);
+                let expected = received(question, 0, 9, [10, 11, 12, 13], 1);
+                assert_eq!(registers(&program, CLIENT), expected);
+                let copy = Some(program.slot(EMPTY + 1));
+                assert_eq!(program.core.first_child(program.slot(PAGE_ONE + 1)), copy);
+                // Only the result of the sender changed.
+                let mut expected = answer.registers();
+                expected[F.number] = 0;
+                assert_eq!(registers(&program, SERVER), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn a_message_arrives_without_a_capability_that_has_no_place() {
+        // No slot, a slot in use, slots that do not exist.
+        for target in [0, PAGE_ONE + 1, 64, 50 << 32 | 1, 8 << 32] {
+            with_threads(|mut program| {
+                let get = Call {
+                    target,
+                    ..recv(ENDPOINT, 0)
+                };
+                make(&mut program, SERVER, get);
+                let message = Call {
+                    capability: PAGE_ONE,
+                    ..send(BADGED, 5)
+                };
+                make(&mut program, CLIENT, message);
+                assert_eq!(result(&program, CLIENT), 0, "the sender does not learn it");
+                let expected = received(get, 42, 5, [6, 7, 8, 9], 0);
+                assert_eq!(registers(&program, SERVER), expected);
+                assert_eq!(program.core.first_child(program.slot(PAGE_ONE)), None);
+            });
+        }
+    }
+
+    #[test]
+    fn what_the_senders_slot_holds_when_the_message_passes_counts() {
+        // Another Page, nothing, and something that cannot be sent.
+        for (now, arrived) in [(Some(PAGE_ONE + 1), 1), (None, 0), (Some(4), 0)] {
+            with_threads(|mut program| {
+                let message = Call {
+                    capability: PAGE_ONE,
+                    ..send(BADGED, 5)
+                };
+                make(&mut program, CLIENT, message);
+                let slot = program.slot(PAGE_ONE);
+                program.core.delete(slot);
+                if let Some(other) = now {
+                    program.core.move_cap(program.slot(other), slot).unwrap();
+                }
+                let get = Call {
+                    target: EMPTY,
+                    ..recv(ENDPOINT, 0)
+                };
+                make(&mut program, SERVER, get);
+                assert_eq!(registers(&program, SERVER)[F.arrived], arrived);
+                let has_arrived = program.core.cap(program.slot(EMPTY)) != Cap::Empty;
+                assert_eq!(has_arrived, arrived == 1);
+            });
+        }
+    }
+
+    #[test]
+    fn each_thread_names_slots_in_its_own_table() {
+        with_threads(|mut program| {
+            let size = SizeBits::new(8).unwrap();
+            program.retype(ObjectType::CapTable(size), 1, EMPTY);
+            let (thread, table) = (program.slot(SERVER), program.slot(EMPTY));
+            for (index, source) in [(1, ENDPOINT), (2, REPLY_ONE)] {
+                let target = program.core.slot(table, index).unwrap();
+                let source = program.slot(source);
+                program.core.copy(source, target, Rights::ALL, 0).unwrap();
+            }
+            program.core.attach(thread, 1, table).unwrap();
+            let inside = SlotName::own(3);
+            let server = program.object(SERVER);
+            let found = program.core.find_for(server, inside);
+            assert_eq!(found, program.core.slot(table, 3));
+            assert_ne!(found, program.core.find(inside));
+
+            let get = Call {
+                target: 3,
+                ..recv(1, 2)
+            };
+            make(&mut program, SERVER, get);
+            let question = Call {
+                capability: PAGE_ONE,
+                ..call(BADGED, 5)
+            };
+            make(&mut program, CLIENT, question);
+            let page = program.slot(PAGE_ONE);
+            assert_eq!(program.core.first_child(page), found.ok());
+
+            // A Thread that has lost its table still gets the message.
+            program
+                .core
+                .delete(program.core.thread_slot(program.slot(CLIENT), 1).unwrap());
+            let answer = Call {
+                capability: 3,
+                ..reply(2, 0)
+            };
+            make(&mut program, SERVER, answer);
+            assert_eq!(result(&program, CLIENT), 0);
+            assert_eq!(registers(&program, CLIENT)[F.arrived], 0);
+        });
+    }
+
+    #[test]
+    fn signals_are_collected_until_somebody_waits() {
+        with_threads(|mut program| {
+            make(&mut program, CLIENT, signal(SIGNAL_ONLY));
+            make(&mut program, CLIENT, signal(NOTIFICATION));
+            make(&mut program, CLIENT, signal(SIGNAL_ONLY));
+            let get = wait(WAIT_ONLY);
+            make(&mut program, SERVER, get);
+            let mut expected = get.registers();
+            expected[F.number] = 0;
+            expected[F.badge] = 7;
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(program.core.current(), Some(program.object(SERVER)));
+
+            // Now nothing is set.
+            make(&mut program, SERVER, get);
+            make(&mut program, OTHER, get);
+            assert_eq!(state(&program, SERVER), State::AwaitingSignal);
+            make(&mut program, CLIENT, signal(SIGNAL_ONLY));
+            assert_eq!(state(&program, SERVER), State::Ready);
+            assert_eq!(state(&program, OTHER), State::AwaitingSignal);
+            expected[F.badge] = 6;
+            assert_eq!(registers(&program, SERVER), expected);
+            make(&mut program, CLIENT, signal(NOTIFICATION));
+            assert_eq!(registers(&program, OTHER)[F.badge], 1);
+            let object = program.object(NOTIFICATION);
+            assert_eq!(load_bits(program.core.mem(), object), 0);
+        });
+    }
+
+    #[test]
+    fn the_label_of_the_answer_decides_what_happens_after_a_fault() {
+        for handler_first in [true, false] {
+            for (label, after) in [(0, State::Ready), (1, State::Stopped)] {
+                with_threads(|mut program| {
+                    attach_handler(&mut program, CLIENT, BADGED);
+                    // Its registers name slots, but not for the kernel.
+                    let own = Call {
+                        capability: PAGE_ONE,
+                        target: EMPTY + 1,
+                        ..send(1, 2)
+                    };
+                    let before = own.registers();
+                    let client = program.object(CLIENT);
+                    store_registers(program.core.mem_mut(), client, &before);
+                    let get = Call {
+                        target: EMPTY,
+                        ..recv(ENDPOINT, REPLY_ONE)
+                    };
+                    if handler_first {
+                        make(&mut program, SERVER, get);
+                    }
+                    assert!(fault(&mut program, CLIENT, 14));
+                    assert_eq!(program.core.current(), None);
+                    if !handler_first {
+                        make(&mut program, SERVER, get);
+                    }
+                    let words = [14, 0x5000, 6, 0x1234];
+                    let expected = received(get, 42, abi::FAULT, words, 0);
+                    assert_eq!(registers(&program, SERVER), expected);
+                    assert_eq!(program.core.cap(program.slot(EMPTY)), Cap::Empty);
+
+                    let answer = Call {
+                        capability: PAGE_ONE,
+                        ..reply(REPLY_ONE, label)
+                    };
+                    make(&mut program, SERVER, answer);
+                    assert_eq!(state(&program, CLIENT), after);
+                    assert_eq!(registers(&program, CLIENT), before);
+                    assert_eq!(program.core.cap(program.slot(EMPTY + 1)), Cap::Empty);
+                    assert_eq!(waiting(&program, REPLY_ONE), None);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_fault_that_nobody_can_answer_stops_the_thread() {
+        for handler_first in [true, false] {
+            with_threads(|mut program| {
+                attach_handler(&mut program, CLIENT, BADGED);
+                if handler_first {
+                    make(&mut program, SERVER, recv(ENDPOINT, 0));
+                }
+                assert!(fault(&mut program, CLIENT, 13), "the handler is told");
+                if !handler_first {
+                    make(&mut program, SERVER, recv(ENDPOINT, 0));
+                }
+                assert_eq!(registers(&program, SERVER)[F.label], abi::FAULT);
+                assert_eq!(state(&program, CLIENT), State::Stopped);
+            });
+        }
+    }
+
+    #[test]
+    fn nobody_is_told_of_a_fault_without_an_endpoint() {
+        with_threads(|mut program| {
+            assert!(!fault(&mut program, CLIENT, 14));
+            assert_eq!(state(&program, CLIENT), State::Stopped);
+            // The Endpoint needs the Write right.
+            let (thread, source) = (program.slot(SERVER), program.slot(READ_ONLY));
+            let result = program.core.attach(thread, 3, source);
+            assert_eq!(result, Err(Error::MissingRight));
+            // The capability can disappear again.
+            attach_handler(&mut program, SERVER, BADGED);
+            let _ = program.core.revoke(program.slot(ENDPOINT), &mut steps(100));
+            assert!(!fault(&mut program, SERVER, 14));
+            assert_eq!(state(&program, SERVER), State::Stopped);
+            // The first program's Thread is not affected.
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+        });
+    }
+
+    /// Every way to wait.
+    const WAITS: [State; 7] = [
+        State::Sending,
+        State::Calling,
+        State::Faulting,
+        State::Receiving,
+        State::AwaitingAnswer,
+        State::AwaitingFaultAnswer,
+        State::AwaitingSignal,
+    ];
+
+    /// Lets the client wait in this way. Returns its registers. The one that takes
+    /// the result holds 0 after a call, and something else after a fault.
+    fn let_client_wait(program: &mut Program, how: State) -> [u64; REGISTERS] {
+        attach_handler(program, CLIENT, BADGED);
+        let is_receiving = matches!(how, State::Receiving | State::AwaitingSignal);
+        match how {
+            State::Sending => make(program, CLIENT, send(ENDPOINT, 1)),
+            State::Calling | State::AwaitingAnswer => make(program, CLIENT, call(ENDPOINT, 1)),
+            State::Receiving => make(program, CLIENT, recv(ENDPOINT, REPLY_ONE)),
+            State::AwaitingSignal => make(program, CLIENT, wait(NOTIFICATION)),
+            _ => {
+                switch_to(program, CLIENT);
+                program.core.save_registers(&[FILL; REGISTERS]);
+                assert!(fault(program, CLIENT, 14));
+            }
+        }
+        if matches!(how, State::AwaitingAnswer | State::AwaitingFaultAnswer) {
+            make(program, SERVER, recv(ENDPOINT, REPLY_ONE));
+        }
+        assert!(!is_receiving || program.core.current().is_none());
+        assert_eq!(state(program, CLIENT), how);
+        registers(program, CLIENT)
+    }
+
+    /// Returns the error that the client's call has if its wait ends early, or
+    /// `None` after a fault.
+    fn error_after(how: State) -> Option<Error> {
+        match how {
+            State::Faulting | State::AwaitingFaultAnswer => None,
+            State::AwaitingAnswer => Some(Error::NoReply),
+            _ => Some(Error::Cancelled),
+        }
+    }
+
+    /// Checks that the client is out of everything, that only the result of its call
+    /// has changed since `before`, and that others can use the objects.
+    fn check_wait_is_over(program: &mut Program, how: State, before: [u64; REGISTERS]) {
+        let mut expected = before;
+        if let Some(error) = error_after(how) {
+            expected[F.number] = error.number();
+        }
+        assert_eq!(registers(program, CLIENT), expected, "{how:?}");
+        let client = program.object(CLIENT);
+        let wait = load_wait(program.core.mem(), client);
+        let state = load_state(program.core.mem(), client);
+        assert_eq!(
+            wait,
+            Wait {
+                state,
+                ..Wait::NONE
+            },
+            "{how:?}"
+        );
+        program.check_rules();
+    }
+
+    #[test]
+    fn stopping_a_thread_ends_every_wait() {
+        for how in WAITS {
+            with_threads(|mut program| {
+                let before = let_client_wait(&mut program, how);
+                program.core.stop(program.slot(CLIENT)).unwrap();
+                assert_eq!(state(&program, CLIENT), State::Stopped);
+                check_wait_is_over(&mut program, how, before);
+                for object in [ENDPOINT, NOTIFICATION, REPLY_ONE] {
+                    assert_eq!(waiting(&program, object), None, "{how:?}");
+                }
+                program.core.start(program.slot(CLIENT)).unwrap();
+                assert_eq!(state(&program, CLIENT), State::Ready);
+                program.check_rules();
+            });
+        }
+    }
+
+    #[test]
+    fn destroying_a_thread_ends_every_wait() {
+        for how in WAITS {
+            with_threads(|mut program| {
+                let_client_wait(&mut program, how);
+                program.core.delete(program.slot(CLIENT));
+                program.check_rules();
+                for object in [ENDPOINT, NOTIFICATION, REPLY_ONE] {
+                    assert_eq!(waiting(&program, object), None, "{how:?}");
+                }
+                assert_eq!(program.core.sweep(&mut steps(100)), Progress::Done);
+                program.check_rules();
+                // The Reply can be used again, but nobody waits for an answer.
+                make(&mut program, OTHER, reply(REPLY_ONE, 0));
+                assert_eq!(result(&program, OTHER), Error::NoCaller.number());
+                make(&mut program, OTHER, recv(ENDPOINT, REPLY_ONE));
+                assert_eq!(state(&program, OTHER), State::Receiving);
+            });
+        }
+    }
+
+    #[test]
+    fn the_death_of_the_object_ends_every_wait() {
+        for how in WAITS {
+            with_threads(|mut program| {
+                let before = let_client_wait(&mut program, how);
+                for object in [ENDPOINT, NOTIFICATION, REPLY_ONE] {
+                    let slot = program.slot(object);
+                    while program.core.revoke(slot, &mut steps(100)) != Ok(Progress::Done) {}
+                    program.core.delete(slot);
+                    program.check_rules();
+                }
+                assert_eq!(program.core.sweep(&mut steps(100)), Progress::Done);
+                let after = match error_after(how) {
+                    Some(_) => State::Ready,
+                    None => State::Stopped,
+                };
+                assert_eq!(state(&program, CLIENT), after, "{how:?}");
+                check_wait_is_over(&mut program, how, before);
+            });
+        }
+    }
+
+    #[test]
+    fn a_receiver_goes_on_waiting_when_its_reply_dies() {
+        with_threads(|mut program| {
+            let get = recv(ENDPOINT, REPLY_ONE);
+            make(&mut program, SERVER, get);
+            program.core.delete(program.slot(REPLY_ONE));
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            assert_eq!(registers(&program, SERVER)[F.number], 0);
+            program.check_rules();
+            make(&mut program, CLIENT, call(BADGED, 5));
+            assert_eq!(result(&program, CLIENT), Error::NoReply.number());
+            let expected = received(get, 42, 5, [6, 7, 8, 9], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+        });
+    }
+
+    #[test]
+    fn a_dying_endpoint_ends_one_wait_in_each_step() {
+        with_threads(|mut program| {
+            // The wait of the current Thread has to end too, but it does not wait.
+            let object = program.object(ENDPOINT);
+            for index in [CLIENT, OTHER, 2] {
+                make(&mut program, index, send(ENDPOINT, 1));
+            }
+            let first = load_raw_waiting(program.core.mem(), object);
+            // A table that has been dying for longer.
+            let size = SizeBits::new(12).unwrap();
+            program.retype(ObjectType::CapTable(size), 1, EMPTY);
+            program.core.delete(program.slot(EMPTY));
+            let endpoint = program.slot(ENDPOINT);
+            assert_eq!(
+                program.core.revoke(endpoint, &mut steps(9)),
+                Ok(Progress::Done)
+            );
+            program.core.delete(endpoint);
+            program.check_rules();
+            // The table has its turn first.
+            assert_ne!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
+            let _ = program.core.sweep(&mut steps(1));
+            assert_eq!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
+            assert_eq!(load_raw_waiting(program.core.mem(), object), first);
+            assert_eq!(state(&program, CLIENT), State::Sending, "nothing ended yet");
+
+            let _ = program.core.sweep(&mut steps(1));
+            program.check_rules();
+            assert_eq!(state(&program, CLIENT), State::Ready);
+            assert_eq!(state(&program, OTHER), State::Sending);
+            // One Thread leaves by itself, also the first one.
+            program.core.stop(program.slot(OTHER)).unwrap();
+            program.check_rules();
+            let _ = program.core.sweep(&mut steps(2));
+            assert_eq!(state(&program, 2), State::Ready);
+            assert_ne!(program.core.oldest_dying(), Some(SlotAddr::new(object)));
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn a_dying_object_whose_threads_have_all_left_is_finished_by_the_next_step() {
+        for (object, how) in [
+            (ENDPOINT, State::Receiving),
+            (NOTIFICATION, State::AwaitingSignal),
+        ] {
+            with_threads(|mut program| {
+                let_client_wait(&mut program, how);
+                let slot = program.slot(object);
+                while program.core.revoke(slot, &mut steps(9)) != Ok(Progress::Done) {}
+                program.core.delete(slot);
+                program.core.stop(program.slot(CLIENT)).unwrap();
+                assert!(program.core.oldest_dying().is_some());
+                program.check_rules();
+                let mut budget = steps(9);
+                assert_eq!(program.core.sweep(&mut budget), Progress::Done);
+                assert_eq!(budget.left(), 8);
+                program.check_rules();
+            });
+        }
+    }
+
+    #[test]
+    fn an_endpoint_where_nobody_waits_is_finished_at_once() {
+        with_threads(|mut program| {
+            for object in [ENDPOINT, NOTIFICATION] {
+                let slot = program.slot(object);
+                assert_eq!(program.core.revoke(slot, &mut steps(9)), Ok(Progress::Done));
+                program.core.delete(slot);
+                assert_eq!(program.core.oldest_dying(), None);
+                program.check_rules();
+            }
+        });
+    }
+
+    #[test]
+    fn revoking_the_untyped_takes_a_whole_service_down() {
+        with_threads(|mut program| {
+            for index in [CLIENT, OTHER] {
+                make(&mut program, index, call(BADGED, 1));
+            }
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
+            switch_to(&mut program, 2);
+            let untyped = program.slot(4);
+            while program.core.revoke(untyped, &mut steps(1)) != Ok(Progress::Done) {
+                program.check_rules();
+            }
+            assert_eq!(program.core.oldest_dying(), None);
+            assert_eq!(program.core.first_child(untyped), None);
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+            program.check_rules();
+            // All of its RAM can be used again.
+            let size = SizeBits::new(18).unwrap();
+            program.retype(ObjectType::Untyped(size), 1, CLIENT);
+        });
+    }
+
+    #[test]
+    fn a_reply_serves_one_thread_at_a_time() {
+        with_threads(|mut program| {
+            // Another Thread waits to receive with it.
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
+            let in_use = Error::ReplyInUse;
+            fails(&mut program, OTHER, recv(ENDPOINT, REPLY_ONE), in_use);
+            fails(
+                &mut program,
+                OTHER,
+                reply_recv(ENDPOINT, REPLY_ONE, 0),
+                in_use,
+            );
+            fails(&mut program, OTHER, reply(REPLY_ONE, 0), Error::NoCaller);
+            // A caller waits for its answer.
+            make(&mut program, CLIENT, call(BADGED, 1));
+            fails(&mut program, OTHER, recv(ENDPOINT, REPLY_ONE), in_use);
+            // Any Thread with the capability can answer.
+            make(&mut program, OTHER, reply(REPLY_ONE, 7));
+            assert_eq!(registers(&program, CLIENT)[F.label], 7);
+            fails(&mut program, OTHER, reply(REPLY_ONE, 0), Error::NoCaller);
+        });
+    }
+
+    #[test]
+    fn replies_can_be_used_in_any_order() {
+        with_threads(|mut program| {
+            make(&mut program, CLIENT, call(BADGED, 1));
+            make(&mut program, OTHER, call(BADGED, 2));
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_TWO));
+            make(&mut program, SERVER, reply(REPLY_TWO, 20));
+            assert_eq!(state(&program, CLIENT), State::AwaitingAnswer);
+            assert_eq!(registers(&program, OTHER)[F.label], 20);
+            // Its caller is gone, and the server goes on.
+            program.core.stop(program.slot(CLIENT)).unwrap();
+            make(&mut program, SERVER, reply_recv(ENDPOINT, REPLY_ONE, 10));
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            assert_eq!(result(&program, CLIENT), Error::NoReply.number());
+        });
+    }
+
+    #[test]
+    fn reply_recv_answers_before_it_takes_the_next_message() {
+        with_threads(|mut program| {
+            make(&mut program, CLIENT, call(BADGED, 1));
+            make(&mut program, OTHER, call(WRITE_ONLY, 50));
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
+            let next = Call {
+                capability: PAGE_ONE,
+                ..reply_recv(ENDPOINT, REPLY_ONE, 10)
+            };
+            make(&mut program, SERVER, next);
+            // The answer is not overwritten by the message that comes after it.
+            assert_eq!(registers(&program, CLIENT)[F.label], 10);
+            assert_eq!(registers(&program, CLIENT)[F.words[3]], 14);
+            let expected = received(next, 42, 50, [51, 52, 53, 54], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(waiting(&program, REPLY_ONE), Some(program.object(OTHER)));
+        });
+    }
+
+    #[test]
+    fn checks_come_in_the_order_of_the_specification() {
+        with_threads(|mut program| {
+            // Slot 99 does not exist, slot 50 is empty, slot 4 is an Untyped.
+            let with = |call: Call, capability| Call { capability, ..call };
+            for (call, error) in [
+                (with(send(99, 0), 99), Error::InvalidSlot),
+                (with(send(50, 0), 99), Error::InvalidSlot),
+                (with(send(50, 0), 50 << 32), Error::EmptySlot),
+                (with(send(50, 0), 4), Error::EmptySlot),
+                (with(send(4, 0), 4), Error::WrongKind),
+                (with(send(NOTIFICATION, 0), 0), Error::WrongKind),
+                (with(send(READ_ONLY, 0), 50), Error::MissingRight),
+                (with(call(WRITE_ONLY, 0), 50), Error::EmptySlot),
+                (with(call(WRITE_ONLY, 0), 4), Error::CannotCopy),
+                (with(call(WRITE_ONLY, 0), PAGE_ONE), Error::MissingRight),
+                (recv(50, 99), Error::InvalidSlot),
+                (recv(50, 50), Error::EmptySlot),
+                (recv(WRITE_ONLY, 50), Error::MissingRight),
+                (recv(ENDPOINT, 50), Error::EmptySlot),
+                (recv(ENDPOINT, ENDPOINT), Error::WrongKind),
+                (with(reply(50, 0), 99), Error::InvalidSlot),
+                (with(reply(ENDPOINT, 0), 50), Error::WrongKind),
+                (with(reply(REPLY_ONE, 0), 50), Error::EmptySlot),
+                (with(reply(REPLY_ONE, 0), 4), Error::CannotCopy),
+                (reply(REPLY_ONE, 0), Error::NoCaller),
+                // This call needs a Reply.
+                (reply_recv(ENDPOINT, 0, 0), Error::InvalidSlot),
+                (
+                    with(reply_recv(ENDPOINT, 99, 0), 50 << 32),
+                    Error::InvalidSlot,
+                ),
+                (reply_recv(WRITE_ONLY, 50, 0), Error::MissingRight),
+                (reply_recv(ENDPOINT, 50, 0), Error::EmptySlot),
+                (reply_recv(ENDPOINT, 4, 0), Error::WrongKind),
+                (
+                    with(reply_recv(ENDPOINT, REPLY_ONE, 0), 4),
+                    Error::CannotCopy,
+                ),
+                (signal(50), Error::EmptySlot),
+                (signal(ENDPOINT), Error::WrongKind),
+                (signal(WAIT_ONLY), Error::MissingRight),
+                (wait(50), Error::EmptySlot),
+                (wait(ENDPOINT), Error::WrongKind),
+                (wait(SIGNAL_ONLY), Error::MissingRight),
+            ] {
+                fails(&mut program, CLIENT, call, error);
+            }
+        });
+    }
+
+    #[test]
+    fn a_call_ignores_the_registers_of_parts_that_it_does_not_have() {
+        with_threads(|mut program| {
+            // `recv` sends no capability, and `send` uses no Reply.
+            let get = Call {
+                capability: 99,
+                ..recv(ENDPOINT, 0)
+            };
+            make(&mut program, SERVER, get);
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            let message = Call {
+                reply: 99,
+                target: 99,
+                ..send(BADGED, 1)
+            };
+            make(&mut program, CLIENT, message);
+            assert_eq!(result(&program, CLIENT), 0);
+            // The receiver would send it by accident with its next answer.
+            assert_eq!(registers(&program, SERVER)[F.capability], 0);
+        });
+    }
+
+    #[test]
+    fn a_woken_thread_keeps_the_rest_of_its_turn() {
+        with_threads(|mut program| {
+            switch_to(&mut program, SERVER);
+            program.core.charge(300);
+            make(&mut program, SERVER, wait(NOTIFICATION));
+            switch_to(&mut program, OTHER);
+            // Nothing is left of this one.
+            program.core.charge(MACHINE.turn);
+            make(&mut program, OTHER, wait(NOTIFICATION));
+            make(&mut program, CLIENT, signal(NOTIFICATION));
+            make(&mut program, CLIENT, signal(NOTIFICATION));
+            make(&mut program, CLIENT, wait(NOTIFICATION));
+            // The first program's Thread was Ready before both.
+            for (index, rest) in [
+                (SERVER, MACHINE.turn - 300),
+                (2, MACHINE.turn),
+                (OTHER, MACHINE.turn),
+            ] {
+                assert_eq!(program.core.schedule(), Some(program.object(index)));
+                assert_eq!(program.core.time_left(), Some(rest));
+                let _ = program.core.stop(program.slot(index));
+            }
+        });
+    }
+
+    #[test]
+    fn threads_that_wake_each_other_use_up_their_turns() {
+        with_threads(|mut program| {
+            for index in [2, OTHER] {
+                program.core.stop(program.slot(index)).unwrap();
+            }
+            // A third Thread of the same priority has to get its turn.
+            program.core.start(program.slot(OTHER)).unwrap();
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
+            let mut runs = 0;
+            switch_to(&mut program, CLIENT);
+            // Little is left, so that the test is short.
+            program.core.charge(MACHINE.turn - 20);
+            while program.core.current() != Some(program.object(OTHER)) {
+                let call = if program.core.current() == Some(program.object(CLIENT)) {
+                    call(BADGED, 1)
+                } else {
+                    reply_recv(ENDPOINT, REPLY_ONE, 0)
+                };
+                program.core.save_registers(&call.registers());
+                // Each run is shorter than one unit of the timer.
+                program.core.charge(0);
+                handle(&mut program.core, &mut steps(1));
+                assert!(program.core.schedule().is_some());
+                runs += 1;
+                assert!(runs <= 40, "the third Thread never runs");
+            }
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn emptying_dying_objects_can_wake_the_last_threads() {
+        with_threads(|mut program| {
+            let endpoint = program.slot(ENDPOINT);
+            for index in [CLIENT, SERVER, OTHER] {
+                make(&mut program, index, recv(ENDPOINT, 0));
+            }
+            switch_to(&mut program, 2);
+            let _ = program.core.revoke(endpoint, &mut steps(9));
+            program.core.delete(endpoint);
+            program.core.stop(program.slot(2)).unwrap();
+            assert_eq!(program.core.schedule(), None);
+            let _ = program.core.sweep(&mut steps(1));
+            assert_eq!(program.core.schedule(), Some(program.object(CLIENT)));
+            assert_eq!(result(&program, CLIENT), Error::Cancelled.number());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "would be in two queues")]
+    fn a_thread_in_a_queue_cannot_be_woken() {
+        with_threads(|mut program| {
+            let client = program.object(CLIENT);
+            let (mem, watched) = program.core.parts();
+            watched.threads.make_ready(mem, client);
+        });
+    }
+
+    /// The slots of the random test: four Threads, two Endpoints, two Notifications,
+    /// two Replies and two Pages, each with a slot for a copy.
+    const THREADS: [u64; 4] = [2, CLIENT, SERVER, OTHER];
+
+    /// Returns the type of the object that slot `index` holds in the random test, or
+    /// `None` for a copy.
+    fn random_type(index: u64) -> Option<ObjectType> {
+        match index {
+            20 | 21 => Some(ObjectType::Endpoint),
+            24 | 25 => Some(ObjectType::Notification),
+            28 | 29 => Some(ObjectType::Reply),
+            32 | 33 => Some(ObjectType::Page),
+            _ => None,
+        }
+    }
+
+    /// Does one random thing as the current Thread. Returns the number of a call for
+    /// messages that has succeeded or that waits.
+    fn random_step(program: &mut Program, numbers: &mut Numbers) -> Option<u64> {
+        let slot = 20 + numbers.below(16);
+        let mut index = numbers.one_of(&THREADS);
+        if program.core.cap(program.slot(index)) == Cap::Empty {
+            index = 2;
+        }
+        match numbers.below(24) {
+            0 => program.core.stop(program.slot(index)).unwrap(),
+            1 => program.core.start(program.slot(index)).unwrap(),
+            2 => program.core.delete(program.slot(slot)),
+            3 => {
+                let badge = numbers.one_of(&[0, 1, 2, 4]);
+                let source = slot & !2;
+                let (source, target) = (program.slot(source), program.slot(source | 2));
+                let rights = Rights::from_bits(numbers.one_of(&[7, 7, 6, 3, 1]));
+                let _ = program.core.copy(source, target, rights, badge);
+            }
+            4 => {
+                let _ = program.core.fault([14, 1, 2, 3]);
+            }
+            5 => {
+                let (thread, source) = (program.slot(index), program.slot(20 + (slot & 3)));
+                let _ = program.core.attach(thread, 3, source);
+            }
+            6 => {
+                let _ = program.core.revoke(program.slot(slot), &mut steps(1));
+            }
+            7 => {
+                let priority = Priority::new(numbers.one_of(&[39, 40, 40, 41])).unwrap();
+                program
+                    .core
+                    .set_priority(program.slot(index), priority)
+                    .unwrap();
+            }
+            8 if index != 2 => program.core.delete(program.slot(index)),
+            // Everything but the first Thread was made from this Untyped.
+            9 if numbers.below(4) == 0 => {
+                let budget = u32::try_from(1 + numbers.below(30)).unwrap();
+                let _ = program.core.revoke(program.slot(4), &mut steps(budget));
+            }
+            _ => return random_message(program, numbers),
+        }
+        None
+    }
+
+    /// Makes one random call for messages. Returns its number unless it has failed.
+    fn random_message(program: &mut Program, numbers: &mut Numbers) -> Option<u64> {
+        let [endpoint, notification, reply, page] =
+            [20, 24, 28, 32].map(|first| first + numbers.below(4));
+        let number = number::SEND + numbers.below(7);
+        let first = match number {
+            number::REPLY => reply,
+            number::SIGNAL | number::WAIT => notification,
+            _ => endpoint,
+        };
+        let call = Call {
+            number,
+            first,
+            label: numbers.below(2),
+            words: [1, 2, 3, 4],
+            capability: numbers.one_of(&[0, 0, page, endpoint]),
+            target: numbers.one_of(&[0, 20 + numbers.0 % 16]),
+            reply: numbers.one_of(&[0, reply, reply, reply]),
+        };
+        let caller = program.core.current()?;
+        program.core.save_registers(&call.registers());
+        handle(&mut program.core, &mut steps(1));
+        let result = load_registers(program.core.mem(), caller)[F.number];
+        (result == 0).then_some(number)
+    }
+
+    /// Makes sure that a Thread is current, and that the objects exist.
+    fn refill(program: &mut Program, numbers: &mut Numbers) {
+        for index in 20..36 {
+            if let Some(kind) = random_type(index)
+                && program.core.cap(program.slot(index)) == Cap::Empty
+                && numbers.below(8) == 0
+            {
+                program.retype(kind, 1, index);
+            }
+        }
+        for index in [CLIENT, SERVER, OTHER] {
+            if program.core.cap(program.slot(index)) == Cap::Empty && numbers.below(4) == 0 {
+                program.make_thread(index, 40);
+                program.core.start(program.slot(index)).unwrap();
+            }
+        }
+        while program.core.schedule().is_none() {
+            // As the kernel does before it gives up.
+            if program.core.sweep(&mut steps(1)) == Progress::Done {
+                let slot = program.slot(2);
+                program.core.stop(slot).unwrap();
+                program.core.start(slot).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn random_messages_keep_the_rules() {
+        let (seeds, length) = if cfg!(miri) { (1, 30) } else { (60, 400) };
+        let mut successes = [0; 7];
+        for seed in 1..=seeds {
+            with_program(|mut program| {
+                let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15 ^ seed);
+                for index in [CLIENT, SERVER, OTHER] {
+                    program.make_thread(index, 40);
+                }
+                for step in 0..length {
+                    refill(&mut program, &mut numbers);
+                    program.core.charge(numbers.below(400));
+                    if let Some(number) = random_step(&mut program, &mut numbers) {
+                        successes[usize::try_from(number - number::SEND).unwrap()] += 1;
+                    }
+                    if !cfg!(miri) {
+                        assert_eq!(program.broken_rule(), None, "seed {seed}, step {step}");
+                    }
+                    if numbers.below(4) == 0 {
+                        let _ = program.core.sweep(&mut steps(1));
+                        program.check_rules();
+                    }
+                }
+            });
+        }
+        if !cfg!(miri) {
+            assert!(successes.iter().all(|count| *count >= 30), "{successes:?}");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    //! Each proof has a window onto only the parts of the objects that it needs.
+    //!
+    //! **Not proved:** anything about more than three Threads at one object, and that
+    //! the calls use these functions correctly. The tests cover some of both.
+
+    use super::*;
+    use crate::machine::REGISTERS;
+    use crate::mem::proving::{Ram, window_of_three};
+
+    /// Where three Threads are.
+    const THREADS: [PhysAddr; 3] = [
+        PhysAddr::new(0x1000),
+        PhysAddr::new(0x1800),
+        PhysAddr::new(0x2000),
+    ];
+
+    /// Where the fields of a Thread begin.
+    const FIELDS: u64 = 256;
+
+    /// An Endpoint or Notification where the Threads wait. It lies in the saved
+    /// registers of the first Thread, because the window has no more room. The
+    /// functions for queues do not touch those.
+    const IN_REGISTERS: PhysAddr = PhysAddr::new(0x1140);
+
+    /// Reports whether the queue holds exactly `expected`, in this order and as a
+    /// ring.
+    fn holds(mem: &Window, expected: &[PhysAddr]) -> bool {
+        let mut holds = load_waiting(mem, IN_REGISTERS) == expected.first().copied();
+        let mut previous = expected.last().copied();
+        for (position, thread) in expected.iter().enumerate() {
+            let next = expected.get(position + 1).or(expected.first()).copied();
+            holds &= load_link(mem, *thread, PREVIOUS) == previous;
+            holds &= load_link(mem, *thread, NEXT) == next;
+            previous = Some(*thread);
+        }
+        holds
+    }
+
+    /// Three Threads join a queue, and leave it in any order. It is a ring after each
+    /// step, the others keep their order, and who has left has no links.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_ring_stays_a_ring() {
+        let mut rams = [const { Ram([0; 32]) }; 3];
+        let mut mem = window_of_three(&mut rams, THREADS.map(|thread| thread.plus(FIELDS)));
+        let [a, b, c] = THREADS;
+        join_ring(&mut mem, IN_REGISTERS, a);
+        assert!(holds(&mem, &[a]));
+        join_ring(&mut mem, IN_REGISTERS, b);
+        assert!(holds(&mem, &[a, b]));
+        join_ring(&mut mem, IN_REGISTERS, c);
+        assert!(holds(&mem, &[a, b, c]));
+
+        let (gone, rest) = match kani::any::<u8>() {
+            0 => (a, [b, c]),
+            1 => (b, [a, c]),
+            _ => (c, [a, b]),
+        };
+        leave_ring(&mut mem, IN_REGISTERS, gone);
+        assert!(holds(&mem, &rest));
+        assert!(load_link(&mem, gone, NEXT).is_none());
+        assert!(load_link(&mem, gone, PREVIOUS).is_none());
+
+        let [first, second] = rest;
+        let (gone, last) = if kani::any() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        leave_ring(&mut mem, IN_REGISTERS, gone);
+        assert!(holds(&mem, &[last]));
+        leave_ring(&mut mem, IN_REGISTERS, last);
+        assert!(holds(&mem, &[]));
+        assert!(load_link(&mem, last, NEXT).is_none());
+        assert!(load_link(&mem, last, PREVIOUS).is_none());
+    }
+
+    /// The Thread of the proofs below. Two parts of the window show its fields.
+    const THREAD: PhysAddr = THREADS[0];
+    /// The object where it waits, and its Reply, in the third part.
+    const OBJECT: PhysAddr = PhysAddr::new(0x4000);
+    const ITS_REPLY: PhysAddr = PhysAddr::new(0x4040);
+
+    /// Returns a window onto the fields of the Thread and onto the two objects.
+    fn window_of_one(rams: &mut [Ram; 3]) -> Window {
+        let starts = [THREAD.plus(FIELDS), THREAD.plus(FIELDS + 256), OBJECT];
+        window_of_three(rams, starts)
+    }
+
+    /// Returns any wait that rules 17 and 18 allow.
+    fn any_wait() -> Wait {
+        let badge = kani::any();
+        let place = Some(OBJECT);
+        let reply = Some(ITS_REPLY);
+        let (state, place, reply, badge, words) = match kani::any::<u8>() {
+            0 => (State::Sending, place, None, badge, [0; 4]),
+            1 => (State::Calling, place, None, badge, [0; 4]),
+            2 => (State::Faulting, place, None, badge, kani::any()),
+            3 => (State::Receiving, place, None, 0, [0; 4]),
+            4 => (State::Receiving, place, reply, 0, [0; 4]),
+            5 => (State::AwaitingAnswer, None, reply, 0, [0; 4]),
+            6 => (State::AwaitingFaultAnswer, None, reply, 0, [0; 4]),
+            _ => (State::AwaitingSignal, place, None, 0, [0; 4]),
+        };
+        Wait {
+            state,
+            place,
+            reply,
+            badge,
+            words,
+        }
+    }
+
+    /// Reports whether the Thread waits as `expected` says. Compares the words one by
+    /// one, because comparing the arrays goes through every byte, which takes many
+    /// more steps to prove.
+    fn waits_as(mem: &Window, expected: Wait) -> bool {
+        let wait = load_wait(mem, THREAD);
+        let [one, two, three, four] = wait.words;
+        let [first, second, third, fourth] = expected.words;
+        wait.state == expected.state
+            && wait.place == expected.place
+            && wait.reply == expected.reply
+            && wait.badge == expected.badge
+            && one == first
+            && two == second
+            && three == third
+            && four == fourth
+    }
+
+    /// Reports whether the Thread waits for nothing, is in no queue, and neither
+    /// object names it.
+    fn is_free(mem: &Window) -> bool {
+        waits_as(mem, Wait::NONE)
+            && load_link(mem, THREAD, NEXT).is_none()
+            && load_link(mem, THREAD, PREVIOUS).is_none()
+            && load_waiting(mem, OBJECT).is_none()
+            && load_waiting(mem, ITS_REPLY).is_none()
+    }
+
+    /// Ending any wait leaves no link in either direction, and the Thread Stopped.
+    /// Only the result of a call changes, and after a fault no register at all.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn ending_a_wait_leaves_nothing_behind() {
+        let mut rams = [const { Ram([0; 32]) }; 3];
+        let mut mem = window_of_one(&mut rams);
+        let (result, position): (usize, usize) = (kani::any(), kani::any());
+        // TRUST: `Machine::assert_valid` stops the kernel for any other position.
+        kani::assume(result < REGISTERS && position < REGISTERS);
+        let value = kani::any();
+        store_register(&mut mem, THREAD, position, value);
+
+        let mut threads = Scheduler::new(1000, result);
+        let wait = any_wait();
+        start_wait(&mut mem, &mut threads, THREAD, wait);
+        assert!(waits_as(&mem, wait));
+        assert!(load_waiting(&mem, OBJECT) == wait.place.and(Some(THREAD)));
+        assert!(load_waiting(&mem, ITS_REPLY) == wait.reply.and(Some(THREAD)));
+
+        let was_in_a_call = end_wait(&mut mem, THREAD, result);
+        assert!(is_free(&mem));
+        let is_fault = matches!(wait.state, State::Faulting | State::AwaitingFaultAnswer);
+        assert!(was_in_a_call != is_fault);
+        let now = load_register(&mem, THREAD, position);
+        if is_fault || position != result {
+            assert!(now == value);
+        } else if wait.state == State::AwaitingAnswer {
+            assert!(now == Error::NoReply.number());
+        } else {
+            assert!(now == Error::Cancelled.number());
+        }
+    }
+
+    /// When a Reply dies, it and its Thread forget each other. A Thread that waits to
+    /// receive stays in its queue. Any other is Ready after a call and Stopped after
+    /// a fault.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    #[kani::unwind(5)]
+    fn a_dying_reply_lets_go_of_its_thread() {
+        let mut rams = [const { Ram([0; 32]) }; 3];
+        let mut mem = window_of_one(&mut rams);
+        let mut threads = Scheduler::new(1000, 0);
+        let wait = any_wait();
+        // TRUST: this chooses the cases that the proof is about. In the others, the
+        // Reply names no Thread, and the function returns at once.
+        kani::assume(wait.reply.is_some());
+        start_wait(&mut mem, &mut threads, THREAD, wait);
+
+        forget_reply(&mut mem, &mut threads, ITS_REPLY);
+        assert!(load_waiting(&mem, ITS_REPLY).is_none());
+        let mut expected = Wait::NONE;
+        match wait.state {
+            State::Receiving => {
+                expected = Wait {
+                    reply: None,
+                    ..wait
+                };
+                assert!(load_waiting(&mem, OBJECT) == Some(THREAD));
+                assert!(load_link(&mem, THREAD, NEXT) == Some(THREAD));
+            }
+            State::AwaitingAnswer => expected.state = State::Ready,
+            _ => assert!(is_free(&mem)),
+        }
+        assert!(waits_as(&mem, expected));
+    }
+}

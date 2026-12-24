@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/abi", "crates/kcore", "kernel", "user/ktest", "xtask"]
+exclude = ["legacy"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(kani)"] }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+# TRUST: the reference is built with private items, so these links work.
+private_intra_doc_links = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+ignore_without_reason = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+# Tests keep all debug checks, but some of them make millions of calls.
+[profile.test]
+opt-level = 1

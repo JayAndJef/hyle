@@ -1,0 +1,181 @@
+# Design: booting into the first program
+
+This page says how the kernel gets from the bootloader to the first instruction of a program. [Calling the kernel](../spec/abi.md) says what that program finds.
+
+What happens on every later entry into the kernel is in [Threads and address spaces](threads.md).
+
+## What the kernel starts with
+
+Limine, the bootloader, loads the kernel and the first program into RAM and switches the processor to 64-bit mode. It leaves a list of which RAM is free, and its own page tables, stack and descriptor tables. The kernel replaces all of these before it runs a program, because it cannot check them.
+
+## Steps
+
+1. Set up the serial port, so that errors can be reported.
+2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
+3. Read what Limine left: the list of RAM, where the kernel is, and the file of the first program.
+4. Take RAM for the kernel's own page tables, and build them.
+5. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Then switch to its page tables.
+6. Split what is left into Untypeds.
+7. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
+8. Fill in the boot information and jump to the program.
+
+Steps 4 and 5 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 5, because it is the hardest to find room for.
+
+Step 5 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 5. Everything after that uses only the kernel's own mappings.
+
+## The kernel's address space
+
+| Address | What | Access |
+|---|---|---|
+| Below `0x8000_0000_0000` | The running program | As its page tables say |
+| `0xffff_8000_0000_0000` + physical address | All free RAM, and the tables and objects taken from it | Read and write |
+| `0xffff_ffff_8000_0000` and up | The kernel's code | Read and execute |
+| After the code | Constants | Read |
+| After the constants | Variables and stacks | Read and write |
+| `0xffff_ffff_c000_0000` and up | The registers of the interrupt controllers for devices | Read and write, not cached |
+
+No mapping is both writable and executable. The kernel can still write to a program's code, through its mapping of all RAM. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
+
+The upper half is the same in every address space and never changes after boot. The top table of each address space points to the same lower tables for it. So a change to one address space never has to be copied into another.
+
+Two processor features back this up. **SMEP** stops the kernel from executing a program's memory, and **SMAP** from reading or writing it. The kernel never has a reason to do either. If the processor lacks one of them, the kernel says so on the serial port and continues.
+
+The kernel sets the control registers `cr0` and `cr4` completely, clears the register for extra segments (LDT), and turns `sysenter` off. What the firmware left in them could otherwise open a way into the kernel.
+
+**No defence:** the kernel maps all RAM in every address space. On processors with the Meltdown flaw, a program can read it. Newer ones do not have this flaw.
+
+## RAM with holes
+
+The free RAM of a computer is not one block. A 16 GiB machine typically has one below 3 GiB and one above 4 GiB, and device registers in between. So a `Window` covers up to 16 blocks, and an address in a hole is outside it. If there are more than 16 blocks, the kernel uses the 16 largest. The others are usually a few pages each, and stay unused.
+
+RAM that Limine used for itself also stays unused. It is a few MiB. The QEMU gate boots twice with half of the RAM above 4 GiB, through BIOS and through UEFI.
+
+## Entering the kernel
+
+There is one kernel stack, because only one thing happens in the kernel at a time. Both ways in, `syscall` and a fault, save all registers of the program on it in the same layout. The handler gets them as one `Registers` structure and may change them. Then the kernel loads them back and returns.
+
+**The return always uses `iretq`.** The faster `sysretq` has a known trap: if the program's next address is not a valid one, the processor faults while it is still in kernel mode but already uses the program's stack. Checking every address would avoid that, and a mistake there would be a security hole. `sysretq` can come later, if measurements show a need.
+
+**Faults that can strike at any moment** get stacks of their own: the non-maskable interrupt, the double fault, the machine check and the debug exception. The first three stop the kernel. A program can cause a debug exception on purpose, so that one stops only its Thread, unless it happened in the kernel.
+
+**A fault in the kernel itself** is a bug. The kernel prints which fault it was and where, and stops. If printing causes another fault, it sends one fixed line and stops.
+
+**The linker script must place every section.** Boot maps only what lies between `kernel_start` and `kernel_end`. The linker puts sections that the script does not name after the end, where using them causes a fault.
+
+Interrupts are on while a program runs, and off in the kernel. Before the first program starts, boot turns off the old interrupt controller and sets up the [timer](threads.md#the-timer).
+
+## Handling a call
+
+The `kernel` crate passes the registers on. `kcore` does the rest:
+
+```rust,ignore
+// kcore::ops
+impl Core {
+    /// Boot only. Makes a Thread or AddressSpace by hand at `object`. Clears the
+    /// RAM of a Thread and gives it its first registers. The tables of an
+    /// AddressSpace must be filled already. It marks their entries as made at boot.
+    pub fn boot_object(&mut self, target: SlotAddr, kind: BootObject, object: PhysAddr);
+    /// Boot only. Gives a Thread its priority and starts it.
+    pub fn boot_start(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error>;
+    /// Returns the current Thread, or `None` if it has stopped, given up its turn
+    /// or died.
+    pub fn current(&self) -> Option<PhysAddr>;
+    /// Finds the slot that the current Thread calls `name`.
+    pub fn find(&self, name: SlotName) -> Result<SlotAddr, Error>;
+}
+pub enum BootObject { Thread, AddressSpace }
+
+// kcore::calls
+pub enum Outcome {
+    /// Put this into `rax`: 0, or the number of an error.
+    Return(u64),
+    /// Let interrupts in, then make the same call again.
+    Again,
+    /// The caller is not the current Thread any more: the call destroyed or
+    /// stopped it, or it let others run.
+    NotCurrent,
+}
+pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome;
+```
+
+**The current Thread can die** during any call, also through the background emptying. `Core` therefore remembers its address and forgets it in the step that deletes its last capability. After every entry the kernel asks which Thread runs next.
+
+`call` handles the five calls on capabilities. The `kernel` crate handles the two debug calls itself, because they are about hardware.
+
+## Planning the use of RAM
+
+Which RAM becomes what is arithmetic, so it lives in `kcore`, where tests can try unusual memory maps:
+
+```rust,ignore
+// kcore::boot
+/// A block of free RAM.
+pub struct Block { pub start: PhysAddr, pub len: u64 }
+
+/// The free blocks, and what has been taken from them.
+pub struct FreeRam { /* up to 16 blocks */ }
+impl FreeRam {
+    /// Starts without any RAM.
+    pub const fn new() -> Self;
+    /// Adds a block, cut down to whole pages. Keeps the 16 largest. Refuses a
+    /// block that overlaps one it has, and any block after the first `take`.
+    pub fn add(&mut self, block: Block) -> Result<(), BootError>;
+    /// Returns the blocks in address order, including what was taken from them.
+    pub fn blocks(&self) -> &[Block];
+    /// Takes `size` bytes at a multiple of `size`, from the largest piece in
+    /// which they fit.
+    pub fn take(&mut self, size: SizeBits) -> Result<PhysAddr, BootError>;
+    /// Splits all that is left into the largest possible aligned powers of two,
+    /// of at least 4 KiB, and returns them one by one, largest first.
+    pub fn next_untyped(&mut self) -> Option<(PhysAddr, SizeBits)>;
+}
+
+/// The size of the first program's CapTable for this much RAM.
+pub fn table_size(ram: u64) -> SizeBits;
+```
+
+`take` leaves a gap if the block does not start at a multiple of `size`. The gap stays free: `take` splits the block, and the part before the object remains available. There can be at most 32 free pieces. A `take` that would make more fails and changes nothing. Taking large objects first avoids this.
+
+`next_untyped` has no limit of its own. The kernel stops asking when the boot information or the CapTable is full. Only the smallest pieces are lost then, because the largest come first.
+
+## Reading the first program
+
+`kcore::elf` reads an ELF file. The file comes from the same disc as the kernel and is trusted like it, but a damaged file must lead to a clear error and never to an access outside it.
+
+```rust,ignore
+// kcore::elf
+pub struct Program<'a> { /* the file */ }
+impl<'a> Program<'a> {
+    /// Checks the header and every segment.
+    pub fn new(file: &'a [u8]) -> Result<Self, BootError>;
+    /// Returns the address of the first instruction.
+    pub fn entry(&self) -> u64;
+    /// Returns segment number `index`, or `None` after the last one.
+    pub fn segment(&self, index: usize) -> Option<Segment<'a>>;
+}
+/// A part of the program that goes to one place with one kind of access.
+pub struct Segment<'a> {
+    pub address: u64, pub bytes: &'a [u8], pub size: u64,
+    pub writable: bool, pub executable: bool,
+}
+```
+
+Checks: 64-bit, little-endian, x86-64, format version 1, segment table entries of 56 bytes, fixed addresses. Each segment starts at a multiple of 4,096, lies between `0x1000` and `0x7fff_0000_0000`, shares no page with another one, and is not both writable and executable. The entry point lies in an executable segment.
+
+**A program needs its own linker script** to pass these checks. It must list three segments under `PHDRS` (code, constants, variables) and align each to 4,096. Without that, the linker starts segments in the middle of a page. `user/ktest/linker.ld` is an example.
+
+## A `Window` with several blocks
+
+`Window::new` describes the first block. A second function adds more:
+
+```rust,ignore
+impl Window {
+    /// Adds another block. Returns `false` if there are 16 already, or if it
+    /// overlaps one of them.
+    ///
+    /// # Safety
+    /// As for `Window::new`.
+    pub unsafe fn add(&mut self, base: *mut u8, start: PhysAddr, len: u64) -> bool;
+}
+```
+
+An access must lie completely in one block, even if two blocks touch.

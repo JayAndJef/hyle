@@ -1,0 +1,30 @@
+name: CI
+
+# Runs the quick checks when a pull request is merged into main. The others take hours
+# of paid machine time, so they run locally: cargo xtask ci
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+# Each job runs gates from xtask, so a failure here can be repeated locally with
+# the same command. rustup installs the compiler named in rust-toolchain.toml.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The trust report compares with the last milestone tag.
+          fetch-depth: 0
+      - name: Install mdBook
+        run: cargo install --locked mdbook@0.5.4
+      - run: cargo xtask check
+      - name: List what the checks take on trust
+        run: cargo xtask trust
