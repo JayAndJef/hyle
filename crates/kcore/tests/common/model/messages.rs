@@ -525,7 +525,12 @@ impl Model {
     /// others."
     pub(super) fn move_callers(&mut self, endpoint: u64) {
         if let Some(callers) = self.callers.remove(&endpoint) {
-            self.waiting.entry(endpoint).or_default().extend(callers);
+            let queue = self.waiting.entry(endpoint).or_default();
+            let was_empty = queue.is_empty();
+            queue.extend(callers.iter().copied());
+            if callers.len() > 1 && !was_empty {
+                self.happened("an Endpoint dies with two callers and a queue".to_owned());
+            }
         }
     }
 
