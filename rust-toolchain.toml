@@ -4,4 +4,5 @@
 channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt", "rust-src"]
-targets = ["x86_64-unknown-none", "aarch64-unknown-none"]
+# The kernel, the programs, and the core for a second kind of processor.
+targets = ["x86_64-unknown-none", "x86_64-unknown-linux-gnu", "aarch64-unknown-none"]

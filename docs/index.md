@@ -35,4 +35,4 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).

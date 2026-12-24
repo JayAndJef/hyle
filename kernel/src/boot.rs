@@ -20,6 +20,7 @@ use crate::arch::x86_64::entry::register_format;
 use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
+use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
 use crate::bootloader::{self, Answers, Archive, Limine};
 use crate::firmware::{self, Firmware, Problem};
@@ -160,6 +161,8 @@ pub struct Booted {
     pub turn: u64,
     /// The interrupt controllers for devices.
     pub io_apics: IoApics,
+    /// The registers for floating point and vectors.
+    pub vectors: VectorRegisters,
 }
 
 /// Builds everything the first program needs, and turns the timer on. Interrupts
@@ -177,6 +180,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         (features.smep, "SMEP"),
         (features.smap, "SMAP"),
         (features.umip, "UMIP"),
+        (features.fsgsbase, "FSGSBASE"),
         (features.machine_check, "machine checks"),
     ] {
         if !present {
@@ -238,6 +242,8 @@ pub fn prepare() -> Result<Booted, Failure> {
     // they are now. Nothing from Limine is used after this.
     unsafe { cpu::set_top_table(taken.space.raw()) };
 
+    let vectors = VectorRegisters::start(&features).map_err(Failure::Cpu)?;
+    report!("locOS: programs can use {vectors}");
     cpu::set_caching_types();
     pic::disable();
     let time = apic::start().map_err(Failure::Cpu)?;
@@ -249,6 +255,7 @@ pub fn prepare() -> Result<Booted, Failure> {
     let machine = Machine {
         tables: taken.format,
         registers: register_format(),
+        vectors: vectors.format(),
         turn: time.turn,
         message_address: MESSAGES | processor << 12,
         first_vector: apic::FIRST_DEVICE,
@@ -257,6 +264,7 @@ pub fn prepare() -> Result<Booted, Failure> {
     Ok(Booted {
         core: build_core(&taken, &mut ram, blocks, machine, wiring, time.clock_rate)?,
         io_apics,
+        vectors,
         kernel_table: taken.kernel_table,
         turn: machine.turn,
     })

@@ -20,8 +20,8 @@ use kernel::{Kernel, Manner, Pretend, Real};
 use machine::{BootSpace, ODD, X86};
 use mem::Ram;
 use model::{
-    Capability, Entry, Found, Held, Kind, Model, Order, PAGE, Picture, Place, SLOT, Step, Thread,
-    Tree, children_in,
+    Capability, Contents, Entry, Found, Held, Kind, Model, Order, PAGE, Picture, Place, SLOT, Step,
+    Thread, Tree, Vectors, children_in,
 };
 
 /// Where RAM starts. It is not 0, so mixing up a physical address and an offset
@@ -400,6 +400,10 @@ pub struct Os {
     log: Vec<String>,
     /// How often each result came up.
     pub tally: BTreeMap<String, u32>,
+    /// What the last program to run found in its vector registers, and the mark that it
+    /// left there. Every run leaves another one.
+    pub found: Option<Vectors>,
+    pub mark: u64,
 }
 
 impl Os {
@@ -420,6 +424,8 @@ impl Os {
             seen: Picture::default(),
             log: Vec::new(),
             tally: BTreeMap::new(),
+            found: None,
+            mark: 0xdead_0000_0000_0000,
         };
         os.look();
         os.compare();
@@ -678,15 +684,28 @@ impl Os {
         told
     }
 
-    /// Lets the kernel choose who runs now.
+    /// Lets the kernel choose who runs now, and lets that program use its vector
+    /// registers.
     pub fn schedule(&mut self) -> Option<u64> {
         self.log("schedule()".to_owned());
         let actual = self.kernel.schedule();
+        self.mark += 1;
+        self.found = self.kernel.use_vectors(self.mark);
         self.look();
         if self.closely() {
             let before = self.model.current();
             let expected = self.model.schedule();
             self.same("schedule", &actual, &expected);
+            let expected_vectors = self.model.use_vectors(self.mark);
+            self.same("the vector registers", &self.found, &expected_vectors);
+            if let Some(Vectors { is_large, contents }) = self.found {
+                let size = if is_large { "large" } else { "small" };
+                let what = match contents {
+                    Contents::First => "its first vector registers",
+                    _ => "its own vector registers",
+                };
+                self.count(format!("a {size} Thread finds {what}"));
+            }
             if before.is_some() && before != expected {
                 self.count("a Thread was displaced".to_owned());
             }
@@ -696,6 +715,9 @@ impl Os {
             if actual.is_some() && self.seen.top.is_none() {
                 self.count("the current Thread lost its address space".to_owned());
             }
+        }
+        if matches!(self.found, Some(found) if found.contents == Contents::Rubbish) {
+            self.fail("the vector registers belong to nobody");
         }
         self.settle("schedule", &Ok(actual.is_some()));
         actual
@@ -1166,7 +1188,8 @@ impl Os {
         }
     }
 
-    fn count(&mut self, what: String) {
+    /// Notes that something came up, for the tally.
+    pub fn count(&mut self, what: String) {
         *self.tally.entry(what).or_insert(0) += 1;
     }
 

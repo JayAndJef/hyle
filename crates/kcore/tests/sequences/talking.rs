@@ -6,6 +6,9 @@
 //! chooses a client and a server, gives them what they need, and lets each make its
 //! call. [`Run::gather`] lets several Threads wait in one place, and
 //! [`Run::end_something`] takes away what somebody waits for.
+//!
+//! [`Run::replace_thread`] is for the vector registers. Chance alone almost never puts
+//! a new Thread where the last one that ran has died.
 
 use kcore::cap::Rights;
 use proptest::sample::Index;
@@ -596,6 +599,44 @@ impl Run {
         }
         if call == RECV && dice.roll(2) == 0 {
             self.ring_somebody(op, dice);
+        }
+    }
+
+    /// Empties an Untyped twice, and lets a Thread that starts at its first byte run
+    /// after each time. The first one still owns the vector registers when it dies.
+    pub(super) fn replace_thread(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let model = self.os.model();
+        let untypeds = self.os.layout.untypeds.iter();
+        let mut sources: Vec<_> = untypeds.filter(|untyped| !untyped.device).collect();
+        // The one whose loss disturbs the other operations least.
+        let children = |slot: u64| model.child_count(self.os.layout.table + slot * SLOT);
+        sources.sort_by_key(|untyped| children(untyped.slot));
+        let (slot, start) = (self.own(sources[0].slot), sources[0].start);
+        let mut last = None;
+        for _ in 0..2 {
+            let revoked = self.os.finish(&Call::Revoke { slot }, op.steps);
+            let table = self.os.layout.table;
+            let empty = (1..=20).find(|index| {
+                let model = self.os.model();
+                model.cap(table + index * SLOT).is_none()
+            });
+            let (Ok(()), Some(empty)) = (revoked, empty) else {
+                return;
+            };
+            let target = self.own(empty);
+            let size = 11 + dice.roll(2);
+            if self.os.retype(slot, Kind::Thread, size, 1, target) != Ok(())
+                || self.object(target) != start
+                || !self.prepare(target, start)
+                || !self.let_run(start)
+            {
+                return;
+            }
+            if last.replace(start) == Some(start) {
+                self.os
+                    .count("a Thread runs in the place of a dead one".to_owned());
+            }
         }
     }
 

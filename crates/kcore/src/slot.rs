@@ -231,7 +231,7 @@ mod tests {
             let slot = place(1);
             clear_slot(&mut mem, slot);
             let cap = Cap::Dying {
-                container: crate::cap::Container::Thread,
+                container: crate::cap::Container::Thread(crate::cap::ThreadSize::Large),
                 position: 3,
                 older: Some(place(2)),
                 newer: Some(place(3)),

@@ -30,7 +30,7 @@ use kcore::machine::Machine;
 use devices::Lines;
 pub use mappings::{Access, By, Entry, entry_address, indices};
 use threads::Rules;
-pub use threads::{Priorities, State, Thread};
+pub use threads::{Contents, Priorities, State, Thread, Vectors};
 
 /// The size of a slot, and of the smallest object.
 pub const SLOT: u64 = 64;
@@ -77,8 +77,9 @@ impl Kind {
         u64::try_from(at.unwrap()).unwrap()
     }
 
-    /// Returns the power of two that is the size of this type, or `None` if the
-    /// program chooses it.
+    /// Returns the power of two that is the size of this type if a call gives the
+    /// size 0, or `None` if the program must choose one. For a Thread it can choose 12
+    /// too.
     pub fn fixed_bits(self) -> Option<u8> {
         match self {
             Self::Untyped | Self::CapTable | Self::Interrupts | Self::Ports => None,
@@ -428,6 +429,9 @@ pub struct Model {
     /// The Thread that uses each Notification in `recv` or `reply_recv`. It is in
     /// `waiting` too, but at the Endpoint.
     receivers: BTreeMap<u64, u64>,
+    /// The number in the vector registers of each live Thread that has run. All others
+    /// have the first values.
+    marks: BTreeMap<u64, u64>,
     /// What the kernel was told about turns and registers.
     rules: Rules,
     lines: Lines,
@@ -461,6 +465,7 @@ impl Model {
             waiting: BTreeMap::new(),
             bits: BTreeMap::new(),
             receivers: BTreeMap::new(),
+            marks: BTreeMap::new(),
             rules: Rules::new(machine),
             lines: Lines::default(),
             events: Vec::new(),
@@ -644,6 +649,8 @@ impl Model {
             Kind::Untyped if (6..=47).contains(&size) => u8::try_from(size).unwrap(),
             Kind::CapTable if (7..=47).contains(&size) => u8::try_from(size).unwrap(),
             Kind::Untyped | Kind::CapTable => return Err(Error::InvalidSize),
+            // "For a Thread it is 11, or 12 for one that can use AVX-512. 0 means 11."
+            Kind::Thread if matches!(size, 11 | 12) => u8::try_from(size).unwrap(),
             _ if size != 0 => return Err(Error::InvalidSize),
             _ => kind.fixed_bits().unwrap(),
         };
@@ -749,7 +756,8 @@ impl Model {
                 Rc::make_mut(&mut self.pages).insert(address, vec![0; 4096]);
             }
             if order.kind == Kind::Thread {
-                self.threads.insert(address, self.rules.new_thread());
+                self.threads
+                    .insert(address, self.rules.new_thread(order.bits));
             }
             if order.kind != Kind::Untyped && !untyped.device {
                 let dirty = Rc::make_mut(&mut self.dirty);
@@ -1216,6 +1224,14 @@ impl Sabotage<'_> {
     /// Changes the order in the queue of a priority.
     pub fn queue(&mut self, priority: u64) -> &mut Vec<u64> {
         self.0.queues.entry(priority).or_default()
+    }
+
+    /// Lets a Thread find this in its vector registers.
+    pub fn set_mark(&mut self, thread: u64, mark: Option<u64>) {
+        match mark {
+            Some(mark) => drop(self.0.marks.insert(thread, mark)),
+            None => drop(self.0.marks.remove(&thread)),
+        }
     }
 
     /// Changes a Thread.

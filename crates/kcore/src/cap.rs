@@ -83,6 +83,27 @@ impl Rights {
     }
 }
 
+/// Whether a Thread has 2,048 or 4,096 bytes. That says which vector registers it
+/// has, and never changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadSize {
+    /// 2,048 bytes.
+    Small,
+    /// 4,096 bytes, with room for the registers of AVX-512.
+    Large,
+}
+
+impl ThreadSize {
+    /// Returns the size of the whole Thread.
+    #[must_use]
+    pub const fn bits(self) -> SizeBits {
+        match self {
+            Self::Small => SizeBits::THREAD,
+            Self::Large => SizeBits::LARGE_THREAD,
+        }
+    }
+}
+
 /// The type of a new object, together with its size where that can be chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectType {
@@ -90,8 +111,8 @@ pub enum ObjectType {
     Untyped(SizeBits),
     /// An array of slots of this size in bytes, including its 64-byte header.
     CapTable(SizeBits),
-    /// Something that runs code.
-    Thread,
+    /// Something that runs code, of one of two sizes.
+    Thread(ThreadSize),
     /// A meeting point for messages.
     Endpoint,
     /// A record of signals.
@@ -117,11 +138,13 @@ impl ObjectType {
     ///
     /// The type numbers are, from 0: Untyped, CapTable, Thread, Endpoint,
     /// Notification, Reply, PageTable, Page, AddressSpace. `size` is a power of
-    /// two for the first two and must be 0 for the others.
+    /// two for the first two. For a Thread it is 11 or 12, and 0 means 11. It must be
+    /// 0 for the others.
     ///
     /// # Errors
     /// `InvalidType` for any other type number, then `InvalidSize` for a size
-    /// that the type does not allow.
+    /// that the type does not allow. Whether the processor has Threads of 4,096
+    /// bytes is not known here: [`Core::retype`](crate::ops::Core::retype) checks it.
     pub fn new(kind: u64, size: u64) -> Result<Self, Error> {
         let sized = |least: u8| {
             u8::try_from(size)
@@ -133,7 +156,13 @@ impl ObjectType {
         let fixed = match kind {
             0 => return sized(Self::MIN_UNTYPED_BITS).map(Self::Untyped),
             1 => return sized(Self::MIN_CAP_TABLE_BITS).map(Self::CapTable),
-            2 => Self::Thread,
+            2 => {
+                return match size {
+                    0 | 11 => Ok(Self::Thread(ThreadSize::Small)),
+                    12 => Ok(Self::Thread(ThreadSize::Large)),
+                    _ => Err(Error::InvalidSize),
+                };
+            }
             3 => Self::Endpoint,
             4 => Self::Notification,
             5 => Self::Reply,
@@ -163,7 +192,7 @@ impl ObjectType {
     pub const fn size(self) -> SizeBits {
         match self {
             Self::Untyped(size) | Self::CapTable(size) => size,
-            Self::Thread => SizeBits::THREAD,
+            Self::Thread(size) => size.bits(),
             Self::Endpoint | Self::Notification | Self::Reply => SizeBits::SMALL_OBJECT,
             Self::PageTable | Self::AddressSpace => SizeBits::TABLE,
             Self::Page => SizeBits::PAGE,
@@ -177,8 +206,8 @@ impl ObjectType {
 pub enum Container {
     /// A CapTable of this size in bytes.
     CapTable(SizeBits),
-    /// A Thread, which has three slots.
-    Thread,
+    /// A Thread of this size, which has three slots.
+    Thread(ThreadSize),
     /// An Endpoint, which has no slots. It is only a container while it is dying.
     Endpoint,
     /// A Notification, which has no slots. It is only a container while it is
@@ -191,7 +220,7 @@ impl Container {
     pub(crate) const fn size(self) -> SizeBits {
         match self {
             Self::CapTable(size) => size,
-            Self::Thread => SizeBits::THREAD,
+            Self::Thread(size) => size.bits(),
             Self::Endpoint | Self::Notification => SizeBits::SMALL_OBJECT,
         }
     }
@@ -202,7 +231,7 @@ impl Container {
         match self {
             // One place is taken by the header.
             Self::CapTable(size) => (size.bytes() / SlotAddr::SIZE).saturating_sub(1),
-            Self::Thread => 3,
+            Self::Thread(_) => 3,
             Self::Endpoint | Self::Notification => 0,
         }
     }
@@ -272,6 +301,8 @@ pub enum Cap {
     Thread {
         /// Its first byte.
         object: PhysAddr,
+        /// How large it is.
+        size: ThreadSize,
     },
     /// A meeting point for messages.
     Endpoint {
@@ -351,8 +382,8 @@ pub enum Cap {
 pub(crate) struct Fields {
     /// Which variant of [`Cap`] this is.
     pub kind: u8,
-    /// The power of two that is the size of an Untyped or a CapTable, also of a
-    /// CapTable that is dying.
+    /// The power of two that is the size of an Untyped, a CapTable or a Thread, also
+    /// of a CapTable or Thread that is dying.
     pub size: u8,
     /// The right `read`: 0 or 1.
     pub read: u8,
@@ -442,7 +473,7 @@ impl Cap {
                 device,
             },
             ObjectType::CapTable(size) => Self::CapTable { object, size },
-            ObjectType::Thread => Self::Thread { object },
+            ObjectType::Thread(size) => Self::Thread { object, size },
             ObjectType::Endpoint => Self::Endpoint {
                 object,
                 rights: Rights::ALL,
@@ -479,7 +510,7 @@ impl Cap {
             | Self::Ports { .. } => None,
             Self::Untyped { start, size, .. } => Some((start, size)),
             Self::CapTable { object, size } => Some((object, size)),
-            Self::Thread { object } => Some((object, SizeBits::THREAD)),
+            Self::Thread { object, size } => Some((object, size.bits())),
             Self::Endpoint { object, .. }
             | Self::Notification { object, .. }
             | Self::Reply { object } => Some((object, SizeBits::SMALL_OBJECT)),
@@ -504,7 +535,7 @@ impl Cap {
     pub(crate) const fn container(self) -> Option<(PhysAddr, Container)> {
         match self {
             Self::CapTable { object, size } => Some((object, Container::CapTable(size))),
-            Self::Thread { object } => Some((object, Container::Thread)),
+            Self::Thread { object, size } => Some((object, Container::Thread(size))),
             _ => None,
         }
     }
@@ -551,7 +582,7 @@ impl Cap {
     pub(crate) fn same_object(self, other: Self) -> bool {
         match (self, other) {
             (Self::CapTable { object: a, .. }, Self::CapTable { object: b, .. })
-            | (Self::Thread { object: a }, Self::Thread { object: b })
+            | (Self::Thread { object: a, .. }, Self::Thread { object: b, .. })
             | (Self::Endpoint { object: a, .. }, Self::Endpoint { object: b, .. })
             | (Self::Notification { object: a, .. }, Self::Notification { object: b, .. })
             | (Self::Reply { object: a }, Self::Reply { object: b })
@@ -653,7 +684,7 @@ impl Cap {
             } => {
                 let (container, size) = match container {
                     Container::CapTable(size) => (1, size.bits()),
-                    Container::Thread => (2, 0),
+                    Container::Thread(size) => (2, size.bits().bits()),
                     Container::Endpoint => (3, 0),
                     Container::Notification => (4, 0),
                 };
@@ -682,7 +713,10 @@ impl Cap {
                 size: size.bits(),
                 ..Fields::object(4, object)
             },
-            Self::Thread { object } => Fields::object(5, object),
+            Self::Thread { object, size } => Fields {
+                size: size.bits().bits(),
+                ..Fields::object(5, object)
+            },
             Self::Endpoint {
                 object,
                 rights,
@@ -727,6 +761,11 @@ impl Cap {
         // Any fallback here differs from what was stored, so the check at the end
         // finds it.
         let size = SizeBits::new(fields.size).unwrap_or(SizeBits::MAX);
+        let thread_size = if size == SizeBits::LARGE_THREAD {
+            ThreadSize::Large
+        } else {
+            ThreadSize::Small
+        };
         let cap = match fields.kind {
             1 => Self::Root,
             2 => Self::Dying {
@@ -734,7 +773,7 @@ impl Cap {
                     1 => Container::CapTable(size),
                     3 => Container::Endpoint,
                     4 => Container::Notification,
-                    _ => Container::Thread,
+                    _ => Container::Thread(thread_size),
                 },
                 position: fields.second,
                 older: decode_link(fields.first),
@@ -747,7 +786,10 @@ impl Cap {
                 device: fields.device == 1,
             },
             4 => Self::CapTable { object, size },
-            5 => Self::Thread { object },
+            5 => Self::Thread {
+                object,
+                size: thread_size,
+            },
             6 => Self::Endpoint {
                 object,
                 rights: fields.rights(),
@@ -808,7 +850,10 @@ mod tests {
             let size = SizeBits::PAGE;
             [
                 Cap::CapTable { object, size },
-                Cap::Thread { object },
+                Cap::Thread {
+                    object,
+                    size: ThreadSize::Small,
+                },
                 Cap::Endpoint {
                     object,
                     rights,
@@ -866,10 +911,16 @@ mod tests {
                 newer: None,
             },
             Cap::Dying {
-                container: Container::Thread,
+                container: Container::Thread(ThreadSize::Small),
                 position: 1,
                 older: None,
                 newer: slot,
+            },
+            Cap::Dying {
+                container: Container::Thread(ThreadSize::Large),
+                position: 3,
+                older: slot,
+                newer: None,
             },
             Cap::Dying {
                 container: Container::Endpoint,
@@ -890,7 +941,14 @@ mod tests {
                 device: true,
             },
             Cap::CapTable { object, size },
-            Cap::Thread { object },
+            Cap::Thread {
+                object,
+                size: ThreadSize::Small,
+            },
+            Cap::Thread {
+                object,
+                size: ThreadSize::Large,
+            },
             Cap::Endpoint {
                 object,
                 rights: SOME,
@@ -946,6 +1004,32 @@ mod tests {
             second: 1,
             ..Cap::Reply { object: OBJECT }.encode()
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "not a valid capability")]
+    fn a_thread_has_one_of_two_sizes() {
+        let thread = ObjectType::Thread(ThreadSize::Large);
+        Cap::decode(Fields {
+            size: 13,
+            ..Cap::for_new_object(thread, OBJECT, false).encode()
+        });
+    }
+
+    #[test]
+    fn a_retype_names_the_size_of_a_thread() {
+        for (size, expected) in [
+            (0, Ok(ThreadSize::Small)),
+            (11, Ok(ThreadSize::Small)),
+            (12, Ok(ThreadSize::Large)),
+            (1, Err(Error::InvalidSize)),
+            (10, Err(Error::InvalidSize)),
+            (13, Err(Error::InvalidSize)),
+            (11 + 256, Err(Error::InvalidSize)),
+            (u64::MAX, Err(Error::InvalidSize)),
+        ] {
+            assert_eq!(ObjectType::new(2, size), expected.map(ObjectType::Thread));
+        }
     }
 
     #[test]
@@ -1044,7 +1128,9 @@ mod tests {
         let least = SizeBits::new(ObjectType::MIN_CAP_TABLE_BITS).unwrap();
         assert_eq!(Container::CapTable(least).last_slot(), 1);
         assert_eq!(Container::CapTable(SizeBits::PAGE).last_slot(), 63);
-        assert_eq!(Container::Thread.last_slot(), 3);
+        for size in [ThreadSize::Small, ThreadSize::Large] {
+            assert_eq!(Container::Thread(size).last_slot(), 3);
+        }
         assert_eq!(Container::Endpoint.last_slot(), 0);
         assert_eq!(Container::Notification.last_slot(), 0);
     }
@@ -1060,6 +1146,15 @@ mod proofs {
         // TRUST: these are all sizes there are.
         kani::assume(size.is_some());
         size.unwrap_or(SizeBits::MAX)
+    }
+
+    /// Returns any size of a Thread.
+    fn any_thread_size() -> ThreadSize {
+        if kani::any() {
+            ThreadSize::Large
+        } else {
+            ThreadSize::Small
+        }
     }
 
     /// Returns any rights.
@@ -1101,7 +1196,7 @@ mod proofs {
             1 => Cap::Dying {
                 container: match kani::any::<u8>() {
                     0 => Container::CapTable(size),
-                    1 => Container::Thread,
+                    1 => Container::Thread(any_thread_size()),
                     2 => Container::Endpoint,
                     _ => Container::Notification,
                 },
@@ -1116,7 +1211,10 @@ mod proofs {
                 device,
             },
             3 => Cap::CapTable { object, size },
-            4 => Cap::Thread { object },
+            4 => Cap::Thread {
+                object,
+                size: any_thread_size(),
+            },
             5 => Cap::Endpoint {
                 object,
                 rights,

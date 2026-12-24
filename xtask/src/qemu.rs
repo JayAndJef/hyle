@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use crate::run::{command, logged, root, work_dir};
+use crate::run::{KERNEL_TARGET, PROGRAM_TARGET, command, logged, root, work_dir};
 
 /// The Limine bootloader, `v10.x-binary` at a fixed commit.
 const LIMINE_URL: &str = "https://github.com/limine-bootloader/limine.git";
@@ -48,6 +48,59 @@ impl Build {
     }
 }
 
+/// The processor of the virtual machine. They differ in the vector registers that a
+/// program can use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cpu {
+    /// All that QEMU can imitate. It has AVX2, but not AVX-512.
+    Max,
+    /// The same without AVX.
+    NoAvx,
+    /// The same without the instructions that save AVX.
+    NoXsave,
+    /// That of this computer, with hardware virtualisation.
+    Host,
+}
+
+impl Cpu {
+    /// Returns the arguments for QEMU.
+    const fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Max => &["-cpu", "max"],
+            Self::NoAvx => &["-cpu", "max,-avx"],
+            Self::NoXsave => &["-cpu", "max,-xsave"],
+            Self::Host => &["-enable-kvm", "-cpu", "host"],
+        }
+    }
+
+    /// Returns how much RAM the computer gets. A real processor clears 128 MiB in about
+    /// two turns, which is too fast for the test that wants to interrupt a long call.
+    const fn ram(self) -> &'static str {
+        match self {
+            Self::Host => "2G",
+            Self::Max | Self::NoAvx | Self::NoXsave => "512M",
+        }
+    }
+
+    /// Returns the end of the line in which the kernel says what programs can use.
+    /// Without it, a boot could pass although it has tested other registers. The
+    /// processor of this computer can be any, so [`boot_all`] uses it only if it has
+    /// AVX-512.
+    const fn report(self) -> Option<&'static str> {
+        match self {
+            Self::Max => Some("x87, MMX, SSE and AVX"),
+            Self::NoAvx | Self::NoXsave => Some("x87, MMX and SSE"),
+            Self::Host => None,
+        }
+    }
+}
+
+/// How the kernel's line about the vector registers starts.
+const REPORT: &str = "locOS: programs can use ";
+
+/// What that line ends with if programs can use AVX-512.
+const AVX_512: &str = "AVX and AVX-512";
+
 /// How long one boot may take before it counts as a hang.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
@@ -66,6 +119,17 @@ const PC: &str = "q35";
 /// A PC with half of its RAM above 4 GiB and a large hole below that.
 const PC_WITH_HOLE: &str = "q35,max-ram-below-4g=256M";
 
+/// The computer on which a program is booted.
+#[derive(Clone, Copy)]
+struct Computer {
+    /// What starts the bootloader.
+    firmware: Firmware,
+    /// The value of QEMU's option `-M`.
+    machine: &'static str,
+    /// The processor.
+    cpu: Cpu,
+}
+
 /// What must happen when a program is booted.
 struct Expected {
     /// QEMU's exit code.
@@ -75,6 +139,8 @@ struct Expected {
     start: &'static str,
     /// The end of the same line.
     end: String,
+    /// The end of the line that starts with [`REPORT`], if it matters.
+    registers: Option<&'static str>,
 }
 
 /// The program that tests the kernel.
@@ -92,7 +158,7 @@ struct Forbidden {
 }
 
 /// All programs that do something forbidden.
-const FORBIDDEN: [Forbidden; 13] = [
+const FORBIDDEN: [Forbidden; 12] = [
     Forbidden {
         program: "read_null",
         fault: "ERROR program stopped: page fault (14) at 0x0,",
@@ -144,12 +210,7 @@ const FORBIDDEN: [Forbidden; 13] = [
         code: "0x42",
     },
     Forbidden {
-        program: "use_x87",
-        fault: "ERROR program stopped: use of floating point (7)",
-        code: "0x0",
-    },
-    Forbidden {
-        program: "use_sse",
+        program: "use_avx512",
         fault: "ERROR program stopped: invalid instruction (6)",
         code: "0x0",
     },
@@ -168,7 +229,7 @@ const FORBIDDEN: [Forbidden; 13] = [
 pub fn boot_all() -> Result<String> {
     for build in [Build::Debug, Build::Release] {
         for (firmware, name) in FIRMWARE {
-            boot(1, firmware, build)
+            boot(1, firmware, build, Cpu::Max)
                 .map_err(|reason| format!("{} build, {name}: {reason}", build.name()))?;
         }
     }
@@ -176,19 +237,36 @@ pub fn boot_all() -> Result<String> {
     let iso = build_iso(KTEST, Build::Debug)?;
     // The firmware says where the hole is, and each kind has its own way.
     for (firmware, name) in FIRMWARE {
-        boot_once(&iso, firmware, PC_WITH_HOLE, &ktest_passes())
+        let computer = Computer {
+            firmware,
+            machine: PC_WITH_HOLE,
+            cpu: Cpu::Max,
+        };
+        boot_once(&iso, computer, &ktest_passes(Cpu::Max.report()))
             .map_err(|reason| format!("RAM with a hole, {name}: {reason}"))?;
     }
+    for (cpu, name) in [(Cpu::NoAvx, "AVX"), (Cpu::NoXsave, "XSAVE")] {
+        boot_once(&iso, pc(cpu), &ktest_passes(cpu.report()))
+            .map_err(|reason| format!("without {name}: {reason}"))?;
+    }
+    let avx_512 = match missing_for_avx_512() {
+        None => {
+            boot_once(&iso, pc(Cpu::Host), &ktest_passes(Some(AVX_512)))
+                .map_err(|reason| format!("with AVX-512: {reason}"))?;
+            "with AVX-512 on this computer's processor".to_owned()
+        }
+        Some(reason) => format!("AVX-512 NOT TESTED ({reason})"),
+    };
 
     let stopped = |program: &str, start, end| {
         let expected = Expected {
             code: FAILED,
             start,
             end,
+            registers: Cpu::Max.report(),
         };
         let iso = build_iso(program, Build::Debug)?;
-        boot_once(&iso, Firmware::Bios, PC, &expected)
-            .map_err(|reason| format!("{program}: {reason}"))
+        boot_once(&iso, pc(Cpu::Max), &expected).map_err(|reason| format!("{program}: {reason}"))
     };
     let ended = "ERROR no Thread is left to run";
     stopped("end_self", ended, String::new())?;
@@ -199,17 +277,40 @@ pub fn boot_all() -> Result<String> {
     let count = FORBIDDEN.len();
     Ok(format!(
         "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
-         {count} forbidden programs stopped"
+         without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped"
     ))
 }
 
-/// Returns what must happen when the test program is booted.
-fn ktest_passes() -> Expected {
+/// Returns an ordinary PC with this processor.
+const fn pc(cpu: Cpu) -> Computer {
+    Computer {
+        firmware: Firmware::Bios,
+        machine: PC,
+        cpu,
+    }
+}
+
+/// Returns what must happen when the test program is booted. `registers` is the end of
+/// the kernel's line about the vector registers, if it matters.
+const fn ktest_passes(registers: Option<&'static str>) -> Expected {
     Expected {
         code: PASSED,
         start: "ktest: passed",
         end: String::new(),
+        registers,
     }
+}
+
+/// Returns what this computer lacks to test AVX-512, or `None` if it can. QEMU cannot
+/// imitate these registers, so the processor must have them.
+fn missing_for_avx_512() -> Option<&'static str> {
+    let kvm = File::options().read(true).write(true).open("/dev/kvm");
+    if kvm.is_err() {
+        return Some("/dev/kvm cannot be used");
+    }
+    let processor = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let has_it = processor.split_whitespace().any(|word| word == "avx512f");
+    (!has_it).then_some("this processor does not have it")
 }
 
 /// Makes sure that no other VM of ours runs until the returned file is closed.
@@ -231,15 +332,19 @@ fn lock() -> Result<File> {
 /// # Errors
 /// Fails on the first boot that does not report success, or if another VM of
 /// ours is running.
-pub fn boot(times: u32, firmware: Firmware, build: Build) -> Result<String> {
+pub fn boot(times: u32, firmware: Firmware, build: Build, cpu: Cpu) -> Result<String> {
     if times == 0 {
         return Err("asked for 0 boots, which would prove nothing".to_owned());
     }
     let _lock = lock()?;
     let iso = build_iso(KTEST, build)?;
+    let computer = Computer {
+        firmware,
+        ..pc(cpu)
+    };
     let start = Instant::now();
     for run in 1..=times {
-        boot_once(&iso, firmware, PC, &ktest_passes())
+        boot_once(&iso, computer, &ktest_passes(cpu.report()))
             .map_err(|reason| format!("boot {run} of {times}: {reason}"))?;
     }
     let average =
@@ -247,31 +352,24 @@ pub fn boot(times: u32, firmware: Firmware, build: Build) -> Result<String> {
     Ok(format!("boots passed: {times}, {average:.1}s each"))
 }
 
-/// Boots the image once with 512 MB of RAM and no hardware virtualisation.
-fn boot_once(iso: &Path, firmware: Firmware, machine: &str, expected: &Expected) -> Result {
+/// Boots the image once. Only [`Cpu::Host`] uses hardware virtualisation.
+fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let serial = work_dir()?.join("serial.log");
     // An old log must not be mistaken for output of this boot.
     let _ = fs::remove_file(&serial);
     let mut qemu = memory_limited("qemu-system-x86_64");
-    qemu.args([
-        "-M",
-        machine,
-        "-cpu",
-        "max",
-        "-m",
-        "512M",
-        "-display",
-        "none",
-        "-no-reboot",
-    ])
-    .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-    // A device made for testing drivers.
-    .args(["-device", "edu"])
-    .arg("-serial")
-    .arg(format!("file:{}", serial.display()))
-    .arg("-cdrom")
-    .arg(iso);
-    if firmware == Firmware::Uefi {
+    qemu.args(["-M", computer.machine])
+        .args(computer.cpu.arguments())
+        .args(["-m", computer.cpu.ram()])
+        .args(["-display", "none", "-no-reboot"])
+        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        // A device made for testing drivers.
+        .args(["-device", "edu"])
+        .arg("-serial")
+        .arg(format!("file:{}", serial.display()))
+        .arg("-cdrom")
+        .arg(iso);
+    if computer.firmware == Firmware::Uefi {
         let code = fetch_ovmf()?.join("x64/code.fd");
         qemu.arg("-drive").arg(format!(
             "if=pflash,format=raw,readonly=on,file={}",
@@ -303,7 +401,14 @@ fn boot_once(iso: &Path, firmware: Firmware, machine: &str, expected: &Expected)
     let is_expected =
         |line: &str| line.starts_with(expected.start) && line.ends_with(&expected.end);
     if status.code() == Some(expected.code) && text.lines().any(is_expected) {
-        return Ok(());
+        let mut reports = text.lines().filter_map(|line| line.strip_prefix(REPORT));
+        return match expected.registers {
+            Some(end) if !reports.any(|report| report.ends_with(end)) => Err(format!(
+                "programs should have been able to use {end} (serial log: {})",
+                serial.display()
+            )),
+            _ => Ok(()),
+        };
     }
     let clue = text.lines().rfind(|line| line.contains("ERROR"));
     Err(format!(
@@ -313,10 +418,10 @@ fn boot_once(iso: &Path, firmware: Firmware, machine: &str, expected: &Expected)
     ))
 }
 
-/// Describes a call to `program` that the system stops if it uses over 2 GB of
+/// Describes a call to `program` that the system stops if it uses over 3 GB of
 /// memory. Without a systemd user session, as in CI, there is no limit.
 fn memory_limited(program: &str) -> Command {
-    let limits = ["--user", "--scope", "--quiet", "-p", "MemoryMax=2G"];
+    let limits = ["--user", "--scope", "--quiet", "-p", "MemoryMax=3G"];
     let available = Command::new("systemd-run")
         .args(limits)
         .arg("true")
@@ -348,38 +453,40 @@ fn programs() -> Result<Vec<u8>> {
 /// archive.
 fn build_iso(program: &str, build: Build) -> Result<PathBuf> {
     let limine = fetch_limine()?;
-    let mut compile = command(
-        "cargo",
-        &[
-            "build",
-            "-p",
-            "kernel",
-            "-p",
-            "ktest",
-            // The kernel ends QEMU and prints for programs only with this.
-            "--features",
-            "kernel/testing",
-            "--target",
-            "x86_64-unknown-none",
-        ],
-    );
-    if build == Build::Release {
-        compile.arg("--release");
-    }
-    compile.env(
-        "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+    let mut kernel = command("cargo", &["build", "-p", "kernel"]);
+    kernel
+        .args(["--target", KERNEL_TARGET])
+        // The kernel ends QEMU and prints for programs only with this.
+        .args(["--features", "testing"])
+        .env(
+            "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+            "-C relocation-model=static",
+        );
+    let mut programs_build = command("cargo", &["build", "-p", "ktest"]);
+    programs_build.args(["--target", PROGRAM_TARGET]).env(
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
         "-C relocation-model=static",
     );
-    logged("kernel-build", &mut compile)?;
+    for (log, compile) in [
+        ("kernel-build", &mut kernel),
+        ("ktest-build", &mut programs_build),
+    ] {
+        if build == Build::Release {
+            compile.arg("--release");
+        }
+        logged(log, compile)?;
+    }
 
     let disc = work_dir()?.join(format!("disc-{}", build.name()));
     let boot = disc.join("boot/limine");
     // Leftovers from an earlier image would end up in this one.
     let _ = fs::remove_dir_all(&disc);
     fs::create_dir_all(&boot).map_err(|e| format!("cannot create {}: {e}", boot.display()))?;
-    let built = root().join("target/x86_64-unknown-none").join(build.name());
-    copy(&built.join("kernel"), &disc.join("boot/kernel.elf"))?;
-    copy(&built.join(program), &disc.join("boot/program.elf"))?;
+    let built = |triple| root().join("target").join(triple).join(build.name());
+    let kernel = built(KERNEL_TARGET).join("kernel");
+    copy(&kernel, &disc.join("boot/kernel.elf"))?;
+    let program = built(PROGRAM_TARGET).join(program);
+    copy(&program, &disc.join("boot/program.elf"))?;
     let archive = disc.join("boot/programs.archive");
     fs::write(&archive, programs()?)
         .map_err(|e| format!("cannot write {}: {e}", archive.display()))?;

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use crate::run::{command, logged, read_log};
+use crate::run::{KERNEL_TARGET, PROGRAM_TARGET, command, logged, read_log};
 use crate::{Result, docs, prose, qemu, trust};
 
 /// The nightly compiler Miri needs. The crates themselves build with stable Rust.
@@ -192,21 +192,16 @@ fn clippy() -> Result<String> {
     cargo("clippy", &[&args[..], &["--", "-D", "warnings"]].concat())
 }
 
-/// Checks the kernel as it is for real use, and as it is for tests.
+/// Checks the kernel as it is for real use, and as it is for tests, and then the test
+/// programs.
 fn clippy_kernel() -> Result<String> {
-    let args = [
-        "clippy",
-        "-p",
-        "kernel",
-        "-p",
-        "ktest",
-        "--target",
-        "x86_64-unknown-none",
-    ];
+    let args = ["clippy", "-p", "kernel", "--target", KERNEL_TARGET];
     let strict = ["--", "-D", "warnings"];
     cargo("clippy-kernel", &[&args[..], &strict].concat())?;
-    let testing = ["--features", "kernel/testing"];
-    cargo("clippy-kernel", &[&args[..], &testing, &strict].concat())
+    let testing = ["--features", "testing"];
+    cargo("clippy-kernel", &[&args[..], &testing, &strict].concat())?;
+    let args = ["clippy", "-p", "ktest", "--target", PROGRAM_TARGET];
+    cargo("clippy-ktest", &[&args[..], &strict].concat())
 }
 
 fn test() -> Result<String> {
