@@ -2,6 +2,7 @@
 //! kernel.
 #![no_std]
 
+pub mod buffer;
 pub mod kernel;
 #[cfg(feature = "program")]
 mod memory;
