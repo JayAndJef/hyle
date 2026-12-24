@@ -14,6 +14,7 @@ bench = false
 [dependencies]
 abi = { path = "../../crates/abi" }
 archive = { path = "../../crates/archive" }
+protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["program"] }
 
 [lints]
