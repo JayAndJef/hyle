@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Runs everything, with the slow jobs: gh workflow run ci.yml --ref <branch>
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,6 +16,9 @@ env:
 
 # Each job runs gates from xtask, so a failure here can be repeated locally with
 # the same command. rustup installs the compiler named in rust-toolchain.toml.
+#
+# The jobs miri, sequences and kani take hours of paid machine time together, so
+# they run only when the workflow is started by hand.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -22,17 +27,39 @@ jobs:
         with:
           # The trust report compares with the last milestone tag.
           fetch-depth: 0
-      - name: Install Miri and mdBook
+      - name: Install mdBook
+        run: cargo install --locked mdbook@0.5.4
+      # The gates of `cargo xtask check`, except miri.
+      - name: Run the quick gates
         run: |
-          rustup toolchain install nightly-2026-12-01 --profile minimal -c miri,rust-src
-          cargo install --locked mdbook@0.5.4
-      - run: cargo xtask check
+          for gate in fmt prose trust clippy clippy-kernel test arm docs; do
+            cargo xtask gate "$gate"
+          done
       - name: List what the checks take on trust
         run: cargo xtask trust
+
+  miri:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Miri
+        run: rustup toolchain install nightly-2026-12-01 --profile minimal -c miri,rust-src
+      - run: cargo xtask gate miri
+
+  sequences:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
       - run: cargo xtask gate sequences
 
   kani:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Install Kani
