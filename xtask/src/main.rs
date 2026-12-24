@@ -15,43 +15,78 @@ mod trust;
 
 use std::process::ExitCode;
 
+use clap::Parser;
 use qemu::Firmware;
 
 /// The result of a step. The error is the reason, written for the reader.
 type Result<T = ()> = std::result::Result<T, String>;
 
-const USAGE: &str = "usage: cargo xtask <command>
-  check        every gate except Kani, QEMU and the legacy build
-  ci           every gate
-  gate <name>  one gate, for example: cargo xtask gate miri
-  docs         build the documentation site
-  trust        list everything the checks take on trust
-  qemu [n]     boot the kernel n times, one after another (default 1)
-  qemu uefi    boot it once through UEFI instead of BIOS";
+// The comments on the commands are also their help texts.
+/// Builds, checks and runs locOS.
+#[derive(Parser)]
+#[command(bin_name = "cargo xtask")]
+enum Command {
+    /// Runs every gate except Kani, the random sequences, QEMU and the legacy build
+    Check,
+    /// Runs every gate
+    Ci,
+    /// Runs one gate
+    Gate {
+        /// Its name, for example miri
+        name: String,
+    },
+    /// Builds the documentation site
+    Docs,
+    /// Lists everything the checks take on trust
+    Trust,
+    /// Boots the kernel in QEMU with the test program
+    Qemu {
+        /// How many times, one after another
+        #[arg(default_value_t = 1)]
+        times: u32,
+        /// Boot through UEFI instead of BIOS
+        #[arg(long)]
+        uefi: bool,
+    },
+}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = match args.as_slice() {
-        ["check"] => gates::run_all(false),
-        ["ci"] => gates::run_all(true),
-        ["gate", name] => gates::run_one(name),
-        ["docs"] => docs::build().map(|summary| println!("{summary}")),
-        ["trust"] => trust::print_report(),
-        ["qemu"] => qemu::boot(1, Firmware::Bios).map(|summary| println!("{summary}")),
-        ["qemu", "uefi"] => qemu::boot(1, Firmware::Uefi).map(|summary| println!("{summary}")),
-        ["qemu", times] => times
-            .parse()
-            .map_err(|_| format!("`{times}` is not a number"))
-            .and_then(|times| qemu::boot(times, Firmware::Bios))
-            .map(|summary| println!("{summary}")),
-        _ => Err(USAGE.to_owned()),
-    };
-    match result {
+    // Prints the help or what is wrong with the arguments, and exits, unless there
+    // is a command.
+    match run(&Command::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("ERROR {reason}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Runs a command.
+fn run(command: &Command) -> Result {
+    match command {
+        Command::Check => gates::run_all(false),
+        Command::Ci => gates::run_all(true),
+        Command::Gate { name } => gates::run_one(name),
+        Command::Docs => docs::build().map(|summary| println!("{summary}")),
+        Command::Trust => trust::print_report(),
+        Command::Qemu { times, uefi } => {
+            let firmware = if *uefi {
+                Firmware::Uefi
+            } else {
+                Firmware::Bios
+            };
+            qemu::boot(*times, firmware).map(|summary| println!("{summary}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_commands_are_defined_without_conflicts() {
+        <Command as clap::CommandFactory>::command().debug_assert();
     }
 }
