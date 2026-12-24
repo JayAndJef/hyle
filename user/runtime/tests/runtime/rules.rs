@@ -345,13 +345,23 @@ fn a_fault_has_an_answer_of_its_own() {
     // The kernel lets a Thread continue only after the label 0.
     let message = Message {
         label: abi::FAULT,
-        words: [14, 0, 0, 0],
+        words: [14, 0x5000, 6, 0x40_1234],
         capability: None,
     };
-    let badge = 1 << 63 | 12;
+    let badge = 1 << 63 | 5 << 48 | 12;
     stand_in.server().after_fault = AfterFault::Continue;
     let answer = stand_in.message(badge, message);
     assert_eq!(answer, Some(Message::success([0; 4])));
+    // The order of the words is that of the kernel.
+    let expected = Fault {
+        program: ProgramNumber::new(12).unwrap(),
+        thread: ThreadNumber::new(5).unwrap(),
+        number: 14,
+        address: 0x5000,
+        code: 6,
+        instruction: 0x40_1234,
+    };
+    assert_eq!(stand_in.server().faults.last(), Some(&expected));
     for decision in [AfterFault::Stop, AfterFault::NoAnswer] {
         stand_in.server().after_fault = decision;
         let answer = stand_in.message(badge, message).unwrap();

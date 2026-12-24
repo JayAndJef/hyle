@@ -28,6 +28,8 @@ struct Script {
     received: VecDeque<Result<Received, Error>>,
     /// For `reply`. At the end, it succeeds.
     replies: VecDeque<Result<(), Error>>,
+    /// For `move`. At the end, it succeeds.
+    moves: VecDeque<Result<(), Error>>,
     made: Vec<Made>,
 }
 
@@ -60,7 +62,7 @@ impl ServerCalls for Script {
 
     fn move_capability(&mut self, from: SlotName, to: SlotName) -> Result<(), Error> {
         self.made.push(Made::Move(from, to));
-        Ok(())
+        self.moves.pop_front().unwrap_or(Ok(()))
     }
 
     fn delete(&mut self, slot: SlotName) {
@@ -123,6 +125,7 @@ fn run(
     let mut script = Script {
         received: received.into_iter().collect(),
         replies: replies.into_iter().collect(),
+        moves: VecDeque::new(),
         made: Vec::new(),
     };
     let error = Loop::new(SLOTS).run(&mut Tester::new(), &mut script);
@@ -231,6 +234,24 @@ fn the_slot_for_capabilities_is_empty_before_each_wait() {
         Made::ReplyRecv(with(FIRST), number(0)),
     ];
     assert_eq!(made, expected);
+}
+
+#[test]
+fn a_capability_that_disappears_before_the_server_takes_it_is_missing() {
+    let mut script = Script::default();
+    script.received.push_back(from(1, Request::Store(TARGET)));
+    script.moves.push_back(Err(Error::EmptySlot));
+    Loop::new(SLOTS).run(&mut Tester::new(), &mut script);
+    let missing = protocol::Error::InvalidArgument(protocol::Argument::Capability);
+    let expected = [
+        Made::Recv(with(FIRST)),
+        Made::Delete(GIFT),
+        Made::Move(TARGET, GIFT),
+        Made::Reply(FIRST, missing.encode()),
+        Made::Delete(TARGET),
+        Made::Recv(with(FIRST)),
+    ];
+    assert_eq!(script.made, expected);
 }
 
 #[test]

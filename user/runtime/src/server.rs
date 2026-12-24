@@ -26,6 +26,11 @@ pub trait Server {
     /// Carries out a request. Its arguments are valid, as far as that can be seen without
     /// knowing the state of the server.
     ///
+    /// **A capability in the request is there only until this returns.** All requests use the
+    /// same slot for it. So a server that keeps the request, or wants to use the capability
+    /// later, moves it with [`Call::take_capability`]. If it remembered the slot instead, it
+    /// could later pass on the capability of another client.
+    ///
     /// # Errors
     /// Whatever the page of the protocol says. The client gets the error as its answer.
     fn request(
@@ -238,6 +243,11 @@ impl<R: TypedRequest> Call<'_, R> {
     /// [`Outcome::Kept`]. If it returns something else, the client gets that at once, and
     /// the [`Kept`] does nothing.
     ///
+    /// The server must not lose the [`Kept`]. Without it, only another message of the same
+    /// program frees the Reply, and that never comes if the program has ended. So the server
+    /// must also ask to be told when the client ends, before it keeps anything, and answer
+    /// the request then.
+    ///
     /// # Errors
     /// [`Error::LimitReached`] if no other Reply is free. Without one, the server could not
     /// even refuse the next request.
@@ -281,6 +291,9 @@ impl<R: TypedRequest> Call<'_, R> {
     /// # Errors
     /// As for [`take_capability`](Self::take_capability), and also if the server cannot
     /// signal it. Then the capability that was in `to` stays there.
+    ///
+    /// Only a Thread with a higher priority than the server could take the new one back
+    /// between the signal and the move. Then both are gone, and `to` is empty.
     pub fn take_notification(&mut self, to: SlotName) -> Result<(), Error> {
         let from = self.arrived.ok_or(NO_CAPABILITY)?;
         self.calls.signal(from).map_err(|_| NO_CAPABILITY)?;
