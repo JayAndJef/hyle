@@ -8,11 +8,15 @@ publish.workspace = true
 [features]
 # What only a program for locOS needs, and what must not exist twice on another system.
 program = []
+# What a program does when it panics, unless it has a handler of its own.
+panic-handler = []
 # The stand-in for the kernel, with which servers are tested on another system.
 stand-in = []
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+# Only for its reader of ELF files, which has no part of the kernel in it.
+kcore = { path = "../../crates/kcore" }
 protocol = { path = "../../crates/protocol" }
 
 [dev-dependencies]

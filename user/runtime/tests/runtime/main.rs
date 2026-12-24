@@ -7,5 +7,8 @@ mod client;
 mod common;
 mod either;
 mod example;
+mod load;
 mod random;
+mod root;
 mod rules;
+mod slots;

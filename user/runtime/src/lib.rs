@@ -3,17 +3,22 @@
 //! | Module | Has |
 //! |---|---|
 //! | [`kernel`] | The system calls, as functions |
+//! | [`root`] | Asking the root program: for memory, programs and services |
+//! | [`slots`] | Which slots of the program are empty |
 //! | [`client`] | Asking a server: a typed request in, a typed answer or a failure out |
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
-//! | [`stand_in`] | A kernel on paper, to test servers on any system |
 //! | [`buffer`] | Copying in and out of memory that a client and a server share |
-//! | [`example`] | A server to copy |
+//! | [`stand_in`] | A kernel and a root program on paper, to test servers on any system |
+//! | [`example`] | The smallest server |
 //!
-//! `docs/design/runtime.md` explains the loop, and how to test a server.
+//! `docs/guide/first-server.md` shows how to write a server, and `docs/design/runtime.md`
+//! explains how this crate works.
 //!
 //! # Features
 //! - `program`: the functions for bytes that every program for locOS needs. On another
 //!   system, they would exist twice.
+//! - `panic-handler`: prints the reason of a panic, and ends the program. Not for the first
+//!   program, which has nobody to ask for that.
 //! - `stand-in`: the module [`stand_in`], which needs the standard library.
 #![no_std]
 #![cfg_attr(
@@ -37,7 +42,11 @@ pub mod kernel;
 #[cfg(feature = "program")]
 mod memory;
 mod output;
+#[cfg(feature = "panic-handler")]
+mod panic;
+pub mod root;
 pub mod server;
+pub mod slots;
 #[cfg(feature = "stand-in")]
 pub mod stand_in;
 mod start;

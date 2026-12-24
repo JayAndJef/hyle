@@ -1,0 +1,248 @@
+//! Starting a program from its file.
+
+use kcore::boot::BootError;
+use kcore::elf::{Program, Segment};
+use protocol::memory::{Access, Address, Limit, MAP_END, PAGE_SIZE, PROGRAM_PAGES};
+use protocol::programs::{Permission, Priority, StartAddress};
+use protocol::{Error, Failure, Name, ProgramNumber};
+
+use super::memory::in_64_bits;
+use super::{Root, RootCalls};
+
+/// The most entries that the segment table of a file may have. The linker makes three for
+/// our programs, and about a dozen for others.
+///
+/// The time for checking a file grows with the square of this number. Without a limit, a file
+/// of 4 MB could make its reader compare over two billion pairs.
+pub const MAX_ENTRIES: u16 = 64;
+
+/// Where the header of a file holds the number of entries, in 2 bytes.
+const ENTRIES_AT: usize = 56;
+
+/// The size of a Page in bytes.
+const PAGE: usize = 4096;
+
+/// How a new program is made.
+#[derive(Clone, Copy, Debug)]
+pub struct Settings<'a> {
+    /// How many Pages it may have: 80 for itself, those of its file, and what it maps later.
+    pub limit: Limit,
+    /// Its priority. A server needs a higher one than its clients.
+    pub priority: Priority,
+    /// Whether it can use AVX-512.
+    pub avx512: bool,
+    /// The services that it may connect to or offer, with `programs` and `print`.
+    pub services: &'a [(Name, Permission)],
+}
+
+/// A new program with the contents of its file, which waits for [`Root::begin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "the program exists until somebody stops it"]
+pub struct Loaded {
+    /// Its number.
+    pub program: ProgramNumber,
+    /// Where its first instruction is.
+    pub start: StartAddress,
+}
+
+/// Why a file has not become a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// The file is not a complete ELF file for this computer, or breaks a rule for programs.
+    Damaged(BootError),
+    /// Its segment table has more than [`MAX_ENTRIES`] entries.
+    TooManyEntries,
+    /// It wants memory where a program cannot have any.
+    OutsideMemory,
+    /// The root program has refused a request.
+    Failed(Failure),
+}
+
+impl From<Failure> for StartError {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+/// A file that has passed all checks.
+struct Checked<'a> {
+    /// Its segments.
+    program: Program<'a>,
+    /// Where its first instruction is.
+    start: StartAddress,
+}
+
+impl<'a> Checked<'a> {
+    /// Checks a file, and that it fits into `limit`.
+    ///
+    /// # Errors
+    /// Says what is wrong with it.
+    fn new(file: &'a [u8], limit: Limit) -> Result<Self, StartError> {
+        let entries = file.get(ENTRIES_AT..).and_then(|rest| rest.first_chunk());
+        // A file without this number is too short, which the next check reports.
+        if entries.is_some_and(|entries| u16::from_le_bytes(*entries) > MAX_ENTRIES) {
+            return Err(StartError::TooManyEntries);
+        }
+        let program = Program::new(file).map_err(StartError::Damaged)?;
+        let mut needed = PROGRAM_PAGES;
+        for segment in segments(program) {
+            let end = segment.address.checked_add(segment.size);
+            if Address::new(segment.address).is_none() || end.is_none_or(|end| end > MAP_END) {
+                return Err(StartError::OutsideMemory);
+            }
+            // Segments never share a Page, so all of them together fit into 64 bits.
+            needed = needed.saturating_add(segment.size.div_ceil(PAGE_SIZE));
+        }
+        // The root program would say so too, but only after it has copied that much.
+        if needed > limit.get() {
+            return Err(StartError::Failed(Error::LimitReached.into()));
+        }
+        let start = StartAddress::new(program.entry()).ok_or(StartError::OutsideMemory)?;
+        Ok(Self { program, start })
+    }
+}
+
+/// Returns all segments of a program.
+fn segments(program: Program<'_>) -> impl Iterator<Item = Segment<'_>> {
+    (0..).map_while(move |index| program.segment(index))
+}
+
+/// One Page in the memory of this program, from which the root program can copy.
+#[repr(align(4096))]
+struct Page([u8; PAGE]);
+
+impl<C: RootCalls> Root<C> {
+    /// Makes a program from an ELF file and lets it run. Its register `rdi` holds `argument`.
+    ///
+    /// A file that is damaged or cut short never becomes a program. If the root program
+    /// refuses something halfway, the unfinished program is ended, and its result fetched. So
+    /// after an error, nothing is left of it.
+    ///
+    /// # Errors
+    /// - [`StartError::Damaged`], [`StartError::TooManyEntries`] and
+    ///   [`StartError::OutsideMemory`] if the file cannot be a program.
+    /// - [`StartError::Failed`] with [`Error::LimitReached`] also if the limit is too small for
+    ///   the file.
+    /// - [`StartError::Failed`] with the errors of [`create`](Self::create),
+    ///   [`fill`](Self::fill) and [`allow`](Self::allow).
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use protocol::memory::Limit;
+    /// use protocol::programs::{Ending, Permission, Priority};
+    /// use protocol::Name;
+    /// use runtime::root::{Root, Settings};
+    ///
+    /// # let file: &[u8] = &[];
+    /// let root = Root::new();
+    /// let settings = Settings {
+    ///     limit: Limit::new(1000).unwrap(),
+    ///     priority: Priority::new(10).unwrap(),
+    ///     avx512: false,
+    ///     services: &[(Name::new("print").unwrap(), Permission::Connect)],
+    /// };
+    /// let program = root.start(file, &settings, 0).unwrap();
+    /// assert_eq!(root.wait(program)?, Ending::Exited { code: 0 });
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn start(
+        &self,
+        file: &[u8],
+        settings: &Settings<'_>,
+        argument: u64,
+    ) -> Result<ProgramNumber, StartError> {
+        let Loaded { program, start } = self.load(file, settings)?;
+        self.begin(program, start, argument)
+            .inspect_err(|_| self.give_up(program))?;
+        Ok(program)
+    }
+
+    /// Does the same, but does not let the program run yet. So its number is known before it
+    /// starts, for example to pass it on in the argument of [`begin`](Self::begin). A program
+    /// has no other way to learn its own number.
+    ///
+    /// # Errors
+    /// As for [`start`](Self::start).
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use runtime::root::{Root, Settings, StartError};
+    /// # fn example(file: &[u8], settings: &Settings<'_>) -> Result<(), StartError> {
+    /// let root = Root::new();
+    /// let loaded = root.load(file, settings)?;
+    /// root.begin(loaded.program, loaded.start, loaded.program.get())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn load(&self, file: &[u8], settings: &Settings<'_>) -> Result<Loaded, StartError> {
+        let Checked {
+            program: file,
+            start,
+        } = Checked::new(file, settings.limit)?;
+        let program = self.create(settings.limit, settings.priority, settings.avx512)?;
+        self.finish(program, file, settings.services)
+            .inspect_err(|_| self.give_up(program))?;
+        Ok(Loaded { program, start })
+    }
+
+    /// Gives a new program its memory and its permissions.
+    fn finish(
+        &self,
+        program: ProgramNumber,
+        file: Program<'_>,
+        services: &[(Name, Permission)],
+    ) -> Result<(), Failure> {
+        for segment in segments(file) {
+            self.fill_segment(program, &segment)?;
+        }
+        for (name, permission) in services {
+            self.allow(program, *permission, *name)?;
+        }
+        Ok(())
+    }
+
+    /// Copies a segment into a new program.
+    fn fill_segment(&self, program: ProgramNumber, segment: &Segment<'_>) -> Result<(), Failure> {
+        let access = match (segment.writable, segment.executable) {
+            (true, _) => Access::ReadWrite,
+            (_, true) => Access::ReadExecute,
+            _ => Access::Read,
+        };
+        // It lies in the part for `map`, as `Checked::new` has made sure.
+        let address = |page: u64| {
+            Address::new(segment.address.saturating_add(page * PAGE_SIZE))
+                .ok_or(Failure::Error(Error::NotAllowed))
+        };
+        // The root program copies whole Pages, from addresses that are multiples of 4,096. In
+        // an archive, most Pages of a file lie like this already.
+        let (whole, rest) = if segment.bytes.as_ptr().addr().is_multiple_of(PAGE) {
+            let (whole, rest) = segment.bytes.as_chunks::<PAGE>();
+            (whole.as_flattened(), rest)
+        } else {
+            (&[][..], segment.bytes)
+        };
+        if !whole.is_empty() {
+            self.fill(program, address(0)?, whole, access)?;
+        }
+        // All others go through a Page of our own: what lies behind the segment in the file is
+        // not for the new program, and has to be zeros there.
+        let mut rest = rest.chunks(PAGE);
+        let first = in_64_bits(whole.len()) / PAGE_SIZE;
+        let mut page = Page([0; PAGE]);
+        for number in first..segment.size.div_ceil(PAGE_SIZE) {
+            let bytes = rest.next().unwrap_or_default();
+            let (start, end) = page.0.split_at_mut(bytes.len());
+            start.copy_from_slice(bytes);
+            end.fill(0);
+            self.fill(program, address(number)?, &page.0, access)?;
+        }
+        Ok(())
+    }
+
+    /// Ends a program that has not started, and fetches its result, so that nothing is left.
+    fn give_up(&self, program: ProgramNumber) {
+        // Both fail only if the root program has forgotten the program already.
+        let _ = self.stop(program);
+        let _ = self.wait(program);
+    }
+}
