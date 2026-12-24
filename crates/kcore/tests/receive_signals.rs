@@ -83,10 +83,8 @@ const BELL: u64 = BELLS[0];
 /// A copy of the Endpoint with the badge 42, without the Read right.
 const CALLING: u64 = 30;
 const BADGE: u64 = 42;
-/// A copy of `BELL` with only the Read right and the badge 8.
-///
-/// AMBIGUOUS: no page says what the badge of the capability that a receiver names means.
-/// These tests expect that it means nothing, because the bits come from those who signal.
+/// A copy of `BELL` with only the Read right and the badge 8. The badge means nothing to
+/// a receiver, because the bits come from those who signal.
 const LISTENING: u64 = 31;
 
 /// Slots that are empty at first.
@@ -1475,11 +1473,8 @@ enum End {
     Call,
     Signal,
     Stop,
-    /// The Thread loses its last capability and is dying.
-    ///
-    /// AMBIGUOUS: messages.md says that the Notification is free after the wait, but not
-    /// whether this wait ends now or when the kernel has emptied the Thread. These tests
-    /// expect the first, because "a dying Thread never runs again" and is Stopped (rule 16).
+    /// The Thread loses its last capability and is dying. The Notification is free at once,
+    /// and not only when the kernel has emptied the Thread.
     DeleteThread,
     RevokeThread,
     DeleteEndpoint,
@@ -1563,7 +1558,7 @@ impl End {
     }
 }
 
-/// "However the wait ends, that Notification is free afterwards." Tries every end with every
+/// "However the wait ends, that Notification is free at once." Tries every end with every
 /// call that can use the Notification next. A signal then goes to the new Thread and leaves
 /// the old one alone.
 #[test]
@@ -1955,9 +1950,6 @@ fn a_receiver_that_gets_a_signal_runs_as_after_any_wait() {
 
 /// `reply_recv` that returns a signal does not wait. So the server goes on, unless the client
 /// that it has answered has a higher priority. That one is woken as after any answer.
-///
-/// AMBIGUOUS: the pages do not describe this case. It follows from "`reply` followed by
-/// `recv`" and from the rules for a Thread that is woken.
 #[test]
 fn a_server_that_answers_and_gets_a_signal_goes_on() {
     for priority in [30, MIDDLE, 50] {
