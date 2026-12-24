@@ -2,11 +2,12 @@
 //! borrows a capability.
 
 use abi::SlotName;
-use orders::{BORROWED_CODE, failure, name, post};
+use orders::{BORROWED_CODE, TIMER, failure, name, post};
 use protocol::{Error, ProgramNumber, memory, programs};
 use runtime::calls::{SlotCalls, SystemCalls};
 use runtime::client::Connection;
 use runtime::clients::Clients;
+use runtime::kernel;
 use runtime::server::{Call, Context, Kept, Loop, Outcome, Server, Slots};
 
 use crate::Helper;
@@ -24,7 +25,9 @@ struct Post {
     last: u64,
     /// An empty slot for a capability that somebody lends.
     borrowed: SlotName,
-    /// What has happened with it.
+    /// A slot for the interrupt of the timer.
+    timer: SlotName,
+    /// What has happened with the capability in `borrowed`.
     lent: post::Answer,
 }
 
@@ -77,6 +80,15 @@ impl Server for Post {
                 return Ok(Outcome::NoAnswer);
             }
             post::Request::Lent => self.lent,
+            post::Request::LendTimer(_) => {
+                call.take_capability(self.timer)?;
+                post::Answer::LendTimer
+            }
+            post::Request::HasTimer => {
+                // If it is there, this does no harm: nobody has connected the timer now.
+                let served = kernel::acknowledge(self.timer, TIMER);
+                post::Answer::HasTimer(served.is_ok())
+            }
         };
         Ok(Outcome::Answer(answer))
     }
@@ -115,7 +127,7 @@ impl Helper {
         let (root, slots) = (self.root, &mut self.slots);
         let notification = root.make_notification(slots).unwrap();
         let _endpoint = root.offer(name(service), slots).unwrap();
-        let bits = runtime::kernel::wait(notification);
+        let bits = kernel::wait(notification);
         panic!("nobody has this Notification, but a signal has come: {bits:?}");
     }
 
@@ -129,6 +141,7 @@ impl Helper {
             ended: 0,
             last: 0,
             borrowed: slots.take().unwrap(),
+            timer: slots.take().unwrap(),
             lent: post::Answer::Lent {
                 limit: 0,
                 is_gone: false,

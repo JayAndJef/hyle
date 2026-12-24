@@ -226,8 +226,8 @@ fn a_connection_follows_a_move() {
     });
 }
 
-/// "The connection stays if the capability for the Interrupts is deleted. A driver that
-/// has lost it can get one more signal, but cannot `acknowledge` it."
+/// "The connection stays if the capability for the Interrupts is deleted or revoked. A driver
+/// that has lost it can get one more signal from a line, because it cannot `acknowledge` it."
 #[test]
 fn a_connection_outlives_the_range() {
     check_devices(|os| {
@@ -251,6 +251,28 @@ fn a_connection_outlives_the_range() {
         // Whoever still has the numbers can go on.
         let work = Some(Work::Unmask(NETWORK));
         assert_eq!(acknowledge(os, INTERRUPTS, NETWORK), Ok(work));
+    });
+}
+
+/// "Messages go on arriving until the connection ends."
+#[test]
+fn messages_go_on_without_the_range() {
+    check_devices(|os| {
+        let [driver, ..] = driver_scene(os);
+        assert_eq!(narrow(os, INTERRUPTS, SPARE, MESSAGE, 1), Ok(()));
+        assert_eq!(bind(os, SPARE, MESSAGE, BADGED_BELL), Ok(None));
+        assert_eq!(os.revoke(own(INTERRUPTS)), Ok(()));
+        assert_eq!(acknowledge(os, SPARE, MESSAGE), Err(Error::EmptySlot));
+        for _ in 0..3 {
+            os.interrupt(MESSAGE);
+            assert_eq!(bits_in(os, BELL), 0b110);
+            // Takes the bits.
+            succeeds(os, driver, wait(BELL));
+            assert_eq!(bits_in(os, BELL), 0);
+        }
+        assert_eq!(bind(os, INTERRUPTS, MESSAGE, 0), Ok(None));
+        os.interrupt(MESSAGE);
+        assert_eq!(bits_in(os, BELL), 0);
     });
 }
 

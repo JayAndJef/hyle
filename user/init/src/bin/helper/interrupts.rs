@@ -1,7 +1,7 @@
 //! A small driver for the old PC timer, with what `init` has given to this program.
 
 use abi::{SlotName, rights};
-use orders::{INTERRUPTS, TIMER, TIMER_PORT, TIMER_PORTS};
+use orders::{INTERRUPTS, TIMER, TIMER_PORT, TIMER_PORTS, name, post};
 use protocol::programs::{INTERRUPT_SLOTS, PORTS_SLOT, ROOT_SLOT};
 use runtime::kernel;
 
@@ -31,8 +31,8 @@ fn start_timer() {
 }
 
 impl Helper {
-    /// Checks that each slot holds its interrupt and no other. Then it hears the timer several
-    /// times.
+    /// Checks that each slot holds its interrupt and no other, and lends that of the timer to the
+    /// post. Then it hears the timer several times.
     ///
     /// If no tick comes, this program waits for ever, and `init` too.
     pub fn hear_timer(&mut self) {
@@ -49,11 +49,18 @@ impl Helper {
             }
         }
 
+        let [timer, ..] = INTERRUPT_SLOTS;
+        let post = self.root.connect(name(post::SERVICE), &mut self.slots);
+        let post = post.unwrap();
+        let lent = post.ask(&post::Request::LendTimer(timer));
+        assert_eq!(lent, Ok(post::Answer::LendTimer));
+        let has_it = post.ask(&post::Request::HasTimer);
+        assert_eq!(has_it, Ok(post::Answer::HasTimer(true)));
+
         let notification = self.root.make_notification(&mut self.slots).unwrap();
         let ticks = self.slots.take().unwrap();
         let copied = kernel::copy(notification, ticks, rights::WRITE, TICK);
         assert_eq!(copied, Ok(()));
-        let [timer, ..] = INTERRUPT_SLOTS;
         assert_eq!(kernel::bind(timer, TIMER, ticks.raw()), Ok(()));
         start_timer();
         for _ in 0..TICKS {
