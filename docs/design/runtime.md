@@ -154,6 +154,11 @@ The check is `kcore::elf`, which the kernel uses for the first program. So every
 
 **It never waits for a server.** It uses `connect` and not `connect_later`. Otherwise a program that starts before the log server would stop at its first line, also if it is needed to start that server.
 
+**If the log server ends and starts again, a line can be damaged.** Printing does not know how far the old server had come:
+
+- **It can be cut.** If a line takes several requests, its first part may have gone to the old server, which took it along. The new one then prints only the rest.
+- **It can appear twice.** If the old server ended after it had written the line and before it answered, the program gets `Gone`, and sends the text again to the new one.
+
 A `Printer` collects up to 32 characters for one request. It sends them earlier at the end of a line, or when it is dropped. After an error, it sends nothing more.
 
 **Example:** `println!("the answer is {}", 42)` is the first line of program 7.
