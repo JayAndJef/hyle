@@ -85,13 +85,15 @@ fn a_badge_is_set_once_and_then_inherited() {
 #[test]
 fn a_badge_cannot_be_changed_or_given_to_other_kinds() {
     check(|os| {
-        object(os, Kind::Endpoint, 10);
-        assert_eq!(os.copy(own(10), own(11), Rights::ALL, 5), Ok(()));
-        for badge in [5, 6] {
-            let copied = os.copy(own(11), own(12), Rights::ALL, badge);
-            assert_eq!(copied, Err(Error::InvalidBadge));
+        for kind in [Kind::Endpoint, Kind::Notification] {
+            object(os, kind, 10);
+            assert_eq!(os.copy(own(10), own(11), Rights::ALL, 5), Ok(()));
+            for badge in [5, 6] {
+                let copied = os.copy(own(11), own(12), Rights::ALL, badge);
+                assert_eq!(copied, Err(Error::InvalidBadge), "{kind:?}");
+            }
+            assert_eq!(os.revoke(own(SMALL)), Ok(()));
         }
-        assert_eq!(os.revoke(own(SMALL)), Ok(()));
         for kind in [Kind::Thread, Kind::Reply, Kind::Page, Kind::AddressSpace] {
             object(os, kind, 10);
             let copied = os.copy(own(10), own(12), Rights::ALL, 5);

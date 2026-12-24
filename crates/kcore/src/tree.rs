@@ -144,280 +144,224 @@ pub(crate) fn replace(mem: &mut Window, old: SlotAddr, new: SlotAddr) {
     }
 }
 
-#[cfg(kani)]
-mod proofs {
-    //! Each proof starts from any tree of [`SLOTS`] slots, some of which may be
-    //! outside it, does one operation, and shows that the result is a tree again.
-    //! So every tree of this size stays one after any number of operations.
+#[cfg(test)]
+mod tests {
+    //! Each test starts from every tree of up to 4 slots, does one operation in
+    //! every place, and compares all links with the expected ones. One test does the
+    //! same with 5 and 6 slots. So a tree of this size stays one after any number of
+    //! operations, and every slot ends up in the right place.
     //!
-    //! `Shape::is_tree` holds for exactly the 46 trees that 4 slots can form,
-    //! counted by a separate program.
-    //!
-    //! **Not proved:** that each slot ends up in the right place, and anything
-    //! about larger trees. The tests against the reference model cover both.
+    //! **Not covered:** larger trees. The tests against the reference model have
+    //! some.
+
+    extern crate std;
+
+    use std::collections::BTreeSet;
+    use std::vec;
+    use std::vec::Vec;
 
     use super::*;
     use crate::addr::PhysAddr;
-    use crate::mem::proving::{Ram, window};
+    use crate::mem::testing::with_window;
 
-    /// How many slots there are, with the root as slot 0.
-    const SLOTS: usize = 4;
+    /// The children of each slot, in order, or `None` for a slot outside the tree.
+    /// Slot 0 is the root.
+    type Tree = Vec<Option<Vec<usize>>>;
 
-    /// Stands for "no link" in a [`Shape`].
-    const NONE: usize = SLOTS;
+    const LINKS: [Link; 4] = [Link::Prev, Link::Next, Link::FirstChild, Link::LastChild];
 
-    /// Where the slots are.
-    const START: PhysAddr = PhysAddr::new(0x1000);
-
-    /// The links of all slots, as slot numbers. Reading RAM is slow in a proof,
-    /// so the comparisons work on this copy.
-    struct Shape {
-        prev: [usize; SLOTS],
-        next: [usize; SLOTS],
-        first_child: [usize; SLOTS],
-        last_child: [usize; SLOTS],
-    }
-
-    /// Returns slot number `index`.
     fn slot(index: usize) -> SlotAddr {
-        SlotAddr::in_container(START, index as u64)
+        SlotAddr::in_container(PhysAddr::new(0x1000), index as u64)
     }
 
-    /// Returns the slot with a number from a [`Shape`].
-    fn to_link(index: usize) -> Option<SlotAddr> {
-        if index == NONE {
-            None
-        } else {
-            Some(slot(index))
-        }
-    }
-
-    /// Undoes [`to_link`].
-    fn from_link(link: Option<SlotAddr>) -> usize {
-        match link {
-            Some(slot) => {
-                let index = (slot.address().raw() - START.raw()) / SlotAddr::SIZE;
-                assert!(index < SLOTS as u64);
-                index as usize
-            }
-            None => NONE,
-        }
-    }
-
-    /// Returns any of the slots.
-    fn any_index() -> usize {
-        let index = kani::any();
-        // TRUST: the bound of these proofs.
-        kani::assume(index < SLOTS);
-        index
-    }
-
-    impl Shape {
-        /// Reads the links of all slots.
-        fn load(mem: &Window) -> Self {
-            let mut shape = Self {
-                prev: [NONE; SLOTS],
-                next: [NONE; SLOTS],
-                first_child: [NONE; SLOTS],
-                last_child: [NONE; SLOTS],
-            };
-            for index in 0..SLOTS {
-                let at = slot(index);
-                shape.prev[index] = from_link(load_link(mem, at, Link::Prev));
-                shape.next[index] = from_link(load_link(mem, at, Link::Next));
-                shape.first_child[index] = from_link(load_link(mem, at, Link::FirstChild));
-                shape.last_child[index] = from_link(load_link(mem, at, Link::LastChild));
-            }
-            shape
-        }
-
-        /// Writes the links of all slots.
-        fn store(&self, mem: &mut Window) {
-            for index in 0..SLOTS {
-                let at = slot(index);
-                store_link(mem, at, Link::Prev, to_link(self.prev[index]));
-                store_link(mem, at, Link::Next, to_link(self.next[index]));
-                store_link(mem, at, Link::FirstChild, to_link(self.first_child[index]));
-                store_link(mem, at, Link::LastChild, to_link(self.last_child[index]));
-            }
-        }
-
-        /// Reports whether a slot is in the tree.
-        fn holds(&self, index: usize) -> bool {
-            index == 0 || self.prev[index] != NONE
-        }
-
-        /// Reports whether every link is answered by exactly one link back.
-        fn agrees(&self) -> bool {
-            // The root has nothing on either side.
-            let mut agrees = self.prev[0] == NONE && self.next[0] == NONE;
-            for this in 0..SLOTS {
-                let prev = self.prev[this];
-                let next = self.next[this];
-                let first = self.first_child[this];
-                let last = self.last_child[this];
-                agrees &= (prev == NONE) == (next == NONE);
-                agrees &= (first == NONE) == (last == NONE);
-                // A slot outside the tree has no link at all.
-                agrees &= self.holds(this) || first == NONE;
-                if prev != NONE {
-                    agrees &= (self.first_child[prev] == this) != (self.next[prev] == this);
-                }
-                if next != NONE {
-                    agrees &= (self.last_child[next] == this) != (self.prev[next] == this);
-                }
-                if first != NONE {
-                    agrees &= self.prev[first] == this;
-                }
-                if last != NONE {
-                    agrees &= self.next[last] == this;
-                }
-            }
-            agrees
-        }
-
-        /// Returns the parent of a slot in the tree, found by following `side`
-        /// to the end of the row of siblings. `ends` has the slot at that end for
-        /// every parent. Returns `NONE` if the row has no end.
-        fn parent(side: &[usize; SLOTS], ends: &[usize; SLOTS], slot: usize) -> usize {
-            let mut at = slot;
-            let mut parent = NONE;
-            // A row has at most 3 slots, because the root is in none.
-            for _ in 1..SLOTS {
-                if parent == NONE {
-                    let next = side[at];
-                    if ends[next] == at {
-                        parent = next;
+    /// Returns every tree that the root and any of the other slots can form. Starts
+    /// with the root alone, and puts each slot that is left into every place.
+    fn every_tree(slots: usize) -> Vec<Tree> {
+        let mut root = vec![None; slots];
+        root[0] = Some(vec![]);
+        let mut trees = vec![root];
+        let mut seen = BTreeSet::new();
+        let mut index = 0;
+        while index < trees.len() {
+            let tree = trees[index].clone();
+            for new in outside(&tree) {
+                for parent in inside(&tree) {
+                    for place in 0..=children(&tree, parent).len() {
+                        let larger = with(&tree, parent, place, new);
+                        if seen.insert(larger.clone()) {
+                            trees.push(larger);
+                        }
                     }
-                    at = next;
                 }
             }
-            parent
+            index += 1;
         }
+        trees
+    }
 
-        /// Reports whether the links agree and form one tree: each slot finds the
-        /// same parent in both directions, and going from parent to parent leads
-        /// to the root.
-        fn is_tree(&self) -> bool {
-            if !self.agrees() {
-                return false;
+    fn inside(tree: &Tree) -> Vec<usize> {
+        let slots = 0..tree.len();
+        slots.filter(|index| tree[*index].is_some()).collect()
+    }
+
+    fn outside(tree: &Tree) -> Vec<usize> {
+        let slots = 0..tree.len();
+        slots.filter(|index| tree[*index].is_none()).collect()
+    }
+
+    fn children(tree: &Tree, slot: usize) -> &[usize] {
+        tree[slot].as_ref().unwrap()
+    }
+
+    /// Returns the tree with `new` as a child of `parent`.
+    fn with(tree: &Tree, parent: usize, place: usize, new: usize) -> Tree {
+        let mut tree = tree.clone();
+        tree[parent].as_mut().unwrap().insert(place, new);
+        tree[new] = Some(vec![]);
+        tree
+    }
+
+    /// Returns the parent of a slot, and its place among the children.
+    fn place_of(tree: &Tree, slot: usize) -> (usize, usize) {
+        let place = |parent: &usize| children(tree, *parent).iter().position(|it| *it == slot);
+        let parent = inside(tree).into_iter().find(|it| place(it).is_some());
+        let parent = parent.unwrap();
+        (parent, place(&parent).unwrap())
+    }
+
+    /// Returns the links of every slot, in the order of [`LINKS`].
+    fn links(tree: &Tree) -> Vec<[Option<SlotAddr>; 4]> {
+        let mut links = vec![[None; 4]; tree.len()];
+        for parent in inside(tree) {
+            let children = children(tree, parent);
+            links[parent][2] = children.first().copied().map(slot);
+            links[parent][3] = children.last().copied().map(slot);
+            for (place, child) in children.iter().enumerate() {
+                let prev = if place == 0 {
+                    parent
+                } else {
+                    children[place - 1]
+                };
+                let next = children.get(place + 1).copied().unwrap_or(parent);
+                links[*child][0] = Some(slot(prev));
+                links[*child][1] = Some(slot(next));
             }
-            let mut parents = [0; SLOTS];
-            for slot in 1..SLOTS {
-                if self.holds(slot) {
-                    let parent = Self::parent(&self.next, &self.last_child, slot);
-                    let same = Self::parent(&self.prev, &self.first_child, slot);
-                    if parent == NONE || parent != same {
-                        return false;
+        }
+        links
+    }
+
+    /// Does one operation on the tree `before`, clears the links of the slot `gone`
+    /// as the callers do, and compares all links with those of `after`.
+    fn check(before: &Tree, after: &Tree, gone: Option<usize>, change: impl FnOnce(&mut Window)) {
+        with_window(0x1000, 1, |mut mem| {
+            for (index, links) in links(before).into_iter().enumerate() {
+                for (link, to) in LINKS.into_iter().zip(links) {
+                    store_link(&mut mem, slot(index), link, to);
+                }
+            }
+            change(&mut mem);
+            if let Some(gone) = gone {
+                for link in LINKS {
+                    store_link(&mut mem, slot(gone), link, None);
+                }
+            }
+            for (index, links) in links(after).into_iter().enumerate() {
+                let found = LINKS.map(|link| load_link(&mem, slot(index), link));
+                assert_eq!(found, links, "slot {index}, {before:?} to {after:?}");
+            }
+        });
+    }
+
+    fn check_insert(slots: usize) {
+        for tree in every_tree(slots) {
+            for new in outside(&tree) {
+                for near in inside(&tree) {
+                    let after = with(&tree, near, 0, new);
+                    check(&tree, &after, None, |mem| {
+                        insert(mem, slot(near), None, slot(new));
+                    });
+                    if near == 0 {
+                        // The root has no siblings.
+                        continue;
                     }
-                    parents[slot] = parent;
+                    let (parent, place) = place_of(&tree, near);
+                    let after = with(&tree, parent, place + 1, new);
+                    // `insert` uses the parent only after a last child. In other
+                    // places, it must not matter which one it gets.
+                    let is_last = place + 1 == children(&tree, parent).len();
+                    let given = if is_last { parent } else { 0 };
+                    check(&tree, &after, None, |mem| {
+                        insert(mem, slot(given), Some(slot(near)), slot(new));
+                    });
                 }
             }
-            let mut is_tree = true;
-            for slot in 1..SLOTS {
-                let mut at = slot;
-                for _ in 1..SLOTS {
-                    at = parents[at];
+        }
+    }
+
+    fn check_remove(slots: usize) {
+        for tree in every_tree(slots) {
+            for old in inside(&tree).into_iter().skip(1) {
+                let (parent, place) = place_of(&tree, old);
+                let mut after = tree.clone();
+                let orphans = after[old].take().unwrap();
+                let siblings = after[parent].as_mut().unwrap();
+                siblings.splice(place..=place, orphans);
+                check(&tree, &after, Some(old), |mem| remove(mem, slot(old)));
+            }
+        }
+    }
+
+    fn check_replace(slots: usize) {
+        for tree in every_tree(slots) {
+            for old in inside(&tree).into_iter().skip(1) {
+                let (parent, place) = place_of(&tree, old);
+                for new in outside(&tree) {
+                    let mut after = tree.clone();
+                    after[parent].as_mut().unwrap()[place] = new;
+                    after[new] = after[old].take();
+                    check(&tree, &after, Some(old), |mem| {
+                        replace(mem, slot(old), slot(new));
+                    });
                 }
-                is_tree &= at == 0;
             }
-            is_tree
-        }
-
-        /// Returns any tree.
-        fn any() -> Self {
-            let shape = Self {
-                prev: kani::any(),
-                next: kani::any(),
-                first_child: kani::any(),
-                last_child: kani::any(),
-            };
-            for index in 0..SLOTS {
-                // TRUST: the bound of these proofs.
-                kani::assume(
-                    shape.prev[index] <= NONE
-                        && shape.next[index] <= NONE
-                        && shape.first_child[index] <= NONE
-                        && shape.last_child[index] <= NONE,
-                );
-            }
-            // TRUST: the starting point of the proof by induction.
-            kani::assume(shape.is_tree());
-            shape
         }
     }
 
-    /// Clears the links of a slot, as clearing the slot does.
-    fn unlink(mem: &mut Window, slot: SlotAddr) {
-        store_link(mem, slot, Link::Prev, None);
-        store_link(mem, slot, Link::Next, None);
-        store_link(mem, slot, Link::FirstChild, None);
-        store_link(mem, slot, Link::LastChild, None);
-    }
-
-    #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(5)]
-    fn insert_keeps_the_tree_whole() {
-        let mut ram = Ram([0; 32]);
-        let mut mem = window(&mut ram, START);
-        let before = Shape::any();
-        before.store(&mut mem);
-        let new = any_index();
-        let near = any_index();
-        // TRUST: what `insert` asks of its caller.
-        kani::assume(!before.holds(new) && before.holds(near));
-        if kani::any() {
-            insert(&mut mem, slot(near), None, slot(new));
-        } else {
-            // TRUST: the root has no siblings.
-            kani::assume(near != 0);
-            // `insert` uses the parent only after a last child.
-            let next = before.next[near];
-            let parent = if before.last_child[next] == near {
-                next
-            } else {
-                0
-            };
-            insert(&mut mem, slot(parent), Some(slot(near)), slot(new));
+    /// The other tests would prove little if trees were missing. With `n` slots
+    /// below the root there are n! times the Catalan number C(n) trees, for each
+    /// choice of these slots.
+    #[test]
+    fn no_tree_is_missing() {
+        // 1 + 3 * 1 + 3 * 2 * 2 + 1 * 6 * 5.
+        assert_eq!(every_tree(4).len(), 46);
+        if !cfg!(miri) {
+            assert_eq!(every_tree(5).len(), 485);
+            assert_eq!(every_tree(6).len(), 7066);
         }
-        let after = Shape::load(&mem);
-        assert!(after.is_tree());
-        assert!(after.holds(new));
     }
 
-    #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(5)]
-    fn remove_keeps_the_tree_whole() {
-        let mut ram = Ram([0; 32]);
-        let mut mem = window(&mut ram, START);
-        let before = Shape::any();
-        before.store(&mut mem);
-        let old = any_index();
-        // TRUST: what `remove` asks of its caller.
-        kani::assume(old != 0 && before.holds(old));
-        remove(&mut mem, slot(old));
-        unlink(&mut mem, slot(old));
-        assert!(Shape::load(&mem).is_tree());
+    #[test]
+    fn insert_puts_a_slot_into_any_place() {
+        check_insert(4);
     }
 
-    #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(5)]
-    fn replace_keeps_the_tree_whole() {
-        let mut ram = Ram([0; 32]);
-        let mut mem = window(&mut ram, START);
-        let before = Shape::any();
-        before.store(&mut mem);
-        let old = any_index();
-        let new = any_index();
-        // TRUST: what `replace` asks of its caller.
-        kani::assume(old != 0 && before.holds(old) && !before.holds(new));
-        replace(&mut mem, slot(old), slot(new));
-        unlink(&mut mem, slot(old));
-        let after = Shape::load(&mem);
-        assert!(after.is_tree());
-        assert!(after.holds(new));
+    #[test]
+    fn remove_hands_the_children_to_the_parent() {
+        check_remove(4);
+    }
+
+    #[test]
+    fn replace_keeps_the_place_of_the_old_slot() {
+        check_replace(4);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes 65,000 windows, and Miri is slow")]
+    fn larger_trees_stay_whole_too() {
+        for slots in [5, 6] {
+            check_insert(slots);
+            check_remove(slots);
+            check_replace(slots);
+        }
     }
 }
