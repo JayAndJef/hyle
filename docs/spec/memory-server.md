@@ -35,9 +35,10 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 - each Page of its ranges, also if it has not been used yet, and also if others share it
 - 2 for each PageTable that its ranges need, because a PageTable has 8 KiB
 - 1 for every 63 Pages, or a part of 63, of each range that *another* program shares with it. The root program needs that for its slots. The Pages themselves do not count
+- the limits of the programs that it has created, as [the process server](process-server.md#what-a-program-gives-to-others) says
 - 80 for the program itself, whether or not it can use AVX-512: 64 for the stack, 6 for its PageTables, 4 for the CapTable, 2 for the AddressSpace, 1 for the Thread, 1 for the objects of [`offer`](process-server.md#offer) and [`make`](process-server.md#make), and 2 for slots of the root program
 
-`usage` returns the sum. The root program also takes about 5 % of the RAM for itself when it starts. No program pays for that.
+`usage` returns the sum. It can reach the limit, but never exceed it. The root program also takes about 5 % of the RAM for itself when it starts. No program pays for that.
 
 A program can have at most 128 ranges. At most 32 of them can be shared by other programs. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program.
 
@@ -140,7 +141,7 @@ After `unmap`, the caller can map the share again, as long as it exists.
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
 | Request | 0 | 0 | 0 | 0 |
-| Answer | How many Pages count now | The limit | 0 | 0 |
+| Answer | How many Pages count now | The limit | How many of them count for the limits of other programs | 0 |
 
 It has no other errors.
 

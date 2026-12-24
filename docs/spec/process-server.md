@@ -4,7 +4,7 @@ The process server starts programs, ends them, and connects them with each other
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, and handing devices to a program.
+**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, and handing interrupts and device memory to a program.
 
 ## The life of a program
 
@@ -16,7 +16,28 @@ What holds for all servers is in [The protocol for servers](protocol.md). The ot
 
 **The creator** of a program is the one that has called `create`. If the creator ends, its new programs disappear, and nobody gets a result for them. Its running and ended ones get `init` as their creator. If `init` is waiting and gets one that has ended, it has its answer at once.
 
-There can be 128 programs at once, in all three states together and with `init`. **Whoever may use `create` can use up all of them, and all free RAM:** the limit of a program holds for each program that it creates, and not for all together. So only programs that are trusted with that should get this permission.
+**How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all three states, and `init`. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
+
+### What a program gives to others
+
+A program can only give away what it has. The [limit](memory-server.md#the-limit) of a new program is taken out of the limit of its creator:
+
+- **From `create` on,** the whole limit of the new program counts for the creator, also what the new program does not use.
+- **When the program ends,** it counts as 80 Pages, until its creator has asked for the result with `wait`. Then it counts as nothing. If it disappears without a result, it counts as nothing at once.
+- **If the creator ends first,** the program keeps its limit. From then on, it counts for whoever the creator has counted for. That is not always `init`, although `init` becomes its creator.
+
+So a program and all that come from it never have more than the limit of the first one.
+
+**Example:** program 1 creates program 2 with a limit of 1,000 Pages, and 2 creates 3 with 600.
+
+| Step | Counts for 1 | Counts for 2 |
+|---|---|---|
+| Before | 0 | |
+| 1 creates 2 | 1,000 for program 2 | 0 |
+| 2 creates 3 | 1,000 for program 2 | 600 for program 3 |
+| 2 ends | 80 for the result of 2, and 600 for program 3 | |
+| 1 asks for the result of 2 | 600 for program 3 | |
+| 3 ends, and 1 asks for its result | 0 | |
 
 ### What a program starts with
 
@@ -26,7 +47,8 @@ There can be 128 programs at once, in all three states together and with `init`.
 | `rsp` | The end of [the stack](memory-server.md#addresses), a multiple of 16 |
 | All other registers | What `set_registers` of [the kernel](abi.md#the-first-program) puts there |
 | Slot 1 | The Endpoint of the root program, for both of its protocols, with the rights Write and Extra and the program's number as the badge |
-| Slots 2 to 255 | Nothing |
+| Slot 2 | The ports from [`give_ports`](#give_ports), or nothing |
+| Slots 3 to 255 | Nothing |
 
 A program has no capability for its own Thread, CapTable, AddressSpace or Pages. So it can use its slots with `copy`, `move` and `delete`, but cannot make kernel objects or Threads.
 
@@ -65,7 +87,7 @@ A service is a name under which clients find a server. A program can offer up to
 
 - `init` may connect to everything and offer everything.
 - Every program may offer names that start with its own number and `/`, such as `4/shell` for program 4.
-- `programs` and `print` are no real services, but only permissions. Whoever may connect to `programs` can use `create`, and whoever may connect to `print` can use `print`. Nobody can offer them, not even `init`.
+- No name has a special meaning. Every program can use `create`, because it can only give away what it has.
 
 ## Hearing that a program has ended
 
@@ -94,11 +116,11 @@ A server does this for its clients, and a client that waits for signals for its 
 | 27 | `0x2_001b` | [`listen`](#listen) | Says where the caller hears of ended programs |
 | 28 | `0x2_001c` | [`watch`](#watch) | Asks to hear of one program |
 | 29 | `0x2_001d` | [`next_gone`](#next_gone) | Returns one that has ended |
-| 30 | `0x2_001e` | [`print`](#print) | Writes text to the serial port |
+| 30 | `0x2_001e` | [`give_ports`](#give_ports) | Hands I/O ports to a new program |
 
 There is no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -110,10 +132,10 @@ There is no `buffer`, and the protocol has no errors of its own. Every operation
 Errors, in order:
 
 1. The limit is too small for an empty program, the priority is above 62, or word 3 is above 1: `InvalidArgument` with 1, 2 or 3.
-2. The caller may not use `programs`: `NotAllowed`.
-3. The limit or the priority is above the caller's own: `NotAllowed`.
-4. The computer has no AVX-512: `NotFound`.
-5. There are 128 programs: `LimitReached`.
+2. The priority is above the caller's own: `NotAllowed`.
+3. The computer has no AVX-512: `NotFound`.
+4. There is no room for another program: `LimitReached`.
+5. The caller has less left of its own limit: `LimitReached`.
 6. There is not enough free RAM for an empty program: `OutOfMemory`.
 
 The limit is no promise that so much RAM is free. The root program itself has the priority 63.
@@ -153,7 +175,7 @@ Errors, in order:
 
 1. `what` is not 1, 2 or 3: `InvalidArgument` with 1. The name is not valid: 2.
 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
-3. The caller may not do this itself, or `what` is 2 or 3 for `programs` or `print`: `NotAllowed`. It may pass on connecting to a service that it may *offer*, too.
+3. The caller may not do this itself: `NotAllowed`. It may pass on connecting to a service that it may *offer*, too.
 4. The program has 16 names already: `LimitReached`.
 
 ## begin
@@ -235,11 +257,9 @@ The capability has the rights Write and Extra, and the number of the caller as i
 
 Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers that have not ended: `LimitReached`.
 
-For `programs` and `print`, the answer is `NotFound` if the caller has the permission.
-
 ## connect_later
 
-This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. So programs can be started in any order. The other errors are the same, and for `programs` and `print` the answer is `NotFound` at once.
+This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. So programs can be started in any order. The other errors are the same.
 
 ## listen
 
@@ -275,18 +295,23 @@ Errors, in order:
 
 Each one is returned once, in the order in which they have ended. It has no errors.
 
-## print
+## give_ports
 
-| | Words 1 to 4 |
-|---|---|
-| Request | 1 to 32 characters, with the first one in the lowest byte of word 1. The rest is 0 |
-| Answer | 0 |
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The first port | How many ports | 0 |
+| Answer | 0 | 0 | 0 | 0 |
 
-Allowed are the characters from space to `~`, and the end of a line, which is 10.
+The new program gets a capability for these [I/O ports](devices.md#ports) in slot 2. It is taken back when the program ends, with every copy.
 
-Errors, in order: anything else, or a character after a zero: `InvalidArgument` with 1. The caller may not use `print`: `NotAllowed`.
+**Only `init` can do this.** Some ports control the whole computer, so whoever gets one of those must be trusted like the root program. `init` cannot pass on this permission. The root program does not check whether two programs get the same port.
 
-Lines of several programs can mix. The serial port is slow: 32 characters can hold up all requests for 3 ms. If it is not ready for a long time, the rest of the text is lost. So this operation is meant for tests and for the time before there is a console server.
+Errors, in order:
+
+1. The first port is above 65,535: `InvalidArgument` with 2. There are no ports in the range, or it goes beyond 65,535: 3.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller is not `init`: `NotAllowed`.
+4. The program has ports already: `AlreadyExists`.
 
 ## Example
 
@@ -294,7 +319,7 @@ Lines of several programs can mix. The serial port is slow: 32 characters can ho
 
 | Step | Program | Request | Answer |
 |---|---|---|---|
-| 1 | 1 | `create(1000, 10, 0)` | 2, for the client |
+| 1 | 1 | `create(1000, 10, 0)` | 2, for the client. 1,000 Pages now count for program 1 |
 | 2 | 1 | `fill(2, …)` for each part of its file, `allow(2, 1, "echo")`, `begin(2, …)` | Success |
 | 3 | 2 | `connect_later("echo")` | None yet |
 | 4 | 1 | `create(1000, 20, 0)`, `fill(3, …)`, `allow(3, 2, "echo")`, `begin(3, …)` | 3, for the server. Then success |

@@ -20,6 +20,7 @@
 - [The example server](spec/example-server.md)
 - [The memory server](spec/memory-server.md)
 - [The process server](spec/process-server.md)
+- [The log server](spec/log-server.md)
 
 # Design
 
