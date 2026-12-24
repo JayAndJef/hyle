@@ -32,7 +32,7 @@
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
 - **Only the debug build of the kernel is booted,** with 512 MiB of RAM, in QEMU without hardware virtualisation. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
-- **GitHub runs only the quick gates, QEMU and the old kernel's build** for each push. Miri, the random sequences and the proofs run there only when somebody starts the workflow by hand, because they take hours. The proofs have not finished there yet.
+- **GitHub runs only the quick gates, QEMU and the old kernel's build** for each push. Miri, the random sequences and the proofs run there only when somebody starts the workflow by hand, because they take hours.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
 ## Assumed
