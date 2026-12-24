@@ -1,0 +1,886 @@
+//! Random sequences of requests, page faults, new programs and ends, compared with a model.
+//!
+//! The model is a map from the addresses of each program to what lies there, and knows
+//! nothing of frames, chunks or PageTables. It counts everything again for each question,
+//! by the rules of `docs/spec/memory-server.md`. So it is slow and simple.
+//!
+//! An [`Op`] is a few random numbers. What they mean depends on the state: most addresses
+//! are in or next to a range that exists. So most requests succeed, and a sequence stays
+//! meaningful when proptest shortens it.
+//!
+//! **After each step,** the harness checks:
+//!
+//! - The answer is the one of the model. `OutOfMemory` comes exactly if the RAM that is
+//!   left does not suffice.
+//! - `usage` is what the model counts, for every program.
+//! - Every Page that a program can use is one that the model gives it, with the right access
+//!   and contents. Two addresses lead to the same Page only if the model says so.
+//! - Each program has as many PageTables as the model says.
+//! - `Memory::check` finds nothing wrong: each block has one owner, and the notes agree
+//!   with the kernel on paper.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
+use protocol::Error;
+use protocol::memory::{
+    ARCHIVE_START, Access, CHOICE_START, MAP_END, MAP_START, MAX_BORROWED, MAX_RANGES, MAX_SHARES,
+    PAGE_SIZE, STACK_START,
+};
+use root::fake::{ChunkState, Fake};
+use root::machine::{Frame, Parts};
+
+use crate::world::*;
+
+/// The places that programs use. The first and the last one that exist are among them.
+const PLACES: [usize; 4] = [0, 1, 64, 127];
+
+/// How many Pages of the archive program 0 gets.
+const ARCHIVE_PAGES: u32 = 3;
+
+/// The number of the first Page of the stack.
+const STACK: u64 = STACK_START / PAGE_SIZE;
+
+/// The number of the first Page of the archive.
+const ARCHIVE: u64 = ARCHIVE_START / PAGE_SIZE;
+
+/// Which Page something is: its owner, a number that is never used again, and the address
+/// at the owner.
+type Identity = (usize, u64);
+
+/// What a program may do at an address, and which Page is there.
+struct Found {
+    /// What the range allows.
+    access: Access,
+    /// The Page, or `None` if its share has ended.
+    page: Option<Identity>,
+}
+
+/// Memory that another program shares, or has shared.
+#[derive(Clone, Debug)]
+struct Borrowed {
+    /// The first Page.
+    first: u64,
+    /// How many there are.
+    count: u64,
+    /// What the program may do.
+    access: Access,
+    /// The number of the share, or `None` if it has ended.
+    share: Option<u64>,
+    /// The Pages that the program has got instead.
+    replaced: BTreeSet<u64>,
+}
+
+/// Memory that a program shares.
+#[derive(Clone, Debug)]
+struct Share {
+    /// Its number.
+    number: u64,
+    /// Who shares it.
+    owner: usize,
+    /// For whom it is.
+    borrower: usize,
+    /// The first Page at the owner.
+    first: u64,
+    /// How many there are.
+    count: u64,
+    /// What the borrower may do.
+    access: Access,
+}
+
+/// One program.
+#[derive(Clone, Debug, Default)]
+struct Program {
+    /// How many Pages it may have.
+    limit: u64,
+    /// The Pages of its own ranges, with their access.
+    own: BTreeMap<u64, Access>,
+    /// Its other ranges.
+    borrowed: Vec<Borrowed>,
+    /// How many Pages of the archive it has.
+    archive: u64,
+}
+
+/// Returns all PageTables that lead to these Pages, by level and number.
+fn tables(pages: impl Iterator<Item = u64>) -> BTreeSet<(u32, u64)> {
+    pages
+        .flat_map(|page| (1..=3).map(move |level| (level, page >> (9 * level))))
+        .collect()
+}
+
+impl Program {
+    /// Returns every Page of its memory, used or not.
+    fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        let borrowed = self.borrowed.iter();
+        let borrowed = borrowed.flat_map(|range| range.first..range.first + range.count);
+        let archive = ARCHIVE..ARCHIVE + self.archive;
+        let own = self.own.keys().copied();
+        own.chain(borrowed).chain(archive).chain(STACK..STACK + 64)
+    }
+
+    /// Returns how many frames it has, without those for its Thread and its objects.
+    fn frames(&self) -> u64 {
+        let borrowed = self.borrowed.iter().map(|range| {
+            let rooms = if range.share.is_some() {
+                range.count.div_ceil(63)
+            } else {
+                0
+            };
+            rooms + range.replaced.len() as u64
+        });
+        64 + self.own.len() as u64 + self.archive + borrowed.sum::<u64>()
+    }
+
+    /// Returns how many Pages count.
+    fn used(&self) -> u64 {
+        let borrowed = self.borrowed.iter();
+        let borrowed = borrowed.map(|b| b.count.div_ceil(63) + b.replaced.len() as u64);
+        let more_tables = tables(self.pages()).len() as u64 - 3;
+        let own = self.own.len() as u64 + self.archive;
+        80 + own + borrowed.sum::<u64>() + 2 * more_tables
+    }
+
+    /// Returns how many ranges it has.
+    fn ranges(&self) -> u64 {
+        let starts = self.own.iter().filter(|(page, access)| {
+            let before = page.checked_sub(1).and_then(|before| self.own.get(&before));
+            before != Some(access)
+        });
+        starts.count() as u64 + self.borrowed.len() as u64
+    }
+
+    /// Returns the first Page and the size of each range.
+    fn spans(&self) -> Vec<(u64, u64)> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (&page, access) in &self.own {
+            match spans.last_mut() {
+                Some((first, count))
+                    if *first + *count == page && self.own.get(&(page - 1)) == Some(access) =>
+                {
+                    *count += 1;
+                }
+                _ => spans.push((page, 1)),
+            }
+        }
+        // Several times, because there are few of them and most is about them.
+        for _ in 0..3 {
+            spans.extend(self.borrowed.iter().map(|range| (range.first, range.count)));
+        }
+        spans
+    }
+
+    /// Returns the borrowed range with this Page.
+    fn borrowed_at(&self, page: u64) -> Option<usize> {
+        let mut ranges = self.borrowed.iter();
+        ranges.position(|range| (range.first..range.first + range.count).contains(&page))
+    }
+
+    /// Returns whether nothing is at these Pages.
+    fn is_free(&self, first: u64, count: u64) -> bool {
+        (first..first + count)
+            .all(|page| !self.own.contains_key(&page) && self.borrowed_at(page).is_none())
+    }
+
+    /// Returns the first of `count` free Pages, from the lowest one that the server chooses.
+    fn choose(&self, count: u64) -> u64 {
+        let mut first = CHOICE_START / PAGE_SIZE;
+        while let Some(used) = (first..first + count).rev().find(|&p| !self.is_free(p, 1)) {
+            first = used + 1;
+        }
+        first
+    }
+}
+
+/// Everything that the programs could know.
+#[derive(Clone, Debug, Default)]
+struct Model {
+    /// The programs by place.
+    programs: BTreeMap<usize, Program>,
+    /// All shares that exist.
+    shares: Vec<Share>,
+    /// What each Page holds. Those that are missing are empty.
+    contents: BTreeMap<Identity, u64>,
+    /// The highest number of a share so far, for each owner.
+    seen: BTreeSet<u64>,
+}
+
+/// How many blocks of each size are free.
+#[derive(Clone, Copy)]
+struct Room {
+    /// Blocks of 16 KiB.
+    chunks: u64,
+    /// Blocks of 8 KiB in chunks that are split.
+    halves: u64,
+    /// Blocks of 4 KiB in chunks that are split.
+    quarters: u64,
+}
+
+impl Room {
+    /// Returns whether so much fits.
+    fn fits(self, chunks: u64, halves: u64, quarters: u64) -> bool {
+        let halves = halves.saturating_sub(self.halves).div_ceil(2);
+        let quarters = quarters.saturating_sub(self.quarters).div_ceil(4);
+        chunks + halves + quarters <= self.chunks
+    }
+}
+
+impl Model {
+    /// Returns how much is free. The model knows how many blocks are in use, and the kernel
+    /// how the chunks are split.
+    fn room(&self, fake: &Fake) -> Room {
+        let count = |state| {
+            let chunks = fake.chunks().iter();
+            chunks.filter(|&&chunk| chunk == state).count() as u64
+        };
+        let programs = || self.programs.values();
+        let tables: usize = programs().map(|p| tables(p.pages()).len() + 1).sum();
+        let frames: u64 = programs().map(|program| program.frames() + 2).sum();
+        Room {
+            chunks: count(ChunkState::Free),
+            halves: 2 * count(ChunkState::Split(Parts::Halves)) - tables as u64,
+            quarters: 4 * count(ChunkState::Split(Parts::Quarters)) - frames,
+        }
+    }
+
+    /// Returns what a program finds at a Page.
+    fn find(&self, who: usize, page: u64) -> Option<Found> {
+        let program = self.programs.get(&who)?;
+        let found = |access| Found {
+            access,
+            page: Some((who, page)),
+        };
+        if (STACK..STACK + 64).contains(&page) {
+            return Some(found(RW));
+        }
+        if (ARCHIVE..ARCHIVE + program.archive).contains(&page) {
+            return Some(found(R));
+        }
+        if let Some(&access) = program.own.get(&page) {
+            return Some(found(access));
+        }
+        let range = &program.borrowed[program.borrowed_at(page)?];
+        let identity = match range.share {
+            Some(number) => {
+                let mut shares = self.shares.iter();
+                let share = shares.find(|share| share.number == number).unwrap();
+                Some((share.owner, share.first + (page - range.first)))
+            }
+            None => range.replaced.contains(&page).then_some((who, page)),
+        };
+        Some(Found {
+            access: range.access,
+            page: identity,
+        })
+    }
+
+    /// Checks the limits and the RAM for new Pages that need `frames` frames.
+    fn check(&self, fake: &Fake, who: usize, changed: &Program, frames: u64) -> Result<(), Error> {
+        let borrowed = changed.borrowed.len() as u64;
+        if changed.used() > changed.limit
+            || changed.ranges() > MAX_RANGES
+            || borrowed > MAX_BORROWED
+        {
+            return Err(Error::LimitReached);
+        }
+        let old = tables(self.programs[&who].pages()).len();
+        let more = tables(changed.pages()).len() - old;
+        if self.room(fake).fits(0, more as u64, frames) {
+            Ok(())
+        } else {
+            Err(Error::OutOfMemory)
+        }
+    }
+
+    /// Makes a range of a program's own. `first` is `None` if the server chooses.
+    fn map(
+        &mut self,
+        fake: &Fake,
+        who: usize,
+        first: Option<u64>,
+        count: u64,
+        access: Access,
+    ) -> Result<u64, Error> {
+        let program = &self.programs[&who];
+        let first = first.unwrap_or_else(|| program.choose(count));
+        if !program.is_free(first, count) {
+            return Err(Error::AlreadyExists);
+        }
+        let mut changed = program.clone();
+        changed
+            .own
+            .extend((first..first + count).map(|page| (page, access)));
+        self.check(fake, who, &changed, count)?;
+        self.programs.insert(who, changed);
+        Ok(first)
+    }
+
+    /// Gives memory back.
+    fn unmap(&mut self, who: usize, first: u64, count: u64) -> Result<(), Error> {
+        let span = first..first + count;
+        let mut changed = self.programs[&who].clone();
+        changed.own.retain(|page, _| !span.contains(page));
+        changed
+            .borrowed
+            .retain(|range| range.first + range.count <= first || first + count <= range.first);
+        if changed.ranges() > MAX_RANGES {
+            return Err(Error::LimitReached);
+        }
+        self.end_shares(|share| {
+            let is_apart = share.first + share.count <= first || first + count <= share.first;
+            share.owner == who && !is_apart
+        });
+        self.programs.insert(who, changed);
+        self.forget_contents();
+        Ok(())
+    }
+
+    /// Ends some shares. The borrowers keep their ranges.
+    fn end_shares(&mut self, ends: impl Fn(&Share) -> bool) {
+        let ended: BTreeSet<_> = self
+            .shares
+            .iter()
+            .filter(|share| ends(share))
+            .map(|share| share.number)
+            .collect();
+        self.shares.retain(|share| !ended.contains(&share.number));
+        for range in self.programs.values_mut().flat_map(|p| &mut p.borrowed) {
+            range.share = range.share.filter(|number| !ended.contains(number));
+        }
+    }
+
+    /// Forgets what Pages have held that do not exist any more.
+    fn forget_contents(&mut self) {
+        let mut contents = std::mem::take(&mut self.contents);
+        contents.retain(|&(owner, page), _| {
+            let found = self.find(owner, page).and_then(|found| found.page);
+            found == Some((owner, page))
+        });
+        self.contents = contents;
+    }
+
+    /// Checks whether a program may share these Pages.
+    fn share(
+        &self,
+        world: &World,
+        (who, borrower): (usize, usize),
+        (first, count): (u64, u64),
+        access: Access,
+    ) -> Result<(), Error> {
+        let program = &self.programs[&who];
+        let pages: Vec<_> = (first..first + count)
+            .map(|p| program.own.get(&p))
+            .collect();
+        if pages.contains(&None) {
+            return Err(Error::NotFound);
+        }
+        if access == RW && pages.iter().any(|&page| page != Some(&RW)) {
+            return Err(Error::NotAllowed);
+        }
+        let pair = (who.min(borrower), who.max(borrower));
+        if !world.friends.0.contains(&pair) || !self.programs.contains_key(&borrower) {
+            return Err(Error::NotFound);
+        }
+        let shares = self.shares.iter().filter(|share| share.owner == who);
+        if shares.count() as u64 >= MAX_SHARES {
+            return Err(Error::LimitReached);
+        }
+        Ok(())
+    }
+
+    /// Makes a range out of a share, and returns it.
+    fn map_shared(
+        &mut self,
+        fake: &Fake,
+        who: usize,
+        number: u64,
+        first: Option<u64>,
+    ) -> Result<[u64; 3], Error> {
+        let mut shares = self.shares.iter();
+        let share = shares.find(|share| share.number == number && share.borrower == who);
+        let share = share.ok_or(Error::NotFound)?;
+        let count = share.count;
+        if first.is_some_and(|first| first + count > MAP_END / PAGE_SIZE) {
+            return Err(Error::InvalidArgument(protocol::Argument::Word2));
+        }
+        let program = &self.programs[&who];
+        let first = first.unwrap_or_else(|| program.choose(count));
+        let is_mapped = program.borrowed.iter().any(|b| b.share == Some(number));
+        if is_mapped || !program.is_free(first, count) {
+            return Err(Error::AlreadyExists);
+        }
+        let mut changed = program.clone();
+        changed.borrowed.push(Borrowed {
+            first,
+            count,
+            access: share.access,
+            share: Some(number),
+            replaced: BTreeSet::new(),
+        });
+        let access = share.access.bits();
+        self.check(fake, who, &changed, count.div_ceil(63))?;
+        self.programs.insert(who, changed);
+        Ok([first * PAGE_SIZE, count, access])
+    }
+
+    /// Returns whether a program can use an address. It may get a new Page for that.
+    fn touch(&mut self, fake: &Fake, who: usize, page: u64, wanted: Access) -> bool {
+        let Some(found) = self.find(who, page) else {
+            return false;
+        };
+        if wanted != R && wanted != found.access {
+            return false;
+        }
+        if found.page.is_some() {
+            return true;
+        }
+        let mut changed = self.programs[&who].clone();
+        let index = changed.borrowed_at(page).unwrap();
+        changed.borrowed[index].replaced.insert(page);
+        if wanted != RW || self.check(fake, who, &changed, 1).is_err() {
+            return false;
+        }
+        self.programs.insert(who, changed);
+        true
+    }
+
+    /// Copies Pages into another program.
+    fn fill(
+        &mut self,
+        fake: &Fake,
+        (target, first): (usize, u64),
+        (source, from): (usize, u64),
+        count: u64,
+        access: Access,
+    ) -> Result<(), Error> {
+        let contents: Option<Vec<_>> = (from..from + count)
+            .map(|page| {
+                let found = self.find(source, page)?;
+                let borrows = &self.programs[&source];
+                let is_own = borrows.borrowed_at(page).is_none();
+                is_own.then(|| self.value(found.page.unwrap()))
+            })
+            .collect();
+        let contents = contents.ok_or(Error::NotFound)?;
+        self.map(fake, target, Some(first), count, access)?;
+        for (value, page) in contents.into_iter().zip(first..) {
+            self.contents.insert((target, page), value);
+        }
+        Ok(())
+    }
+
+    /// Returns what a Page holds.
+    fn value(&self, page: Identity) -> u64 {
+        let unused = match page.1.checked_sub(ARCHIVE) {
+            Some(number) => Fake::archive_bytes(u32::try_from(number).unwrap()),
+            None => 0,
+        };
+        self.contents.get(&page).copied().unwrap_or(unused)
+    }
+
+    /// Ends a program.
+    fn end(&mut self, who: usize) {
+        self.end_shares(|share| share.owner == who || share.borrower == who);
+        self.programs.remove(&who);
+        self.forget_contents();
+    }
+
+    /// Checks everything that a program could notice.
+    fn compare(&self, world: &mut World) {
+        world.check();
+        let mut pages: BTreeMap<Identity, Frame> = BTreeMap::new();
+        for (&who, program) in &self.programs {
+            assert_eq!(world.used(who), program.used(), "usage of {who}");
+            let count = tables(program.pages()).len();
+            assert_eq!(
+                world.fake.table_count(at(who)),
+                count,
+                "PageTables of {who}"
+            );
+            for (address, frame, access) in world.fake.mapped(at(who)) {
+                let found = self.find(who, address / PAGE_SIZE);
+                let found = found.expect("a Page outside all ranges");
+                let page = found.page.expect("a Page of a share that has ended");
+                assert_eq!(access, found.access, "access of {who} at {address:#x}");
+                let value = world.fake.read(at(who), address);
+                assert_eq!(value, Some(self.value(page)), "{who} at {address:#x}");
+                let same = *pages.entry(page).or_insert(frame);
+                assert_eq!(same, frame, "two frames for one Page");
+            }
+        }
+        let frames: BTreeSet<_> = pages.values().collect();
+        assert_eq!(frames.len(), pages.len(), "one frame for two Pages");
+    }
+}
+
+/// One step. The numbers choose among what exists.
+#[derive(Clone, Debug)]
+struct Op {
+    /// What to do.
+    kind: Kind,
+    /// Which program does it.
+    who: usize,
+    /// Which other program it is about.
+    other: usize,
+    /// Chooses an address.
+    address: (u8, u16),
+    /// Chooses a second one, or a share.
+    second: (u8, u16),
+    /// How many Pages.
+    pages: u64,
+    /// Chooses the access.
+    access: Access,
+}
+
+/// What a step does.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// Makes a program, unless there is one.
+    Create,
+    /// Makes a range.
+    Map,
+    /// Gives memory back.
+    Unmap,
+    /// Shares memory.
+    Share,
+    /// Maps a share.
+    MapShared,
+    /// Writes, reads or executes at some addresses.
+    Touch,
+    /// Copies into another program.
+    Fill,
+    /// Ends a program.
+    End,
+}
+
+/// Chooses a number of Pages: mostly few, and sometimes one around a limit.
+fn pages() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        8 => 1..=6_u64,
+        2 => prop_oneof![Just(62), Just(63), Just(64), Just(65), Just(126), Just(127)],
+        1 => prop_oneof![Just(255), Just(256)],
+    ]
+}
+
+/// Chooses a step.
+fn op() -> impl Strategy<Value = Op> {
+    let kind = prop_oneof![
+        3 => Just(Kind::Create),
+        6 => Just(Kind::Map),
+        3 => Just(Kind::Unmap),
+        7 => Just(Kind::Share),
+        7 => Just(Kind::MapShared),
+        9 => Just(Kind::Touch),
+        4 => Just(Kind::Fill),
+        1 => Just(Kind::End),
+    ];
+    let program = || (0..PLACES.len()).prop_map(|index| PLACES[index]);
+    let access = prop_oneof![3 => Just(RW), 1 => Just(R), 1 => Just(RX)];
+    (
+        kind,
+        program(),
+        program(),
+        any::<(u8, u16)>(),
+        any::<(u8, u16)>(),
+        pages(),
+        access,
+    )
+        .prop_map(|(kind, who, other, address, second, pages, access)| Op {
+            kind,
+            who,
+            other,
+            address,
+            second,
+            pages,
+            access,
+        })
+}
+
+/// Chooses Pages for a request: mostly in a range of the program, sometimes next to one, and
+/// otherwise at a place where PageTables meet.
+fn page(model: &Model, who: usize, (kind, number): (u8, u16)) -> u64 {
+    let number = u64::from(number);
+    let ranges = model
+        .programs
+        .get(&who)
+        .map_or_else(Vec::new, Program::spans);
+    if kind % 4 != 0 && !ranges.is_empty() {
+        let (first, count) = ranges[usize::from(kind / 4) % ranges.len()];
+        return if kind % 4 == 1 {
+            // From 2 before the first Page to 1 after the last one.
+            first - 2 + number % (count + 4)
+        } else {
+            first + number % count
+        };
+    }
+    let level = |level: u32| CHOICE_START / PAGE_SIZE + (1 << (9 * level));
+    let base = match kind / 4 % 7 {
+        0 => MAP_START / PAGE_SIZE + 4,
+        1 => MAP_END / PAGE_SIZE - 4,
+        2 => CHOICE_START / PAGE_SIZE + 4,
+        index @ 3..=5 => level(u32::from(index) - 2),
+        _ => 0x1_2345,
+    };
+    base - 4 + number % 8
+}
+
+/// Chooses Pages of a program's memory for reading: also in the stack and the archive.
+/// Mostly they end where the range ends.
+fn part(model: &Model, who: usize, choice: (u8, u16), count: u64) -> (u64, u64) {
+    let first = match choice.0 % 16 {
+        4 => STACK - 1 + u64::from(choice.1) % 66,
+        8 => ARCHIVE - 1 + u64::from(choice.1) % 5,
+        _ => page(model, who, choice),
+    };
+    let ranges = model
+        .programs
+        .get(&who)
+        .map_or_else(Vec::new, Program::spans);
+    let mut ranges = ranges.into_iter();
+    let range = ranges.find(|(start, size)| (*start..start + size).contains(&first));
+    match range {
+        Some((start, size)) if !choice.1.is_multiple_of(8) => {
+            (first, count.min(start + size - first))
+        }
+        _ => (first, count),
+    }
+}
+
+/// Returns whether requests may name these Pages.
+fn is_valid(first: u64, count: u64) -> bool {
+    MAP_START / PAGE_SIZE <= first && first + count <= MAP_END / PAGE_SIZE
+}
+
+/// Does one step in both worlds, and compares the answers.
+fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker: u64) {
+    let Op {
+        kind,
+        who,
+        other,
+        address,
+        second,
+        pages: count,
+        access,
+    } = *op;
+    if let Kind::Create = kind {
+        return create(world, model, who, limits);
+    }
+    // Mostly a program that exists, and for a share the one that it is for.
+    let mut who = who;
+    if second.0 % 16 != 0 {
+        let existing: Vec<_> = match kind {
+            Kind::MapShared => model.shares.iter().map(|share| share.borrower).collect(),
+            _ => model.programs.keys().copied().collect(),
+        };
+        if !existing.is_empty()
+            && (matches!(kind, Kind::MapShared) || !model.programs.contains_key(&who))
+        {
+            who = existing[usize::from(second.1) % existing.len()];
+        }
+    }
+    if !model.programs.contains_key(&who) {
+        assert_eq!(world.map(who, 0, 1, RW), Err(Error::Gone));
+        return;
+    }
+    // Mostly another program that exists, too.
+    let mut other = other;
+    let others = model.programs.keys().filter(|&&place| place != who);
+    let others: Vec<_> = others.copied().collect();
+    if !others.is_empty() && second.0 % 16 != 2 {
+        other = others[usize::from(second.1 / 16) % others.len()];
+    }
+    let first = page(model, who, address);
+    // Half of the new ranges are where the server wants them.
+    let wanted = (second.0 & 16 != 0).then_some(first);
+    let at_address = wanted.map_or(0, |first| first * PAGE_SIZE);
+    match kind {
+        Kind::Create => {}
+        Kind::Map if wanted.is_none() || is_valid(first, count) => {
+            let expected = model.map(&world.fake, who, wanted, count, access);
+            let answer = world.map(who, at_address, count, access);
+            assert_eq!(answer, expected.map(|page| page * PAGE_SIZE));
+        }
+        Kind::Unmap if is_valid(first, count) => {
+            let expected = model.unmap(who, first, count);
+            assert_eq!(world.unmap(who, first * PAGE_SIZE, count), expected);
+        }
+        Kind::Share if is_valid(first, 1) => {
+            let (first, count) = part(model, who, address, count);
+            if !is_valid(first, count) {
+                return;
+            }
+            let access = if access == RX { R } else { access };
+            let expected = model.share(world, (who, other), (first, count), access);
+            let answer = world.share(who, first * PAGE_SIZE, count, access, other);
+            assert_eq!(answer.map(|_| ()), expected);
+            if let Ok(number) = answer {
+                assert!(model.seen.insert(number), "a number is used twice");
+                model.shares.push(Share {
+                    number,
+                    owner: who,
+                    borrower: other,
+                    first,
+                    count,
+                    access,
+                });
+            }
+        }
+        Kind::MapShared if wanted.is_none() || is_valid(first, 1) => {
+            // Mostly one for this program, and sometimes any that has ever existed.
+            let mine = model.shares.iter().filter(|share| share.borrower == who);
+            let mut numbers: Vec<_> = mine.map(|share| share.number).collect();
+            if numbers.is_empty() || second.0 % 16 == 1 {
+                numbers = model.seen.iter().copied().chain([0]).collect();
+            }
+            let number = numbers[usize::from(second.0 / 16) % numbers.len()];
+            let expected = model.map_shared(&world.fake, who, number, wanted);
+            assert_eq!(world.map_shared(who, number, at_address), expected);
+        }
+        Kind::Touch => {
+            let borrowed = &model.programs[&who].borrowed;
+            let (first, count) = if second.0 & 32 != 0 && !borrowed.is_empty() {
+                // At most the memory of one share and the Pages around it.
+                let range = &borrowed[usize::from(address.0) % borrowed.len()];
+                let offset = u64::from(address.1) % (range.count + 1);
+                (range.first + offset - 1, count)
+            } else {
+                part(model, who, address, count)
+            };
+            for page in first..first + count.min(80) {
+                let address = page * PAGE_SIZE + u64::from(second.1) % PAGE_SIZE;
+                let expected = model.touch(&world.fake, who, page, access);
+                assert_eq!(world.touch(who, address, access), expected, "{page:#x}");
+                if expected && access == RW {
+                    let identity = model.find(who, page).unwrap().page.unwrap();
+                    model.contents.insert(identity, marker + page);
+                    assert!(world.fake.write(at(who), address, marker + page));
+                }
+            }
+        }
+        Kind::Fill if other != who && model.programs.contains_key(&other) => {
+            let there = page(model, other, second);
+            let (from, count) = part(model, who, address, count.min(64));
+            if is_valid(there, count) {
+                let (target, source) = ((other, there), (who, from));
+                let expected = model.fill(&world.fake, target, source, count, access);
+                let source = (who, from * PAGE_SIZE);
+                let answer = world.fill(other, there * PAGE_SIZE, source, count, access);
+                assert_eq!(answer, expected);
+            }
+        }
+        Kind::End => {
+            model.end(who);
+            world.end(who);
+        }
+        // An address that no request can name.
+        _ if !is_valid(first, count) => {
+            let answer = world.map(who, first * PAGE_SIZE, count, access);
+            assert!(matches!(answer, Err(Error::InvalidArgument(_))));
+        }
+        // To copy from a program into itself, or into one that does not exist.
+        _ => {}
+    }
+}
+
+/// Makes a program at a place, unless there is one.
+fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
+    let index = PLACES.iter().position(|&place| place == who).unwrap();
+    let limit = limits[index];
+    let expected = if model.programs.contains_key(&who) {
+        Err(Error::AlreadyExists)
+    } else if model.room(&world.fake).fits(1, 4, 66) {
+        Ok(())
+    } else {
+        Err(Error::OutOfMemory)
+    };
+    assert_eq!(world.create(who, limit), expected);
+    if expected.is_err() {
+        return;
+    }
+    let program = Program {
+        limit,
+        ..Program::default()
+    };
+    model.programs.insert(who, program.clone());
+    if who == 0 {
+        let changed = Program {
+            archive: u64::from(ARCHIVE_PAGES),
+            ..program
+        };
+        let expected = model.check(&world.fake, who, &changed, changed.archive);
+        let answer = world.checked(|world| {
+            let memory = &mut world.memory;
+            memory.add_archive(&mut world.fake, at(who), ARCHIVE_PAGES)
+        });
+        assert_eq!(answer, expected);
+        if answer.is_ok() {
+            model.programs.insert(who, changed);
+        }
+    }
+}
+
+/// Runs a sequence. Two of the programs may not share with each other.
+fn run(chunks: usize, limits: [u64; 4], ops: &[Op]) {
+    with_ram(chunks, |world| {
+        let mut model = Model::default();
+        for a in PLACES {
+            for b in PLACES {
+                if a < b && (a, b) != (1, 64) {
+                    world.befriend(a, b);
+                }
+            }
+        }
+        for who in PLACES.into_iter().take(3) {
+            create(world, &mut model, who, limits);
+        }
+        model.compare(world);
+        // Something to share from the start.
+        for who in PLACES {
+            if model.programs.contains_key(&who) {
+                let expected = model.map(&world.fake, who, None, 12, RW);
+                let answer = world.map(who, 0, 12, RW);
+                assert_eq!(answer, expected.map(|page| page * PAGE_SIZE));
+            }
+        }
+        for (op, number) in ops.iter().zip(1..) {
+            step(world, &mut model, op, limits, number << 40);
+            model.compare(world);
+        }
+        for who in PLACES {
+            model.end(who);
+            world.end(who);
+            model.compare(world);
+        }
+        world.assert_all_free();
+    });
+}
+
+/// How many sequences a test run tries, unless the variable `ROOT_CASES` says otherwise.
+const CASES: u32 = 150;
+
+/// Reads the variable `ROOT_CASES`.
+fn cases() -> u32 {
+    let cases = std::env::var("ROOT_CASES").ok();
+    cases.map_or(CASES, |cases| cases.parse().unwrap())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: cases(),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn random_sequences_follow_the_model(
+        // An empty program takes 20 chunks.
+        chunks in prop_oneof![50..100_usize, 90..250_usize],
+        limits in prop::array::uniform4(prop_oneof![
+            1 => 80..120_u64,
+            2 => 120..500_u64,
+            2 => Just(PLENTY),
+        ]),
+        ops in prop::collection::vec(op(), 1..90),
+    ) {
+        run(chunks, limits, &ops);
+    }
+}
