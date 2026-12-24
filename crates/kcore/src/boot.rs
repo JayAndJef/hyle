@@ -1154,8 +1154,8 @@ mod proofs {
         is_in_order
     }
 
-    /// Returns a memory with any gaps, at most three.
-    fn any_memory() -> DeviceMemory {
+    /// Returns a memory with any gaps, at most `most`.
+    fn any_memory(most: usize) -> DeviceMemory {
         let any_gap = |_| Block {
             start: PhysAddr::new(kani::any()),
             len: kani::any(),
@@ -1165,7 +1165,7 @@ mod proofs {
             count: kani::any(),
         };
         // TRUST: the bound of these proofs.
-        kani::assume(memory.count <= 3);
+        kani::assume(memory.count <= most);
         // TRUST: the starting point of the proof by induction. The first two proofs
         // show that `new` and `keep` leave the gaps like this.
         kani::assume(is_in_order(&memory));
@@ -1208,7 +1208,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     fn a_range_takes_the_pages_that_it_touches() {
-        let before = any_memory();
+        let before = any_memory(3);
         let mut memory = before;
         let (start, len): (u64, u64) = (kani::any(), kani::any());
         if memory.keep(start, len).is_err() {
@@ -1227,7 +1227,8 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     fn each_piece_starts_where_the_last_one_ended() {
-        let memory = any_memory();
+        // One more than before a `keep`, because that can cut a gap in two.
+        let memory = any_memory(4);
         let (gap, done): (usize, u64) = (kani::any(), kani::any());
         // TRUST: a way through the pieces starts at the first gap, and the assertions
         // show that it never goes further than to the place after the last one.
