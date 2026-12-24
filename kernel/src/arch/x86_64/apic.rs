@@ -164,16 +164,20 @@ fn finish_old_interrupts() {
 /// # Errors
 /// If the PIT does not run. Some computers have it turned off.
 fn measure() -> Result<Speeds, &'static str> {
-    // Something outside the kernel can hold up the CPU during a measurement,
-    // which makes the results too large. So the smallest one is the best, for each of
-    // the two by itself.
-    let mut best = measure_once()?;
-    for _ in 0..2 {
-        let next = measure_once()?;
-        best.timer = best.timer.min(next.timer);
-        best.counter = best.counter.min(next.counter);
-    }
-    Ok(best)
+    // Something outside the kernel can hold up the CPU. At the start of a measurement
+    // that makes the results too small, and later too large. So the middle one of three
+    // counts, for each of the two by itself.
+    let results = [measure_once()?, measure_once()?, measure_once()?];
+    Ok(Speeds {
+        timer: middle(results.map(|speeds| speeds.timer)),
+        counter: middle(results.map(|speeds| speeds.counter)),
+    })
+}
+
+/// Returns the number that is neither the smallest nor the largest.
+fn middle(mut numbers: [u64; 3]) -> u64 {
+    numbers.sort_unstable();
+    numbers[1]
 }
 
 /// Does one measurement, which takes 10 ms.
