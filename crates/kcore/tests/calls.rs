@@ -11,16 +11,21 @@
     reason = "a helper that fails must stop the test"
 )]
 
+#[path = "common/device.rs"]
+mod device;
 #[path = "common/machine.rs"]
 mod machine;
 #[path = "common/mem.rs"]
 mod mem;
+#[path = "common/wires.rs"]
+mod wires;
 
 use std::num::NonZeroU32;
 
 use kcore::addr::{PhysAddr, SizeBits};
 use kcore::calls::{Outcome, call, handle};
 use kcore::cap::{Cap, Rights};
+use kcore::device::{DeviceWork, PortSize};
 use kcore::invariants::check_all;
 use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 use kcore::ops::{BootObject, Budget, Core, Progress};
@@ -29,8 +34,10 @@ use kcore::thread::Priority;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 
+use device::{PORTS, Work};
 use machine::{ADDRESS, BootSpace, ODD, X86, fill_boot_tables};
 use mem::Ram;
+use wires::{INTERRUPTS, Wire, interrupt, sources, wire};
 
 const RETYPE: u64 = 1;
 const COPY: u64 = 2;
@@ -53,6 +60,12 @@ const REPLY: u64 = 18;
 const REPLY_RECV: u64 = 19;
 const SIGNAL: u64 = 20;
 const WAIT: u64 = 21;
+const NARROW: u64 = 22;
+const BIND: u64 = 23;
+const ACKNOWLEDGE: u64 = 24;
+const MESSAGE_OF: u64 = 25;
+const PORT_IN: u64 = 26;
+const PORT_OUT: u64 = 27;
 
 const SUCCESS: Outcome = Outcome::Return(0);
 const INVALID_CALL: Outcome = Outcome::Return(1);
@@ -107,6 +120,11 @@ const SPACE: BootSpace = BootSpace {
 };
 /// The last slot of the program's CapTable.
 const LAST: u64 = 31;
+/// Where `boot_with_devices` puts all interrupts and all ports, and the kernel's table
+/// for connections.
+const ALL_INTERRUPTS: u64 = 28;
+const ALL_PORTS: u64 = 29;
+const CONNECTIONS: u64 = RAM + 0x2_0000;
 
 /// Slot `index` of the table that the caller's slot `table` names.
 const fn inside(table: u64, index: u64) -> u64 {
@@ -138,7 +156,7 @@ impl Os {
     }
 
     fn boot_on(machine: Machine) -> Self {
-        let (ram, window) = Ram::new(32, RAM);
+        let (ram, window) = Ram::new(36, RAM);
         fill_boot_tables(&ram, &machine.tables, &SPACE);
         let mut core = Core::new(window, PhysAddr::new(RAM), machine);
         let bits = |bits| SizeBits::new(bits).unwrap();
@@ -175,6 +193,18 @@ impl Os {
             os.succeeds(RETYPE, &[untyped, ENDPOINT, 0, 1, 10]);
             os.succeeds(DELETE, &[10]);
         }
+        os
+    }
+
+    /// As [`Os::boot_on`], with interrupts and ports too.
+    fn boot_with_devices(machine: Machine) -> Self {
+        let mut os = Self::boot_on(machine);
+        os.core
+            .boot_interrupts(PhysAddr::new(CONNECTIONS), sources());
+        let [interrupts, ports] =
+            [ALL_INTERRUPTS, ALL_PORTS].map(|index| os.core.slot(os.table, index).unwrap());
+        os.core.boot_ranges(interrupts, ports);
+        os.check();
         os
     }
 
@@ -400,7 +430,7 @@ fn unknown_numbers_are_refused() {
     let mut os = Os::boot();
     // The two debug calls belong to another crate.
     let debug = [0xd000, 0xd001];
-    let others = [0, 22, 1 << 32 | DELETE, u64::MAX];
+    let others = [0, 28, 1 << 32 | DELETE, u64::MAX];
     for number in debug.into_iter().chain(others) {
         os.fails(number, &[2, 3, 4, 5, 6], INVALID_CALL);
     }
@@ -538,7 +568,7 @@ fn a_caller_without_a_table_can_name_nothing() {
         os.fails(RETYPE, &[name, PAGE, 0, 1, name], EMPTY_SLOT);
     }
     os.fails(RETYPE, &[4, 9, 0, 1, 10], INVALID_TYPE);
-    os.fails(22, &[4], INVALID_CALL);
+    os.fails(28, &[4], INVALID_CALL);
 }
 
 // Calls that end their caller.
@@ -1774,6 +1804,258 @@ fn the_operations_read_the_message_from_the_registers() {
     os.check();
 }
 
+// Calls about devices.
+
+/// Makes a call through `handle`, and expects this result and this work. Everything else
+/// in the registers of the caller stays as it was.
+#[track_caller]
+fn demand(os: &mut Os, number: u64, arguments: &[u64], result: u64, work: Option<Work>) {
+    let mut registers = prepare(os, number, arguments);
+    let mut budget = Budget::new(NonZeroU32::MIN);
+    let left = handle(&mut os.core, &mut budget).map(Work::from);
+    os.check();
+    assert_eq!(left, work, "call {number} with {arguments:x?}");
+    registers[os.machine.registers.number] = result;
+    let caller = os.core.current().unwrap().raw();
+    has_registers(os, caller, registers);
+}
+
+/// abi.md, "Calls": the numbers 22 to 27 and the order of their arguments. The work is
+/// what `docs/design/devices.md` lists.
+#[test]
+fn the_calls_about_devices_leave_work_for_the_kernel() {
+    for machine in [X86, ODD] {
+        let mut os = Os::boot_with_devices(machine);
+        os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 10]);
+        demand(&mut os, NARROW, &[ALL_PORTS, 11, 0x40, 4], 0, None);
+        demand(&mut os, NARROW, &[ALL_INTERRUPTS, 12, 0, 21], 0, None);
+        assert_eq!(
+            os.cap(11),
+            Cap::Ports {
+                first: 0x40,
+                count: 4
+            }
+        );
+        assert_eq!(
+            os.cap(12),
+            Cap::Interrupts {
+                first: 0,
+                count: 21
+            }
+        );
+        demand(&mut os, BIND, &[12, 20, 10], 0, Some(Work::Connect(20)));
+        assert!(os.core.interrupt(interrupt(20)));
+        demand(&mut os, ACKNOWLEDGE, &[12, 20], 0, Some(Work::Unmask(20)));
+        demand(&mut os, BIND, &[12, 20, 0], 0, Some(Work::Mask(20)));
+        let (port, size) = (0x42, 2);
+        let work = Work::In { port, size };
+        demand(&mut os, PORT_IN, &[11, port, size], 0, Some(work));
+        let value = 0x1234;
+        let work = Work::Out { port, size, value };
+        demand(&mut os, PORT_OUT, &[11, port, size, value], 0, Some(work));
+        // No other call leaves work.
+        demand(&mut os, COPY, &[10, 13, 7, 0], 0, None);
+        demand(&mut os, SIGNAL, &[13], 0, None);
+        assert_eq!(MESSAGE_OF, abi::number::MESSAGE_OF);
+    }
+}
+
+/// `port_in` in two steps: the core says what to read, and then stores it "where `wait`
+/// stores its bits". Without a current Thread, there is nobody to tell.
+#[test]
+fn the_value_of_a_port_goes_through_one_register() {
+    for machine in [X86, ODD] {
+        let mut os = Os::boot_with_devices(machine);
+        let format = machine.registers;
+        let mut registers = prepare(&mut os, PORT_IN, &[ALL_PORTS, 0x60, 4]);
+        handle_with(&mut os, 1);
+        os.core.set_port_value(u32::MAX);
+        registers[format.number] = 0;
+        registers[format.badge] = 0xffff_ffff;
+        has_registers(&os, FIRST, registers);
+        assert_eq!(os.call(STOP, &[2], 1), Outcome::NotCurrent);
+        let stopped = registers_of(&os, FIRST);
+        os.core.set_port_value(7);
+        has_registers(&os, FIRST, stopped);
+    }
+}
+
+/// abi.md: "`message_of` returns the address in `rdi` and the value in `rsi`."
+#[test]
+fn message_of_returns_two_numbers() {
+    let mut os = Os::boot_with_devices(X86);
+    let mut registers = prepare(&mut os, MESSAGE_OF, &[ALL_INTERRUPTS, 130]);
+    handle_with(&mut os, 1);
+    // `rax`, `rdi` and `rsi`.
+    (registers[0], registers[5], registers[4]) = (0, 0xfee0_3000, 194);
+    has_registers(&os, FIRST, registers);
+}
+
+/// Finding slots and errors, in the calls about devices. "errors in the numbers it was
+/// given, errors of finding its slots in the order they are listed, then the other
+/// checks". Nothing changes, and no work is left.
+#[test]
+fn the_calls_about_devices_report_errors_in_order() {
+    let mut os = Os::boot_with_devices(ODD);
+    os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 10]);
+    os.succeeds(COPY, &[10, 11, 1, 0]);
+    let past = LAST + 1;
+    let through_empty = inside(20, 1);
+    let [invalid_slot, empty_slot, wrong_kind] = [2, 3, 5];
+    let (invalid_size, invalid_count) = (7, 8);
+    let (slot_in_use, missing_right) = (4, 22);
+    let (out_of_range, invalid_interrupt) = (27, 28);
+    let all = ALL_INTERRUPTS;
+    for (number, arguments, error) in [
+        (NARROW, [past, past, u64::MAX, 0], invalid_count),
+        (NARROW, [past, through_empty, u64::MAX, 1], invalid_slot),
+        (NARROW, [through_empty, past, u64::MAX, 1], empty_slot),
+        (NARROW, [1, past, u64::MAX, 1], invalid_slot),
+        (NARROW, [1, 1, u64::MAX, 1], wrong_kind),
+        (NARROW, [all, 1, 176, 1], out_of_range),
+        (NARROW, [all, 1, 175, 1], slot_in_use),
+        (BIND, [past, 176, through_empty, 0], invalid_slot),
+        (BIND, [through_empty, 176, past, 0], empty_slot),
+        (BIND, [1, 176, past, 0], invalid_slot),
+        (BIND, [1, 176, 20, 0], wrong_kind),
+        (BIND, [all, 176, 20, 0], out_of_range),
+        (BIND, [all, 2, 20, 0], invalid_interrupt),
+        (BIND, [all, 1, 20, 0], empty_slot),
+        (BIND, [all, 1, 1, 0], wrong_kind),
+        (BIND, [all, 1, 11, 0], missing_right),
+        (ACKNOWLEDGE, [past, 176, 0, 0], invalid_slot),
+        (ACKNOWLEDGE, [20, 176, 0, 0], empty_slot),
+        (ACKNOWLEDGE, [1, 176, 0, 0], wrong_kind),
+        (ACKNOWLEDGE, [all, 176, 0, 0], out_of_range),
+        (ACKNOWLEDGE, [all, 2, 0, 0], invalid_interrupt),
+        (MESSAGE_OF, [past, 176, 0, 0], invalid_slot),
+        (MESSAGE_OF, [20, 176, 0, 0], empty_slot),
+        (MESSAGE_OF, [1, 176, 0, 0], wrong_kind),
+        (MESSAGE_OF, [all, 176, 0, 0], out_of_range),
+        (MESSAGE_OF, [all, 1, 0, 0], invalid_interrupt),
+        (PORT_IN, [past, PORTS, 3, 0], invalid_size),
+        (PORT_IN, [past, PORTS, 4, 0], invalid_slot),
+        (PORT_IN, [all, PORTS, 4, 0], wrong_kind),
+        (PORT_IN, [ALL_PORTS, PORTS - 3, 4, 0], out_of_range),
+        (PORT_OUT, [past, PORTS, 0, 0], invalid_size),
+        (PORT_OUT, [20, PORTS, 1, 0], empty_slot),
+        (PORT_OUT, [all, PORTS, 1, 0], wrong_kind),
+        (PORT_OUT, [ALL_PORTS, PORTS, 1, 0], out_of_range),
+    ] {
+        let before = os.picture();
+        demand(&mut os, number, &arguments, error, None);
+        assert_eq!(os.picture(), before);
+    }
+    // Without a table, nothing can be found, and wrong numbers still come first.
+    os.succeeds(REVOKE, &[1]);
+    for number in NARROW..=PORT_OUT {
+        demand(&mut os, number, &[all, 1, 1, 1], empty_slot, None);
+    }
+    demand(&mut os, NARROW, &[all, 1, 1, 0], invalid_count, None);
+    demand(&mut os, PORT_IN, &[all, 1, 0], invalid_size, None);
+}
+
+/// Every call about devices reaches slots of other tables, in every argument.
+#[test]
+fn the_calls_about_devices_reach_slots_of_other_tables() {
+    let mut os = Os::boot_with_devices(ODD);
+    os.succeeds(RETYPE, &[4, CAP_TABLE, 9, 1, 8]);
+    os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, inside(8, 1)]);
+    os.succeeds(MOVE, &[ALL_INTERRUPTS, inside(8, 2)]);
+    let narrow = [inside(8, 2), inside(8, 3), 130, 1];
+    demand(&mut os, NARROW, &narrow, 0, None);
+    let bind = [inside(8, 3), 130, inside(8, 1)];
+    demand(&mut os, BIND, &bind, 0, None);
+    assert!(os.core.has_connection());
+    assert!(!os.core.interrupt(interrupt(130)));
+    demand(&mut os, ACKNOWLEDGE, &[inside(8, 3), 130], 0, None);
+    os.succeeds(MOVE, &[ALL_PORTS, inside(8, 4)]);
+    let work = Work::In { port: 0, size: 1 };
+    demand(&mut os, PORT_IN, &[inside(8, 4), 0, 1], 0, Some(work));
+}
+
+/// The signatures of the design, called directly. The results are the same as through
+/// `handle`.
+#[test]
+fn the_operations_on_devices_can_be_called_directly() {
+    use abi::Error;
+    let mut os = Os::boot_with_devices(ODD);
+    os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 10]);
+    let slot = |os: &Os, index| os.core.slot(os.table, index).unwrap();
+    let [all, ports, bell, part, empty] =
+        [ALL_INTERRUPTS, ALL_PORTS, 10, 11, 12].map(|index| slot(&os, index));
+    let core = &mut os.core;
+    assert_eq!(core.narrow(all, part, 0, 0), Err(Error::InvalidCount));
+    assert_eq!(core.narrow(all, part, 176, 1), Err(Error::OutOfRange));
+    assert_eq!(core.narrow(all, part, 0, 21), Ok(()));
+    let work = |done: Result<Option<DeviceWork>, Error>| done.map(|work| work.map(Work::from));
+    let bound = core.bind(part, 1, Some(bell));
+    assert_eq!(work(bound), Ok(Some(Work::Connect(1))));
+    assert!(core.has_connection());
+    assert!(!core.interrupt(interrupt(1)) && core.interrupt(interrupt(1)));
+    let done = core.acknowledge(part, 1);
+    assert_eq!(work(done), Ok(Some(Work::Unmask(1))));
+    assert_eq!(work(core.acknowledge(part, 1)), Ok(None));
+    let ended = core.bind(part, 1, None);
+    assert_eq!(work(ended), Ok(Some(Work::Mask(1))));
+    assert!(!core.has_connection());
+    assert_eq!(work(core.bind(part, 2, None)), Err(Error::InvalidInterrupt));
+    let bound = core.bind(part, 1, Some(empty));
+    assert_eq!(work(bound), Err(Error::EmptySlot));
+    // "`0xfee0_0000` plus that number shifted by 12 bits, and the vector": `Machine`
+    // gives both.
+    let message = (ODD.message_address, ODD.first_vector + 175);
+    assert_eq!(core.message_of(all, 175), Ok(message));
+    assert_eq!(core.message_of(part, 175), Err(Error::OutOfRange));
+    assert_eq!(core.message_of(part, 5), Err(Error::InvalidInterrupt));
+
+    let read = core.port_in(ports, 0xfffc, PortSize::Four);
+    let (port, size) = (0xfffc, 4);
+    assert_eq!(read.map(Work::from), Ok(Work::In { port, size }));
+    let written = core.port_out(ports, 0xffff, PortSize::One, 0x1ff);
+    let expected = Work::Out {
+        port: 0xffff,
+        size: 1,
+        value: 0xff,
+    };
+    assert_eq!(written.map(Work::from), Ok(expected));
+    let refused = core.port_in(ports, 0xffff, PortSize::Two);
+    assert_eq!(refused.map(Work::from), Err(Error::OutOfRange));
+    let refused = core.port_out(ports, 0xfffd, PortSize::Four, 0);
+    assert_eq!(refused.map(Work::from), Err(Error::OutOfRange));
+    let refused = core.port_in(all, 0, PortSize::One);
+    assert_eq!(refused.map(Work::from), Err(Error::WrongKind));
+    os.check();
+}
+
+/// `interrupt` needs no current Thread, and never makes one current.
+#[test]
+fn an_interrupt_comes_when_nobody_runs() {
+    let mut os = Os::boot_with_devices(ODD);
+    os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 10]);
+    let work = Some(Work::Connect(1));
+    demand(&mut os, BIND, &[ALL_INTERRUPTS, 1, 10], 0, work);
+    let mut waits = prepare(&mut os, WAIT, &[10]);
+    handle_with(&mut os, 1);
+    assert_eq!(os.core.schedule(), None);
+    assert!(os.core.has_connection());
+    assert!(!os.core.interrupt(interrupt(1)));
+    os.check();
+    assert_eq!(os.core.current(), None);
+    assert_eq!(os.core.schedule(), Some(PhysAddr::new(FIRST)));
+    waits[os.machine.registers.number] = 0;
+    waits[os.machine.registers.badge] = 1;
+    has_registers(&os, FIRST, waits);
+}
+
+/// A core whose kernel has made no table for interrupts has none, and nothing that asks
+/// about them stops it.
+#[test]
+fn a_kernel_without_interrupts_has_no_connection() {
+    let os = Os::boot();
+    assert!(!os.core.has_connection());
+}
+
 /// The design: "`assert_valid` checks them too", which means the positions of the parts
 /// of a message.
 #[test]
@@ -1852,6 +2134,7 @@ enum Event {
     /// A call about a message or a signal.
     Message(u64, u64, Parts),
     Fault([u64; 4]),
+    Interrupt(u64),
 }
 
 /// A call about a message or a signal, whose names often lead somewhere.
@@ -1880,12 +2163,49 @@ fn any_message() -> impl Strategy<Value = Event> {
     )
 }
 
+/// A call about devices. Slot 28 holds all interrupts, slot 29 all ports, and slot 13 a
+/// Notification.
+fn any_device_call() -> impl Strategy<Value = Event> {
+    let range = prop_oneof![
+        5 => ALL_INTERRUPTS..=ALL_PORTS,
+        2 => any_name(),
+    ];
+    let number = || {
+        prop_oneof![
+            6 => 0..25_u64,
+            2 => 126..INTERRUPTS + 1,
+            1 => PORTS - 4..=PORTS,
+            1 => any::<u64>(),
+        ]
+    };
+    let last = prop_oneof![4 => 0..5_u64, 2 => Just(13), 1 => any::<u64>()];
+    (
+        NARROW..=PORT_OUT,
+        range,
+        number(),
+        number(),
+        last,
+        any_name(),
+    )
+        .prop_map(|(number, slot, first, second, last, target)| {
+            let arguments = match number {
+                NARROW => [slot, target, first, second, 0],
+                _ => [slot, first, last, second, 0],
+            };
+            Event::Call(number, arguments)
+        })
+}
+
 /// Anything, but mostly something that fits.
 fn any_event() -> impl Strategy<Value = Event> {
     prop_oneof![
         5 => any_call().prop_map(|(number, arguments)| Event::Call(number, arguments)),
         5 => any_message(),
         1 => any::<[u64; 4]>().prop_map(Event::Fault),
+        4 => any_device_call(),
+        2 => (0..INTERRUPTS)
+            .prop_filter("no line has this number", |n| wire(*n) != Wire::Missing)
+            .prop_map(Event::Interrupt),
     ]
 }
 
@@ -1963,7 +2283,7 @@ proptest! {
         ),
         is_odd in any::<bool>(),
     ) {
-        let mut os = Os::boot_on(if is_odd { ODD } else { X86 });
+        let mut os = Os::boot_with_devices(if is_odd { ODD } else { X86 });
         make_client(&mut os);
         new_thread(&mut os, 21, 63);
         os.succeeds(START, &[21]);
@@ -1980,13 +2300,18 @@ proptest! {
                     os.core.fault(words);
                     os.check();
                 }
+                Event::Interrupt(number) => {
+                    let is_masked = os.core.interrupt(interrupt(number));
+                    prop_assert!(!is_masked || wire(number).is_line());
+                    os.check();
+                }
             }
-            if !matches!(event, Event::Fault(_)) {
+            if !matches!(event, Event::Fault(_) | Event::Interrupt(_)) {
                 let outcome = os.call_as_prepared(steps);
                 let gone = os.core.current().is_none();
                 prop_assert_eq!(outcome == Outcome::NotCurrent, gone);
                 if let Outcome::Return(result) = outcome {
-                    prop_assert!(result <= 26);
+                    prop_assert!(result <= 28);
                 }
             }
             os.core.charge(u64::from(steps));

@@ -17,6 +17,8 @@ pub const X86: Machine = Machine {
         pages: [1 << 63 | 0b101, 1 << 63 | 0b111, 0b101, 0b111],
         // Accessed and dirty.
         set_by_processor: 0b110_0000,
+        // "Not cached": both caching bits, 3 and 4.
+        device: 0b1_1000,
         kernel: [
             (256, 0x20_0003),
             (511, 0x30_0003),
@@ -51,6 +53,9 @@ pub const X86: Machine = Machine {
         arrived: 14,
     },
     turn: 1000,
+    // The controller of this processor has the number 3.
+    message_address: 0xfee0_3000,
+    first_vector: 64,
 };
 
 /// No processor works like this. It has no bit that says that an entry is
@@ -63,6 +68,7 @@ pub const ODD: Machine = Machine {
         // A Page that can only be read has no bits besides its address.
         pages: [0, 1 << 57, 0x210, 1 << 61 | 0x010],
         set_by_processor: 1 << 62 | 0x004,
+        device: 1 << 56 | 0x020,
         kernel: [
             (300, 0x7_0000_0400),
             (0, 0),
@@ -100,6 +106,8 @@ pub const ODD: Machine = Machine {
         arrived: 11,
     },
     turn: 97,
+    message_address: 0x9_abc0_1230,
+    first_vector: 0x700,
 };
 
 /// The address space that boot makes for the first program. All its Pages lie in

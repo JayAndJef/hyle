@@ -117,6 +117,8 @@ pub struct Thread {
 pub(super) struct Rules {
     turn: u64,
     pub(super) format: RegisterFormat,
+    /// The address for interrupt messages, and the value for interrupt 0.
+    pub(super) message: (u64, u64),
 }
 
 impl Rules {
@@ -124,6 +126,7 @@ impl Rules {
         Self {
             turn: machine.turn,
             format: machine.registers,
+            message: (machine.message_address, machine.first_vector),
         }
     }
 
