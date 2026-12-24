@@ -63,7 +63,7 @@ The root program starts one program by itself: the ELF file with the name `init`
 - Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never use that much itself. But the limits that it gives to others count at once, so its requests can fail with `LimitReached` while RAM is free.
 - `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
 - If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
-- If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more. No other program runs again or gets an answer, and nothing is cleaned up.
+- If `init` ends, all other programs end too. None of them runs again. Then the root program writes to the serial port how `init` has ended, and does nothing more.
 
 ### How a program ends
 
