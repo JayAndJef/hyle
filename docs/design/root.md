@@ -37,8 +37,17 @@ impl Memory {
     fn fault(&mut self, machine: &mut impl Machine, place: Place, address: u64, access: Access) -> Outcome;
     /// Takes back everything but the Thread and the objects, which `programs` has ended before.
     fn end(&mut self, machine: &mut impl Machine, place: Place);
+
+    /// How many Pages of RAM belong to nobody. At the start, that is the limit of `init`.
+    fn free_pages(&self) -> u64;
+    /// Gives `init` the archive, after `create`.
+    fn add_archive(&mut self, machine: &mut impl Machine, place: Place, pages: u32) -> Result<(), Error>;
+    /// The frames for the Thread and the objects of a program.
+    fn object_frames(&self, place: Place) -> Option<ObjectFrames>;
 }
 ```
+
+`create` chooses the frames for the Thread and the objects, but `programs` makes them. Before `end`, it destroys them with `Machine::clear` on both frames. `end` then only marks the frames as free.
 
 `Others` is a trait with one question, which only `programs` can answer: under which place does the program with this number run, if the caller may share something with it?
 
@@ -53,7 +62,7 @@ impl Memory {
 | Halves | Two blocks of 8 KiB: PageTables and AddressSpaces |
 | Quarters | Four blocks of 4 KiB: Pages, Threads, small objects |
 
-Halves and quarters are Untypeds made from the chunk. So each block can be taken back alone: `revoke` on its Untyped destroys what was made from it, with every copy. When the last block of a chunk is free, `revoke` on the chunk makes it free again.
+Halves and quarters are Untypeds made from the chunk. So each block can be taken back alone: `revoke` on its Untyped destroys what was made from it, with every copy. When the last block of a chunk is free, `revoke` on the chunk makes it free again. For a CapTable, which is made from the chunk itself, that is the only step.
 
 **Why nothing is merged beyond 16 KiB:** the kernel clears an Untyped before it uses it again. With larger blocks, it would clear many megabytes at once to give out one Page.
 
