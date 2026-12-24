@@ -440,8 +440,9 @@ impl FreeRam {
     }
 }
 
-/// The most gaps of [`DeviceMemory`]. The proofs take two ranges away, which leaves
-/// at most three gaps. With all 128 places, they would need too much memory.
+/// The most gaps of [`DeviceMemory`]. The proofs start with at most three gaps and take
+/// one range away, which leaves at most four. With all 128 places, they would need too
+/// much memory.
 const MAX_GAPS: usize = if cfg!(kani) { 4 } else { 128 };
 
 /// How many powers of two there are up to the largest size, 2^47.
@@ -1006,6 +1007,52 @@ mod tests {
         }
     }
 
+    /// Every page from which two ranges were taken is either in one of these ranges or
+    /// in exactly one piece. So no device memory touches RAM.
+    ///
+    /// The proofs show this only in steps. This test tries the whole, for 5 pages and
+    /// 55,225 pairs of ranges. Each range starts and ends 0, 1 or 4,095 bytes after the
+    /// start of a page, or is one of four that reach far past the last page.
+    #[test]
+    fn a_page_is_either_kept_or_in_one_piece() {
+        const PAGES: u64 = 5;
+        let places = (0..=PAGES + 1).flat_map(|page| [0, 1, 4095].map(|byte| page * 4096 + byte));
+        let places: Vec<u64> = places.collect();
+        let mut ranges = std::vec![
+            (0, u64::MAX),
+            (4096, u64::MAX - 4096),
+            (0x3001, 1 << 40),
+            (u64::MAX - 1, 1),
+        ];
+        for (index, start) in places.iter().enumerate() {
+            ranges.extend(places[index..].iter().map(|end| (*start, end - start)));
+        }
+        assert_eq!(ranges.len() * ranges.len(), 55_225);
+
+        let touches = |(start, len): (u64, u64), page: u64| {
+            len > 0 && start <= page * 4096 + 4095 && page * 4096 < start + len
+        };
+        let step = if cfg!(miri) { 29 } else { 1 };
+        for one in ranges.iter().step_by(step) {
+            for other in ranges.iter().step_by(step) {
+                let mut memory = DeviceMemory::new(PAGES * 4096);
+                memory.keep(one.0, one.1).unwrap();
+                memory.keep(other.0, other.1).unwrap();
+                let mut found = [0; PAGES as usize];
+                for (start, bits) in pieces(&memory, usize::MAX) {
+                    assert!(bits >= 12 && start % (1 << bits) == 0);
+                    for page in start / 4096..(start + (1 << bits)) / 4096 {
+                        found[page as usize] += 1;
+                    }
+                }
+                for (page, found) in (0..).zip(found) {
+                    let is_kept = touches(*one, page) || touches(*other, page);
+                    assert_eq!(found, i32::from(!is_kept), "{one:x?} {other:x?} {page}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn tables_have_a_slot_for_each_page_and_at_least_512() {
         let mib = 1 << 20;
@@ -1076,37 +1123,142 @@ mod proofs {
         }
     }
 
-    /// Every page of a small memory from which two ranges were taken is either in one
-    /// of these ranges or in exactly one piece. So no device memory touches RAM.
-    #[kani::proof]
-    #[kani::solver(kissat)]
-    #[kani::unwind(8)]
-    fn a_page_is_either_kept_or_in_one_piece() {
-        const PAGES: u64 = 5;
-        let mut memory = DeviceMemory::new(PAGES << 12);
-        let ranges: [(u64, u64); 2] = kani::any();
-        for (start, len) in ranges {
-            if memory.keep(start, len).is_err() {
-                return;
+    // The next three proofs together say that every page is either kept or in exactly
+    // one piece, so no device memory touches RAM:
+    //
+    // 1. At first, the gaps hold every whole page.
+    // 2. Each `keep` takes exactly the pages away that its range touches. So after any
+    //    number of them, the gaps hold the pages that nobody keeps.
+    // 3. Each piece starts where the last one ended, and the last one in a gap ends
+    //    with it. So the pieces hold each page of a gap once, and no other.
+    //
+    // **No tool checks how these three fit together.** That is the argument above. The
+    // test `a_page_is_either_kept_or_in_one_piece` tries the whole for many pairs of
+    // ranges. The argument also needs at most three gaps before each `keep`, which is
+    // the bound of the proofs.
+
+    /// Reports whether the gaps are as `keep` and `Pieces` need them: whole pages below
+    /// 2^47, in the order of their addresses, and apart.
+    fn is_in_order(memory: &DeviceMemory) -> bool {
+        let mut last = 0;
+        let mut is_in_order = memory.count <= MAX_GAPS;
+        for index in 0..MAX_GAPS {
+            if index < memory.count {
+                let gap = memory.gaps[index];
+                is_in_order &= gap.len > 0 && gap.len % 4096 == 0;
+                is_in_order &= gap.start.raw() % 4096 == 0;
+                is_in_order &= last <= gap.start.raw() && gap.end() <= 1 << 47;
+                last = gap.end();
             }
         }
-        let page: u64 = kani::any();
-        // TRUST: the bound of this proof.
-        kani::assume(page < PAGES);
-        let touches = |(start, len): (u64, u64)| {
-            len > 0 && start <= page * 4096 + 4095 && page * 4096 < start + len
+        is_in_order
+    }
+
+    /// Returns a memory with any gaps, at most three.
+    fn any_memory() -> DeviceMemory {
+        let any_gap = |_| Block {
+            start: PhysAddr::new(kani::any()),
+            len: kani::any(),
         };
-        let is_kept = touches(ranges[0]) || touches(ranges[1]);
-        let mut found = 0;
-        let mut pieces = Pieces::new(&memory);
-        while let Some((start, size)) = pieces.next() {
-            assert!(start.is_aligned(size) && size >= SizeBits::PAGE);
-            let offset = (page * 4096).checked_sub(start.raw());
-            if offset.is_some_and(|offset| offset < size.bytes()) {
-                found += 1;
+        let memory = DeviceMemory {
+            gaps: core::array::from_fn(any_gap),
+            count: kani::any(),
+        };
+        // TRUST: the bound of these proofs.
+        kani::assume(memory.count <= 3);
+        // TRUST: the starting point of the proof by induction. The first two proofs
+        // show that `new` and `keep` leave the gaps like this.
+        kani::assume(is_in_order(&memory));
+        memory
+    }
+
+    /// Returns the number of any page below 2^47.
+    fn any_page() -> u64 {
+        let page = kani::any();
+        // TRUST: `is_in_order` shows that no gap lies higher.
+        kani::assume(page < 1 << 35);
+        page
+    }
+
+    /// Reports whether a page lies in a gap.
+    fn has_page(memory: &DeviceMemory, page: u64) -> bool {
+        let mut has_page = false;
+        for index in 0..MAX_GAPS {
+            if index < memory.count {
+                let gap = memory.gaps[index];
+                has_page |= gap.start.raw() <= page * 4096 && page * 4096 < gap.end();
             }
         }
-        assert!(found == u32::from(!is_kept));
+        has_page
+    }
+
+    /// The first step: a new memory has every page that ends at or before its end.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn at_first_every_page_is_in_a_gap() {
+        let end = kani::any();
+        let memory = DeviceMemory::new(end);
+        let page = any_page();
+        assert!(memory.count <= 3 && is_in_order(&memory));
+        assert!(has_page(&memory, page) == (page * 4096 + 4096 <= end));
+    }
+
+    /// The second step: `keep` takes exactly the pages away that the range touches. It
+    /// fails only if the range reaches past the last address.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_range_takes_the_pages_that_it_touches() {
+        let before = any_memory();
+        let mut memory = before;
+        let (start, len): (u64, u64) = (kani::any(), kani::any());
+        if memory.keep(start, len).is_err() {
+            assert!(start.checked_add(len).is_none());
+            return;
+        }
+        let page = any_page();
+        let is_touched = len > 0 && start <= page * 4096 + 4095 && page * 4096 < start + len;
+        assert!(is_in_order(&memory));
+        assert!(has_page(&memory, page) == (has_page(&before, page) && !is_touched));
+    }
+
+    /// The third step: from any place that is a multiple of 4,096 bytes into any gap,
+    /// the next piece starts there and ends in the same gap, at such a place. At the
+    /// end of a gap, the next one follows, and after the last gap nothing.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn each_piece_starts_where_the_last_one_ended() {
+        let memory = any_memory();
+        let (gap, done): (usize, u64) = (kani::any(), kani::any());
+        // TRUST: a way through the pieces starts at the first gap, and the assertions
+        // show that it never goes further than to the place after the last one.
+        kani::assume(gap <= memory.count);
+        let len = memory.gap(gap).map_or(0, |gap| gap.len);
+        // TRUST: `done` is 0 at the start of a gap, and the assertions show that each
+        // step leads to such a place again.
+        kani::assume(done <= len && done % 4096 == 0);
+        let mut pieces = Pieces {
+            memory: &memory,
+            gap,
+            done,
+        };
+        let found = pieces.next();
+        let (gap, done) = if done == len && gap < memory.count {
+            (gap + 1, 0)
+        } else {
+            (gap, done)
+        };
+        assert!(pieces.gap == gap);
+        if gap == memory.count {
+            assert!(found.is_none() && pieces.done == 0);
+            return;
+        }
+        assert!(found.is_some());
+        if let Some((start, size)) = found {
+            assert!(start.raw() == memory.gaps[gap].start.raw() + done);
+            assert!(start.is_aligned(size) && size >= SizeBits::PAGE);
+            assert!(pieces.done == done + size.bytes());
+            assert!(pieces.done <= memory.gaps[gap].len);
+        }
     }
 
     /// No part that is larger than the one found fits anywhere. The bound also
