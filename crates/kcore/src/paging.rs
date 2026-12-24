@@ -345,7 +345,9 @@ mod tests {
     use super::*;
     use crate::cap::{Cap, ObjectType, Rights};
     use crate::machine::PROGRAM_END;
+    use crate::mem::testing::with_window;
     use crate::ops::Progress;
+    use crate::slot::{clear_slot, load_cap, store_cap};
     use crate::testing::{BOOT_PAGES, BOOT_TABLES, MACHINE, Program, steps, with_program};
 
     /// An address on whose way boot made only the PageTable of level 3.
@@ -729,25 +731,71 @@ mod tests {
             program.core.delete(program.slot(10));
         });
     }
+
+    /// An entry, its back link and the capability agree after mapping, after moving
+    /// the capability, and after unmapping (rule 6). Nothing else in the table
+    /// changes.
+    ///
+    /// This tries every entry of a table. **Only samples** are the values that are
+    /// written to it. The functions copy them and never decide by them.
+    #[test]
+    fn an_entry_and_its_capability_stay_paired() {
+        const TABLE: PhysAddr = PhysAddr::new(0x4000);
+        const SLOTS: PhysAddr = PhysAddr::new(0x1000);
+        // Checks all entries and back links. Only `used` may differ from 0.
+        let check_table = |mem: &Window, used: Option<(PhysAddr, u64, SlotAddr)>| {
+            for index in 0..ENTRIES {
+                let entry = entry_at(TABLE, index);
+                let (value, slot) = match used {
+                    Some((at, value, slot)) if at == entry => (value, Some(slot)),
+                    _ => (0, None),
+                };
+                assert_eq!(mem.read_entry(entry), value);
+                assert_eq!(load_back_link(mem, entry), encode_link(slot));
+                assert_eq!(owner(mem, entry), slot);
+            }
+        };
+        let page = |mapped| Cap::Page {
+            object: PhysAddr::new(0x9000),
+            rights: Rights::ALL,
+            device: false,
+            mapped,
+        };
+        let [slot, new] = [1, 2].map(|index| SlotAddr::in_container(SLOTS, index));
+        // Miri is slow, so it tries only the first and the last entry.
+        let step = if cfg!(miri) { 511 } else { 1 };
+        with_window(0x1000, 5, |mut mem| {
+            mem.clear(TABLE, 2 * LINKS);
+            for index in (0..ENTRIES).step_by(step) {
+                let entry = entry_at(TABLE, index);
+                for value in [0, 1, 0x8000_0000_0000_9005, u64::MAX] {
+                    store_cap(&mut mem, slot, page(None));
+                    connect(&mut mem, slot, entry, value);
+                    assert_eq!(load_cap(&mem, slot), page(Some(entry)));
+                    check_table(&mem, Some((entry, value, slot)));
+
+                    store_cap(&mut mem, new, page(Some(entry)));
+                    follow_move(&mut mem, entry, new);
+                    clear_slot(&mut mem, slot);
+                    check_table(&mem, Some((entry, value, new)));
+
+                    disconnect(&mut mem, new, entry);
+                    assert_eq!(load_cap(&mem, new), page(None));
+                    check_table(&mem, None);
+                }
+            }
+        });
+    }
 }
 
 #[cfg(kani)]
 mod proofs {
-    //! A table takes 8,192 bytes, so these proofs have a window onto its first 32
-    //! entries, their back links, and one block of slots.
-    //!
     //! **Not proved:** the loops over whole tables. The tests cover them.
 
     use super::*;
-    use crate::cap::{Cap, Rights};
-    use crate::mem::proving::{Ram, window_of_three};
-    use crate::slot::{clear_slot, load_cap, store_cap};
 
     /// Where the table is.
     const TABLE: PhysAddr = PhysAddr::new(0x4000);
-
-    /// Where the slots are.
-    const SLOTS: PhysAddr = PhysAddr::new(0x1000);
 
     /// Returns any level.
     fn any_level() -> Level {
@@ -804,44 +852,5 @@ mod proofs {
         assert!(tables.address <= HALF);
         assert!(tables.address % (1 << tables.level.shift()) == 0);
         assert!(tables.entry().is_some() == (tables.address < HALF));
-    }
-
-    /// An entry, its back link and the capability agree after mapping, after
-    /// moving the capability, and after unmapping (rule 6). Nothing else in the
-    /// table changes.
-    #[kani::proof]
-    fn an_entry_and_its_capability_stay_paired() {
-        let mut rams = [const { Ram([0; 32]) }; 3];
-        let mut mem = window_of_three(&mut rams, [SLOTS, TABLE, TABLE.plus(LINKS)]);
-        let (index, other): (u64, u64) = (kani::any(), kani::any());
-        // TRUST: the bound of this proof.
-        kani::assume(index < 32 && other < 32 && other != index);
-        let (entry, other) = (entry_at(TABLE, index), entry_at(TABLE, other));
-        let slot = SlotAddr::in_container(SLOTS, 1);
-        let new = SlotAddr::in_container(SLOTS, 2);
-        let page = |mapped| Cap::Page {
-            object: PhysAddr::new(0x9000),
-            rights: Rights::ALL,
-            device: false,
-            mapped,
-        };
-        store_cap(&mut mem, slot, page(None));
-        let value: u64 = kani::any();
-
-        connect(&mut mem, slot, entry, value);
-        assert!(load_cap(&mem, slot) == page(Some(entry)));
-        assert!(owner(&mem, entry) == Some(slot));
-        assert!(mem.read_entry(entry) == value);
-        assert!(mem.read_entry(other) == 0 && load_back_link(&mem, other) == 0);
-
-        store_cap(&mut mem, new, page(Some(entry)));
-        follow_move(&mut mem, entry, new);
-        clear_slot(&mut mem, slot);
-        assert!(owner(&mem, entry) == Some(new));
-        assert!(mem.read_entry(entry) == value);
-
-        disconnect(&mut mem, new, entry);
-        assert!(load_cap(&mem, new) == page(None));
-        assert!(load_back_link(&mem, entry) == 0 && mem.read_entry(entry) == 0);
     }
 }
