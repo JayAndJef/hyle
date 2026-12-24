@@ -6,6 +6,7 @@
 )]
 
 mod fake;
+mod frames;
 mod sequences;
 mod specification;
 mod world;

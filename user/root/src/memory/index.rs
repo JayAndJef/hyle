@@ -210,3 +210,36 @@ impl<'a> Index<'a> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::vec;
+
+    use super::*;
+
+    /// The bound on the length of a chain rests on this.
+    #[test]
+    fn pages_in_a_row_never_share_a_bucket() {
+        // Around a place where the PageTables of all levels change.
+        let first = 0x2_0000_0000 + (1 << 27) - 500;
+        for buckets in [1000, 1024, 4099_usize] {
+            for place in [0, 127] {
+                let mut used = vec![false; buckets];
+                for page in first..first + 1000 {
+                    let key = Key::new(Place::new(place).unwrap(), 0, page);
+                    let bucket = key.bucket(buckets).unwrap();
+                    assert!(!std::mem::replace(&mut used[bucket], true));
+                }
+            }
+            // The same goes for PageTables of one level.
+            let mut used = vec![false; buckets];
+            for table in 0..1000 {
+                let key = Key::new(Place::FIRST, 1, first + 512 * table);
+                let bucket = key.bucket(buckets).unwrap();
+                assert!(!std::mem::replace(&mut used[bucket], true));
+            }
+        }
+    }
+}

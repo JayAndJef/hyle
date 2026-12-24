@@ -651,6 +651,7 @@ fn errors_of_share_in_order() {
         assert_eq!(share(world, 4, 1, 3, 0), Err(Error::NotFound));
         assert_eq!(share(world, 0, 3, 3, 0), Err(Error::NotAllowed));
         // Nobody has the number 0, program 13 is a stranger, and 7 is no client of itself.
+        world.befriend(7, 7);
         for program in [0, 1013, 1007, 1050, u64::MAX] {
             assert_eq!(share(world, 0, 3, 1, program), Err(Error::NotFound));
         }
