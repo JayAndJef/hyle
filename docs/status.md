@@ -51,7 +51,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried has 18 KB.** Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `init` in QEMU.
-- **The whole system is booted with 160 MiB of RAM,** and tried by hand with up to 2 GiB.
+- **The whole system is booted with 160 MiB of RAM,** and has been tried by hand with 512 MiB.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
