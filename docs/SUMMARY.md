@@ -28,6 +28,7 @@
 - [Threads and address spaces](design/threads.md)
 - [Messages](design/messages.md)
 - [Devices](design/devices.md)
+- [The root program](design/root.md)
 
 # Working on locOS
 

@@ -1,0 +1,135 @@
+# Design: the root program
+
+This page says how the root program does what [the memory server](../spec/memory-server.md) and [the process server](../spec/process-server.md) promise.
+
+**Not done:** more than one Thread in the root program, and giving back RAM that the root program uses for itself.
+
+## Parts
+
+`user/root` has a library and a small program around it.
+
+| Part | Does | Tested |
+|---|---|---|
+| `frames` | Knows which RAM is free | On the host |
+| `memory` | Ranges, PageTables, shares, limits, page faults | On the host |
+| `programs` | Programs, services, news about ended programs | On the host |
+| `Machine`, a trait | The few things that change kernel objects | |
+| `Fake`, for tests | Carries them out on paper, and panics if the kernel would refuse | |
+| `Real`, in the program | Carries them out with system calls | In QEMU |
+
+The library has no `unsafe` and makes no system call. It decides, and `Machine` carries it out, like `kcore` and `kernel`. An action of `Machine` cannot fail: the library has checked everything before. If the kernel refuses one all the same, that is a mistake in the root program, and it stops with a message.
+
+`memory` never calls `programs`. A page fault that ends a program is only returned as a result.
+
+## Between the two modules
+
+`programs` gets every message first. It turns the badge into a place, and gives requests of protocol 1 and page faults to `memory`.
+
+```rust
+impl Memory {
+    /// Makes the memory of a new program: AddressSpace, stack, CapTable, Thread, objects.
+    fn create(&mut self, machine: &mut impl Machine, place: Place, limit: Limit) -> Result<(), Error>;
+    /// Copies Pages of one program into a new one.
+    fn fill(&mut self, machine: &mut impl Machine, target: Place, source: Place, fill: Fill) -> Result<(), Error>;
+    /// Carries out a request of protocol 1.
+    fn request(&mut self, machine: &mut impl Machine, place: Place, request: Request, others: &impl Others) -> Result<Answer, Error>;
+    /// Supplies the Page that a program has tried to use, or says that it may not.
+    fn fault(&mut self, machine: &mut impl Machine, place: Place, address: u64, access: Access) -> Outcome;
+    /// Takes back everything but the Thread and the objects, which `programs` has ended before.
+    fn end(&mut self, machine: &mut impl Machine, place: Place);
+}
+```
+
+`Others` is a trait with one question, which only `programs` can answer: under which place does the program with this number run, if the caller may share something with it?
+
+## RAM
+
+**Chunks.** At the start, the root program cuts all RAM into chunks of 16 KiB, each an Untyped. No object of a program is larger. A chunk is in one of four states:
+
+| State | Holds |
+|---|---|
+| Free | Nothing |
+| Whole | One block of 16 KiB: a CapTable with 256 places |
+| Halves | Two blocks of 8 KiB: PageTables and AddressSpaces |
+| Quarters | Four blocks of 4 KiB: Pages, Threads, small objects |
+
+Halves and quarters are Untypeds made from the chunk. So each block can be taken back alone: `revoke` on its Untyped destroys what was made from it, with every copy. When the last block of a chunk is free, `revoke` on the chunk makes it free again.
+
+**Why nothing is merged beyond 16 KiB:** the kernel clears an Untyped before it uses it again. With larger blocks, it would clear many megabytes at once to give out one Page.
+
+A new block comes from a chunk that is split in the right way already, if there is one, and otherwise from a free chunk. Blocks of 4 KiB are called **frames** and have numbers. Those of a chunk follow each other.
+
+**A Page has its frame from `map` on.** The frame is chosen then, but becomes a Page only at the first use. So there is nothing to count that has been promised and not supplied: free frames are free, and all others belong to somebody.
+
+## Slots
+
+The place of every capability follows from a number, so nobody has to search for a free slot.
+
+| Table | Slot | Holds |
+|---|---|---|
+| Chunks | 1 + number of the chunk | Its Untyped |
+| Blocks | 1 + number of the frame | The Untyped of a block. For halves, that of the first frame |
+| Pages | 1 + number of the frame | The Page made from it, or another object |
+| Own CapTable | Fixed ranges for each of the 128 places for programs | Thread, AddressSpace, CapTable, Endpoints, objects, connections, slots for borrowed Pages |
+
+The first three tables are made at the start, from the largest Untyped. With the notes about each frame, they take about 5 % of the RAM. The root program needs a CapTable of its own with 32,768 slots, which it has from 128 MiB of RAM on. With less, it says so and stops.
+
+**Borrowed Pages** are those that another program shares. Each mapping needs a capability of its own, which is a copy. They lie in CapTables of 4 KiB with 63 places each. A share has at most 256 Pages, so it needs at most 5 of them. A program can borrow 32 ranges, so 160 slots for each program are enough for these tables.
+
+## Finding the Page for an address
+
+One hash table for all programs leads from a program and a Page number to a frame. It has a place for each frame, and the notes of a frame hold its key and the next one in the same place. PageTables are in the same table, with their level in the key. So all of it has a fixed size, whatever programs do.
+
+A borrowed Page has no note. The range says which share it belongs to, the share says where the owner has it, and the owner's note says which frame it is.
+
+The notes of a PageTable also count what lies in it: each Page of a range, used or not, and each PageTable below. At 0 it is taken away.
+
+## A page fault
+
+1. Find the range. If there is none, or it does not allow this access, the program has crashed.
+2. If the range is borrowed and its share has ended: a write gets a new frame, if the limit and the free RAM allow it. Everything else is a crash.
+3. If the frame is no Page yet, make it one. The kernel has cleared it.
+4. Map it, and let the Thread continue.
+
+For the archive, step 3 also copies the contents. The root program maps the new Page and reads the archive, which lies in its own memory.
+
+## Copying Pages
+
+For `fill`, the root program maps copies of both Pages at two fixed addresses of its own, copies 4 KiB, and deletes both copies. Only one module does this. A source Page that has never been used is skipped, because the new one is empty too.
+
+## A program
+
+It has a **place** from 0 to 127, and a number that is never used again. Badges hold the number. A table leads from the number to the place, which is searched from the start: 128 comparisons are cheap.
+
+What it is made of, 80 Pages by [the limit](../spec/memory-server.md#the-limit):
+
+| Part | Blocks |
+|---|---|
+| Stack | 64 frames |
+| Its PageTables | 3 halves |
+| CapTable | 1 chunk |
+| AddressSpace | 1 half |
+| Thread | 1 frame, for both sizes |
+| Endpoint and up to 32 objects | 1 frame |
+
+The last 2 Pages stand for the slots in the root program's own table.
+
+**Capabilities for the program.** The root program keeps a copy of everything that it gives away: its own Endpoint with the program's number, and one for each connection. What the program gets is a copy of this copy. `revoke` on the kept one therefore takes back what the program has, and all that it has lent to others.
+
+**Ending it,** in this order:
+
+1. `revoke` the frame of the Thread. From here on, the program does nothing.
+2. `revoke` the kept Endpoint of the root program, and all connections of the program.
+3. `revoke` the frame with its Endpoint and objects. Waiting clients get `Gone`.
+4. End its shares and those it has borrowed. Free all other blocks.
+5. Answer its kept request, and then tell the others.
+
+## The loop
+
+The root program uses the loop of the runtime, with 129 Replies: one for each program, and one that is always free. It names no Notification, because it waits for nothing else. Faults come through the same Endpoint, with bit 63 in the badge.
+
+## Tests
+
+- **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it.
+- **At the end of each sequence,** all programs end, and every chunk must be free again.
+- **In QEMU,** `init` is a test program.
