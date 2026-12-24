@@ -196,8 +196,18 @@ impl Subject for Real<'_> {
 
     fn step(&mut self) -> bool {
         let had_work = self.programs.work_priority().is_some();
+        let one = next_one(&self.programs).and_then(|place| {
+            let State::Ending(phase) = self.programs.table.get(place)?.state else {
+                return None;
+            };
+            Some((place, phase, others_left(&self.programs, place, phase)))
+        });
         let worked = self.call(|programs, outside| programs.step(outside));
         assert_eq!(worked, had_work, "whether there was work");
+        if let Some((place, phase, before)) = one {
+            let after = others_left(&self.programs, place, phase);
+            assert!(before - after <= 64, "{before} others, and then {after}");
+        }
         self.programs.work_priority().is_some()
     }
 
@@ -605,6 +615,40 @@ impl Machine for Fake {
     }
 }
 
+/// The program that the next step is about, unless that answers clients of a new service.
+fn next_one(programs: &Programs) -> Option<Place> {
+    let first = programs.stopping.first().or(programs.cleaning.first());
+    first.and_then(Place::from_number)
+}
+
+/// How many others this program still has to look at in this phase of its end: programs that it
+/// has created and their results, or clients, or watchers.
+fn others_left(programs: &Programs, place: Place, phase: Phase) -> usize {
+    let table = &programs.table;
+    let Some(program) = table.get(place).filter(|program| program.is_in(phase)) else {
+        return 0;
+    };
+    match phase {
+        Phase::Children => {
+            let next = |child: &Place| table.next_sibling(*child);
+            let children = core::iter::successors(program.next_child, next);
+            let results = table
+                .iter()
+                .filter(|(_, other)| other.state == State::Ended && other.creator == Some(place));
+            children.count() + results.count()
+        }
+        Phase::Clients if !program.clients.is_empty() => {
+            let entries = table.iter().flat_map(|(_, other)| &other.servers);
+            entries.filter(|entry| entry.server == Some(place)).count()
+        }
+        Phase::Watchers if !program.watchers.is_empty() => {
+            let entries = table.iter().flat_map(|(_, other)| &other.watched);
+            entries.filter(|entry| entry.place == Some(place)).count()
+        }
+        _ => 0,
+    }
+}
+
 /// Checks the notes of both servers against what the kernel has. What there is belongs to
 /// programs that still need it.
 fn check_notes(real: &Real) {
@@ -709,6 +753,22 @@ fn check_notes(real: &Real) {
     let has_frames = |place: &usize| memory.object_frames(Place::new(*place).unwrap()).is_some();
     let found: BTreeSet<usize> = (0..memory.places()).filter(has_frames).collect();
     assert_eq!(found, with_memory);
+
+    let mut given = BTreeMap::new();
+    for (_, program) in table.iter() {
+        if let Some(creator) = program.creator {
+            // Of a program that has ended, only the result is left.
+            let has_ended = program.state == State::Ended;
+            let pages = if has_ended { 80 } else { program.limit.get() };
+            *given.entry(creator.index()).or_insert(0) += pages;
+        }
+    }
+    for (place, _) in table.iter() {
+        let expected = given.get(&place.index()).copied().unwrap_or(0);
+        let counted = memory.given(place);
+        // Whoever has no memory left has given nothing.
+        assert_eq!(counted.unwrap_or(0), expected, "what {place:?} has given");
+    }
 
     for (place, program) in table.iter() {
         // No program can do more than the one that has created it.

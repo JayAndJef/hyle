@@ -309,3 +309,92 @@ fn no_step_does_much() {
     assert_eq!(steps.iter().map(Vec::len).max(), Some(16 + 2));
     assert_eq!(world.seen().memory.len(), 17);
 }
+
+/// How many steps the end of a chain of `depth` programs takes, while a helper outside the
+/// family makes small programs and stops them all the time, up to `others` at once.
+fn steps_of_a_chain(depth: u64, others: u64) -> u64 {
+    let mut world = World::in_steps();
+    let mut creator = 1;
+    let mut first = None;
+    for level in 0..depth {
+        creator = world.spawn_with(creator, 80 * (depth - level));
+        first.get_or_insert(creator);
+    }
+    let first = first.unwrap();
+    let helper = world.spawn_with(1, 80 * (others + 1));
+    world.ok(1, stop(first));
+    world.kept(1, wait(first));
+    let mut ending = std::collections::VecDeque::new();
+    let mut steps = 0;
+    while world.open.contains(&1) {
+        world.step();
+        steps += 1;
+        // The helper is much faster than the cleaning.
+        for _ in 0..2 {
+            if others == 0 {
+                break;
+            }
+            if let Some(Ok(Answer::Create { program })) = world.ask(helper, create(80, 0)) {
+                world.ok(helper, stop(program.get()));
+                ending.push_back(program.get());
+            }
+            // It takes the results away, so that it can always make another one.
+            if let Some(child) = ending.front().copied()
+                && world.ask(helper, wait(child)).is_some()
+            {
+                ending.pop_front();
+            }
+        }
+    }
+    steps
+}
+
+/// Otherwise somebody else could make the end of a family last as long as they want.
+#[test]
+fn a_helper_outside_a_family_hardly_delays_its_end() {
+    for (depth, others) in [(10, 0), (20, 0), (10, 10), (20, 5), (5, 20), (20, 20)] {
+        let steps = steps_of_a_chain(depth, others);
+        let programs = depth + others;
+        assert!(steps <= 8 * programs, "{depth} and {others}: {steps} steps");
+    }
+}
+
+#[test]
+fn one_step_looks_at_64_programs_of_one_creator() {
+    // Programs that are ending already, and results that nobody has asked for.
+    for (ending, results) in [(100, 0), (0, 100), (50, 50)] {
+        let mut world = for_programs(110);
+        let creator = world.spawn_with(1, 104 * 80);
+        world.is_patient = true;
+        for _ in 0..results {
+            let child = world.child_with(creator, 80);
+            world.ok(creator, stop(child));
+        }
+        world.is_patient = false;
+        for _ in 0..ending {
+            let child = world.child_with(creator, 80);
+            world.ok(creator, stop(child));
+        }
+        world.ok(1, stop(creator));
+        // `library.rs` counts how many others each step looks at.
+        rest(&mut world);
+        world.ok(1, wait(creator));
+        assert!(world.seen().memory.iter().eq([&1]));
+        assert_eq!(world.usage(1), (INIT_PAGES, 0));
+    }
+}
+
+#[test]
+fn one_step_forgets_64_clients() {
+    let mut world = for_programs(110);
+    let server = world.server("echo");
+    for _ in 0..100 {
+        let client = world.spawn_large(1, 80, &[(Permission::Connect, "echo")]);
+        world.ok(client, connect("echo"));
+    }
+    world.is_patient = false;
+    world.ok(1, stop(server));
+    // `library.rs` counts how many others each step looks at.
+    rest(&mut world);
+    assert!(world.seen().connections.is_empty());
+}
