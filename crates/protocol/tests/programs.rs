@@ -655,13 +655,15 @@ fn the_first_of_two_errors_counts() {
         (OFFER, [0, 0, 0, 1], 0),
         (CONNECT, [0, 0, 0, 1], 0),
         (CONNECT_LATER, [0, 0, 0, 1], 0),
+        (GIVE_PORTS, [2, 0x1_0000, 0, 0], 2),
+        (GIVE_PORTS, [2, 0x1_0000, 0, 1], 0),
         // Without the capability as well.
         (LISTEN, [0, 0, 0, 1], 0),
     ] {
         assert_eq!(Request::decode(&message(label, words)), Err(wrong(number)));
     }
     // An unknown operation counts before all others.
-    let unknown = message(0x2_001f, [1, 0, 0, 1]);
+    let unknown = message(0x2_001e, [1, 0, 0, 1]);
     assert_eq!(Request::decode(&unknown), Err(Error::UnknownOperation));
 }
 
