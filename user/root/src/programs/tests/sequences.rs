@@ -472,6 +472,13 @@ impl<'a> Run<'a> {
                 let client = one_of(&others, third).unwrap_or(1);
                 self.ask(client, &connect(name.as_str()));
                 self.ask(client, &watch(server));
+                // If this is `init`, it hears of two programs of one family. That shows
+                // whether the news come in the right order.
+                let mut above = server;
+                while self.model.programs[&above].creator > 1 {
+                    above = self.model.programs[&above].creator;
+                }
+                self.ask(client, &watch(above));
             }
             What::Listen => {
                 let arrived = match first % 8 {
