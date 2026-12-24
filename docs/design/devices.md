@@ -40,17 +40,17 @@ The firmware describes the interrupt hardware in ACPI tables. The kernel needs o
 
 `kcore::acpi` reads these tables. Like the ELF reader, it only looks at bytes and must never leave them, whatever they contain. It checks lengths and checksums, and nothing in these tables is aligned. How many lines a controller has is not in the table: the `kernel` crate reads it from the controller and tells `kcore`.
 
-**One number for each line:** an override for one of the numbers 0 to 15 wins. The number that the line would have by itself, below 16 or above, then does not exist. If two overrides name one line, only the first one counts, and the second number keeps its own line. Lines that the table reserves for non-maskable interrupts have no number either. The kernel ignores entries that are about other numbers or another bus. It does not start if the table is damaged, or describes controllers or lines that cannot exist.
+**One number for each line:** an override for one of the numbers 0 to 15 wins. The number that the line would have by itself, below 16 or above, then does not exist. If two overrides name one line, only the first one counts, and the second number keeps its own line. Lines that the table reserves for non-maskable interrupts have no number either. The kernel ignores entries that are about other numbers or another bus. It skips tables that it cannot read. It does not start if the MADT is missing or damaged, or describes controllers or lines that cannot exist.
 
 Numbers 0 to 15 report changes and are active high, unless the table says otherwise. Numbers from 16 on stay active until served and are active low, as PCI requires.
 
-**Not done:** interrupt 9 is ACPI's own on many computers, and wired in another way than the others. The kernel does not read the table that says so.
+**Not done:** some computers have devices on the first 16 lines that stay active until served, although the table does not say so. The kernel sets such a line up in the wrong way.
 
 ## Boot
 
 1. Read the firmware's tables while the bootloader's page tables are in use, and copy what is needed. This needs revision 5 of the bootloader's protocol, which Limine has from version 10 on. It maps these tables, separates the firmware's RAM from other reserved addresses, and turns off hardware that could redirect interrupts.
 2. Map the registers of each I/O APIC into the kernel's half, uncached, before the first program's top table gets its copy of it. They are at `0xffff_ffff_c000_0000`, one Page each. Stop with an error if there are more than 8, or if one lies in RAM.
-3. Switch to the kernel's page tables. Read how many lines each controller has, and mask all of them. Write each entry once as one that reports changes, because that clears a state that the firmware can have left behind.
+3. Switch to the kernel's page tables. Read how many lines each controller has, and mask all of them, except those that the firmware handles itself. A controller that does not answer has no lines. Write each entry once as one that reports changes, because that clears a state that the firmware can have left behind.
 4. Set the processor's table of caching types (PAT) to its default. The entry with both caching bits set then means "not cached", whatever else the firmware has set up.
 5. Compute the device memory, as below, and create the `Core`.
 
@@ -80,7 +80,7 @@ With M5, a Thread can be woken when nobody runs. So if `schedule` finds nobody a
 - If at least one interrupt is connected, the kernel halts the processor until one comes.
 - If none is connected, nothing can ever happen again. The kernel reports this and stops the computer, as before.
 
-**Halting:** the kernel sets a mark, and then executes `sti` and `hlt` directly after each other. `sti` takes effect after the next instruction, so no interrupt can slip in between and be slept through. The interrupt enters the kernel *from the kernel*. If the mark is set, the entry code notes the number, clears the mark, and **turns interrupts off in the saved flags**. So after its return no second one can come before the first one is handled. Without the mark, an interrupt from the kernel is a bug, as before.
+**Halting:** the kernel sets a mark, and then executes `sti` and `hlt` directly after each other. `sti` takes effect after the next instruction, so no interrupt can slip in between and be slept through. If one comes there after all, because the firmware has interrupted the processor at that moment, the entry code skips the `hlt`. The interrupt enters the kernel *from the kernel*. If the mark is set, the entry code notes the number, clears the mark, and **turns interrupts off in the saved flags**. So after its return no second one can come before the first one is handled. Without the mark, an interrupt from the kernel is a bug, as before.
 
 After each halt, the kernel looks at the timer once and charges nobody. Otherwise the timer could have run out during the halt, and the next Thread would run without a limit.
 

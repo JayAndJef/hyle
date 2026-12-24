@@ -4,7 +4,7 @@
 //! enters the kernel from the kernel. The entry code calls [`note`], which only
 //! remembers it. The functions here return it to the code that has waited.
 
-use core::arch::asm;
+use core::arch::{asm, naked_asm};
 
 use super::entry::Registers;
 use crate::cell::KernelCell;
@@ -36,17 +36,40 @@ pub fn note(registers: &mut Registers) -> bool {
     // Returning restores the flags, and with them "interrupts are on". A second one
     // could then come before the first is handled, and the first would be lost.
     registers.rflags &= !(1 << 9);
+    // An interrupt should never come between `sti` and `hlt`. But if the firmware
+    // interrupts the CPU there, some may forget that. The CPU would then sleep with
+    // interrupts off, for ever. So the kernel goes on after `hlt` in any case.
+    let halt = sleep as *const () as u64 + STI_LENGTH;
+    if registers.rip == halt {
+        registers.rip += HLT_LENGTH;
+    }
     true
+}
+
+/// The length of the instruction `sti`.
+const STI_LENGTH: u64 = 1;
+/// The length of the instruction `hlt`.
+const HLT_LENGTH: u64 = 1;
+
+/// Lets interrupts in, and sleeps until one comes. They are off again at the end.
+///
+/// `sti` lets them in only after the next instruction. So none can come before `hlt`
+/// and be slept through. `cli` is for the case that something else has woken the CPU.
+/// [`note`] relies on `hlt` being the second instruction.
+///
+/// # Safety
+/// [`WAIT`] must be `Open`.
+#[unsafe(naked)]
+unsafe extern "C" fn sleep() {
+    naked_asm!("sti", "hlt", "cli", "ret")
 }
 
 /// Lets the CPU sleep until an interrupt comes, and returns its number.
 pub fn until_interrupt() -> u64 {
     loop {
         open();
-        // SAFETY: `sti` lets interrupts in only after the next instruction. So none
-        // can come before `hlt` and be slept through. `note` handles the one that
-        // comes, and `cli` is for the case that something else has woken the CPU.
-        unsafe { asm!("sti", "hlt", "cli") };
+        // SAFETY: `open` has said that one may come, and `note` handles it.
+        unsafe { sleep() };
         if let Some(vector) = close() {
             return vector;
         }

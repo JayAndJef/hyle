@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M4 are finished, and M5, the last one, is nearly so.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts. What is left of M5 is a review and repeated boots.
+**M0 to M5 are finished, and with them the plan for the kernel.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts.
 
 | Milestone | Adds |
 |---|---|
@@ -15,7 +15,8 @@
 
 - Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel.
 - A driver cannot learn the physical address of a Page, which such devices need.
-- Interrupt 9 is ACPI's own on many computers, and wired in another way than the kernel assumes.
+- Some computers have devices on interrupts 0 to 15 that work in another way than the kernel assumes, for example the laptop on which it is developed. Their drivers may never hear of them.
+- If an interrupt is connected but every Thread that could wait for it is gone, the kernel sleeps for ever and reports nothing.
 - A Thread cannot wait for a message and a signal at the same time, send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.

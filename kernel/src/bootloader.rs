@@ -126,10 +126,11 @@ impl Answers {
         let is_inside = self
             .blocks(|kind| kind == Use::Firmware)
             .any(|(base, length)| base <= first && end <= base.saturating_add(length));
-        let bytes = (self.ram_offset + first) as *const u8;
         // SAFETY: Limine maps these blocks here for as long as its page tables are in
         // use, and nothing of `Answers` may be used after that. Nobody writes to them.
-        is_inside.then(|| unsafe { core::slice::from_raw_parts(bytes, len) })
+        is_inside.then(|| unsafe {
+            core::slice::from_raw_parts((self.ram_offset + first) as *const u8, len)
+        })
     }
 }
 

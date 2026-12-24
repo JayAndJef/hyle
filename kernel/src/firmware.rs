@@ -65,14 +65,18 @@ pub fn read(answers: &Answers) -> Result<Firmware, Problem> {
     root_table.check_list(list)?;
     let mut index = 0;
     while let Some(address) = acpi::list_entry(list, root_table.is_wide, index) {
-        let table = table(answers, address)?;
+        index += 1;
+        // Real firmware has empty and wrong entries in this list. They are no reason
+        // not to start, as long as the one that the kernel needs is there.
+        let Ok(table) = table(answers, address) else {
+            continue;
+        };
         if acpi::is_madt(table) {
             return Ok(Firmware {
                 root,
                 controllers: Controllers::new(table)?,
             });
         }
-        index += 1;
     }
     Err(missing(
         "the firmware does not describe the interrupt controllers",

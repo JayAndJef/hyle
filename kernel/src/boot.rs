@@ -204,7 +204,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
         let firmware = firmware::read(&answers).map_err(Failure::Firmware)?;
         let devices = find_devices(&answers, &firmware.controllers)?;
-        map_controllers(&firmware.controllers, kernel, &mut ram, blocks)?;
+        map_controllers(&answers, &firmware.controllers, kernel, &mut ram)?;
         let hardware = Hardware { firmware, devices };
         let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
         (taken, count)
@@ -263,17 +263,17 @@ fn find_devices(answers: &Answers, controllers: &Controllers) -> Result<DeviceMe
 /// # Errors
 /// If there is no RAM left for a table, or a controller lies in RAM.
 fn map_controllers(
+    answers: &Answers,
     controllers: &Controllers,
     space: AddressSpace,
     ram: &mut FreeRam,
-    blocks: &[Block],
 ) -> Result<(), Failure> {
     let mut index = 0;
     while let Some(registers) = controllers.address(index) {
         let page = registers.raw() & !(PAGE - 1);
-        let is_ram =
-            |block: &Block| page < block.start.raw() + block.len && block.start.raw() < page + PAGE;
-        if blocks.iter().any(is_ram) {
+        let is_inside =
+            |(start, len): (u64, u64)| page < start.saturating_add(len) && start < page + PAGE;
+        if answers.kept().any(is_inside) {
             let reason = Problem::Missing("the firmware puts an interrupt controller into RAM");
             return Err(Failure::Firmware(reason));
         }

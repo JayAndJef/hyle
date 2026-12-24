@@ -22,8 +22,9 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 | System call | `calls::handle` | Cannot happen |
 | Non-maskable interrupt, double fault, machine check | Report and stop the computer | The same |
 | Any other fault, also a debug exception | `fault`, which [tells a handler](messages.md#faults) or stops the Thread. Debug builds report it if nobody is told | Report and stop the computer |
-| Timer | Acknowledge | Cannot happen: interrupts are off. If it does, report and stop the computer |
-| Spurious interrupt of the controller | Nothing. It must not be acknowledged | The same |
+| Timer | Acknowledge | Only [while the kernel sleeps](devices.md#waiting-for-interrupts), and then handled as if from a program. At any other time interrupts are off, so the kernel reports it and stops the computer |
+| A device's interrupt | [`interrupt`](devices.md#what-to-do-with-an-interrupt), then acknowledge | The same |
+| Spurious interrupt of the controller | Acknowledge only if it was a real one | The same |
 | Any other interrupt | Acknowledge, and report in debug builds | The same |
 
 An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The two debug calls do not reach step 2 either: they answer at once and return.

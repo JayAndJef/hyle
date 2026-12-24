@@ -19,6 +19,15 @@ const PAGE: u64 = 4096;
 /// The inner register that says how many lines there are.
 const VERSION: u32 = 1;
 
+/// The number of the last line that the inner registers have room for.
+const LAST_LINE: u32 = 119;
+
+/// In the lower half of an entry: what happens at the processor, and the value for
+/// an interrupt that the firmware handles itself (SMI).
+const DELIVERY: u32 = 0b111 << 8;
+/// See [`DELIVERY`].
+const FOR_FIRMWARE: u32 = 0b010 << 8;
+
 /// The first inner register of the entry for line 0.
 const FIRST_ENTRY: u32 = 0x10;
 
@@ -46,20 +55,33 @@ impl IoApics {
     /// them.
     ///
     /// # Errors
-    /// If the entries cannot name this processor.
+    /// If the entries cannot name this processor, or a controller claims to have more
+    /// lines than there can be.
     pub unsafe fn start(mut wiring: Controllers) -> Result<Self, &'static str> {
         let processor = apic::number()?;
         let mut index = 0;
         while let Some(base) = registers(&wiring, index) {
-            let last = read(base, VERSION) >> 16 & 0xff;
-            for pin in 0..=last {
-                // As a line that reports changes, because that also clears a state
-                // that the firmware can have left behind.
-                write(base, FIRST_ENTRY + 2 * pin, MASKED);
-            }
-            let count = u8::try_from(last + 1).map_err(|_| "an I/O APIC has too many lines")?;
-            wiring.set_lines(index, count);
             index += 1;
+            let version = read(base, VERSION);
+            // Nothing answers at this address. Some firmware lists controllers that
+            // do not exist. This one keeps 0 lines.
+            if version == u32::MAX {
+                continue;
+            }
+            let last = version >> 16 & 0xff;
+            if last > LAST_LINE {
+                return Err("an I/O APIC has too many lines");
+            }
+            for pin in 0..=last {
+                let entry = FIRST_ENTRY + 2 * pin;
+                // Some computers stop working without the firmware's own interrupts.
+                if read(base, entry) & DELIVERY != FOR_FIRMWARE {
+                    // As a line that reports changes, because that also clears a
+                    // state that the firmware can have left behind.
+                    write(base, entry, MASKED);
+                }
+            }
+            wiring.set_lines(index - 1, last as u8 + 1);
         }
         Ok(Self { wiring, processor })
     }

@@ -29,6 +29,7 @@ pub fn run(info: &BootInfo) {
     pit_ticks();
     sleeping_is_no_free_time();
     fast_device();
+    cleaning_up_can_wait();
     edu(info);
 }
 
@@ -124,10 +125,18 @@ fn pit_ticks() {
     say!("ktest: 20 ticks took {slow} cycles, and {fast} at four times the speed");
     assert!(slow > 2 * fast, "the interrupts do not follow the device");
 
-    // Taking the Notification back ends the connection.
+    // Taking the Notification back ends the connection, and the line is switched off
+    // at the next interrupt. If it was not, these would take most of the time.
+    wait();
     assert_eq!(kernel::revoke(original), Ok(()));
-    assert_eq!(kernel::acknowledge(interrupts, PIT), Ok(()));
+    // Only now. Otherwise the line would be off because nobody serves the device.
+    start_pit(ports, 50_000);
+    let disturbed = spin();
     stop_pit();
+    let undisturbed = spin();
+    say!("ktest: {disturbed} rounds next to a device without a driver, {undisturbed} usually");
+    assert!(is_calm(disturbed, undisturbed), "the line is still on");
+    assert_eq!(kernel::acknowledge(interrupts, PIT), Ok(()));
     for slot in [ports, interrupts] {
         assert_eq!(kernel::delete(slot), Ok(()));
     }
@@ -165,26 +174,63 @@ fn sleeping_is_no_free_time() {
     kit.finish();
 }
 
+/// Returns how many rounds this Thread manages in a fixed time.
+fn spin() -> u64 {
+    let start = cycles();
+    let mut rounds = 0;
+    while cycles() - start < 50_000_000 {
+        rounds += 1;
+    }
+    rounds
+}
+
+/// Reports whether the kernel can have handled only a few interrupts, by the rounds
+/// that [`spin`] has managed with and without them.
+const fn is_calm(disturbed: u64, undisturbed: u64) -> bool {
+    disturbed * 2 > undisturbed
+}
+
+/// While nobody can run, the kernel empties a large table that has died. It stops
+/// that for a moment when a device calls.
+fn cleaning_up_can_wait() {
+    let mut kit = Kit::new();
+    let notification = connect_pit(&mut kit);
+    start_pit(PORTS, 1000);
+    let wait_often = || {
+        let start = cycles();
+        for _ in 0..20 {
+            assert_eq!(kernel::wait(notification), Ok(1));
+            assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
+        }
+        cycles() - start
+    };
+    wait_often();
+    let usual = wait_often();
+    // It has 65,535 slots, and the kernel looks at each one.
+    let table = kit.object(object::CAP_TABLE, 22);
+    assert_eq!(kernel::delete(table), Ok(()));
+    let meanwhile = wait_often();
+    say!("ktest: 20 ticks took {usual} cycles, and {meanwhile} while the kernel cleaned up");
+    assert!(meanwhile < 3 * usual, "the device had to wait");
+    stop_pit();
+    kit.finish();
+}
+
 /// A device that interrupts as often as it can does not keep programs from running,
 /// also if nobody serves it.
 fn fast_device() {
     let mut kit = Kit::new();
     let notification = connect_pit(&mut kit);
-    let spin = || {
-        let start = cycles();
-        let mut rounds: u64 = 0;
-        while cycles() - start < 50_000_000 {
-            rounds += 1;
-        }
-        rounds
-    };
     let undisturbed = spin();
     // The timer can fire 600,000 times per second, but then QEMU itself has no time
     // left. At this speed, handling every interrupt would already take most of it.
     start_pit(PORTS, 50_000);
     let disturbed = spin();
     say!("ktest: {disturbed} rounds next to a fast device, {undisturbed} without it");
-    assert!(disturbed > undisturbed / 2, "the device takes all the time");
+    assert!(
+        is_calm(disturbed, undisturbed),
+        "the device takes too much time"
+    );
     // What came meanwhile is not lost.
     assert_eq!(kernel::wait(notification), Ok(1));
     assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
