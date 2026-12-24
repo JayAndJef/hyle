@@ -8,6 +8,9 @@
 //!
 //! - **`stopping`:** programs without a Thread, whose own programs may still run.
 //! - **`cleaning`:** programs of which something is left, but whose own programs are all gone.
+//!   Whoever had no programs of its own joins at the end. A creator whose last program is
+//!   gone takes the place of that one, at the front. Otherwise it would have to wait
+//!   behind all others again at each level of a family.
 //!
 //! A program between the two lists waits for its last own program. So a program is always gone
 //! before its creator, and every program has a creator as long as it is there.
@@ -87,6 +90,8 @@ impl Programs<'_> {
         &mut self,
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
     ) -> bool {
+        // `stopping` comes before `cleaning`. So nobody is forgotten while its creator still has
+        // to look at it: `next_child` always names a program that is there.
         if let Some(server) = self.announcing.first().and_then(Place::from_number) {
             self.announce(outside, server);
         } else if let Some(place) = self.stopping.first().and_then(Place::from_number) {
@@ -197,22 +202,25 @@ impl Programs<'_> {
                 if let Some(program) = self.table.get_mut(place) {
                     program.state = State::Ending(Phase::Waiting);
                 }
-                self.clean_if_alone(place);
+                if self.can_be_cleaned(place) {
+                    self.cleaning.push(&mut self.table.queue(), place.number());
+                }
                 return;
             }
         }
     }
 
-    /// Adds a program to the second list, if it has only waited for its last own program and
-    /// that one is gone.
-    fn clean_if_alone(&mut self, place: Place) {
+    /// Returns whether a program has only waited for its last own program, and that one is
+    /// gone. The caller then adds it to the second list.
+    fn can_be_cleaned(&mut self, place: Place) -> bool {
         if let Some(program) = self.table.get_mut(place)
             && program.is_in(Phase::Waiting)
             && program.children.is_empty()
         {
             program.state = State::Ending(Phase::Capabilities);
-            self.cleaning.push(&mut self.table.queue(), place.number());
+            return true;
         }
+        false
     }
 
     /// Does the next part of the cleaning for a program of the second list. The order of the
@@ -322,7 +330,11 @@ impl Programs<'_> {
         } else {
             self.table.forget(place);
             outside.memory.count_less(creator, limit);
-            self.clean_if_alone(creator);
+            if self.can_be_cleaned(creator) {
+                // At the front, where `place` was.
+                self.cleaning
+                    .push_front(&mut self.table.queue(), creator.number());
+            }
         }
     }
 }

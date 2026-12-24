@@ -82,6 +82,24 @@ impl Chain {
         }
     }
 
+    /// Adds an item before all others. It is in no list that uses the same links.
+    pub(crate) fn push_front(&mut self, items: &mut impl Linked, item: u32) {
+        let first = self.first;
+        let Some(links) = items.links(item) else {
+            debug_assert!(false, "there is no item {item}");
+            return;
+        };
+        *links = Links {
+            previous: Link::NONE,
+            next: first,
+        };
+        self.first = Link::to(item);
+        match first.get().and_then(|first| items.links(first)) {
+            Some(links) => links.previous = Link::to(item),
+            None => self.last = Link::to(item),
+        }
+    }
+
     /// Takes out an item of this list.
     pub(crate) fn remove(&mut self, items: &mut impl Linked, item: u32) {
         let Some(links) = items.links(item) else {
@@ -136,6 +154,27 @@ mod tests {
     impl Linked for Vec<Links> {
         fn links(&mut self, item: u32) -> Option<&mut Links> {
             self.get_mut(usize::try_from(item).unwrap())
+        }
+    }
+
+    #[test]
+    fn items_can_join_at_both_ends() {
+        // Each bit says at which end the next item joins.
+        for ends in 0..1_u32 << 4 {
+            let mut items = vec![Links::NONE; 4];
+            let mut chain = Chain::EMPTY;
+            let mut expected = Vec::new();
+            for item in 0..4 {
+                if ends >> item & 1 == 0 {
+                    chain.push(&mut items, item);
+                    expected.push(item);
+                } else {
+                    chain.push_front(&mut items, item);
+                    expected.insert(0, item);
+                }
+                let links_of = |item| items.get(usize::try_from(item).unwrap()).copied();
+                assert_eq!(chain.items(links_of), expected);
+            }
         }
     }
 

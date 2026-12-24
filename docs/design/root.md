@@ -43,7 +43,7 @@ There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-
 
 `stopping` comes first. So all programs of a family are stopped before the first one is cleaned up, from the top down. Nobody can be added behind the last one, because a program without a Thread creates nothing.
 
-**Cleaning goes from the bottom up.** A program that has stopped all its own programs waits until the last of them is gone, and joins `cleaning` only then. So every program has a creator as long as it is there, and its limit can be given back to that one.
+**Cleaning goes from the bottom up.** A program that has stopped all its own programs waits until the last of them is gone, and joins `cleaning` only then. It takes the place of that last one, at the front. At the back, a helper outside the family could make it wait behind many small programs at every level. So every program has a creator as long as it is there, and its limit can be given back to that one.
 
 **A program further down can have ended earlier by itself.** It is in a list already then, and its creator waits for it like for the others. So nothing has to know which programs belong to one family.
 
@@ -51,7 +51,7 @@ There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-
 
 **Who calls `step`:** the root program waits for messages, so somebody has to wake it. It has a second Thread, the **cleaner**, which only sends one request again and again. The root program does one step for each, and answers. So this Thread uses no memory but its own stack of 16 KiB, and the two never change the same thing. If there is nothing to do, it keeps the request until there is. The Endpoint serves messages in the order in which they came, so every other request that is waiting gets its turn between two steps.
 
-**The priority of the cleaner** is that of the creator who waits for the memory, and the highest one if there are several. With 63, no program could run until everything was clean. With 0, a busy program could keep the cleaner from ever running. For clients that wait for a service, it is that of the server. `work_priority` returns it, and the root program sets it after each message. The badge of the cleaner is the highest number that a program can have, which no program ever gets.
+**The priority of the cleaner** is that of the creator who waits for the memory, and the highest one if there are several. With 63, no program could run until everything was clean. With 0, a busy program could keep the cleaner from ever running. For clients that wait for a service, it is that of the server. Watchers and clients of a program that ends do not count. `work_priority` returns it, and the root program sets it after each message. **This has a price:** the lists are not sorted by priority. So if a creator with a high priority waits, all the work that is left is done at that priority, also what others have caused. The badge of the cleaner is the highest number that a program can have, which no program ever gets.
 
 If `init` ends, the root program does not clean up. It says how `init` has ended, and stops.
 
