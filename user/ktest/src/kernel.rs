@@ -444,7 +444,7 @@ fn returning_call(number: u64, arguments: [u64; 4]) -> Result<(u64, u64), Error>
 /// Prints one byte.
 ///
 /// # Errors
-/// `InvalidCall` in a release build of the kernel.
+/// `InvalidCall` in a kernel without the feature `testing`.
 pub fn debug_write(byte: u8) -> Result<(), Error> {
     call(number::DEBUG_WRITE, [u64::from(byte), 0, 0, 0, 0])
 }

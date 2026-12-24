@@ -34,7 +34,7 @@ const TRIES: usize = 3;
 /// Runs all tests of this module.
 pub fn run(info: &BootInfo) {
     refused();
-    pit_ticks();
+    pit_ticks(info.clock_rate);
     clients_and_device();
     device_without_driver();
     sleeping_is_no_free_time();
@@ -101,7 +101,7 @@ fn cycles() -> u64 {
 
 /// The example of the specification. While this Thread waits, nobody can run, so the
 /// processor sleeps.
-fn pit_ticks() {
+fn pit_ticks(second: u64) {
     let mut kit = Kit::new();
     let [ports, interrupts, notification] = [(); 3].map(|()| kit.slot());
     assert_eq!(kernel::narrow(PORTS, ports, 0x40, 4), Ok(()));
@@ -130,6 +130,12 @@ fn pit_ticks() {
     let fast = least(|| ticks(400));
     say!("ktest: 20 ticks took {slow} cycles, and {fast} at four times the speed");
     assert!(slow > 2 * fast, "the interrupts do not follow the device");
+    // 20 ticks at 100 per second take a fifth of a second.
+    let measured = 5 * slow;
+    assert!(
+        measured * 10 > second * 8 && measured * 10 < second * 15,
+        "the clock does not count {second} times per second"
+    );
 
     stop_pit();
     for slot in [ports, interrupts] {

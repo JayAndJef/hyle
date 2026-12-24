@@ -124,7 +124,7 @@ If `schedule` finds no Thread, the kernel calls `sweep`, one budget at a time, u
 
 ## Faults
 
-The kernel calls `fault(words)` instead of `stop_current`. It returns `false` if nobody is told. The kernel then prints a line on the serial port, in every build: the only Thread for which this should happen is that of the first program. `kcore` looks at slot 3 of the current Thread. If it holds an Endpoint with the Write right, the Thread becomes a sender there, in state 5, or its message is delivered at once. Otherwise it is Stopped.
+The kernel calls `fault(words)` instead of `stop_current`. It returns `false` if nobody is told. The kernel then prints a line on the serial port, in every build. Otherwise a crash of the first program would leave no trace. Any program that can make Threads can cause such lines too, and they can mix with the output of a serial driver. The first program prevents that if it keeps all Threads for itself and fills slot 3 of each. `kcore` looks at slot 3 of the current Thread. If it holds an Endpoint with the Write right, the Thread becomes a sender there, in state 5, or its message is delivered at once. Otherwise it is Stopped.
 
 If the handler answers 0 without changing anything, the same fault comes back at once. The two take turns like other Threads that wake each other.
 
