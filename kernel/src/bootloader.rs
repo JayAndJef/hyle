@@ -5,8 +5,9 @@
 //! in Limine's own page tables, so they must be used before the kernel switches
 //! to its own. The lifetime of [`Answers`] makes the compiler check that.
 
-use kcore::addr::PhysAddr;
+use kcore::addr::{PhysAddr, SizeBits};
 use limine::BaseRevision;
+use limine::file::File;
 use limine::memory_map::{Entry, EntryType};
 use limine::request::{
     ExecutableAddressRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker,
@@ -52,6 +53,10 @@ static FILES: ModuleRequest = ModuleRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static FIRMWARE: RsdpRequest = RsdpRequest::new();
+
+/// The largest archive, 512 MiB. The layout in `docs/design/boot.md` has no room for
+/// more.
+const MOST_ARCHIVE: u64 = 512 * 1024 * 1024;
 
 /// What a block of physical addresses is used for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,6 +106,15 @@ impl Limine {
     }
 }
 
+/// The archive with other programs, where Limine has put it.
+#[derive(Clone, Copy)]
+pub struct Archive {
+    /// The physical address of its first byte, a multiple of 4,096.
+    pub start: PhysAddr,
+    /// Its size in bytes, at least 1 and at most 512 MiB.
+    pub size: u64,
+}
+
 /// What Limine answered. It can be used for as long as the [`Limine`] that it was read
 /// from exists.
 pub struct Answers<'a> {
@@ -111,6 +125,8 @@ pub struct Answers<'a> {
     pub kernel_start: u64,
     /// The file of the first program.
     pub program: &'a [u8],
+    /// The archive, if there is one.
+    pub archive: Option<Archive>,
     /// The physical address of the firmware's root table.
     pub firmware: Option<PhysAddr>,
     /// The list of RAM.
@@ -125,8 +141,13 @@ impl<'a> Answers<'a> {
 
     /// Returns the blocks of addresses that never belong to a device, as address and
     /// length. They can overlap, and need not consist of whole pages.
+    ///
+    /// Limine lists the RAM of the archive as `Taken`, but does not promise that the
+    /// list is exact there. So the archive is named once more.
     pub fn kept(&self) -> impl Iterator<Item = (u64, u64)> {
+        let archive = self.archive.map(|file| (file.start.raw(), file.size));
         self.blocks(|kind| matches!(kind, Use::Free | Use::Taken))
+            .chain(archive)
     }
 
     /// Returns the blocks with a certain use.
@@ -157,7 +178,8 @@ impl<'a> Answers<'a> {
 /// Collects the answers. The error says which one is missing.
 ///
 /// # Errors
-/// If the bootloader is too old or did not give one of the answers.
+/// If the bootloader is too old or did not give one of the answers, or if the archive
+/// cannot be used where it is.
 pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
     if !REVISION.is_supported() {
         return Err("the bootloader is too old for this kernel");
@@ -166,8 +188,9 @@ pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
     let ram = RAM.get_response();
     let kernel = KERNEL.get_response();
     let files = FILES.get_response();
+    let mut files = files.map_or(&[][..], |files| files.modules()).iter();
     let program = files
-        .and_then(|files| files.modules().first())
+        .next()
         .ok_or("the bootloader did not load a first program")?;
     let size = usize::try_from(program.size()).map_err(|_| "the first program is too large")?;
     // SAFETY: Limine loaded the file to this address with this size, and nothing
@@ -182,13 +205,50 @@ pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
         .get_response()
         .and_then(|root| (root.address() as u64).checked_sub(ram_offset))
         .map(PhysAddr::new);
+    let ram = ram.ok_or("the bootloader did not list the RAM")?.entries();
+    let archive = files.next().map(|file| archive(file, ram_offset, ram));
     Ok(Answers {
         ram_offset,
         firmware,
+        archive: archive.transpose()?.flatten(),
         kernel_start: kernel
             .ok_or("the bootloader did not say where the kernel is")?
             .physical_base(),
         program,
-        ram: ram.ok_or("the bootloader did not list the RAM")?.entries(),
+        ram,
     })
+}
+
+/// Checks that the kernel can map this file as the archive where it is. Returns `None`
+/// for a file without bytes.
+///
+/// # Errors
+/// If it is too large, or does not lie in whole Pages of its own.
+fn archive(file: &File, ram_offset: u64, ram: &[&Entry]) -> Result<Option<Archive>, &'static str> {
+    let size = file.size();
+    if size == 0 {
+        return Ok(None);
+    }
+    if size > MOST_ARCHIVE {
+        return Err("the archive has more than 512 MiB");
+    }
+    // Limine gives the address in its mapping.
+    let start = (file.addr() as u64)
+        .checked_sub(ram_offset)
+        .map(PhysAddr::new)
+        .filter(|start| start.is_aligned(SizeBits::PAGE))
+        .ok_or("the archive does not start at a multiple of 4,096")?;
+    // The first program can read the whole last Page.
+    let end = start
+        .checked_add(size)
+        .and_then(|end| end.align_up(SizeBits::PAGE))
+        .ok_or("the archive has an impossible address")?;
+    let is_free = ram.iter().any(|entry| {
+        let entry_end = entry.base.saturating_add(entry.length);
+        Use::of(entry) == Use::Free && entry.base < end.raw() && start.raw() < entry_end
+    });
+    if is_free {
+        return Err("the bootloader calls the RAM of the archive free");
+    }
+    Ok(Some(Archive { start, size }))
 }

@@ -21,7 +21,7 @@ use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
-use crate::bootloader::{self, Answers, Limine};
+use crate::bootloader::{self, Answers, Archive, Limine};
 use crate::firmware::{self, Firmware, Problem};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
@@ -47,6 +47,9 @@ const INFO: u64 = 0x7fff_8000_0000;
 const INFO_SIZE: SizeBits = SizeBits::new(13).unwrap();
 
 const _: () = assert!(INFO_SIZE.bytes() == BootInfo::SPACE as u64);
+
+/// Where the first program finds the archive.
+const ARCHIVE: u64 = 0x7fff_c000_0000;
 
 // These lie in the kernel's own file, and `linker.ld` defines them. Only their
 // addresses mean anything.
@@ -135,6 +138,8 @@ struct Taken {
     format: TableFormat,
     /// The two pages with the boot information.
     info: PhysAddr,
+    /// The archive, if there is one.
+    archive: Option<Archive>,
     /// The kernel's table with the Notifications for interrupts.
     connections: PhysAddr,
     /// What is known about the computer.
@@ -330,7 +335,7 @@ fn map_kernel(
     Ok(space)
 }
 
-/// Takes RAM for the first program and copies it there.
+/// Takes RAM for the first program and copies it there. Maps the archive where it is.
 ///
 /// # Errors
 /// If the program's file is not valid, or there is not enough RAM for it.
@@ -362,6 +367,9 @@ fn load_program(
     // One piece, because the kernel writes both pages at once.
     let info = boot_ram.take(ram, INFO_SIZE)?;
     map_for_reading(space, ram, INFO, info, INFO_SIZE.bytes())?;
+    if let Some(archive) = answers.archive {
+        map_for_reading(space, ram, ARCHIVE, archive.start, archive.size)?;
+    }
 
     Ok(Taken {
         root: ram.take(SizeBits::PAGE)?,
@@ -371,6 +379,7 @@ fn load_program(
         kernel_table: kernel.top(),
         format: kernel.format().map_err(Failure::Cpu)?,
         info,
+        archive: answers.archive,
         connections: ram.take(SizeBits::CONNECTIONS)?,
         hardware,
         entry: ProgramAddr::new(program.entry())?,
@@ -489,14 +498,15 @@ fn build_core(
     let [interrupts, ports] = [BootInfo::INTERRUPTS, BootInfo::PORTS];
     core.boot_ranges(slot(&core, interrupts)?, slot(&core, ports)?);
 
+    let archive = taken.archive.map_or((0, 0), |file| (ARCHIVE, file.size));
     let mut info = BootInfo {
         magic: BootInfo::MAGIC,
         slots: size.bytes() / SlotAddr::SIZE - 1,
         untyped_count: 0,
         device_count: 0,
         firmware: taken.hardware.firmware.root.raw(),
-        archive: 0,
-        archive_size: 0,
+        archive: archive.0,
+        archive_size: archive.1,
         clock_rate,
         clock_is_steady: u64::from(cpu::is_counter_steady()),
         screen: Screen::default(),
