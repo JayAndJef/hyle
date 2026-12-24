@@ -104,11 +104,14 @@ pub mod rights {
 /// The label of a message that the kernel sends about a fault.
 pub const FAULT: u64 = 0xfa17;
 
-/// The bits of the register that says what has arrived with a message. The others
-/// are 0 and may get a meaning later.
+/// The bits of the register that says what has arrived. The others are 0 and may get
+/// a meaning later.
 pub mod arrived {
     /// A capability is in the slot that the receiver has named.
     pub const CAPABILITY: u64 = 1;
+    /// This is a signal, and not a message. The bits of the Notification are where
+    /// the badge would be.
+    pub const SIGNAL: u64 = 2;
 }
 
 /// A slot as a program names it: `table:index`.
@@ -286,11 +289,14 @@ pub enum Error {
     OutOfRange,
     /// The computer has no such interrupt, or it cannot be used in this way.
     InvalidInterrupt,
+    /// Another Thread waits for signals of this Notification, in a way that excludes
+    /// this call.
+    NotificationInUse,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -319,6 +325,7 @@ impl Error {
         Self::NoReply,
         Self::OutOfRange,
         Self::InvalidInterrupt,
+        Self::NotificationInUse,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -349,7 +356,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(29), None);
+        assert_eq!(Error::from_number(30), None);
     }
 
     #[test]
