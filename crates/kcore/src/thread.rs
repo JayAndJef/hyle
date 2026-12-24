@@ -538,9 +538,14 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
     use crate::cap::ObjectType;
     use crate::machine::PROGRAM_END;
+    use crate::mem::testing::with_window;
     use crate::testing::{MACHINE, Program, START, with_program};
 
     /// The first program's Thread, which has priority 40.
@@ -865,77 +870,92 @@ mod tests {
             program.core.fault([0; 4]);
         });
     }
-}
 
-#[cfg(kani)]
-mod proofs {
-    //! Threads take 2,048 bytes, so each proof has a window onto only the part of
-    //! three Threads that holds their fields.
-    //!
-    //! **Not proved:** anything about queues with more than three Threads. The
-    //! tests cover some.
-
-    use super::*;
-    use crate::mem::proving::{Ram, window_of_three};
-
-    /// Where the three Threads are.
-    const THREADS: [PhysAddr; 3] = [
+    /// Three Threads that are only RAM. No capability names them.
+    const THREE: [PhysAddr; 3] = [
         PhysAddr::new(0x1000),
         PhysAddr::new(0x1800),
         PhysAddr::new(0x2000),
     ];
 
-    /// Returns a window onto the bytes 256 to 511 of each Thread.
-    fn window(rams: &mut [Ram; 3]) -> Window {
-        window_of_three(rams, THREADS.map(|thread| thread.plus(STATE)))
-    }
-
-    /// Returns any priority.
-    fn any_priority() -> Priority {
-        let priority = Priority::new(kani::any());
-        // TRUST: `Priority::new` makes every priority there is.
-        kani::assume(priority.is_ok());
-        priority.unwrap_or(Priority::HIGHEST)
-    }
-
-    /// Reports whether the queue holds exactly `expected`, in this order, with
-    /// links that agree, and is marked as it should be.
-    fn holds(mem: &Window, queues: &Queues, priority: Priority, expected: &[PhysAddr]) -> bool {
-        let queue = queues.queue(priority);
-        let mut holds = queue.first == expected.first().copied()
-            && queue.last == expected.last().copied()
-            && queues.is_marked(priority) == !expected.is_empty();
+    /// Checks that a queue holds exactly `expected`, in this order, with links that
+    /// agree, and is marked as it should be.
+    fn check_queue(mem: &Window, queues: &Queues, priority: Priority, expected: &[PhysAddr]) {
+        let ends = Queue {
+            first: expected.first().copied(),
+            last: expected.last().copied(),
+        };
+        assert_eq!(queues.queue(priority), ends);
+        assert_eq!(queues.is_marked(priority), !expected.is_empty());
         let mut previous = None;
         for (position, thread) in expected.iter().enumerate() {
-            holds &= load_link(mem, *thread, PREVIOUS) == previous;
-            holds &= load_link(mem, *thread, NEXT) == expected.get(position + 1).copied();
+            let next = expected.get(position + 1).copied();
+            assert_eq!(load_link(mem, *thread, PREVIOUS), previous);
+            assert_eq!(load_link(mem, *thread, NEXT), next);
             previous = Some(*thread);
         }
-        holds
+    }
+
+    /// Adds three Threads, each at either end, and takes any one out again. These are
+    /// all ways to do that with a queue of up to three.
+    ///
+    /// All of this has one priority: the next test shows that the queues do not
+    /// disturb each other.
+    #[test]
+    fn a_queue_keeps_its_order() {
+        let priority = Priority::HIGHEST;
+        for (ends, taken) in (0..8).flat_map(|ends| [(ends, 0), (ends, 1), (ends, 2)]) {
+            with_window(0x1000, 2, |mut mem| {
+                let mut queues = Queues::EMPTY;
+                let mut order = Vec::new();
+                for (number, thread) in THREE.into_iter().enumerate() {
+                    if ends >> number & 1 == 0 {
+                        queues.push_back(&mut mem, priority, thread);
+                        order.push(thread);
+                    } else {
+                        queues.push_front(&mut mem, priority, thread);
+                        order.insert(0, thread);
+                    }
+                    check_queue(&mem, &queues, priority, &order);
+                }
+                let gone = order.remove(taken);
+                queues.remove(&mut mem, priority, gone);
+                check_queue(&mem, &queues, priority, &order);
+                assert_eq!(load_link(&mem, gone, NEXT), None);
+                assert_eq!(load_link(&mem, gone, PREVIOUS), None);
+            });
+        }
     }
 
     /// The marks and the ends agree for every queue after any change, and only the
-    /// queue that was changed differs.
-    #[kani::proof]
+    /// queue that was changed differs. Tries every pair of priorities.
+    #[test]
     fn a_mark_says_whether_its_queue_is_empty() {
-        let mut queues = Queues::EMPTY;
-        let (one, other) = (any_priority(), any_priority());
         let some = Queue {
-            first: Some(THREADS[0]),
-            last: Some(THREADS[1]),
+            first: Some(THREE[0]),
+            last: Some(THREE[1]),
         };
-        queues.set_queue(one, some);
-        assert!(queues.is_marked(one));
-        assert!(queues.highest() == Some(one));
-        assert!(other == one || !queues.is_marked(other));
-        queues.set_queue(other, some);
-        assert!(queues.is_marked(one) && queues.is_marked(other));
-        assert!(queues.highest() == Some(one.max(other)));
-        queues.set_queue(one, Queue::EMPTY);
-        assert!(!queues.is_marked(one));
-        assert!(queues.is_marked(other) == (one != other));
-        assert!(queues.queue(other).first.is_some() == (one != other));
+        for (one, other) in (0..64).flat_map(|one| (0..64).map(move |other| (one, other))) {
+            let [one, other] = [one, other].map(|raw| Priority::new(raw).unwrap());
+            let mut queues = Queues::EMPTY;
+            queues.set_queue(one, some);
+            assert!(queues.is_marked(one));
+            assert_eq!(queues.highest(), Some(one));
+            assert!(other == one || !queues.is_marked(other));
+            queues.set_queue(other, some);
+            assert!(queues.is_marked(one) && queues.is_marked(other));
+            assert_eq!(queues.highest(), Some(one.max(other)));
+            queues.set_queue(one, Queue::EMPTY);
+            assert!(!queues.is_marked(one));
+            assert_eq!(queues.is_marked(other), one != other);
+            assert_eq!(queues.queue(other).first.is_some(), one != other);
+        }
     }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
 
     /// The highest mark is found whatever other marks there are.
     #[kani::proof]
@@ -944,7 +964,10 @@ mod proofs {
             ready: kani::any(),
             ..Queues::EMPTY
         };
-        let any = any_priority();
+        let any = Priority::new(kani::any());
+        // TRUST: `Priority::new` makes every priority there is.
+        kani::assume(any.is_ok());
+        let any = any.unwrap_or(Priority::HIGHEST);
         match queues.highest() {
             Some(highest) => {
                 assert!(queues.is_marked(highest));
@@ -952,39 +975,5 @@ mod proofs {
             }
             None => assert!(!queues.is_marked(any)),
         }
-    }
-
-    /// Adding a Thread at either end of a queue of up to two, and taking any one
-    /// out again, keeps the others in order.
-    ///
-    /// All of this has one priority: the proof above shows that the queues do not
-    /// disturb each other.
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn a_queue_keeps_its_order() {
-        let mut rams = [const { Ram([0; 32]) }; 3];
-        let mut mem = window(&mut rams);
-        let mut queues = Queues::EMPTY;
-        let priority = Priority::HIGHEST;
-        let [a, b, c] = THREADS;
-        queues.push_back(&mut mem, priority, a);
-        assert!(holds(&mem, &queues, priority, &[a]));
-        queues.push_front(&mut mem, priority, b);
-        assert!(holds(&mem, &queues, priority, &[b, a]));
-        let (order, rest) = if kani::any() {
-            queues.push_back(&mut mem, priority, c);
-            ([b, a, c], [[a, c], [b, c], [b, a]])
-        } else {
-            queues.push_front(&mut mem, priority, c);
-            ([c, b, a], [[b, a], [c, a], [c, b]])
-        };
-        assert!(holds(&mem, &queues, priority, &order));
-        let taken: usize = kani::any();
-        // TRUST: there are three Threads.
-        kani::assume(taken < 3);
-        queues.remove(&mut mem, priority, order[taken]);
-        assert!(holds(&mem, &queues, priority, &rest[taken]));
-        assert!(load_link(&mem, order[taken], NEXT).is_none());
-        assert!(load_link(&mem, order[taken], PREVIOUS).is_none());
     }
 }
