@@ -73,15 +73,6 @@ impl Cpu {
         }
     }
 
-    /// Returns how much RAM the computer gets. A real processor clears 128 MiB in about
-    /// two turns, which is too fast for the test that wants to interrupt a long call.
-    const fn ram(self) -> &'static str {
-        match self {
-            Self::Host => "2G",
-            Self::Max | Self::NoAvx | Self::NoXsave => "512M",
-        }
-    }
-
     /// Returns the end of the line in which the kernel says what programs can use.
     /// Without it, a boot could pass although it has tested other registers. The
     /// processor of this computer can be any, so [`boot_all`] uses it only if it has
@@ -125,6 +116,19 @@ impl Image {
         }
     }
 
+    /// Returns how much RAM the computer gets.
+    const fn ram(self, cpu: Cpu) -> &'static str {
+        match (self, cpu) {
+            // A real processor clears 128 MiB in about two turns, which is too fast for the
+            // test that wants to interrupt a long call.
+            (Self::Ktest(_), Cpu::Host) => "2G",
+            (Self::Ktest(_), _) => "512M",
+            // `init` uses all RAM several times. It is a little more than the root program
+            // needs, so that this does not take too long.
+            (Self::System, _) => "160M",
+        }
+    }
+
     /// Returns what must happen when it is booted, if all is well. `registers` is the end
     /// of the kernel's line about the vector registers, if it matters.
     fn passes(self, registers: Option<&'static str>) -> Expected {
@@ -154,8 +158,8 @@ const AVX_512: &str = "AVX and AVX-512";
 /// How long a boot of `ktest` may take before it counts as a hang.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
-/// How long the whole system may take. `init` uses all RAM twice, and nobody has measured
-/// yet how long that takes.
+/// How long the whole system may take. In a debug build, each Page that a program uses for
+/// the first time takes about a thousandth of a second, and `init` uses all of them twice.
 const SYSTEM_TIME_LIMIT: Duration = Duration::from_secs(300);
 
 /// QEMU's exit code when the kernel reports success.
@@ -182,6 +186,8 @@ struct Computer {
     machine: &'static str,
     /// The processor.
     cpu: Cpu,
+    /// How much RAM it has, as QEMU wants it.
+    ram: &'static str,
 }
 
 /// What a line of the root program starts with that says how `init` has ended.
@@ -307,18 +313,18 @@ pub fn boot_all() -> Result<String> {
         let computer = Computer {
             firmware,
             machine: PC_WITH_HOLE,
-            cpu: Cpu::Max,
+            ..pc(ktest, Cpu::Max)
         };
         boot_once(&iso, computer, &ktest.passes(Cpu::Max.report()))
             .map_err(|reason| format!("RAM with a hole, {name}: {reason}"))?;
     }
     for (cpu, name) in [(Cpu::NoAvx, "AVX"), (Cpu::NoXsave, "XSAVE")] {
-        boot_once(&iso, pc(cpu), &ktest.passes(cpu.report()))
+        boot_once(&iso, pc(ktest, cpu), &ktest.passes(cpu.report()))
             .map_err(|reason| format!("without {name}: {reason}"))?;
     }
     let avx_512 = match missing_for_avx_512() {
         None => {
-            boot_once(&iso, pc(Cpu::Host), &ktest.passes(Some(AVX_512)))
+            boot_once(&iso, pc(ktest, Cpu::Host), &ktest.passes(Some(AVX_512)))
                 .map_err(|reason| format!("with AVX-512: {reason}"))?;
             "with AVX-512 on this computer's processor".to_owned()
         }
@@ -333,7 +339,8 @@ pub fn boot_all() -> Result<String> {
             registers,
         };
         let iso = build_iso(Image::Ktest(program), Build::Debug)?;
-        boot_once(&iso, pc(cpu), &expected).map_err(|reason| format!("{program}: {reason}"))
+        boot_once(&iso, pc(Image::Ktest(program), cpu), &expected)
+            .map_err(|reason| format!("{program}: {reason}"))
     };
     let ended = "ERROR no Thread is left to run";
     let report = Cpu::Max.report();
@@ -361,18 +368,23 @@ fn boot_system(build: Build) -> Result {
     if missing_for_avx_512().is_none() {
         let _lock = lock()?;
         let iso = build_iso(Image::System, build)?;
-        boot_once(&iso, pc(Cpu::Host), &Image::System.passes(Some(AVX_512)))
-            .map_err(|reason| format!("with AVX-512: {reason}"))?;
+        boot_once(
+            &iso,
+            pc(Image::System, Cpu::Host),
+            &Image::System.passes(Some(AVX_512)),
+        )
+        .map_err(|reason| format!("with AVX-512: {reason}"))?;
     }
     Ok(())
 }
 
-/// Returns an ordinary PC with this processor.
-const fn pc(cpu: Cpu) -> Computer {
+/// Returns an ordinary PC with this processor, for this image.
+const fn pc(image: Image, cpu: Cpu) -> Computer {
     Computer {
         firmware: Firmware::Bios,
         machine: PC,
         cpu,
+        ram: image.ram(cpu),
     }
 }
 
@@ -421,7 +433,7 @@ pub fn boot(
     let iso = build_iso(image, build)?;
     let computer = Computer {
         firmware,
-        ..pc(cpu)
+        ..pc(image, cpu)
     };
     let start = Instant::now();
     for run in 1..=times {
@@ -441,7 +453,7 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let mut qemu = memory_limited("qemu-system-x86_64");
     qemu.args(["-M", computer.machine])
         .args(computer.cpu.arguments())
-        .args(["-m", computer.cpu.ram()])
+        .args(["-m", computer.ram])
         .args(["-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         // A device made for testing drivers.
