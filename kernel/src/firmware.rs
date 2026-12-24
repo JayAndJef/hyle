@@ -50,7 +50,7 @@ impl From<BootError> for Problem {
 ///
 /// # Errors
 /// If a table that the kernel needs is missing or damaged.
-pub fn read(answers: &Answers) -> Result<Firmware, Problem> {
+pub fn read(answers: &Answers<'_>) -> Result<Firmware, Problem> {
     let missing = Problem::Missing;
     let root = answers
         .firmware
@@ -87,7 +87,7 @@ pub fn read(answers: &Answers) -> Result<Firmware, Problem> {
 ///
 /// # Errors
 /// If it does not lie in the firmware's RAM, or its length makes no sense.
-fn table(answers: &Answers, address: PhysAddr) -> Result<&'static [u8], Problem> {
+fn table<'a>(answers: &Answers<'a>, address: PhysAddr) -> Result<&'a [u8], Problem> {
     let outside = Problem::Missing("a table of the firmware is not in its RAM");
     let Some(header) = answers.firmware_bytes(address, HEADER) else {
         return Err(outside);

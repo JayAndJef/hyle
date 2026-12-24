@@ -3,7 +3,7 @@
 //! Limine finds the requests below in the file of the kernel and fills in the
 //! answers before the kernel starts. The answers lie in RAM that is only mapped
 //! in Limine's own page tables, so they must be used before the kernel switches
-//! to its own.
+//! to its own. The lifetime of [`Answers`] makes the compiler check that.
 
 use kcore::addr::PhysAddr;
 use limine::BaseRevision;
@@ -83,22 +83,41 @@ impl Use {
     }
 }
 
-/// What Limine answered.
-pub struct Answers {
+/// Stands for the page tables of Limine. What Limine has left can be read only while
+/// this value exists.
+pub struct Limine {
+    /// Keeps other modules from making one without [`Limine::new`].
+    _private: (),
+}
+
+impl Limine {
+    /// Says that Limine's page tables are in use.
+    ///
+    /// # Safety
+    /// They must stay in use until the value is gone, and nothing may write to the RAM
+    /// that Limine does not call free.
+    pub const unsafe fn new() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// What Limine answered. It can be used for as long as the [`Limine`] that it was read
+/// from exists.
+pub struct Answers<'a> {
     /// The difference between an address in Limine's mapping of RAM and the
     /// physical address.
     pub ram_offset: u64,
     /// The physical address of the kernel's first byte.
     pub kernel_start: u64,
     /// The file of the first program.
-    pub program: &'static [u8],
+    pub program: &'a [u8],
     /// The physical address of the firmware's root table.
     pub firmware: Option<PhysAddr>,
     /// The list of RAM.
-    ram: &'static [&'static Entry],
+    ram: &'a [&'a Entry],
 }
 
-impl Answers {
+impl<'a> Answers<'a> {
     /// Returns the blocks of RAM that nothing uses, as address and length.
     pub fn free_ram(&self) -> impl Iterator<Item = (u64, u64)> {
         self.blocks(|kind| kind == Use::Free)
@@ -120,14 +139,15 @@ impl Answers {
 
     /// Returns `len` bytes of the firmware's RAM, or `None` if they do not lie in
     /// one block of it.
-    pub fn firmware_bytes(&self, start: PhysAddr, len: usize) -> Option<&'static [u8]> {
+    pub fn firmware_bytes(&self, start: PhysAddr, len: usize) -> Option<&'a [u8]> {
         let first = start.raw();
         let end = first.checked_add(len as u64)?;
         let is_inside = self
             .blocks(|kind| kind == Use::Firmware)
             .any(|(base, length)| base <= first && end <= base.saturating_add(length));
         // SAFETY: Limine maps these blocks here for as long as its page tables are in
-        // use, and nothing of `Answers` may be used after that. Nobody writes to them.
+        // use. That is at least as long as `'a`, because `read` borrows a `Limine` for
+        // it. Nobody writes to them.
         is_inside.then(|| unsafe {
             core::slice::from_raw_parts((self.ram_offset + first) as *const u8, len)
         })
@@ -138,7 +158,7 @@ impl Answers {
 ///
 /// # Errors
 /// If the bootloader is too old or did not give one of the answers.
-pub fn read() -> Result<Answers, &'static str> {
+pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
     if !REVISION.is_supported() {
         return Err("the bootloader is too old for this kernel");
     }
@@ -151,7 +171,8 @@ pub fn read() -> Result<Answers, &'static str> {
         .ok_or("the bootloader did not load a first program")?;
     let size = usize::try_from(program.size()).map_err(|_| "the first program is too large")?;
     // SAFETY: Limine loaded the file to this address with this size, and nothing
-    // writes to it.
+    // writes to it. Its page tables map it for as long as the borrow of `_limine`
+    // lasts, and the result has the same lifetime.
     let program = unsafe { core::slice::from_raw_parts(program.addr(), size) };
     let ram_offset = mapping
         .ok_or("the bootloader did not map the RAM")?

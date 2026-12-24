@@ -21,7 +21,7 @@ use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
-use crate::bootloader::{self, Answers};
+use crate::bootloader::{self, Answers, Limine};
 use crate::firmware::{self, Firmware, Problem};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
@@ -181,9 +181,14 @@ pub fn prepare() -> Result<Booted, Failure> {
         }
     }; FreeRam::MAX_BLOCKS];
     let (taken, count) = {
-        // The answers lie in RAM that the kernel's page tables do not map, so
-        // they must not leave this block.
-        let answers = bootloader::read().map_err(Failure::Bootloader)?;
+        // The answers lie in RAM that the kernel's page tables do not map. They
+        // borrow `limine`, so the compiler keeps them in this block.
+        //
+        // SAFETY: Limine's page tables are in use since the start, and the switch
+        // comes after this block, where `limine` is gone. Until then, boot writes only
+        // to its own variables and to free RAM.
+        let limine = unsafe { Limine::new() };
+        let answers = bootloader::read(&limine).map_err(Failure::Bootloader)?;
         for (start, len) in answers.free_ram() {
             ram.add(Block {
                 start: PhysAddr::new(start),
@@ -244,7 +249,7 @@ pub fn prepare() -> Result<Booted, Failure> {
 ///
 /// # Errors
 /// If they lie in too many separate places.
-fn find_devices(answers: &Answers, controllers: &Controllers) -> Result<DeviceMemory, Failure> {
+fn find_devices(answers: &Answers<'_>, controllers: &Controllers) -> Result<DeviceMemory, Failure> {
     let mut devices = DeviceMemory::new(cpu::end_of_addresses());
     for (start, len) in answers.kept() {
         devices.keep(start, len)?;
@@ -263,7 +268,7 @@ fn find_devices(answers: &Answers, controllers: &Controllers) -> Result<DeviceMe
 /// # Errors
 /// If there is no RAM left for a table, or a controller lies in RAM.
 fn map_controllers(
-    answers: &Answers,
+    answers: &Answers<'_>,
     controllers: &Controllers,
     space: AddressSpace,
     ram: &mut FreeRam,
@@ -289,7 +294,7 @@ fn map_controllers(
 /// # Errors
 /// If there is no RAM left for a table.
 fn map_kernel(
-    answers: &Answers,
+    answers: &Answers<'_>,
     boot_ram: BootRam,
     ram: &mut FreeRam,
     blocks: &[Block],
@@ -324,7 +329,7 @@ fn map_kernel(
 /// # Errors
 /// If the program's file is not valid, or there is not enough RAM for it.
 fn load_program(
-    answers: &Answers,
+    answers: &Answers<'_>,
     hardware: Hardware,
     boot_ram: BootRam,
     kernel: AddressSpace,
