@@ -35,7 +35,7 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no 
 |---|---|
 | 1 | Memory, at the root program |
 | 2 | Programs, at the root program |
-| 3 | The example in the guide |
+| 3 | [The example server](example-server.md) |
 
 ### Operations that every protocol has
 
@@ -55,6 +55,8 @@ A new version may add operations and errors. It never changes what an operation 
 | Label | 0 | The number of the error |
 | Words | The results. Those not used are 0 | All 0, apart from word 1 after `InvalidArgument` |
 | Capability | None, unless the page says so | None |
+
+**A client refuses an answer that breaks these rules,** such as one with an unused word that is not 0. It treats that as a failure, and the request may have been carried out.
 
 **A server answers every message,** also one that it does not understand. It cannot see whether a message came from `call` or from `send`. If nobody waits for the answer, because it was a `send` or because the client has ended, `reply` fails with `NoCaller`, and the server ignores that.
 
@@ -97,7 +99,7 @@ This capability has the rights Write and Extra, and never Read. With Extra, a cl
 
 **Example:** program 12 calls a server: the badge is 12. If program 12 causes a fault, the root program gets a message with the badge `0x8000_0000_0000_000c`.
 
-A server must not take a program's number from a word of a message when it wants to know who is asking.
+A server must not take a program's number from a word of a message when it wants to know who is asking. The root program gives nobody any other kind of badge. If a server sees one all the same, it answers `NotAllowed`.
 
 ## Text
 
