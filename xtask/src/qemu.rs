@@ -565,7 +565,13 @@ fn files_for_ktest() -> Result<Vec<u8>> {
 /// Returns the archive for the whole system. `built` is the folder with the programs.
 fn files_for_system(built: &Path) -> Result<Vec<u8>> {
     let mut files = Vec::new();
-    for name in ["init", "helper", "example-server", "example-client"] {
+    for name in [
+        "init",
+        "helper",
+        "log-server",
+        "example-server",
+        "example-client",
+    ] {
         let path = built.join(name);
         let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         files.push((name, file));

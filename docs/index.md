@@ -21,6 +21,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/runtime` | The library on which every program is built: its start, the system calls, [the requests to the root program, and the loop of a server](design/runtime.md) |
 | `user/root` | The root program, the first one that the kernel starts. It holds [the memory server and the process server](design/root.md) |
 | `user/example` | A small server with a client and tests, to copy. [Write your first server](guide/first-server.md) explains how |
+| `user/log` | [The log server](spec/log-server.md), which writes the text of all programs to the serial port |
 | `user/init` | The first program that the root program starts, and its helper. For now, both are a test of the whole system |
 | `user/ktest` | The program that tests the kernel in QEMU |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
@@ -41,4 +42,4 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`init`](api-init/init/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`init`](api-init/init/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
