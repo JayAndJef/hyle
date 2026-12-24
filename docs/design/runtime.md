@@ -19,7 +19,7 @@
 | `calls` | Two small traits: the system calls that `client` and `server` need | |
 | `stand_in` | Imitates the kernel and the root program for tests | On the host |
 | `buffer` | Copies in and out of shared Pages | On the host |
-| `example` | [The example server](../spec/example-server.md), to copy | On the host and in QEMU |
+| `example` | The smallest server with [the protocol of the example server](../spec/example-server.md), for `ktest`. The one to copy is in `user/example` | On the host and in QEMU |
 
 "On the host" means with `cargo test`, on the system where locOS is compiled.
 
@@ -194,7 +194,7 @@ fn a_program_finds_its_number_again() {
 | A request to the root program that fails | `root.server().refuse_after(count, error)` |
 | What the root program was asked | `root.server().requests()` |
 
-`user/runtime/tests/runtime/example.rs` has a complete example.
+`user/example/tests/server.rs` has a complete example.
 
 **The stand-in for the root program is not the root program.** It gives out memory, shares it and tells who has ended, as the pages say. But it knows no permissions, counts no PageTables, and everybody has the same limit of 3,000 Pages.
 

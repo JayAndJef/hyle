@@ -6,6 +6,7 @@ members = [
     "crates/kcore",
     "crates/protocol",
     "kernel",
+    "user/example",
     "user/ktest",
     "user/root",
     "user/runtime",
