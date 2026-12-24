@@ -417,37 +417,6 @@ pub(crate) mod testing {
     }
 }
 
-/// Makes windows for the proofs of this crate.
-#[cfg(kani)]
-pub(crate) mod proving {
-    use super::*;
-
-    /// A block of 256 bytes, aligned like a slot.
-    #[repr(C, align(64))]
-    pub(crate) struct Ram(pub [u64; 32]);
-
-    /// Returns a window onto `ram` at the physical address `start`. Drop it before
-    /// using `ram` again.
-    pub(crate) fn window(ram: &mut Ram, start: PhysAddr) -> Window {
-        // SAFETY: the block is initialised and 256 bytes long. The proofs reach
-        // it only through the window while that exists.
-        unsafe { Window::new(ram.0.as_mut_ptr().cast(), start, 256) }
-    }
-
-    /// Returns a window onto three blocks, for objects that are larger than one:
-    /// the proof chooses which parts of them exist. Drop it before using `rams`
-    /// again.
-    pub(crate) fn window_of_three(rams: &mut [Ram; 3], starts: [PhysAddr; 3]) -> Window {
-        let [first, second, third] = rams;
-        let mut mem = window(first, starts[0]);
-        for (ram, start) in [(second, starts[1]), (third, starts[2])] {
-            // SAFETY: as in `window`.
-            assert!(unsafe { mem.add(ram.0.as_mut_ptr().cast(), start, 256) });
-        }
-        mem
-    }
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
