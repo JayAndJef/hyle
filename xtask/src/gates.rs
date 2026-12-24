@@ -192,6 +192,7 @@ fn clippy() -> Result<String> {
     cargo("clippy", &[&args[..], &["--", "-D", "warnings"]].concat())
 }
 
+/// Checks the kernel as it is for real use, and as it is for tests.
 fn clippy_kernel() -> Result<String> {
     let args = [
         "clippy",
@@ -202,10 +203,10 @@ fn clippy_kernel() -> Result<String> {
         "--target",
         "x86_64-unknown-none",
     ];
-    cargo(
-        "clippy-kernel",
-        &[&args[..], &["--", "-D", "warnings"]].concat(),
-    )
+    let strict = ["--", "-D", "warnings"];
+    cargo("clippy-kernel", &[&args[..], &strict].concat())?;
+    let testing = ["--features", "kernel/testing"];
+    cargo("clippy-kernel", &[&args[..], &testing, &strict].concat())
 }
 
 fn test() -> Result<String> {
