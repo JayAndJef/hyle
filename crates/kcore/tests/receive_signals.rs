@@ -1281,6 +1281,7 @@ fn recv_reports_errors_in_order() {
 /// `recv`. [...] But if another Thread waits to receive with this Reply, the error is
 /// `ReplyInUse`, in the place of `NoCaller`: after the checks of `capability`, and before
 /// check 4. If any check fails, nothing has been sent." Tries every combination.
+/// Miri would need more than half an hour for that, so there it tries every 29th.
 #[test]
 fn reply_recv_reports_errors_in_order_and_sends_nothing() {
     let (mut os, client) = crowded();
@@ -1308,10 +1309,16 @@ fn reply_recv_reports_errors_in_order_and_sends_nothing() {
         refused(POOL, Error::CannotCopy),
         fine(SPACE),
     ]);
+    let step = if cfg!(miri) { 29 } else { 1 };
+    let mut number = 0;
     for endpoint in some(endpoints()) {
         for reply in &replies {
             for capability in &capabilities {
                 for notification in notifications() {
+                    number += 1;
+                    if number % step != 0 {
+                        continue;
+                    }
                     let error = (endpoint.lost)
                         .or(reply.lost)
                         .or(capability.lost)
