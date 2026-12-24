@@ -60,16 +60,12 @@ impl MappedBlock {
 /// access to one of these needs to look at no other block.
 #[derive(Debug)]
 pub struct Window {
-    /// The largest block. So a window always has at least one.
-    ///
-    /// One array for all blocks would be simpler, but some proofs that use a
-    /// window then take twice as long.
-    first: MappedBlock,
-    /// The other blocks, largest first, followed by places that are not in use. Of
+    /// The blocks, largest first, followed by places that are not in use. Of
     /// equally large blocks, the one that was added first comes first.
-    others: [MappedBlock; Self::MAX_BLOCKS - 1],
-    /// How many of `others` are in use.
-    other_count: usize,
+    blocks: [MappedBlock; Self::MAX_BLOCKS],
+    /// How many places are in use. It is at least 1, because [`Window::new`]
+    /// describes a block and nothing removes one.
+    count: usize,
 }
 
 impl Window {
@@ -111,11 +107,9 @@ impl Window {
     /// to a slot stops the kernel, but nothing undefined happens.
     #[must_use]
     pub const unsafe fn new(base: *mut u8, start: PhysAddr, len: u64) -> Self {
-        Self {
-            first: MappedBlock { base, start, len },
-            others: [MappedBlock::NONE; Self::MAX_BLOCKS - 1],
-            other_count: 0,
-        }
+        let mut blocks = [MappedBlock::NONE; Self::MAX_BLOCKS];
+        blocks[0] = MappedBlock { base, start, len };
+        Self { blocks, count: 1 }
     }
 
     /// Adds another block. Returns `false` and changes nothing if there are
@@ -135,43 +129,29 @@ impl Window {
         if !self.is_apart_from(start, len) {
             return false;
         }
-        if self.other_count >= Self::MAX_BLOCKS - 1 {
+        let Some(end) = self.blocks.get_mut(self.count) else {
             return false;
+        };
+        *end = MappedBlock { base, start, len };
+        // The new block moves forward past every smaller one.
+        let mut place = self.count;
+        while let Some(before) = place.checked_sub(1)
+            && let Some(other) = self.block(before)
+            && other.len < len
+        {
+            self.blocks.swap(before, place);
+            place = before;
         }
-        // The new block takes the place of the first smaller one. That one and all
-        // after it move one place on. Nothing can fail from here on.
-        let mut moving = MappedBlock { base, start, len };
-        let mut has_place = false;
-        let mut index = 0;
-        while let Some(block) = self.block_mut(index) {
-            if has_place || block.len < moving.len {
-                core::mem::swap(block, &mut moving);
-                has_place = true;
-            }
-            index = index.saturating_add(1);
-        }
-        if let Some(end) = self.others.get_mut(self.other_count) {
-            *end = moving;
-        }
-        self.other_count = self.other_count.saturating_add(1);
+        self.count = self.count.saturating_add(1);
         true
-    }
-
-    /// Like [`Window::block`], for changing the block.
-    fn block_mut(&mut self, index: usize) -> Option<&mut MappedBlock> {
-        match index.checked_sub(1) {
-            None => Some(&mut self.first),
-            Some(other) if other < self.other_count => self.others.get_mut(other),
-            Some(_) => None,
-        }
     }
 
     /// Returns block number `index`, or `None` after the last one.
     fn block(&self, index: usize) -> Option<MappedBlock> {
-        match index.checked_sub(1) {
-            None => Some(self.first),
-            Some(other) if other < self.other_count => self.others.get(other).copied(),
-            Some(_) => None,
+        if index < self.count {
+            self.blocks.get(index).copied()
+        } else {
+            None
         }
     }
 
@@ -223,7 +203,8 @@ impl Window {
             found.is_some(),
             "{len} bytes at {start:?} are not inside the window"
         );
-        found.unwrap_or(self.first.base)
+        // The assertion also runs in release builds, so this is never null.
+        found.unwrap_or(core::ptr::null_mut())
     }
 
     /// Returns where the 8 bytes at `at` can be reached. Stops the kernel if
