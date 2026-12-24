@@ -59,6 +59,6 @@ fn talk(number: u64) -> Result<bool, Failure> {
 
     Ok(sum == Answer::Add { sum: number + 22 }
         && recalled == Answer::Recall { number }
-        && converted == capitals::Answer::Convert { changed: 6 }
+        && converted == capitals::Answer::Convert { changed: 7 }
         && &text == b"HELLO, LOCOS!")
 }
