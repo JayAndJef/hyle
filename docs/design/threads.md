@@ -168,11 +168,11 @@ impl Core {
 
     // The calls, on slots that were looked up already.
     /// `access` includes Read: `calls` checks that, and that no bit is unknown.
-    pub fn map_page(&mut self, page: SlotAddr, space: SlotAddr, address: u64, access: Rights) -> Result<(), Error>;
-    pub fn map_table(&mut self, table: SlotAddr, space: SlotAddr, address: u64) -> Result<(), Error>;
+    pub fn map_page(&mut self, page: SlotAddr, space: SlotAddr, address: ProgramAddr, access: Rights) -> Result<(), Error>;
+    pub fn map_table(&mut self, table: SlotAddr, space: SlotAddr, address: ProgramAddr) -> Result<(), Error>;
     pub fn unmap(&mut self, slot: SlotAddr) -> Result<(), Error>;
     pub fn attach(&mut self, thread: SlotAddr, index: u64, source: SlotAddr) -> Result<(), Error>;
-    pub fn set_registers(&mut self, thread: SlotAddr, entry: u64, stack: u64, argument: u64) -> Result<(), Error>;
+    pub fn set_registers(&mut self, thread: SlotAddr, entry: ProgramAddr, stack: u64, argument: u64) -> Result<(), Error>;
     /// Does not compare with the caller's priority: `calls` does that.
     pub fn set_priority(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error>;
     pub fn start(&mut self, thread: SlotAddr) -> Result<(), Error>;

@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 
 use abi::{Error, SlotName};
 
-use crate::addr::{PhysAddr, SizeBits};
+use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Rights};
 use crate::container::{self, Watched};
 use crate::device::Devices;
@@ -717,17 +717,20 @@ impl Core {
     /// unknown.
     ///
     /// # Errors
-    /// In this order: `InvalidAddress`, `InvalidAccess` without Read, `EmptySlot`
+    /// In this order: `InvalidAddress` if no Page can start at `address`,
+    /// `InvalidAccess` without Read, `EmptySlot`
     /// or `WrongKind` for `page` and then for `space`, `InvalidAccess` for a right
     /// that the capability lacks, `AlreadyMapped`, `NoPageTable`, `AddressInUse`.
     pub fn map_page(
         &mut self,
         page: SlotAddr,
         space: SlotAddr,
-        address: u64,
+        address: ProgramAddr,
         access: Rights,
     ) -> Result<(), Error> {
-        paging::check_page_address(address)?;
+        if !address.is_page_start() {
+            return Err(Error::InvalidAddress);
+        }
         if !access.read {
             return Err(Error::InvalidAccess);
         }
@@ -758,16 +761,15 @@ impl Core {
     /// way to `address` in the AddressSpace in `space`.
     ///
     /// # Errors
-    /// In this order: `InvalidAddress`, `EmptySlot` or `WrongKind` for `table` and
+    /// In this order: `EmptySlot` or `WrongKind` for `table` and
     /// then for `space`, `AlreadyMapped`, `TableNotEmpty`, `AddressInUse` if no
     /// level is missing.
     pub fn map_table(
         &mut self,
         table: SlotAddr,
         space: SlotAddr,
-        address: u64,
+        address: ProgramAddr,
     ) -> Result<(), Error> {
-        paging::check_address(address)?;
         let (object, mapped) = match self.cap(table) {
             Cap::Empty => return Err(Error::EmptySlot),
             Cap::PageTable { object, mapped } => (object, mapped),
@@ -847,16 +849,15 @@ impl Core {
     /// registers become those of a new Thread.
     ///
     /// # Errors
-    /// In this order: `InvalidAddress` if programs cannot use `entry`, `EmptySlot`
-    /// or `WrongKind` if `thread` does not hold a Thread, `NotStopped`.
+    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread, then
+    /// `NotStopped`.
     pub fn set_registers(
         &mut self,
         thread: SlotAddr,
-        entry: u64,
+        entry: ProgramAddr,
         stack: u64,
         argument: u64,
     ) -> Result<(), Error> {
-        paging::check_address(entry)?;
         let thread = self.thread(thread)?;
         if thread::load_state(&self.mem, thread) != State::Stopped {
             return Err(Error::NotStopped);
@@ -2013,7 +2014,8 @@ mod tests {
                 (page, space, 1 << 30, Rights::ALL, Error::NoPageTable),
                 (page, space, 0x1000, Rights::ALL, Error::AddressInUse),
             ] {
-                let result = program.core.map_page(page, space, address, access);
+                let result = ProgramAddr::new(address)
+                    .and_then(|address| program.core.map_page(page, space, address, access));
                 assert_eq!(result, Err(error));
             }
             program.check_rules();

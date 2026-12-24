@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use kcore::addr::{PhysAddr, SizeBits};
+use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{BootError, FreeRam};
 use kcore::machine::TableFormat;
 
@@ -235,11 +235,12 @@ impl AddressSpace {
     pub fn map_program(
         self,
         ram: &mut FreeRam,
-        address: u64,
+        address: ProgramAddr,
         page: PhysAddr,
         access: Access,
     ) -> Result<(), MapError> {
-        self.map(ram, address, page.raw() | access.bits() | PROGRAM, 1)
+        let entry = page.raw() | access.bits() | PROGRAM;
+        self.map(ram, address.raw(), entry, 1)
     }
 
     /// Maps `len` bytes of RAM for the kernel to read and write, with large pages

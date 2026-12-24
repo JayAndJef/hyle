@@ -19,7 +19,7 @@
 
 use abi::Error;
 
-use crate::addr::{PhysAddr, SizeBits};
+use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::machine::{REGISTERS, RegisterFormat};
 use crate::mem::Window;
 use crate::message;
@@ -235,13 +235,13 @@ pub(crate) fn store_first_registers(
     mem: &mut Window,
     thread: PhysAddr,
     format: &RegisterFormat,
-    entry: u64,
+    entry: ProgramAddr,
     stack: u64,
     argument: u64,
 ) {
     let [first_argument, _, _, _, _] = format.arguments;
     store_registers(mem, thread, &format.initial);
-    store_register(mem, thread, format.instruction, entry);
+    store_register(mem, thread, format.instruction, entry.raw());
     store_register(mem, thread, format.stack, stack);
     store_register(mem, thread, first_argument, argument);
 }
@@ -740,7 +740,8 @@ mod tests {
             assert_eq!(program.core.schedule(), Some(other));
             // It can be prepared and started again.
             let first = program.slot(2);
-            program.core.set_registers(first, 0x9000, 1, 2).unwrap();
+            let entry = ProgramAddr::new(0x9000).unwrap();
+            program.core.set_registers(first, entry, 1, 2).unwrap();
             program.core.start(first).unwrap();
             assert_eq!(program.core.schedule(), Some(FIRST));
             let registers = program.core.registers().unwrap();
@@ -758,16 +759,20 @@ mod tests {
 
             store_registers(program.core.mem_mut(), thread, &[9; REGISTERS]);
             let last = PROGRAM_END - 1;
-            program.core.set_registers(slot, last, u64::MAX, 5).unwrap();
+            let entry = ProgramAddr::new(last).unwrap();
+            program
+                .core
+                .set_registers(slot, entry, u64::MAX, 5)
+                .unwrap();
             let mut expected = MACHINE.registers.initial;
             expected[MACHINE.registers.instruction] = last;
             expected[MACHINE.registers.stack] = u64::MAX;
             expected[MACHINE.registers.arguments[0]] = 5;
             assert_eq!(load_registers(program.core.mem(), thread), expected);
 
-            let past = program.core.set_registers(slot, PROGRAM_END, 0, 0);
+            let past = ProgramAddr::new(PROGRAM_END);
             assert_eq!(past, Err(Error::InvalidAddress));
-            let running = program.core.set_registers(program.slot(2), 0, 0, 0);
+            let running = program.core.set_registers(program.slot(2), entry, 0, 0);
             assert_eq!(running, Err(Error::NotStopped));
         });
     }

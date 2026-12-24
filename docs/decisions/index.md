@@ -273,3 +273,9 @@ In seL4, each interrupt and each port can be handed out only once. Here `copy` a
 seL4 masks a line at the first interrupt, whatever its kind. The I/O APIC forgets changes that come while a line is masked, so a driver could wait for ever. We mask a line that reports changes only at the second interrupt. That loses nothing, and still limits how often a device can interrupt.
 
 *Added in M5.*
+
+## 53. Addresses of programs have their own type
+
+A program chooses the addresses that it gives to the kernel, so each must be checked to lie in the programs' half. A `ProgramAddr` can only be made by that check, so no function can forget it. There is no type for the kernel's own addresses. They are a few constants and what the kernel calculates from them, and nobody else can choose them.
+
+*Added after M5.*

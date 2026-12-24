@@ -13,11 +13,11 @@
 
 use abi::{Error, SlotName};
 
+use crate::addr::ProgramAddr;
 use crate::cap::{ObjectType, Rights};
 use crate::device::{DeviceWork, PortSize, check_range_count};
 use crate::machine::REGISTERS;
 use crate::ops::{Budget, Core, Count, Progress, check_attach_index};
-use crate::paging::{check_address, check_page_address};
 use crate::slot::SlotAddr;
 use crate::thread::Priority;
 
@@ -289,7 +289,7 @@ fn revoke(core: &mut Core, arguments: [u64; 5], budget: &mut Budget) -> Result<P
 /// `map_page(page, space, address, access)`
 fn map_page(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [page, space, address, access, _] = arguments;
-    check_page_address(address)?;
+    let address = ProgramAddr::new_page(address)?;
     let access = Rights::for_mapping(access)?;
     let page = core.find(SlotName::from_raw(page))?;
     let space = core.find(SlotName::from_raw(space))?;
@@ -299,7 +299,7 @@ fn map_page(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
 /// `map_table(table, space, address)`
 fn map_table(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [table, space, address, _, _] = arguments;
-    check_address(address)?;
+    let address = ProgramAddr::new(address)?;
     let table = core.find(SlotName::from_raw(table))?;
     let space = core.find(SlotName::from_raw(space))?;
     core.map_table(table, space, address)
@@ -324,7 +324,7 @@ fn attach(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
 /// `set_registers(thread, entry, stack, argument)`
 fn set_registers(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [thread, entry, stack, argument, _] = arguments;
-    check_address(entry)?;
+    let entry = ProgramAddr::new(entry)?;
     let thread = core.find(SlotName::from_raw(thread))?;
     core.set_registers(thread, entry, stack, argument)
 }

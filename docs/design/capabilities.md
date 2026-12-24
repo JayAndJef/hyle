@@ -98,7 +98,7 @@ For a PageTable or AddressSpace, the mark goes into the second half, which the p
 
 | File | Holds | Unsafe code |
 |---|---|---|
-| `addr.rs` | `PhysAddr`, `SizeBits` | No |
+| `addr.rs` | `PhysAddr`, `ProgramAddr`, `SizeBits` | No |
 | `mem.rs` | `Window` | Yes, only here |
 | `cap.rs` | `Cap`, `Rights`, `ObjectType`, and how a capability is stored | No |
 | `slot.rs` | `SlotAddr`, loading and storing slots | No |

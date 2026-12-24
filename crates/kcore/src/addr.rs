@@ -1,8 +1,12 @@
-//! Physical addresses and power-of-two sizes.
+//! Physical addresses, addresses of programs, and power-of-two sizes.
 //!
 //! These are separate types so that a physical address cannot be mistaken for a
 //! virtual one, a size, or a slot number. No arithmetic here can wrap around: an
 //! operation whose result does not fit returns `None`.
+
+use abi::Error;
+
+use crate::machine::PROGRAM_END;
 
 /// The size of a block of RAM, stored as the power of two it equals.
 ///
@@ -148,6 +152,61 @@ impl PhysAddr {
     }
 }
 
+/// An address in the half of the address space that belongs to programs, checked
+/// to be below [`PROGRAM_END`].
+///
+/// A program chooses these numbers, so the kernel cannot trust them. As the check
+/// is the only way to make this type, a function that takes one cannot be called
+/// with an address of the kernel. The kernel never reads or writes there.
+///
+/// # Examples
+/// ```
+/// use kcore::addr::ProgramAddr;
+///
+/// assert!(ProgramAddr::new(0x40_0000).is_ok());
+/// // This is in the kernel's half.
+/// assert!(ProgramAddr::new(0xffff_8000_0000_5000).is_err());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProgramAddr(u64);
+
+impl ProgramAddr {
+    /// Wraps an address that programs can use.
+    ///
+    /// # Errors
+    /// `InvalidAddress` if it is not below [`PROGRAM_END`].
+    pub const fn new(raw: u64) -> Result<Self, Error> {
+        if raw < PROGRAM_END {
+            Ok(Self(raw))
+        } else {
+            Err(Error::InvalidAddress)
+        }
+    }
+
+    /// Wraps an address where a Page can start.
+    ///
+    /// # Errors
+    /// `InvalidAddress` if it is not below [`PROGRAM_END`], or not a multiple of
+    /// 4,096.
+    pub const fn new_page(raw: u64) -> Result<Self, Error> {
+        match Self::new(raw) {
+            Ok(address) if address.is_page_start() => Ok(address),
+            _ => Err(Error::InvalidAddress),
+        }
+    }
+
+    /// Returns the raw address.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Reports whether a Page can start here: at a multiple of 4,096.
+    pub(crate) const fn is_page_start(self) -> bool {
+        self.0 & SizeBits::PAGE.low_mask() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +222,28 @@ mod tests {
     fn align_up_reports_overflow() {
         let page = SizeBits::new(12).unwrap();
         assert_eq!(PhysAddr::new(u64::MAX).align_up(page), None);
+    }
+
+    #[test]
+    fn programs_have_only_addresses_below_the_end() {
+        let last = PROGRAM_END - 1;
+        assert_eq!(ProgramAddr::new(last).map(ProgramAddr::raw), Ok(last));
+        // These are the end itself, one between the halves, and two of the kernel.
+        for raw in [PROGRAM_END, 1 << 47, 0xffff_8000_0000_0000, u64::MAX] {
+            assert_eq!(ProgramAddr::new(raw), Err(Error::InvalidAddress));
+            assert_eq!(ProgramAddr::new_page(raw), Err(Error::InvalidAddress));
+        }
+    }
+
+    #[test]
+    fn a_page_starts_at_a_multiple_of_its_size() {
+        for raw in [0, 0x1000, PROGRAM_END - 0x1000] {
+            assert_eq!(ProgramAddr::new_page(raw), ProgramAddr::new(raw));
+        }
+        for raw in [1, 0xfff, 0x1008, PROGRAM_END - 1] {
+            assert!(ProgramAddr::new(raw).is_ok());
+            assert_eq!(ProgramAddr::new_page(raw), Err(Error::InvalidAddress));
+        }
     }
 
     #[test]

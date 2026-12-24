@@ -17,8 +17,8 @@
 
 use abi::Error;
 
-use crate::addr::{PhysAddr, SizeBits};
-use crate::machine::{PROGRAM_END, TableFormat, target};
+use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
+use crate::machine::{TableFormat, target};
 use crate::mem::Window;
 use crate::slot::{SlotAddr, decode_link, encode_link, store_mapped};
 
@@ -107,31 +107,6 @@ pub(crate) const fn entry_at(table: PhysAddr, index: u64) -> PhysAddr {
     table.plus(index.saturating_mul(8))
 }
 
-/// Checks that programs can use an address.
-///
-/// # Errors
-/// `InvalidAddress` if it is not below [`PROGRAM_END`].
-pub(crate) const fn check_address(address: u64) -> Result<(), Error> {
-    if address < PROGRAM_END {
-        Ok(())
-    } else {
-        Err(Error::InvalidAddress)
-    }
-}
-
-/// Checks that programs can use an address and that a Page can start there.
-///
-/// # Errors
-/// `InvalidAddress` if it is not below [`PROGRAM_END`], or not a multiple of
-/// 4,096.
-pub(crate) const fn check_page_address(address: u64) -> Result<(), Error> {
-    if PhysAddr::new(address).is_aligned(SizeBits::PAGE) {
-        check_address(address)
-    } else {
-        Err(Error::InvalidAddress)
-    }
-}
-
 /// Reads the back link of an entry as it is stored.
 pub(crate) fn load_back_link(mem: &Window, entry: PhysAddr) -> u64 {
     mem.read_word(entry.plus(LINKS))
@@ -162,11 +137,11 @@ struct Place {
 
 /// Goes down from the top table `top` towards `address`, as far as there are
 /// tables. That is at most 4 steps.
-fn walk(mem: &Window, top: PhysAddr, address: u64) -> Place {
+fn walk(mem: &Window, top: PhysAddr, address: ProgramAddr) -> Place {
     let mut table = top;
     let mut level = Level::Four;
     loop {
-        let entry = entry_at(table, index(address, level));
+        let entry = entry_at(table, index(address.raw(), level));
         let Some(below) = level.below() else {
             return Place { entry, level };
         };
@@ -183,7 +158,11 @@ fn walk(mem: &Window, top: PhysAddr, address: u64) -> Place {
 /// # Errors
 /// `NoPageTable` if a table on the way is missing, then `AddressInUse` if
 /// something is mapped there.
-pub(crate) fn place_for_page(mem: &Window, top: PhysAddr, address: u64) -> Result<PhysAddr, Error> {
+pub(crate) fn place_for_page(
+    mem: &Window,
+    top: PhysAddr,
+    address: ProgramAddr,
+) -> Result<PhysAddr, Error> {
     let place = walk(mem, top, address);
     if place.level != Level::One {
         Err(Error::NoPageTable)
@@ -202,7 +181,7 @@ pub(crate) fn place_for_page(mem: &Window, top: PhysAddr, address: u64) -> Resul
 pub(crate) fn place_for_table(
     mem: &Window,
     top: PhysAddr,
-    address: u64,
+    address: ProgramAddr,
 ) -> Result<PhysAddr, Error> {
     let place = walk(mem, top, address);
     if place.level == Level::One {
@@ -365,6 +344,7 @@ impl Walk {
 mod tests {
     use super::*;
     use crate::cap::{Cap, ObjectType, Rights};
+    use crate::machine::PROGRAM_END;
     use crate::ops::Progress;
     use crate::testing::{BOOT_PAGES, BOOT_TABLES, MACHINE, Program, steps, with_program};
 
@@ -385,6 +365,7 @@ mod tests {
     /// Maps the PageTable in slot `table` for the first program.
     fn map_table(program: &mut Program, table: u64, address: u64) -> Result<(), Error> {
         let (table, space) = (program.slot(table), program.slot(3));
+        let address = ProgramAddr::new(address)?;
         program.core.map_table(table, space, address)
     }
 
@@ -618,6 +599,7 @@ mod tests {
             // Two tables of level 3, and one of level 2 in the first.
             for (table, address) in [(11, 0), (12, 1 << 39), (13, 0)] {
                 let table = program.slot(table);
+                let address = ProgramAddr::new(address).unwrap();
                 program.core.map_table(table, space, address).unwrap();
             }
             let copy = program.slot(20);
@@ -784,7 +766,7 @@ mod proofs {
     fn an_address_chooses_one_entry_for_programs_at_each_level() {
         let address: u64 = kani::any();
         assert!(index(address, any_level()) < ENTRIES);
-        if check_address(address).is_ok() {
+        if ProgramAddr::new(address).is_ok() {
             let four = index(address, Level::Four);
             assert!(four < PROGRAM_ENTRIES);
             let whole = four << 39

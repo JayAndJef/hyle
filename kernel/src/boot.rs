@@ -6,7 +6,7 @@ use core::fmt;
 
 use abi::{BootInfo, DeviceBlock};
 use kcore::acpi::Controllers;
-use kcore::addr::{PhysAddr, SizeBits};
+use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
 use kcore::elf::{Program, Segment};
 use kcore::invariants::{Violation, check_all};
@@ -135,7 +135,7 @@ struct Taken {
     /// What is known about the computer.
     hardware: Hardware,
     /// The address of the first instruction.
-    entry: u64,
+    entry: ProgramAddr,
 }
 
 /// What the running kernel needs from boot.
@@ -344,12 +344,12 @@ fn load_program(
         index += 1;
     }
     for page in 0..STACK_SIZE / PAGE {
-        let address = STACK_END - STACK_SIZE + page * PAGE;
+        let address = ProgramAddr::new(STACK_END - STACK_SIZE + page * PAGE)?;
         let page = boot_ram.take_page(ram)?;
         space.map_program(ram, address, page, Access::Write)?;
     }
     let info = boot_ram.take_page(ram)?;
-    space.map_program(ram, INFO, info, Access::Read)?;
+    space.map_program(ram, ProgramAddr::new(INFO)?, info, Access::Read)?;
 
     Ok(Taken {
         root: ram.take(SizeBits::PAGE)?,
@@ -361,7 +361,7 @@ fn load_program(
         info,
         connections: ram.take(SizeBits::CONNECTIONS)?,
         hardware,
-        entry: program.entry(),
+        entry: ProgramAddr::new(program.entry())?,
     })
 }
 
@@ -396,7 +396,8 @@ fn load_segment(
                     .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
             };
         }
-        space.map_program(ram, segment.address + done, page, access)?;
+        let address = ProgramAddr::new(segment.address + done)?;
+        space.map_program(ram, address, page, access)?;
         done += PAGE;
     }
     Ok(())

@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use abi::Error;
 
-use crate::addr::{PhysAddr, SizeBits};
+use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::{ObjectType, Rights};
 use crate::device::{Interrupt, Source};
 use crate::machine::{Machine, REGISTERS, RegisterFormat, TableFormat};
@@ -167,7 +167,8 @@ pub(crate) fn with_program(test: impl FnOnce(Program)) {
         core.boot_object(space_slot, BootObject::AddressSpace, space);
         core.attach(thread, 1, table).unwrap();
         core.attach(thread, 2, space_slot).unwrap();
-        core.set_registers(thread, 0x1000, 0x2000, 7).unwrap();
+        let entry = ProgramAddr::new(0x1000).unwrap();
+        core.set_registers(thread, entry, 0x2000, 7).unwrap();
         let size = SizeBits::new(18).unwrap();
         core.boot_untyped(untyped, PhysAddr::new(RAM), size, false);
         core.boot_start(thread, Priority::new(40).unwrap()).unwrap();
@@ -222,6 +223,7 @@ impl Program {
     /// way to `address`, where none may be yet.
     pub(crate) fn map_three_tables(&mut self, address: u64, first: u64) {
         self.retype(ObjectType::PageTable, 3, first);
+        let address = ProgramAddr::new(address).unwrap();
         for index in first..first + 3 {
             let (table, space) = (self.slot(index), self.slot(3));
             self.core.map_table(table, space, address).unwrap();
@@ -236,6 +238,7 @@ impl Program {
         access: Rights,
     ) -> Result<(), Error> {
         let space = self.slot(3);
+        let address = ProgramAddr::new(address)?;
         self.core.map_page(page, space, address, access)
     }
 

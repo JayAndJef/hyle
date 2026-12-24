@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use abi::Error;
-use kcore::addr::{PhysAddr, SizeBits};
+use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::calls::handle;
 use kcore::cap::{Cap, Container, ObjectType, Rights};
 use kcore::invariants::check_all;
@@ -593,12 +593,12 @@ impl Kernel for Real {
                 space,
                 address,
                 access,
-            } => core.map_page(page, space, address, access),
+            } => core.map_page(page, space, ProgramAddr::new(address)?, access),
             Deed::MapTable {
                 table,
                 space,
                 address,
-            } => core.map_table(table, space, address),
+            } => core.map_table(table, space, ProgramAddr::new(address)?),
             Deed::Unmap { slot } => core.unmap(slot),
             Deed::Attach {
                 thread,
@@ -610,7 +610,7 @@ impl Kernel for Real {
                 entry,
                 stack,
                 argument,
-            } => core.set_registers(thread, entry, stack, argument),
+            } => core.set_registers(thread, ProgramAddr::new(entry)?, stack, argument),
             Deed::SetPriority { thread, priority } => {
                 core.set_priority(thread, Priority::new(priority)?)
             }
