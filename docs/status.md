@@ -1,6 +1,8 @@
 # Status
 
-**M0 to M7 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts, and serves a client and a device with one Thread. The kernel is ready for a program that runs others: it passes on an archive with more programs.
+**M0 to M8 are finished.** The kernel boots in QEMU and starts the root program, which runs other programs. Each of them has its own memory, gets RAM when it first uses it, and can crash without harm to the rest. Programs find servers by name and share memory with them. The first one, `init`, is a test of all this for now. So there is no shell yet, and nothing to use.
+
+A second image boots the kernel with a program that tests the kernel alone.
 
 | Milestone | Adds |
 |---|---|
@@ -12,8 +14,9 @@
 | M5 | Interrupts, I/O ports and device memory |
 | M6 | What servers need: waiting for a message and a signal at once, an archive with more programs, and more facts about the computer |
 | M7 | Floating point and vectors in programs: x87, MMX, SSE and AVX, and AVX-512 in Threads of 4,096 bytes. Bases of `fs` and `gs` for each Thread |
+| M8 | [The protocol for servers](spec/protocol.md), the library for programs, and the root program: [the memory server](spec/memory-server.md) and [the process server](spec/process-server.md) |
 
-Work on programs that run on this kernel has begun. `user/runtime` is the library on which they are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. The [example server](spec/example-server.md) uses it.
+`user/runtime` is the library on which programs are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. [Write your first server](guide/first-server.md) shows how to use it.
 
 ## Not done
 
@@ -24,8 +27,11 @@ Work on programs that run on this kernel has begun. `user/runtime` is the librar
 - A Thread cannot send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
-- The root program does not exist yet, so nothing starts other programs, and no server hears when a client ends.
-- The runtime cannot map a buffer yet. Its code for copying in and out is tested only on the host, and no server uses it.
+- No program can use a device, because the root program keeps the ports, the interrupts and the device memory for itself.
+- If the root program crashes, everything stops. If `init` ends, all other programs end too.
+- The limit of a program holds for each program that it creates, and not for all together. So whoever may create programs can use up all RAM.
+- A program has one Thread, and cannot learn its own number.
+- The root program starts only with at least 128 MiB of RAM, and keeps about 5 % of it for itself.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 
 ## What the checks do not cover
@@ -44,6 +50,8 @@ Work on programs that run on this kernel has begun. `user/runtime` is the librar
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried has 18 KB.** Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
+- **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `init` in QEMU.
+- **The whole system is booted with 160 MiB of RAM,** and tried by hand with up to 2 GiB.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.

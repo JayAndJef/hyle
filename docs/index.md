@@ -19,6 +19,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `crates/protocol` | What all servers and clients share: [requests, answers and errors](spec/protocol.md) as Rust types |
 | `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
 | `user/runtime` | The library on which every program is built: its start, the system calls, [the requests to the root program, and the loop of a server](design/runtime.md) |
+| `user/root` | The root program, the first one that the kernel starts. It holds [the memory server and the process server](design/root.md) |
 | `user/example` | A small server with a client and tests, to copy. [Write your first server](guide/first-server.md) explains how |
 | `user/init` | The first program that the root program starts, and its helper. For now, both are a test of the whole system |
 | `user/ktest` | The program that tests the kernel in QEMU |
