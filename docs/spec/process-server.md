@@ -14,9 +14,9 @@ What holds for all servers is in [The protocol for servers](protocol.md). The ot
 | Running | `begin` has started it | It [ends](#how-a-program-ends) |
 | Ended | Its memory is free again. Its number and its result are kept | Its creator has asked for the result with `wait` |
 
-**The creator** of a program is the one that has called `create`. If the creator ends, its new programs end too. Its running and ended ones get `init` as their creator.
+**The creator** of a program is the one that has called `create`. If the creator ends, its new programs disappear, and nobody gets a result for them. Its running and ended ones get `init` as their creator. If `init` is waiting and gets one that has ended, it has its answer at once.
 
-There can be 128 programs at once, in all three states together. `init` always waits for programs, so results do not pile up.
+There can be 128 programs at once, in all three states together and with `init`. **Whoever may use `create` can use up all of them, and all free RAM:** the limit of a program holds for each program that it creates, and not for all together. So only programs that are trusted with that should get this permission.
 
 ### What a program starts with
 
@@ -25,10 +25,20 @@ There can be 128 programs at once, in all three states together. `init` always w
 | `rdi` | The argument of `begin` |
 | `rsp` | The end of [the stack](memory-server.md#addresses), a multiple of 16 |
 | All other registers | What `set_registers` of [the kernel](abi.md#the-first-program) puts there |
-| Slot 1 | The Endpoint of the root program, for both of its protocols |
+| Slot 1 | The Endpoint of the root program, for both of its protocols, with the rights Write and Extra and the program's number as the badge |
 | Slots 2 to 255 | Nothing |
 
 A program has no capability for its own Thread, CapTable, AddressSpace or Pages. So it can use its slots with `copy`, `move` and `delete`, but cannot make kernel objects or Threads.
+
+### The first program, `init`
+
+The root program starts one program by itself: the ELF file with the name `init` in [the archive](archive.md). All others are started by `init`, or by programs that it has started.
+
+- It has the number 1, the priority 62, and a Thread without AVX-512.
+- Its limit is the number of Pages that were free when the root program started. That is more than it can ever get.
+- `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
+- If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
+- If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more.
 
 ### How a program ends
 
@@ -36,7 +46,7 @@ A program has no capability for its own Thread, CapTable, AddressSpace or Pages.
 |---|---|---|---|
 | 0 | It has called `exit` | Its code | 0 |
 | 1 | Somebody has stopped it, or it never ran | 0 | 0 |
-| 2 + 256 × fault | It has [crashed](threads.md#faults): `fault` is the processor's number. 14 is a [forbidden access](memory-server.md#the-memory-of-a-program) | For fault 14, the address that it wanted. Otherwise 0 | The address of the instruction |
+| 2 + 256 × fault | It has [crashed](threads.md#faults): `fault` is the processor's number. 14 is a [forbidden access](memory-server.md#the-memory-of-a-program) | For fault 14, the address that it wanted. Otherwise 0 | Word 4 of [the kernel's message](messages.md#faults): in most cases the address of the instruction |
 
 In all three cases, the root program does the same, in this order:
 
@@ -45,15 +55,17 @@ In all three cases, the root program does the same, in this order:
 3. It ends its shares, and frees its memory.
 4. It tells everybody who has asked to [hear of it](#hearing-that-a-program-has-ended), and answers the creator if that one waits.
 
+If the root program still keeps a request with the number of the ended program, it answers `Gone`. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of an ended program also gets `Gone`.
+
 ## Services
 
-A service is a name under which clients find a server. There can be 64 at once. A program can offer several, and gets the requests for all of them at one Endpoint.
+A service is a name under which clients find a server. A program can offer up to 4, and gets the requests for all of them at one Endpoint. There is room for 4 of every program, so nobody can use up the services of others.
 
 **Permissions:** a program can only connect to a name, or offer it, if its creator has [allowed](#allow) that. If not, the answer is `NotAllowed`, whether or not there is such a service.
 
 - `init` may connect to everything and offer everything.
 - Every program may offer names that start with its own number and `/`, such as `4/shell` for program 4.
-- `programs` is no real service. Whoever may connect to it can use `create`. So a program that must not start others is not allowed this name. Nobody can offer it.
+- `programs` and `print` are no real services, but only permissions. Whoever may connect to `programs` can use `create`, and whoever may connect to `print` can use `print`. Nobody can offer them, not even `init`.
 
 ## Hearing that a program has ended
 
@@ -113,15 +125,20 @@ The limit is no promise that so much RAM is free. The root program itself has th
 | Request | The program | The address there | The address in the caller | `pages` + `access` × 2^32 |
 | Answer | 0 | 0 | 0 | 0 |
 
-Makes a [range](memory-server.md#the-memory-of-a-program) in a new program and copies `pages` Pages of the caller's memory into it. `access` is for the new program, and has the same meaning as for [`map`](memory-server.md#map).
+Makes a [range](memory-server.md#the-memory-of-a-program) in a new program and copies `pages` Pages of the caller's memory into it. The Pages of the caller can lie in its ranges, in its stack and, for `init`, in the archive. `access` is for the new program, and has the same meaning as for [`map`](memory-server.md#map).
 
 Errors, in order:
 
-1. An address or word 4 is not valid, by the rules of the memory server, but with 1 to 64 Pages: `InvalidArgument` with 2, 3 or 4.
-2. The program is not one of the caller: `NotFound`. It has begun already: `NotAllowed`.
-3. A Page of the caller lies in none of its ranges, or in one that another program shares with it: `NotFound`.
-4. Something in the target range is in use: `AlreadyExists`.
-5. The limit of the new program: `LimitReached`. Free RAM: `OutOfMemory`.
+1. The address there is not valid by the rules of `map`: `InvalidArgument` with 2. 0 is not valid either.
+2. The address in the caller is no multiple of 4,096: `InvalidArgument` with 3.
+3. `pages` is not from 1 to 64, or `access` is not 1, 3 or 5: `InvalidArgument` with 4.
+4. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+5. A Page of the caller is not its memory, or lies in a range that another program shares with it: `NotFound`.
+6. Something in the target range is in use: `AlreadyExists`.
+7. The new program would have more than its limit, or more than 128 ranges: `LimitReached`.
+8. There is not enough free RAM: `OutOfMemory`.
+
+If it fails, nothing has changed.
 
 ## allow
 
@@ -135,8 +152,8 @@ Errors, in order:
 Errors, in order:
 
 1. `what` is not 1, 2 or 3: `InvalidArgument` with 1. The name is not valid: 2.
-2. The program is not one of the caller: `NotFound`. It has begun already: `NotAllowed`.
-3. The caller may not do this itself: `NotAllowed`. It may pass on connecting to a service that it may *offer*, too.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller may not do this itself, or `what` is 2 or 3 for `programs` or `print`: `NotAllowed`. It may pass on connecting to a service that it may *offer*, too.
 4. The program has 16 names already: `LimitReached`.
 
 ## begin
@@ -146,7 +163,7 @@ Errors, in order:
 | Request | The program | The address of the first instruction | The argument | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-Errors, in order: the address is not below `0x7000_0000_0000`: `InvalidArgument` with 2. The program is not one of the caller: `NotFound`. It has begun already: `NotAllowed`.
+Errors, in order: the address is not below `0x7000_0000_0000`: `InvalidArgument` with 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
 
 If nothing can be executed at the address, the program begins and crashes at once.
 
@@ -156,7 +173,7 @@ If nothing can be executed at the address, the program begins and crashes at onc
 |---|---|---|---|---|
 | Request | A code that the caller chooses. 0 means success | 0 | 0 | 0 |
 
-There is no answer, because the caller has ended.
+The caller never sees an answer, because it has ended. If another program has called with a borrowed capability, it gets `Gone`.
 
 ## stop
 
@@ -176,9 +193,12 @@ Error: the program is not one of the caller: `NotFound`.
 | Request | The program, or 0 for whichever ends first | 0 | 0 | 0 |
 | Answer | The program | [`how`](#how-a-program-ends) | See there | See there |
 
-If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. Afterwards, the number names nothing any more.
+If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
 
-Error: the program is not one of the caller, or for 0 the caller has none: `NotFound`.
+Errors, in order:
+
+1. The program is not one of the caller, or for 0 the caller has none that runs or has ended: `NotFound`.
+2. The program is still new, so it would never end: `NotAllowed`.
 
 ## make
 
@@ -187,7 +207,7 @@ Error: the program is not one of the caller, or for 0 the caller has none: `NotF
 | Request | 2 for a Notification, 3 for a Reply | 0 | 0 | 0 |
 | Answer, with a capability | 0 | 0 | 0 | 0 |
 
-The capability has all rights and no badge, so the program can make copies with badges. The object lives until the program ends, also if the program deletes its capability.
+The capability has all rights and no badge, so the program can make copies with badges. The object lives until the program ends, also if the program deletes its capability or has named no empty slot for it. Its memory is a part of the 80 Pages that every program has, so this never fails for lack of RAM.
 
 Errors, in order: another number: `InvalidArgument` with 1. The program has 32 objects from `make` already: `LimitReached`.
 
@@ -200,7 +220,7 @@ Errors, in order: another number: `InvalidArgument` with 1. The program has 32 o
 
 The capability is for the Endpoint where the caller receives the requests. It has only the Read right, so a server cannot give away access to itself. Every later `offer` returns the same Endpoint.
 
-Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not offer it: `NotAllowed`. Somebody offers it already, also the caller itself: `AlreadyExists`. There are 64 services: `LimitReached`.
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not offer it: `NotAllowed`. Somebody offers it already, also the caller itself: `AlreadyExists`. The caller offers 4 services: `LimitReached`.
 
 A service ends with its server.
 
@@ -213,13 +233,13 @@ A service ends with its server.
 
 The capability has the rights Write and Extra, and the number of the caller as its badge. If the caller has connected to the same server before, the older capability disappears.
 
-Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 servers: `LimitReached`.
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 servers that have not ended: `LimitReached`.
 
-`programs` cannot be connected to. The answer is `NotFound`, if the caller may use it.
+For `programs` and `print`, the answer is `NotFound` if the caller has the permission.
 
 ## connect_later
 
-This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. So programs can be started in any order. The other errors are the same.
+This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. So programs can be started in any order. The other errors are the same, and for `programs` and `print` the answer is `NotFound` at once.
 
 ## listen
 
@@ -228,7 +248,7 @@ This is `connect`, but if there is no such service, the answer comes as soon as 
 | Request | 0 | 0 | 0 | 0 | A Notification with the Write right |
 | Answer | 0 | 0 | 0 | 0 | |
 
-It follows [the rules for signals](protocol.md#hearing-of-something-later): the root program signals once at the start, and a second `listen` replaces the first.
+It follows [the rules for signals](protocol.md#hearing-of-something-later): the root program signals once at the start, and a second `listen` replaces the first. If the second one fails, the first one stays. If the caller takes the Notification back, it hears nothing more until it calls `listen` again, but the programs that it watches stay.
 
 Error: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5.
 
@@ -243,9 +263,8 @@ Asking twice changes nothing.
 
 Errors, in order:
 
-1. The program does not run: `NotFound`. So whoever asks too late knows it at once.
-2. It is neither a client nor a server of the caller, nor created by it: `NotAllowed`.
-3. The caller watches 128 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
+1. The program does not run, or it is neither a client nor a server of the caller, nor created by it: `NotFound`. So a server that asks too late knows it at once, and nobody can find out which other programs run.
+2. The caller watches 128 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
 
 ## next_gone
 
@@ -263,7 +282,11 @@ Each one is returned once, in the order in which they have ended. It has no erro
 | Request | 1 to 32 characters, with the first one in the lowest byte of word 1. The rest is 0 |
 | Answer | 0 |
 
-Allowed are the characters from space to `~`, and the end of a line, which is 10. Everything else is an `InvalidArgument` with 1. Lines of several programs can mix. This operation is meant for the time before there is a console server.
+Allowed are the characters from space to `~`, and the end of a line, which is 10.
+
+Errors, in order: anything else, or a character after a zero: `InvalidArgument` with 1. The caller may not use `print`: `NotAllowed`.
+
+Lines of several programs can mix. The serial port is slow: 32 characters can hold up all requests for 3 ms. If it is not ready for a long time, the rest of the text is lost. So this operation is meant for tests and for the time before there is a console server.
 
 ## Example
 
@@ -278,7 +301,8 @@ Allowed are the characters from space to `~`, and the end of a line, which is 10
 | 5 | 3 | `offer("echo")` | The Endpoint to receive from |
 | 6 | | | Program 2 gets its answer from step 3: 3, and a capability with badge 2 |
 | 7 | 2 | Sends a request to program 3 | Program 3 sees the badge 2 |
-| 8 | 3 | `watch(2)`, because it wants to keep something for program 2 | Success |
-| 9 | 2 | `exit(0)` | |
-| 10 | 3 | Hears a signal, and calls `next_gone()` | 2, and then 0 |
-| 11 | 1 | `wait(0)` | 2, `how` 0, code 0 |
+| 8 | 3 | `make(2)`, and `listen` with the new Notification | Success, and the signal at the start |
+| 9 | 3 | `watch(2)`, because it wants to keep something for program 2 | Success |
+| 10 | 2 | `exit(0)` | |
+| 11 | 3 | Hears a signal, and calls `next_gone()` | 2, and then 0 |
+| 12 | 1 | `wait(0)` | 2, `how` 0, code 0 |

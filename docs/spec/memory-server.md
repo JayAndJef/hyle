@@ -4,14 +4,14 @@ The memory server gives programs memory at the addresses they ask for, and lets 
 
 What holds for all servers is in [The protocol for servers](protocol.md). How a program is started and ended is in [The process server](process-server.md).
 
-**Not done:** changing the access of memory that is in use, large Pages, and memory that a device can read or write.
+**Not done:** changing the access of memory that is in use, large Pages, and memory that a device can read or write. Freeing much memory at once, as when a large program ends, holds up the requests of all others until it is done.
 
 ## The memory of a program
 
 A program has **ranges** of memory: Pages in a row with the same access. Addresses outside all ranges cannot be used.
 
 - **Pages come at the first use.** `map` only notes the range. When the program first uses a Page of it, that is a fault, and the root program supplies a Page full of zeros. The program notices nothing.
-- **What `map` has promised, it keeps.** A Page counts from `map` on, not from its first use. If the computer has too little free RAM for all Pages promised so far, `map` fails. So a first use never fails for lack of RAM.
+- **What `map` has promised, it keeps.** A Page counts from `map` on, not from its first use. The root program reserves RAM for it at once, and makes the PageTables. If there is too little, or only in pieces that are too small, `map` fails. So a first use never fails for lack of RAM. Nobody can predict exactly when `OutOfMemory` comes.
 - **A forbidden access ends the program:** an address outside all ranges, or a kind of access that the range does not allow. It counts as [crashed](process-server.md#how-a-program-ends).
 
 ### Access
@@ -24,9 +24,9 @@ A program has **ranges** of memory: Pages in a row with the same access. Address
 |---|---|---|
 | `0x1_0000` | `0x7000_0000_0000` | Free for `map`. The program's file lies here too |
 | `0x7000_0000_1000` | `0x7000_0004_1000` | The stack, 64 Pages. The Page below stays empty, so using too much stack ends the program |
-| `0x7800_0000_0000` | Its size | The [archive](archive.md), only for `init`, and only for reading |
+| `0x7800_0000_0000` | Its size, rounded up to whole Pages | A copy of the [archive](archive.md), only for [`init`](process-server.md#the-first-program-init), and only for reading |
 
-If a program lets the server choose, it gets an address from `0x2000_0000_0000` on.
+If a program lets the server choose, it gets the lowest address from `0x2000_0000_0000` on where the whole range is free.
 
 ### The limit
 
@@ -34,9 +34,12 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 - each Page of its ranges, also if it has not been used yet, and also if others share it
 - 2 for each PageTable that its ranges need, because a PageTable has 8 KiB
-- what the root program needs for the program itself: Thread, address space, stack and slots
+- 1 for every 64 Pages, or a part of 64, of each range that *another* program shares with it. The root program needs that for its slots. The Pages themselves do not count
+- 80 for the program itself, whether or not it can use AVX-512: 64 for the stack, 6 for its PageTables, 4 for the CapTable, 2 for the AddressSpace, 1 for the Thread, 1 for the objects of [`offer`](process-server.md#offer) and [`make`](process-server.md#make), and 2 for slots of the root program
 
-`usage` returns the sum. Pages that *another* program shares with it do not count, but the PageTables for them do. A program can have at most 128 ranges. Two neighbouring ones with the same access are one, unless one of them is shared by somebody else.
+`usage` returns the sum. For its own Pages, the root program needs about 3 % more RAM than the limit says, also for slots.
+
+A program can have at most 128 ranges. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program.
 
 ## Operations
 
@@ -62,9 +65,10 @@ Wherever a request names a range by address and `pages`, the address is a multip
 
 Errors, in order:
 
-1. Something in the range is in use: `AlreadyExists`.
-2. The program would have more than its limit, or more than 128 ranges: `LimitReached`.
-3. There is not enough free RAM: `OutOfMemory`. This also happens if no place is left for a range at any address.
+1. `access` is not 1, 3 or 5: `InvalidArgument` with 3 in word 1.
+2. Something in the range is in use: `AlreadyExists`.
+3. The program would have more than its limit, or more than 128 ranges: `LimitReached`. If the server chooses the address, this is checked for the one that it has chosen.
+4. There is not enough free RAM: `OutOfMemory`. This also happens if no place is left for a range at any address.
 
 If it fails, nothing has changed.
 
@@ -77,10 +81,12 @@ If it fails, nothing has changed.
 | Request | The address | `pages` | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-It has no other errors. Pages that are in no range are skipped, so doing it twice does no harm. The Pages count no more, and what they held is lost. PageTables go on counting if a Page is left in them, and otherwise not.
+Error: a range would be split in two, and the program would then have more than 128: `LimitReached`. Nothing has changed then.
+
+Pages that are in no range are skipped, so doing it twice does no harm. The Pages count no more, and what they held is lost. PageTables go on counting as long as a range needs them.
 
 - If the program [shares](#share) one of the Pages, the whole share ends, and the other program loses all Pages of it.
-- If the Pages belong to another program, only this program stops using them. That works for the whole share or not at all: `unmap` for a part of it ends the whole range.
+- If one of the Pages belongs to another program, the whole range with it is gone from this program, also the Pages outside the request. The other program keeps its memory.
 
 ## share
 
@@ -94,10 +100,12 @@ The other program can then map the Pages with [`map_shared`](#map_shared). Both 
 Errors, in order:
 
 1. `access` is not 1 or 3: `InvalidArgument` with 2 in word 1. Programs do not share code.
-2. A part of the range is no memory of this program, or belongs to another one: `NotFound`.
+2. A part of it is in no range of this program, or in one that another program shares with it: `NotFound`.
 3. The range does not allow this access: `NotAllowed`.
-4. The other program does not run, or is this program itself: `NotFound`.
+4. The other program does not run, or is neither a client nor a server of the caller, nor created by it: `NotFound`. A client is a program that has [connected](process-server.md#connect) to the caller.
 5. The program shares 128 ranges already: `LimitReached`.
+
+The same Pages can be shared several times, also with the same program. Each time is a share of its own.
 
 Numbers of shares are never used twice. A share ends when one of the two programs ends, or when the owner uses `unmap`.
 
@@ -112,15 +120,20 @@ Numbers of shares are never used twice. A share ends when one of the two program
 
 Errors, in order:
 
-1. The address is not valid, or the range would go too far: `InvalidArgument` with 2 in word 1.
+1. The address alone is not valid: `InvalidArgument` with 2 in word 1.
 2. No program shares this with the caller: `NotFound`. The answer does not say whether the number exists.
-3. The caller has mapped it already, or something in the range is in use: `AlreadyExists`.
-4. The PageTables would exceed the limit, or there are 128 ranges already: `LimitReached`.
-5. There is not enough free RAM for the PageTables: `OutOfMemory`.
+3. The range would end too high: `InvalidArgument` with 2.
+4. The caller has mapped it already, or something in the range is in use: `AlreadyExists`.
+5. The caller would have more than its limit, or more than 128 ranges: `LimitReached`.
+6. There is not enough free RAM for PageTables and slots: `OutOfMemory`.
 
 After `unmap`, the caller can map the share again, as long as it exists.
 
-**If the share ends,** the range stays, but its Pages are gone. A write gets a new Page full of zeros, which counts for the writer from then on. Any other access ends the program. [The protocol](protocol.md#the-buffer) explains why. If the new Page exceeds the limit, or no RAM is free, the write ends the program too.
+**If the share ends,** the range stays, but its Pages are gone:
+
+- A write gets a new Page full of zeros, which counts for the writer from then on. [The protocol](protocol.md#the-buffer) explains why.
+- Any other access ends the program. So does a write if the range does not allow it, if the new Page would exceed the limit, or if no RAM is free.
+- In everything else, the range is still one that another program shares, also its new Pages. It is never joined with another one, counts as before, and `unmap` for a part of it ends all of it. Its Pages cannot be shared, or copied with `fill`.
 
 ## usage
 
@@ -133,7 +146,7 @@ It has no other errors.
 
 ## Example
 
-Program 7 is a server, and program 12 its client. They share one Page as a buffer.
+Program 7 is a server, and program 12 has connected to it. They share one Page as a buffer.
 
 | Step | Program | Request | Answer |
 |---|---|---|---|
