@@ -10,7 +10,9 @@
 //! | 288 to 479 | The saved registers |
 //! | 480 | The rest of its turn, in units of the timer |
 //! | 488 to 551 | What it waits for: see `message` |
-//! | 552 to 2,047 | Not used, all zero |
+//! | 552 | The [`ThreadSize`]: 0 for 2,048 bytes, 1 for 4,096 |
+//! | 560 to 575 | Not used, all zero |
+//! | 576 to the end | The vector registers, and zeros after them |
 //!
 //! `docs/spec/threads.md` specifies the order in which Threads run. The functions
 //! here keep rule 16 of the invariants. They take the address of a live Thread:
@@ -20,7 +22,8 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
-use crate::machine::{REGISTERS, RegisterFormat};
+use crate::cap::ThreadSize;
+use crate::machine::{REGISTERS, RegisterFormat, VectorFormat};
 use crate::mem::Window;
 use crate::message;
 use crate::slot::{decode_address, encode_address};
@@ -38,6 +41,11 @@ pub(crate) const PREVIOUS: u64 = 280;
 const FIRST_REGISTER: u64 = 288;
 /// Where the rest of its turn is.
 const REST: u64 = 480;
+/// Where its size is. The links between Threads lead only to addresses, so the Thread
+/// itself has to say it.
+const SIZE: u64 = 552;
+/// Where the vector registers start.
+const FIRST_VECTOR: u64 = 576;
 
 /// How many priorities there are, and so how many queues.
 const PRIORITIES: usize = 64;
@@ -244,6 +252,75 @@ pub(crate) fn store_first_registers(
     store_register(mem, thread, format.instruction, entry.raw());
     store_register(mem, thread, format.stack, stack);
     store_register(mem, thread, first_argument, argument);
+}
+
+/// Reads the size of a Thread. Anything but 1 counts as the small one, so that no
+/// value can lead past the end of the object.
+pub(crate) fn load_size(mem: &Window, thread: PhysAddr) -> ThreadSize {
+    match load_raw_size(mem, thread) {
+        1 => ThreadSize::Large,
+        _ => ThreadSize::Small,
+    }
+}
+
+/// Reads the size as it is stored. For `check_all`, which must not trust it.
+pub(crate) fn load_raw_size(mem: &Window, thread: PhysAddr) -> u64 {
+    mem.read_word(thread.plus(SIZE))
+}
+
+/// Records the size of a new Thread. Nothing changes it later.
+pub(crate) fn store_size(mem: &mut Window, thread: PhysAddr, size: ThreadSize) {
+    let stored = match size {
+        ThreadSize::Small => 0,
+        ThreadSize::Large => 1,
+    };
+    mem.write_word(thread.plus(SIZE), stored);
+}
+
+/// Copies the vector registers of a Thread to the start of `buffer`.
+pub(crate) fn load_vectors(
+    mem: &Window,
+    thread: PhysAddr,
+    format: &VectorFormat,
+    buffer: &mut [u8],
+) {
+    // `VectorFormat::assert_valid` checked that they fit in every buffer.
+    if let Some(target) = buffer.get_mut(..format.bytes(load_size(mem, thread))) {
+        mem.read_bytes(thread.plus(FIRST_VECTOR), target);
+    }
+}
+
+/// Copies the start of `buffer` to the vector registers of a Thread.
+pub(crate) fn store_vectors(
+    mem: &mut Window,
+    thread: PhysAddr,
+    format: &VectorFormat,
+    buffer: &[u8],
+) {
+    if let Some(source) = buffer.get(..format.bytes(load_size(mem, thread))) {
+        mem.write_bytes(thread.plus(FIRST_VECTOR), source);
+    }
+}
+
+/// Clears the RAM where a Thread has its vector registers, and what is after them.
+pub(crate) fn clear_vectors(mem: &mut Window, thread: PhysAddr) {
+    let bytes = load_size(mem, thread).bits().bytes();
+    mem.clear(
+        thread.plus(FIRST_VECTOR),
+        bytes.saturating_sub(FIRST_VECTOR),
+    );
+}
+
+/// Gives a Thread the first values of the vector registers. Everything from
+/// `FIRST_VECTOR` on must be zero, as in new RAM: only the other words are written.
+pub(crate) fn store_first_vectors(mem: &mut Window, thread: PhysAddr, format: &VectorFormat) {
+    for (position, value) in format.initial {
+        // `VectorFormat::assert_valid` checked the positions, so the fallback, which
+        // is outside every window, never applies.
+        let position = u64::try_from(position).unwrap_or(u64::MAX);
+        let offset = FIRST_VECTOR.saturating_add(position.saturating_mul(8));
+        mem.write_word(thread.plus(offset), value);
+    }
 }
 
 /// The two ends of one queue. The links between them are in the Threads.
@@ -757,7 +834,7 @@ mod tests {
     #[test]
     fn set_registers_replaces_all_of_them() {
         with_program(|mut program| {
-            program.retype(ObjectType::Thread, 1, 10);
+            program.retype(ObjectType::Thread(ThreadSize::Small), 1, 10);
             let (thread, slot) = (program.object(10), program.slot(10));
             let new = load_registers(program.core.mem(), thread);
             assert_eq!(new, MACHINE.registers.initial);

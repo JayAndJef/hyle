@@ -49,10 +49,11 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 288 to 479 | 24 words of saved registers. On x86-64, the last two are the bases of `fs` and `gs` |
 | 480 | The rest of its turn, in units of the timer |
 | 488 to 551 | [What it waits for](messages.md#one-waiting-place-per-thread) |
-| 552 to 575 | Not used, all zero |
+| 552 | Its size: 0 for 2,048 bytes, 1 for 4,096. Written when the Thread is made, and never changed. `load_vectors` reads it here, because the queues and the owner name a Thread only by its address |
+| 560 to 575 | Not used, all zero |
 | 576 to the end | The [vector registers](#vector-registers), and zeros after them. The end is 2,048 or 4,096 |
 
-A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
+A Thread made by retype starts as zeros, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write its size, and the initial registers from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
 
 ## Queues
 
@@ -261,7 +262,8 @@ impl Core {
     pub fn save_vectors(&mut self, buffer: &[u8; VECTOR_BYTES]);
     /// Copies the vector registers of the current Thread to the start of the buffer,
     /// and makes it their owner. Returns `None` if it is the owner already, or if there
-    /// is no current Thread. Call `save_vectors` before.
+    /// is no current Thread. Call `save_vectors` before: with another owner, this stops
+    /// the kernel.
     pub fn load_vectors(&mut self, buffer: &mut [u8; VECTOR_BYTES]) -> Option<ThreadSize>;
 }
 pub enum BootObject { Thread, AddressSpace }

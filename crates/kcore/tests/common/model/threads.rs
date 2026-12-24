@@ -110,6 +110,28 @@ pub struct Thread {
     /// Thread until the kernel chooses again.
     pub left: Option<u64>,
     pub registers: [u64; REGISTERS],
+    /// Whether it has 4,096 bytes instead of 2,048.
+    pub is_large: bool,
+}
+
+/// What a program finds in its registers for floating point and vectors. The tests
+/// fill all of them with one number, the mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contents {
+    /// The first values of a new Thread.
+    First,
+    /// All of them hold this number.
+    Mark(u64),
+    /// Anything else. The model never says this.
+    Rubbish,
+}
+
+/// What a program sees when it looks at those registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vectors {
+    /// Whether it can use those of AVX-512 too.
+    pub is_large: bool,
+    pub contents: Contents,
 }
 
 /// The parts of a [`Machine`] that Threads need.
@@ -131,12 +153,13 @@ impl Rules {
     }
 
     /// "Every new Thread starts here", which is Stopped. "A new Thread has 0."
-    pub(super) fn new_thread(&self) -> Thread {
+    pub(super) fn new_thread(&self, bits: u8) -> Thread {
         Thread {
             state: State::Stopped,
             priority: 0,
             left: None,
             registers: self.format.initial,
+            is_large: bits == 12,
         }
     }
 }
@@ -145,7 +168,7 @@ impl Model {
     /// Makes the Thread of the first program.
     pub fn boot_thread(&mut self, target: u64, object: u64) {
         self.containers.insert(object, (Kind::Thread, 11));
-        self.threads.insert(object, self.rules.new_thread());
+        self.threads.insert(object, self.rules.new_thread(11));
         self.boot_cap(target, Capability::first(Kind::Thread, object, 11, false));
     }
 
@@ -194,7 +217,7 @@ impl Model {
                 argument,
             } => {
                 let format = self.rules.format;
-                let (_, thread) = self.thread_in(thread)?;
+                let (address, thread) = self.thread_in(thread)?;
                 if thread.state != State::Stopped {
                     return Err(Error::NotStopped);
                 }
@@ -202,6 +225,9 @@ impl Model {
                 thread.registers[format.instruction] = entry;
                 thread.registers[format.stack] = stack;
                 thread.registers[format.arguments[0]] = argument;
+                // "All other registers and flags become as at the start of the first
+                // program, also those for floating point".
+                self.marks.remove(&address);
                 Ok(())
             }
             Deed::SetPriority { thread, priority } => self.set_priority(thread, priority),
@@ -335,7 +361,26 @@ impl Model {
         if self.threads.contains_key(&address) {
             self.halt(address, "dies");
             self.threads.remove(&address);
+            self.marks.remove(&address);
         }
+    }
+
+    /// The program of the current Thread looks at its vector registers, and then puts
+    /// `mark` into all of them. "Whenever a program runs, the registers hold the values
+    /// of its own Thread."
+    pub fn use_vectors(&mut self, mark: u64) -> Option<Vectors> {
+        let thread = self.current?;
+        let old = self.marks.insert(thread, mark);
+        Some(Vectors {
+            is_large: self.threads[&thread].is_large,
+            contents: old.map_or(Contents::First, Contents::Mark),
+        })
+    }
+
+    /// Returns the number that a Thread has in its vector registers, or `None` for
+    /// the first values.
+    pub fn mark(&self, thread: u64) -> Option<u64> {
+        self.marks.get(&thread).copied()
     }
 
     /// "The kernel always runs a Thread with the highest priority among those

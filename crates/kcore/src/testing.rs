@@ -5,9 +5,9 @@ use core::num::NonZeroU32;
 use abi::Error;
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
-use crate::cap::{ObjectType, Rights};
+use crate::cap::{ObjectType, Rights, ThreadSize};
 use crate::device::{Interrupt, Source};
-use crate::machine::{Machine, REGISTERS, RegisterFormat, TableFormat};
+use crate::machine::{Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
 use crate::mem::Window;
 use crate::mem::testing::with_window;
 use crate::ops::{BootObject, Budget, Core, Count, Progress};
@@ -60,6 +60,12 @@ pub(crate) const MACHINE: Machine = Machine {
         reply: 6,
         arrived: 19,
         call_length: 2,
+    },
+    // Neither size is one of a real processor.
+    vectors: VectorFormat {
+        small: 520,
+        large: 1048,
+        initial: [(5, 0x1f80), (64, 0x037f << 32)],
     },
     turn: 1000,
     message_address: 0xfee0_3000,
@@ -245,7 +251,16 @@ impl Program {
     /// Makes a Thread in slot `index` that can be started, with this priority.
     /// Returns where it is.
     pub(crate) fn make_thread(&mut self, index: u64, priority: u64) -> PhysAddr {
-        self.retype(ObjectType::Thread, 1, index);
+        self.make_thread_of(ThreadSize::Small, index, priority)
+    }
+
+    /// Makes one of 4,096 bytes in the same way.
+    pub(crate) fn make_large_thread(&mut self, index: u64, priority: u64) -> PhysAddr {
+        self.make_thread_of(ThreadSize::Large, index, priority)
+    }
+
+    fn make_thread_of(&mut self, size: ThreadSize, index: u64, priority: u64) -> PhysAddr {
+        self.retype(ObjectType::Thread(size), 1, index);
         let thread = self.slot(index);
         let space = self.slot(3);
         let priority = Priority::new(priority).unwrap();

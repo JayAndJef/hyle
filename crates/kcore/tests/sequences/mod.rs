@@ -260,6 +260,8 @@ enum What {
     Gather,
     /// A wait ends early.
     EndWait,
+    /// A Thread runs and dies, and a new one takes its place.
+    Replace,
     /// The current Thread makes this call about devices.
     Demand(u64),
     Interrupt,
@@ -332,6 +334,7 @@ fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
         11 => Just(What::Meet),
         6 => Just(What::Gather),
         9 => Just(What::EndWait),
+        2 => Just(What::Replace),
     ];
     let devices = prop_oneof![
         5 => Just(What::Demand(NARROW)),
@@ -667,6 +670,7 @@ impl Run {
             What::Meet => self.meet(op),
             What::Gather => self.gather(op),
             What::EndWait => self.end_something(op),
+            What::Replace => self.replace_thread(op),
             What::Demand(call) => self.demand_alone(call, op),
             What::Interrupt => self.cause_interrupt(op),
             What::Drive => self.drive(op),
@@ -1076,7 +1080,7 @@ impl Run {
         if !device {
             let table = (Kind::CapTable, 7 + number(d, 3));
             kinds.extend([table, table, table, table, kinds[1], (Kind::Page, 12)]);
-            kinds.extend([(Kind::Thread, 11), (Kind::Thread, 11)]);
+            kinds.extend([(Kind::Thread, 11), (Kind::Thread, 12)]);
             kinds.extend([(Kind::Endpoint, 6), (Kind::Endpoint, 6)]);
             kinds.extend([(Kind::Notification, 6), (Kind::Reply, 6)]);
             kinds.extend([(Kind::PageTable, 13), (Kind::AddressSpace, 13)]);
@@ -1085,11 +1089,14 @@ impl Run {
                 kinds.extend([(Kind::Endpoint, 6), (Kind::Reply, 6), (Kind::Thread, 11)]);
             } else if has_program(&self.os) {
                 kinds.extend([(Kind::PageTable, 13); 5]);
-                kinds.extend([(Kind::Page, 12), (Kind::Thread, 11), (Kind::Thread, 11)]);
+                kinds.extend([(Kind::Page, 12), (Kind::Thread, 11), (Kind::Thread, 12)]);
             }
         }
         if let Some(kind) = wanted {
             kinds = vec![(kind, u64::from(kind.fixed_bits().unwrap()))];
+            if kind == Kind::Thread {
+                kinds.push((kind, 12));
+            }
         }
         let fitting: Vec<_> = kinds.into_iter().filter(|k| 1 << k.1 <= room).collect();
         let large: Vec<_> = fitting
@@ -1118,7 +1125,12 @@ impl Run {
         }
         let mut target = pick(&starts, f).unwrap_or(self.own(1));
 
-        let mut size = if kind.fixed_bits().is_some() { 0 } else { bits };
+        let mut size = match kind.fixed_bits() {
+            // 0 means the same.
+            Some(11) if bits == 11 => [0, 11][usize::from(number(d, 2) == 0)],
+            Some(fixed) if u64::from(fixed) == bits => 0,
+            _ => bits,
+        };
         let mut kind = kind.number();
         if op.spoiled {
             match number(g, 6) {
@@ -1436,6 +1448,11 @@ fn the_sequences_with_threads_and_address_spaces_reach_every_case() {
         "a Thread was displaced",
         "two Threads wait in one queue",
         "the current Thread lost its address space",
+        "a small Thread finds its first vector registers",
+        "a small Thread finds its own vector registers",
+        "a large Thread finds its first vector registers",
+        "a large Thread finds its own vector registers",
+        "a Thread runs in the place of a dead one",
     ];
     all_seen(&tally, &errors, &events);
 }
@@ -1640,7 +1657,7 @@ fn the_sequences_find_planted_bugs() {
         let scene = match bug.milestone() {
             2 => &SMALL,
             3 => &LARGE,
-            4 => &TALK,
+            4 | 7 => &TALK,
             _ => &DRIVE,
         };
         let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
