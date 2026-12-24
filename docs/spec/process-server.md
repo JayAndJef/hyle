@@ -86,7 +86,7 @@ In all three cases, the whole family ends, in two rounds. From the start on, the
 
 When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
 
-**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, with the PageTables and slots that belonged to them, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
+**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, in which the PageTables are counted, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
 
 **The cleaning needs processor time,** at the priority of the creator of the family. If several creators wait, all of it is done at the highest of their priorities. Programs with a lower one get their answers meanwhile, but do not run until everything is clean. So the end of a large family still holds them up.
 
