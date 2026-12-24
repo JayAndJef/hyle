@@ -20,6 +20,8 @@ cargo xtask qemu
 | `cargo xtask check` | The above |
 | `cargo xtask ci` | The above, `make`, `curl`, `tar`, Miri: `rustup toolchain install nightly-2026-12-01 -c miri,rust-src`, and Kani: `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup` |
 
+`cargo xtask docs` builds the documentation as a website in `target/site`. GitHub can publish the same site: [`pages.yml`](.github/workflows/pages.yml) says how to turn that on.
+
 ## The previous kernel
 
 The original hand-written kernel is in `legacy/`, with its framebuffer console, keyboard, PCIe and NVMe code. Build it with `make -C legacy`. It has known bugs that will not be fixed, and sometimes hangs while booting.

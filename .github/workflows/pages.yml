@@ -1,0 +1,72 @@
+name: Pages
+
+# Builds the documentation site and publishes it on GitHub Pages, where everybody
+# can read it. That includes the source code, which the API reference shows.
+#
+# This does nothing until the repository variable PUBLISH_DOCS is `true`. Without that
+# check, every push would fail as long as Pages is off. With it, GitHub skips the jobs,
+# and a skipped run does not count as failed. To start publishing:
+# 1. Settings > Pages > Source: GitHub Actions.
+# 2. Settings > Secrets and variables > Actions > Variables: PUBLISH_DOCS = true.
+on:
+  push:
+    branches: [main]
+    # Everything the site is built from.
+    paths:
+      - docs/**
+      - crates/**
+      - kernel/**
+      - user/**
+      - xtask/**
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time. A running one is finished, not cancelled.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    # A run by hand can name any branch, but only main is published.
+    if: vars.PUBLISH_DOCS == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To ask whether Pages is on.
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+      # Fails if Pages is off, before the long steps.
+      - uses: actions/configure-pages@v6
+      # The same version as in ci.yml and README.md.
+      - name: Install mdBook
+        run: cargo install --locked mdbook@0.5.4
+      - run: cargo xtask gate docs
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/site
+
+  deploy:
+    # Skipped along with `build`.
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
