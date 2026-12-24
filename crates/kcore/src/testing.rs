@@ -228,6 +228,17 @@ impl Program {
         }
     }
 
+    /// Maps the Page in the slot `page` at `address` for the first program.
+    pub(crate) fn map_page(
+        &mut self,
+        page: SlotAddr,
+        address: u64,
+        access: Rights,
+    ) -> Result<(), Error> {
+        let space = self.slot(3);
+        self.core.map_page(page, space, address, access)
+    }
+
     /// Makes a Thread in slot `index` that can be started, with this priority.
     /// Returns where it is.
     pub(crate) fn make_thread(&mut self, index: u64, priority: u64) -> PhysAddr {

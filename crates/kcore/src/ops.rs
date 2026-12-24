@@ -1910,11 +1910,8 @@ mod tests {
                 .core
                 .retype(inner, table_type, one(&program), &mut steps(9));
             assert_eq!(run, Ok(Progress::Done));
-            let (page, space) = (program.slot(11), program.slot(3));
-            program
-                .core
-                .map_page(page, space, 0x5000, Rights::ALL)
-                .unwrap();
+            let page = program.slot(11);
+            program.map_page(page, 0x5000, Rights::ALL).unwrap();
             let inside = program.core.slot(program.slot(12), 1).unwrap();
             program.core.move_cap(page, inside).unwrap();
             program.core.delete(program.slot(12));
@@ -2036,7 +2033,7 @@ mod tests {
                 .core
                 .retype(untyped, ObjectType::Page, target, &mut steps(1));
             assert_eq!(run, Ok(Progress::Done));
-            let [space, first, second] = [3, 12, 13].map(|index| program.slot(index));
+            let [first, second] = [12, 13].map(|index| program.slot(index));
             let read_only = Rights {
                 read: true,
                 ..Rights::NONE
@@ -2044,7 +2041,7 @@ mod tests {
             for (page, address, access) in
                 [(first, 0x5000, Rights::ALL), (second, 0x6000, read_only)]
             {
-                program.core.map_page(page, space, address, access).unwrap();
+                program.map_page(page, address, access).unwrap();
                 let (object, _) = program.core.cap(page).object().unwrap();
                 let entry = program.core.cap(page).mapped().unwrap();
                 let expected = MACHINE.tables.page_entry(object, access, true);

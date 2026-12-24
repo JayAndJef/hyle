@@ -378,8 +378,8 @@ mod tests {
 
     /// Maps the Page in slot `page` for the first program.
     fn map(program: &mut Program, page: u64, address: u64) -> Result<(), Error> {
-        let (page, space) = (program.slot(page), program.slot(3));
-        program.core.map_page(page, space, address, READ_WRITE)
+        let page = program.slot(page);
+        program.map_page(page, address, READ_WRITE)
     }
 
     /// Maps the PageTable in slot `table` for the first program.
@@ -562,11 +562,7 @@ mod tests {
             assert_eq!(mapped(&program, 11), None);
             // The copy lacks the right to write.
             assert_eq!(map(&mut program, 11, 0x4000), Err(Error::InvalidAccess));
-            let space = program.slot(3);
-            program
-                .core
-                .map_page(copy, space, 0x4000, read_only)
-                .unwrap();
+            program.map_page(copy, 0x4000, read_only).unwrap();
             program.check_rules();
             program.core.delete(source);
             assert!(program.core.take_flush());
