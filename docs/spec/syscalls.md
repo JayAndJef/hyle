@@ -66,7 +66,7 @@ If several apply, the call returns the first one in this order: errors in the nu
 
 `type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page, 8 AddressSpace.
 
-`size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0. For a Thread it is 11, or 12 for one that can use [AVX-512](threads.md#floating-point-and-vector-registers). 0 means 11. 12 is allowed only if `cpuid` leaf `0xd` with `ecx` 0 has the bits 5, 6 and 7 of `eax` set, and if the registers up to AVX-512 end within the first 3,520 bytes of what `xsave` stores. That is so on all processors with AVX-512 that we know of.
+`size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0. For a Thread it is 11, or 12 for one that can use [AVX-512](threads.md#floating-point-and-vector-registers). 0 means 11. 12 is allowed only if the processor has AVX-512 (`cpuid` leaf 7 with `ecx` 0, bit 16 of `ebx`), if leaf `0xd` with `ecx` 0 has the bits 5, 6 and 7 of `eax` set, and if the registers up to AVX-512 end within the first 3,520 bytes of what `xsave` stores. That is so on all processors with AVX-512 that we know of.
 
 Checks, in order:
 

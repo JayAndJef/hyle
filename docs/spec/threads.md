@@ -69,7 +69,7 @@ If a handler answers one of these with the label 0, the same fault comes again, 
 
 An access such as `fs:8` goes to the address 8 bytes after the base of `fs`. C libraries let this base point to the data that belongs to one Thread. Every Thread has its own two bases, which the kernel keeps like its other registers.
 
-A program sets and reads them with the instructions `wrfsbase`, `wrgsbase`, `rdfsbase` and `rdgsbase`, without a call. If bits 47 to 63 of a new base are not all equal, that is fault 13, and the base stays as it was. Every other base is accepted, also an address of the kernel. Using that one is then a page fault.
+A program sets and reads them with the instructions `wrfsbase`, `wrgsbase`, `rdfsbase` and `rdgsbase`, without a call. If bits 47 to 63 of a new base are not all equal, that is fault 13, and the base stays as it was. On processors that can use addresses of 57 bits, only the bits 56 to 63 must be equal. `cpuid` shows that in bit 16 of `ecx`, for leaf 7 with `ecx` 0. The kernel does not use such long addresses, so using such a base is fault 13. Every other base is accepted, also an address of the kernel. Using that one is then a page fault.
 
 `cpuid` says whether the processor has these instructions: in bit 0 of `ebx` for leaf 7 with `ecx` 0, if leaf 0 returns at least 7 in `eax`. Without them, using one is fault 6, and both bases are always 0.
 
