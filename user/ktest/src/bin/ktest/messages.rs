@@ -26,6 +26,7 @@ pub fn run() {
     message_or_signal();
     pager();
     server_goes_away();
+    server_goes_away_with_a_lent_reply();
     nobody_starves();
     kernel_time_counts();
     everybody_waits();
@@ -435,6 +436,47 @@ fn server_goes_away() {
     results.sort_unstable();
     let expected = [Error::Cancelled.number(), Error::NoReply.number()];
     assert_eq!(results, expected);
+    kit.finish();
+}
+
+/// A client and a Thread with a fault do not wait for ever if their server is gone and
+/// has received with Replies that live on, because they belong to somebody else.
+fn server_goes_away_with_a_lent_reply() {
+    let mut kit = Kit::new();
+    let service = kit.object(object::UNTYPED, 12);
+    let [endpoint, client] = [(); 2].map(|()| kit.slot());
+    let made = kernel::retype(service, object::ENDPOINT, 0, 1, endpoint);
+    assert_eq!(made, Ok(()));
+    assert_eq!(kernel::copy(endpoint, client, rights::WRITE, 1), Ok(()));
+    let lent = [(); 2].map(|()| kit.object(object::REPLY, 0));
+
+    RESULTS[0].store(0, Ordering::SeqCst);
+    let asks = kit.thread(HIGHEST, ask_once, client.raw());
+    // Nothing is mapped at this address.
+    let nowhere = kit.address(1);
+    let fails = kit.thread(HIGHEST, read_number, nowhere);
+    assert_eq!(kernel::attach(fails, 3, client), Ok(()));
+    for (thread, reply) in [asks, fails].into_iter().zip(lent) {
+        assert_eq!(kernel::start(thread), Ok(()));
+        assert!(kernel::recv(endpoint, reply.raw(), 0).is_ok());
+    }
+    let wait = || {
+        for _ in 0..3 {
+            kernel::yield_now();
+        }
+        RESULTS[0].load(Ordering::SeqCst)
+    };
+    assert_eq!(wait(), 0, "the client did not wait");
+    assert!(!is_stopped(fails), "the fault did not wait");
+
+    assert_eq!(kernel::revoke(service), Ok(()));
+    assert_eq!(wait(), Error::NoReply.number());
+    assert!(is_stopped(fails));
+    // The Replies are free, and an answer comes too late.
+    for reply in lent {
+        let answer = kernel::reply(reply, Message::default());
+        assert_eq!(answer, Err(Error::NoCaller));
+    }
     kit.finish();
 }
 
