@@ -1,6 +1,6 @@
 # Invariants
 
-These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules listed at the end.
+These rules hold before and after every kernel operation, including an operation that stopped halfway to let an interrupt in. `check_all` in `kcore` tests them. **Not checked:** rule 2, which is about a change and not a state, and the rules under "Rules that `check_all` cannot see". Of rule 26 it checks a part.
 
 ## Memory
 
@@ -40,7 +40,7 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 ## Rules that `check_all` cannot see
 
 22. **Old translations are announced.** If the processor may remember an entry that was cleared, the kernel's flag for that is set, and it is set until the processor has forgotten them. No RAM is reset while it is set.
-23. **Every Thread can be returned to.** The saved registers of a Thread have the segments of a program and only flags that a program can set, besides the one that lets interrupts in.
+23. **Every Thread can be returned to.** The saved registers of a Thread have the segments of a program and only flags that a program can set, besides the one that lets interrupts in. Its `mxcsr` and its bases of `fs` and `gs` are values that the processor accepts.
 
 ## Devices
 
@@ -49,7 +49,7 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 
 ## Vector registers
 
-26. **The processor's vector registers belong to one Thread, or to none.** If the kernel remembers a Thread as their owner, that Thread is live, and the kernel knows its right size. A dying or finished Thread is never the owner. So values are never stored into RAM that has become something else, and a new Thread never gets those of a dead one.
+26. **The processor's vector registers belong to one Thread, or to none.** If the kernel remembers a Thread as their owner, that Thread is live, and the kernel knows its right size. A dying or finished Thread is never the owner. So values are never stored into RAM that has become something else, and a new Thread never gets those of a dead one. While a Thread is the owner, the values in the processor count, and those in its RAM may be old. `check_all` sees that the owner is a live Thread of the right size. It cannot see the processor. There, one more thing must hold: whenever a program runs, its Thread is the owner.
 
 ## What follows from them
 
