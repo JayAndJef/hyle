@@ -4,6 +4,7 @@
 mod buffer;
 mod calls;
 mod client;
+mod clients;
 mod common;
 mod either;
 mod example;

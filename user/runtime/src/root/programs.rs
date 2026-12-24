@@ -433,6 +433,8 @@ impl<C: RootCalls> Root<C> {
     /// signals the Notification once now, and again whenever a program ends that this one
     /// [watches](Self::watch). A second Notification replaces the first.
     ///
+    /// A server does not need this: [`Clients`](crate::clients::Clients) does it.
+    ///
     /// # Errors
     /// [`Error::InvalidArgument`] with [`Argument::Capability`] if this is no capability for a
     /// Notification with the Write right. An older Notification stays then.

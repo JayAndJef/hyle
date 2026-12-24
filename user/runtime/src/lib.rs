@@ -7,6 +7,7 @@
 //! | [`slots`] | Which slots of the program are empty |
 //! | [`client`] | Asking a server: a typed request in, a typed answer or a failure out |
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
+//! | [`clients`] | What a server keeps for each client, with buffers, until the client ends |
 //! | [`buffer`] | Copying in and out of memory that a client and a server share |
 //! | [`stand_in`] | A kernel and a root program on paper, to test servers on any system |
 //! | [`example`] | The smallest server |
@@ -36,6 +37,7 @@ extern crate std;
 pub mod buffer;
 pub mod calls;
 pub mod client;
+pub mod clients;
 pub mod either;
 pub mod example;
 pub mod kernel;

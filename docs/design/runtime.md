@@ -12,6 +12,7 @@
 | `client` | Sends a typed request, and returns a typed answer or a failure. Opens the buffer of a server | On the host and in QEMU |
 | `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
 | `slots` | Knows which of the slots 2 to 255 are empty | On the host |
+| `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `panic` | Prints the reason of a panic, and ends the program with the code 101 | |
 | `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
 | `calls` | Two small traits: the system calls that `client` and `server` need | |
@@ -128,6 +129,20 @@ If a step after `create` fails, the program is stopped and its result fetched. S
 **A file may have 64 entries in its segment table.** The check compares each segment with all others. A file of 4 MB can have 65,535 entries, which would be over two billion comparisons.
 
 The check is `kcore::elf`, which the kernel uses for the first program. So every program that starts others contains a part of `kcore`.
+
+## What a server keeps for its clients
+
+`Clients<T, PLACES>` holds a `T` for each client, for at most `PLACES` clients. It follows [the rules about ended clients](../spec/protocol.md#when-somebody-ends), so that a server cannot forget one of them:
+
+| Step | What happens |
+|---|---|
+| `new` | It calls `listen` with the Notification of the server |
+| `find_or_add` for a new client | If no place is free: `LimitReached`. Then it calls `watch`. If the client has ended, that fails, and the answer is `Gone`. Only then does it keep something |
+| `open_buffer` | It does the same, then maps Pages and shares them with this client. Asking again returns the same number |
+| `buffer` | It returns the buffer of this client, or `NotAllowed` if there is none |
+| `forget_ended`, after each signal | It asks `next_gone` until nobody is left. For each one, it hands out what was kept, and unmaps the buffer |
+
+Every client gets new Pages, which are full of zeros. So no client sees what another one has written.
 
 ## Testing a server
 
