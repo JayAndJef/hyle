@@ -13,9 +13,9 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 3. It tells `kcore` how much time has passed since the program ran last: `charge`. This only subtracts from the turn. It comes before the next step, because a Thread that starts to wait there would get its time for nothing.
 4. It handles the cause, as the table below says. Whenever a whole turn of 10 ms has passed since the last time, it then calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
 5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it [waits for an interrupt](devices.md#waiting-for-interrupts), or stops if none is connected.
-6. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
+6. It exchanges the [vector registers](#vector-registers), if another Thread runs now than the one they belong to. Then it gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
 7. It sets the timer to the rest of the Thread's turn, unless it already shows that. The time that the kernel has taken since step 3 is kept and charged at the next entry. Otherwise two Threads that only wake each other would get most of their time for nothing.
-8. It clears `ds`, `es`, `fs` and `gs`, copies the Thread's registers to the stack, and returns to the program.
+8. It clears `ds`, `es`, `fs` and `gs`, sets the bases of the last two to those of the Thread, copies the Thread's registers to the stack, and returns to the program.
 
 | Cause | From a program | From the kernel |
 |---|---|---|
@@ -27,7 +27,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 | Spurious interrupt of the controller | Acknowledge only if it was a real one | The same |
 | Any other interrupt | Acknowledge, and report in debug builds | The same |
 
-An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The two debug calls do not reach step 2 either: they answer at once and return.
+An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The two debug calls do not reach step 2 either: they answer at once and return. Before that, they put back the bases of `fs` and `gs`, which some processors clear together with the segments.
 
 Between steps 2 and 8 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 192 bytes twice.
 
@@ -37,7 +37,7 @@ Between steps 2 and 8 the Thread's object holds the truth. So stopping, killing 
 
 When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction address back by the length of `syscall`, which is 2 bytes, and leaves the call's number in place. The program then makes the same call again by itself, after any waiting interrupt. The kernel keeps no record of unfinished calls.
 
-## A Thread's 2,048 bytes
+## The bytes of a Thread
 
 | Bytes | Hold |
 |---|---|
@@ -46,12 +46,13 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 256 | State: 0 Stopped, 1 Ready, 2 Running, and [seven for waiting](messages.md#one-waiting-place-per-thread) |
 | 264 | Priority |
 | 272, 280 | The next and the previous Thread in the queue, stored like the links of a slot |
-| 288 to 479 | 24 words of saved registers. x86-64 uses 22 |
+| 288 to 479 | 24 words of saved registers. On x86-64, the last two are the bases of `fs` and `gs` |
 | 480 | The rest of its turn, in units of the timer |
 | 488 to 551 | [What it waits for](messages.md#one-waiting-place-per-thread) |
-| 552 to 2,047 | Not used, all zero |
+| 552 to 575 | Not used, all zero |
+| 576 to the end | The [vector registers](#vector-registers), and zeros after them. The end is 2,048 or 4,096 |
 
-A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel.
+A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
 
 ## Queues
 
@@ -94,6 +95,45 @@ slot 60: Page 0x5000, mapped at 0x8a018 ----> 0x8a018: 0x5000 + access bits
 The processor remembers translations it has used (in its TLB), and also tables on the way to them. `kcore` sets a flag whenever it clears an entry, or finishes an AddressSpace. The kernel asks for it with `take_flush` before it returns to any program, and then loads the address space again. That forgets all translations, because the kernel uses neither global pages nor address space numbers (PCID). Filling an empty entry needs nothing, because the processor does not remember that an entry was empty.
 
 **RAM is not reused before that.** The processor may write to a table it still remembers, to mark an entry as used. So a run of `retype` does not clear RAM while the flag is set. It ends with `Unfinished`, the kernel removes the old translations, and the next run continues. So whoever repeats an unfinished call must call `take_flush` in between, or a `retype` never gets further. Tests must do the same.
+
+## Vector registers
+
+"Vector registers" here means all registers for floating point and vectors: x87, MMX, SSE, AVX and AVX-512. The kernel is built without them, so only programs change them. They stay in the processor until another Thread runs.
+
+**`kcore` remembers their owner,** the Thread whose values the processor holds, or none. It decides what happens, and never learns what the bytes mean:
+
+| Event | What `kcore` does |
+|---|---|
+| The current Thread is the owner | Nothing. So a call that returns to the same Thread costs nothing extra |
+| Another Thread is current | Lets the kernel save the owner's values, then load those of the current one, which is the owner now |
+| No Thread can run | Nothing. The owner stays, and can be the next one to run |
+| The owner starts to die | Forgets it. Its values are lost, and nothing is written into it |
+| `set_registers` for the owner | Forgets it, and writes the first values into the Thread |
+
+The kernel never waits for the first use of such a register to exchange them. Processors can calculate with values that they must not use yet, and leak them. That flaw is known as LazyFP.
+
+**The exchange,** in `kernel`, uses one buffer at a multiple of 64 in the kernel's own variables:
+
+1. `vectors_to_save` names the size of the owner, if it is not the current Thread. The kernel saves the registers into the buffer with `xsave`, and `save_vectors` copies them into the owner.
+2. `load_vectors` copies those of the current Thread into the buffer, and returns its size. The kernel loads them with `xrstor`, and then sets `XCR0` to what this size allows.
+
+`XCR0` is the register that says which of these registers exist for a program. Setting it is slow in a virtual machine, so the kernel does it only if the value changes. **While loading, `XCR0` allows everything.** The saved values of a small Thread say nothing about AVX-512, and `xrstor` then clears those registers. So nothing is left of the Thread before.
+
+| Processor | Saves with | `XCR0` for 2,048 bytes | For 4,096 bytes |
+|---|---|---|---|
+| Without XSAVE or AVX | `fxsave`, 512 bytes | Does not exist | Not possible |
+| With AVX | `xsave`, 832 bytes | x87, SSE, AVX | Not possible |
+| With AVX-512 | `xsave`, about 2,700 bytes | x87, SSE, AVX | Also AVX-512 |
+
+Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` for the position and size of each one. If the last one ends after 3,520 bytes, which is what a Thread of 4,096 bytes has room for, the kernel does without AVX-512.
+
+**AMD's x87 addresses.** Many processors of AMD neither save nor load the address of the last x87 instruction, unless it has caused a fault. The kernel therefore clears these 16 bytes in the buffer before it saves, and overwrites the ones in the processor before it loads. Otherwise a Thread could see where another one has calculated.
+
+**The bases of `fs` and `gs`** are ordinary words of a Thread. The kernel reads them at every entry and writes them in step 8. A processor without the instructions for that is reported at boot, and the words stay 0. The kernel itself uses neither `fs` nor `gs`.
+
+**Setting it up,** in `cpu.rs`: `cr0` keeps `MP` and `NE`, and loses `TS`, which made every use a fault. `cr4` gets `OSFXSR`, `OSXMMEXCPT`, and where they exist `OSXSAVE` and `FSGSBASE`.
+
+**Programs** are built for `x86_64-unknown-linux-gnu`, without the standard library and with a linker script of their own. The target `x86_64-unknown-none`, which the kernel stays on, cannot use SSE.
 
 ## Types and signatures
 
@@ -143,9 +183,23 @@ pub struct RegisterFormat {
     pub call_length: u64,
 }
 
+/// How the processor saves its vector registers.
+#[derive(Clone, Copy)]
+pub struct VectorFormat {
+    /// How many bytes they take in a Thread of 2,048 bytes, and in one of 4,096. The
+    /// second is 0 if there are no such Threads. Both are multiples of 8.
+    pub small: usize, pub large: usize,
+    /// The first values: words that are not 0, by their position.
+    pub initial: [(usize, u64); 2],
+}
+// `Machine` gets the field `vectors: VectorFormat`.
+
 // kcore::cap
+/// Whether a Thread has 2,048 or 4,096 bytes.
+pub enum ThreadSize { Small, Large }
 pub enum Cap {
     // ...
+    Thread { object: PhysAddr, size: ThreadSize },
     PageTable { object: PhysAddr, mapped: Option<PhysAddr> },
     AddressSpace { object: PhysAddr },
     Page { object: PhysAddr, rights: Rights, device: bool, mapped: Option<PhysAddr> },
@@ -197,6 +251,16 @@ impl Core {
     pub fn top_table(&self) -> Option<PhysAddr>;
     /// Reports whether old translations must go, and forgets it.
     pub fn take_flush(&mut self) -> bool;
+    /// Returns the size of the Thread whose vector registers the processor holds, if
+    /// that is not the current one. The kernel must then save them.
+    pub fn vectors_to_save(&self) -> Option<ThreadSize>;
+    /// Stores the saved vector registers in their owner, and forgets it. Does nothing
+    /// without one. Later bytes of the buffer are ignored.
+    pub fn save_vectors(&mut self, buffer: &[u8; VECTOR_BYTES]);
+    /// Copies the vector registers of the current Thread to the start of the buffer,
+    /// and makes it their owner. Returns `None` if it is the owner already, or if there
+    /// is no current Thread. Call `save_vectors` before.
+    pub fn load_vectors(&mut self, buffer: &mut [u8; VECTOR_BYTES]) -> Option<ThreadSize>;
 }
 pub enum BootObject { Thread, AddressSpace }
 
