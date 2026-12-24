@@ -1,6 +1,7 @@
 //! The quality gates and how they are run.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -364,13 +365,33 @@ fn arm() -> Result<String> {
 /// Runs the bounded proofs. Kani uses its own compiler, not the one that builds
 /// the kernel.
 fn kani() -> Result<String> {
-    // Three at a time, because one proof can need more than a gigabyte.
-    let arguments = ["kani", "-p", "kcore", "-j", "3", "--output-format", "terse"];
+    let jobs = proofs_at_once(&fs::read_to_string("/proc/meminfo").unwrap_or_default()).to_string();
+    let arguments = [
+        "kani",
+        "-p",
+        "kcore",
+        "-j",
+        &jobs,
+        "--output-format",
+        "terse",
+    ];
     cargo("kani", &arguments)?;
     match sum_before(&read_log("kani")?, " successfully verified harnesses") {
         0 => Err("no proof ran".to_owned()),
         proofs => Ok(format!("{proofs} proofs")),
     }
+}
+
+/// Returns how many proofs may run at once: one for each 8 GiB of RAM, from 1 to 3.
+/// The largest proof needs about 5 GiB. `memory` is the text of `/proc/meminfo`.
+/// Where that does not exist, proofs run one at a time.
+fn proofs_at_once(memory: &str) -> u64 {
+    let total = memory
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:")?.strip_suffix("kB"))
+        .and_then(|number| number.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    (total / (8 << 20)).clamp(1, 3)
 }
 
 /// Builds the old kernel without booting it, because it hangs at random.
@@ -380,4 +401,16 @@ fn legacy() -> Result<String> {
         .env("CARGO_BUILD_JOBS", JOBS);
     logged("legacy", &mut make)?;
     Ok("built, not booted".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_machines_run_one_proof_at_a_time() {
+        let of = |gib: u64| proofs_at_once(&format!("MemTotal: {} kB\nMemFree: 1 kB\n", gib << 20));
+        assert_eq!([7, 8, 15, 16, 29, 64].map(of), [1, 1, 1, 2, 3, 3]);
+        assert_eq!(proofs_at_once(""), 1);
+    }
 }

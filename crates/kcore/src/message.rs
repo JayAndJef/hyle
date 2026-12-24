@@ -2154,6 +2154,7 @@ mod proofs {
     /// receive stays in its queue. Any other is Ready after a call and Stopped after
     /// a fault.
     #[kani::proof]
+    #[kani::solver(kissat)]
     #[kani::unwind(5)]
     fn a_dying_reply_lets_go_of_its_thread() {
         let mut rams = [const { Ram([0; 32]) }; 3];
