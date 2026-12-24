@@ -26,9 +26,9 @@ type Result<T = ()> = std::result::Result<T, String>;
 #[derive(Parser)]
 #[command(bin_name = "cargo xtask")]
 enum Command {
-    /// Runs every gate except Kani, the random sequences, QEMU and the legacy build
+    /// Runs the quick gates
     Check,
-    /// Runs every gate
+    /// Runs every gate, about half an hour
     Ci,
     /// Runs one gate
     Gate {

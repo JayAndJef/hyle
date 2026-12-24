@@ -22,6 +22,9 @@ enum Stage {
     Quick,
     /// In `cargo xtask ci`, after the quick gates.
     Slow,
+    /// In `cargo xtask ci`, after the slow gates and alone, because it uses every
+    /// processor.
+    Busy,
     /// In `cargo xtask ci`, last and alone, because a busy computer could make a
     /// boot exceed its time limit.
     Last,
@@ -71,7 +74,7 @@ const GATES: [Gate; 13] = [
     },
     Gate {
         name: "miri",
-        stage: Stage::Quick,
+        stage: Stage::Busy,
         run: miri,
     },
     Gate {
@@ -113,8 +116,9 @@ const GATES: [Gate; 13] = [
 pub fn run_all(everything: bool) -> Result {
     let mut failed = run_stage(Stage::Quick);
     if everything {
-        failed.extend(run_stage(Stage::Slow));
-        failed.extend(run_stage(Stage::Last));
+        for stage in [Stage::Slow, Stage::Busy, Stage::Last] {
+            failed.extend(run_stage(stage));
+        }
     }
     if failed.is_empty() {
         println!("all gates passed");

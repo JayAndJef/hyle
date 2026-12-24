@@ -17,8 +17,8 @@ cargo xtask qemu
 | Command | Also needs |
 |---|---|
 | `cargo xtask docs` | `cargo install --locked mdbook@0.5.4` |
-| `cargo xtask check` | The above, and `rustup toolchain install nightly-2026-12-01 -c miri,rust-src` |
-| `cargo xtask ci` | The above, `make`, `curl`, `tar`, and Kani: `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup` |
+| `cargo xtask check` | The above |
+| `cargo xtask ci` | The above, `make`, `curl`, `tar`, Miri: `rustup toolchain install nightly-2026-12-01 -c miri,rust-src`, and Kani: `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup` |
 
 ## The previous kernel
 
