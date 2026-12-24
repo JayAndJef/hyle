@@ -200,6 +200,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "archive",
+ "protocol",
+ "runtime",
 ]
 
 [[package]]
@@ -317,6 +319,16 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "protocol",
+]
+
+[[package]]
+name = "runtime"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+ "protocol",
+ "runtime",
 ]
 
 [[package]]

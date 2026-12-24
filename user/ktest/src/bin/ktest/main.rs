@@ -20,6 +20,7 @@ mod devices;
 mod kit;
 mod maps;
 mod messages;
+mod servers;
 mod threads;
 mod vectors;
 
@@ -54,6 +55,7 @@ fn main(info: &'static BootInfo) -> ! {
     maps::run(info);
     threads::run(info);
     messages::run();
+    servers::run();
     devices::run(info);
     vectors::run(info);
     say!("ktest: passed");

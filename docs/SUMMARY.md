@@ -29,6 +29,7 @@
 - [Messages](design/messages.md)
 - [Devices](design/devices.md)
 - [The root program](design/root.md)
+- [The runtime](design/runtime.md)
 
 # Working on locOS
 

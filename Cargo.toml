@@ -8,6 +8,7 @@ members = [
     "kernel",
     "user/ktest",
     "user/root",
+    "user/runtime",
     "xtask",
 ]
 exclude = ["legacy"]

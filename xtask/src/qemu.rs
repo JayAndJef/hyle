@@ -258,21 +258,27 @@ pub fn boot_all() -> Result<String> {
         Some(reason) => format!("AVX-512 NOT TESTED ({reason})"),
     };
 
-    let stopped = |program: &str, start, end| {
+    let stopped = |program: &str, start, end, cpu: Cpu, registers| {
         let expected = Expected {
             code: FAILED,
             start,
             end,
-            registers: Cpu::Max.report(),
+            registers,
         };
         let iso = build_iso(program, Build::Debug)?;
-        boot_once(&iso, pc(Cpu::Max), &expected).map_err(|reason| format!("{program}: {reason}"))
+        boot_once(&iso, pc(cpu), &expected).map_err(|reason| format!("{program}: {reason}"))
     };
     let ended = "ERROR no Thread is left to run";
-    stopped("end_self", ended, String::new())?;
+    let report = Cpu::Max.report();
+    stopped("end_self", ended, String::new(), Cpu::Max, report)?;
     for test in &FORBIDDEN {
         let end = format!(", error code {}", test.code);
-        stopped(test.program, test.fault, end)?;
+        stopped(test.program, test.fault, end.clone(), Cpu::Max, report)?;
+        // QEMU cannot imitate AVX-512, so there it would be a fault in any case. Only a
+        // processor that has it shows whether the kernel forbids it.
+        if test.program == "use_avx512" && missing_for_avx_512().is_none() {
+            stopped(test.program, test.fault, end, Cpu::Host, Some(AVX_512))?;
+        }
     }
     let count = FORBIDDEN.len();
     Ok(format!(
