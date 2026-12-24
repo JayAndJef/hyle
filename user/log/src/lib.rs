@@ -71,7 +71,8 @@ pub struct LogServer<P, C = SystemCalls> {
 
 impl<P: Port, C: RootCalls> LogServer<P, C> {
     /// Tells the root program to signal this Notification when a program ends. The
-    /// [`Slots`](runtime::server::Slots) of the server name the same one.
+    /// [`Slots`](runtime::server::Slots) of the server name the same one. Then it sends the
+    /// end of a line, because an earlier server may have ended within one.
     ///
     /// # Errors
     /// As for [`Root::listen`].
