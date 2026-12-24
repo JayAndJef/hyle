@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::gates::JOBS;
-use crate::run::{command, logged, root};
+use crate::run::{KERNEL_TARGET, PROGRAM_TARGET, command, logged, root};
 use crate::sources;
 
 /// Builds everything into `target/site`.
@@ -34,31 +34,21 @@ pub fn build() -> Result<String> {
             .env("RUSTDOCFLAGS", "-D warnings")
             .env("CARGO_BUILD_JOBS", JOBS),
     )?;
-    let mut kernel = command(
-        "cargo",
-        &[
-            "doc",
-            "-p",
-            "kernel",
-            "-p",
-            "ktest",
-            "--target",
-            "x86_64-unknown-none",
-        ],
-    );
-    logged(
-        "docs-kernel",
-        kernel
-            .args(flags)
-            .env("RUSTDOCFLAGS", "-D warnings")
-            .env("CARGO_BUILD_JOBS", JOBS),
-    )?;
     let target = root().join("target");
     copy_dir(&target.join("doc"), &target.join("site/api"))?;
-    copy_dir(
-        &target.join("x86_64-unknown-none/doc"),
-        &target.join("site/api-kernel"),
-    )?;
+    for (package, triple) in [("kernel", KERNEL_TARGET), ("ktest", PROGRAM_TARGET)] {
+        let mut bare = command("cargo", &["doc", "-p", package, "--target", triple]);
+        logged(
+            &format!("docs-{package}"),
+            bare.args(flags)
+                .env("RUSTDOCFLAGS", "-D warnings")
+                .env("CARGO_BUILD_JOBS", JOBS),
+        )?;
+        copy_dir(
+            &target.join(triple).join("doc"),
+            &target.join("site").join(format!("api-{package}")),
+        )?;
+    }
     let site = target.join("site");
     check_links(&site)?;
     Ok(format!("open {}", site.join("index.html").display()))
@@ -93,7 +83,8 @@ fn check_links(site: &Path) -> Result {
         let name = page.strip_prefix(site).unwrap_or(&page).to_path_buf();
         // rustdoc checks the links of its own pages. The other two repeat or
         // move the contents of the real pages.
-        if name.starts_with("api") || name.starts_with("api-kernel") {
+        let references = ["api", "api-kernel", "api-ktest"];
+        if references.iter().any(|folder| name.starts_with(folder)) {
             continue;
         }
         if name == Path::new("print.html") || name == Path::new("404.html") {

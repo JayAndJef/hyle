@@ -7,6 +7,13 @@ use std::process::Command;
 
 use crate::Result;
 
+/// What the kernel is compiled for: no system, and no vector registers.
+pub const KERNEL_TARGET: &str = "x86_64-unknown-none";
+
+/// What programs are compiled for. They take only the use of vector registers from it,
+/// and nothing of Linux.
+pub const PROGRAM_TARGET: &str = "x86_64-unknown-linux-gnu";
+
 /// Returns the top folder of the repository.
 pub fn root() -> PathBuf {
     // Cargo sets this when it starts the tool. The value from when it was built

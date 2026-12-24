@@ -12,6 +12,12 @@ PHDRS
 
 SECTIONS
 {
+    /* Tables for unwinding after a panic, which our programs never do. The last kind
+       holds the address of a function for that, `rust_eh_personality`, which does not
+       exist here. It must come before `.data`. Code that called the function would
+       still fail to link. */
+    /DISCARD/ : { *(.eh_frame*) *(.gcc_except_table*) *(.data.*DW.ref.*) }
+
     . = 0x400000;
     .text : { *(.text .text.*) } :text
 
@@ -22,5 +28,5 @@ SECTIONS
     .data : { *(.data .data.*) *(.got .got.*) } :data
     .bss : { *(.bss .bss.*) *(COMMON) } :data
 
-    /DISCARD/ : { *(.eh_frame*) *(.note .note.*) *(.comment*) }
+    /DISCARD/ : { *(.note .note.*) *(.comment*) }
 }
