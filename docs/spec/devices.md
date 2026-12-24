@@ -36,7 +36,7 @@ Two kinds of capability name a range of numbers instead of an object in RAM:
 **After a signal, the driver must call `acknowledge`** before it hears of the same interrupt again. The order for a driver is:
 
 1. `bind`, and serve the device once. It may have called before, and some devices call only once until they are served.
-2. `wait`.
+2. `wait`, or `recv` with the Notification if it has clients too.
 3. Serve the device.
 4. `acknowledge`, and back to step 2.
 
@@ -72,7 +72,7 @@ The first program gets Untypeds of **device memory** for the physical addresses 
 - The kernel never reads, writes or clears device memory.
 - Pages of it are mapped without caching, so that every access reaches the device, in order.
 - An access to an address where no device is can stop the computer.
-- The boot information says at which physical address each of these Untypeds starts, and where the firmware's tables are. Those say which PCI device uses which line.
+- The boot information says at which physical address each of these Untypeds starts, where the screen is, and where the firmware's tables are. The tables say which PCI device uses which line.
 - A driver finds the address of its device in the device's configuration, and needs the Page at exactly that place. `retype` hands out addresses in order, so a server can split an Untyped into halves until it has the right piece.
 
 ## Example

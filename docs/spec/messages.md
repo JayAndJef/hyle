@@ -2,7 +2,7 @@
 
 Threads talk to each other through three objects. An **Endpoint** passes messages, a **Reply** brings back the answer to one message, and a **Notification** collects signals. The kernel also uses messages to report faults.
 
-**Not done:** waiting for a message and a signal at the same time, sending without waiting, and time limits. A Thread that sends to a server that never answers waits for ever.
+**Not done:** sending without waiting, and time limits. A Thread that sends to a server that never answers waits for ever.
 
 ## A message
 
@@ -54,6 +54,20 @@ A Notification holds 64 bits, all 0 at first. It never makes a sender wait.
 
 Giving each source a badge with one bit of its own tells the receiver which sources have signalled, but not how often.
 
+## Waiting for a message or a signal
+
+A server often waits for two things: requests from its clients, and signals, for example from its device. So `recv` and `reply_recv` can name a Notification besides the Endpoint. The call then returns for whichever comes first, a message *or* a signal, and says which one it was.
+
+- If bits are set already, the call takes them all, clears them and returns at once, also if a message is waiting. So clients that send all the time cannot hide an interrupt. The message waits for the next `recv`.
+- Otherwise it takes the first message, or waits.
+- While the Thread waits, it is in the queue of the Endpoint, and the Notification is **used** by it. The next `signal` or interrupt there wakes the Thread, which leaves the queue. It gets the bits, and the Notification stays clear.
+- A signal does not touch the Reply. It is as free afterwards as before.
+- When a message comes, the Notification is free again. Later signals set its bits, and the next `recv` finds them.
+
+**One receiver for each Notification.** `recv` and `reply_recv` fail with `NotificationInUse` if another Thread uses the Notification in this way or waits there in `wait`. `wait` fails in the same way while a receiver uses it. If bits are set, nobody does either, so no call fails for this reason then.
+
+**If the Notification dies** while a Thread uses it, the Thread goes on waiting, for messages alone. This is the same as for a Reply. Revoking the capability that the Thread has named changes nothing as long as the Notification lives: the Thread can still get one signal.
+
 ## Faults
 
 A Thread can have an Endpoint for its faults, in its slot 3. If the Thread causes a fault, the kernel sends a message there for it, as if the Thread had used `call`:
@@ -85,6 +99,8 @@ Other programs can send a message with the label `0xfa17` too. A handler must us
 | The Reply dies while the Thread waits for its answer | The call returns `NoReply`: the message has arrived, but no answer will come | It is Stopped |
 | Another Thread stops it | It is Stopped. The call returns `Cancelled` or `NoReply`, as above, once it is started again | It is Stopped |
 | Another Thread destroys it | It is gone | It is gone |
+
+A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. So the first row is about that Endpoint, and not about a Notification that the call has named too. However the wait ends, that Notification is free afterwards.
 
 Apart from the result of the call, no register changes. After a fault, none does.
 
@@ -119,3 +135,12 @@ A client asks a server to add two numbers. The server has the Endpoint in slot 1
 | 4 | Continues with label 0 and word 42 | |
 
 If somebody revokes the Untyped of the Reply between steps 2 and 3, the client's `call` returns `NoReply`.
+
+Now the server also drives a device. Its interrupt is connected with a Notification in slot 12, with badge 1. The server names slot 12 in every `recv` and `reply_recv`:
+
+| Step | Client | Server |
+|---|---|---|
+| 1 | | `recv(0:10, reply 0:11, notification 0:12)`: waits |
+| 2 | | The device interrupts. The call returns a signal with the bits 1. Slot 11 is still free |
+| 3 | `call(0:7, label 1, words 20, 22)`: waits | Serves the device, and calls `acknowledge` |
+| 4 | | `recv(0:10, reply 0:11, notification 0:12)`: returns the message at once |

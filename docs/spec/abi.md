@@ -58,13 +58,13 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 
 `access` has the same three bits. Here an unknown bit is an error, because a program that asks for an access it does not get would only notice when it faults.
 
-The two debug calls need no capability, so they exist only in debug builds of the kernel. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result.
+The two debug calls need no capability, so they exist only in kernels that are built for tests, with the feature `testing`. In every other kernel they fail with `InvalidCall`. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result.
 
 ## Messages
 
 The calls 15 to 19 use more registers than the others:
 
-| Register | Before the call | After `call`, `recv` and `reply_recv` |
+| Register | Before the call | After `call`, and after `recv` and `reply_recv` with a message |
 |---|---|---|
 | `rdi` | The slot of the Endpoint, or of the Reply for `reply` | The badge. 0 after `call` |
 | `rsi` | The label | The label |
@@ -72,7 +72,11 @@ The calls 15 to 19 use more registers than the others:
 | `r12` | The slot of a capability to send, or 0 | 0 |
 | `r13` | The slot for a capability that arrives, or 0 | Unchanged |
 | `r14` | The slot of the Reply for `recv` and `reply_recv`, or 0. `reply_recv` needs one | Unchanged |
-| `r15` | Anything | Bit 0 is 1 if a capability has arrived. The other bits are 0, and may get a meaning later |
+| `r15` | The slot of a Notification for `recv` and `reply_recv`, or 0 | Bit 0 is 1 if a capability has arrived. Bit 1 is 1 if this is a signal and not a message. The other bits are 0, and may get a meaning later |
+
+If `recv` or `reply_recv` returns [a signal](messages.md#waiting-for-a-message-or-a-signal), `r15` is 2, `rdi` holds the bits, and `rsi`, `rdx`, `r10`, `r8`, `r9` and `r12` are 0. `r13` and `r14` are unchanged. The bits can look like a badge, so a program must look at `r15` first.
+
+**The kernel overwrites `r15`.** A server that names a Notification must put its slot there again before each call. If it forgets that, the call finds the number 0, 1 or 2 there: it waits for messages alone, or takes the capability in slot 1 or 2 for a Notification.
 
 If the call fails, only `rax` changes. After `send` and `reply`, too.
 
@@ -112,12 +116,13 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 | 26 | `NoReply` |
 | 27 | `OutOfRange` |
 | 28 | `InvalidInterrupt` |
+| 29 | `NotificationInUse` |
 
 ## The first program
 
 The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it, with priority 63, the highest. When it starts:
 
-- `rdi` holds the address of the **boot information**, one Page that the program can only read.
+- `rdi` holds the address of the **boot information**, two Pages in a row that the program can only read.
 - `rsp` points to the end of a stack of 64 KiB. The Page below the stack is not mapped, so using too much stack is a fault.
 - All other registers are 0. All flags are clear, except the one that lets interrupts in, which a program cannot change.
 - **Floating point is not available.** Using x87, MMX, SSE or AVX registers is a fault, because the kernel does not save them yet. Compilers use SSE for ordinary code on x86-64, so the program must be built without it, for example for the Rust target `x86_64-unknown-none`.
@@ -146,14 +151,44 @@ Every field is a 64-bit number, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6c6f_634f_5300_0002`: "locOS" and the version of this layout |
+| `magic` | `0x6c6f_634f_5300_0003`: "locOS" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
 | `firmware` | The physical address of the firmware's root table (RSDP), or 0 if there is none |
-| `untyped` | 200 numbers: for each Untyped of RAM, its size as a power of two. The rest are 0 |
-| `devices` | 150 pairs of numbers: for each Untyped of device memory, its physical address, and its size as a power of two. The rest are 0 |
+| `archive` | The address of the [archive](archive.md) in the program's memory, or 0 if there is none |
+| `archive_size` | Its size in bytes, or 0 |
+| `clock_rate` | How often the processor's counter, which `rdtsc` reads, counts in one second. Never 0 |
+| `clock_is_steady` | 1 if the processor promises that the counter always runs at this speed. Otherwise 0 |
+| `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
+| `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
+| `devices` | 150 pairs of numbers: the same for each Untyped of device memory |
 
-The Untyped at position 0 of `untyped` is in slot 6, the next one in slot 7, and so on. Those of device memory follow: the first is in slot 6 + `untyped_count`. The list does not say where in RAM the others are.
+The Untyped at position 0 of `untyped` is in slot 6, the next one in slot 7, and so on. Those of device memory follow: the first is in slot 6 + `untyped_count`.
 
-**Example:** a computer with 512 MiB might give `untyped_count` 9 and sizes starting with 28, 27, 26. Slot 6 then holds an Untyped of 2^28 bytes, which is 256 MiB. Slot 15 holds the first one of device memory.
+The physical addresses are for drivers whose devices read and write RAM. `retype` places objects in order, so a server can work out where each of its Pages is. The addresses give no access to anything.
+
+**Example:** a computer with 512 MiB might give `untyped_count` 9 and an `untyped` that starts with the pairs (`0x1000_0000`, 28), (`0x800_0000`, 27). Slot 6 then holds an Untyped of 2^28 bytes, which is 256 MiB. Slot 15 holds the first one of device memory.
+
+### The archive
+
+The bootloader can load a second file for the first program, the [archive](archive.md) with other programs. The kernel maps it at a multiple of 4,096, and the program can only read it. The kernel does not look inside.
+
+- The bytes from `archive` + `archive_size` to the end of the last Page can be anything.
+- The archive can have at most 512 MiB. The kernel does not start with a larger one.
+- Like the program's own Pages, those of the archive have no capability and come from no Untyped. Their RAM is never used for something else.
+
+### The screen
+
+Each pixel is one number of `bits_per_pixel` bits, in which every colour has some of the bits. The fields, in this order:
+
+| Field | Meaning |
+|---|---|
+| `address` | The physical address of the first pixel, at the top left. It lies in one of the Untypeds of device memory, but not always at the start of a Page |
+| `width`, `height` | How many pixels there are in a row, and how many rows |
+| `row_size` | How many bytes there are from the start of one row to the start of the next |
+| `bits_per_pixel` | The size of a pixel |
+| `red_shift`, `red_size` | The position of the lowest bit of red, and how many bits it has |
+| `green_shift`, `green_size`, `blue_shift`, `blue_size` | The same for the other colours |
+
+If the bootloader reports several screens, this is the first one. A screen that does not work in this way counts as none.
