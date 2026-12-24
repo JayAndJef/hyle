@@ -231,7 +231,7 @@ Error: the program is not one of the caller: `NotFound`.
 
 The answer comes when the whole family of the program is gone. All that it had is free then.
 
-If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
+If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. A program has ended when its whole family is gone, so what counts is the end of the cleaning, and not when it was stopped. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
 
 Errors, in order:
 
