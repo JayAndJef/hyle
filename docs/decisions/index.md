@@ -80,7 +80,7 @@ Servers build those from kernel objects. A server tells its callers apart by bad
 
 ## 20. Agents are used mainly to check each other
 
-At most three run at once. The core is small and tightly connected, so more would get in each other's way.
+There is no limit on how many run at once. The core is small and tightly connected, so agents that change code at the same time work on separate files. Only the lead session runs QEMU, one VM at a time.
 
 ## 21. All documentation follows one writing guide
 
