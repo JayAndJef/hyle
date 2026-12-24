@@ -183,7 +183,7 @@ fn ktest_passes() -> Expected {
 }
 
 /// Makes sure that no other VM of ours runs until the returned file is closed.
-/// Several at once have been linked to a crash of the development laptop.
+/// Several at once can overload the computer.
 ///
 /// The file lies outside the repository, because each git worktree has a target
 /// folder of its own.

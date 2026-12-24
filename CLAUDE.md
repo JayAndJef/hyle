@@ -6,7 +6,7 @@ Read `docs/status.md` first. Read `docs/style.md` before writing docs or comment
 
 - `cargo xtask check` before a commit: the quick gates, about a minute. For docs alone, the gates `prose` and `docs` are enough.
 - `cargo xtask gate miri` only after a major change to Rust code, about 10 minutes. Major means new features, changes to `unsafe` code or `mem.rs`, and changes to how objects are made, linked or destroyed. Renames, new types, tests, tools and docs are not.
-- `cargo xtask ci` before a milestone closes or a pull request is merged, because GitHub does not run it: every gate, about half an hour. Adds Miri, Kani, the random sequences, QEMU and the legacy build.
+- `cargo xtask ci` only when asked to: every gate, about half an hour. GitHub does not run it either. Adds Miri, Kani, the random sequences, QEMU and the legacy build.
 - `cargo xtask gate <name>` for one gate. Full logs are in `target/xtask/<name>.log`.
 
 ## Rules
@@ -14,7 +14,7 @@ Read `docs/status.md` first. Read `docs/style.md` before writing docs or comment
 - **Never weaken a spec, invariant, test or proof to make something pass.** Stop and report the conflict.
 - Change only the files your task names.
 - Changes to `docs/spec/` or `crates/kcore/src/invariants.rs` go in a commit of their own.
-- Only the lead session runs QEMU, one VM at a time. Several at once have crashed the laptop.
+- Only the lead session runs QEMU, one VM at a time. Several at once can overload the computer.
 - `kcore` decides and `kernel` carries it out. If logic can live in `kcore`, it does.
 - In `kcore`, `unsafe` appears only in `mem.rs`. Avoid `dyn`, function pointers, closures and complex generics there, because Verus supports only part of Rust. Tests may use them.
 - A change in behaviour updates its docs in the same commit.
