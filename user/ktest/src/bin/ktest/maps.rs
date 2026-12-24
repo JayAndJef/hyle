@@ -3,16 +3,17 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{Error, SlotName, object, rights};
+use abi::{BootInfo, Error, SlotName, object, rights};
 use ktest::kernel;
 
 use crate::kit::{DATA, HIGHEST, Kit, PAGE, SPACE, TABLE, is_stopped};
 
 /// Runs all tests of this module.
-pub fn run() {
+pub fn run(info: &BootInfo) {
     example();
     shared_page();
     access();
+    made_at_boot(info);
     old_translations();
     second_address_space();
 }
@@ -26,7 +27,7 @@ fn write_and_read(address: u64, value: u64) {
     assert_eq!(unsafe { place.read_volatile() }, value);
 }
 
-/// What a Thread that runs [`touch`] has read.
+/// 1 if a Thread that runs [`touch`] has got to its end, otherwise 0.
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
 
 /// Reads from the address `address`, and writes the same back if bit 0 is set.
@@ -40,7 +41,7 @@ extern "C" fn touch(address: u64) -> ! {
         // SAFETY: as above.
         unsafe { place.write_volatile(value) };
     }
-    TOUCHED.store(value, Ordering::SeqCst);
+    TOUCHED.store(1, Ordering::SeqCst);
     loop {
         kernel::yield_now();
     }
@@ -108,6 +109,24 @@ fn access() {
     kit.map(page, SPACE, address, rights::READ);
     assert!(can_touch(&mut kit, address));
     assert!(!can_touch(&mut kit, address | 1), "wrote to a constant");
+    kit.finish();
+}
+
+/// The program can read the boot information and the archive, from the first Page to
+/// the last one, and cannot write to them.
+fn made_at_boot(info: &BootInfo) {
+    let mut kit = Kit::new();
+    let start = &raw const *info as u64;
+    let mut check = |start: u64, bytes: u64| {
+        for address in [start, start + bytes - 8] {
+            assert!(can_touch(&mut kit, address), "no read at {address:#x}");
+            assert!(!can_touch(&mut kit, address | 1), "wrote to {address:#x}");
+        }
+    };
+    check(start, BootInfo::SPACE as u64);
+    if info.archive != 0 {
+        check(info.archive, info.archive_size.next_multiple_of(PAGE));
+    }
     kit.finish();
 }
 

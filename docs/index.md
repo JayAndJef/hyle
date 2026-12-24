@@ -15,6 +15,8 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 |---|---|
 | `crates/kcore` | The kernel's logic. It touches no hardware, so its tests run on an ordinary computer |
 | `crates/abi` | Definitions shared by the kernel and programs, such as system call numbers |
+| `crates/archive` | Writing and reading the [archive](spec/archive.md), the file with other programs |
+| `crates/protocol` | What all servers and clients share: [requests, answers and errors](spec/protocol.md) as Rust types |
 | `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
 | `legacy` | The previous kernel, where drivers and memory management ran inside the kernel. It still builds and is kept for reference |
@@ -33,4 +35,4 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html) and [`kernel`](api-kernel/kernel/index.html).

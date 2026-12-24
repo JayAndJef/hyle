@@ -207,7 +207,8 @@ impl Message {
 /// What a Thread has received.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Received {
-    /// The badge of the capability that the sender used, or 0 for an answer.
+    /// The badge of the capability that the sender used, or 0 for an answer. The bits
+    /// of the Notification for a signal.
     pub badge: u64,
     /// What the message is about.
     pub label: u64,
@@ -215,11 +216,14 @@ pub struct Received {
     pub words: [u64; 4],
     /// Whether a capability has arrived in the slot named for it.
     pub has_capability: bool,
+    /// Whether this is a signal and not a message.
+    pub is_signal: bool,
 }
 
 /// Makes a system call that uses the registers for messages. `object` is an
-/// Endpoint or a Reply, `target` the slot for a capability that arrives, and
-/// `reply` the slot of a Reply. Each of the last two can be 0.
+/// Endpoint or a Reply, `target` the slot for a capability that arrives, `reply` the
+/// slot of a Reply, and `notification` that of a Notification. Each of the last three
+/// can be 0.
 ///
 /// # Errors
 /// Whatever the kernel returns.
@@ -229,6 +233,7 @@ fn message_call(
     message: Message,
     target: u64,
     reply: u64,
+    notification: u64,
 ) -> Result<Received, Error> {
     let [mut a, mut b, mut c, mut d] = message.words;
     let (mut badge, mut label) = (object.raw(), message.label);
@@ -248,7 +253,7 @@ fn message_call(
             inlateout("r12") message.capability => _,
             in("r13") target,
             in("r14") reply,
-            lateout("r15") arrived,
+            inlateout("r15") notification => arrived,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -260,6 +265,7 @@ fn message_call(
         label,
         words: [a, b, c, d],
         has_capability: arrived & abi::arrived::CAPABILITY != 0,
+        is_signal: arrived & abi::arrived::SIGNAL != 0,
     })
 }
 
@@ -268,7 +274,7 @@ fn message_call(
 /// # Errors
 /// As the specification of `send` says.
 pub fn send(endpoint: SlotName, message: Message) -> Result<(), Error> {
-    message_call(number::SEND, endpoint, message, 0, 0).map(drop)
+    message_call(number::SEND, endpoint, message, 0, 0, 0).map(drop)
 }
 
 /// Sends a message and waits for the answer. A capability that comes with it goes
@@ -277,7 +283,7 @@ pub fn send(endpoint: SlotName, message: Message) -> Result<(), Error> {
 /// # Errors
 /// As the specification of `call` says.
 pub fn call_endpoint(endpoint: SlotName, message: Message, target: u64) -> Result<Received, Error> {
-    message_call(number::CALL, endpoint, message, target, 0)
+    message_call(number::CALL, endpoint, message, target, 0, 0)
 }
 
 /// Waits for a message. `reply` is the slot of a Reply, or 0, and `target` as for
@@ -286,7 +292,22 @@ pub fn call_endpoint(endpoint: SlotName, message: Message, target: u64) -> Resul
 /// # Errors
 /// As the specification of `recv` says.
 pub fn recv(endpoint: SlotName, reply: u64, target: u64) -> Result<Received, Error> {
-    message_call(number::RECV, endpoint, Message::default(), target, reply)
+    recv_or_signal(endpoint, reply, target, 0)
+}
+
+/// Waits for a message, or for a signal of the Notification in the slot
+/// `notification`. The others are as for [`recv`].
+///
+/// # Errors
+/// As the specification of `recv` says.
+pub fn recv_or_signal(
+    endpoint: SlotName,
+    reply: u64,
+    target: u64,
+    notification: u64,
+) -> Result<Received, Error> {
+    let nothing = Message::default();
+    message_call(number::RECV, endpoint, nothing, target, reply, notification)
 }
 
 /// Answers the caller that is connected to a Reply.
@@ -294,7 +315,7 @@ pub fn recv(endpoint: SlotName, reply: u64, target: u64) -> Result<Received, Err
 /// # Errors
 /// As the specification of `reply` says.
 pub fn reply(reply: SlotName, message: Message) -> Result<(), Error> {
-    message_call(number::REPLY, reply, message, 0, 0).map(drop)
+    message_call(number::REPLY, reply, message, 0, 0, 0).map(drop)
 }
 
 /// Answers a message and waits for the next one.
@@ -307,7 +328,23 @@ pub fn reply_recv(
     message: Message,
     target: u64,
 ) -> Result<Received, Error> {
-    message_call(number::REPLY_RECV, endpoint, message, target, reply.raw())
+    reply_recv_or_signal(endpoint, reply, message, target, 0)
+}
+
+/// Answers a message, and waits for the next one or for a signal of the Notification
+/// in the slot `notification`.
+///
+/// # Errors
+/// As the specification of `reply_recv` says.
+pub fn reply_recv_or_signal(
+    endpoint: SlotName,
+    reply: SlotName,
+    message: Message,
+    target: u64,
+    notification: u64,
+) -> Result<Received, Error> {
+    let number = number::REPLY_RECV;
+    message_call(number, endpoint, message, target, reply.raw(), notification)
 }
 
 /// Sets the bits of the capability's badge in a Notification.
@@ -324,7 +361,7 @@ pub fn signal(notification: SlotName) -> Result<(), Error> {
 /// As the specification of `wait` says.
 pub fn wait(notification: SlotName) -> Result<u64, Error> {
     let object = notification;
-    message_call(number::WAIT, object, Message::default(), 0, 0).map(|received| received.badge)
+    message_call(number::WAIT, object, Message::default(), 0, 0, 0).map(|received| received.badge)
 }
 
 /// Puts a capability for a part of a range of interrupts or ports into a slot.

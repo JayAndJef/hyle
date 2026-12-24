@@ -10,7 +10,7 @@ use super::{Op, Run};
 use crate::common::device::Work;
 use crate::common::model::{Capability, Kind};
 use crate::common::wires::{INTERRUPTS, Wire, wire};
-use crate::common::{ACKNOWLEDGE, BIND, Call, Demand, MESSAGE_OF, NARROW, Request, WAIT};
+use crate::common::{ACKNOWLEDGE, BIND, Call, Demand, MESSAGE_OF, NARROW, RECV, Request, WAIT};
 
 /// Few numbers, so that the steps meet each other: three lines that report changes,
 /// three that stay active, two messages, and two numbers without a line.
@@ -215,7 +215,17 @@ impl Run {
             }
         }
         if bell != 0 && dice.roll(2) == 0 {
-            let _ = self.os.ask(&Request::new(WAIT, bell));
+            let mut request = Request::new(WAIT, bell);
+            if dice.roll(2) == 0 {
+                // It waits for messages too.
+                self.need(op, Kind::Endpoint, |_, _| true);
+                let endpoint = self.name_of(caller, dice, |cap| cap.kind == Kind::Endpoint);
+                request = Request {
+                    notification: bell,
+                    ..Request::new(RECV, endpoint.unwrap_or(1))
+                };
+            }
+            let _ = self.os.ask(&request);
         }
         if self.os.model().can_come(number) && dice.roll(2) == 0 {
             self.os.interrupt(number);

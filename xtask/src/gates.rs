@@ -192,6 +192,7 @@ fn clippy() -> Result<String> {
     cargo("clippy", &[&args[..], &["--", "-D", "warnings"]].concat())
 }
 
+/// Checks the kernel as it is for real use, and as it is for tests.
 fn clippy_kernel() -> Result<String> {
     let args = [
         "clippy",
@@ -202,10 +203,10 @@ fn clippy_kernel() -> Result<String> {
         "--target",
         "x86_64-unknown-none",
     ];
-    cargo(
-        "clippy-kernel",
-        &[&args[..], &["--", "-D", "warnings"]].concat(),
-    )
+    let strict = ["--", "-D", "warnings"];
+    cargo("clippy-kernel", &[&args[..], &strict].concat())?;
+    let testing = ["--features", "kernel/testing"];
+    cargo("clippy-kernel", &[&args[..], &testing, &strict].concat())
 }
 
 fn test() -> Result<String> {
@@ -348,7 +349,9 @@ fn miri() -> Result<String> {
     Ok(format!("{passed} passed, {ignored} ignored"))
 }
 
-/// Runs `cargo miri test` on the portable crates with more arguments.
+/// Runs `cargo miri test` on `kcore` and `abi` with more arguments. The crates
+/// `archive` and `protocol` have nothing to find for Miri: they forbid unsafe code and
+/// use no crate that contains any.
 fn miri_tests(log: &str, arguments: &[&str]) -> Result {
     let start = [MIRI_TOOLCHAIN, "miri", "test", "-p", "kcore", "-p", "abi"];
     let mut miri = command("cargo", &[&start[..], arguments].concat());
@@ -362,7 +365,10 @@ fn arm() -> Result<String> {
     let target = "aarch64-unknown-none";
     cargo(
         "arm",
-        &["check", "-p", "abi", "-p", "kcore", "--target", target],
+        &[
+            "check", "-p", "abi", "-p", "archive", "-p", "kcore", "-p", "protocol", "--target",
+            target,
+        ],
     )
 }
 

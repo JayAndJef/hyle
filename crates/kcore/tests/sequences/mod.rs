@@ -1475,6 +1475,9 @@ fn the_sequences_with_messages_reach_every_case() {
         ("reply_recv", Error::ReplyInUse),
         ("signal", Error::MissingRight),
         ("wait", Error::MissingRight),
+        ("recv", Error::NotificationInUse),
+        ("reply_recv", Error::NotificationInUse),
+        ("wait", Error::NotificationInUse),
         ("attach", Error::MissingRight),
     ]);
     all_seen(&tally, &errors, &[]);
@@ -1531,6 +1534,12 @@ fn the_sequences_with_messages_reach_every_case() {
         "signal wakes a Thread",
         "signal sets bits",
         "wait finds bits",
+        "a receiver uses a Notification",
+        "a message frees a Notification",
+        "signal ends a recv",
+        "recv finds bits before a message",
+        "recv finds bits without a message",
+        "Receiving: its Notification dies",
         "woken with nothing left",
         "woken with some of its turn left",
         "fault: true",
@@ -1615,6 +1624,7 @@ fn the_sequences_with_devices_reach_every_case() {
         "a connection ends",
         "interrupt wakes a Thread",
         "interrupt sets bits",
+        "interrupt ends a recv",
         "a device Page is mapped",
         "a range arrives with a message",
     ];

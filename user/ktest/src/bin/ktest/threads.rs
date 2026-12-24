@@ -9,7 +9,7 @@ use ktest::{kernel, say};
 use crate::kit::{HIGHEST, Kit, MAIN, is_stopped};
 
 /// Runs all tests of this module.
-pub fn run() {
+pub fn run(info: &BootInfo) {
     priorities();
     taking_turns();
     registers_survive();
@@ -18,7 +18,7 @@ pub fn run() {
     faults();
     ending();
     background_work();
-    long_call_is_interrupted();
+    long_call_is_interrupted(info.clock_rate);
 }
 
 /// What Threads have done, in order: one digit for each step.
@@ -362,8 +362,9 @@ extern "C" fn count_turns(_: u64) -> ! {
     }
 }
 
-/// Others run again and again while a long call is not finished.
-fn long_call_is_interrupted() {
+/// Others run again and again while a long call is not finished. `second` is how often
+/// the processor's counter counts in one second.
+fn long_call_is_interrupted(second: u64) {
     let mut kit = Kit::new();
     COUNTERS[0].store(0, Ordering::Relaxed);
     let thread = kit.thread(HIGHEST, count_turns, 0);
@@ -372,13 +373,21 @@ fn long_call_is_interrupted() {
     // all of it, which takes much longer than a turn.
     let untyped = SlotName::own(BootInfo::FIRST_UNTYPED + 1);
     let target = kit.slot();
+    // SAFETY: every processor with 64-bit mode has this counter.
+    let start = unsafe { _rdtsc() };
     let result = kernel::retype(untyped, object::CAP_TABLE, 12, 1, target);
+    // SAFETY: as above.
+    let end = unsafe { _rdtsc() };
     assert_eq!(result, Ok(()));
     let turns = COUNTERS[0].load(Ordering::Relaxed);
-    say!("ktest: another Thread had {turns} turns during a long call");
+    // A turn is 10 ms, and the other Thread gives up each of its own at once.
+    let possible = (end - start) / (second / 100);
+    say!("ktest: another Thread had {turns} of {possible} turns during a long call");
     // If the call was not interrupted, there is one turn at its end, and maybe one
     // before it.
-    assert!(turns > 5, "a long call kept others from running");
+    assert!(turns > 2, "a long call kept others from running");
+    // The computer that runs QEMU can stop it for a while, so not all have to be there.
+    assert!(turns * 2 >= possible, "others had too few turns");
     assert_eq!(kernel::revoke(untyped), Ok(()));
     kit.finish();
 }

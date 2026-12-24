@@ -9,8 +9,8 @@
 //! | 272, 280 | The next and the previous Thread in the queue where it is |
 //! | 288 to 479 | The saved registers |
 //! | 480 | The rest of its turn, in units of the timer |
-//! | 488 to 543 | What it waits for: see `message` |
-//! | 544 to 2,047 | Not used, all zero |
+//! | 488 to 551 | What it waits for: see `message` |
+//! | 552 to 2,047 | Not used, all zero |
 //!
 //! `docs/spec/threads.md` specifies the order in which Threads run. The functions
 //! here keep rule 16 of the invariants. They take the address of a live Thread:

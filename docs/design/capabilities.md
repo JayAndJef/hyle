@@ -254,4 +254,4 @@ It needs no extra memory. It is slow, because step 2 takes time that grows with 
 
 The tests against the reference model cover the first and the last. For the second they notice only Pages, whose contents they compare. A unit test checks the comparison that decides it, for every kind of object.
 
-**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. That leaves 1,792 bytes for its state, of which [288 are used](threads.md#a-threads-2048-bytes). The largest register set of x86 (AVX-512) needs about 2,700 bytes, so the kernel cannot allow programs to use that one.
+**The layout of a Thread:** its 64-byte header stays zero while it lives, and its slots end at byte 256. [Threads and address spaces](threads.md#the-bytes-of-a-thread) lists the rest. A Thread of 4,096 bytes has the same layout, with more room at the end for the registers of AVX-512.
