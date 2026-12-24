@@ -5,47 +5,11 @@
 
 use protocol::Error;
 use protocol::memory::{Access, Answer, Limit, Request};
-use protocol::programs::{FillRange, SourceAddress};
 
-use crate::machine::{Frame, Machine, Place};
+pub use crate::memory::{Fill, ObjectFrames, Others, Outcome};
 
-/// What is copied into a new program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fill {
-    /// The range in the new program.
-    pub target: FillRange,
-    /// Where the Pages start in the other program. There are as many as in the range.
-    pub source: SourceAddress,
-    /// What the new program may do with the range.
-    pub access: Access,
-}
-
-/// What only the process server knows.
-pub trait Others {
-    /// Returns the place of the program with this number, if it runs and `caller` may share
-    /// memory with it: if it is a client or a server of `caller`, or created by it.
-    fn find(&self, caller: Place, program: u64) -> Option<Place>;
-}
-
-/// What happens to a program after a page fault.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use]
-pub enum Outcome {
-    /// It has got the Page and goes on.
-    Continue,
-    /// The access was forbidden, or there was no Page left to give. The process server has
-    /// to end the program.
-    Crashed,
-}
-
-/// The two frames of a program whose objects the process server makes and destroys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObjectFrames {
-    /// For its Thread.
-    pub thread: Frame,
-    /// For its Endpoint, Notifications and Replies.
-    pub objects: Frame,
-}
+use crate::machine::{Machine, Place};
+use crate::memory::Memory;
 
 /// The memory server, as the process server uses it.
 pub trait MemoryServer {
@@ -123,4 +87,67 @@ pub trait MemoryServer {
     /// destroyed before, with [`Machine::clear`] on both
     /// [`object_frames`](Self::object_frames).
     fn end(&mut self, machine: &mut impl Machine, place: Place);
+}
+
+/// Every function is the one of [`Memory`] with the same name.
+impl MemoryServer for Memory<'_> {
+    fn free_pages(&self) -> u64 {
+        self.free_pages()
+    }
+
+    fn create(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        limit: Limit,
+    ) -> Result<(), Error> {
+        self.create(machine, place, limit)
+    }
+
+    fn add_archive(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        pages: u32,
+    ) -> Result<(), Error> {
+        self.add_archive(machine, place, pages)
+    }
+
+    fn object_frames(&self, place: Place) -> Option<ObjectFrames> {
+        self.object_frames(place)
+    }
+
+    fn fill(
+        &mut self,
+        machine: &mut impl Machine,
+        target: Place,
+        source: Place,
+        fill: Fill,
+    ) -> Result<(), Error> {
+        self.fill(machine, target, source, fill)
+    }
+
+    fn request(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        request: Request,
+        others: &impl Others,
+    ) -> Result<Answer, Error> {
+        self.request(machine, place, request, others)
+    }
+
+    fn fault(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        address: u64,
+        access: Access,
+    ) -> Outcome {
+        self.fault(machine, place, address, access)
+    }
+
+    fn end(&mut self, machine: &mut impl Machine, place: Place) {
+        self.end(machine, place);
+    }
 }
