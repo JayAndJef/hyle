@@ -66,7 +66,7 @@ pub const TABLE_PAGES: u64 = 2;
 
 /// For how many Pages of a range that another program shares one Page counts towards the
 /// limit. A part of this number counts like all of it.
-pub const SHARED_PAGES_PER_PAGE: u64 = 64;
+pub const SHARED_PAGES_PER_PAGE: u64 = 63;
 
 /// The most Pages that one request can name.
 pub const MAX_PAGES: u64 = 256;
@@ -76,6 +76,9 @@ pub const MAX_RANGES: u64 = 128;
 
 /// The most shares that a program can offer to others at once.
 pub const MAX_SHARES: u64 = 128;
+
+/// How many ranges of a program can be shared by other programs.
+pub const MAX_BORROWED: u64 = 32;
 
 /// Where the bits of the access start in a word that also holds a number of Pages.
 const ACCESS_SHIFT: u32 = 32;

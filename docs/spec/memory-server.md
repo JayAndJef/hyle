@@ -11,7 +11,7 @@ What holds for all servers is in [The protocol for servers](protocol.md). How a 
 A program has **ranges** of memory: Pages in a row with the same access. Addresses outside all ranges cannot be used.
 
 - **Pages come at the first use.** `map` only notes the range. When the program first uses a Page of it, that is a fault, and the root program supplies a Page full of zeros. The program notices nothing.
-- **What `map` has promised, it keeps.** A Page counts from `map` on, not from its first use. The root program reserves RAM for it at once, and makes the PageTables. If there is too little, or only in pieces that are too small, `map` fails. So a first use never fails for lack of RAM. Nobody can predict exactly when `OutOfMemory` comes.
+- **What `map` has promised, it keeps.** A Page counts from `map` on, not from its first use. The root program sets RAM aside for it at once, and makes the PageTables. If there is too little, or only in pieces that are too small, `map` fails. So a first use never fails for lack of RAM. Nobody can predict exactly when `OutOfMemory` comes.
 - **A forbidden access ends the program:** an address outside all ranges, or a kind of access that the range does not allow. It counts as [crashed](process-server.md#how-a-program-ends).
 
 ### Access
@@ -34,12 +34,12 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 - each Page of its ranges, also if it has not been used yet, and also if others share it
 - 2 for each PageTable that its ranges need, because a PageTable has 8 KiB
-- 1 for every 64 Pages, or a part of 64, of each range that *another* program shares with it. The root program needs that for its slots. The Pages themselves do not count
+- 1 for every 63 Pages, or a part of 63, of each range that *another* program shares with it. The root program needs that for its slots. The Pages themselves do not count
 - 80 for the program itself, whether or not it can use AVX-512: 64 for the stack, 6 for its PageTables, 4 for the CapTable, 2 for the AddressSpace, 1 for the Thread, 1 for the objects of [`offer`](process-server.md#offer) and [`make`](process-server.md#make), and 2 for slots of the root program
 
-`usage` returns the sum. For its own Pages, the root program needs about 3 % more RAM than the limit says, also for slots.
+`usage` returns the sum. The root program also takes about 5 % of the RAM for itself when it starts. No program pays for that.
 
-A program can have at most 128 ranges. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program.
+A program can have at most 128 ranges. At most 32 of them can be shared by other programs. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program.
 
 ## Operations
 
@@ -124,7 +124,7 @@ Errors, in order:
 2. No program shares this with the caller: `NotFound`. The answer does not say whether the number exists.
 3. The range would end too high: `InvalidArgument` with 2.
 4. The caller has mapped it already, or something in the range is in use: `AlreadyExists`.
-5. The caller would have more than its limit, or more than 128 ranges: `LimitReached`.
+5. The caller would have more than its limit, more than 128 ranges, or more than 32 that others share: `LimitReached`.
 6. There is not enough free RAM for PageTables and slots: `OutOfMemory`.
 
 After `unmap`, the caller can map the share again, as long as it exists.

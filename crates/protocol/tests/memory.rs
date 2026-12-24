@@ -303,9 +303,10 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(memory::ARCHIVE_START, 0x7800_0000_0000);
     // The parts that the page lists.
     assert_eq!(memory::PROGRAM_PAGES, 64 + 6 + 4 + 2 + 1 + 1 + 2);
-    assert_eq!(memory::SHARED_PAGES_PER_PAGE, 64);
+    assert_eq!(memory::SHARED_PAGES_PER_PAGE, 63);
     assert_eq!(memory::MAX_PAGES, 256);
     assert_eq!((memory::MAX_RANGES, memory::MAX_SHARES), (128, 128));
+    assert_eq!(memory::MAX_BORROWED, 32);
     // After `map(0, 16, 3)`, `usage` is higher by 22: 16 Pages, and three PageTables.
     assert_eq!(16 + 3 * memory::TABLE_PAGES, 22);
 }
