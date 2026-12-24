@@ -127,9 +127,11 @@ The kernel never waits for the first use of such a register to exchange them. Pr
 
 Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` for the position and size of each one. If the last one ends after 3,520 bytes, which is what a Thread of 4,096 bytes has room for, the kernel does without AVX-512.
 
-**AMD's x87 addresses.** Many processors of AMD neither save nor load the address of the last x87 instruction, unless it has caused a fault. The kernel therefore clears these 16 bytes in the buffer before it saves, and overwrites the ones in the processor before it loads. Otherwise a Thread could see where another one has calculated.
+**AMD's x87 addresses.** Processors of AMD do not save the record of the last x87 instruction (its opcode, its address and that of its data), unless it has caused a fault. Older ones leave the old bytes in the buffer and in the processor. The kernel therefore clears the bytes 6 to 23 of the buffer before it saves, and overwrites the record in the processor before it loads. Otherwise a Thread could see where another one has calculated.
 
-**The bases of `fs` and `gs`** are ordinary words of a Thread. The kernel reads them at every entry and writes them in step 8. A processor without the instructions for that is reported at boot, and the words stay 0. The kernel itself uses neither `fs` nor `gs`.
+**Never `fninit`.** It marks the x87 registers as empty but leaves their old values, which MMX instructions can read. The first values of a new Thread are loaded from its RAM like any others. There, zeros mean "empty and 0" to `xrstor` and `fxrstor`. Only the control word and `mxcsr` are not 0.
+
+**The bases of `fs` and `gs`** are ordinary words of a Thread. The kernel reads them at every entry. It writes them in step 8, after it has cleared `fs` and `gs`: on some processors that sets the base to 0, and on others it leaves the one of the Thread before. A processor without the instructions for that is reported at boot, and the words stay 0. The kernel itself uses neither `fs` nor `gs`.
 
 **Setting it up,** in `cpu.rs`: `cr0` keeps `MP` and `NE`, and loses `TS`, which made every use a fault. `cr4` gets `OSFXSR`, `OSXMMEXCPT`, and where they exist `OSXSAVE` and `FSGSBASE`.
 
