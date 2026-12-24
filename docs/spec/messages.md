@@ -31,6 +31,7 @@ A server passes a Reply to `recv`. If the message came from a `call`, the kernel
 - A Reply is connected to at most one Thread. `recv` refuses one that is still connected to a caller.
 - The capability for the Reply is the permission to answer. The server can move it to another Thread, which then answers. A *copy* stays valid for later messages too, so the server must revoke it before it uses the Reply again.
 - If a Reply dies, its caller gets the error `NoReply`.
+- If the Endpoint dies through which a caller has sent its message, the caller gets `NoReply` too, also if the Reply lives on. The Reply is then free, as after an answer. So no caller waits for a server whose Endpoint is gone, whoever has the Reply.
 - If a Reply dies while a Thread waits to receive with it, that Thread goes on waiting without a Reply.
 - A server can receive without a Reply. A caller then gets `NoReply` at once, although the message has arrived.
 
@@ -84,7 +85,7 @@ A Thread can have an Endpoint for its faults, in its slot 3. If the Thread cause
 
 The Thread waits for the answer. **If its label is 0, the Thread continues at that address with the registers it had.** So a handler can map the missing Page and let it try again. With any other label, it is Stopped. The handler should set the words of the answer to 0, because they may get a meaning later.
 
-If slot 3 holds no Endpoint with the Write right, the Thread is Stopped, and nobody is told. The same happens if the Endpoint or the Reply dies, or if the handler receives without a Reply.
+If slot 3 holds no Endpoint with the Write right, the Thread is Stopped, and nobody is told. It is also Stopped if the Endpoint or the Reply dies before the answer, or if the handler receives without a Reply. For the Endpoint, it does not matter whether the message has arrived already.
 
 What a jump to an address that no program can have causes depends on the address:
 
@@ -103,8 +104,8 @@ Other programs can send a message with the label `0xfa17` too. A handler must us
 
 | What happens | A Thread that waits in a call | A Thread that waits because of a fault |
 |---|---|---|
-| The Endpoint or Notification dies | The call returns `Cancelled`: nothing was received | It is Stopped |
-| The Reply dies while the Thread waits for its answer | The call returns `NoReply`: the message has arrived, but no answer will come | It is Stopped |
+| The Endpoint or Notification dies while the Thread is in its queue | The call returns `Cancelled`: nothing was received | It is Stopped |
+| The Thread waits for an answer, and the Reply dies, or the Endpoint through which the message came | The call returns `NoReply`: the message has arrived, but no answer will come | It is Stopped |
 | Another Thread stops it | It is Stopped. The call returns `Cancelled` or `NoReply`, as above, once it is started again | It is Stopped |
 | Another Thread destroys it | It is gone | It is gone |
 
@@ -112,13 +113,13 @@ A Thread that waits in `recv` or `reply_recv` is in the queue of the Endpoint. S
 
 Apart from the result of the call, no register changes. After a fault, none does.
 
-The kernel empties [dying objects](objects.md#when-an-object-dies) bit by bit, so the waiting Threads can get their error later than the object dies. A Reply whose last capability is in a dying CapTable has to wait for that table.
+The kernel empties [dying objects](objects.md#when-an-object-dies) bit by bit, so the waiting Threads can get their error later than the object dies. Until then, whoever has the Reply can still answer a caller of a dying Endpoint. If the Endpoint and the Reply both die, the caller gets the same error, whichever dies first. A Reply whose last capability is in a dying CapTable has to wait for that table.
 
 Deleting or revoking one capability for an Endpoint does not end the wait of a Thread that used it, as long as the Endpoint lives. **So a message with an old badge can still arrive after the capability with it is gone.** A server should never use a badge twice. For Notifications that is not possible, because each bit is a badge. There, the receiver can signal the bit itself and call `wait` to clear what is left of an old source.
 
 **The same goes for receivers.** A Thread that waits in `recv` still gets the next message after its capability has been revoked, and can answer it. To take that power away, stop or destroy the Thread, or destroy the Endpoint.
 
-**Taking a service down:** while any capability for an Endpoint exists, also that of a client, Threads can wait there. Destroying the server's Thread does not end that. To wake all clients, revoke the Untyped from which the Endpoint and the Replies were made.
+**Taking a service down:** while any capability for an Endpoint exists, also that of a client, Threads can wait there. Destroying the server's Thread does not end that. To wake all clients, revoke the Untyped from which the Endpoint was made. That also wakes those that wait for an answer, even if the server has received their messages with a Reply that belongs to another program.
 
 ## Who runs next
 
@@ -142,7 +143,7 @@ A client asks a server to add two numbers. The server has the Endpoint in slot 1
 | 3 | | `reply_recv(0:10, reply 0:11, label 0, word 42)`: answers and waits for the next message |
 | 4 | Continues with label 0 and word 42 | |
 
-If somebody revokes the Untyped of the Reply between steps 2 and 3, the client's `call` returns `NoReply`.
+If somebody revokes the Untyped of the Reply or that of the Endpoint between steps 2 and 3, the client's `call` returns `NoReply`. In the second case, slot 11 still holds the Reply, and `reply(0:11)` fails with `NoCaller`.
 
 Now the server also drives a device. Its interrupt is connected with a Notification in slot 12, with badge 1. The server names slot 12 in every `recv` and `reply_recv`:
 
