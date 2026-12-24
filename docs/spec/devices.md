@@ -24,8 +24,10 @@ Two kinds of capability name a range of numbers instead of an object in RAM:
 | Number | Source |
 |---|---|
 | 0 to 15 | The numbers that the original PC gave to its devices, such as 0 for the old timer, 1 for the keyboard and 4 for the first serial port. The kernel finds out on which line each one arrives |
-| 16 to 127 | The line with this number at the interrupt controllers for devices (I/O APICs). PCI devices use these |
+| 16 to 127 | The line with this number at the interrupt controllers for devices (I/O APICs). Most PCI devices use these |
 | 128 to 175 | Messages. A modern PCI device sends one by writing a value to an address, instead of using a line. The driver must first allow it to write to memory by itself |
+
+**The kernel assumes how a line works:** numbers 0 to 15 report changes and are active high, unless the firmware says otherwise, and the others stay active until served and are active low. Some computers have devices on the first 16 lines that work like the others, without the firmware saying so. Their drivers may never hear of them. A call to choose this does not exist yet.
 
 **Each line has one number.** If one of the numbers 0 to 15 arrives on a line whose own number is another one, that other number does not exist. If two of them name the same line, only the first one counts, and the second keeps the line with its own number. In QEMU, for example, number 0 arrives on line 2, so there is no number 2.
 
