@@ -991,25 +991,35 @@ mod proofs {
     }
 
     /// Reading a MADT repeats two steps: finding the next entry, and adding what it
-    /// says. Neither can panic, wherever in the table that is and whatever was read
-    /// before. The next entry starts further on, but not after the end. So reading a
-    /// table never panics and always ends, however many entries it has.
+    /// says. This is the first one. It cannot panic, wherever in the table that is. The
+    /// next entry starts further on, but not after the end.
+    ///
+    /// The next two proofs are about the second step. So reading a table never panics
+    /// and always ends, however many entries it has.
     #[kani::proof]
-    #[kani::unwind(17)]
     fn any_step_through_a_madt_makes_progress() {
         let table: [u8; 16] = kani::any();
         let (table, at) = (any_part(&table), kani::any());
-        let Ok(Some(entry)) = entry_at(table, at) else {
-            return;
-        };
-        assert!(entry.len() >= 2);
-        assert!(at < table.len() && entry.len() <= table.len() - at);
-        let mut controllers = any_controllers();
-        if kani::any() {
-            drop(controllers.add(entry));
-        } else {
-            drop(controllers.add_reserved(entry));
+        if let Ok(Some(entry)) = entry_at(table, at) {
+            assert!(entry.len() >= 2);
+            assert!(at < table.len() && entry.len() <= table.len() - at);
         }
+    }
+
+    /// Adding an entry never panics, whatever it says and whatever was read before.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn any_entry_of_a_madt_can_be_added() {
+        let entry: [u8; 16] = kani::any();
+        drop(any_controllers().add(any_part(&entry)));
+    }
+
+    /// The same for the second time through the table, which looks for reserved lines.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn any_reserved_line_can_be_added() {
+        let entry: [u8; 16] = kani::any();
+        drop(any_controllers().add_reserved(any_part(&entry)));
     }
 
     /// Whatever the table said, no two numbers have the same line. This needs two
