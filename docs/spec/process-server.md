@@ -152,7 +152,7 @@ Errors, in order:
 3. The computer has no AVX-512: `NotFound`.
 4. There is no room for another program: `LimitReached`.
 5. The caller has less left of its own limit: `LimitReached`.
-6. There is not enough free RAM for an empty program: `OutOfMemory`. The root program hands out RAM in pieces of 4 Pages, so this can happen although up to 83 Pages are free.
+6. There is not enough free RAM for an empty program: `OutOfMemory`. The root program hands out RAM in pieces of 4 Pages, and some parts of a program need 2 or 4 Pages next to each other. 21 pieces that are free as a whole are always enough. With fewer, this can happen although 80 or more Pages are free.
 
 The limit is no promise that so much RAM is free. The root program itself has the priority 63.
 
