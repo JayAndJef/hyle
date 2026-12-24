@@ -132,7 +132,7 @@ There is one buffer for each client and server, also if the server offers severa
 
 | The client | What happens |
 |---|---|
-| Writes, for its next request | The root program gives it an empty Page instead, which counts for the client. So the client lives on, and its request returns `Gone` |
+| Writes, for its next request | The root program gives it an empty Page instead, which counts for the client. So the client lives on, and its request returns `Gone`. Only if the client has reached its limit, or no RAM is free, is it ended |
 | Reads, after an answer | The client is ended, like after any forbidden access. With an empty Page, it would take zeros for the answer |
 
 So programs do not use the buffer directly. Only the runtime does, and it copies the data out as soon as an answer arrives. Then the second case can happen only if the server ends in that short moment. A hostile server can cause it on purpose: **a client with a buffer trusts the server not to end it.**
@@ -145,7 +145,7 @@ So programs do not use the buffer directly. Only the runtime does, and it copies
 - **One request is a small amount of work.** The page of the protocol gives a limit, such as 256 Pages. The runtime splits larger jobs.
 - **A server never waits for one client.** If an answer takes time, the server keeps the client's Reply and receives the next request with another one.
 - **One Reply always stays free.** Without a free one, a server could not even refuse a request. So a server with 8 Replies keeps at most 7 requests, and answers `LimitReached` if it would have to keep another one. It still answers requests that need no waiting.
-- **A server keeps at most one request for each program.** A program has one Thread, so if a second request comes, nobody waits for the first one any more. The server answers the first one with `Gone`, which frees its Reply. So a program that uses `send` cannot use up all Replies.
+- **A server keeps at most one request for each program.** A program has one Thread, so if another message with its number comes, nobody waits for the first one any more. Before the server looks at the new message, it answers the first one with `Gone`, which frees its Reply. This also goes for a message that then fails, but not for a fault. So a program that uses `send` cannot use up all Replies.
 - **A server trusts nothing in a message,** apart from the badge.
 - **A client trusts nothing in an answer either.** It learns the size of the buffer from the root program when it maps it, and not from the server. It checks each length against what it has asked for and against the buffer. It copies data out first, and then checks the copy.
 - **A capability that nobody asked for is deleted,** and the request is carried out as if it had not come. The kernel does not say of which kind it is. A client names a slot for one only if the page says that the answer brings one.
@@ -191,6 +191,6 @@ Program 12 asks the root program for 16 Pages that it can read and write, at any
 | | Label | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|---|
 | Request | `0x1_0010` | 0, for any address | 16 | 3, for Read and Write | 0 |
-| Answer | 0 | `0x1000_0000`, the address | 0 | 0 | 0 |
+| Answer | 0 | `0x2000_0000_0000`, the address | 0 | 0 | 0 |
 
 The root program gets the badge 12 with the request. If the program may not have 16 more Pages, the label of the answer is 6, `LimitReached`, and all words are 0.
