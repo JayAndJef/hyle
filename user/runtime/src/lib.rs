@@ -5,6 +5,7 @@
 //! | [`kernel`] | The system calls, as functions |
 //! | [`root`] | Asking the root program: for memory, programs and services |
 //! | [`slots`] | Which slots of the program are empty |
+//! | [`log`] | Printing: [`println!`], through the log server |
 //! | [`client`] | Asking a server: a typed request in, a typed answer or a failure out |
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
 //! | [`clients`] | What a server keeps for each client, with buffers, until the client ends |
@@ -45,6 +46,7 @@ pub mod example;
 #[cfg(feature = "heap")]
 pub mod heap;
 pub mod kernel;
+pub mod log;
 #[cfg(feature = "program")]
 mod memory;
 mod output;

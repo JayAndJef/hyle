@@ -11,13 +11,15 @@ What holds for all servers is in [The protocol for servers](protocol.md). The ot
 | State | Meaning | How it is left |
 |---|---|---|
 | New | [`create`](#create) has made it. It has memory, but does not run | `begin`, `stop`, or its creator ends |
-| Running | `begin` has started it | It [ends](#how-a-program-ends) |
-| Ending | It has ended, or a program above it has. The root program is cleaning up | Everything that belongs to it is gone |
+| Running | `begin` has started it | It [ends](#how-a-program-ends), or a program above it has ended and its turn comes |
+| Ending | Its Thread is destroyed. The root program is cleaning up | Everything that belongs to it is gone |
 | Ended | Its memory is free again. Its number and its result are kept | Its creator has asked for the result with `wait` |
 
 **The creator** of a program is the one that has called `create`. A program, those that it has created, those that they have created, and so on are a **family**. If a program ends, [its whole family ends](#how-a-program-ends). So the creator of a program is always there.
 
-**How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all states, and `init`. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
+**How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all states, and `init`. A program further down in a family that ends counts until it is cleaned up. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
+
+No program ever gets the highest number, 2^48 − 1. The root program uses it for itself.
 
 ### What a program gives to others
 
@@ -61,7 +63,7 @@ The root program starts one program by itself: the ELF file with the name `init`
 - Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never use that much itself. But the limits that it gives to others count at once, so its requests can fail with `LimitReached` while RAM is free.
 - `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
 - If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
-- If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more.
+- If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more. No other program runs again or gets an answer, and nothing is cleaned up.
 
 ### How a program ends
 
@@ -73,20 +75,22 @@ The root program starts one program by itself: the ELF file with the name `init`
 
 In all three cases, the whole family ends, in two rounds. From the start on, the program is Ending.
 
-**First, everything stops.** The root program destroys the Thread of the program, then those of the programs that it has created, and so on downwards. A program further down goes on until its turn comes. It can even create another one, but only within its own limit, so this comes to an end.
+**First, everything stops.** The root program destroys the Thread of the program at once, then those of the programs that it has created, and so on downwards. A creator always comes before its own programs. Otherwise, the order is open. A program further down goes on until its turn comes, and until then it is Running for itself and for all others. It can even create another one, but only within its own limit, so this comes to an end.
 
-**Then everything is taken back.** For each program of the family, the root program does this, in this order:
+**Then everything is taken back.** Which program comes first is open. For each one, the root program does this, in this order:
 
 1. It takes back all capabilities that it has given to the program, with every copy.
-2. It takes back the program's services and Endpoint. Whoever waits for an answer gets `Gone`.
+2. It takes back the program's services and Endpoint. Whoever waits for an answer gets `Gone`. Until then, others can still connect to the services, and nobody else can offer their names.
 3. It ends its shares, and frees its memory.
 4. It tells everybody who has asked to [hear of it](#hearing-that-a-program-has-ended).
 
 When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
 
-**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages. Between two steps, the root program answers every request that has come before. So a large family takes longer to end, but holds nobody else up. If `init` ends, there is nobody left to hold up, and it all happens at once.
+**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, with the PageTables and slots that belonged to them, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
 
-If the root program still keeps a request with the number of the ended program, it answers `Gone`. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of a program whose Thread has been destroyed also gets `Gone`.
+**The cleaning needs processor time,** at the priority of the creator of the family. If several creators wait, all of it is done at the highest of their priorities. Programs with a lower one get their answers meanwhile, but do not run until everything is clean. So the end of a large family still holds them up.
+
+If the root program still keeps a request with the number of the ended program, it answers `Gone` as soon as the Thread is destroyed. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of a program whose Thread has been destroyed also gets `Gone`.
 
 ## Services
 
@@ -105,6 +109,8 @@ A service is a name under which clients find a server. A program can offer up to
 3. After each signal, it calls [`next_gone`](#next_gone) until the answer is 0.
 
 A server does this for its clients, and a client that waits for signals for its server. The creator can also use `wait`.
+
+`watch` and `next_gone` work without `listen` too. The caller then gets no signal, and has to ask.
 
 ## Operations
 
@@ -146,7 +152,7 @@ Errors, in order:
 3. The computer has no AVX-512: `NotFound`.
 4. There is no room for another program: `LimitReached`.
 5. The caller has less left of its own limit: `LimitReached`.
-6. There is not enough free RAM for an empty program: `OutOfMemory`.
+6. There is not enough free RAM for an empty program: `OutOfMemory`. The root program hands out RAM in pieces of 4 Pages, so this can happen although up to 83 Pages are free.
 
 The limit is no promise that so much RAM is free. The root program itself has the priority 63.
 
@@ -229,7 +235,7 @@ Error: the program is not one of the caller: `NotFound`.
 
 The answer comes when the whole family of the program is gone. All that it had is free then.
 
-If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
+If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. A program has ended when its whole family is gone, so what counts is the end of the cleaning, and not when it was stopped. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
 
 Errors, in order:
 
@@ -269,11 +275,11 @@ A service ends with its server.
 
 The capability has the rights Write and Extra, and the number of the caller as its badge. If the caller has connected to the same server before, the older capability disappears.
 
-Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers that have not ended: `LimitReached`.
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers whose services have not been [taken back](#how-a-program-ends): `LimitReached`.
 
 ## connect_later
 
-This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. So programs can be started in any order. The other errors are the same.
+This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. If many wait, the root program answers 64 of them at a time, and other requests in between. So programs can be started in any order. The other errors are the same.
 
 ## listen
 
@@ -316,7 +322,7 @@ The caller does not want to hear of this program any more. If it has ended alrea
 | Request | 0 | 0 | 0 | 0 |
 | Answer | A program that the caller has watched and that has ended, or 0 if there is no other | 0 | 0 | 0 |
 
-Each one is returned once, in the order in which they have ended. It has no errors.
+Each one is returned once, in the order in which the root program has cleaned them up. It has no errors.
 
 ## give_ports
 

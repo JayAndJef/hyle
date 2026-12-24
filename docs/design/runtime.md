@@ -13,7 +13,8 @@
 | `kernel` | Makes the system calls | In QEMU |
 | `client` | Sends a typed request, and returns a typed answer or a failure. Opens the buffer of a server | On the host and in QEMU |
 | `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
-| `slots` | Knows which of the slots 2 to 255 are empty | On the host |
+| `slots` | Knows which of the slots 3 to 254 are empty | On the host |
+| `log` | [Prints](#printing) through the log server | On the host |
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
 | `panic` | Prints the reason of a panic, and ends the program with the code 101 | |
@@ -63,6 +64,12 @@ What the loop does so that no server has to:
 | Every request gets an answer | See the next section |
 | The Notification is named in each call | The trait below the loop takes it as an argument of every call that waits |
 
+### Many Replies
+
+A request always gets the first Reply that is free. So those with a kept request are at the front, and the loop remembers how many Replies that are. To find the older request of a program, it looks only at those. This takes time by the number of programs that wait, and not by the number of Replies.
+
+**`LargeLoop`** does the same as `Loop`, but gets its Replies as a slice. The root program uses it, because it knows only at the start how many programs there can be. Everything but the space for the Replies is in one type that both use.
+
 ### No answer gets lost
 
 - **The client has disappeared.** `reply` then fails with `NoCaller`, and `reply_recv` does not even report it. Both mean that the Reply is free again.
@@ -72,7 +79,7 @@ What the loop does so that no server has to:
 
 ### Keeping a request
 
-`keep` returns a `Kept`, which is used up by answering. It holds the slot of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
+`keep` returns a `Kept`, which is used up by answering. It holds the index of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
 
 **Example:** a server has the Replies in the slots 11 and 12.
 
@@ -111,7 +118,6 @@ No call only looks at a slot. The runtime moves the capability to its own slot i
 | `unmap` | It goes from front to back. Only the first piece can be refused, because a range is split in two only there. So a failure still means that nothing has changed |
 | `fill` | More than 64 Pages take several requests. No request undoes a `fill`, so after a failure the new program must be stopped |
 | `make_notification`, `make_reply`, `offer`, `connect` | They take an empty slot from `FreeSlots`, and give it back if the request fails |
-| `print` | It splits text at the end of a line and after 32 characters |
 
 **`share` is never split.** Each request gives a share of its own with its own number, and a share cannot be ended alone. So more than 256 Pages are an `InvalidArgument`.
 
@@ -132,6 +138,44 @@ If a step after `create` fails, the program is stopped and its result fetched. S
 **A file may have 64 entries in its segment table.** The check compares each segment with all others. A file of 4 MB can have 65,535 entries, which would be over two billion comparisons.
 
 The check is `kcore::elf`, which the kernel uses for the first program. So every program that starts others contains a part of `kcore`.
+
+## Printing
+
+`println!` sends text to [the log server](../spec/log-server.md). It works anywhere in a program, also in the panic handler, so it cannot ask for a list of empty slots. Two slots therefore never come from `FreeSlots`:
+
+| Slot | Kept for |
+|---|---|
+| 2 | [The ports](../spec/process-server.md#give_ports) that `init` can give to a new program |
+| 255 | The capability of the log server |
+
+`Log` remembers nothing. It sends each piece of text with the capability in slot 255, and only if that fails with `Gone`, it connects and tries once more:
+
+| Situation | What happens |
+|---|---|
+| The first `println!` | Slot 255 is empty. `connect` fills it |
+| The log server has ended, and there is a new one | The same |
+| There is no log server | `connect` fails with `NotFound`. The rest of this line is lost |
+| The program may not connect to `log` | `connect` fails with `NotAllowed`. The rest of this line is lost |
+| The program is the log server | The same, because no program may connect to itself |
+
+**It never waits for a server.** It uses `connect` and not `connect_later`. Otherwise a program that starts before the log server would stop at its first line, also if it is needed to start that server.
+
+**If the log server ends and starts again, a line can be damaged.** Printing does not know how far the old server had come:
+
+- **It can be cut.** If a line takes several requests, its first part may have gone to the old server, which took it along. The new one then prints only the rest.
+- **It can appear twice.** If the old server ended after it had written the line and before it answered, the program gets `Gone`, and sends the text again to the new one.
+
+A `Printer` collects up to 32 characters for one request. It sends them earlier at the end of a line, or when it is dropped. After an error, it sends nothing more.
+
+**Example:** `println!("the answer is {}", 42)` is the first line of program 7.
+
+| Step | Request | Answer |
+|---|---|---|
+| 1 | `write("the answer is 42\n")` through slot 255 | None: the slot is empty, which the runtime turns into `Gone` |
+| 2 | `connect("log")`, with slot 255 for the capability | 2, the number of the log server |
+| 3 | `write("the answer is 42\n")` through slot 255 | Success, and `[7] the answer is 42` is on the serial port |
+
+**A panic** prints its reason in the same way, and ends the program with 101. If printing the reason panics too, the handler does not print again, but ends the program at once.
 
 ## What a server keeps for its clients
 
@@ -195,10 +239,11 @@ fn a_program_finds_its_number_again() {
 | A program that ends | `root.end(number)`, and then `server.signal(1)` for the server that has asked to be told |
 | A request to the root program that fails | `root.server().refuse_after(count, error)` |
 | What the root program was asked | `root.server().requests()` |
+| Which programs a server watches | `root.server().watched(number)` |
 
-`user/example/tests/server.rs` has a complete example.
+`user/example/tests/server.rs` has a complete example. `user/log/tests/server.rs` shows how to test a server that drives a device: the device is behind a trait.
 
-**The stand-in for the root program is not the root program.** It gives out memory, shares it and tells who has ended, as the pages say. But it knows no permissions, counts no PageTables, and everybody has the same limit of 3,000 Pages.
+**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended and in which order, as the pages say. Whoever still waits when it is stopped gets `Gone`. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables, services or connections. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
 
 **What it cannot show:** priorities, rights, messages that wait while the server works, and whether the system calls are right. `ktest` tests the last one with a real server.
 

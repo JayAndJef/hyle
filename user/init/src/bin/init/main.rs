@@ -1,7 +1,12 @@
 //! The first program, which the root program starts. This one is a test of the whole system.
 //!
-//! It prints one line for each point that it has checked. If all is well, it ends with 0. A
-//! failed check panics, which prints a line with `ERROR` and ends it with 101.
+//! First it starts the log server, because nobody can print without it. Then it prints one line
+//! for each point that it has checked. If all is well, it prints how many such lines there
+//! were, and ends with 0. A failed check panics, which prints a line with `ERROR` and ends it
+//! with 101. If the log server does not start, only the code [`NO_LOG`] says so.
+//!
+//! What programs print, no program can check. `xtask` does that with the text of the serial
+//! port, and compares the number of lines.
 //!
 //! **No check depends on time.** `init` has the highest priority that a program can have, and
 //! gives each helper the priority that its test needs. To let all others go on until they
@@ -18,25 +23,29 @@
 extern crate alloc;
 
 mod crashes;
+mod families;
+mod log;
 mod memory;
 mod services;
 mod starting;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use archive::Archive;
-use orders::{Order, name, post};
-use protocol::memory::{ARCHIVE_START, Limit, PAGE_SIZE};
-use protocol::programs::{Ending, PRINT_NAME, PROGRAMS_NAME, Permission, Priority};
-use protocol::{Name, ProgramNumber};
+use orders::{LIMIT, Order, failure, name, post};
+use protocol::log::SERVICE as LOG;
+use protocol::memory::{ARCHIVE_START, Limit, PAGE_SIZE, PROGRAM_PAGES};
+use protocol::programs::{Ending, Permission, Priority, StartAddress};
+use protocol::{Error, Name, ProgramNumber};
 use runtime::client::Connection;
 use runtime::root::{Loaded, Root, Settings, StartError};
 use runtime::slots::FreeSlots;
 
 runtime::main!(main);
 
-/// The limit of most helpers, in Pages.
-const LIMIT: u64 = 500;
+/// The code with which `init` ends if there is no log server, so that it cannot say more.
+const NO_LOG: u64 = 102;
 
 /// The priority of the servers.
 const SERVER: u64 = 40;
@@ -44,15 +53,23 @@ const SERVER: u64 = 40;
 /// The priority of most helpers.
 const HELPER: u64 = 20;
 
-/// The lowest priority of a program that [`Init::settle`] waits for.
+/// The lowest priority, of the program that [`Init::settle`] waits for.
 const LOWEST: u64 = 0;
 
+/// An address where no program here has anything. One that begins there crashes at once.
+const NOWHERE: u64 = 0x6000_0000;
+
+/// How many lines [`passed!`] has printed, or has tried to print.
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
 /// Prints a line for something that has been checked. It is a macro so that nobody can
-/// mistake it for the check.
+/// mistake it for the check. No two lines may be the same, because `xtask` looks for lines that
+/// come twice.
 macro_rules! passed {
-    ($($text:tt)*) => {
-        runtime::println!("init: ok: {}", format_args!($($text)*))
-    };
+    ($($text:tt)*) => {{
+        $crate::PASSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        runtime::println!("init: ok: {}", format_args!($($text)*));
+    }};
 }
 use passed;
 
@@ -89,6 +106,9 @@ fn main(archive_size: u64) -> u64 {
         helper: archive.file("helper").unwrap(),
     };
     let root = init.root;
+    let Some(log) = init.start_log() else {
+        return NO_LOG;
+    };
     assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((1, 1)));
     passed!(
         "archive with {} files, protocols 1 and 2",
@@ -99,6 +119,8 @@ fn main(archive_size: u64) -> u64 {
     let at_start = init.start_many();
 
     let post = init.start_server(init.helper, Order::ServePost.encode(), post::SERVICE);
+    init.print_lines();
+    init.wait_for_first();
     init.use_ram();
     init.reach_limit();
     init.wait_for_late_server();
@@ -107,30 +129,43 @@ fn main(archive_size: u64) -> u64 {
     init.crash();
     init.try_services();
     init.stop_waiting_client();
-    init.leave_children();
+    let Some(log) = init.restart_log(log) else {
+        return NO_LOG;
+    };
+    init.give_ports();
+    init.give_away();
+    init.end_family();
     init.ask_about_strangers();
     init.change_notification();
     init.lend_endpoint();
     init.share();
     let example = init.end_server(example);
-    init.reach_count_of_programs(3);
+    // `init` itself, the log server, the post and the example server.
+    init.reach_count_of_programs(4);
     init.use_avx512();
 
     init.end_server_in_call(post);
     init.stop(example);
-    assert!(root.wait_for_any().is_err(), "a program is left");
+    // Now nobody can print, so the results are looked at later.
+    init.stop(log);
+    let left = root.wait_for_any();
+    if init.start_log().is_none() {
+        return NO_LOG;
+    }
+    assert_eq!(left, Err(failure(Error::NotFound)), "a program is left");
     let at_end = init.free_ram();
     assert!(
         at_end >= at_start,
         "{at_start} Pages before, {at_end} after"
     );
     passed!("after all tests, as much memory can be mapped as before");
-    runtime::println!("init: all checks passed");
+    let count = PASSED.load(Ordering::Relaxed);
+    runtime::println!("init: all checks passed: {count}");
     0
 }
 
 impl Init {
-    /// Loads a file, with the permission to print and these.
+    /// Loads a file, with the permission to connect to the log server and these.
     fn load(
         &self,
         file: &[u8],
@@ -139,7 +174,7 @@ impl Init {
         services: &[(Name, Permission)],
     ) -> Result<Loaded, StartError> {
         let mut all = Vec::from(services);
-        all.push((name(PRINT_NAME), Permission::Connect));
+        all.push((name(LOG), Permission::Connect));
         let settings = Settings {
             limit: Limit::new(limit).unwrap(),
             priority: Priority::new(priority).unwrap(),
@@ -156,7 +191,7 @@ impl Init {
 
     /// Does the same with another limit and priority.
     fn start_with(&self, order: Order, limit: u64, priority: u64) -> ProgramNumber {
-        let services = [post::SERVICE, example::SERVICE, PROGRAMS_NAME];
+        let services = [post::SERVICE, example::SERVICE];
         let services = services.map(|service| (name(service), Permission::Connect));
         let loaded = self.load(self.helper, limit, priority, &services).unwrap();
         let begun = self
@@ -201,9 +236,15 @@ impl Init {
     /// Lets all programs go on until each one waits for something.
     ///
     /// The kernel always runs the Thread with the highest priority that can run. So a program
-    /// with the lowest one can only end when all others wait.
+    /// with the lowest one can only end when all others wait. This one has no file, because
+    /// that would take most of the time, and crashes at its first instruction.
     fn settle(&self) {
-        self.expect(self.start_with(Order::Exit(0), LIMIT, LOWEST), 0);
+        let limit = Limit::new(PROGRAM_PAGES).unwrap();
+        let lowest = Priority::new(LOWEST).unwrap();
+        let program = self.root.create(limit, lowest, false).unwrap();
+        let start = StartAddress::new(NOWHERE).unwrap();
+        assert_eq!(self.root.begin(program, start, 0), Ok(()));
+        self.expect_forbidden(program, NOWHERE..NOWHERE + 1);
     }
 
     /// Connects to a service. Call [`Init::hang_up`] afterwards.

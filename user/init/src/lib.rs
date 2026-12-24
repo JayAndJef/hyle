@@ -33,12 +33,18 @@ pub const SHARED_AT: u64 = 0x5000_0000;
 /// The code with which a program ends whose capability a helper has borrowed.
 pub const BORROWED_CODE: u64 = 33;
 
-/// The code of a program that a helper has started, and that ends before the helper. The one
-/// that ends after it returns the next higher code.
-pub const CHILD_CODE: u64 = 77;
+/// The limit of a helper that starts nobody else, in Pages.
+pub const LIMIT: u64 = 500;
 
-/// The limit of such a program, in Pages.
-pub const CHILD_LIMIT: u64 = 500;
+/// The service that the youngest program of a family offers.
+pub const FAMILY: &str = "family";
+
+/// A name that a helper may connect to, but that nobody offers. It once meant something to the
+/// root program.
+pub const PROGRAMS: &str = "programs";
+
+/// Another such name, which a helper may offer.
+pub const PRINT: &str = "print";
 
 /// What a helper has to do. The argument of `begin` holds the number of the order in its
 /// lowest 8 bits, and a parameter above them.
@@ -81,10 +87,31 @@ pub enum Order {
     CountUp,
     /// Writes to the memory that `init` shares with it only for reading.
     WriteToReadOnly,
-    /// Starts the file that `init` shares with it, with this priority. When it ends, it has
-    /// one child that has ended, one that still runs, and one that has not begun. Its code is
-    /// their three numbers, [joined](join).
-    Leave(u64),
+    /// Starts three programs from the file that `init` shares with it: one that has ended, one
+    /// that runs and is told to [`Follow`](Self::Follow), and one that has not begun. Then it
+    /// waits for the post, and ends. Its code is their three numbers, [joined](join). The
+    /// parameter is its own priority.
+    Lead(u64),
+    /// Does the same, but the one that runs is told to [`OfferFamily`](Self::OfferFamily).
+    /// It never ends by itself.
+    Follow(u64),
+    /// Offers [`FAMILY`], but never receives anything.
+    OfferFamily,
+    /// Asks whoever offers [`FAMILY`], and gets `Gone` because that one ends.
+    LoseFamily,
+    /// Gives a child all that it has left of its limit, and gets it back.
+    GiveAway,
+    /// Prints a line in two parts. Between them, it waits for the post.
+    PrintInParts,
+    /// Prints a whole line.
+    PrintLine,
+    /// Prints a line without its end.
+    PrintUnfinished,
+    /// Prints a line, waits for the post, tries to print while there is no log server, waits
+    /// again, and prints another line.
+    PrintAround,
+    /// Uses the ports that `init` has given it.
+    UsePorts,
     /// Goes on after the example server has ended, and finds the next one.
     Survive,
     /// Reads from the buffer after the example server has ended.
@@ -123,12 +150,21 @@ impl Order {
             Self::Lend => (16, 0),
             Self::CountUp => (17, 0),
             Self::WriteToReadOnly => (18, 0),
-            Self::Leave(priority) => (19, priority),
+            Self::Lead(priority) => (19, priority),
             Self::Survive => (20, 0),
             Self::ReadAfterEnd => (21, 0),
             Self::UseAvx512 => (22, 0),
             Self::LosePost => (23, 0),
             Self::IgnorePost => (24, 0),
+            Self::Follow(priority) => (25, priority),
+            Self::OfferFamily => (26, 0),
+            Self::LoseFamily => (27, 0),
+            Self::GiveAway => (28, 0),
+            Self::PrintInParts => (29, 0),
+            Self::PrintLine => (30, 0),
+            Self::PrintUnfinished => (31, 0),
+            Self::PrintAround => (32, 0),
+            Self::UsePorts => (33, 0),
         };
         number | (parameter << PARAMETER)
     }
@@ -156,12 +192,21 @@ impl Order {
             16 => Self::Lend,
             17 => Self::CountUp,
             18 => Self::WriteToReadOnly,
-            19 => Self::Leave(parameter),
+            19 => Self::Lead(parameter),
             20 => Self::Survive,
             21 => Self::ReadAfterEnd,
             22 => Self::UseAvx512,
             23 => Self::LosePost,
             24 => Self::IgnorePost,
+            25 => Self::Follow(parameter),
+            26 => Self::OfferFamily,
+            27 => Self::LoseFamily,
+            28 => Self::GiveAway,
+            29 => Self::PrintInParts,
+            30 => Self::PrintLine,
+            31 => Self::PrintUnfinished,
+            32 => Self::PrintAround,
+            33 => Self::UsePorts,
             _ => return None,
         })
     }

@@ -1,5 +1,6 @@
 //! A client of the [example server](example). It needs the permission to connect to
-//! `example`. It ends with 0 if the server has answered as it should, and otherwise with 1.
+//! `example`. It ends with 0 if the server has answered as it should, and otherwise with 1. If
+//! it may also connect to `log`, it prints what was wrong.
 //!
 //! Its argument is the number that the server has to remember, so that several clients can
 //! run at the same time with different numbers.

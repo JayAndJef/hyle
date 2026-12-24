@@ -3,19 +3,16 @@
 //! The library has checked everything before. So if the kernel refuses one of these calls,
 //! that is a mistake in the root program, and it stops.
 
-use core::fmt::Write as _;
-
-use abi::{SlotName, object, rights};
+use abi::{BootInfo, SlotName, object, rights};
 use protocol::memory::Access;
-use protocol::programs::{ObjectKind, StartAddress};
+use protocol::programs::{ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, StartAddress};
 use protocol::{Badge, ProgramNumber, ThreadNumber};
 use root::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
 use root::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
 use runtime::kernel;
 
-use crate::serial::Serial;
-use crate::slots::{self, ARRIVED, ENDPOINT, Part, TEMPORARY};
 use crate::window;
+use root::slots::{self, ARRIVED, ENDPOINT, Part, Rooms, TEMPORARY};
 
 /// All rights. For kinds without rights, the kernel ignores them.
 const ALL: u64 = rights::READ | rights::WRITE | rights::EXTRA;
@@ -30,6 +27,8 @@ pub struct Real {
     archive: &'static [u8],
     /// Whether the processor has AVX-512.
     has_avx512: bool,
+    /// Where the rooms for borrowed Pages are.
+    rooms: Rooms,
 }
 
 /// Stops the root program if the kernel has refused a call.
@@ -55,15 +54,39 @@ pub fn slot_of(capability: Capability) -> SlotName {
 
 impl Real {
     /// Finds out what the processor can do.
-    pub fn new(archive: &'static [u8]) -> Self {
+    pub fn new(archive: &'static [u8], rooms: Rooms) -> Self {
         // The kernel looks at the size before it looks at the slots. This one is empty, so
         // the call never makes anything.
         let result = kernel::retype(TEMPORARY, object::THREAD, 12, 1, ARRIVED);
         Self {
             archive,
             has_avx512: result == Err(abi::Error::EmptySlot),
+            rooms,
         }
     }
+}
+
+/// Puts a copy of a kept capability into the CapTable of a new program, into the slot that
+/// the program calls `slot`.
+fn give(kept: SlotName, place: Place, slot: SlotName) {
+    // The kernel finds slots only in tables whose capability is in the own CapTable, and not
+    // in one that is in the kept table.
+    must(kernel::copy(
+        slots::part(place, Part::Table),
+        TEMPORARY,
+        ALL,
+        0,
+    ));
+    let table = u32::try_from(TEMPORARY.index()).unwrap_or(u32::MAX);
+    let slot = u32::try_from(slot.index()).unwrap_or(u32::MAX);
+    must(kernel::copy(kept, SlotName::new(table, slot), ALL, 0));
+    must(kernel::delete(TEMPORARY));
+}
+
+/// Deletes a kept capability with every copy that has been made from it.
+fn take_back(kept: SlotName) {
+    must(kernel::revoke(kept));
+    must(kernel::delete(kept));
 }
 
 impl Machine for Real {
@@ -106,6 +129,10 @@ impl Machine for Real {
         }
     }
 
+    fn make_kept_table(&mut self, block: Frame, place: Place) {
+        make(block, object::CAP_TABLE, 13, slots::kept_table(place));
+    }
+
     fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
         let target = slots::part(place, Part::Table);
         must(kernel::retype(
@@ -146,17 +173,13 @@ impl Machine for Real {
         ));
     }
 
-    fn make_borrowed(&mut self, frame: Frame, place: Place, range: u8, number: u8) {
-        make(
-            frame,
-            object::CAP_TABLE,
-            12,
-            slots::room(place, range, number),
-        );
+    /// The slot follows from the block, and `map_borrowed` names the block too.
+    fn make_borrowed(&mut self, block: Frame, _: Place, _: u8, _: u8) {
+        make(block, object::CAP_TABLE, 13, self.rooms.slot(block));
     }
 
     fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access) {
-        let copy = slots::borrowed(to);
+        let copy = self.rooms.borrowed(to);
         must(kernel::copy(slots::made(page), copy, access.bits(), 0));
         let space = slots::part(to.place, Part::Space);
         must(kernel::map_page(copy, space, address, access.bits()));
@@ -198,16 +221,22 @@ impl ProgramMachine for Real {
         let kept = slots::part(place, Part::Root);
         let badge = Badge::Request(number).raw();
         must(kernel::copy(ENDPOINT, kept, SEND, badge));
-        let table = slots::part(place, Part::Table).index();
-        let table = u32::try_from(table).unwrap_or(u32::MAX);
-        // The program finds it in slot 1.
-        must(kernel::copy(kept, SlotName::new(table, 1), ALL, 0));
+        give(kept, place, ROOT_SLOT);
     }
 
     fn take_root(&mut self, place: Place) {
-        let kept = slots::part(place, Part::Root);
-        must(kernel::revoke(kept));
-        must(kernel::delete(kept));
+        take_back(slots::part(place, Part::Root));
+    }
+
+    fn give_ports(&mut self, place: Place, ports: PortRange) {
+        let kept = slots::part(place, Part::Ports);
+        let all = SlotName::own(BootInfo::PORTS);
+        must(kernel::narrow(all, kept, ports.first(), ports.count()));
+        give(kept, place, PORTS_SLOT);
+    }
+
+    fn take_ports(&mut self, place: Place) {
+        take_back(slots::part(place, Part::Ports));
     }
 
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64) {
@@ -243,9 +272,7 @@ impl ProgramMachine for Real {
     }
 
     fn disconnect(&mut self, connection: Connection) {
-        let kept = slots::connection(connection);
-        must(kernel::revoke(kept));
-        must(kernel::delete(kept));
+        take_back(slots::connection(connection));
     }
 
     fn keep_arrived(&mut self, place: Place) -> Result<(), CannotSignal> {
@@ -271,10 +298,5 @@ impl ProgramMachine for Real {
 
     fn discard_arrived(&mut self) {
         must(kernel::delete(ARRIVED));
-    }
-
-    fn print(&mut self, text: &str) {
-        // `Serial` never returns an error.
-        let _ = Serial.write_str(text);
     }
 }

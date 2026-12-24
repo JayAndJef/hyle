@@ -13,12 +13,14 @@
 extern crate alloc;
 
 mod clients;
+mod families;
 mod forbidden;
 mod memory;
 mod post_server;
+mod printing;
 mod services;
 
-use orders::Order;
+use orders::{FAMILY, Order, post};
 use runtime::root::Root;
 use runtime::slots::FreeSlots;
 
@@ -63,11 +65,21 @@ fn main(argument: u64) -> u64 {
         Order::Lend => helper.lend(),
         Order::CountUp => helper.count_up(),
         Order::WriteToReadOnly => helper.write_to_read_only(),
-        Order::Leave(priority) => return helper.leave(priority),
+        Order::Lead(priority) => return helper.lead(priority),
+        Order::Follow(priority) => helper.follow(priority),
         Order::Survive => helper.survive(),
         Order::ReadAfterEnd => helper.read_after_end(),
-        Order::LosePost => helper.lose_post(),
-        Order::IgnorePost => helper.ignore_post(),
+        Order::LosePost => helper.lose_server(post::SERVICE),
+        Order::IgnorePost => helper.offer_and_ignore(post::SERVICE),
+        Order::OfferFamily => helper.offer_and_ignore(FAMILY),
+        Order::LoseFamily => helper.lose_server(FAMILY),
+        Order::GiveAway => helper.give_away(),
+        Order::PrintInParts => helper.print_in_parts(),
+        Order::PrintLine => printing::print("lines: hello\n"),
+        // The server ends the line when this program has ended.
+        Order::PrintUnfinished => printing::print("lines: bye"),
+        Order::PrintAround => helper.print_around(),
+        Order::UsePorts => printing::use_ports(),
         Order::UseAvx512 => forbidden::use_avx512(),
     }
     0

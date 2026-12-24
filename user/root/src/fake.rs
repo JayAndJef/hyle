@@ -7,7 +7,8 @@
 //!
 //! It is stricter than the kernel in one point. The kernel lets a PageTable or an
 //! AddressSpace disappear while something is mapped in it. The root program never needs
-//! that, so [`Fake`] panics.
+//! that, so [`Fake`] panics. The same goes for the CapTable in which the root program keeps
+//! the capabilities for a program: they have to be gone first.
 //!
 //! # Examples
 //! ```
@@ -19,10 +20,13 @@
 //! // Eight chunks of RAM, and no archive.
 //! let mut fake = Fake::new(8, 0);
 //! fake.split(Chunk(0), Parts::Quarters);
-//! fake.split(Chunk(1), Parts::Halves);
-//! fake.split(Chunk(2), Parts::Halves);
-//! fake.make_address_space(Frame(4), place);
-//! for table in [6, 8, 10] {
+//! for chunk in 1..4 {
+//!     fake.split(Chunk(chunk), Parts::Halves);
+//! }
+//! // The capability for the AddressSpace needs a slot.
+//! fake.make_kept_table(Frame(4), place);
+//! fake.make_address_space(Frame(6), place);
+//! for table in [8, 10, 12] {
 //!     fake.map_table(Frame(table), place, 0x1_0000);
 //! }
 //! fake.make_page(Frame(1), Contents::Empty);
@@ -33,17 +37,15 @@
 //! assert_eq!(fake.read(place, 0x1_1000), None);
 //! ```
 
-extern crate std;
-
 use std::collections::BTreeMap;
 use std::format;
 use std::vec;
 use std::vec::Vec;
 
 use abi::rights;
-use protocol::memory::{Access, PAGE_SIZE, SHARED_PAGES_PER_PAGE};
+use protocol::memory::{Access, PAGE_SIZE, SHARED_PAGES_PER_TABLE};
 
-use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, PLACES, Parts, Place};
+use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
 
 /// The first address that the kernel refuses to map.
 const ADDRESS_END: u64 = 0x7fff_ffff_f000;
@@ -64,6 +66,8 @@ pub enum ChunkState {
 pub enum Object {
     /// A Page.
     Page,
+    /// The CapTable with what the root program keeps for a program.
+    KeptTable(Place),
     /// The AddressSpace of a program.
     AddressSpace(Place),
     /// A PageTable of a program.
@@ -88,10 +92,10 @@ enum Capability {
     First,
     /// A copy.
     Copy {
-        /// Which borrowed range it is for.
-        range: u8,
-        /// Which Page of the range.
-        page: u8,
+        /// The block with the CapTable in which it lies.
+        room: Frame,
+        /// Which slot there, from 0 on.
+        slot: u64,
     },
 }
 
@@ -109,6 +113,8 @@ struct Mapping {
 /// What the kernel knows about one program.
 #[derive(Clone, Debug, Default)]
 struct Space {
+    /// The block with the CapTable in which the root program keeps its capabilities.
+    kept_table: Option<Frame>,
     /// The block with its AddressSpace.
     block: Option<Frame>,
     /// Whether it has a CapTable.
@@ -128,8 +134,8 @@ pub struct Fake {
     objects: BTreeMap<Frame, Object>,
     /// The first 8 bytes of each Page.
     bytes: BTreeMap<Frame, u64>,
-    /// What each program has.
-    spaces: Vec<Space>,
+    /// What each program has. There is nothing about one that has never had anything.
+    spaces: BTreeMap<Place, Space>,
     /// How many Pages the archive has.
     archive_pages: u32,
     /// How many actions there have been.
@@ -150,10 +156,20 @@ fn table_index(level: u32, address: u64) -> u64 {
     address >> (12 + 9 * level)
 }
 
-/// Returns which room of a borrowed range has the place for a Page, as the kernel's
-/// CapTables of 4 KiB have 63 places.
-fn room_of(page: u8) -> u64 {
-    u64::from(page) / SHARED_PAGES_PER_PAGE
+/// What is known about a program that has never had anything.
+static NOTHING: Space = Space {
+    kept_table: None,
+    block: None,
+    cap_table: false,
+    tables: BTreeMap::new(),
+    pages: BTreeMap::new(),
+};
+
+/// Returns which room of a borrowed range has the place for a Page, and which one there, as
+/// the kernel's CapTables of 8 KiB have 127 places.
+fn room_of(page: u8) -> (u64, u64) {
+    let page = u64::from(page);
+    (page / SHARED_PAGES_PER_TABLE, page % SHARED_PAGES_PER_TABLE)
 }
 
 impl Fake {
@@ -164,7 +180,7 @@ impl Fake {
             chunks: vec![ChunkState::Free; chunks],
             objects: BTreeMap::new(),
             bytes: BTreeMap::new(),
-            spaces: vec![Space::default(); PLACES],
+            spaces: BTreeMap::new(),
             archive_pages,
             actions: 0,
         }
@@ -220,7 +236,14 @@ impl Fake {
     pub fn is_empty(&self, place: Place) -> bool {
         let space = self.space(place);
         let no_map = space.tables.is_empty() && space.pages.is_empty();
-        no_map && space.block.is_none() && !space.cap_table
+        let no_block = space.block.is_none() && space.kept_table.is_none();
+        no_map && no_block && !space.cap_table
+    }
+
+    /// Returns the places of all programs of which something is left.
+    pub fn places(&self) -> impl Iterator<Item = Place> + '_ {
+        let places = self.spaces.keys().copied();
+        places.filter(|&place| !self.is_empty(place))
     }
 
     /// Reads what a program finds at the start of the Page with this address. `None` means
@@ -265,17 +288,19 @@ impl Fake {
 
     /// Returns what the kernel knows about a program.
     fn space(&self, place: Place) -> &Space {
-        match self.spaces.get(place.index()) {
-            Some(space) => space,
-            None => refuse("no such place"),
-        }
+        self.spaces.get(&place).unwrap_or(&NOTHING)
     }
 
     /// The same as [`space`](Self::space), to change it.
     fn space_mut(&mut self, place: Place) -> &mut Space {
-        match self.spaces.get_mut(place.index()) {
-            Some(space) => space,
-            None => refuse("no such place"),
+        self.spaces.entry(place).or_default()
+    }
+
+    /// Makes sure that there is a slot for a capability that the root program keeps for this
+    /// program.
+    fn needs_kept_table(&self, place: Place) {
+        if self.space(place).kept_table.is_none() {
+            refuse(&format!("EmptySlot: nothing can be kept for {place:?}"));
         }
     }
 
@@ -320,12 +345,12 @@ impl Fake {
         }
         let is_mapped = match capability {
             Capability::First => {
-                let mut pages = self.spaces.iter().flat_map(|space| space.pages.values());
+                let mut pages = self.spaces.values().flat_map(|space| space.pages.values());
                 pages.any(|found| found.frame == frame && found.capability == capability)
             }
-            // Its slot depends only on the program and on this capability.
+            // No two of them have the same slot.
             Capability::Copy { .. } => {
-                let mut pages = self.space(place).pages.values();
+                let mut pages = self.spaces.values().flat_map(|space| space.pages.values());
                 pages.any(|found| found.capability == capability)
             }
         };
@@ -398,7 +423,7 @@ impl Machine for Fake {
             Some(Object::Page) => {
                 self.bytes.remove(&block);
                 // All copies disappear too, also those of borrowers.
-                for space in &mut self.spaces {
+                for space in self.spaces.values_mut() {
                     space.pages.retain(|_, page| page.frame != block);
                 }
             }
@@ -411,17 +436,19 @@ impl Machine for Fake {
                 );
             }
             Some(Object::PageTable(place)) => self.remove_table(block, place),
-            Some(Object::BorrowedRoom {
-                place,
-                range,
-                number,
-            }) => {
+            Some(Object::KeptTable(place)) => {
+                let space = self.space_mut(place);
+                space.kept_table = None;
+                assert!(
+                    space.block.is_none() && !space.cap_table,
+                    "the capabilities that are kept for {place:?} are still there"
+                );
+            }
+            Some(Object::BorrowedRoom { place, .. }) => {
                 let pages = &mut self.space_mut(place).pages;
                 pages.retain(|_, mapping| match mapping.capability {
                     Capability::First => true,
-                    Capability::Copy { range: of, page } => {
-                        of != range || room_of(page) != u64::from(number)
-                    }
+                    Capability::Copy { room, .. } => room != block,
                 });
             }
         }
@@ -444,7 +471,15 @@ impl Machine for Fake {
         self.bytes.insert(frame, bytes);
     }
 
+    fn make_kept_table(&mut self, block: Frame, place: Place) {
+        self.make(block, Parts::Halves, Object::KeptTable(place));
+        if self.space_mut(place).kept_table.replace(block).is_some() {
+            refuse(&format!("{place:?} has a table for this already"));
+        }
+    }
+
     fn make_cap_table(&mut self, chunk: Chunk, place: Place) {
+        self.needs_kept_table(place);
         let state = self.chunk(chunk);
         if *state != ChunkState::Free {
             refuse(&format!("{chunk:?} is {state:?}"));
@@ -457,6 +492,7 @@ impl Machine for Fake {
     }
 
     fn make_address_space(&mut self, block: Frame, place: Place) {
+        self.needs_kept_table(place);
         self.make(block, Parts::Halves, Object::AddressSpace(place));
         if self.space_mut(place).block.replace(block).is_some() {
             refuse(&format!("{place:?} has an AddressSpace already"));
@@ -489,37 +525,41 @@ impl Machine for Fake {
         self.map(place, address, mapping);
     }
 
-    fn make_borrowed(&mut self, frame: Frame, place: Place, range: u8, number: u8) {
-        assert!(range < 32 && number < 5, "no slot for {range}, {number}");
+    fn make_borrowed(&mut self, block: Frame, place: Place, range: u8, number: u8) {
+        assert!(
+            range < 32 && number < 3,
+            "no room {number} for range {range}"
+        );
         let room = Object::BorrowedRoom {
             place,
             range,
             number,
         };
         if self.objects.values().any(|&object| object == room) {
-            refuse(&format!("SlotInUse: {room:?}"));
+            refuse(&format!("{room:?} exists already"));
         }
-        self.make(frame, Parts::Quarters, room);
+        self.make(block, Parts::Halves, room);
     }
 
     fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access) {
         let executes = access.bits() & rights::EXTRA != 0;
         assert!(!executes, "programs do not share code");
-        let has_room = self.objects.values().any(|&object| match object {
-            Object::BorrowedRoom {
+        let (number, slot) = room_of(to.page);
+        let has_room = match self.object(to.room) {
+            Some(Object::BorrowedRoom {
                 place,
                 range,
-                number,
-            } => (place, range, u64::from(number)) == (to.place, to.range, room_of(to.page)),
+                number: found,
+            }) => (place, range, u64::from(found)) == (to.place, to.range, number),
             _ => false,
-        });
+        };
         assert!(has_room, "no room for the capability of {to:?}");
         let mapping = Mapping {
             frame: page,
             access,
             capability: Capability::Copy {
-                range: to.range,
-                page: to.page,
+                room: to.room,
+                slot,
             },
         };
         self.map(to.place, address, mapping);

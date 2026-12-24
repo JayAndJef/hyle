@@ -7,13 +7,14 @@
 //! It follows the pages `docs/spec/memory-server.md` and `docs/spec/process-server.md`, but
 //! leaves out what a test of a server does not need:
 //! - Every program with a number runs until it ends, also without `create`. It has the limit
-//!   [`LIMIT`], and may do everything.
+//!   [`LIMIT`], and may connect to and offer everything.
 //! - Every program counts as a client of every other one. So nobody is a stranger.
 //! - PageTables and shared ranges do not count towards the limit, and there is no limit for
-//!   the number of ranges, programs and services.
+//!   the number of ranges, programs, services and connections.
 //! - It never reports a fault. Memory can still be used after `unmap` and after the end of a
 //!   share.
 //! - Services exist, but nobody can send a request to their Endpoints.
+//! - A program ends at once with all that it has created, and not in steps.
 //!
 //! # Examples
 //! ```
@@ -35,7 +36,6 @@ use std::boxed::Box;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ptr::NonNull;
-use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
@@ -44,7 +44,7 @@ use protocol::memory::{
     self, Access, Address, CHOICE_START, Limit, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range,
     SharedAccess,
 };
-use protocol::programs::{self, Ending, ObjectKind, Permission};
+use protocol::programs::{self, Ending, MAX_WATCHED, ObjectKind, Permission, PortRange};
 use protocol::{Argument, Error, Name, ProgramNumber};
 
 use super::{Client, StandIn};
@@ -98,6 +98,8 @@ struct Page {
 struct Program {
     /// How it has ended. `None` as long as it is new or runs.
     ending: Option<Ending>,
+    /// How many programs had ended before it, if it has ended.
+    ended_after: u64,
     /// Whether it runs, and is not new.
     has_begun: bool,
     /// Who has created it, until that one knows how it has ended.
@@ -110,6 +112,8 @@ struct Program {
     contents: BTreeMap<u64, Vec<u8>>,
     /// What it may use.
     names: Vec<(Name, Permission)>,
+    /// Its I/O ports.
+    ports: Option<PortRange>,
     /// The programs of which it wants to hear.
     watched: BTreeSet<ProgramNumber>,
     /// Those that have ended and that it has not asked for.
@@ -123,29 +127,41 @@ impl Program {
     const fn new(creator: Option<ProgramNumber>, limit: u64) -> Self {
         Self {
             ending: None,
+            ended_after: 0,
             has_begun: creator.is_none(),
             creator,
             limit,
             pages: BTreeMap::new(),
             contents: BTreeMap::new(),
             names: Vec::new(),
+            ports: None,
             watched: BTreeSet::new(),
             gone: VecDeque::new(),
             listens: false,
         }
     }
 
-    /// Returns how many Pages count.
-    fn used(&self) -> u64 {
+    /// Returns how many Pages count, without those for programs that it has created.
+    fn own(&self) -> u64 {
         let own = self.pages.values().filter(|page| page.share.is_none());
         PROGRAM_PAGES.saturating_add(count(own))
     }
 
-    /// Checks that `range` is free and that so many Pages more are within the limit.
-    fn check(&self, range: Range, added: u64) -> Result<(), Error> {
+    /// Returns how many Pages count for its creator.
+    const fn cost(&self) -> u64 {
+        if self.ending.is_some() {
+            PROGRAM_PAGES
+        } else {
+            self.limit
+        }
+    }
+
+    /// Checks that `range` is free and that so many Pages more are within the limit. `given`
+    /// is what counts for programs that this one has created.
+    fn check(&self, range: Range, added: u64, given: u64) -> Result<(), Error> {
         if numbers(range).any(|page| self.pages.contains_key(&page)) {
             Err(Error::AlreadyExists)
-        } else if self.used().saturating_add(added) > self.limit {
+        } else if self.own().saturating_add(given).saturating_add(added) > self.limit {
             Err(Error::LimitReached)
         } else {
             Ok(())
@@ -211,6 +227,8 @@ pub struct RootStandIn {
     share_count: u64,
     /// How many programs have been created.
     created: u64,
+    /// How many programs have ended.
+    ended: u64,
     /// The services, and who offers them.
     services: Vec<(Name, ProgramNumber)>,
     /// The requests that wait.
@@ -223,8 +241,6 @@ pub struct RootStandIn {
     requests: Vec<(ProgramNumber, Request)>,
     /// How many requests are still carried out before one is refused, and with which error.
     refusal: Option<(usize, Error)>,
-    /// What programs have printed.
-    printed: String,
 }
 
 impl RootStandIn {
@@ -238,12 +254,6 @@ impl RootStandIn {
     /// it are carried out again.
     pub const fn refuse_after(&mut self, count: usize, error: Error) {
         self.refusal = Some((count, error));
-    }
-
-    /// Returns what programs have printed.
-    #[must_use]
-    pub fn printed(&self) -> &str {
-        &self.printed
     }
 
     /// Returns how many programs exist that somebody has created, in any state.
@@ -271,6 +281,34 @@ impl RootStandIn {
     pub fn names(&self, program: ProgramNumber) -> &[(Name, Permission)] {
         let program = self.programs.get(&program);
         program.map_or(&[], |program| &program.names)
+    }
+
+    /// Returns the ports that a program has been given.
+    #[must_use]
+    pub fn ports(&self, program: ProgramNumber) -> Option<PortRange> {
+        self.programs.get(&program)?.ports
+    }
+
+    /// Returns the programs that this one watches, also those that have ended and that it has
+    /// not asked for yet.
+    #[must_use]
+    pub fn watched(&self, program: ProgramNumber) -> Vec<ProgramNumber> {
+        let program = self.programs.get(&program);
+        program.map_or(Vec::new(), |program| {
+            program
+                .gone
+                .iter()
+                .chain(&program.watched)
+                .copied()
+                .collect()
+        })
+    }
+
+    /// Returns how many Pages count for the programs that this one has created.
+    fn given(&self, creator: ProgramNumber) -> u64 {
+        let programs = self.programs.values();
+        let created = programs.filter(|program| program.creator == Some(creator));
+        created.fold(0, |sum, program| sum.saturating_add(program.cost()))
     }
 
     /// Returns a program that runs, and lets it exist if it has never been seen.
@@ -354,6 +392,7 @@ impl RootStandIn {
         client: ProgramNumber,
         request: memory::Request,
     ) -> Result<memory::Answer, Error> {
+        let given = self.given(client);
         let program = self.running(client)?;
         Ok(match request {
             memory::Request::Describe => memory::Answer::Describe {
@@ -364,7 +403,7 @@ impl RootStandIn {
                     Place::Any(pages) => program.choose(pages)?,
                     Place::At(range) => range,
                 };
-                program.check(range, range.pages().get())?;
+                program.check(range, range.pages().get(), given)?;
                 let page = Page {
                     access,
                     share: None,
@@ -443,7 +482,7 @@ impl RootStandIn {
                 {
                     return Err(Error::AlreadyExists);
                 }
-                program.check(range, 0)?;
+                program.check(range, 0, given)?;
                 let page = Page {
                     access: share.access.into(),
                     share: Some(number),
@@ -457,8 +496,9 @@ impl RootStandIn {
                 }
             }
             memory::Request::Usage => memory::Answer::Usage {
-                used: program.used(),
+                used: program.own().saturating_add(given),
                 limit: Limit::new(program.limit).ok_or(Error::NotFound)?,
+                given,
             },
         })
     }
@@ -475,6 +515,12 @@ impl RootStandIn {
                 version: programs::VERSION,
             },
             programs::Request::Create { limit, .. } => {
+                let given = self.given(client);
+                let creator = self.running(client)?;
+                let used = creator.own().saturating_add(given);
+                if used.saturating_add(limit.get()) > creator.limit {
+                    return Err(Error::LimitReached);
+                }
                 let number = FIRST_CREATED.saturating_add(self.created);
                 self.created += 1;
                 let program = ProgramNumber::new(number).ok_or(Error::LimitReached)?;
@@ -494,7 +540,7 @@ impl RootStandIn {
                 if source.get() != SOURCE || count(numbers(range)) != count(copies.chunks(PAGE)) {
                     return Err(Error::NotFound);
                 }
-                program.check(range, range.pages().get())?;
+                program.check(range, range.pages().get(), 0)?;
                 for (number, copy) in numbers(range).zip(copies.chunks(PAGE)) {
                     let page = Page {
                         access,
@@ -579,10 +625,10 @@ impl RootStandIn {
                 programs::Answer::Offer { capability }
             }
             programs::Request::Connect { name } => {
-                let (server, capability) = self.connect(name)?;
+                let (server, capability) = self.connect(client, name)?;
                 programs::Answer::Connect { server, capability }
             }
-            programs::Request::ConnectLater { name } => match self.connect(name) {
+            programs::Request::ConnectLater { name } => match self.connect(client, name) {
                 Err(Error::NotFound) => {
                     let waiting = Waiting::Service(client, name, call.keep()?);
                     self.waiting.push(waiting);
@@ -601,24 +647,49 @@ impl RootStandIn {
             programs::Request::Watch { program } => {
                 let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
                 self.running(number)?;
-                self.running(client)?.watched.insert(number);
+                let client = self.running(client)?;
+                let watched = count(client.watched.iter().chain(&client.gone));
+                if watched >= MAX_WATCHED && !client.watched.contains(&number) {
+                    return Err(Error::LimitReached);
+                }
+                client.watched.insert(number);
                 programs::Answer::Watch
             }
             programs::Request::NextGone => programs::Answer::NextGone {
                 program: self.running(client)?.gone.pop_front(),
             },
-            programs::Request::Print { text } => {
-                self.printed.push_str(text.as_str());
-                programs::Answer::Print
+            programs::Request::GivePorts { program, ports } => {
+                let program = self.new_one(client, program)?;
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                if program.ports.is_some() {
+                    return Err(Error::AlreadyExists);
+                }
+                program.ports = Some(ports);
+                programs::Answer::GivePorts
+            }
+            programs::Request::Unwatch { program } => {
+                let client = self.running(client)?;
+                client.watched.retain(|watched| watched.get() != program);
+                client.gone.retain(|gone| gone.get() != program);
+                programs::Answer::Unwatch
             }
         }))
     }
 
-    /// Returns a service, with a capability for it.
-    fn connect(&mut self, name: Name) -> Result<(ProgramNumber, SlotName), Error> {
+    /// Returns a service for `client`, with a capability for it.
+    fn connect(
+        &mut self,
+        client: ProgramNumber,
+        name: Name,
+    ) -> Result<(ProgramNumber, SlotName), Error> {
         let mut services = self.services.iter();
         let service = services.find(|(service, _)| *service == name);
         let (_, server) = *service.ok_or(Error::NotFound)?;
+        if server == client {
+            return Err(Error::NotAllowed);
+        }
         Ok((server, self.object(false)?))
     }
 
@@ -637,14 +708,16 @@ impl RootStandIn {
         Ok(SlotName::own(first + *given - 1))
     }
 
-    /// Returns how a program of `client` has ended, and forgets it.
+    /// Returns how a program of `client` has ended, and forgets it. If several fit, it is the
+    /// one that has ended first.
     fn result(&mut self, client: ProgramNumber, wanted: Option<u64>) -> Option<programs::Answer> {
-        let mut programs = self.programs.iter_mut();
-        let (number, program) = programs.find(|(number, program)| {
+        let programs = self.programs.iter_mut();
+        let ended = programs.filter(|(number, program)| {
             program.creator == Some(client)
                 && program.ending.is_some()
                 && wanted.is_none_or(|wanted| wanted == number.get())
-        })?;
+        });
+        let (number, program) = ended.min_by_key(|(_, program)| program.ended_after)?;
         program.creator = None;
         Some(programs::Answer::Wait {
             program: *number,
@@ -652,8 +725,29 @@ impl RootStandIn {
         })
     }
 
-    /// Ends a program, and tells those who want to know.
+    /// Ends a program with its family, and tells those who want to know. Only its own result is
+    /// kept.
     fn end(&mut self, number: ProgramNumber, ending: Ending, call: &mut Call<'_, Request>) {
+        // Those that it has created come after it, and so on. None of them comes twice.
+        let mut family = vec![number];
+        let mut next = 0;
+        while let Some(creator) = family.get(next).copied() {
+            let programs = self.programs.iter();
+            let created = programs.filter(|(_, program)| program.creator == Some(creator));
+            family.extend(created.map(|(number, _)| *number));
+            next += 1;
+        }
+        for descendant in family.into_iter().skip(1) {
+            if let Some(program) = self.programs.get_mut(&descendant) {
+                program.creator = None;
+            }
+            self.end_one(descendant, Ending::Stopped, call);
+        }
+        self.end_one(number, ending, call);
+    }
+
+    /// Ends one program. If it waits for something, it gets [`Error::Gone`].
+    fn end_one(&mut self, number: ProgramNumber, ending: Ending, call: &mut Call<'_, Request>) {
         let Some(program) = self.programs.get_mut(&number) else {
             return;
         };
@@ -661,6 +755,8 @@ impl RootStandIn {
             return;
         }
         program.ending = Some(ending);
+        program.ended_after = self.ended;
+        self.ended += 1;
         program.pages.clear();
         self.services.retain(|(_, server)| *server != number);
         self.shares
@@ -672,7 +768,14 @@ impl RootStandIn {
             }
         }
         for index in (0..self.waiting.len()).rev() {
-            let Some(Waiting::End(client, wanted, _)) = self.waiting.get(index) else {
+            let waiting = self.waiting.get(index);
+            if waiting.is_some_and(|waiting| waiting.client() == number) {
+                let (Waiting::End(_, _, kept) | Waiting::Service(_, _, kept)) =
+                    self.waiting.remove(index);
+                call.answer(kept, Err(Error::Gone));
+                continue;
+            }
+            let Some(Waiting::End(client, wanted, _)) = waiting else {
                 continue;
             };
             let (client, wanted) = (*client, *wanted);

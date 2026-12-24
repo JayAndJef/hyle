@@ -9,6 +9,7 @@ members = [
     "user/example",
     "user/init",
     "user/ktest",
+    "user/log",
     "user/root",
     "user/runtime",
     "xtask",

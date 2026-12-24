@@ -90,11 +90,7 @@ fn a_program_offers_only_what_it_may() {
     let mut world = World::new();
     let child = world.spawn(
         1,
-        &[
-            (Permission::Offer, "yes"),
-            (Permission::Connect, "no"),
-            (Permission::Connect, "programs"),
-        ],
+        &[(Permission::Offer, "yes"), (Permission::Connect, "no")],
     );
     let own = |text| std::format!("{child}{text}");
     for text in ["yes", &own("/"), &own("/shell"), &own("//")] {
@@ -106,8 +102,6 @@ fn a_program_offers_only_what_it_may() {
         "other",
         "1/shell",
         "/shell",
-        "programs",
-        "print",
         &own(""),
         &own("0/shell"),
         &own("shell"),
@@ -120,11 +114,11 @@ fn a_program_offers_only_what_it_may() {
         let error = world.refused(child, offer(text));
         assert_eq!(error, Error::NotAllowed, "{text}");
     }
-    // Not even `init` can offer those that are no services.
-    for text in ["programs", "print"] {
-        assert_eq!(world.refused(1, offer(text)), Error::NotAllowed);
+    // No name has a special meaning.
+    for text in ["programs", "print", "anything"] {
+        assert_eq!(world.refused(child, offer(text)), Error::NotAllowed);
+        world.ok(1, offer(text));
     }
-    world.ok(1, offer("anything"));
 }
 
 #[test]
@@ -192,8 +186,6 @@ fn connect_has_its_errors_in_order() {
     world.server("secret");
     let names = [
         (Permission::Connect, "missing"),
-        (Permission::Connect, "programs"),
-        (Permission::Connect, "print"),
         (Permission::ConnectAndOffer, "mine"),
         (Permission::Offer, "offered"),
     ];
@@ -205,17 +197,8 @@ fn connect_has_its_errors_in_order() {
         for text in ["secret", "nothing", "offered", "mine"] {
             assert_eq!(refused(client, text), Error::NotAllowed, "{text}");
         }
-        for text in ["programs", "print"] {
-            assert_eq!(refused(client, text), Error::NotFound);
-            assert_eq!(refused(1, text), Error::NotFound);
-        }
     }
     assert_eq!(world.refused(client, connect("missing")), Error::NotFound);
-    let poor = world.spawn(1, &[]);
-    for text in ["programs", "print"] {
-        assert_eq!(world.refused(poor, connect(text)), Error::NotAllowed);
-        assert_eq!(world.refused(poor, connect_later(text)), Error::NotAllowed);
-    }
 }
 
 #[test]

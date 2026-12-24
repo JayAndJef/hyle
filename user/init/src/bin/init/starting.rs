@@ -3,13 +3,13 @@
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid_count;
 
-use orders::{BORROWED_CODE, CHANGED_MARK, CHILD_CODE, CHILD_LIMIT, MARK, Order, failure, post};
-use protocol::memory::{Access, Limit, PROGRAM_PAGES, SharedAccess};
-use protocol::programs::{Ending, MAX_PROGRAMS, Priority};
-use protocol::{Error, ProgramNumber};
+use orders::{BORROWED_CODE, CHANGED_MARK, LIMIT, MARK, Order, failure, post};
+use protocol::Error;
+use protocol::memory::Limit;
+use protocol::programs::{Ending, Priority};
 use runtime::root::{Settings, StartError};
 
-use crate::{HELPER, Init, LIMIT, passed};
+use crate::{HELPER, Init, passed};
 
 /// How many programs run one after another.
 const MANY: u64 = 100;
@@ -59,56 +59,27 @@ impl Init {
         ram_after
     }
 
-    /// A program ends, and `init` gets its children.
-    pub fn leave_children(&mut self) {
-        // The archive is no range, so it cannot be shared.
-        let pages = (self.helper.len() as u64).div_ceil(4096);
-        let file = self.root.map(pages, Access::ReadWrite).unwrap();
-        file.write(0, self.helper).unwrap();
-        let parent = self.start_with(Order::Leave(HELPER - 5), 2 * CHILD_LIMIT, HELPER);
-        let share = self.root.share(&file, SharedAccess::Read, parent).unwrap();
-        self.send(parent, [share, self.helper.len() as u64]);
+    /// Waits for whichever program ends first.
+    pub fn wait_for_first(&mut self) {
+        let exited = |code| Ending::Exited { code };
+        let [first, second] = [(); 2].map(|()| self.start(Order::Fetch));
+        // The one with the higher number ends first, so that the numbers do not decide.
+        self.send(second, [8, 0]);
+        self.settle();
+        self.send(first, [9, 0]);
+        self.settle();
+        assert_eq!(self.root.wait_for_any(), Ok((second, exited(8))));
+        assert_eq!(self.root.wait_for_any(), Ok((first, exited(9))));
 
-        // In which order `init` hears of the parent and of the child that has ended before
-        // it, the page does not say.
-        let mut endings = [(); 3].map(|()| self.root.wait_for_any().unwrap());
-        endings.sort_unstable_by_key(|(program, _)| program.get());
-        let [(first, Ending::Exited { code }), ended, running] = endings else {
-            panic!("{endings:?}");
-        };
-        assert_eq!(first, parent);
-        let [ended_number, running_number, new] = orders::split(code);
-        let exited = |number, code| {
-            let program = ProgramNumber::new(number).unwrap();
-            (program, Ending::Exited { code })
-        };
-        assert_eq!(ended, exited(ended_number, CHILD_CODE));
-        assert_eq!(running, exited(running_number, CHILD_CODE + 1));
-        let new = ProgramNumber::new(new).unwrap();
-        assert_eq!(self.root.wait(new), Err(failure(Error::NotFound)));
-        assert_eq!(self.root.unmap(file), Ok(()));
-        passed!("init gets the children of a program that ends, also a running one");
-    }
-
-    /// Makes as many programs as there can be. `running` of them exist already.
-    pub fn reach_count_of_programs(&self, running: u64) {
-        let limit = Limit::new(PROGRAM_PAGES).unwrap();
-        let lowest = Priority::new(0).unwrap();
-        let mut programs = Vec::with_capacity(MAX_PROGRAMS as usize);
-        let refused = loop {
-            match self.root.create(limit, lowest, false) {
-                Ok(program) => programs.push(program),
-                Err(refused) => break refused,
-            }
-        };
-        assert_eq!(refused, failure(Error::LimitReached));
-        assert_eq!(programs.len() as u64 + running, MAX_PROGRAMS);
-        for program in programs {
-            // It would never end.
-            assert_eq!(self.root.wait(program), Err(failure(Error::NotAllowed)));
-            self.stop(program);
+        // This one has not even run yet, because its priority is lower. So the answer comes
+        // later. The post and the log server go on.
+        let last = self.start(Order::Exit(10));
+        assert_eq!(self.root.wait_for_any(), Ok((last, exited(10))));
+        for program in [first, second, last] {
+            let forgotten = self.root.wait(program);
+            assert_eq!(forgotten, Err(failure(Error::NotFound)));
         }
-        passed!("{MAX_PROGRAMS} programs at once, and no more");
+        passed!("whoever waits for any program hears first of the one that has ended first");
     }
 
     /// Lends the capability of a program to the post, which ends that program with it.

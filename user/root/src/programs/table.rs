@@ -1,14 +1,29 @@
 //! What the process server knows about each program.
+//!
+//! The programs that belong together are connected by lists that run through the notes. So
+//! nobody has to look at all programs to find them:
+//!
+//! | From | Leads to |
+//! |---|---|
+//! | A creator | Its programs: those that are not gone yet, and those that have a result |
+//! | A server | The connections of its clients |
+//! | A program | Everybody who watches it |
+//!
+//! Three short lists hold one number for each place or service: the numbers of all programs,
+//! the services, and the programs that wait for a service. The last two are in the order of
+//! the names, so a name is found in at most 14 steps.
 
 use protocol::memory::Limit;
 use protocol::programs::{
-    Ending, MAX_CONNECTIONS, MAX_NAMES, MAX_OBJECTS, MAX_SERVICES, MAX_WATCHED, PRINT_NAME,
-    PROGRAMS_NAME, Permission, Priority,
+    Ending, MAX_CONNECTIONS, MAX_NAMES, MAX_OBJECTS, MAX_SERVICES, MAX_WATCHED, Permission,
+    Priority,
 };
 use protocol::{Error, Name, ProgramNumber};
 
 use super::memory::Others;
+use crate::chain::{Chain, Linked, Links};
 use crate::machine::{PLACES, Place};
+use crate::program_machine::Connection;
 
 /// Turns a limit of the protocol into the length of a list.
 const fn length(limit: u64) -> usize {
@@ -21,20 +36,47 @@ const fn length(limit: u64) -> usize {
     length
 }
 
+/// How many services a program can offer.
+const SERVICES: usize = length(MAX_SERVICES);
+
+/// With how many servers a program can be connected.
+const CONNECTIONS: usize = length(MAX_CONNECTIONS);
+
+/// How many programs a program can watch.
+const WATCHED: usize = length(MAX_WATCHED);
+
 /// How far a program has come in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
+    /// There is no program at this place.
+    Free,
     /// It has memory, but does not run yet.
     New,
     /// It runs.
     Running,
+    /// Its Thread is destroyed, and the rest is being taken back.
+    Ending(Phase),
     /// Only its number and its result are left.
-    Ended {
-        /// What its creator will get to know.
-        ending: Ending,
-        /// A number that is higher for each later end.
-        order: u64,
-    },
+    Ended,
+}
+
+/// What comes next for a program that is ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// The programs that it has created have to be stopped. It is in the first list.
+    Children,
+    /// Those have to be gone. It is in no list.
+    Waiting,
+    /// From here on, it is in the second list. Its capabilities have to be taken back.
+    Capabilities,
+    /// Its services, its Endpoint and its objects have to go.
+    Objects,
+    /// Its clients have to forget their connections.
+    Clients,
+    /// Its memory has to be freed.
+    Memory,
+    /// Those who watch it have to hear of its end.
+    Watchers,
 }
 
 /// What a program waits for, whose request is kept.
@@ -57,13 +99,51 @@ pub(super) struct Allowed {
     pub(super) offer: bool,
 }
 
-/// One program. When it has ended, all but the first five fields are empty again.
-#[derive(Debug)]
-pub(super) struct Program {
+/// A service that a program offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Service {
+    /// Its name.
+    pub(super) name: Name,
+    /// Whether everybody who has waited for it has an answer.
+    pub(super) is_announced: bool,
+}
+
+/// One connection of a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Connected {
+    /// The server, or `None` if this entry is free.
+    pub(super) server: Option<Place>,
+    /// Its neighbours among all connections with this server.
+    links: Links,
+}
+
+/// A program that another one watches, or that has ended after that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Watched {
+    /// Its number, or `None` if this entry is free.
+    pub(super) number: Option<ProgramNumber>,
+    /// Where it is, or `None` if it has ended and the watcher has not asked for it yet.
+    pub(super) place: Option<Place>,
+    /// Its neighbours. If the program still runs, this is among all who watch it. If it has
+    /// ended, this is among all news of the watcher.
+    links: Links,
+}
+
+impl Watched {
+    /// An entry that is free.
+    const FREE: Self = Self {
+        number: None,
+        place: None,
+        links: Links::NONE,
+    };
+}
+
+/// What the process server knows about one program. It takes about 4 KiB.
+#[derive(Clone, Copy, Debug)]
+pub struct Program {
     /// Its number.
     pub(super) number: ProgramNumber,
-    /// The program that has created it, or `init` after that one has ended. It runs. `init`
-    /// itself has none.
+    /// The program that has created it, which is always there. `init` has none.
     pub(super) creator: Option<Place>,
     /// How many Pages it may have.
     pub(super) limit: Limit,
@@ -71,70 +151,103 @@ pub(super) struct Program {
     pub(super) priority: Priority,
     /// How far it has come.
     pub(super) state: State,
+    /// How it has ended, if it has.
+    pub(super) ending: Ending,
+    /// Whether its creator waits for its memory. If not, it ends only because its creator
+    /// does.
+    pub(super) is_first: bool,
+
+    /// Its neighbours among the programs of its creator, or among the free places.
+    siblings: Links,
+    /// The programs that it has created and that are not gone yet.
+    pub(super) children: Chain,
+    /// Those of its programs that have a result. The first one has ended first.
+    pub(super) results: Chain,
+    /// How many programs of both lists are not new.
+    pub(super) begun: usize,
+    /// While its programs are being stopped: the next one to look at.
+    pub(super) next_child: Option<Place>,
+    /// Its neighbours in one of the two lists of programs that are ending.
+    queue: Links,
+
     /// What it may connect to and offer.
     pub(super) names: [Option<Allowed>; length(MAX_NAMES)],
     /// The services that it offers.
-    pub(super) services: [Option<Name>; length(MAX_SERVICES)],
-    /// The servers to which it is connected. They run, and no two are the same.
-    pub(super) servers: [Option<Place>; length(MAX_CONNECTIONS)],
+    pub(super) services: [Option<Service>; SERVICES],
+    /// Its neighbours in the list of servers that still have to answer clients.
+    announcing: Links,
+    /// The servers to which it is connected. No two are the same.
+    pub(super) servers: [Connected; CONNECTIONS],
+    /// The connections of its clients.
+    pub(super) clients: Chain,
+    /// Whether its Endpoint exists, and with it the capabilities of its clients.
+    pub(super) has_endpoint: bool,
+    /// Whether it has got ports.
+    pub(super) has_ports: bool,
     /// How many objects it has from `make`.
     pub(super) objects: usize,
+
     /// Whether the root program keeps a Notification for it.
     pub(super) listens: bool,
-    /// For each place, whether it watches the program there, which runs.
-    pub(super) watched: [bool; PLACES],
-    /// The programs that it has watched, that have ended, and that it has not asked for
-    /// yet. The first one has ended first, and there are no gaps before the last one.
-    pub(super) news: [Option<ProgramNumber>; length(MAX_WATCHED)],
+    /// The programs that it watches, and those of them that have ended.
+    pub(super) watched: [Watched; WATCHED],
+    /// Those of them that have ended. The first one has ended first.
+    pub(super) news: Chain,
+    /// Everybody who watches it.
+    pub(super) watchers: Chain,
     /// Its request that is still without an answer.
     pub(super) kept: Option<Kept>,
 }
 
-/// Returns whether a name is a permission of the root program and no real service.
-pub(super) fn is_reserved(name: &Name) -> bool {
-    [PROGRAMS_NAME, PRINT_NAME].contains(&name.as_str())
-}
+/// The least that a program can have, for [`Program::EMPTY`].
+const LEAST: Limit = Limit::new(protocol::memory::PROGRAM_PAGES).unwrap();
 
 impl Program {
-    /// Makes a new program that may use no names.
-    pub(super) const fn new(
-        number: ProgramNumber,
-        creator: Option<Place>,
-        limit: Limit,
-        priority: Priority,
-    ) -> Self {
-        Self {
-            number,
-            creator,
-            limit,
-            priority,
-            state: State::New,
-            names: [None; _],
-            services: [None; _],
-            servers: [None; _],
-            objects: 0,
-            listens: false,
-            watched: [false; _],
-            news: [None; _],
-            kept: None,
-        }
-    }
+    /// A value to fill new space with: no program.
+    pub const EMPTY: Self = Self {
+        number: ProgramNumber::INIT,
+        creator: None,
+        limit: LEAST,
+        priority: Priority::INIT,
+        state: State::Free,
+        ending: Ending::Stopped,
+        is_first: false,
+        siblings: Links::NONE,
+        children: Chain::EMPTY,
+        results: Chain::EMPTY,
+        begun: 0,
+        next_child: None,
+        queue: Links::NONE,
+        names: [None; _],
+        services: [None; _],
+        announcing: Links::NONE,
+        servers: [Connected {
+            server: None,
+            links: Links::NONE,
+        }; _],
+        clients: Chain::EMPTY,
+        has_endpoint: false,
+        has_ports: false,
+        objects: 0,
+        listens: false,
+        watched: [Watched::FREE; _],
+        news: Chain::EMPTY,
+        watchers: Chain::EMPTY,
+        kept: None,
+    };
 
     /// Returns whether it may connect to this name.
-    pub(super) fn may_connect(&self, name: &str) -> bool {
+    pub(super) fn may_connect(&self, name: &Name) -> bool {
         self.number == ProgramNumber::INIT
             || self
                 .names
                 .iter()
                 .flatten()
-                .any(|allowed| allowed.connect && allowed.name.as_str() == name)
+                .any(|allowed| allowed.connect && allowed.name == *name)
     }
 
     /// Returns whether it may offer this name.
     pub(super) fn may_offer(&self, name: &Name) -> bool {
-        if is_reserved(name) {
-            return false;
-        }
         self.number == ProgramNumber::INIT
             || self.owns(name)
             || self
@@ -156,7 +269,7 @@ impl Program {
     pub(super) fn may_pass_on(&self, permission: Permission, name: &Name) -> bool {
         let offer = self.may_offer(name);
         match permission {
-            Permission::Connect => offer || self.may_connect(name.as_str()),
+            Permission::Connect => offer || self.may_connect(name),
             // Whoever may offer a name may also pass on connecting to it.
             Permission::Offer | Permission::ConnectAndOffer => offer,
         }
@@ -187,7 +300,24 @@ impl Program {
 
     /// Returns whether it offers a service with this name.
     pub(super) fn offers(&self, name: &Name) -> bool {
-        self.services.contains(&Some(*name))
+        let mut services = self.services.iter().flatten();
+        services.any(|service| service.name == *name)
+    }
+
+    /// Returns the name of the first service for which somebody may still wait.
+    pub(super) fn next_announcement(&self) -> Option<Name> {
+        let mut services = self.services.iter().flatten();
+        services
+            .find(|service| !service.is_announced)
+            .map(|service| service.name)
+    }
+
+    /// Notes that everybody who has waited for a service has an answer.
+    pub(super) fn set_announced(&mut self, name: &Name) {
+        let mut services = self.services.iter_mut().flatten();
+        if let Some(service) = services.find(|service| service.name == *name) {
+            service.is_announced = true;
+        }
     }
 
     /// Returns whether it can get another object from `make`.
@@ -195,63 +325,266 @@ impl Program {
         self.objects < length(MAX_OBJECTS)
     }
 
-    /// Returns whether it can watch another program. This also keeps `news` from
-    /// overflowing: a program moves there from `watched`, so the sum stays the same.
-    pub(super) fn has_room_to_watch(&self) -> bool {
-        let watched = self.watched.iter().filter(|watched| **watched);
-        let news = self.news.iter().flatten();
-        watched.count().saturating_add(news.count()) < length(MAX_WATCHED)
+    /// Returns the place of this program, if it is connected to it.
+    fn is_connected_to(&self, server: Place) -> bool {
+        let mut servers = self.servers.iter();
+        servers.any(|entry| entry.server == Some(server))
     }
 
-    /// Notes that the program at this place, with this number, has ended. Returns whether
-    /// this one has watched it.
-    pub(super) fn hear_of(&mut self, place: Place, number: ProgramNumber) -> bool {
-        let watched = self
-            .watched
-            .get_mut(place.index())
-            .is_some_and(core::mem::take);
-        if watched && let Some(free) = self.news.iter_mut().find(|news| news.is_none()) {
-            *free = Some(number);
-        }
-        watched
-    }
-
-    /// Takes out the first program that it has watched and that has ended.
-    pub(super) fn next_news(&mut self) -> Option<ProgramNumber> {
-        let first = self.news.first_mut()?.take();
-        self.news.rotate_left(1);
-        first
+    /// Returns whether it is ending, and has reached this phase.
+    pub(super) fn is_in(&self, phase: Phase) -> bool {
+        self.state == State::Ending(phase)
     }
 }
 
-/// All programs. Every search looks at 128 places at most.
+/// The notes about all programs, as a list by [`Program::siblings`]. Its items are places,
+/// like those of the next two.
+struct Siblings<'t>(&'t mut [Program]);
+
+/// The same by [`Program::queue`].
+pub(super) struct Queue<'t>(&'t mut [Program]);
+
+/// The same by [`Program::announcing`].
+pub(super) struct Announcing<'t>(&'t mut [Program]);
+
+/// The same by [`Connected::links`]. Its items are the connections of all programs, counted
+/// in a row.
+struct Clients<'t>(&'t mut [Program]);
+
+/// The same by [`Watched::links`]. Its items are the entries for watched programs, counted in
+/// a row.
+struct Watches<'t>(&'t mut [Program]);
+
+/// Returns the program with this number of a place.
+fn at(programs: &mut [Program], place: u32) -> Option<&mut Program> {
+    programs.get_mut(usize::try_from(place).ok()?)
+}
+
+/// Splits the number of an entry into the place and the index there, if each place has
+/// `count` entries.
+fn split(item: u32, count: usize) -> Option<(Place, usize)> {
+    let item = usize::try_from(item).ok()?;
+    let place = Place::new(item.checked_div(count)?)?;
+    Some((place, item.checked_rem(count)?))
+}
+
+/// Undoes [`split`].
+fn join(place: Place, index: usize, count: usize) -> Option<u32> {
+    let before = place.index().checked_mul(count)?;
+    u32::try_from(before.checked_add(index)?).ok()
+}
+
+impl Linked for Siblings<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        at(self.0, item).map(|program| &mut program.siblings)
+    }
+}
+
+impl Linked for Queue<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        at(self.0, item).map(|program| &mut program.queue)
+    }
+}
+
+impl Linked for Announcing<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        at(self.0, item).map(|program| &mut program.announcing)
+    }
+}
+
+impl Linked for Clients<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        let (client, index) = split(item, CONNECTIONS)?;
+        let entry = self.0.get_mut(client.index())?.servers.get_mut(index)?;
+        Some(&mut entry.links)
+    }
+}
+
+impl Linked for Watches<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        let (watcher, index) = split(item, WATCHED)?;
+        let entry = self.0.get_mut(watcher.index())?.watched.get_mut(index)?;
+        Some(&mut entry.links)
+    }
+}
+
+/// A list of small numbers that is kept in some order. To add or take out one moves all
+/// numbers after it, which are at most 32 KiB.
 #[derive(Debug)]
-pub(super) struct Table {
-    /// One for each place.
-    places: [Option<Program>; PLACES],
+struct Sorted<'a> {
+    /// The numbers, and then values without a meaning.
+    items: &'a mut [u16],
+    /// How many numbers there are.
+    length: usize,
 }
 
-/// Returns every place, from the first to the last.
-pub(super) fn all_places() -> impl Iterator<Item = Place> {
-    (0..PLACES).filter_map(Place::new)
-}
+impl<'a> Sorted<'a> {
+    /// Starts with no number.
+    fn new(items: &'a mut [u16]) -> Self {
+        Self { items, length: 0 }
+    }
 
-impl Table {
-    /// Starts without programs.
-    pub(super) const fn new() -> Self {
-        Self {
-            places: [const { None }; PLACES],
+    /// Returns all numbers.
+    fn as_slice(&self) -> &[u16] {
+        self.items.get(..self.length).unwrap_or_default()
+    }
+
+    /// Puts a number in front of the one with this index, or at the end. Returns `None`
+    /// without doing anything if there is no space.
+    fn insert(&mut self, index: usize, item: u16) -> Option<()> {
+        let length = self.length.checked_add(1)?;
+        self.items.get(index..length)?;
+        self.items
+            .copy_within(index..self.length, index.checked_add(1)?);
+        *self.items.get_mut(index)? = item;
+        self.length = length;
+        Some(())
+    }
+
+    /// Takes out the number with this index.
+    fn remove(&mut self, index: usize) {
+        let after = index.saturating_add(1);
+        if after <= self.length {
+            self.items.copy_within(after..self.length, index);
+            self.length = self.length.saturating_sub(1);
         }
+    }
+}
+
+/// How many entries each part of [`Storage`] must have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sizes {
+    /// For [`Storage::programs`].
+    pub programs: usize,
+    /// For [`Storage::numbers`].
+    pub numbers: usize,
+    /// For [`Storage::services`].
+    pub services: usize,
+    /// For [`Storage::waiting`].
+    pub waiting: usize,
+}
+
+impl Sizes {
+    /// Returns the sizes for this many places. There can be from 1 to [`PLACES`], and `None`
+    /// is for any other number.
+    #[must_use]
+    pub fn new(places: usize) -> Option<Self> {
+        (1..=PLACES).contains(&places).then_some(Self {
+            programs: places,
+            numbers: places,
+            services: places.checked_mul(SERVICES)?,
+            waiting: places,
+        })
+    }
+}
+
+/// The space in which [`Programs`](super::Programs) keeps its notes. What it holds at first
+/// does not matter. [`Sizes`] says how much is needed.
+///
+/// # Examples
+/// ```
+/// use root::programs::{Program, Programs, Sizes, Storage};
+///
+/// let sizes = Sizes::new(128).unwrap();
+/// let programs = Programs::new(Storage {
+///     programs: &mut vec![Program::EMPTY; sizes.programs],
+///     numbers: &mut vec![0; sizes.numbers],
+///     services: &mut vec![0; sizes.services],
+///     waiting: &mut vec![0; sizes.waiting],
+/// })
+/// .map(|programs| programs.is_over());
+/// assert_eq!(programs, Some(false));
+/// ```
+#[derive(Debug)]
+pub struct Storage<'a> {
+    /// One for each place.
+    pub programs: &'a mut [Program],
+    /// One for each place too.
+    pub numbers: &'a mut [u64],
+    /// Four for each place.
+    pub services: &'a mut [u16],
+    /// One for each place.
+    pub waiting: &'a mut [u16],
+}
+
+/// All programs.
+#[derive(Debug)]
+pub(super) struct Table<'a> {
+    /// One for each place.
+    programs: &'a mut [Program],
+    /// The number of the program at each place, or 0. A search looks only at these.
+    numbers: &'a mut [u64],
+    /// The places without a program.
+    free: Chain,
+    /// All services by their names: the place of the server × 4 + the index there.
+    services: Sorted<'a>,
+    /// The places of all programs that wait for a service, by its name. Those with the same
+    /// one are in the order in which they came.
+    waiting: Sorted<'a>,
+}
+
+/// What the order of names is made from.
+type NameKey = [u64; 3];
+
+/// Returns for which name a program waits.
+fn wanted_name(programs: &[Program], place: u16) -> Option<NameKey> {
+    match programs.get(usize::from(place))?.kept? {
+        Kept::Connect(name) => Some(name.words()),
+        Kept::Wait(_) => None,
+    }
+}
+
+/// Returns the name of a service.
+fn service_name(programs: &[Program], service: u16) -> Option<NameKey> {
+    let (place, index) = split(service.into(), SERVICES)?;
+    let services = &programs.get(place.index())?.services;
+    let service = services.get(index)?.as_ref()?;
+    Some(service.name.words())
+}
+
+impl<'a> Table<'a> {
+    /// Starts without programs. Returns `None` if the storage does not have the right sizes.
+    pub(super) fn new(storage: Storage<'a>) -> Option<Self> {
+        let Storage {
+            programs,
+            numbers,
+            services,
+            waiting,
+        } = storage;
+        let found = Sizes {
+            programs: programs.len(),
+            numbers: numbers.len(),
+            services: services.len(),
+            waiting: waiting.len(),
+        };
+        if Sizes::new(programs.len())? != found {
+            return None;
+        }
+        numbers.fill(0);
+        let mut free = Chain::EMPTY;
+        for (index, number) in (0..programs.len()).zip(0..) {
+            programs.get_mut(index)?.state = State::Free;
+            free.push(&mut Siblings(programs), number);
+        }
+        Some(Self {
+            programs,
+            numbers,
+            free,
+            services: Sorted::new(services),
+            waiting: Sorted::new(waiting),
+        })
     }
 
     /// Returns the program at this place.
     pub(super) fn get(&self, place: Place) -> Option<&Program> {
-        self.places.get(place.index())?.as_ref()
+        let program = self.programs.get(place.index())?;
+        (program.state != State::Free).then_some(program)
     }
 
     /// Returns the program at this place, to change it.
     pub(super) fn get_mut(&mut self, place: Place) -> Option<&mut Program> {
-        self.places.get_mut(place.index())?.as_mut()
+        let program = self.programs.get_mut(place.index())?;
+        (program.state != State::Free).then_some(program)
     }
 
     /// Returns the program that has sent a request.
@@ -270,35 +603,102 @@ impl Table {
         self.get_mut(place).ok_or(Error::Gone)
     }
 
-    /// Puts a program into a place, or empties it.
-    pub(super) fn set(&mut self, place: Place, program: Option<Program>) {
-        if let Some(entry) = self.places.get_mut(place.index()) {
-            *entry = program;
-        }
-    }
-
-    /// Returns an empty place.
+    /// Returns the place that the next program gets.
     pub(super) fn free(&self) -> Option<Place> {
-        Place::new(self.places.iter().position(Option::is_none)?)
+        Place::from_number(self.free.first()?)
     }
 
-    /// Returns all programs with their places.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (Place, &Program)> {
-        let places = self.places.iter().enumerate();
-        places.filter_map(|(index, program)| Some((Place::new(index)?, program.as_ref()?)))
+    /// Notes a new program at the place from [`free`](Self::free).
+    pub(super) fn add(
+        &mut self,
+        number: ProgramNumber,
+        creator: Option<Place>,
+        limit: Limit,
+        priority: Priority,
+    ) -> Option<()> {
+        let item = self.free.pop(&mut Siblings(self.programs))?;
+        let place = Place::from_number(item)?;
+        let program = self.programs.get_mut(place.index())?;
+        program.clone_from(&Program::EMPTY);
+        program.number = number;
+        program.creator = creator;
+        program.limit = limit;
+        program.priority = priority;
+        program.state = State::New;
+        program.has_endpoint = true;
+        *self.numbers.get_mut(place.index())? = number.get();
+        if let Some(creator) = creator {
+            let mut children = self.get(creator)?.children;
+            children.push(&mut Siblings(self.programs), item);
+            self.get_mut(creator)?.children = children;
+        }
+        Some(())
     }
 
-    /// Returns all programs with their places, to change them.
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (Place, &mut Program)> {
-        let places = self.places.iter_mut().enumerate();
-        places.filter_map(|(index, program)| Some((Place::new(index)?, program.as_mut()?)))
+    /// Moves a program from the list of those that are not gone yet to the results.
+    pub(super) fn add_result(&mut self, place: Place) -> Option<()> {
+        let creator = self.get(place)?.creator?;
+        let Program {
+            mut children,
+            mut results,
+            ..
+        } = *self.get(creator)?;
+        children.remove(&mut Siblings(self.programs), place.number());
+        results.push(&mut Siblings(self.programs), place.number());
+        let creator = self.get_mut(creator)?;
+        creator.children = children;
+        creator.results = results;
+        self.get_mut(place)?.state = State::Ended;
+        Some(())
+    }
+
+    /// Forgets a program of which nothing is left but its result, or not even that. Its place
+    /// is free afterwards.
+    pub(super) fn forget(&mut self, place: Place) -> Option<()> {
+        let program = self.get(place)?;
+        let (creator, state) = (program.creator, program.state);
+        if let Some(creator) = creator {
+            let Program {
+                mut children,
+                mut results,
+                ..
+            } = *self.get(creator)?;
+            let list = if state == State::Ended {
+                &mut results
+            } else {
+                &mut children
+            };
+            list.remove(&mut Siblings(self.programs), place.number());
+            let creator = self.get_mut(creator)?;
+            creator.children = children;
+            creator.results = results;
+        }
+        self.get_mut(place)?.state = State::Free;
+        *self.numbers.get_mut(place.index())? = 0;
+        self.free.push(&mut Siblings(self.programs), place.number());
+        Some(())
+    }
+
+    /// Returns the program after this one in the list of its creator.
+    pub(super) fn next_sibling(&self, place: Place) -> Option<Place> {
+        Place::from_number(self.get(place)?.siblings.next()?)
+    }
+
+    /// Returns the notes as a list of programs that are ending.
+    pub(super) fn queue(&mut self) -> Queue<'_> {
+        Queue(self.programs)
+    }
+
+    /// Returns the notes as a list of servers that still have to answer clients.
+    pub(super) fn announcing(&mut self) -> Announcing<'_> {
+        Announcing(self.programs)
     }
 
     /// Returns where the program with this number is, in any state.
     pub(super) fn find(&self, number: u64) -> Option<Place> {
-        self.iter()
-            .find(|(_, program)| program.number.get() == number)
-            .map(|(place, _)| place)
+        // The number of a free place is 0.
+        let number = ProgramNumber::new(number)?.get();
+        Place::new(self.numbers.iter().position(|found| *found == number)?)
     }
 
     /// Returns where the program with this number is, if it runs.
@@ -307,22 +707,13 @@ impl Table {
         (self.get(place)?.state == State::Running).then_some(place)
     }
 
-    /// Returns which program offers this service.
-    pub(super) fn server(&self, name: &Name) -> Option<Place> {
-        self.iter()
-            .find(|(_, program)| program.offers(name))
-            .map(|(place, _)| place)
-    }
-
     /// Returns the program with this number, in any state, if `caller` has created it.
     ///
     /// # Errors
     /// [`Error::NotFound`] otherwise.
     pub(super) fn child(&self, caller: Place, number: u64) -> Result<Place, Error> {
-        self.iter()
-            .find(|(_, program)| program.number.get() == number)
-            .filter(|(_, program)| program.creator == Some(caller))
-            .map(|(place, _)| place)
+        self.find(number)
+            .filter(|place| self.get(*place).and_then(|program| program.creator) == Some(caller))
             .ok_or(Error::NotFound)
     }
 
@@ -338,15 +729,362 @@ impl Table {
             _ => Err(Error::NotAllowed),
         }
     }
+
+    /// Returns where a service is in the list, or where it would be.
+    ///
+    /// # Errors
+    /// The second one, if there is no such service.
+    fn find_service(&self, name: &Name) -> Result<usize, usize> {
+        let services = self.services.as_slice();
+        services.binary_search_by_key(&Some(name.words()), |service| {
+            service_name(self.programs, *service)
+        })
+    }
+
+    /// Returns which program offers this service.
+    pub(super) fn server(&self, name: &Name) -> Option<Place> {
+        let index = self.find_service(name).ok()?;
+        let service = self.services.as_slice().get(index)?;
+        split((*service).into(), SERVICES).map(|(place, _)| place)
+    }
+
+    /// Notes a new service, and returns its index in the list of the server.
+    ///
+    /// # Errors
+    /// - [`Error::AlreadyExists`] if somebody offers it already.
+    /// - [`Error::LimitReached`] if the server offers 4 services.
+    pub(super) fn add_service(&mut self, server: Place, name: Name) -> Result<usize, Error> {
+        let Err(position) = self.find_service(&name) else {
+            return Err(Error::AlreadyExists);
+        };
+        let services = &mut self.caller_mut(server)?.services;
+        let index = services.iter().position(Option::is_none);
+        let index = index.ok_or(Error::LimitReached)?;
+        *services.get_mut(index).ok_or(Error::LimitReached)? = Some(Service {
+            name,
+            is_announced: false,
+        });
+        let item = join(server, index, SERVICES).and_then(|item| u16::try_from(item).ok());
+        let item = item.ok_or(Error::LimitReached)?;
+        // There is space for 4 of every program.
+        let added = self.services.insert(position, item);
+        added.map(|()| index).ok_or(Error::LimitReached)
+    }
+
+    /// Ends all services of a program.
+    pub(super) fn remove_services(&mut self, server: Place) {
+        for index in 0..SERVICES {
+            let service = self.get(server).and_then(|own| *own.services.get(index)?);
+            if let Some(service) = service {
+                if let Ok(position) = self.find_service(&service.name) {
+                    self.services.remove(position);
+                }
+                let own = self.get_mut(server);
+                if let Some(entry) = own.and_then(|own| own.services.get_mut(index)) {
+                    *entry = None;
+                }
+            }
+        }
+    }
+
+    /// Notes for what the kept request of a program waits. It has no older one.
+    ///
+    /// # Errors
+    /// [`Error::Gone`] if there is no such program.
+    pub(super) fn keep(&mut self, place: Place, kept: Kept) -> Result<(), Error> {
+        if let Kept::Connect(name) = kept {
+            let wanted = Some(name.words());
+            let waiting = self.waiting.as_slice();
+            let position =
+                waiting.partition_point(|other| wanted_name(self.programs, *other) <= wanted);
+            let item = u16::try_from(place.number()).map_err(|_| Error::Gone)?;
+            // There is space for one of every program.
+            self.waiting.insert(position, item).ok_or(Error::Gone)?;
+        }
+        self.caller_mut(place)?.kept = Some(kept);
+        Ok(())
+    }
+
+    /// Returns where those that wait for this name start in the list.
+    fn first_position(&self, name: &Name) -> usize {
+        let wanted = Some(name.words());
+        let waiting = self.waiting.as_slice();
+        waiting.partition_point(|other| wanted_name(self.programs, *other) < wanted)
+    }
+
+    /// Returns the program that has waited longest for this service.
+    pub(super) fn first_waiting(&self, name: &Name) -> Option<Place> {
+        let first = *self.waiting.as_slice().get(self.first_position(name))?;
+        let is_right = wanted_name(self.programs, first) == Some(name.words());
+        Place::from_number(first.into()).filter(|_| is_right)
+    }
+
+    /// Forgets the kept request of a program. Returns whether there was one.
+    pub(super) fn drop_kept(&mut self, place: Place) -> bool {
+        let Some(kept) = self.get(place).and_then(|program| program.kept) else {
+            return false;
+        };
+        if let Kept::Connect(name) = kept {
+            let first = self.first_position(&name);
+            let mut waiting = self.waiting.as_slice().iter().skip(first);
+            let offset = waiting.position(|other| u32::from(*other) == place.number());
+            if let Some(offset) = offset {
+                self.waiting.remove(first.saturating_add(offset));
+            }
+        }
+        if let Some(program) = self.get_mut(place) {
+            program.kept = None;
+        }
+        true
+    }
+
+    /// Notes that a client is connected to a server, in an entry of its list that is free.
+    pub(super) fn add_connection(&mut self, connection: Connection, server: Place) -> Option<()> {
+        let Connection { client, index } = connection;
+        let item = join(client, index, CONNECTIONS)?;
+        self.get_mut(client)?.servers.get_mut(index)?.server = Some(server);
+        let mut clients = self.get(server)?.clients;
+        clients.push(&mut Clients(self.programs), item);
+        self.get_mut(server)?.clients = clients;
+        Some(())
+    }
+
+    /// Forgets a connection of a client. Returns the server, if there was one.
+    pub(super) fn remove_connection(&mut self, connection: Connection) -> Option<Place> {
+        let Connection { client, index } = connection;
+        let item = join(client, index, CONNECTIONS)?;
+        let entry = self.get_mut(client)?.servers.get_mut(index)?;
+        let server = entry.server.take()?;
+        let mut clients = self.get(server)?.clients;
+        clients.remove(&mut Clients(self.programs), item);
+        self.get_mut(server)?.clients = clients;
+        Some(server)
+    }
+
+    /// Returns the first connection of the clients of a server.
+    pub(super) fn first_client(&self, server: Place) -> Option<Connection> {
+        let (client, index) = split(self.get(server)?.clients.first()?, CONNECTIONS)?;
+        Some(Connection { client, index })
+    }
+
+    /// Notes that a program watches another one.
+    ///
+    /// # Errors
+    /// [`Error::LimitReached`] if it watches 128, with those that have ended.
+    pub(super) fn add_watch(&mut self, watcher: Place, place: Place) -> Result<(), Error> {
+        let number = self.caller(place)?.number;
+        let watched = &mut self.caller_mut(watcher)?.watched;
+        if watched.iter().any(|entry| entry.number == Some(number)) {
+            return Ok(());
+        }
+        let index = watched.iter().position(|entry| entry.number.is_none());
+        let index = index.ok_or(Error::LimitReached)?;
+        let item = join(watcher, index, WATCHED).ok_or(Error::LimitReached)?;
+        *watched.get_mut(index).ok_or(Error::LimitReached)? = Watched {
+            number: Some(number),
+            place: Some(place),
+            links: Links::NONE,
+        };
+        let mut watchers = self.caller(place)?.watchers;
+        watchers.push(&mut Watches(self.programs), item);
+        self.caller_mut(place)?.watchers = watchers;
+        Ok(())
+    }
+
+    /// Returns which entry of a program is about the program with this number.
+    pub(super) fn watch_of(&self, watcher: Place, number: u64) -> Option<usize> {
+        let number = ProgramNumber::new(number)?;
+        let mut watched = self.get(watcher)?.watched.iter();
+        watched.position(|entry| entry.number == Some(number))
+    }
+
+    /// Frees an entry of a program for a watched one, whether that one has ended or not.
+    pub(super) fn remove_watch(&mut self, watcher: Place, index: usize) -> Option<ProgramNumber> {
+        let item = join(watcher, index, WATCHED)?;
+        let entry = *self.get(watcher)?.watched.get(index)?;
+        let number = entry.number?;
+        // It is in the list of the program, or among the news of the watcher.
+        let owner = entry.place.unwrap_or(watcher);
+        let Program {
+            mut watchers,
+            mut news,
+            ..
+        } = *self.get(owner)?;
+        let list = match entry.place {
+            Some(_) => &mut watchers,
+            None => &mut news,
+        };
+        list.remove(&mut Watches(self.programs), item);
+        let owner = self.get_mut(owner)?;
+        owner.watchers = watchers;
+        owner.news = news;
+        *self.get_mut(watcher)?.watched.get_mut(index)? = Watched::FREE;
+        Some(number)
+    }
+
+    /// Frees the entry about the first program that a program has watched and that has ended,
+    /// and returns the number.
+    pub(super) fn next_news(&mut self, watcher: Place) -> Option<ProgramNumber> {
+        let (_, index) = split(self.get(watcher)?.news.first()?, WATCHED)?;
+        self.remove_watch(watcher, index)
+    }
+
+    /// Takes the first program out of the list of those that watch this one, and notes the
+    /// end for it. Returns that program.
+    pub(super) fn tell_first(&mut self, place: Place) -> Option<Place> {
+        let mut watchers = self.get(place)?.watchers;
+        let item = watchers.pop(&mut Watches(self.programs))?;
+        self.get_mut(place)?.watchers = watchers;
+        let (watcher, index) = split(item, WATCHED)?;
+        let mut news = self.get(watcher)?.news;
+        news.push(&mut Watches(self.programs), item);
+        let program = self.get_mut(watcher)?;
+        program.news = news;
+        program.watched.get_mut(index)?.place = None;
+        Some(watcher)
+    }
 }
 
-impl Others for Table {
+#[cfg(test)]
+impl<'a> Table<'a> {
+    /// Returns all programs with their places.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Place, &Program)> {
+        let places = (0..self.programs.len()).filter_map(Place::new);
+        places.filter_map(|place| Some((place, self.get(place)?)))
+    }
+
+    /// Gives the storage back, so that another test can use it.
+    pub(super) fn take_storage(&mut self) -> Storage<'a> {
+        Storage {
+            programs: core::mem::take(&mut self.programs),
+            numbers: core::mem::take(&mut self.numbers),
+            services: core::mem::take(&mut self.services.items),
+            waiting: core::mem::take(&mut self.waiting.items),
+        }
+    }
+
+    /// Returns the links of a program in one of the two lists of those that are ending.
+    pub(super) fn queue_links(&self, item: u32) -> Option<Links> {
+        Some(self.get(Place::from_number(item)?)?.queue)
+    }
+
+    /// Returns the links of a program in the list of servers that answer clients.
+    pub(super) fn announcing_links(&self, item: u32) -> Option<Links> {
+        Some(self.get(Place::from_number(item)?)?.announcing)
+    }
+
+    /// Checks that all lists hold exactly what they should.
+    pub(super) fn check(&self) {
+        use std::collections::BTreeSet;
+        use std::vec::Vec;
+
+        let siblings = |item: u32| Some(self.programs.get(usize::try_from(item).ok()?)?.siblings);
+        let places = |chain: Chain| -> Vec<Place> {
+            let items = chain.items(siblings).into_iter();
+            items
+                .map(|item| Place::from_number(item).unwrap())
+                .collect()
+        };
+        for place in places(self.free) {
+            assert!(self.get(place).is_none(), "{place:?} is not free");
+        }
+        let used = self.iter().count();
+        assert_eq!(places(self.free).len() + used, self.programs.len());
+        for (index, number) in self.numbers.iter().enumerate() {
+            let program = self.get(Place::new(index).unwrap());
+            assert_eq!(*number, program.map_or(0, |program| program.number.get()));
+        }
+        let numbers: BTreeSet<u64> = self.iter().map(|(_, p)| p.number.get()).collect();
+        assert_eq!(numbers.len(), used, "a number is used twice");
+
+        let (mut own_programs, mut connections, mut watches) = (0, 0, 0);
+        for (place, program) in self.iter() {
+            let (children, results) = (places(program.children), places(program.results));
+            for (list, are_results) in [(&children, false), (&results, true)] {
+                for child in list {
+                    let child = self.get(*child).unwrap();
+                    assert_eq!(child.creator, Some(place));
+                    assert_eq!(child.state == State::Ended, are_results);
+                }
+            }
+            own_programs += children.len() + results.len();
+            if program.state == State::Running {
+                let has_begun = |child: &&Place| self.get(**child).unwrap().state != State::New;
+                let begun = children.iter().filter(has_begun).count() + results.len();
+                assert_eq!(
+                    program.begun, begun,
+                    "programs of {place:?} that have begun"
+                );
+            }
+
+            for item in program.clients.items(|item| {
+                let (client, index) = split(item, CONNECTIONS)?;
+                Some(self.get(client)?.servers.get(index)?.links)
+            }) {
+                let (client, index) = split(item, CONNECTIONS).unwrap();
+                assert_eq!(self.get(client).unwrap().servers[index].server, Some(place));
+                connections += 1;
+            }
+            for (chain, are_news) in [(program.watchers, false), (program.news, true)] {
+                for item in chain.items(|item| {
+                    let (watcher, index) = split(item, WATCHED)?;
+                    Some(self.get(watcher)?.watched.get(index)?.links)
+                }) {
+                    let (watcher, index) = split(item, WATCHED).unwrap();
+                    let entry = self.get(watcher).unwrap().watched[index];
+                    if are_news {
+                        assert_eq!((watcher, entry.place), (place, None));
+                        let number = entry.number.unwrap().get();
+                        assert_eq!(self.running(number), None, "{number} still runs");
+                    } else {
+                        assert_eq!(entry.place, Some(place));
+                        assert_eq!(entry.number, Some(program.number));
+                    }
+                    watches += 1;
+                }
+            }
+        }
+        let creators = self.iter().filter(|(_, program)| program.creator.is_some());
+        assert_eq!(own_programs, creators.count());
+        let all = self.iter().flat_map(|(_, program)| program.servers);
+        assert_eq!(
+            connections,
+            all.filter(|entry| entry.server.is_some()).count()
+        );
+        let all = self.iter().flat_map(|(_, program)| program.watched);
+        assert_eq!(watches, all.filter(|entry| entry.number.is_some()).count());
+
+        let names = self.services.as_slice().iter();
+        let names: Vec<_> = names
+            .map(|item| service_name(self.programs, *item))
+            .collect();
+        assert!(names.iter().all(Option::is_some), "a service that is gone");
+        assert!(names.is_sorted_by(|a, b| a < b), "services out of order");
+        let all = self.iter().flat_map(|(_, program)| program.services);
+        assert_eq!(names.len(), all.flatten().count());
+
+        let names = self.waiting.as_slice().iter();
+        let names: Vec<_> = names
+            .map(|item| wanted_name(self.programs, *item))
+            .collect();
+        assert!(
+            names.iter().all(Option::is_some),
+            "somebody who does not wait"
+        );
+        assert!(names.is_sorted(), "waiting programs out of order");
+        let wants = |program: &Program| matches!(program.kept, Some(Kept::Connect(_)));
+        let waiting = self.iter().filter(|(_, program)| wants(program));
+        assert_eq!(names.len(), waiting.count());
+    }
+}
+
+impl Others for Table<'_> {
     /// Also answers for `watch`, which has the same rule.
     fn find(&self, caller: Place, program: u64) -> Option<Place> {
         let place = self.running(program)?;
         let (own, other) = (self.get(caller)?, self.get(place)?);
-        let is_server = own.servers.contains(&Some(place));
-        let is_client = other.servers.contains(&Some(caller));
+        let is_server = own.is_connected_to(place);
+        let is_client = other.is_connected_to(caller);
         let is_child = other.creator == Some(caller);
         (is_server || is_client || is_child).then_some(place)
     }
