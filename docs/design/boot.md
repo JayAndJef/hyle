@@ -83,7 +83,7 @@ Interrupts are on while a program runs, and off in the kernel. Before the first 
 
 ## The speed of the clock
 
-Programs read the time with `rdtsc`, which the processor allows them. The boot information says how fast this counter runs. The kernel gets the number in the same way as the speed of its timer: from the processor (`cpuid` leaf `0x15`), if that says all of it, and otherwise by measuring both in the same 10 ms of the old PC timer. As for the timer, the smallest of three results counts. A leaf that gives only a part is ignored.
+Programs read the time with `rdtsc`, which the processor allows them. The boot information says how fast this counter runs. The kernel gets the number in the same way as the speed of its timer: from the processor (`cpuid` leaf `0x15`), if that says all of it, and otherwise by measuring both in the same 10 ms of the old PC timer. As for the timer, the middle one of three results counts. A leaf that gives only a part is ignored.
 
 ## Kernels for tests
 

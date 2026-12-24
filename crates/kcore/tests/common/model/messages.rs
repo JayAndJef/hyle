@@ -497,7 +497,7 @@ impl Model {
     }
 
     /// Takes a Thread out of where it waits. "However the wait ends, that Notification
-    /// is free afterwards."
+    /// is free at once."
     fn leave_list(&mut self, thread: u64) {
         self.receivers.retain(|_, receiver| *receiver != thread);
         for list in self.waiting.values_mut() {
