@@ -28,6 +28,8 @@ mod endings;
 pub mod memory;
 mod services;
 mod table;
+#[cfg(test)]
+mod tests;
 
 use protocol::memory::{Access, Limit, PAGE_SIZE, STACK_END};
 use protocol::programs::{
