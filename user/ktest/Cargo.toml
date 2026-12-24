@@ -12,6 +12,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+archive = { path = "../../crates/archive" }
 
 [lints]
 workspace = true

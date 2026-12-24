@@ -5,7 +5,8 @@ use core::arch::x86_64::_rdtsc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{BootInfo, Error, SlotName, object, rights};
-use ktest::{kernel, say};
+use ktest::kernel::{self, Message};
+use ktest::say;
 
 use crate::kit::{DATA, HIGHEST, Kit, SPACE};
 
@@ -34,6 +35,7 @@ const TRIES: usize = 3;
 pub fn run(info: &BootInfo) {
     refused();
     pit_ticks();
+    clients_and_device();
     device_without_driver();
     sleeping_is_no_free_time();
     fast_device();
@@ -133,6 +135,61 @@ fn pit_ticks() {
     for slot in [ports, interrupts] {
         assert_eq!(kernel::delete(slot), Ok(()));
     }
+    kit.finish();
+}
+
+/// How many answers [`ask_for_ever`] has had.
+static ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+/// Asks a server for the next number, again and again.
+extern "C" fn ask_for_ever(endpoint: u64) -> ! {
+    let endpoint = SlotName::from_raw(endpoint);
+    for number in 0.. {
+        let question = Message::new(1, &[number]);
+        let answer = kernel::call_endpoint(endpoint, question, 0).unwrap_or_else(fail);
+        assert_eq!(answer.words[0], number + 1);
+        ANSWERS.fetch_add(1, Ordering::SeqCst);
+    }
+    panic!("no number is left")
+}
+
+/// One Thread serves a client and a device at the same time. This is what a driver
+/// with clients does.
+fn clients_and_device() {
+    let mut kit = Kit::new();
+    let endpoint = kit.object(object::ENDPOINT, 0);
+    let reply = kit.object(object::REPLY, 0);
+    let client = kit.slot();
+    assert_eq!(kernel::copy(endpoint, client, rights::WRITE, 9), Ok(()));
+    let notification = connect_pit(&mut kit);
+    start_pit(PORTS, 200);
+    let thread = kit.thread(HIGHEST, ask_for_ever, client.raw());
+    assert_eq!(kernel::start(thread), Ok(()));
+
+    let [mut ticks, mut requests] = [0_u64; 2];
+    let receive = || kernel::recv_or_signal(endpoint, reply.raw(), 0, notification.raw());
+    let mut next = receive();
+    // The client asks all the time, and must not hide the ticks.
+    while ticks < 20 {
+        let arrived = next.unwrap_or_else(fail);
+        next = if arrived.is_signal {
+            assert_eq!(arrived.badge, 1);
+            assert_eq!(kernel::acknowledge(INTERRUPTS, PIT), Ok(()));
+            ticks += 1;
+            receive()
+        } else {
+            assert_eq!((arrived.badge, arrived.label), (9, 1));
+            requests += 1;
+            let answer = Message::new(0, &[arrived.words[0] + 1]);
+            kernel::reply_recv_or_signal(endpoint, reply, answer, 0, notification.raw())
+        };
+    }
+    let answers = ANSWERS.load(Ordering::SeqCst);
+    say!("ktest: one Thread served {ticks} ticks and {requests} requests");
+    // The last answer may still be on its way.
+    assert!(answers <= requests && requests <= answers + 1);
+    assert!(requests > ticks, "the device has hidden the client");
+    stop_pit();
     kit.finish();
 }
 

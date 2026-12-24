@@ -60,7 +60,7 @@ The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use 
 
 ## 15. CPU-specific code lives only in `kernel/src/arch`
 
-`kcore` and `abi` must also compile for ARM, which keeps a port possible.
+`kcore`, `abi` and `archive` must also compile for ARM, which keeps a port possible.
 
 ## 16. seL4's manual is a reference; its kernel source is not copied
 

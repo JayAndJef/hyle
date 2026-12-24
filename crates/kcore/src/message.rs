@@ -11,20 +11,27 @@
 //! | 496 | The Reply whose answer it awaits, or with which it waits to receive |
 //! | 504 | The badge of its message |
 //! | 512 to 543 | The four words of the message about its fault |
+//! | 544 | The Notification that it uses while it waits to receive |
 //!
 //! | Bytes | Of an Endpoint | Of a Notification | Of a Reply |
 //! |---|---|---|---|
 //! | 0 to 47 | Zero while it lives | Zero while it lives | Zero |
-//! | 48 | The first waiting Thread | The first waiting Thread | Its Thread |
+//! | 48 | The first waiting Thread | The first waiting Thread, or its receiver | Its Thread |
 //! | 56 | Zero while it lives | The bits while it lives | Zero |
 //!
 //! Addresses are stored plus 1, and 0 means none. The rules 16 to 18 of the
 //! invariants say how all of this fits together.
+//!
+//! The **receiver** of a Notification is a Thread that waits for a message and has
+//! named the Notification too, so that a signal also ends its wait. It is in the
+//! queue of the Endpoint, and there is at most one. Its state tells it apart from a
+//! Thread in the queue of the Notification: `Receiving`, not `AwaitingSignal`.
 
 use abi::{Error, SlotName};
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Rights};
+use crate::machine::RegisterFormat;
 use crate::mem::Window;
 use crate::ops::Core;
 use crate::slot::{SlotAddr, decode_address, encode_address};
@@ -41,10 +48,13 @@ const REPLY: u64 = 496;
 const BADGE: u64 = 504;
 /// Where the words about its fault are.
 const WORD_OFFSETS: [u64; 4] = [512, 520, 528, 536];
+/// Where the Notification is whose receiver it is.
+const NOTIFICATION: u64 = 544;
 
-/// Where an Endpoint or Notification remembers its first waiting Thread, and a
-/// Reply its Thread. The header of a dying object has its `position` there, so a
-/// Thread can leave a dying object in the same way as a live one.
+/// Where an Endpoint or Notification remembers its first waiting Thread, a
+/// Notification its receiver, and a Reply its Thread. The header of a dying object has
+/// its `position` there, so a Thread can leave a dying object in the same way as a live
+/// one.
 pub(crate) const WAITING: u64 = 48;
 /// Where a Notification has its bits.
 const BITS: u64 = 56;
@@ -62,6 +72,8 @@ pub(crate) struct Wait {
     pub badge: u64,
     /// The words of the message about its fault.
     pub words: [u64; 4],
+    /// The Notification whose signals also end the wait, if it waits to receive.
+    pub notification: Option<PhysAddr>,
 }
 
 impl Wait {
@@ -72,6 +84,7 @@ impl Wait {
         reply: None,
         badge: 0,
         words: [0; 4],
+        notification: None,
     };
 }
 
@@ -84,6 +97,7 @@ pub(crate) fn load_wait(mem: &Window, thread: PhysAddr) -> Wait {
         reply: decode_address(raw.reply, SizeBits::SMALL_OBJECT),
         badge: raw.badge,
         words: raw.words,
+        notification: decode_address(raw.notification, SizeBits::SMALL_OBJECT),
     }
 }
 
@@ -96,11 +110,17 @@ fn store_wait(mem: &mut Window, thread: PhysAddr, wait: Wait) {
     for (offset, word) in WORD_OFFSETS.into_iter().zip(wait.words) {
         mem.write_word(thread.plus(offset), word);
     }
+    store_notification(mem, thread, wait.notification);
 }
 
 /// Changes which Reply a Thread names, and nothing else.
 fn store_reply(mem: &mut Window, thread: PhysAddr, reply: Option<PhysAddr>) {
     mem.write_word(thread.plus(REPLY), encode_address(reply));
+}
+
+/// Changes which Notification a Thread names as its receiver, and nothing else.
+fn store_notification(mem: &mut Window, thread: PhysAddr, notification: Option<PhysAddr>) {
+    mem.write_word(thread.plus(NOTIFICATION), encode_address(notification));
 }
 
 /// The fields about waiting, as they are stored. For `check_all`, which must not
@@ -115,6 +135,8 @@ pub(crate) struct RawWait {
     pub badge: u64,
     /// The words of the message about its fault.
     pub words: [u64; 4],
+    /// The address of the Notification whose receiver it is plus 1, or 0 for none.
+    pub notification: u64,
 }
 
 /// Reads the fields about waiting.
@@ -128,19 +150,28 @@ pub(crate) fn load_raw_wait(mem: &Window, thread: PhysAddr) -> RawWait {
         reply: mem.read_word(thread.plus(REPLY)),
         badge: mem.read_word(thread.plus(BADGE)),
         words,
+        notification: mem.read_word(thread.plus(NOTIFICATION)),
     }
 }
 
-/// Reads the first Thread that waits at an Endpoint or Notification, or the Thread
-/// of a Reply, as it is stored.
+/// Reads the first Thread that waits at an Endpoint or Notification, the receiver of
+/// a Notification, or the Thread of a Reply, as it is stored.
 pub(crate) fn load_raw_waiting(mem: &Window, object: PhysAddr) -> u64 {
     mem.read_word(object.plus(WAITING))
 }
 
-/// Returns the first Thread that waits at an Endpoint or Notification, or the
-/// Thread of a Reply.
+/// Returns the first Thread that waits at an Endpoint or Notification, the receiver
+/// of a Notification, or the Thread of a Reply.
 pub(crate) fn load_waiting(mem: &Window, object: PhysAddr) -> Option<PhysAddr> {
     decode_address(load_raw_waiting(mem, object), SizeBits::THREAD)
+}
+
+/// Reports whether a Notification has a receiver. Then nobody is in its queue.
+pub(crate) fn has_receiver(mem: &Window, notification: PhysAddr) -> bool {
+    match load_waiting(mem, notification) {
+        Some(thread) => load_state(mem, thread) == State::Receiving,
+        None => false,
+    }
 }
 
 /// Changes what [`load_waiting`] returns, and nothing else.
@@ -217,13 +248,17 @@ pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: Phys
     if let Some(reply) = wait.reply {
         store_waiting(mem, reply, Some(thread));
     }
+    if let Some(notification) = wait.notification {
+        store_waiting(mem, notification, Some(thread));
+    }
     if let Some(place) = wait.place {
         join_ring(mem, place, thread);
     }
 }
 
-/// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply is
-/// free then. No register changes. Returns what it was waiting for.
+/// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply and
+/// the Notification whose receiver it is are free then. No register changes. Returns
+/// what it was waiting for.
 pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
     let wait = load_wait(mem, thread);
     if let Some(place) = wait.place {
@@ -231,6 +266,9 @@ pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
     }
     if let Some(reply) = wait.reply {
         store_waiting(mem, reply, None);
+    }
+    if let Some(notification) = wait.notification {
+        store_waiting(mem, notification, None);
     }
     store_wait(mem, thread, Wait::NONE);
     wait
@@ -277,6 +315,29 @@ pub(crate) fn forget_reply(mem: &mut Window, threads: &mut Scheduler, reply: Phy
     }
 }
 
+/// Lets a Notification that is finished and its receiver, if it has one, forget each
+/// other. The receiver goes on waiting for messages alone. Nobody is in the queue of
+/// the Notification.
+pub(crate) fn forget_receiver(mem: &mut Window, notification: PhysAddr) {
+    if let Some(thread) = load_waiting(mem, notification) {
+        store_notification(mem, thread, None);
+        store_waiting(mem, notification, None);
+    }
+}
+
+/// Lets a call that receives return these bits of a Notification instead of a
+/// message. The parts of a message are 0, so that nothing old looks like one.
+fn store_signal(mem: &mut Window, thread: PhysAddr, format: &RegisterFormat, bits: u64) {
+    store_register(mem, thread, format.number, 0);
+    store_register(mem, thread, format.badge, bits);
+    store_register(mem, thread, format.label, 0);
+    for position in format.words {
+        store_register(mem, thread, position, 0);
+    }
+    store_register(mem, thread, format.capability, 0);
+    store_register(mem, thread, format.arrived, abi::arrived::SIGNAL);
+}
+
 /// The calls that pass messages and signals, and faults. They work for the current
 /// Thread, and read the message and the slot names from its saved registers. If it
 /// has to wait, no Thread is current afterwards.
@@ -321,11 +382,22 @@ impl Core {
     /// Receives the first message that waits at the Endpoint, or waits for one. If
     /// it comes from a `call` or a fault, `reply` is connected to its sender.
     ///
+    /// With a `notification`, signals count too, and those that are there already come
+    /// before any message. A signal leaves the Reply as it is.
+    ///
     /// # Errors
     /// In this order: `EmptySlot` or `WrongKind` if `endpoint` does not hold an
     /// Endpoint, `MissingRight` without the Read right, `EmptySlot` or `WrongKind`
-    /// if `reply` does not hold a Reply, `ReplyInUse` if a Thread uses it.
-    pub fn recv(&mut self, endpoint: SlotAddr, reply: Option<SlotAddr>) -> Result<(), Error> {
+    /// if `reply` does not hold a Reply, `ReplyInUse` if a Thread uses it, `EmptySlot`
+    /// or `WrongKind` if `notification` does not hold a Notification, `MissingRight`
+    /// without the Read right, `NotificationInUse` if a Thread waits there or is its
+    /// receiver.
+    pub fn recv(
+        &mut self,
+        endpoint: SlotAddr,
+        reply: Option<SlotAddr>,
+        notification: Option<SlotAddr>,
+    ) -> Result<(), Error> {
         let receiver = self.current().ok_or(Error::EmptySlot)?;
         let endpoint = self.endpoint_to_receive(endpoint)?;
         let reply = match reply {
@@ -337,7 +409,8 @@ impl Core {
         {
             return Err(Error::ReplyInUse);
         }
-        self.receive(receiver, endpoint, reply);
+        let notification = self.notification_to_receive(notification)?;
+        self.receive(receiver, endpoint, reply, notification);
         Ok(())
     }
 
@@ -366,33 +439,37 @@ impl Core {
     }
 
     /// Answers the caller of a Reply, if there is one, and then receives with the
-    /// same Reply.
+    /// same Reply. The caller gets its answer also if a signal is there already.
     ///
     /// # Errors
     /// First those that [`Core::recv`] has for `endpoint`. Then those that
     /// [`Core::reply`] has, but `ReplyInUse` instead of `NoCaller`, and only if a
-    /// Thread waits to receive with this Reply.
+    /// Thread waits to receive with this Reply. Last those that [`Core::recv`] has for
+    /// `notification`.
     pub fn reply_recv(
         &mut self,
         endpoint: SlotAddr,
         reply: SlotAddr,
         with_capability: Option<SlotAddr>,
+        notification: Option<SlotAddr>,
     ) -> Result<(), Error> {
         let receiver = self.current().ok_or(Error::EmptySlot)?;
         let endpoint = self.endpoint_to_receive(endpoint)?;
         let reply = self.reply_object(reply)?;
         self.ensure_can_send(with_capability)?;
-        if let Some(caller) = self.caller(reply)? {
+        let caller = self.caller(reply)?;
+        let notification = self.notification_to_receive(notification)?;
+        if let Some(caller) = caller {
             self.answer(receiver, caller);
         }
-        // The answer has only filled an empty slot at most. So the Endpoint and the
-        // Reply still live.
-        self.receive(receiver, endpoint, Some(reply));
+        // The answer has only filled an empty slot at most. So the Endpoint, the Reply
+        // and the Notification still live, and nobody waits at the last one.
+        self.receive(receiver, endpoint, Some(reply), notification);
         Ok(())
     }
 
     /// Sets the bits of the capability's badge in a Notification, or gives them to
-    /// the first Thread that waits there. Never waits.
+    /// the first Thread that waits there or to its receiver. Never waits.
     ///
     /// # Errors
     /// In this order: `EmptySlot` or `WrongKind` if the slot does not hold a
@@ -408,16 +485,19 @@ impl Core {
     }
 
     /// Sets the bits of `badge` in a live Notification, or gives them to the first
-    /// Thread that waits there. Interrupts signal in this way too, so it needs
-    /// neither a current Thread nor a slot of a program.
+    /// Thread that waits there or to its receiver. Interrupts signal in this way too,
+    /// so it needs neither a current Thread nor a slot of a program.
     pub(crate) fn raise(&mut self, object: PhysAddr, badge: u64) {
         let bits = if badge == 0 { 1 } else { badge };
         let format = self.machine().registers;
         let (mem, watched) = self.parts();
         if let Some(thread) = load_waiting(mem, object) {
-            leave_wait(mem, thread);
-            store_register(mem, thread, format.number, 0);
-            store_register(mem, thread, format.badge, bits);
+            if leave_wait(mem, thread).state == State::Receiving {
+                store_signal(mem, thread, &format, bits);
+            } else {
+                store_register(mem, thread, format.number, 0);
+                store_register(mem, thread, format.badge, bits);
+            }
             watched.threads.make_ready(mem, thread);
         } else {
             let old = load_bits(mem, object);
@@ -429,7 +509,8 @@ impl Core {
     ///
     /// # Errors
     /// In this order: `EmptySlot` or `WrongKind` if the slot does not hold a
-    /// Notification, `MissingRight` without the Read right.
+    /// Notification, `MissingRight` without the Read right, `NotificationInUse` if it
+    /// has a receiver.
     pub fn wait(&mut self, notification: SlotAddr) -> Result<(), Error> {
         let thread = self.current().ok_or(Error::EmptySlot)?;
         let (object, rights, _) = self.notification(notification)?;
@@ -438,6 +519,9 @@ impl Core {
         }
         let position = self.machine().registers.badge;
         let (mem, watched) = self.parts();
+        if has_receiver(mem, object) {
+            return Err(Error::NotificationInUse);
+        }
         let bits = load_bits(mem, object);
         if bits == 0 {
             let wait = Wait {
@@ -473,9 +557,9 @@ impl Core {
             let wait = Wait {
                 state: State::Faulting,
                 place: Some(object),
-                reply: None,
                 badge,
                 words,
+                ..Wait::NONE
             };
             // Only a `call` can fail here.
             return self.pass_or_wait(thread, object, wait).is_ok();
@@ -535,19 +619,34 @@ impl Core {
         }
     }
 
-    /// Lets the current Thread `receiver` take the message of the first Thread that
-    /// sends at the Endpoint. If there is none, `receiver` waits. No Thread uses
-    /// `reply`.
-    fn receive(&mut self, receiver: PhysAddr, endpoint: PhysAddr, reply: Option<PhysAddr>) {
-        let position = self.machine().registers.number;
+    /// Lets the current Thread `receiver` take the bits that are set in the
+    /// Notification, or else the message of the first Thread that sends at the
+    /// Endpoint. If there is neither, `receiver` waits. No Thread uses `reply` or
+    /// `notification`.
+    fn receive(
+        &mut self,
+        receiver: PhysAddr,
+        endpoint: PhysAddr,
+        reply: Option<PhysAddr>,
+        notification: Option<PhysAddr>,
+    ) {
+        let format = self.machine().registers;
         let (mem, watched) = self.parts();
+        if let Some(notification) = notification {
+            let bits = load_bits(mem, notification);
+            if bits != 0 {
+                store_bits(mem, notification, 0);
+                store_signal(mem, receiver, &format, bits);
+                return;
+            }
+        }
         match load_waiting(mem, endpoint) {
             Some(sender) if load_state(mem, sender) != State::Receiving => {
                 let wait = leave_wait(mem, sender);
                 if let Err(error) = self.pass(sender, wait, receiver, reply) {
                     // This is the result of the sender's call, not of the receiver's.
                     let (mem, _) = self.parts();
-                    store_register(mem, sender, position, error.number());
+                    store_register(mem, sender, format.number, error.number());
                 }
             }
             _ => {
@@ -555,6 +654,7 @@ impl Core {
                     state: State::Receiving,
                     place: Some(endpoint),
                     reply,
+                    notification,
                     ..Wait::NONE
                 };
                 start_wait(mem, &mut watched.threads, receiver, wait);
@@ -748,6 +848,23 @@ impl Core {
         }
     }
 
+    /// Returns the Notification that a Thread wants to use while it receives, if it
+    /// names one. Fails with `EmptySlot`, `WrongKind`, `MissingRight` without the Read
+    /// right, or `NotificationInUse` if a Thread waits there or is its receiver.
+    fn notification_to_receive(&self, slot: Option<SlotAddr>) -> Result<Option<PhysAddr>, Error> {
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        let (object, rights, _) = self.notification(slot)?;
+        if !rights.read {
+            return Err(Error::MissingRight);
+        }
+        if load_waiting(self.mem(), object).is_some() {
+            return Err(Error::NotificationInUse);
+        }
+        Ok(Some(object))
+    }
+
     /// Returns the Reply that the capability in `slot` names, or `EmptySlot` or
     /// `WrongKind`.
     fn reply_object(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
@@ -814,6 +931,7 @@ mod tests {
         capability: u64,
         target: u64,
         reply: u64,
+        notification: u64,
     }
 
     impl Call {
@@ -828,6 +946,10 @@ mod tests {
             registers[F.capability] = self.capability;
             registers[F.target] = self.target;
             registers[F.reply] = self.reply;
+            // No other call reads this one, so it keeps a name that nothing has.
+            if matches!(self.number, number::RECV | number::REPLY_RECV) {
+                registers[F.arrived] = self.notification;
+            }
             registers
         }
     }
@@ -1612,6 +1734,291 @@ mod tests {
         });
     }
 
+    /// Adds a Notification to a call that receives.
+    fn or_signal(call: Call, notification: u64) -> Call {
+        Call {
+            notification,
+            ..call
+        }
+    }
+
+    /// Returns what a receiver must find in its registers after `call`, if signals
+    /// have come and no message.
+    fn signalled(call: Call, bits: u64) -> [u64; REGISTERS] {
+        received(call, bits, 0, [0; 4], abi::arrived::SIGNAL)
+    }
+
+    fn bits(program: &Program, index: u64) -> u64 {
+        load_bits(program.core.mem(), program.object(index))
+    }
+
+    #[test]
+    fn the_example_with_a_device_in_the_specification() {
+        with_threads(|mut program| {
+            let get = or_signal(recv(ENDPOINT, REPLY_ONE), NOTIFICATION);
+            make(&mut program, SERVER, get);
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            make(&mut program, OTHER, signal(NOTIFICATION));
+            assert_eq!(state(&program, SERVER), State::Ready);
+            assert_eq!(registers(&program, SERVER), signalled(get, 1));
+            assert_eq!(waiting(&program, REPLY_ONE), None);
+
+            let question = call(BADGED, 1);
+            make(&mut program, CLIENT, question);
+            assert_eq!(state(&program, CLIENT), State::Calling);
+            make(&mut program, SERVER, get);
+            assert_eq!(program.core.current(), Some(program.object(SERVER)));
+            let expected = received(get, 42, 1, question.words, 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(waiting(&program, REPLY_ONE), Some(program.object(CLIENT)));
+            assert_eq!(waiting(&program, NOTIFICATION), None);
+        });
+    }
+
+    #[test]
+    fn signals_that_are_there_come_before_a_message() {
+        with_threads(|mut program| {
+            make(&mut program, CLIENT, call(BADGED, 1));
+            make(&mut program, SERVER, recv(ENDPOINT, REPLY_ONE));
+            make(&mut program, OTHER, signal(SIGNAL_ONLY));
+            make(&mut program, OTHER, signal(NOTIFICATION));
+            make(&mut program, OTHER, send(ENDPOINT, 30));
+
+            // The answer is sent all the same.
+            let next = or_signal(reply_recv(ENDPOINT, REPLY_ONE, 10), WAIT_ONLY);
+            make(&mut program, SERVER, next);
+            assert_eq!(program.core.current(), Some(program.object(SERVER)));
+            assert_eq!(registers(&program, SERVER), signalled(next, 7));
+            assert_eq!(bits(&program, NOTIFICATION), 0);
+            assert_eq!(state(&program, CLIENT), State::Ready);
+            assert_eq!(registers(&program, CLIENT)[F.label], 10);
+            assert_eq!(waiting(&program, REPLY_ONE), None);
+            assert_eq!(state(&program, OTHER), State::Sending);
+
+            make(&mut program, 2, signal(SIGNAL_ONLY));
+            let get = or_signal(recv(ENDPOINT, REPLY_ONE), WAIT_ONLY);
+            make(&mut program, SERVER, get);
+            assert_eq!(registers(&program, SERVER), signalled(get, 6));
+            assert_eq!(waiting(&program, REPLY_ONE), None);
+            // Without the Notification, or without bits, the message comes.
+            make(&mut program, 2, signal(SIGNAL_ONLY));
+            let alone = recv(ENDPOINT, REPLY_ONE);
+            make(&mut program, SERVER, alone);
+            let expected = received(alone, 0, 30, [31, 32, 33, 34], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(bits(&program, NOTIFICATION), 6);
+        });
+    }
+
+    #[test]
+    fn a_signal_ends_a_wait_for_a_message() {
+        for position in [0, 1, 2] {
+            for call in [
+                recv(ENDPOINT, 0),
+                recv(ENDPOINT, REPLY_ONE),
+                reply_recv(ENDPOINT, REPLY_ONE, 5),
+            ] {
+                with_threads(|mut program| {
+                    // The Thread is the first, second or last one in the queue.
+                    let mut others = [CLIENT, OTHER].into_iter();
+                    for _ in 0..position {
+                        make(&mut program, others.next().unwrap(), recv(READ_ONLY, 0));
+                    }
+                    let get = Call {
+                        target: EMPTY,
+                        capability: PAGE_ONE,
+                        ..or_signal(call, NOTIFICATION)
+                    };
+                    make(&mut program, SERVER, get);
+                    for other in others {
+                        make(&mut program, other, recv(READ_ONLY, 0));
+                    }
+                    let server = Some(program.object(SERVER));
+                    assert_eq!(waiting(&program, NOTIFICATION), server);
+                    make(&mut program, 2, signal(SIGNAL_ONLY));
+                    assert_eq!(state(&program, SERVER), State::Ready);
+                    assert_eq!(registers(&program, SERVER), signalled(get, 6));
+                    assert_eq!(bits(&program, NOTIFICATION), 0);
+                    assert_eq!(waiting(&program, NOTIFICATION), None);
+                    assert_eq!(waiting(&program, REPLY_ONE), None);
+                    // The others wait on, and get the next message in their order.
+                    make(&mut program, 2, send(ENDPOINT, 1));
+                    assert_eq!(state(&program, CLIENT), State::Ready);
+                    assert_eq!(state(&program, OTHER), State::Receiving);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_frees_the_notification() {
+        for question in [send(BADGED, 5), call(BADGED, 5)] {
+            with_threads(|mut program| {
+                let get = or_signal(recv(ENDPOINT, REPLY_ONE), NOTIFICATION);
+                make(&mut program, SERVER, get);
+                make(&mut program, CLIENT, question);
+                let expected = received(get, 42, 5, [6, 7, 8, 9], 0);
+                assert_eq!(registers(&program, SERVER), expected);
+                assert_eq!(waiting(&program, NOTIFICATION), None);
+                // A later signal does not reach the Thread, but its next call.
+                make(&mut program, OTHER, signal(NOTIFICATION));
+                assert_eq!(registers(&program, SERVER), expected);
+                assert_eq!(bits(&program, NOTIFICATION), 1);
+                let get = or_signal(recv(ENDPOINT, REPLY_TWO), NOTIFICATION);
+                make(&mut program, SERVER, get);
+                assert_eq!(registers(&program, SERVER), signalled(get, 1));
+            });
+        }
+        // A fault is a message too.
+        with_threads(|mut program| {
+            attach_handler(&mut program, CLIENT, BADGED);
+            let get = or_signal(recv(ENDPOINT, REPLY_ONE), NOTIFICATION);
+            make(&mut program, SERVER, get);
+            assert!(fault(&mut program, CLIENT, 14));
+            let words = [14, 0x5000, 6, 0x1234];
+            let expected = received(get, 42, abi::FAULT, words, 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(waiting(&program, NOTIFICATION), None);
+        });
+    }
+
+    #[test]
+    fn a_notification_has_one_receiver_or_a_queue() {
+        let in_use = Error::NotificationInUse;
+        let get = or_signal(recv(ENDPOINT, 0), NOTIFICATION);
+        for first in [get, wait(NOTIFICATION)] {
+            with_threads(|mut program| {
+                // Somebody waits for an answer, which must not be sent.
+                make(&mut program, CLIENT, call(BADGED, 1));
+                make(&mut program, OTHER, recv(ENDPOINT, REPLY_ONE));
+                make(&mut program, SERVER, first);
+                fails(&mut program, OTHER, get, in_use);
+                let next = or_signal(reply_recv(ENDPOINT, REPLY_ONE, 0), WAIT_ONLY);
+                fails(&mut program, OTHER, next, in_use);
+                assert_eq!(state(&program, CLIENT), State::AwaitingAnswer);
+                if first.number == number::RECV {
+                    fails(&mut program, OTHER, wait(NOTIFICATION), in_use);
+                    // It is about this Notification alone.
+                    make(&mut program, OTHER, recv(ENDPOINT, 0));
+                    assert_eq!(state(&program, OTHER), State::Receiving);
+                } else {
+                    make(&mut program, OTHER, wait(NOTIFICATION));
+                    assert_eq!(state(&program, OTHER), State::AwaitingSignal);
+                }
+                make(&mut program, 2, signal(NOTIFICATION));
+                assert_eq!(state(&program, SERVER), State::Ready);
+            });
+        }
+    }
+
+    #[test]
+    fn a_receiver_goes_on_waiting_when_its_notification_dies() {
+        with_threads(|mut program| {
+            let get = or_signal(recv(ENDPOINT, REPLY_ONE), WAIT_ONLY);
+            make(&mut program, SERVER, get);
+            // The capability that it has named does not matter.
+            program.core.delete(program.slot(WAIT_ONLY));
+            program.core.delete(program.slot(SIGNAL_ONLY));
+            program.check_rules();
+            let server = program.object(SERVER);
+            assert_eq!(waiting(&program, NOTIFICATION), Some(server));
+
+            program.core.delete(program.slot(NOTIFICATION));
+            assert_eq!(program.core.oldest_dying(), None, "it is finished at once");
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            assert_eq!(load_wait(program.core.mem(), server).notification, None);
+            assert_eq!(registers(&program, SERVER)[F.arrived], WAIT_ONLY);
+            program.check_rules();
+            make(&mut program, CLIENT, call(BADGED, 5));
+            let expected = received(get, 42, 5, [6, 7, 8, 9], 0);
+            assert_eq!(registers(&program, SERVER), expected);
+            assert_eq!(state(&program, CLIENT), State::AwaitingAnswer);
+        });
+    }
+
+    #[test]
+    fn one_signal_reaches_a_receiver_that_has_lost_its_capability() {
+        with_threads(|mut program| {
+            let get = or_signal(recv(ENDPOINT, 0), WAIT_ONLY);
+            make(&mut program, SERVER, get);
+            program.core.delete(program.slot(WAIT_ONLY));
+            make(&mut program, CLIENT, signal(NOTIFICATION));
+            assert_eq!(registers(&program, SERVER), signalled(get, 1));
+            fails(&mut program, SERVER, get, Error::EmptySlot);
+        });
+    }
+
+    #[test]
+    fn stopping_or_destroying_a_receiver_frees_its_notification() {
+        for destroys in [false, true] {
+            with_threads(|mut program| {
+                let get = or_signal(recv(ENDPOINT, REPLY_ONE), NOTIFICATION);
+                make(&mut program, SERVER, get);
+                if destroys {
+                    program.core.delete(program.slot(SERVER));
+                } else {
+                    program.core.stop(program.slot(SERVER)).unwrap();
+                    let mut expected = get.registers();
+                    expected[F.number] = Error::Cancelled.number();
+                    assert_eq!(registers(&program, SERVER), expected);
+                }
+                program.check_rules();
+                assert_eq!(waiting(&program, NOTIFICATION), None);
+                make(&mut program, CLIENT, signal(NOTIFICATION));
+                assert_eq!(bits(&program, NOTIFICATION), 1);
+                make(&mut program, OTHER, get);
+                assert_eq!(registers(&program, OTHER), signalled(get, 1));
+            });
+        }
+    }
+
+    #[test]
+    fn a_dying_endpoint_frees_the_notification_of_a_receiver_in_its_step() {
+        for signal_comes in [false, true] {
+            with_threads(|mut program| {
+                let get = or_signal(recv(ENDPOINT, REPLY_ONE), NOTIFICATION);
+                make(&mut program, SERVER, get);
+                let endpoint = program.slot(ENDPOINT);
+                let revoked = program.core.revoke(endpoint, &mut steps(9));
+                assert_eq!(revoked, Ok(Progress::Done));
+                program.core.delete(endpoint);
+                program.check_rules();
+                // Until then, the Thread still uses it.
+                assert_eq!(state(&program, SERVER), State::Receiving);
+                let asks = wait(NOTIFICATION);
+                fails(&mut program, OTHER, asks, Error::NotificationInUse);
+                if signal_comes {
+                    make(&mut program, OTHER, signal(NOTIFICATION));
+                    assert_eq!(registers(&program, SERVER), signalled(get, 1));
+                }
+                assert_eq!(program.core.sweep(&mut steps(9)), Progress::Done);
+                program.check_rules();
+                assert_eq!(state(&program, SERVER), State::Ready);
+                if !signal_comes {
+                    let mut expected = get.registers();
+                    expected[F.number] = Error::Cancelled.number();
+                    assert_eq!(registers(&program, SERVER), expected);
+                }
+                assert_eq!(waiting(&program, NOTIFICATION), None);
+                make(&mut program, OTHER, asks);
+                assert_eq!(state(&program, OTHER), State::AwaitingSignal);
+            });
+        }
+    }
+
+    #[test]
+    fn a_receiver_keeps_its_notification_when_its_reply_dies() {
+        with_threads(|mut program| {
+            let get = or_signal(recv(ENDPOINT, REPLY_ONE), NOTIFICATION);
+            make(&mut program, SERVER, get);
+            program.core.delete(program.slot(REPLY_ONE));
+            program.check_rules();
+            assert_eq!(state(&program, SERVER), State::Receiving);
+            make(&mut program, CLIENT, signal(NOTIFICATION));
+            assert_eq!(registers(&program, SERVER), signalled(get, 1));
+        });
+    }
+
     #[test]
     fn a_reply_serves_one_thread_at_a_time() {
         with_threads(|mut program| {
@@ -1695,6 +2102,18 @@ mod tests {
                 (recv(WRITE_ONLY, 50), Error::MissingRight),
                 (recv(ENDPOINT, 50), Error::EmptySlot),
                 (recv(ENDPOINT, ENDPOINT), Error::WrongKind),
+                (or_signal(recv(50, 99), 50 << 32), Error::InvalidSlot),
+                (or_signal(recv(50, 50), 99), Error::InvalidSlot),
+                (or_signal(recv(50, 50), 50 << 32), Error::EmptySlot),
+                (or_signal(recv(50, 0), ENDPOINT), Error::EmptySlot),
+                (or_signal(recv(WRITE_ONLY, 0), 50), Error::MissingRight),
+                (or_signal(recv(ENDPOINT, ENDPOINT), 50), Error::WrongKind),
+                (or_signal(recv(ENDPOINT, 0), 50), Error::EmptySlot),
+                (or_signal(recv(ENDPOINT, 0), REPLY_ONE), Error::WrongKind),
+                (
+                    or_signal(recv(ENDPOINT, 0), SIGNAL_ONLY),
+                    Error::MissingRight,
+                ),
                 (with(reply(50, 0), 99), Error::InvalidSlot),
                 (with(reply(ENDPOINT, 0), 50), Error::WrongKind),
                 (with(reply(REPLY_ONE, 0), 50), Error::EmptySlot),
@@ -1712,6 +2131,30 @@ mod tests {
                 (
                     with(reply_recv(ENDPOINT, REPLY_ONE, 0), 4),
                     Error::CannotCopy,
+                ),
+                (
+                    with(or_signal(reply_recv(4, REPLY_ONE, 0), 99), 50 << 32),
+                    Error::EmptySlot,
+                ),
+                (
+                    with(or_signal(reply_recv(4, REPLY_ONE, 0), 99), 50),
+                    Error::InvalidSlot,
+                ),
+                (
+                    with(or_signal(reply_recv(ENDPOINT, REPLY_ONE, 0), 50), 4),
+                    Error::CannotCopy,
+                ),
+                (
+                    or_signal(reply_recv(ENDPOINT, REPLY_ONE, 0), 50),
+                    Error::EmptySlot,
+                ),
+                (
+                    or_signal(reply_recv(ENDPOINT, REPLY_ONE, 0), 4),
+                    Error::WrongKind,
+                ),
+                (
+                    or_signal(reply_recv(ENDPOINT, REPLY_ONE, 0), SIGNAL_ONLY),
+                    Error::MissingRight,
                 ),
                 (signal(50), Error::EmptySlot),
                 (signal(ENDPOINT), Error::WrongKind),
@@ -1913,6 +2356,7 @@ mod tests {
             capability: numbers.one_of(&[0, 0, page, endpoint]),
             target: numbers.one_of(&[0, 20 + numbers.0 % 16]),
             reply: numbers.one_of(&[0, reply, reply, reply]),
+            notification: numbers.one_of(&[0, notification]),
         };
         let caller = program.core.current()?;
         program.core.save_registers(&call.registers());
@@ -1947,10 +2391,23 @@ mod tests {
         }
     }
 
+    /// Counts the Threads of the random test whose last call has returned signals
+    /// instead of a message.
+    fn with_signals(program: &Program) -> usize {
+        let alive = THREADS
+            .into_iter()
+            .filter(|index| program.core.cap(program.slot(*index)) != Cap::Empty);
+        alive
+            .filter(|index| registers(program, *index)[F.arrived] == abi::arrived::SIGNAL)
+            .count()
+    }
+
     #[test]
     fn random_messages_keep_the_rules() {
         let (seeds, length) = if cfg!(miri) { (1, 30) } else { (60, 400) };
         let mut successes = [0; 7];
+        // How often a signal has ended a wait for a message, or come before one.
+        let mut signals = 0;
         for seed in 1..=seeds {
             with_program(|mut program| {
                 let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15 ^ seed);
@@ -1960,9 +2417,11 @@ mod tests {
                 for step in 0..length {
                     refill(&mut program, &mut numbers);
                     program.core.charge(numbers.below(400));
+                    let before = with_signals(&program);
                     if let Some(number) = random_step(&mut program, &mut numbers) {
                         successes[usize::try_from(number - number::SEND).unwrap()] += 1;
                     }
+                    signals += usize::from(with_signals(&program) > before);
                     if !cfg!(miri) {
                         assert_eq!(program.broken_rule(), None, "seed {seed}, step {step}");
                     }
@@ -1975,6 +2434,7 @@ mod tests {
         }
         if !cfg!(miri) {
             assert!(successes.iter().all(|count| *count >= 30), "{successes:?}");
+            assert!(signals >= 30, "{signals}");
         }
     }
 
@@ -1987,9 +2447,10 @@ mod tests {
         PhysAddr::new(0x1800),
         PhysAddr::new(0x2000),
     ];
-    /// An Endpoint or Notification, and a Reply.
+    /// An Endpoint or Notification, a Reply, and a Notification for a receiver.
     const OBJECT: PhysAddr = PhysAddr::new(0x2800);
     const ITS_REPLY: PhysAddr = PhysAddr::new(0x2840);
+    const ITS_NOTIFICATION: PhysAddr = PhysAddr::new(0x2880);
 
     fn with_clear_ram(test: impl FnOnce(Window)) {
         with_window(0x1000, 2, |mut mem| {
@@ -2035,10 +2496,10 @@ mod tests {
 
     /// Returns every wait that rules 17 and 18 allow. The badges and the words are only
     /// samples of all numbers there are.
-    fn every_wait() -> [Wait; 8] {
+    fn every_wait() -> [Wait; 10] {
         let place = Some(OBJECT);
         let reply = Some(ITS_REPLY);
-        [
+        let waits = [
             (State::Sending, place, None, 42, [0; 4]),
             (State::Calling, place, None, u64::MAX, [0; 4]),
             (State::Faulting, place, None, 43, [14, 0, u64::MAX, 15]),
@@ -2054,17 +2515,26 @@ mod tests {
             reply,
             badge,
             words,
-        })
+            notification: None,
+        });
+        // A receiver can have a Notification too, with and without a Reply.
+        let notification = Some(ITS_NOTIFICATION);
+        let [_, _, _, alone, with_reply, _, _, _] = waits;
+        let [alone, with_reply] = [alone, with_reply].map(|wait| Wait {
+            notification,
+            ..wait
+        });
+        let [a, b, c, d, e, f, g, h] = waits;
+        [a, b, c, d, e, alone, with_reply, f, g, h]
     }
 
-    /// Checks that a Thread waits for nothing, is in no queue, and neither object
-    /// names it.
+    /// Checks that a Thread waits for nothing, is in no queue, and no object names it.
     fn check_free(mem: &Window, thread: PhysAddr) {
         assert_eq!(load_wait(mem, thread), Wait::NONE);
         for link in [NEXT, PREVIOUS] {
             assert_eq!(load_link(mem, thread, link), None);
         }
-        for object in [OBJECT, ITS_REPLY] {
+        for object in [OBJECT, ITS_REPLY, ITS_NOTIFICATION] {
             assert_eq!(load_waiting(mem, object), None);
         }
     }
@@ -2089,6 +2559,10 @@ mod tests {
                     let named = |by: Option<PhysAddr>| by.and(Some(thread));
                     assert_eq!(load_waiting(&mem, OBJECT), named(wait.place));
                     assert_eq!(load_waiting(&mem, ITS_REPLY), named(wait.reply));
+                    let receiver = load_waiting(&mem, ITS_NOTIFICATION);
+                    assert_eq!(receiver, named(wait.notification));
+                    let is_used = wait.notification.is_some();
+                    assert_eq!(has_receiver(&mem, ITS_NOTIFICATION), is_used);
 
                     let was_in_a_call = end_wait(&mut mem, thread, result);
                     check_free(&mem, thread);
@@ -2106,7 +2580,7 @@ mod tests {
 
     /// When a Reply dies, it and its Thread forget each other. A Thread that waits to
     /// receive stays in its queue. Any other is Ready after a call and Stopped after
-    /// a fault. These are all three waits with a Reply.
+    /// a fault. These are all waits with a Reply.
     #[test]
     fn a_dying_reply_lets_go_of_its_thread() {
         let [thread, _, _] = THREE;
@@ -2143,9 +2617,36 @@ mod tests {
         }
         let expected = [
             State::Receiving,
+            State::Receiving,
             State::AwaitingAnswer,
             State::AwaitingFaultAnswer,
         ];
         assert_eq!(states, expected);
+    }
+
+    /// When a Notification dies, it and its receiver forget each other, and nothing
+    /// else about the wait changes. Without a receiver, nothing happens.
+    #[test]
+    fn a_dying_notification_lets_go_of_its_receiver() {
+        let [thread, _, _] = THREE;
+        for wait in every_wait() {
+            with_clear_ram(|mut mem| {
+                let mut threads = Scheduler::new(1000, 0);
+                start_wait(&mut mem, &mut threads, thread, wait);
+                forget_receiver(&mut mem, ITS_NOTIFICATION);
+                assert_eq!(load_waiting(&mem, ITS_NOTIFICATION), None);
+                let expected = Wait {
+                    notification: None,
+                    ..wait
+                };
+                assert_eq!(load_wait(&mem, thread), expected);
+                if wait.place.is_some() {
+                    check_ring(&mem, &[thread]);
+                }
+                if wait.reply.is_some() {
+                    assert_eq!(load_waiting(&mem, ITS_REPLY), Some(thread));
+                }
+            });
+        }
     }
 }

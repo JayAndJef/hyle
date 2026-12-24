@@ -29,7 +29,7 @@ Limine puts each file at a multiple of 4,096, into RAM that its list calls "kern
 
 These Pages lie outside the `Window`, so `kcore` cannot read or write them. It never needs to: the entries count as made at boot, like those for the program's own Pages.
 
-The limit of 512 MiB comes from the layout below. The page tables for so much take about 1 MiB.
+The limit of 512 MiB comes from the layout below. The page tables for so much take about 2 MiB, because each has a second half for the back links.
 
 ## The first program's address space
 

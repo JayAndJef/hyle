@@ -279,7 +279,9 @@ impl Model {
     /// "the kernel sets the bits of the badge there, as `signal` does."
     fn signal_connection(&mut self, number: u64) {
         let cap = self.connection(number).unwrap();
-        let does = if self.waiting_at(cap.address).is_empty() {
+        let does = if self.receiver_of(cap.address).is_some() {
+            "ends a recv"
+        } else if self.waiting_at(cap.address).is_empty() {
             "sets bits"
         } else {
             "wakes a Thread"
