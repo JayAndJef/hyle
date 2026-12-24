@@ -54,12 +54,19 @@ impl MappedBlock {
 ///
 /// In the kernel that is its own mapping of the free RAM and of everything taken
 /// from it. In a test it is a buffer.
+///
+/// Every access searches the blocks in order, the largest first. On most
+/// computers one block has most of the RAM and so most of the objects, and an
+/// access to one of these needs to look at no other block.
 #[derive(Debug)]
 pub struct Window {
-    /// The block given to [`Window::new`]. It is apart from the others, so that
-    /// an access to it needs no loop.
+    /// The largest block. So a window always has at least one.
+    ///
+    /// One array for all blocks would be simpler, but some proofs that use a
+    /// window then take twice as long.
     first: MappedBlock,
-    /// The blocks given to [`Window::add`].
+    /// The other blocks, largest first, followed by places that are not in use. Of
+    /// equally large blocks, the one that was added first comes first.
     others: [MappedBlock; Self::MAX_BLOCKS - 1],
     /// How many of `others` are in use.
     other_count: usize,
@@ -117,6 +124,10 @@ impl Window {
     /// Two blocks stay separate even if one starts where the other ends. No
     /// access and no object can lie partly in both.
     ///
+    /// The order in which blocks are added does not matter for an access: the
+    /// window keeps them sorted. So the number of a block, as in
+    /// [`Window::block_range`], can change here.
+    ///
     /// # Safety
     /// As for [`Window::new`].
     #[must_use]
@@ -124,13 +135,34 @@ impl Window {
         if !self.is_apart_from(start, len) {
             return false;
         }
-        match self.others.get_mut(self.other_count) {
-            Some(place) => {
-                *place = MappedBlock { base, start, len };
-                self.other_count = self.other_count.saturating_add(1);
-                true
+        if self.other_count >= Self::MAX_BLOCKS - 1 {
+            return false;
+        }
+        // The new block takes the place of the first smaller one. That one and all
+        // after it move one place on. Nothing can fail from here on.
+        let mut moving = MappedBlock { base, start, len };
+        let mut has_place = false;
+        let mut index = 0;
+        while let Some(block) = self.block_mut(index) {
+            if has_place || block.len < moving.len {
+                core::mem::swap(block, &mut moving);
+                has_place = true;
             }
-            None => false,
+            index = index.saturating_add(1);
+        }
+        if let Some(end) = self.others.get_mut(self.other_count) {
+            *end = moving;
+        }
+        self.other_count = self.other_count.saturating_add(1);
+        true
+    }
+
+    /// Like [`Window::block`], for changing the block.
+    fn block_mut(&mut self, index: usize) -> Option<&mut MappedBlock> {
+        match index.checked_sub(1) {
+            None => Some(&mut self.first),
+            Some(other) if other < self.other_count => self.others.get_mut(other),
+            Some(_) => None,
         }
     }
 
@@ -144,7 +176,8 @@ impl Window {
     }
 
     /// Returns the address of the first byte of block number `index` and its
-    /// number of bytes, or `None` after the last block.
+    /// number of bytes, or `None` after the last block. The blocks come by size,
+    /// largest first, and not by address.
     pub fn block_range(&self, index: usize) -> Option<(PhysAddr, u64)> {
         let block = self.block(index)?;
         Some((block.start, block.len))
@@ -436,6 +469,11 @@ pub(crate) mod proving {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec;
+    use std::vec::Vec;
+
     use super::testing::{with_blocks, with_window};
     use super::*;
 
@@ -588,6 +626,105 @@ mod tests {
             assert!(!add_unused(&mut mem, 0, 4096));
             assert_eq!(mem.block_range(15).unwrap().0.raw(), 0x11_e000);
             assert_eq!(mem.block_range(16), None);
+        });
+    }
+
+    /// Returns the address and the length of every block, in the order in which an
+    /// access searches them.
+    fn order(mem: &Window) -> Vec<(u64, u64)> {
+        (0..)
+            .map_while(|index| mem.block_range(index))
+            .map(|(start, len)| (start.raw(), len))
+            .collect()
+    }
+
+    #[test]
+    fn the_largest_block_comes_first_in_whatever_order_they_are_added() {
+        // The lengths do not follow the addresses.
+        let blocks = [(0x4000, 2), (0x8000, 4), (0x10_0000, 1), (0x20_0000, 3)];
+        let sorted = [
+            (0x8000, 0x4000),
+            (0x20_0000, 0x3000),
+            (0x4000, 0x2000),
+            (0x10_0000, 0x1000),
+        ];
+        let mut tried = 0;
+        for choice in 0..256 {
+            let places = [choice % 4, choice / 4 % 4, choice / 16 % 4, choice / 64];
+            if (0..4).any(|place| !places.contains(&place)) {
+                continue;
+            }
+            tried += 1;
+            with_blocks(&places.map(|place| blocks[place]), |mut mem| {
+                assert_eq!(order(&mem), sorted);
+                for (start, len) in sorted {
+                    mem.write_word(PhysAddr::new(start), start);
+                    mem.write_word(PhysAddr::new(start + len - 8), len);
+                }
+                for (start, len) in sorted {
+                    assert_eq!(mem.read_word(PhysAddr::new(start)), start);
+                    assert_eq!(mem.read_word(PhysAddr::new(start + len - 8)), len);
+                }
+            });
+        }
+        assert_eq!(tried, 24, "four blocks have 24 orders");
+    }
+
+    #[test]
+    fn of_equal_blocks_the_first_one_added_comes_first() {
+        let layout = [(0x9000, 1), (0x5000, 1), (0x2_0000, 2), (0x7000, 1)];
+        with_blocks(&layout, |mut mem| {
+            assert!(add_unused(&mut mem, 0x3_0000, 0x2000));
+            let expected = [
+                (0x2_0000, 0x2000),
+                (0x3_0000, 0x2000),
+                (0x9000, 0x1000),
+                (0x5000, 0x1000),
+                (0x7000, 0x1000),
+            ];
+            assert_eq!(order(&mem), expected);
+        });
+    }
+
+    #[test]
+    fn a_full_window_is_sorted() {
+        with_window(START.raw(), 1, |mut mem| {
+            let mut expected = vec![(START.raw(), 4096)];
+            for index in 1..16 {
+                // Multiplying by 7 gives each block another length, in no order.
+                let block = (START.raw() + index * 0x10_0000, 4096 * (1 + index * 7 % 16));
+                assert!(add_unused(&mut mem, block.0, block.1));
+                expected.push(block);
+                expected.sort_by_key(|(_, len)| core::cmp::Reverse(*len));
+                assert_eq!(order(&mem), expected);
+            }
+            assert_eq!(expected.len(), Window::MAX_BLOCKS);
+            assert_eq!(expected[0].1, 0x1_0000);
+            assert_eq!(expected[15], (START.raw(), 4096));
+            // The block that was first is last now, and still leads to its bytes.
+            mem.write_word(START, 7);
+            assert_eq!(mem.read_word(START), 7);
+        });
+    }
+
+    #[test]
+    fn a_refused_block_changes_nothing() {
+        with_blocks(&[(0x10_0000, 2), (0x4000, 1)], |mut mem| {
+            let before = order(&mem);
+            // Both would come first if the window accepted them.
+            assert!(!add_unused(&mut mem, 0x4fff, 0x1_0000));
+            assert!(!add_unused(&mut mem, 0, u64::MAX));
+            assert_eq!(order(&mem), before);
+            for index in 2..16 {
+                assert!(add_unused(&mut mem, index * 0x100_0000, 0x3000));
+            }
+            let full = order(&mem);
+            assert_eq!(full.len(), Window::MAX_BLOCKS);
+            assert!(!add_unused(&mut mem, 0x8000_0000, 0x100_0000));
+            assert_eq!(order(&mem), full);
+            assert!(!mem.contains(PhysAddr::new(0x8000_0000), 1));
+            mem.write_word(PhysAddr::new(0x4000), 7);
+            assert_eq!(mem.read_word(PhysAddr::new(0x4000)), 7);
         });
     }
 

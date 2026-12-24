@@ -86,7 +86,7 @@ Every run makes progress if its budget is at least 1. A budget of 0 is not allow
 
 ## RAM
 
-`Window` is the only way to reach RAM that holds kernel objects. It knows where up to 16 blocks of physical addresses are visible: through the kernel's own mapping on a real computer, or in buffers in a test. Every access is checked against the blocks. An access outside them is a kernel bug, and the kernel stops.
+`Window` is the only way to reach RAM that holds kernel objects. It knows where up to 16 blocks of physical addresses are visible: through the kernel's own mapping on a real computer, or in buffers in a test. Every access is checked against the blocks, the largest first. An access outside them is a kernel bug, and the kernel stops.
 
 The blocks also hold RAM that is not the core's, such as the kernel's page tables and the Pages of the first program. Whoever creates the `Window` promises that nothing else changes a kernel object, or RAM that an Untyped covers.
 
