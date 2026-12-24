@@ -8,7 +8,7 @@ use core::arch::x86_64::_rdtsc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Error, FAULT, SlotName, object, rights};
-use ktest::kernel::{self, Message};
+use ktest::kernel::{self, Message, Received};
 use ktest::say;
 
 use crate::kit::{DATA, HIGHEST, Kit, SPACE, is_stopped};
@@ -23,6 +23,7 @@ pub fn run() {
     send_a_page(&mut kit, &world);
     kit.finish();
     signals();
+    message_or_signal();
     pager();
     server_goes_away();
     nobody_starves();
@@ -210,6 +211,99 @@ fn signals() {
     assert_eq!(kernel::wait(notification), Ok(4));
     assert_eq!(kernel::wait(one), Err(Error::MissingRight));
     kit.finish();
+}
+
+/// Waits for signals, and stores the number of the error. `argument` holds the slot of
+/// a Notification.
+extern "C" fn wait_once(notification: u64) -> ! {
+    let result = kernel::wait(SlotName::from_raw(notification));
+    let error = result.err().map_or(u64::MAX, Error::number);
+    WAITED.store(error, Ordering::SeqCst);
+    loop {
+        kernel::yield_now();
+    }
+}
+
+/// The result of [`wait_once`].
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// A Thread receives messages and signals with one call, and can tell them apart.
+fn message_or_signal() {
+    let mut kit = Kit::new();
+    let endpoint = kit.object(object::ENDPOINT, 0);
+    let reply = kit.object(object::REPLY, 0);
+    let notification = kit.object(object::NOTIFICATION, 0);
+    let [client, source] = [(); 2].map(|()| kit.slot());
+    assert_eq!(kernel::copy(endpoint, client, rights::WRITE, 42), Ok(()));
+    let result = kernel::copy(notification, source, rights::WRITE, 0x50);
+    assert_eq!(result, Ok(()));
+    let receive = || {
+        let [reply, notification] = [reply, notification].map(SlotName::raw);
+        kernel::recv_or_signal(endpoint, reply, 0, notification).unwrap_or_else(fail)
+    };
+    let signal = Received {
+        badge: 0x50,
+        label: 0,
+        words: [0; 4],
+        has_capability: false,
+        is_signal: true,
+    };
+
+    // The signal is there already.
+    assert_eq!(kernel::signal(source), Ok(()));
+    assert_eq!(receive(), signal);
+
+    // It comes while this Thread waits.
+    let late = kit.thread(HIGHEST, signal_once, source.raw());
+    assert_eq!(kernel::start(late), Ok(()));
+    assert_eq!(receive(), signal);
+
+    // Both are there, and the signal comes first.
+    let asking = kit.thread(HIGHEST, ask_with_words, client.raw());
+    assert_eq!(kernel::start(asking), Ok(()));
+    for _ in 0..3 {
+        kernel::yield_now();
+    }
+    assert_eq!(kernel::signal(source), Ok(()));
+    assert_eq!(receive(), signal);
+    let message = receive();
+    assert_eq!((message.badge, message.is_signal), (42, false));
+    assert_eq!((message.label, message.words), (5, [6, 7, 8, 9]));
+
+    // The answer passes, although a signal is there for this Thread.
+    assert_eq!(kernel::signal(source), Ok(()));
+    let answer = Message::new(0, &[1]);
+    let next = kernel::reply_recv_or_signal(endpoint, reply, answer, 0, notification.raw());
+    assert_eq!(next, Ok(signal));
+    while ANSWERED.load(Ordering::SeqCst) == 0 {
+        kernel::yield_now();
+    }
+
+    // Two Threads cannot wait for the same signals in different ways.
+    let other = kit.thread(HIGHEST, wait_once, notification.raw());
+    assert_eq!(kernel::start(other), Ok(()));
+    for _ in 0..3 {
+        kernel::yield_now();
+    }
+    assert_eq!(WAITED.load(Ordering::SeqCst), 0, "it did not wait");
+    let refused = kernel::recv_or_signal(endpoint, 0, 0, notification.raw());
+    assert_eq!(refused, Err(Error::NotificationInUse));
+    kit.finish();
+}
+
+/// Whether [`ask_with_words`] has its answer.
+static ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// Asks once, with a different number in each part of the message.
+extern "C" fn ask_with_words(endpoint: u64) -> ! {
+    let question = Message::new(5, &[6, 7, 8, 9]);
+    let endpoint = SlotName::from_raw(endpoint);
+    let answer = kernel::call_endpoint(endpoint, question, 0).unwrap_or_else(fail);
+    assert_eq!((answer.label, answer.words), (0, [1, 0, 0, 0]));
+    ANSWERED.store(1, Ordering::SeqCst);
+    loop {
+        kernel::yield_now();
+    }
 }
 
 /// What [`read_number`] has read.

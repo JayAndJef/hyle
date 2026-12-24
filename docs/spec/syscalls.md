@@ -66,7 +66,7 @@ If several apply, the call returns the first one in this order: errors in the nu
 
 `type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page, 8 AddressSpace.
 
-`size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0.
+`size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0. For a Thread it is 11, or 12 for one that can use [AVX-512](threads.md#floating-point-and-vector-registers). 0 means 11. 12 is allowed only if `cpuid` leaf `0xd` with `ecx` 0 has the bits 5, 6 and 7 of `eax` set, and if the registers up to AVX-512 end within the first 3,520 bytes of what `xsave` stores. That is so on all processors with AVX-512 that we know of.
 
 Checks, in order:
 
@@ -181,7 +181,9 @@ Checks, in order:
 
 ## set_registers
 
-`set_registers(thread, entry, stack, argument)` prepares a Stopped Thread to run from the address `entry`, with `stack` in `rsp` and `argument` in `rdi`. All other registers and flags become as [at the start of the first program](abi.md#the-first-program).
+`set_registers(thread, entry, stack, argument)` prepares a Stopped Thread to run from the address `entry`, with `stack` in `rsp` and `argument` in `rdi`. All other registers and flags become as [at the start of the first program](abi.md#the-first-program), also those for floating point and the bases of `fs` and `gs`. A new Thread has the registers that this call gives it with `entry`, `stack` and `argument` 0.
+
+The kernel does not check `stack`. A compiled function expects it to be 8 less than a multiple of 16, as after a `call`.
 
 Checks, in order: `entry` is below `0x7fff_ffff_f000` (`InvalidAddress`), `thread` holds a Thread (`EmptySlot`, `WrongKind`), it is Stopped (`NotStopped`).
 

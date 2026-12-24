@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M5 are finished, and with them the plan for the kernel.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts.
+**M0 to M6 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts, and serves a client and a device with one Thread. The kernel is ready for a program that runs others: it passes on an archive with more programs.
 
 | Milestone | Adds |
 |---|---|
@@ -10,15 +10,17 @@
 | M3 | Threads and address spaces |
 | M4 | Messages, signals and faults |
 | M5 | Interrupts, I/O ports and device memory |
+| M6 | What servers need: waiting for a message and a signal at once, an archive with more programs, and more facts about the computer |
 
 ## Not done
 
 - Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel.
-- A driver cannot learn the physical address of a Page, which such devices need.
+- No call returns the physical address of a Page, which such devices need. A server can work it out from the boot information.
 - Some computers have devices on interrupts 0 to 15 that work in another way than the kernel assumes. Their drivers may never hear of them.
 - If an interrupt is connected but every Thread that could wait for it is gone, the kernel sleeps for ever and reports nothing.
-- A Thread cannot wait for a message and a signal at the same time, send without waiting, or stop waiting after some time.
-- A handler learns about a fault, but cannot read the registers of the Thread.
+- A Thread cannot send without waiting, or stop waiting after some time.
+- A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
+- The kernel tells nobody when a Thread ends.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 - Programs cannot use floating point: trying to is a fault.
 
@@ -33,13 +35,15 @@
 - **The kernel's own fault handling has no automatic test:** overflowing a kernel stack, a fault while reporting one, and hardware errors. The first two worked when tried by hand at the end of M2.
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
-- **Only the debug build of the kernel is booted,** with 512 MiB of RAM, in QEMU without hardware virtualisation. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
+- **The kernel is booted only in QEMU without hardware virtualisation,** with 512 MiB of RAM. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
+- **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
+- **The largest archive tried has 18 KB.** Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
 ## Assumed
 
-- The kernel runs in QEMU: the serial port needs no setup there, and the exit device is present.
+- The serial port needs no setup, as in QEMU. Kernels with the feature `testing` also assume QEMU's exit device.
 - The processor says how fast its timer runs, or the old PC timer works. Otherwise the kernel does not start. Only the second way has been tried.
 - Nothing protects against Meltdown, Spectre and similar flaws of processors.
 

@@ -158,6 +158,42 @@ impl Run {
             )
     }
 
+    /// Reports whether a capability is for a Notification that a call can use while it
+    /// receives.
+    fn is_free_bell(&self, cap: Capability) -> bool {
+        let model = self.os.model();
+        cap.kind == Kind::Notification
+            && cap.rights.is_some_and(|rights| rights.read)
+            && model.waiting_at(cap.address).is_empty()
+            && model.receiver_of(cap.address).is_none()
+    }
+
+    /// Reports whether a capability is for a Notification that a Thread uses in `recv`.
+    fn has_receiver(&self, cap: Capability) -> bool {
+        cap.kind == Kind::Notification && self.os.model().receiver_of(cap.address).is_some()
+    }
+
+    /// Names a Notification for a call that receives, half of the time.
+    fn add_notification(&self, request: &mut Request, thread: u64, dice: &mut Dice) {
+        if dice.roll(2) == 0 {
+            let bell = self.name_of(thread, dice, |cap| self.is_free_bell(cap));
+            request.notification = bell.unwrap_or(0);
+        }
+    }
+
+    /// The current Thread signals a Notification that somebody uses in `recv`.
+    fn ring_somebody(&mut self, op: &Op, dice: &mut Dice) {
+        let Some(caller) = self.somebody(op) else {
+            return;
+        };
+        let bell = self.name_of(caller, dice, |cap| {
+            self.has_receiver(cap) && cap.rights.is_some_and(|rights| rights.write)
+        });
+        if let Some(bell) = bell {
+            self.ask(&Request::new(SIGNAL, bell), dice);
+        }
+    }
+
     /// Lets the current Thread use up some of its turn, then make a call.
     fn ask(&mut self, request: &Request, dice: &mut Dice) {
         let thread = self.os.model().current().map(|at| self.os.thread(at));
@@ -195,8 +231,16 @@ impl Run {
             cap.kind == kind && cap.rights.is_none_or(right)
         };
         let answers = call == REPLY && dice.roll(4) > 0;
+        // One that somebody uses in `recv`: `signal` wakes that Thread, and `wait` fails.
+        let used = match call {
+            SIGNAL | WAIT if dice.roll(3) == 0 => {
+                self.name_of(caller, dice, |cap| self.has_receiver(cap) && is_right(cap))
+            }
+            _ => None,
+        };
         let first = caller_waits
             .filter(|_| answers)
+            .or(used)
             .or_else(|| self.name_of(caller, dice, is_right))
             .or_else(|| self.name_of(caller, dice, |cap| cap.kind == kind));
         let reply = match call {
@@ -211,6 +255,12 @@ impl Run {
         };
         self.add_capability(&mut request, caller, dice);
         self.add_target(&mut request, caller, dice);
+        if matches!(call, RECV | REPLY_RECV) {
+            self.add_notification(&mut request, caller, dice);
+            if dice.roll(8) == 0 {
+                self.spoil_notification(&mut request, caller, dice);
+            }
+        }
         if op.spoiled || dice.roll(12) == 0 {
             let wrong = self.wrong_name(caller, dice);
             match dice.roll(8) {
@@ -234,6 +284,25 @@ impl Run {
             }
         }
         self.ask(&request, dice);
+    }
+
+    /// Names something in the place of the Notification that makes the call fail: a
+    /// wrong name, one without the Read right, or one that somebody uses.
+    fn spoil_notification(&mut self, request: &mut Request, caller: u64, dice: &mut Dice) {
+        let wrong = self.wrong_name(caller, dice);
+        request.notification = match dice.roll(4) {
+            0 => wrong,
+            1 if request.notification != 0 => self.weak_copy(caller, request.notification, dice),
+            _ => {
+                let used = self.name_of(caller, dice, |cap| {
+                    let model = self.os.model();
+                    let is_bell = cap.kind == Kind::Notification;
+                    let has_queue = is_bell && !model.waiting_at(cap.address).is_empty();
+                    has_queue || self.has_receiver(cap)
+                });
+                used.unwrap_or(wrong)
+            }
+        };
     }
 
     /// A call with a label and words.
@@ -386,6 +455,7 @@ impl Run {
             let reply = self.name_of(server, dice, |cap| self.is_free_reply(cap));
             receives.reply = reply.unwrap_or(0);
         }
+        self.add_notification(&mut receives, server, dice);
         if kind == 2 {
             if dice.roll(6) == 0 {
                 let weak = self.weak_copy(client, own, dice);
@@ -410,6 +480,7 @@ impl Run {
             if dice.roll(3) == 0 {
                 answer.number = REPLY_RECV;
                 (answer.first, answer.reply) = (meeting, receives.reply);
+                self.add_notification(&mut answer, server, dice);
             }
             self.add_capability(&mut answer, server, dice);
             self.ask(&answer, dice);
@@ -470,7 +541,8 @@ impl Run {
     }
 
     /// Two or three Threads wait in one place: for messages, for signals, or as
-    /// senders of any kind.
+    /// senders of any kind. Those that wait for messages often use a Notification, and
+    /// then somebody may signal one of them.
     pub(super) fn gather(&mut self, op: &Op) {
         let dice = &mut Dice::new(op);
         let count = 2 + usize::from(dice.roll(2) == 0);
@@ -487,6 +559,9 @@ impl Run {
         };
         let actors = self.actors(op, count);
         self.need(op, kind, is_quiet);
+        if call == RECV {
+            self.need(op, Kind::Notification, Self::is_free_bell);
+        }
         let Some(&someone) = actors.first() else {
             return;
         };
@@ -508,18 +583,25 @@ impl Run {
                     self.cause_fault(op);
                     continue;
                 }
-                3 if call == RECV && dice.roll(2) == 0 => {
-                    let reply = self.name_of(actor, dice, |cap| self.is_free_reply(cap));
-                    request.reply = reply.unwrap_or(0);
+                3 if call == RECV => {
+                    if dice.roll(2) == 0 {
+                        let reply = self.name_of(actor, dice, |cap| self.is_free_reply(cap));
+                        request.reply = reply.unwrap_or(0);
+                    }
+                    self.add_notification(&mut request, actor, dice);
                 }
                 _ => {}
             }
             self.ask(&request, dice);
         }
+        if call == RECV && dice.roll(2) == 0 {
+            self.ring_somebody(op, dice);
+        }
     }
 
     /// Ends a wait early: stops or destroys a Thread that waits, or takes away the
-    /// object or the Reply that it waits for.
+    /// object or the Reply that it waits for. Or takes away the Notification that it
+    /// uses, which does not end the wait.
     pub(super) fn end_something(&mut self, op: &Op) {
         let dice = &mut Dice::new(op);
         let threads = self.os.model().threads();
@@ -539,7 +621,9 @@ impl Run {
             .filter(|(_, state)| state.name() == name)
             .collect();
         let (address, state) = dice.one_of(&same).unwrap();
+        let used = self.os.model().notification_of(address);
         let object = match dice.roll(5) {
+            _ if used.is_some() && dice.roll(3) == 0 => used.unwrap(),
             0 => {
                 if let Some(thread) = self.place_of(address) {
                     let _ = self.os.act(&Deed::Stop { thread });

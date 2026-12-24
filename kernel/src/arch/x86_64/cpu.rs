@@ -121,17 +121,37 @@ pub struct Features {
     pub umip: bool,
 }
 
-/// Returns how often per second the clock behind the timer ticks, if the CPU says.
-pub fn timer_clock() -> Option<u64> {
+/// How often two things count in one second.
+#[derive(Clone, Copy)]
+pub struct Speeds {
+    /// The timer of the interrupt controller, if it counts every tick of its clock.
+    pub timer: u64,
+    /// The counter that `rdtsc` reads.
+    pub counter: u64,
+}
+
+/// Returns both speeds, if the CPU says all of it.
+pub fn speeds() -> Option<Speeds> {
     let known = __cpuid(0).eax >= 0x15;
     if !known {
         return None;
     }
     let leaf = __cpuid(0x15);
-    // The timer runs at this clock only if the CPU also says how it relates to
-    // the one of its cycle counter.
-    let is_complete = leaf.eax != 0 && leaf.ebx != 0 && leaf.ecx != 0;
-    is_complete.then_some(u64::from(leaf.ecx))
+    // The timer runs at the clock in `ecx` only if the CPU also says how that relates
+    // to the counter, which is `ebx / eax` times as fast.
+    let [divisor, factor, clock] = [leaf.eax, leaf.ebx, leaf.ecx].map(u64::from);
+    let is_complete = divisor != 0 && factor != 0 && clock != 0;
+    is_complete.then(|| Speeds {
+        timer: clock,
+        // The product of two numbers of 32 bits fits.
+        counter: clock * factor / divisor,
+    })
+}
+
+/// Reports whether the CPU promises that the counter always runs at the same speed.
+pub fn is_counter_steady() -> bool {
+    let known = __cpuid(0x8000_0000).eax >= 0x8000_0007;
+    known && __cpuid(0x8000_0007).edx & 1 << 8 != 0
 }
 
 /// Chooses the kinds of caching that page tables can ask for. With both caching bits

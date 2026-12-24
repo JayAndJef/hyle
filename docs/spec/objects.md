@@ -8,7 +8,7 @@ Everything a program can ask the kernel for is a kernel object, and every reques
 |---|---|---|---|
 | Untyped | 2^n, for n from 6 to 47 | Yes | No |
 | CapTable | 64 × 2^n, for n from 1 to 41 | Yes | 2^n − 1 |
-| Thread | 2,048 | Yes | 3 |
+| Thread | 2,048 or 4,096 | Yes | 3 |
 | Endpoint | 64 | Yes | No |
 | Notification | 64 | Yes | No |
 | Reply | 64 | Yes | No |
@@ -34,7 +34,7 @@ A Thread's three slots hold the capabilities it needs to run:
 | 2 | Its address space |
 | 3 | The Endpoint that receives its faults |
 
-The thread's registers and other state come after its slots. [Threads](threads.md) describes how it runs.
+The thread's registers and other state come after its slots. A Thread of 4,096 bytes also has room for the registers of AVX-512, as [Threads](threads.md#floating-point-and-vector-registers) explains.
 
 ## What a capability records
 
@@ -42,7 +42,7 @@ The thread's registers and other state come after its slots. [Threads](threads.m
 |---|---|
 | Kind | The type of the object, or Empty |
 | Object | The object's address |
-| Size | For Untyped and CapTable: the power of two that is its size in bytes |
+| Size | For Untyped, CapTable and Thread: the power of two that is its size in bytes |
 | Rights | For Endpoint, Notification and Page |
 | Badge | For Endpoint and Notification. 0 means no badge |
 | Used | For Untyped: how many bytes from its start are not free |

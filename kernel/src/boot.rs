@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use abi::{BootInfo, DeviceBlock};
+use abi::{BootInfo, Screen, UntypedBlock};
 use kcore::acpi::Controllers;
 use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
@@ -21,7 +21,7 @@ use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
-use crate::bootloader::{self, Answers};
+use crate::bootloader::{self, Answers, Archive, Limine};
 use crate::firmware::{self, Firmware, Problem};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
@@ -42,6 +42,14 @@ const MESSAGES_SIZE: u64 = 1024 * 1024;
 
 /// Where the first program finds the boot information.
 const INFO: u64 = 0x7fff_8000_0000;
+
+/// The size of the boot information: two Pages.
+const INFO_SIZE: SizeBits = SizeBits::new(13).unwrap();
+
+const _: () = assert!(INFO_SIZE.bytes() == BootInfo::SPACE as u64);
+
+/// Where the first program finds the archive.
+const ARCHIVE: u64 = 0x7fff_c000_0000;
 
 // These lie in the kernel's own file, and `linker.ld` defines them. Only their
 // addresses mean anything.
@@ -112,6 +120,8 @@ struct Hardware {
     firmware: Firmware,
     /// The addresses that belong to devices.
     devices: DeviceMemory,
+    /// The screen.
+    screen: Screen,
 }
 
 /// RAM taken for the first program.
@@ -123,13 +133,15 @@ struct Taken {
     /// The Thread.
     thread: PhysAddr,
     /// The top page table.
-    space: AddressSpace,
+    space: PhysAddr,
     /// The top page table of the kernel alone.
     kernel_table: PhysAddr,
     /// How page tables look, with the entries for the kernel.
     format: TableFormat,
-    /// The page with the boot information.
+    /// The two pages with the boot information.
     info: PhysAddr,
+    /// The archive, if there is one.
+    archive: Option<Archive>,
     /// The kernel's table with the Notifications for interrupts.
     connections: PhysAddr,
     /// What is known about the computer.
@@ -181,9 +193,14 @@ pub fn prepare() -> Result<Booted, Failure> {
         }
     }; FreeRam::MAX_BLOCKS];
     let (taken, count) = {
-        // The answers lie in RAM that the kernel's page tables do not map, so
-        // they must not leave this block.
-        let answers = bootloader::read().map_err(Failure::Bootloader)?;
+        // The answers lie in RAM that the kernel's page tables do not map. They
+        // borrow `limine`, so the compiler keeps them in this block.
+        //
+        // SAFETY: Limine's page tables are in use since the start, and the switch
+        // comes after this block, where `limine` is gone. Until then, boot writes only
+        // to its own variables and to free RAM.
+        let limine = unsafe { Limine::new() };
+        let answers = bootloader::read(&limine).map_err(Failure::Bootloader)?;
         for (start, len) in answers.free_ram() {
             ram.add(Block {
                 start: PhysAddr::new(start),
@@ -205,7 +222,11 @@ pub fn prepare() -> Result<Booted, Failure> {
         let firmware = firmware::read(&answers).map_err(Failure::Firmware)?;
         let devices = find_devices(&answers, &firmware.controllers)?;
         map_controllers(&answers, &firmware.controllers, kernel, &mut ram)?;
-        let hardware = Hardware { firmware, devices };
+        let hardware = Hardware {
+            firmware,
+            devices,
+            screen: answers.screen,
+        };
         let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
         (taken, count)
     };
@@ -215,11 +236,11 @@ pub fn prepare() -> Result<Booted, Failure> {
     cpu::protect(&features);
     // SAFETY: the new tables map the kernel's code, variables and stacks where
     // they are now. Nothing from Limine is used after this.
-    unsafe { cpu::set_top_table(taken.space.top().raw()) };
+    unsafe { cpu::set_top_table(taken.space.raw()) };
 
     cpu::set_caching_types();
     pic::disable();
-    let turn = apic::start().map_err(Failure::Cpu)?;
+    let time = apic::start().map_err(Failure::Cpu)?;
     // SAFETY: `map_controllers` has mapped the registers there, and `find_devices`
     // keeps them from programs.
     let io_apics =
@@ -228,12 +249,13 @@ pub fn prepare() -> Result<Booted, Failure> {
     let machine = Machine {
         tables: taken.format,
         registers: register_format(),
-        turn,
+        turn: time.turn,
         message_address: MESSAGES | processor << 12,
         first_vector: apic::FIRST_DEVICE,
     };
+    let wiring = io_apics.wiring();
     Ok(Booted {
-        core: build_core(&taken, &mut ram, blocks, machine, io_apics.wiring())?,
+        core: build_core(&taken, &mut ram, blocks, machine, wiring, time.clock_rate)?,
         io_apics,
         kernel_table: taken.kernel_table,
         turn: machine.turn,
@@ -244,7 +266,7 @@ pub fn prepare() -> Result<Booted, Failure> {
 ///
 /// # Errors
 /// If they lie in too many separate places.
-fn find_devices(answers: &Answers, controllers: &Controllers) -> Result<DeviceMemory, Failure> {
+fn find_devices(answers: &Answers<'_>, controllers: &Controllers) -> Result<DeviceMemory, Failure> {
     let mut devices = DeviceMemory::new(cpu::end_of_addresses());
     for (start, len) in answers.kept() {
         devices.keep(start, len)?;
@@ -263,7 +285,7 @@ fn find_devices(answers: &Answers, controllers: &Controllers) -> Result<DeviceMe
 /// # Errors
 /// If there is no RAM left for a table, or a controller lies in RAM.
 fn map_controllers(
-    answers: &Answers,
+    answers: &Answers<'_>,
     controllers: &Controllers,
     space: AddressSpace,
     ram: &mut FreeRam,
@@ -289,7 +311,7 @@ fn map_controllers(
 /// # Errors
 /// If there is no RAM left for a table.
 fn map_kernel(
-    answers: &Answers,
+    answers: &Answers<'_>,
     boot_ram: BootRam,
     ram: &mut FreeRam,
     blocks: &[Block],
@@ -319,12 +341,12 @@ fn map_kernel(
     Ok(space)
 }
 
-/// Takes RAM for the first program and copies it there.
+/// Takes RAM for the first program and copies it there. Maps the archive where it is.
 ///
 /// # Errors
 /// If the program's file is not valid, or there is not enough RAM for it.
 fn load_program(
-    answers: &Answers,
+    answers: &Answers<'_>,
     hardware: Hardware,
     boot_ram: BootRam,
     kernel: AddressSpace,
@@ -348,21 +370,46 @@ fn load_program(
         let page = boot_ram.take_page(ram)?;
         space.map_program(ram, address, page, Access::Write)?;
     }
-    let info = boot_ram.take_page(ram)?;
-    space.map_program(ram, ProgramAddr::new(INFO)?, info, Access::Read)?;
+    // One piece, because the kernel writes both pages at once.
+    let info = boot_ram.take(ram, INFO_SIZE)?;
+    map_for_reading(space, ram, INFO, info, INFO_SIZE.bytes())?;
+    if let Some(archive) = answers.archive {
+        map_for_reading(space, ram, ARCHIVE, archive.start, archive.size)?;
+    }
 
     Ok(Taken {
         root: ram.take(SizeBits::PAGE)?,
         table: (table, size),
         thread: ram.take(SizeBits::THREAD)?,
-        space,
+        space: space.top(),
         kernel_table: kernel.top(),
         format: kernel.format().map_err(Failure::Cpu)?,
         info,
+        archive: answers.archive,
         connections: ram.take(SizeBits::CONNECTIONS)?,
         hardware,
         entry: ProgramAddr::new(program.entry())?,
     })
+}
+
+/// Maps the pages with `len` bytes of RAM from `start` on for the first program, which
+/// can only read them.
+///
+/// # Errors
+/// If there is not enough RAM for the tables, or an address is in use.
+fn map_for_reading(
+    space: AddressSpace,
+    ram: &mut FreeRam,
+    address: u64,
+    start: PhysAddr,
+    len: u64,
+) -> Result<(), Failure> {
+    for page in 0..len.div_ceil(PAGE) {
+        let address = ProgramAddr::new(address + page * PAGE)?;
+        let page = PhysAddr::new(start.raw() + page * PAGE);
+        space.map_program(ram, address, page, Access::Read)?;
+    }
+    Ok(())
 }
 
 /// Copies one segment of the program into new Pages and maps them.
@@ -436,6 +483,7 @@ fn build_core(
     blocks: &[Block],
     machine: Machine,
     wiring: &Controllers,
+    clock_rate: u64,
 ) -> Result<Core, Failure> {
     let mut core = Core::new(window(blocks)?, taken.root, machine);
     let (table, size) = taken.table;
@@ -445,7 +493,7 @@ fn build_core(
     let thread = slot(&core, BootInfo::THREAD)?;
     core.boot_object(thread, BootObject::Thread, taken.thread);
     let space = slot(&core, BootInfo::ADDRESS_SPACE)?;
-    core.boot_object(space, BootObject::AddressSpace, taken.space.top());
+    core.boot_object(space, BootObject::AddressSpace, taken.space);
     for (index, source) in [(1, table), (2, space)] {
         core.attach(thread, index, source)?;
     }
@@ -456,23 +504,30 @@ fn build_core(
     let [interrupts, ports] = [BootInfo::INTERRUPTS, BootInfo::PORTS];
     core.boot_ranges(slot(&core, interrupts)?, slot(&core, ports)?);
 
+    let archive = taken.archive.map_or((0, 0), |file| (ARCHIVE, file.size));
     let mut info = BootInfo {
         magic: BootInfo::MAGIC,
         slots: size.bytes() / SlotAddr::SIZE - 1,
         untyped_count: 0,
         device_count: 0,
         firmware: taken.hardware.firmware.root.raw(),
-        untyped: [0; BootInfo::MAX_UNTYPED],
-        devices: [DeviceBlock::default(); BootInfo::MAX_DEVICES],
+        archive: archive.0,
+        archive_size: archive.1,
+        clock_rate,
+        clock_is_steady: u64::from(cpu::is_counter_steady()),
+        screen: taken.hardware.screen,
+        untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],
+        devices: [UntypedBlock::default(); BootInfo::MAX_DEVICES],
     };
-    for (index, entry) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
+    for (index, block) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
         let target = slot(&core, index);
         let Ok(target) = target else { break };
         let Some((start, size)) = ram.next_untyped() else {
             break;
         };
         core.boot_untyped(target, start, size, false);
-        *entry = u64::from(size.bits());
+        block.start = start.raw();
+        block.size = u64::from(size.bits());
         info.untyped_count += 1;
     }
     let first = BootInfo::FIRST_UNTYPED + info.untyped_count as u32;
@@ -492,8 +547,8 @@ fn build_core(
         report!("locOS: device memory has {count} pieces, and the smallest above {most} are lost");
     }
     let page = (RAM_START + taken.info.raw()) as *mut BootInfo;
-    // SAFETY: this page was taken for the boot information, is mapped here, and
-    // is large enough and aligned. The program does not run yet.
+    // SAFETY: these two pages were taken in one piece for the boot information, are
+    // mapped here, and are large enough and aligned. The program does not run yet.
     unsafe { page.write(info) };
 
     check_all(&core).map_err(Failure::Rule)?;
