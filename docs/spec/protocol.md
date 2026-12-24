@@ -12,9 +12,11 @@ Each server has a page of its own that lists its requests. The crate `protocol` 
 |---|---|
 | **Program** | One AddressSpace with its Thread, started by the root program |
 | **Root program** | The first program. It starts all others and gives them memory |
+| **`init`** | The first program that the root program starts. It decides which others run |
 | **Server** | A program that answers requests. The root program is one too |
 | **Client** | The program that has sent a request |
 | **Service** | The name under which clients find a server, such as `console` |
+| **To connect** | To ask the root program for a capability for a service, by its name |
 | **Protocol** | A set of requests that belong together, with a number |
 
 ## A request
@@ -27,7 +29,7 @@ A client sends every request with `call`, so it always waits for an answer.
 | Words | The arguments, as the page of the protocol says. Words that the request does not use are 0 |
 | Capability | None, unless the page says so |
 
-Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no label of a request can equal `0xfa17`, the label of a fault. A server can offer several protocols on one Endpoint.
+Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no label of a request can equal `0xfa17`, the label of a fault. Any other label, below 65,536 or from 2^32 on, gets the answer `UnknownOperation`. A server can offer several protocols on one Endpoint.
 
 | Number | Protocol |
 |---|---|
@@ -42,7 +44,7 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no 
 | 0, `describe` | Asks which version the server speaks | Word 1: the number of the protocol. Word 2: its version, from 1 on |
 | 1, `buffer` | Asks for the [buffer](#the-buffer) of this client | Word 1: the number with which the client can map it. Word 2: its size in Pages |
 
-A server without a buffer answers `buffer` with `UnknownOperation`. The operations 2 to 15 are kept for later. A protocol's own operations start at 16.
+If a protocol does not use a buffer, the answer to `buffer` is `UnknownOperation`. The operations 2 to 15 are kept for later. A protocol's own operations start at 16.
 
 A new version may add operations and errors. It never changes what an operation does that existed before.
 
@@ -54,7 +56,9 @@ A new version may add operations and errors. It never changes what an operation 
 | Words | The results. Those not used are 0 | All 0, apart from word 1 after `InvalidArgument` |
 | Capability | None, unless the page says so | None |
 
-**A server answers every message that is a `call`,** also one that it does not understand.
+**A server answers every message,** also one that it does not understand. It cannot see whether a message came from `call` or from `send`. If nobody waits for the answer, because it was a `send` or because the client has ended, `reply` fails with `NoCaller`, and the server ignores that.
+
+If the capability for an answer has disappeared, `reply` sends nothing. The server then answers with an error instead. Otherwise the client would wait for ever.
 
 ### Errors
 
@@ -63,15 +67,17 @@ The numbers 1 to 99 mean the same for every server:
 | Number | Error | Meaning |
 |---|---|---|
 | 1 | `UnknownOperation` | The server does not speak this protocol, or the protocol has no such operation |
-| 2 | `InvalidArgument` | An argument is one that can never be right. Word 1 says which: its place in the page of the protocol, from 1 on. It is 0 if a word that is not used was not 0 |
+| 2 | `InvalidArgument` | An argument can never be right, or is above the limit for one request. Word 1 says which: the number of the word in which the argument starts, from 1 to 4, or 5 for the capability. It is 0 if a word that is not used was not 0 |
 | 3 | `NotFound` | What the request names does not exist |
-| 4 | `NotAllowed` | The client may not do this |
+| 4 | `NotAllowed` | The client may not do this, or not yet |
 | 5 | `AlreadyExists` | There is something with this name or at this address already |
-| 6 | `LimitReached` | The client has used up what it may have |
+| 6 | `LimitReached` | The client has used up what it may have, or the server what it can keep for all clients. The same request can work later |
 | 7 | `OutOfMemory` | The computer has no free RAM left for this |
-| 8 | `Gone` | The server has ended, or has ended this connection |
+| 8 | `Gone` | The server has ended, or has given up this request |
 
-From 100 on, each protocol has errors of its own. If a second protocol needs one of them, the error gets a new number in the common list. The old number stays reserved, so that no program ever misreads it.
+If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them.
+
+From 100 on, each protocol has errors of its own. If a second protocol needs one of them, the error also gets a number in the common list. The first protocol goes on using its old number, and all others use the new one.
 
 A client must expect errors that it does not know, and treat them as a failure.
 
@@ -79,7 +85,9 @@ A client must expect errors that it does not know, and treat them as a failure.
 
 The root program gives each program a **number**, from 1 on. It never uses one twice, and `init` has the number 1. A program always has its own number, and never that of the one that asked for it to be started.
 
-The number is the badge of every Endpoint capability that a program gets. So the kernel adds it to each message, the client cannot fake it, and every server knows the same program by the same number.
+The number is the badge of every Endpoint capability that a program gets for a service. So the kernel adds it to each message, the client cannot fake it, and every server knows the same program by the same number.
+
+This capability has the rights Write and Extra, and never Read. With Extra, a client can also send it to another program, which can then ask in its name. A program is responsible for whoever it lends its number to.
 
 | Bits of the badge | Hold |
 |---|---|
@@ -93,7 +101,9 @@ A server must not take a program's number from a word of a message when it wants
 
 ## Text
 
-A name has 1 to 24 characters from `!` to `~` in ASCII, so no space. It goes into three words, with the first character in the lowest byte of the first word, and is filled up with zeros. A zero is never followed by another character. Longer text goes through the buffer.
+A name has 1 to 24 characters from `!` to `~` in ASCII, so no space. It goes into three words, with the first character in the lowest byte of the first word, and is filled up with zeros. A zero is never followed by another character. Any other name is an `InvalidArgument`. Two names are equal if all 24 bytes are.
+
+Longer text goes through the buffer, as UTF-8 and without a zero at its end. The request says how many bytes it has.
 
 **Example:** `console` is the words `0x0065_6c6f_736e_6f63`, 0 and 0.
 
@@ -106,34 +116,71 @@ Four words are too few for the contents of a file. For such data, a client and a
 3. The client maps them with that number.
 4. From then on, every request can use the buffer, in both directions. The page of the protocol says what lies where.
 
-There is one buffer for each client and server. Asking again returns the same number. It counts towards the memory of the server, so the server decides how large it is and how many it gives out. Beyond that, it answers `LimitReached`.
+There is one buffer for each client and server, also if the server offers several protocols. It counts towards the memory of the server, so the server decides how large it is and how many it gives out. The page of a protocol gives the smallest size. If the server can give out no more, it answers `LimitReached`.
+
+- **It is full of zeros at first,** also if another client had these Pages before. Otherwise it would show what that client has written.
+- **It lasts until the client or the server ends.** Asking again returns the same number. The client can unmap the buffer and map it again, but not give it back.
+- A request that needs the buffer gets `NotAllowed` if the client has not asked for one yet. A place or a length outside the buffer is an `InvalidArgument`.
 
 **The Pages always belong to the server.** A client could otherwise take them away at any moment, and the server would crash. A server must never read or write memory that belongs to a client.
 
 **A client can change the buffer at any time,** also while the server reads it. So the server first copies what it wants to check, and then checks and uses only the copy.
 
-**If the server ends,** the Pages are gone, and a client that touches them crashes. So programs do not use the buffer directly. Only the runtime does, and it copies the data out as soon as an answer arrives.
+**If the server ends,** the Pages are gone. What happens then depends on what the client does there next:
+
+| The client | What happens |
+|---|---|
+| Writes, for its next request | The root program gives it an empty Page instead, which counts for the client. So the client lives on, and its request returns `Gone` |
+| Reads, after an answer | The client is ended, like after any forbidden access. With an empty Page, it would take zeros for the answer |
+
+So programs do not use the buffer directly. Only the runtime does, and it copies the data out as soon as an answer arrives. Then the second case can happen only if the server ends in that short moment. A hostile server can cause it on purpose: **a client with a buffer trusts the server not to end it.**
 
 ## Rules that keep servers running
 
 - **Calls only go down.** Every server has its place in an order, with the root program at the bottom. A server only calls servers below itself, and never a client. The root program calls nobody. Otherwise two programs could wait for each other for ever.
-- **Lower servers have higher priorities.** Otherwise a client that never waits could keep a server from running.
+- **A server never uses a request that can take long.** Some requests are answered only when something happens, such as a key press. The page of a protocol marks them with "waits". Only programs that serve nobody may use them. A server [asks for a signal](#hearing-of-something-later) instead. Otherwise it could wait for something that only its own client can do.
+- **A server has a higher priority than every program that can call it.** Otherwise a client that never waits could keep the server from running. Whoever starts the programs chooses the priorities.
 - **One request is a small amount of work.** The page of the protocol gives a limit, such as 256 Pages. The runtime splits larger jobs.
-- **A server never waits for one client.** If an answer takes time, the server keeps the client's Reply and receives the next request with another one. A server with a fixed number of Replies answers `LimitReached` when all are in use.
+- **A server never waits for one client.** If an answer takes time, the server keeps the client's Reply and receives the next request with another one.
+- **One Reply always stays free.** Without a free one, a server could not even refuse a request. So a server with 8 Replies keeps at most 7 requests, and answers `LimitReached` if it would have to keep another one. It still answers requests that need no waiting.
+- **A server keeps at most one request for each program.** A program has one Thread, so if a second request comes, nobody waits for the first one any more. The server answers the first one with `Gone`, which frees its Reply. So a program that uses `send` cannot use up all Replies.
 - **A server trusts nothing in a message,** apart from the badge.
-- **A capability that nobody asked for is deleted.** The kernel does not say of which kind it is. A server that names a slot for capabilities must empty it again if the request should not have had one.
+- **A client trusts nothing in an answer either.** It learns the size of the buffer from the root program when it maps it, and not from the server. It checks each length against what it has asked for and against the buffer. It copies data out first, and then checks the copy.
+- **A capability that nobody asked for is deleted,** and the request is carried out as if it had not come. The kernel does not say of which kind it is. A client names a slot for one only if the page says that the answer brings one.
 
 ## Hearing of something later
 
 A server never sends a message to a client. If a client wants to hear of something, such as a key press, it sends a capability for a Notification with a request that is made for that. The capability has the Write right and a badge that the client chooses.
 
-When it happens, the server calls `signal`, which never waits. The client then asks with an ordinary request what has happened. Several events can lead to one signal, so the client asks until there is nothing more.
+When it happens, the server calls `signal`, which never waits. The client then asks with an ordinary request what has happened. Several events can lead to one signal, so the client asks until there is nothing more. A signal can also come without an event.
+
+- **The server signals once at the start,** when it takes the capability. So the client asks once in any case, and misses nothing that happened before. It also shows the server whether this is a Notification that it can signal. If not, it deletes the capability and answers `InvalidArgument` with 5 in word 1.
+- **It goes on until the client ends.** Every event gives a signal, not only the first one. If the client sends another capability with the same request, that one replaces the first.
+- **The client can take the Notification back at any time.** `signal` then fails. The server deletes what it has kept for this, and goes on.
 
 ## When somebody ends
 
-**A server ends:** the kernel ends the `call` of each waiting client with `Cancelled` or `NoReply`, and later calls fail with `EmptySlot`. The runtime turns all three into `Gone`. The request may or may not have been carried out. The client can connect again, and must then expect that the server remembers nothing.
+Only the root program knows when a program ends, whether by itself, by a fault, or because somebody has stopped it. Other programs hear of it in two ways: a `call` returns, or they have asked to be told.
 
-**A client ends:** the root program signals the Notification that the server has given it when it registered. The server then asks the root program which clients are gone, and frees what it has kept for them: buffers, Replies and Notifications. Numbers are never used twice, so a server cannot mix up an old client with a new one.
+**To be told,** a program gives the root program a Notification once. Then it names the programs of which it wants to hear. If one of them ends, the root program signals, and the program asks which one it was. If the named program has ended already, the root program says so at once.
+
+**A server ends:**
+
+1. The root program takes back the memory from which it has made the server's Endpoint and Replies. That also takes away every client's capability for the server. The memory must not hold anything else, and the kernel wakes nobody before this happens.
+2. Each waiting `call` returns `Cancelled` or `NoReply`, and later ones fail with `EmptySlot`. The runtime turns all three into `Gone`. Only if the request carried a capability can `EmptySlot` also mean that this one is missing, so the runtime looks there first.
+3. The request may or may not have been carried out.
+
+A client that waits for a *signal* from the server is not in a `call`, so nothing wakes it. That is why it asks to be told when the server ends. To connect gives it the number of the server.
+
+After `Gone`, the client unmaps the buffer and connects again. It can meet a new server, which remembers nothing, or the same one, which remembers everything. Both must work, so asking for a buffer or for signals again is never an error.
+
+**A client ends:**
+
+1. The root program destroys its Thread, and revokes all its capabilities for servers, also those that it has lent to others.
+2. It then signals the servers that have asked to be told.
+3. The server asks which program it was, and frees what it has kept for it: buffer, Reply and Notification.
+
+A request with the number of an ended program can still arrive, from a Thread that was waiting at the Endpoint already. So **before a server keeps anything for a number that is new to it, it asks to be told about that program.** If the program has ended, the server keeps nothing and answers `Gone`. Numbers are never used twice, so a server cannot mix up an old client with a new one.
 
 ## Example
 
