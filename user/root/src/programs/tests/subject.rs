@@ -135,6 +135,10 @@ pub(super) trait Subject: Debug {
     /// Does the next piece of work for programs that end. Returns whether there may be more.
     fn step(&mut self) -> bool;
 
+    /// Does all steps if `init` has ended, and returns how that was. Otherwise, does nothing.
+    /// The root program calls this after each message.
+    fn end_all(&mut self) -> Option<Ending>;
+
     /// Which priority the work has that is left. `None` is for no work, and for a subject
     /// that does not know it, because the page says nothing about this.
     fn work_priority(&self) -> Option<u64>;

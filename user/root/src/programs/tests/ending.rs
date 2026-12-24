@@ -181,7 +181,11 @@ fn a_borrowed_capability_ends_its_owner() {
 #[test]
 fn everything_ends_with_init() {
     let crash = [14, 8, 4, 0x1_2345];
-    for how in 0..3 {
+    // With single steps, and with all of them at once, as the root program does it.
+    for (how, at_once) in [0, 1, 2]
+        .into_iter()
+        .flat_map(|how| [(how, false), (how, true)])
+    {
         let mut world = World::in_steps();
         let creator = world.spawn_large(1, 500, &[]);
         world.child(creator);
@@ -216,9 +220,12 @@ fn everything_ends_with_init() {
                 Ending::Crashed(Crash::new(6, 0, 0x1_2345).unwrap())
             }
         };
-        // This is known at once, and the real root program then does nothing more. If the
-        // library goes on, it treats `init` like every other program.
+        // This is known at once.
         assert_eq!(world.subject.init_ending(), Some(ending));
+        if at_once {
+            assert_eq!(world.subject.end_all(), Some(ending));
+            world.take_events();
+        }
         world.finish_steps();
         assert_eq!(world.subject.init_ending(), Some(ending));
         assert!(world.open.is_empty());

@@ -712,8 +712,8 @@ impl<'a> Run<'a> {
 
     /// Ends all programs, and does all steps that are left. Then nothing may be left of any.
     ///
-    /// After the end of `init`, the real root program stops at once. But the library goes on
-    /// if it is asked to, and treats `init` like all others.
+    /// After the end of `init`, the real root program does all steps at once. Here, others can
+    /// ask in between, because the library treats `init` like every other program.
     fn finish(mut self) {
         if self.model.init_ending.is_none() {
             for child in self.model.children(1) {

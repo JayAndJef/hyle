@@ -621,9 +621,10 @@ fn init_can_end_while_a_family_ends() {
             world.step();
         }
         world.exit(1, 0);
-        // The real root program stops here. If the library goes on, nothing is left.
-        assert!(world.subject.init_ending().is_some());
-        world.settle();
+        // The root program does all steps at once here, so nobody else runs again.
+        assert!(world.subject.end_all().is_some());
+        world.take_events();
+        world.check(true);
         assert_eq!(world.seen().free, COMPUTER.pages);
         assert!(!world.step() && world.events.is_empty());
     }

@@ -8,6 +8,9 @@
 //!
 //! - **`stopping`:** programs without a Thread, whose own programs may still run.
 //! - **`cleaning`:** programs of which something is left, but whose own programs are all gone.
+//!   Whoever had no programs of its own joins at the end. A creator whose last program is
+//!   gone takes the place of that one, at the front. Otherwise it would have to wait
+//!   behind all others again at each level of a family.
 //!
 //! A program between the two lists waits for its last own program. So a program is always gone
 //! before its creator, and every program has a creator as long as it is there.
@@ -87,6 +90,8 @@ impl Programs<'_> {
         &mut self,
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
     ) -> bool {
+        // `stopping` comes before `cleaning`. So nobody is forgotten while its creator still has
+        // to look at it: `next_child` always names a program that is there.
         if let Some(server) = self.announcing.first().and_then(Place::from_number) {
             self.announce(outside, server);
         } else if let Some(place) = self.stopping.first().and_then(Place::from_number) {
@@ -97,6 +102,22 @@ impl Programs<'_> {
             return false;
         }
         true
+    }
+
+    /// Ends all other programs at once if `init` has ended, and returns how that was. The
+    /// root program calls this after each message. Then it writes the result to the serial
+    /// port and stops.
+    ///
+    /// Without this, the other programs would go on without anybody who supplies them with
+    /// memory or ends them, because they do not need the root program to run. Nobody is left
+    /// who could be held up, so all steps come at once.
+    pub fn end_all(
+        &mut self,
+        outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
+    ) -> Option<Ending> {
+        let ending = self.init_ending()?;
+        while self.step(outside) {}
+        Some(ending)
     }
 
     /// Returns which priority the work for [`step`](Self::step) has, or `None` if there is
@@ -197,22 +218,25 @@ impl Programs<'_> {
                 if let Some(program) = self.table.get_mut(place) {
                     program.state = State::Ending(Phase::Waiting);
                 }
-                self.clean_if_alone(place);
+                if self.can_be_cleaned(place) {
+                    self.cleaning.push(&mut self.table.queue(), place.number());
+                }
                 return;
             }
         }
     }
 
-    /// Adds a program to the second list, if it has only waited for its last own program and
-    /// that one is gone.
-    fn clean_if_alone(&mut self, place: Place) {
+    /// Returns whether a program has only waited for its last own program, and that one is
+    /// gone. The caller then adds it to the second list.
+    fn can_be_cleaned(&mut self, place: Place) -> bool {
         if let Some(program) = self.table.get_mut(place)
             && program.is_in(Phase::Waiting)
             && program.children.is_empty()
         {
             program.state = State::Ending(Phase::Capabilities);
-            self.cleaning.push(&mut self.table.queue(), place.number());
+            return true;
         }
+        false
     }
 
     /// Does the next part of the cleaning for a program of the second list. The order of the
@@ -322,7 +346,11 @@ impl Programs<'_> {
         } else {
             self.table.forget(place);
             outside.memory.count_less(creator, limit);
-            self.clean_if_alone(creator);
+            if self.can_be_cleaned(creator) {
+                // At the front, where `place` was.
+                self.cleaning
+                    .push_front(&mut self.table.queue(), creator.number());
+            }
         }
     }
 }

@@ -1343,6 +1343,11 @@ impl Subject for Tiny {
         !self.stopping.is_empty() || !self.cleaning.is_empty() || !self.late.is_empty()
     }
 
+    fn end_all(&mut self) -> Option<Ending> {
+        while self.init_ending.is_some() && self.step() {}
+        self.init_ending
+    }
+
     fn work_priority(&self) -> Option<u64> {
         None
     }

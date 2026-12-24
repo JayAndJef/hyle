@@ -201,6 +201,10 @@ impl Subject for Real<'_> {
         self.programs.work_priority().is_some()
     }
 
+    fn end_all(&mut self) -> Option<Ending> {
+        self.call(|programs, outside| programs.end_all(outside))
+    }
+
     fn work_priority(&self) -> Option<u64> {
         self.programs.work_priority().map(|priority| priority.get())
     }

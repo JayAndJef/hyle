@@ -172,14 +172,14 @@ impl Service {
             answers: &mut replies,
         };
         action(&mut self.programs, &mut outside);
+        if let Some(ending) = self.programs.end_all(&mut outside) {
+            finish(ending);
+        }
         let decision = Decision {
             answer: replies.answer,
             kept_at: replies.kept_at,
             continues: replies.continues,
         };
-        if let Some(ending) = self.programs.init_ending() {
-            finish(ending);
-        }
         // The cleaner is only as urgent as whoever waits for its work.
         if let Some(priority) = self.programs.work_priority() {
             if priority != self.priority {
@@ -229,7 +229,7 @@ impl Service {
 /// The answer for the cleaner, which does not look at it.
 const NOTHING: Message = Message::success([0; 4]);
 
-/// Says how `init` has ended. Nothing is left to do then.
+/// Says how `init` has ended. All other programs are gone, so nothing is left to do.
 fn finish(ending: Ending) -> ! {
     match ending {
         Ending::Exited { code } => say!("root: init ended with code {code}"),

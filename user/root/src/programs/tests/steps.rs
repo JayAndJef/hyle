@@ -36,6 +36,32 @@ fn for_programs(count: u64) -> World<'static> {
     World::on(computer(count * 84, count * 80 + 5000))
 }
 
+/// The root program calls `end_all` after each message, and stops if it returns something.
+#[test]
+fn nobody_runs_after_the_end_of_init() {
+    let mut world = World::in_steps();
+    let creator = world.spawn(1, &[]);
+    assert_eq!(creator, 2);
+    let large = world.spawn_with(1, 500);
+    world.spawn_with(large, 100);
+    // New, and already ending.
+    world.child(1);
+    let ending = world.child(1);
+    world.ok(1, stop(ending));
+    let before = world.seen();
+    assert_eq!(world.subject.end_all(), None);
+    assert_eq!(world.seen(), before);
+    assert_eq!(before.threads.len(), 5);
+    world.crash(1);
+    let ending = world.subject.end_all();
+    assert!(ending.is_some());
+    assert_eq!(ending, world.subject.init_ending());
+    world.take_events();
+    world.check(true);
+    assert!(world.seen().threads.is_empty());
+    assert!(!world.step() && world.events.is_empty());
+}
+
 #[test]
 fn everybody_is_gone_before_its_creator() {
     let mut world = World::in_steps();
