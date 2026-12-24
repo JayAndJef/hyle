@@ -11,6 +11,8 @@ mod fake;
 mod hearing;
 mod limits;
 mod messages;
+mod model;
+mod sequences;
 
 use std::boxed::Box;
 use std::collections::{BTreeMap, BTreeSet};
