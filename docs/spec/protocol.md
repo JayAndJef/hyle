@@ -36,6 +36,7 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The pr
 | 1 | [Memory](memory-server.md), at the root program |
 | 2 | [Programs](process-server.md), at the root program |
 | 3 | [The example server](example-server.md) |
+| 4 | [The log](log-server.md) |
 
 ### Operations that every protocol has
 

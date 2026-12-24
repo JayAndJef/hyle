@@ -4,7 +4,7 @@ The process server starts programs, ends them, and connects them with each other
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, and handing interrupts and device memory to a program.
+**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing interrupts and device memory to a program, handing over a running program to another creator, and a setting for the largest number of programs. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
 
 ## The life of a program
 
@@ -12,32 +12,33 @@ What holds for all servers is in [The protocol for servers](protocol.md). The ot
 |---|---|---|
 | New | [`create`](#create) has made it. It has memory, but does not run | `begin`, `stop`, or its creator ends |
 | Running | `begin` has started it | It [ends](#how-a-program-ends) |
+| Ending | It has ended, or a program above it has. The root program is cleaning up | Everything that belongs to it is gone |
 | Ended | Its memory is free again. Its number and its result are kept | Its creator has asked for the result with `wait` |
 
-**The creator** of a program is the one that has called `create`. If the creator ends, its new programs disappear, and nobody gets a result for them. Its running and ended ones get `init` as their creator. If `init` is waiting and gets one that has ended, it has its answer at once.
+**The creator** of a program is the one that has called `create`. A program, those that it has created, those that they have created, and so on are a **family**. If a program ends, [its whole family ends](#how-a-program-ends). So the creator of a program is always there.
 
-**How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all three states, and `init`. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
+**How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all states, and `init`. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
 
 ### What a program gives to others
 
 A program can only give away what it has. The [limit](memory-server.md#the-limit) of a new program is taken out of the limit of its creator:
 
 - **From `create` on,** the whole limit of the new program counts for the creator, also what the new program does not use.
-- **When the program ends,** it counts as 80 Pages, until its creator has asked for the result with `wait`. Then it counts as nothing. If it disappears without a result, it counts as nothing at once.
-- **If the creator ends first,** the program keeps its limit. From then on, it counts for whoever the creator has counted for. That is not always `init`, although `init` becomes its creator.
+- **When the program ends,** nothing changes until its whole family is gone. Then it counts as 80 Pages, until its creator has asked for the result with `wait`. After that it counts as nothing.
+- **What counts for a program that ends** needs no rule of its own. All of it is a part of that program's limit, and comes back with it.
 
-So a program and all that come from it never have more than the limit of the first one.
+So a family never has more than the limit of its first program.
 
-**Example:** program 1 creates program 2 with a limit of 1,000 Pages, and 2 creates 3 with 600.
+**Example:** program 5 creates program 6 with a limit of 1,000 Pages, and 6 creates 7 with 600.
 
-| Step | Counts for 1 | Counts for 2 |
+| Step | Counts for 5 | Counts for 6 |
 |---|---|---|
 | Before | 0 | |
-| 1 creates 2 | 1,000 for program 2 | 0 |
-| 2 creates 3 | 1,000 for program 2 | 600 for program 3 |
-| 2 ends | 80 for the result of 2, and 600 for program 3 | |
-| 1 asks for the result of 2 | 600 for program 3 | |
-| 3 ends, and 1 asks for its result | 0 | |
+| 5 creates 6 | 1,000 for program 6 | 0 |
+| 6 creates 7 | 1,000 for program 6 | 600 for program 7 |
+| 6 ends, and 7 with it | 1,000, until both are gone | |
+| Both are gone | 80 for the result of 6 | |
+| 5 asks for the result | 0 | |
 
 ### What a program starts with
 
@@ -47,7 +48,7 @@ So a program and all that come from it never have more than the limit of the fir
 | `rsp` | The end of [the stack](memory-server.md#addresses), a multiple of 16 |
 | All other registers | What `set_registers` of [the kernel](abi.md#the-first-program) puts there |
 | Slot 1 | The Endpoint of the root program, for both of its protocols, with the rights Write and Extra and the program's number as the badge |
-| Slot 2 | The ports from [`give_ports`](#give_ports), or nothing |
+| Slot 2 | The ports from [`give_ports`](#give_ports), or nothing. The runtime uses this slot for nothing else |
 | Slots 3 to 255 | Nothing |
 
 A program has no capability for its own Thread, CapTable, AddressSpace or Pages. So it can use its slots with `copy`, `move` and `delete`, but cannot make kernel objects or Threads.
@@ -57,7 +58,7 @@ A program has no capability for its own Thread, CapTable, AddressSpace or Pages.
 The root program starts one program by itself: the ELF file with the name `init` in [the archive](archive.md). All others are started by `init`, or by programs that it has started.
 
 - It has the number 1, the priority 62, and a Thread without AVX-512.
-- Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never get that much: it runs out of RAM before it reaches its limit.
+- Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never use that much itself. But the limits that it gives to others count at once, so its requests can fail with `LimitReached` while RAM is free.
 - `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
 - If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
 - If `init` ends, all other programs end too. The root program writes to the serial port how `init` has ended, and does nothing more.
@@ -70,14 +71,22 @@ The root program starts one program by itself: the ELF file with the name `init`
 | 1 | Somebody has stopped it, or it never ran | 0 | 0 |
 | 2 + 256 × fault | It has [crashed](threads.md#faults): `fault` is the processor's number. 14 is a [forbidden access](memory-server.md#the-memory-of-a-program) | For fault 14, the address that it wanted. Otherwise 0 | Word 4 of [the kernel's message](messages.md#faults): in most cases the address of the instruction |
 
-In all three cases, the root program does the same, in this order:
+In all three cases, the whole family ends, in two rounds. From the start on, the program is Ending.
 
-1. It destroys the Thread, and takes back all capabilities that it has given to the program, with every copy.
+**First, everything stops.** The root program destroys the Thread of the program, then those of the programs that it has created, and so on downwards. A program further down goes on until its turn comes. It can even create another one, but only within its own limit, so this comes to an end.
+
+**Then everything is taken back.** For each program of the family, the root program does this, in this order:
+
+1. It takes back all capabilities that it has given to the program, with every copy.
 2. It takes back the program's services and Endpoint. Whoever waits for an answer gets `Gone`.
 3. It ends its shares, and frees its memory.
-4. It tells everybody who has asked to [hear of it](#hearing-that-a-program-has-ended), and answers the creator if that one waits.
+4. It tells everybody who has asked to [hear of it](#hearing-that-a-program-has-ended).
 
-If the root program still keeps a request with the number of the ended program, it answers `Gone`. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of an ended program also gets `Gone`.
+When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
+
+**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages. Between two steps, the root program answers every request that has come before. So a large family takes longer to end, but holds nobody else up. If `init` ends, there is nobody left to hold up, and it all happens at once.
+
+If the root program still keeps a request with the number of the ended program, it answers `Gone`. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of a program whose Thread has been destroyed also gets `Gone`.
 
 ## Services
 
@@ -116,9 +125,10 @@ A server does this for its clients, and a client that waits for signals for its 
 | 27 | `0x2_001b` | [`listen`](#listen) | Says where the caller hears of ended programs |
 | 28 | `0x2_001c` | [`watch`](#watch) | Asks to hear of one program |
 | 29 | `0x2_001d` | [`next_gone`](#next_gone) | Returns one that has ended |
-| 30 | `0x2_001e` | [`give_ports`](#give_ports) | Hands I/O ports to a new program |
+| 31 | `0x2_001f` | [`give_ports`](#give_ports) | Hands I/O ports to a new program |
+| 32 | `0x2_0020` | [`unwatch`](#unwatch) | Ends a `watch` |
 
-There is no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
+There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
 **Whose program:** `fill`, `allow`, `give_ports`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
@@ -204,7 +214,9 @@ The caller never sees an answer, because it has ended. If another program has ca
 | Request | The program | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-If the program has ended already, nothing changes. Its result stays until `wait` has returned it.
+The answer comes at once. The program and its family are then Ending, but not all of them are gone yet. `wait` says when they are.
+
+If the program is Ending or has ended already, nothing changes. Its result stays until `wait` has returned it. If a program that is still new is stopped, it also leaves a result.
 
 Error: the program is not one of the caller: `NotFound`.
 
@@ -215,11 +227,13 @@ Error: the program is not one of the caller: `NotFound`.
 | Request | The program, or 0 for whichever ends first | 0 | 0 | 0 |
 | Answer | The program | [`how`](#how-a-program-ends) | See there | See there |
 
+The answer comes when the whole family of the program is gone. All that it had is free then.
+
 If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
 
 Errors, in order:
 
-1. The program is not one of the caller, or for 0 the caller has none that runs or has ended: `NotFound`.
+1. The program is not one of the caller, or for 0 the caller has none that is Running, Ending or Ended: `NotFound`.
 2. The program is still new, so it would never end: `NotAllowed`.
 
 ## make
@@ -285,6 +299,15 @@ Errors, in order:
 
 1. The program does not run, or it is neither a client nor a server of the caller, nor created by it: `NotFound`. So a server that asks too late knows it at once, and nobody can find out which other programs run.
 2. The caller watches 128 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
+
+## unwatch
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The caller does not want to hear of this program any more. If it has ended already, `next_gone` does not return it any more. A signal for it can still come. If the caller does not watch the program, nothing changes. It has no errors, so the answer does not say whether there is such a program.
 
 ## next_gone
 

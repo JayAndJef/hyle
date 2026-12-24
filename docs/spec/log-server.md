@@ -30,18 +30,20 @@ There is no `buffer`, no operation waits, and the protocol has no errors of its 
 
 Allowed are the characters from space to `~`, and the end of a line, which is 10.
 
-**Lines never mix.** The server keeps the text of each program until its line ends. Then it writes the whole line, with the number of the program in front, such as `[7] hello`. It also ends a line by itself in two cases:
+**The end of a line** can only be the last character. So one request writes two lines at most.
 
-- The line has 120 characters, and another one comes. The rest follows as a new line.
+**Lines never mix.** The server keeps the text of each program until its line ends. Then it writes the whole line, with the number of the program and a space in front, such as `[7] hello`, and the character 10 after it. An empty line is `[7] ` too. The answer comes after that. The server also ends a line by itself in three cases:
+
+- The line has 120 characters, and another one comes that is not the end of the line. The rest follows as a new line.
 - The program ends.
+- 64 programs have an unfinished line, and another program would leave one too. Then the server ends the line that was started first.
 
 Errors, in order:
 
-1. The text has any other character, a character after a zero, or none at all: `InvalidArgument` with 1.
-2. The program has ended: `Gone`.
-3. 64 other programs have an unfinished line, and this text would leave another one: `LimitReached`. Nothing has been written then.
+1. The text has any other character, the end of a line before the last character, a character after a zero, or none at all: `InvalidArgument` with 1.
+2. The program has ended, and the text would leave an unfinished line: `Gone`.
 
-The serial port is slow: a line of 120 characters takes about 10 ms. If the port is not ready for a long time, the rest of the line is lost.
+The serial port is slow: a line of 120 characters takes about 10 ms. If the port is not ready for a long time, the rest of the line is lost, and the next line starts with the character 10. Until a line is written, no program with a lower priority than the server runs. So a program that writes all the time slows down others.
 
 ## Example
 
