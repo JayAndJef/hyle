@@ -158,7 +158,7 @@ Errors, in order:
 5. The program has mapped one of the Pages already, or something in the target range is in use: `AlreadyExists`.
 6. The program would have more than its limit, more than 128 ranges, or more than 64 of device memory: `LimitReached`.
 7. The root program cannot keep the pieces for it: `LimitReached`. It divides device memory into pieces of 1 MiB, which start at multiples of 1 MiB, and can keep 63 for all programs together. A range needs every piece in which one of its Pages lies, and several ranges can lie in the same piece. If the pieces lie far apart, there can be fewer.
-8. There is not enough free RAM for PageTables: `OutOfMemory`.
+8. There is not enough free RAM for PageTables: `OutOfMemory`. This also happens if no place is left for the range at any address.
 
 If it fails, nothing has changed.
 
