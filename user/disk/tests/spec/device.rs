@@ -169,6 +169,8 @@ pub struct Device {
     pub contents: Vec<u8>,
     /// What is there after a power cut.
     pub stored: Vec<u8>,
+    /// Whether a reset empties the cache. No specification says that it does not.
+    pub loses_cache: bool,
     /// Every request that has arrived: its kind, its first sector, and how many there are.
     pub requests: Vec<(Kind, usize, usize)>,
     /// How often the driver has touched any register.
@@ -262,6 +264,7 @@ impl Device {
             is_on: false,
             is_gone: false,
             stored: contents.clone(),
+            loses_cache: false,
             contents,
             requests: Vec::new(),
             accesses: 0,
@@ -317,6 +320,9 @@ impl Device {
 
     /// Forgets everything about the driver.
     fn forget(&mut self) {
+        if self.loses_cache {
+            self.contents.clone_from(&self.stored);
+        }
         self.status = 0;
         self.reset_until = None;
         self.selects = [0; 2];

@@ -142,6 +142,10 @@ pub struct Disk<H: Hardware, C = SystemCalls> {
     queue: Option<Queue>,
     /// How far the device is.
     state: State,
+    /// Whether something was written since the last `flush`, and can still be in the cache.
+    has_unstored: bool,
+    /// Whether a reset has come after that. The cache can be empty since then.
+    has_lost_cache: bool,
     /// What the log has got last, unless a request has succeeded since then.
     reported: Option<Trouble>,
 }
@@ -157,6 +161,8 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
             pieces: Pieces::default(),
             queue: None,
             state: State::Unknown,
+            has_unstored: false,
+            has_lost_cache: false,
             reported: None,
         }
     }
@@ -211,17 +217,23 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         buffer: &Mapping,
     ) -> Result<(), Trouble> {
         let result = self.move_blocks(patience, Kind::Write, first, count, buffer);
+        // The client does not rely on blocks for which it gets an error.
+        self.has_unstored |= result.is_ok();
         self.note(result)
     }
 
     /// Waits until everything is stored that has been written.
     ///
     /// # Errors
-    /// Any [`Trouble`]. Nobody knows then what is stored.
+    /// Any [`Trouble`]. Nobody knows then what is stored. [`Trouble::CacheLost`] comes once if
+    /// there was a reset after the last [`write`](Self::write).
     pub fn flush(&mut self, patience: &mut Patience<impl Signals, C>) -> Result<(), Trouble> {
         let result = self.get_ready(patience).and_then(|facts| {
             if !facts.has_cache {
                 return Ok(());
+            }
+            if self.has_lost_cache {
+                return Err(Trouble::CacheLost);
             }
             let order = Order {
                 kind: Kind::Flush,
@@ -231,6 +243,9 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
             };
             self.carry_out(patience, facts, order)
         });
+        // Also after an error, because the client knows of it now.
+        self.has_unstored = false;
+        self.has_lost_cache = false;
         self.note(result)
     }
 
@@ -385,6 +400,7 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         if let Some(common) = self.layout.and_then(|layout| layout.common) {
             self.set_status(common.address, 0);
             self.state = State::Resetting;
+            self.has_lost_cache |= self.has_unstored;
         }
     }
 

@@ -40,6 +40,8 @@ pub enum Trouble {
     Stopped,
     /// The disk has answered something that no working disk answers.
     Nonsense,
+    /// A reset has come between a `write` and its `flush`.
+    CacheLost,
     /// The disk has not finished its reset in time. It is never used again.
     NoReset,
 }
@@ -69,6 +71,7 @@ impl fmt::Display for Trouble {
             Self::TimeOut => "the disk has not answered within 5 seconds",
             Self::Stopped => "the disk cannot go on without a reset",
             Self::Nonsense => "the disk has given an answer that makes no sense",
+            Self::CacheLost => "the disk was reset before it had stored everything",
             Self::NoReset => {
                 "the disk has not finished its reset within 5 seconds, and is not used any more"
             }

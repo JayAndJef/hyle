@@ -4,6 +4,9 @@
 //! worked, that is one. After one that has failed, "each of the blocks can be old, new or a
 //! mixture".
 
+use std::collections::BTreeMap;
+use std::mem;
+
 use proptest::prelude::*;
 
 use super::computer::{Event, MS};
@@ -82,6 +85,10 @@ struct Block {
 /// The disk as the page describes it.
 struct Model {
     blocks: Vec<Block>,
+    /// Blocks for which `write` has been answered since the last `flush`.
+    answered: BTreeMap<usize, Vec<u8>>,
+    /// Whether every version can come back, because the disk loses its cache in a reset.
+    can_go_back: bool,
     is_writable: bool,
     /// The number of the client.
     client: u64,
@@ -90,12 +97,14 @@ struct Model {
 }
 
 impl Model {
-    fn new(world: &World, is_writable: bool) -> Self {
+    fn new(world: &World, is_writable: bool, can_go_back: bool) -> Self {
         let blocks = (0..BLOCKS).map(|number| Block {
             versions: vec![world.contents(number, 1)],
         });
         Self {
             blocks: blocks.collect(),
+            answered: BTreeMap::new(),
+            can_go_back,
             is_writable,
             client: FILES,
             clock: CLOCK,
@@ -120,7 +129,9 @@ impl Model {
             let is_known = block.versions.iter().any(|version| version[place] == *byte);
             assert!(is_known, "block {number}, byte {place}: {byte:#x}");
         }
-        block.versions = vec![bytes.to_vec()];
+        if !self.can_go_back {
+            block.versions = vec![bytes.to_vec()];
+        }
     }
 }
 
@@ -158,22 +169,33 @@ fn carry_out(world: &mut World, model: &mut Model, step: Step) {
                     assert!(has_worked || answer == failure(DISK_FAILED), "{answer:?}");
                     for (number, bytes) in range.zip(new.chunks(BLOCK)) {
                         let versions = &mut model.blocks[number].versions;
-                        if has_worked {
+                        if has_worked && !model.can_go_back {
                             versions.clear();
                         }
                         versions.push(bytes.to_vec());
+                        if has_worked {
+                            model.answered.insert(number, bytes.to_vec());
+                        } else {
+                            // It can be a mixture now.
+                            model.answered.remove(&number);
+                        }
                     }
                 }
             }
         }
         Step::Flush => {
             let answer = world.ask(client, FLUSH, []);
+            let answered = mem::take(&mut model.answered);
             if answer != success([]) {
                 assert_eq!(answer, failure(DISK_FAILED));
                 return;
             }
             let state = world.state();
             let stored = state.device.stored.chunks(BLOCK);
+            for (number, bytes) in answered {
+                let stored = &state.device.stored[number * BLOCK..][..BLOCK];
+                assert!(bytes == stored, "block {number} is not stored");
+            }
             for (number, (block, stored)) in model.blocks.iter().zip(stored).enumerate() {
                 if let [version] = &block.versions[..] {
                     assert_eq!(version, stored, "block {number} is not stored");
@@ -225,6 +247,7 @@ proptest! {
         features in 0..4_u8,
         queue_max in prop::sample::select(vec![4_u16, 16, 256]),
         has_clock in prop::bool::weighted(0.8),
+        loses_cache in any::<bool>(),
     ) {
         let mut device = Device::new(BLOCKS);
         let is_writable = features != 3;
@@ -236,12 +259,15 @@ proptest! {
             device.offered |= device::READ_ONLY;
         }
         device.queue_max = queue_max;
+        // Without a cache, there is nothing to lose.
+        device.loses_cache = loses_cache && features & 1 == 0;
+        let can_go_back = device.loses_cache;
         let mut world = if has_clock {
             World::new(device)
         } else {
             World::without_clock(device)
         };
-        let mut model = Model::new(&world, is_writable);
+        let mut model = Model::new(&world, is_writable, can_go_back);
         for step in steps {
             if !has_clock && matches!(step, Step::NextClock(_)) {
                 continue;

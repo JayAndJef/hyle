@@ -294,6 +294,30 @@ fn the_client_ends_while_the_disk_does_not_answer() {
 }
 
 #[test]
+fn a_reset_between_write_and_flush() {
+    let mut world = World::new(Device::new(20));
+    world.state().device.loses_cache = true;
+    let new = pattern(1, 9);
+    let lose = |world: &mut World| {
+        world.state().device.faults.push_back(Fault::Takes(NEVER));
+        assert_eq!(world.read(0, 1), failure(DISK_FAILED));
+    };
+    assert_eq!(world.write(5, &new), success([]));
+    lose(&mut world);
+    // The client must not believe that the block is stored.
+    assert_eq!(world.ask(FILES, FLUSH, []), failure(DISK_FAILED));
+    assert_ne!(world.contents(5, 1), new);
+    // It hears that once.
+    assert_eq!(world.write(5, &new), success([]));
+    assert_eq!(world.ask(FILES, FLUSH, []), success([]));
+    assert_eq!(world.state().device.stored[5 * BLOCK..][..BLOCK], new);
+    // Nothing was written since then.
+    lose(&mut world);
+    assert_eq!(world.ask(FILES, FLUSH, []), success([]));
+    assert_eq!(world.contents(5, 1), new);
+}
+
+#[test]
 fn the_client_changes_the_buffer_during_nothing() {
     // The client can write to its buffer only between requests here. What counts is what is
     // there when the request begins.

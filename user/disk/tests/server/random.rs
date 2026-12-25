@@ -95,6 +95,8 @@ struct Model {
     client: u64,
     buffer: Mapping,
     blocks: Vec<Block>,
+    /// How many resets had begun when the first block was written after the last `flush`.
+    unstored: Option<u32>,
 }
 
 impl Model {
@@ -115,6 +117,7 @@ impl Model {
             client: CLIENT,
             buffer,
             blocks,
+            unstored: None,
         }
     }
 
@@ -169,6 +172,10 @@ impl Model {
                     .collect();
                 self.buffer.write(0, &new.concat()).unwrap();
                 let has_worked = self.ask(Request::Write { first, count }, 0);
+                if has_worked {
+                    let resets = self.computer.world.get().disk.resets;
+                    self.unstored.get_or_insert(resets);
+                }
                 let is_certain = has_worked && act != Some(Act::Result(0));
                 for (block, new) in self.blocks[index..].iter_mut().zip(new) {
                     if is_certain {
@@ -178,7 +185,15 @@ impl Model {
                 }
             }
             Step::Flush => {
-                self.ask(Request::Flush, 0);
+                let resets = world.get().disk.resets;
+                if self.unstored.take().is_some_and(|before| before != resets) {
+                    // The cache can be lost, also if the disk works again.
+                    let result = self.computer.ask_as(self.client, Request::Flush);
+                    assert_eq!(result, Err(DISK_FAILED.into()));
+                    world.get().disk.acts.clear();
+                } else {
+                    self.ask(Request::Flush, 0);
+                }
             }
             Step::Act(act) => world.get().disk.acts = [act].into(),
             Step::ResetTakes(takes) => world.get().disk.reset_takes = takes,
