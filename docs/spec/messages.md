@@ -86,7 +86,14 @@ The Thread waits for the answer. **If its label is 0, the Thread continues at th
 
 If slot 3 holds no Endpoint with the Write right, the Thread is Stopped, and nobody is told. The same happens if the Endpoint or the Reply dies, or if the handler receives without a Reply.
 
-After a jump to an address that no program can have, word 4 holds that address. If the Thread continues, it does so at `0x7fff_ffff_f000`, where nothing can be mapped. So it causes a page fault there.
+What a jump to an address that no program can have causes depends on the address:
+
+| Bits 47 to 63 of the address | Fault | Word 4 |
+|---|---|---|
+| All equal | 14 | The address that the Thread has jumped to |
+| Not all equal | 13 | The address of the jump. In QEMU without hardware virtualisation, the one that the Thread has jumped to |
+
+If word 4 is the address of the jump and the Thread continues, it jumps again, and the same fault comes again. If it is the other one, the Thread continues at `0x7fff_ffff_f000`, where nothing can be mapped. So it causes a page fault there.
 
 Some faults, such as breakpoints and single steps, happen *after* an instruction. Word 4 is then the address of the next one. In every case it is where the Thread continues.
 

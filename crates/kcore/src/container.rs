@@ -99,6 +99,9 @@ pub(crate) struct Watched {
     pub dying: DyingList,
     /// Which Thread runs, and which ones are Ready.
     pub threads: Scheduler,
+    /// The Thread whose vector registers the processor holds, if any (rule 26 of the
+    /// invariants).
+    pub owner: Option<PhysAddr>,
     /// Whether the processor may remember an entry that was cleared, or a table
     /// that is finished (rule 22 of the invariants).
     pub flush: bool,
@@ -112,7 +115,16 @@ impl Watched {
         Self {
             dying: DyingList::EMPTY,
             threads: Scheduler::new(turn, result),
+            owner: None,
             flush: false,
+        }
+    }
+
+    /// Forgets that the processor holds the vector registers of this Thread, if it
+    /// does. Its values there are lost.
+    pub(crate) fn forget_owner(&mut self, thread: PhysAddr) {
+        if self.owner == Some(thread) {
+            self.owner = None;
         }
     }
 }
@@ -245,8 +257,8 @@ fn retire_table(mem: &mut Window, table: PhysAddr) {
 /// the last capability for it, and adds it to the list. The caller clears `slot`.
 ///
 /// A Thread stops here for good, and leaves the queue it is in, or whatever it
-/// waits for. So the kernel remembers it nowhere, and its address can name another
-/// object later.
+/// waits for. The values that the processor still holds for it are lost. So the
+/// kernel remembers it nowhere, and its address can name another object later.
 fn start_dying(
     mem: &mut Window,
     watched: &mut Watched,
@@ -256,7 +268,7 @@ fn start_dying(
 ) {
     let header = SlotAddr::in_container(object, 0);
     let position = match container {
-        Container::CapTable(_) | Container::Thread => 1,
+        Container::CapTable(_) | Container::Thread(_) => 1,
         // The first waiting Thread stays where it is, because this is the word that
         // changes when a Thread leaves the queue.
         Container::Endpoint | Container::Notification => {
@@ -264,7 +276,7 @@ fn start_dying(
         }
     };
     let header_was_zero = match container {
-        Container::CapTable(_) | Container::Thread => mem.is_zero(object, SlotAddr::SIZE),
+        Container::CapTable(_) | Container::Thread(_) => mem.is_zero(object, SlotAddr::SIZE),
         // A Notification where a Thread waits has no bits set.
         Container::Endpoint | Container::Notification => {
             mem.is_zero(object, message::WAITING) && message::load_bits(mem, object) == 0
@@ -274,8 +286,9 @@ fn start_dying(
         header_was_zero,
         "the header of the live object at {object:?} is not zero"
     );
-    if container == Container::Thread {
+    if matches!(container, Container::Thread(_)) {
         watched.threads.stop(mem, object);
+        watched.forget_owner(object);
     }
     let cap = Cap::Dying {
         container,
@@ -320,7 +333,7 @@ pub(crate) fn empty_one_step(mem: &mut Window, watched: &mut Watched, header: Sl
     };
     let object = header.address();
     let (object_finished, table_finished) = match container {
-        Container::CapTable(_) | Container::Thread => {
+        Container::CapTable(_) | Container::Thread(_) => {
             // Deleting the capability can change the links in this very header. So
             // the new position is stored before that, and the header is never
             // written back as a whole.

@@ -1,7 +1,7 @@
 //! Two formats of page tables and registers for the core, and tables as boot
 //! fills them.
 
-use kcore::machine::{Machine, REGISTERS, RegisterFormat, TableFormat};
+use kcore::machine::{Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
 
 use super::mem::Ram;
 
@@ -51,6 +51,13 @@ pub const X86: Machine = Machine {
         target: 12,
         reply: 13,
         arrived: 14,
+    },
+    // As a processor of AMD with AVX-512 lays them out.
+    vectors: VectorFormat {
+        small: 832,
+        large: 2432,
+        // The control word of x87 and `mxcsr`.
+        initial: [(0, 0x037f), (3, 0x1f80)],
     },
     turn: 1000,
     // The controller of this processor has the number 3.
@@ -104,6 +111,12 @@ pub const ODD: Machine = Machine {
         target: 6,
         reply: 14,
         arrived: 11,
+    },
+    // No multiples of 16, and almost all that fits.
+    vectors: VectorFormat {
+        small: 1464,
+        large: 3512,
+        initial: [(182, 0xabcd_ef01_2345_6789), (1, u64::MAX)],
     },
     turn: 97,
     message_address: 0x9_abc0_1230,

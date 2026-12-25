@@ -299,3 +299,29 @@ The bootloader could load each program as a file of its own. Then the kernel wou
 Before, they existed in every debug build. So nobody could run several programs on a debug kernel without letting each of them stop the computer, and no test could run on a release kernel. The feature `testing` separates the two questions.
 
 *Added in M6.*
+
+## 57. The size of a Thread says whether it can use AVX-512
+
+The registers of AVX-512 take about 2,700 bytes, and a Thread has only 2,048. Making every Thread larger would cost everybody RAM for something that few programs use. Linux gives a process a larger area when it first uses such registers. A kernel that never takes RAM for itself cannot do that.
+
+So the size is chosen in `retype`, as for a CapTable. We considered a separate object for the registers. But that would be one more kind of object with its own rules for dying, and a Thread that loses it could not go on. A size that never changes has no such cases.
+
+*Added in M7.*
+
+## 58. Vector registers are exchanged when another Thread runs
+
+The kernel could exchange them only when a Thread first uses one. That saves time for Threads that never do, but it leaked values on many Intel processors (LazyFP, 2018). Compilers use SSE for ordinary code, so nearly every Thread uses them anyway. The kernel itself uses none. So a call that returns to the same Thread needs no exchange.
+
+*Added in M7.*
+
+## 59. Programs set the bases of `fs` and `gs` by themselves
+
+Processors of about the last ten years have instructions for that. The kernel allows them, and needs no call. On an older processor, both bases are always 0. A call would work there too, but we can add one when somebody needs it.
+
+*Added in M7.*
+
+## 60. Programs are built for a Linux target
+
+Rust's target for bare hardware, `x86_64-unknown-none`, is made without SSE, and programs could not turn it on with a stable compiler. `x86_64-unknown-linux-gnu` uses it for all ordinary code. Our programs take only the compiler's settings from it: no C library, no Linux calls, and our own start code and linker script. A target of our own would need a nightly compiler.
+
+*Added in M7.*

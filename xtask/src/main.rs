@@ -16,7 +16,7 @@ mod trust;
 use std::process::ExitCode;
 
 use clap::Parser;
-use qemu::{Build, Firmware};
+use qemu::{Build, Cpu, Firmware};
 
 /// The result of a step. The error is the reason, written for the reader.
 type Result<T = ()> = std::result::Result<T, String>;
@@ -50,6 +50,15 @@ enum Command {
         /// Compile the kernel and the test program with optimisations
         #[arg(long)]
         release: bool,
+        /// Imitate a processor without AVX
+        #[arg(long, conflicts_with_all = ["no_xsave", "kvm"])]
+        no_avx: bool,
+        /// Imitate a processor without XSAVE
+        #[arg(long, conflicts_with = "kvm")]
+        no_xsave: bool,
+        /// Use this computer's own processor. Only this can test AVX-512
+        #[arg(long)]
+        kvm: bool,
     },
 }
 
@@ -77,6 +86,9 @@ fn run(command: &Command) -> Result {
             times,
             uefi,
             release,
+            no_avx,
+            no_xsave,
+            kvm,
         } => {
             let firmware = if *uefi {
                 Firmware::Uefi
@@ -88,7 +100,13 @@ fn run(command: &Command) -> Result {
             } else {
                 Build::Debug
             };
-            qemu::boot(*times, firmware, build).map(|summary| println!("{summary}"))
+            let cpu = match (no_avx, no_xsave, kvm) {
+                (true, ..) => Cpu::NoAvx,
+                (_, true, _) => Cpu::NoXsave,
+                (.., true) => Cpu::Host,
+                _ => Cpu::Max,
+            };
+            qemu::boot(*times, firmware, build, cpu).map(|summary| println!("{summary}"))
         }
     }
 }

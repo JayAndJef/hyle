@@ -60,7 +60,7 @@ fn a_new_thread_remembers_nothing_of_an_old_one() {
         assert_eq!((new.state, new.priority), (State::Stopped, 0));
         assert_eq!(new.registers, ODD.registers.initial);
         let Some(ram) = os.ram() else { return };
-        for byte in (offset::STATE..offset::REGISTERS).chain(offset::TURN..offset::END) {
+        for byte in (offset::STATE..offset::REGISTERS).chain(offset::TURN..offset::VECTORS) {
             if byte % 8 == 0 {
                 assert_eq!(ram.read(old + byte), 0, "byte {byte}");
             }

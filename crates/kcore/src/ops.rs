@@ -7,10 +7,10 @@ use core::num::NonZeroU32;
 use abi::{Error, SlotName};
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
-use crate::cap::{Cap, Container, ObjectType, Rights};
+use crate::cap::{Cap, Container, ObjectType, Rights, ThreadSize};
 use crate::container::{self, Watched};
 use crate::device::Devices;
-use crate::machine::{Machine, REGISTERS};
+use crate::machine::{Machine, REGISTERS, VECTOR_BYTES};
 use crate::mem::Window;
 use crate::paging::{self, ENTRIES};
 use crate::slot::{Links, SlotAddr, clear_slot, load_cap, load_links, store_cap, store_used};
@@ -152,7 +152,7 @@ struct Room {
 /// An object that the kernel makes by hand for the first program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootObject {
-    /// A Thread with empty slots.
+    /// A Thread of 2,048 bytes with empty slots.
     Thread,
     /// An AddressSpace whose entries for programs the kernel has already filled.
     AddressSpace,
@@ -169,8 +169,8 @@ pub struct Core {
     mem: Window,
     /// The top of the derivation tree.
     root: SlotAddr,
-    /// The dying objects, the Threads that run or are Ready, and whether old
-    /// translations must go.
+    /// The dying objects, the Threads that run or are Ready, the owner of the vector
+    /// registers, and whether old translations must go.
     watched: Watched,
     /// What the processor wants its tables and registers to look like.
     machine: Machine,
@@ -184,8 +184,8 @@ impl Core {
     ///
     /// # Panics
     /// If `root` is not a multiple of 64, or not inside `mem`. If a position in
-    /// `machine` is out of range, one of its formats uses bits of the address, or
-    /// a turn has no length.
+    /// `machine` is out of range, one of its formats uses bits of the address, the
+    /// vector registers do not fit in a Thread, or a turn has no length.
     #[must_use]
     pub fn new(mut mem: Window, root: PhysAddr, machine: Machine) -> Self {
         machine.assert_valid();
@@ -275,8 +275,8 @@ impl Core {
     /// Makes a Thread or AddressSpace by hand at `object`, and puts a capability
     /// for it into the empty slot `target`.
     ///
-    /// Clears the 2,048 bytes of a Thread first, and gives it the same registers
-    /// as a Thread made by `retype`.
+    /// A Thread has 2,048 bytes. This call clears them first, and gives it the same
+    /// registers as a Thread made by `retype`.
     ///
     /// Leaves the entries for programs in an AddressSpace as they are, because
     /// the kernel has already filled them and may be running on this table. The
@@ -297,7 +297,10 @@ impl Core {
             "{target:?} already holds a capability"
         );
         let (size, cap) = match kind {
-            BootObject::Thread => (SizeBits::THREAD, Cap::Thread { object }),
+            BootObject::Thread => {
+                let size = ThreadSize::Small;
+                (size.bits(), Cap::Thread { object, size })
+            }
             BootObject::AddressSpace => (SizeBits::TABLE, Cap::AddressSpace { object }),
         };
         assert!(object.is_aligned(size), "no {kind:?} fits at {object:?}");
@@ -378,7 +381,7 @@ impl Core {
 
     /// Does the same as [`Core::find_table`] for a name that `thread` uses.
     fn find_table_for(&self, thread: PhysAddr, name: SlotName) -> Result<SlotAddr, Error> {
-        let own = slot_in(thread, Container::Thread, 1)?;
+        let own = SlotAddr::in_container(thread, 1);
         if name.table() == 0 {
             Ok(own)
         } else {
@@ -423,7 +426,7 @@ impl Core {
     pub fn thread_slot(&self, thread: SlotAddr, index: u64) -> Result<SlotAddr, Error> {
         match self.cap(thread) {
             Cap::Empty => Err(Error::EmptySlot),
-            Cap::Thread { object } => slot_in(object, Container::Thread, index),
+            Cap::Thread { object, size } => slot_in(object, Container::Thread(size), index),
             _ => Err(Error::WrongKind),
         }
     }
@@ -540,7 +543,8 @@ impl Core {
     /// never gets further.
     ///
     /// # Errors
-    /// In this order: `InvalidSize` for a size that [`ObjectType::new`] refuses,
+    /// In this order: `InvalidSize` for a size that [`ObjectType::new`] refuses, or
+    /// for a Thread of 4,096 bytes if the processor has nothing to put there,
     /// `EmptySlot` or `WrongKind` if `source` does not hold an Untyped,
     /// `DeviceMemory`, `SlotInUse`, `NotEnoughRam`.
     pub fn retype(
@@ -550,10 +554,7 @@ impl Core {
         target: Slots,
         budget: &mut Budget,
     ) -> Result<Progress, Error> {
-        // A CapTable without slots would be emptied past its own end.
-        if !kind.has_allowed_size() {
-            return Err(Error::InvalidSize);
-        }
+        self.check_size(kind)?;
         let untyped = self.untyped(source)?;
         let allowed = matches!(kind, ObjectType::Untyped(_) | ObjectType::Page);
         if untyped.device && !allowed {
@@ -572,6 +573,18 @@ impl Core {
                 Ok(Progress::Done)
             }
             None => Ok(Progress::Unfinished),
+        }
+    }
+
+    /// Fails with `InvalidSize` if no object of this type and size can be made.
+    pub(crate) const fn check_size(&self, kind: ObjectType) -> Result<(), Error> {
+        let needs_large = matches!(kind, ObjectType::Thread(ThreadSize::Large));
+        let has_large = self.machine.vectors.large != 0;
+        // A CapTable without slots would be emptied past its own end.
+        if kind.has_allowed_size() && (has_large || !needs_large) {
+            Ok(())
+        } else {
+            Err(Error::InvalidSize)
         }
     }
 
@@ -846,7 +859,8 @@ impl Core {
 
     /// Prepares a Stopped Thread to run from the address `entry`, with `stack` as
     /// its stack pointer and `argument` as its first argument. All its other
-    /// registers become those of a new Thread.
+    /// registers become those of a new Thread, also those for floating point and
+    /// vectors.
     ///
     /// # Errors
     /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread, then
@@ -864,6 +878,11 @@ impl Core {
         }
         let format = &self.machine.registers;
         thread::store_first_registers(&mut self.mem, thread, format, entry, stack, argument);
+        // What the processor still holds for this Thread must not be saved over the
+        // first values.
+        self.watched.forget_owner(thread);
+        thread::clear_vectors(&mut self.mem, thread);
+        thread::store_first_vectors(&mut self.mem, thread, &self.machine.vectors);
         Ok(())
     }
 
@@ -973,6 +992,55 @@ impl Core {
         flush
     }
 
+    /// Returns the size of the Thread whose vector registers the processor holds, if
+    /// that is not the current one. The kernel must then save them and call
+    /// [`Core::save_vectors`]. Returns `None` if no Thread is current: the owner stays,
+    /// and can be the next one to run.
+    #[must_use]
+    pub fn vectors_to_save(&self) -> Option<ThreadSize> {
+        let owner = self.watched.owner?;
+        if self.current()? == owner {
+            return None;
+        }
+        Some(thread::load_size(&self.mem, owner))
+    }
+
+    /// Stores the saved vector registers in their owner, and forgets it. Does nothing
+    /// without one. Later bytes of the buffer than such a Thread has are ignored.
+    pub fn save_vectors(&mut self, buffer: &[u8; VECTOR_BYTES]) {
+        if let Some(owner) = self.watched.owner.take() {
+            thread::store_vectors(&mut self.mem, owner, &self.machine.vectors, buffer);
+        }
+    }
+
+    /// Copies the vector registers of the current Thread to the start of the buffer,
+    /// and makes it their owner. The kernel must load them into the processor before
+    /// a program runs. Returns the size of the Thread, or `None` if it is the owner
+    /// already or if there is no current Thread.
+    ///
+    /// # Panics
+    /// If another Thread is the owner. Its values would be lost without
+    /// [`Core::save_vectors`].
+    pub fn load_vectors(&mut self, buffer: &mut [u8; VECTOR_BYTES]) -> Option<ThreadSize> {
+        let thread = self.current()?;
+        if self.watched.owner == Some(thread) {
+            return None;
+        }
+        assert!(
+            self.watched.owner.is_none(),
+            "the vector registers of {:?} are not saved",
+            self.watched.owner
+        );
+        thread::load_vectors(&self.mem, thread, &self.machine.vectors, buffer);
+        self.watched.owner = Some(thread);
+        Some(thread::load_size(&self.mem, thread))
+    }
+
+    /// Returns the Thread whose vector registers the processor holds.
+    pub(crate) const fn vector_owner(&self) -> Option<PhysAddr> {
+        self.watched.owner
+    }
+
     /// Returns the priority of the current Thread.
     pub(crate) fn current_priority(&self) -> Option<Priority> {
         Some(thread::load_priority(&self.mem, self.current()?))
@@ -983,7 +1051,7 @@ impl Core {
     fn thread(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
         match self.cap(slot) {
             Cap::Empty => Err(Error::EmptySlot),
-            Cap::Thread { object } => Ok(object),
+            Cap::Thread { object, .. } => Ok(object),
             _ => Err(Error::WrongKind),
         }
     }
@@ -1012,14 +1080,18 @@ impl Core {
         }
     }
 
-    /// Writes what a new object needs besides zeros: the registers of a Thread,
-    /// so that the kernel can always return to it, and the entries for the kernel
-    /// of an AddressSpace (rule 20).
+    /// Writes what a new object needs besides zeros: the size and the registers of a
+    /// Thread, so that the kernel can always return to it, and the entries for the
+    /// kernel of an AddressSpace (rule 20).
+    ///
+    /// This does not clear anything, so a call that makes 256 objects stays short.
     fn write_first_values(&mut self, cap: Cap) {
         match cap {
-            Cap::Thread { object } => {
+            Cap::Thread { object, size } => {
                 let initial = &self.machine.registers.initial;
+                thread::store_size(&mut self.mem, object, size);
                 thread::store_registers(&mut self.mem, object, initial);
+                thread::store_first_vectors(&mut self.mem, object, &self.machine.vectors);
             }
             Cap::AddressSpace { object } => {
                 paging::fill_kernel_half(&mut self.mem, object, &self.machine.tables);
@@ -1203,7 +1275,8 @@ impl Core {
 /// # Errors
 /// `InvalidSlot` if it is not 1, 2 or 3.
 pub(crate) const fn check_attach_index(index: u64) -> Result<(), Error> {
-    if index >= 1 && index <= Container::Thread.last_slot() {
+    // Threads of both sizes have the same slots.
+    if index >= 1 && index <= Container::Thread(ThreadSize::Small).last_slot() {
         Ok(())
     } else {
         Err(Error::InvalidSlot)
@@ -1326,7 +1399,7 @@ mod tests {
     #[test]
     fn objects_too_large_for_the_untyped_empty_nothing() {
         with_core(|core, table| {
-            retype(core, table, ObjectType::Thread, 1, 3).unwrap();
+            retype(core, table, ObjectType::Thread(ThreadSize::Small), 1, 3).unwrap();
             core.delete(core.slot(table, 3).unwrap());
             let mut budget = steps(9);
             let source = core.slot(table, 2).unwrap();
@@ -1458,7 +1531,7 @@ mod tests {
     #[test]
     fn revoke_ends_its_run_when_it_finishes_a_container() {
         with_core(|core, table| {
-            retype(core, table, ObjectType::Thread, 2, 3).unwrap();
+            retype(core, table, ObjectType::Thread(ThreadSize::Small), 2, 3).unwrap();
             let source = core.slot(table, 2).unwrap();
             let mut budget = steps(100);
             // Each Thread takes one step to die and three to empty.
@@ -1538,7 +1611,276 @@ mod tests {
             assert_eq!(registers, MACHINE.registers.initial);
             // The window starts with 0xee everywhere.
             assert!(core.mem().is_zero(thread, 288));
-            assert!(core.mem().is_zero(thread.plus(480), 2048 - 480));
+            // From here to the vector registers. Its size is there too: 0 means 2,048
+            // bytes.
+            assert!(core.mem().is_zero(thread.plus(480), 576 - 480));
+            assert_eq!(first_vectors(&core, thread, 2048), Ok(()));
+        });
+    }
+
+    /// Fails with the offset of the first word in the vector registers of a Thread
+    /// that is not the one of a new Thread. `end` is the size of the Thread.
+    fn first_vectors(core: &Core, thread: PhysAddr, end: u64) -> Result<(), u64> {
+        for offset in (576..end).step_by(8) {
+            let position = usize::try_from((offset - 576) / 8).unwrap();
+            let mut initial = MACHINE.vectors.initial.into_iter();
+            let expected = initial.find(|(place, _)| *place == position);
+            let expected = expected.map_or(0, |(_, value)| value);
+            if core.mem().read_word(thread.plus(offset)) != expected {
+                return Err(offset);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_thread_has_its_size_and_its_first_vector_registers() {
+        with_core(|core, table| {
+            for (size, bytes, stored, target) in [
+                (ThreadSize::Small, 2048, 0, 3),
+                (ThreadSize::Large, 4096, 1, 5),
+            ] {
+                retype(core, table, ObjectType::Thread(size), 2, target).unwrap();
+                for index in [target, target + 1] {
+                    let slot = core.slot(table, index).unwrap();
+                    let (thread, bits) = core.cap(slot).object().unwrap();
+                    assert_eq!(bits.bytes(), bytes);
+                    assert_eq!(core.mem().read_word(thread.plus(552)), stored);
+                    assert!(core.mem().is_zero(thread.plus(480), 552 - 480));
+                    assert!(core.mem().is_zero(thread.plus(560), 576 - 560));
+                    assert_eq!(first_vectors(core, thread, bytes), Ok(()));
+                }
+            }
+            assert_eq!(check_all(core), Ok(()));
+        });
+    }
+
+    #[test]
+    fn large_threads_need_a_processor_that_can_fill_them() {
+        let mut machine = MACHINE;
+        machine.vectors.large = 0;
+        with_window(START, 8, |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START), machine);
+            let table = core.boot_table(PhysAddr::new(START + 0x1000), bits(12));
+            let source = core.slot(table, 2).unwrap();
+            // Not even an Untyped is needed to find this out.
+            let target = core.slots(table, 3, Count::new(1).unwrap()).unwrap();
+            let large = ObjectType::Thread(ThreadSize::Large);
+            let run = core.retype(source, large, target, &mut steps(1));
+            assert_eq!(run, Err(Error::InvalidSize));
+            let small = ObjectType::Thread(ThreadSize::Small);
+            let run = core.retype(source, small, target, &mut steps(1));
+            assert_eq!(run, Err(Error::EmptySlot));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "clears 1 MiB, and Miri is slow")]
+    fn a_step_clears_no_more_of_large_threads_than_of_other_objects() {
+        // The root and the table take the first 64 KiB, and the Untyped has 1 MiB.
+        with_window(START, 512, |mem| {
+            let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
+            let table = core.boot_table(PhysAddr::new(START + 0x8000), bits(15));
+            let source = core.slot(table, 2).unwrap();
+            let start = PhysAddr::new(START + (1 << 20));
+            core.boot_untyped(source, start, bits(20), false);
+            let target = core.slots(table, 3, Count::MAX).unwrap();
+            let large = ObjectType::Thread(ThreadSize::Large);
+            for run in 1..=8 {
+                let mut budget = steps(32);
+                let progress = core.retype(source, large, target, &mut budget);
+                assert_eq!((progress, budget.left()), (Ok(Progress::Unfinished), 0));
+                assert_eq!(used(&core, source), (1 << 20) - run * 32 * 4096);
+            }
+            let mut budget = steps(32);
+            let progress = core.retype(source, large, target, &mut budget);
+            assert_eq!((progress, budget.left()), (Ok(Progress::Done), 32));
+            let last = core.cap(target.get(255)).object().unwrap().0;
+            assert_eq!(last, start.plus(255 * 4096));
+            assert_eq!(first_vectors(&core, last, 4096), Ok(()));
+        });
+    }
+
+    /// The bytes that a Thread of this size saves.
+    const fn saved(size: ThreadSize) -> usize {
+        MACHINE.vectors.bytes(size)
+    }
+
+    /// Exchanges the vector registers as the kernel does, before the current Thread
+    /// runs. `processor` stands for the registers themselves. Returns the size that
+    /// was saved and the one that was loaded.
+    fn exchange(core: &mut Core, processor: &mut [u8; VECTOR_BYTES]) -> [Option<ThreadSize>; 2] {
+        let save = core.vectors_to_save();
+        if save.is_some() {
+            core.save_vectors(processor);
+        }
+        let mut buffer = [0; VECTOR_BYTES];
+        let load = core.load_vectors(&mut buffer);
+        if load.is_some() {
+            *processor = buffer;
+        }
+        [save, load]
+    }
+
+    /// Starts the Threads in the slots 10 (small) and 11 (large). The first program
+    /// stays the current Thread.
+    fn with_two_sizes(test: impl FnOnce(Program, [PhysAddr; 2])) {
+        with_program(|mut program| {
+            let small = program.make_thread(10, 50);
+            let large = program.make_large_thread(11, 50);
+            test(program, [small, large]);
+        });
+    }
+
+    /// Starts the Thread in this slot, which has a higher priority than all others
+    /// that are not stopped, and makes it the current one.
+    fn run(program: &mut Program, index: u64) {
+        program.core.start(program.slot(index)).unwrap();
+        assert_eq!(program.core.schedule(), Some(program.object(index)));
+    }
+
+    #[test]
+    fn vector_registers_follow_their_thread() {
+        with_two_sizes(|mut program, _| {
+            use ThreadSize::{Large, Small};
+            let mut processor = [0xee; VECTOR_BYTES];
+            let nothing = [None, None];
+            let core = &mut program.core;
+            assert_eq!(exchange(core, &mut processor), [None, Some(Small)]);
+            // Nothing is left of what the processor had, also where a small Thread
+            // has no values.
+            assert_eq!(processor[5 * 8..6 * 8], 0x1f80_u64.to_le_bytes());
+            assert!(processor[saved(Small)..].iter().all(|byte| *byte == 0));
+            processor.fill(1);
+            assert_eq!(exchange(core, &mut processor), nothing);
+            assert_eq!(processor, [1; VECTOR_BYTES], "nothing was loaded again");
+
+            run(&mut program, 11);
+            let core = &mut program.core;
+            assert_eq!(exchange(core, &mut processor), [Some(Small), Some(Large)]);
+            assert_eq!(processor[5 * 8..6 * 8], 0x1f80_u64.to_le_bytes());
+            assert!(processor.iter().all(|byte| *byte != 1));
+            processor.fill(2);
+            core.stop(core.slot(program.table, 11).unwrap()).unwrap();
+            program.check_rules();
+
+            run(&mut program, 10);
+            let core = &mut program.core;
+            assert_eq!(exchange(core, &mut processor), [Some(Large), Some(Small)]);
+            assert!(processor.iter().all(|byte| *byte != 2));
+            processor.fill(3);
+            core.stop(core.slot(program.table, 10).unwrap()).unwrap();
+
+            // Each one finds its own, and no more than belongs to its size.
+            for (index, size, mark) in [(2, Small, 1), (11, Large, 2), (10, Small, 3)] {
+                if index == 2 {
+                    assert_eq!(program.core.schedule(), Some(program.object(2)));
+                } else {
+                    run(&mut program, index);
+                }
+                let loaded = exchange(&mut program.core, &mut processor)[1];
+                assert_eq!(loaded, Some(size));
+                let (own, rest) = processor.split_at(saved(size));
+                assert!(own.iter().all(|byte| *byte == mark), "slot {index}");
+                assert!(rest.iter().all(|byte| *byte == 0), "slot {index}");
+                if index != 2 {
+                    program.core.stop(program.slot(index)).unwrap();
+                }
+            }
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn saving_writes_only_what_belongs_to_the_size() {
+        with_two_sizes(|mut program, threads| {
+            for (index, thread, size) in [
+                (10, threads[0], ThreadSize::Small),
+                (11, threads[1], ThreadSize::Large),
+            ] {
+                run(&mut program, index);
+                exchange(&mut program.core, &mut [0; VECTOR_BYTES]);
+                program.core.save_vectors(&[7; VECTOR_BYTES]);
+                let saved = u64::try_from(saved(size)).unwrap();
+                let end = thread.plus(576 + saved);
+                let last = program.core.mem().read_word(PhysAddr::new(end.raw() - 8));
+                assert_eq!(last, 0x0707_0707_0707_0707);
+                let rest = size.bits().bytes() - 576 - saved;
+                assert!(program.core.mem().is_zero(end, rest));
+                program.core.stop(program.slot(index)).unwrap();
+            }
+            // Nobody is the owner now, so this does nothing.
+            program.core.save_vectors(&[8; VECTOR_BYTES]);
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn the_owner_stays_while_no_thread_can_run() {
+        with_program(|mut program| {
+            let mut processor = [0; VECTOR_BYTES];
+            exchange(&mut program.core, &mut processor);
+            processor.fill(9);
+            let first = program.slot(2);
+            program.core.stop(first).unwrap();
+            assert_eq!(program.core.schedule(), None);
+            assert_eq!(exchange(&mut program.core, &mut processor), [None, None]);
+            program.core.start(first).unwrap();
+            assert!(program.core.schedule().is_some());
+            assert_eq!(exchange(&mut program.core, &mut processor), [None, None]);
+            assert_eq!(processor, [9; VECTOR_BYTES]);
+        });
+    }
+
+    #[test]
+    fn the_values_of_a_dying_thread_are_lost() {
+        with_two_sizes(|mut program, [small, _]| {
+            let mut processor = [0; VECTOR_BYTES];
+            run(&mut program, 10);
+            exchange(&mut program.core, &mut processor);
+            program.core.delete(program.slot(10));
+            // It is dying, and nothing is written into it any more.
+            assert_eq!(program.core.vectors_to_save(), None);
+            program.core.save_vectors(&[7; VECTOR_BYTES]);
+            assert_eq!(first_vectors(&program.core, small, 2048), Ok(()));
+            assert!(program.core.schedule().is_some());
+            let exchanged = exchange(&mut program.core, &mut processor);
+            assert_eq!(exchanged, [None, Some(ThreadSize::Small)]);
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn set_registers_also_resets_the_vector_registers() {
+        with_two_sizes(|mut program, threads| {
+            let entry = ProgramAddr::new(0x1000).unwrap();
+            for (index, thread, end) in [(10, threads[0], 2048), (11, threads[1], 4096)] {
+                // The values are in the processor, and then in the Thread.
+                for is_saved in [false, true] {
+                    run(&mut program, index);
+                    exchange(&mut program.core, &mut [0; VECTOR_BYTES]);
+                    if is_saved {
+                        program.core.save_vectors(&[7; VECTOR_BYTES]);
+                    }
+                    let slot = program.slot(index);
+                    program.core.stop(slot).unwrap();
+                    program.core.set_registers(slot, entry, 0, 0).unwrap();
+                    program.core.save_vectors(&[7; VECTOR_BYTES]);
+                    assert_eq!(first_vectors(&program.core, thread, end), Ok(()));
+                }
+                // The size is not one of the registers.
+                program.check_rules();
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "are not saved")]
+    fn the_values_of_the_owner_cannot_be_forgotten_by_mistake() {
+        with_two_sizes(|mut program, _| {
+            program.core.load_vectors(&mut [0; VECTOR_BYTES]);
+            run(&mut program, 10);
+            program.core.load_vectors(&mut [0; VECTOR_BYTES]);
         });
     }
 
@@ -1603,7 +1945,7 @@ mod tests {
     fn only_a_thread_with_all_it_needs_can_be_started_at_boot() {
         with_thread(|core, table| {
             let slot = |core: &Core, index| core.slot(table, index).unwrap();
-            retype(core, table, ObjectType::Thread, 1, 5).unwrap();
+            retype(core, table, ObjectType::Thread(ThreadSize::Small), 1, 5).unwrap();
             let low = Priority::new(3).unwrap();
             for (index, error) in [
                 (6, Error::EmptySlot),
@@ -1657,7 +1999,10 @@ mod tests {
     fn the_death_of_another_object_keeps_the_current_thread() {
         with_thread(|core, table| {
             // A table and a second Thread, one after the other in the same RAM.
-            for kind in [ObjectType::CapTable(bits(11)), ObjectType::Thread] {
+            for kind in [
+                ObjectType::CapTable(bits(11)),
+                ObjectType::Thread(ThreadSize::Small),
+            ] {
                 retype(core, table, kind, 1, 10).unwrap();
                 core.delete(core.slot(table, 10).unwrap());
                 assert!(core.current().is_some());
@@ -1817,7 +2162,14 @@ mod tests {
             let table = core.boot_table(PhysAddr::new(0x4000), bits(12));
             let source = core.slot(table, 2).unwrap();
             core.boot_untyped(source, PhysAddr::new(0), bits(12), false);
-            retype(&mut core, table, ObjectType::Thread, 1, 3).unwrap();
+            retype(
+                &mut core,
+                table,
+                ObjectType::Thread(ThreadSize::Small),
+                1,
+                3,
+            )
+            .unwrap();
             core.delete(core.slot(table, 3).unwrap());
             let header = SlotAddr::new(PhysAddr::new(0));
             assert_eq!(core.first_child(source), Some(header));

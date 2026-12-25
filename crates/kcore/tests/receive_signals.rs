@@ -639,7 +639,7 @@ const WAYS: [Way; 2] = [Way::Delete, Way::Revoke];
 /// Returns the address of the object that a capability names, unless it is an Untyped.
 fn object_of(cap: Cap) -> Option<u64> {
     match cap {
-        Cap::Thread { object }
+        Cap::Thread { object, .. }
         | Cap::Reply { object }
         | Cap::Endpoint { object, .. }
         | Cap::Notification { object, .. } => Some(object.raw()),

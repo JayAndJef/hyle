@@ -11,7 +11,8 @@ A program puts numbers into registers and executes the `syscall` instruction.
 | `rax` | Number of the call | 0 for success, otherwise the number of the error |
 | `rdi`, `rsi`, `rdx`, `r10`, `r8` | Arguments 1 to 5 | Unchanged, except by calls that return a [message](#messages) or signals |
 | `rcx`, `r11` | Anything | Changed by the processor |
-| `ds`, `es`, `fs`, `gs` | Anything | 0. The kernel clears them whenever it returns to a program, also after an interrupt |
+| `ds`, `es`, `fs`, `gs` | Anything | 0. The kernel clears them whenever it returns to a program, also after an interrupt. The [bases](threads.md#the-bases-of-fs-and-gs) of `fs` and `gs` stay as they were |
+| x87, MMX, SSE, AVX and AVX-512 registers | Anything | Unchanged, apart from [the record of the last x87 instruction](threads.md#floating-point-and-vector-registers) |
 | All others | Anything | Unchanged, with the same exception |
 
 Arguments a call does not use are ignored.
@@ -123,9 +124,11 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it, with priority 63, the highest. When it starts:
 
 - `rdi` holds the address of the **boot information**, two Pages in a row that the program can only read.
-- `rsp` points to the end of a stack of 64 KiB. The Page below the stack is not mapped, so using too much stack is a fault.
-- All other registers are 0. All flags are clear, except the one that lets interrupts in, which a program cannot change.
-- **Floating point is not available.** Using x87, MMX, SSE or AVX registers is a fault, because the kernel does not save them yet. Compilers use SSE for ordinary code on x86-64, so the program must be built without it, for example for the Rust target `x86_64-unknown-none`.
+- `rsp` points to the end of a stack of 64 KiB, and is a multiple of 16. A compiled function expects 8 less than that, as after a `call`, so a program starts with a few instructions of its own. The Page below the stack is not mapped, so using too much stack is a fault.
+- All other registers are 0, also the vector registers and the bases of `fs` and `gs`. All flags are clear, except the one that lets interrupts in, which a program cannot change.
+- The x87 registers, which are also the MMX registers, are empty and hold 0. So are the x87 status word and the record of the last x87 instruction.
+- The settings for floating point are those of a C program on Linux: the x87 control word is `0x037f` and `mxcsr` is `0x1f80`. So 1.0 divided by 0.0 gives infinity, and no fault. Dividing whole numbers by zero is still fault 0.
+- Its Thread has 2,048 bytes, so it [cannot use AVX-512](threads.md#floating-point-and-vector-registers).
 
 What happens on a fault is in [Threads](threads.md#faults).
 

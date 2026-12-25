@@ -14,6 +14,8 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **PageTable** | An object that holds part of the map from a program's addresses to Pages | Paging structure |
 | **AddressSpace** | The object at the top of that map. A Thread runs in one | VSpace |
 | **Map, unmap** | To make a Page or PageTable part of an address space, or to undo that | |
+| **Vector registers** | Wide registers that hold several numbers at once: 16 bytes with SSE, 32 with AVX, 64 with AVX-512 | |
+| **Base of `fs` or `gs`** | An address that the processor adds to every access through `fs` or `gs`. Programs keep the data of one Thread there | |
 | **Priority** | A number from 0 to 63 that says which Thread runs first. Higher runs first | |
 | **Thread** | An object that runs code: saved registers, a priority and a state | TCB |
 | **Endpoint** | An object where a sending thread and a receiving thread meet | |

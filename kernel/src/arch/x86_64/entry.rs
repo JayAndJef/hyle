@@ -58,6 +58,12 @@ pub const FAULT_COUNT: usize = 32;
 /// How many words [`Registers`] has.
 const WORDS: usize = size_of::<Registers>() / 8;
 
+/// The positions of the bases of `fs` and `gs` among the words of a Thread. No `push`
+/// can save them, so they are not in [`Registers`].
+const BASES: core::ops::Range<usize> = WORDS..WORDS + 2;
+
+const _: () = assert!(BASES.end == REGISTERS);
+
 /// Returns the position of a register among the words of a Thread.
 macro_rules! position {
     ($register:ident) => {
@@ -66,7 +72,7 @@ macro_rules! position {
 }
 
 /// What `kcore` must know about the registers. The words of a Thread are those of
-/// [`Registers`], in the same order, and then unused ones.
+/// [`Registers`], in the same order, and then the [`BASES`].
 pub fn register_format() -> RegisterFormat {
     let mut initial = [0; REGISTERS];
     initial[position!(cs)] = u64::from(USER_CODE);
@@ -98,22 +104,27 @@ pub fn register_format() -> RegisterFormat {
 }
 
 impl Registers {
-    /// Returns the registers as a Thread stores them.
-    pub fn to_words(self) -> [u64; REGISTERS] {
+    /// Returns the registers as a Thread stores them, together with the bases of `fs`
+    /// and `gs`.
+    pub fn to_words(self, bases: [u64; 2]) -> [u64; REGISTERS] {
         let mut words = [0; REGISTERS];
         // SAFETY: `Registers` consists of `WORDS` numbers of 64 bits and nothing
         // else, so it can be read as an array.
         let own = unsafe { core::mem::transmute::<Self, [u64; WORDS]>(self) };
         words[..WORDS].copy_from_slice(&own);
+        words[BASES].copy_from_slice(&bases);
         words
     }
 
     /// Undoes [`Registers::to_words`].
-    pub fn from_words(words: &[u64; REGISTERS]) -> Self {
+    pub fn from_words(words: &[u64; REGISTERS]) -> (Self, [u64; 2]) {
         let mut own = [0; WORDS];
         own.copy_from_slice(&words[..WORDS]);
         // SAFETY: as in `to_words`, and every number is valid for every field.
-        unsafe { core::mem::transmute::<[u64; WORDS], Self>(own) }
+        let registers = unsafe { core::mem::transmute::<[u64; WORDS], Self>(own) };
+        let mut bases = [0; 2];
+        bases.copy_from_slice(&words[BASES]);
+        (registers, bases)
     }
 
     /// Reports whether a program was running, and not the kernel.
@@ -325,13 +336,14 @@ pub fn describe(registers: &Registers) -> Fault {
         2 => "non-maskable interrupt",
         3 => "breakpoint",
         6 => "invalid instruction",
-        7 => "use of floating point",
         8 => "double fault",
         12 => "stack fault",
         13 => "general protection fault",
         14 => "page fault",
+        16 => "x87 floating-point fault",
         17 => "alignment fault",
         18 => "hardware error",
+        19 => "SSE floating-point fault",
         _ => "fault",
     };
     Fault {
