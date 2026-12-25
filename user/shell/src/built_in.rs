@@ -7,6 +7,7 @@ use protocol::Failure;
 use runtime::root::RootCalls;
 use runtime::streams::Writer;
 
+use crate::language::is_echo_option;
 use crate::running::{After, Shell, Signals};
 use crate::{HOME, reason};
 
@@ -110,13 +111,9 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         let mut rest = arguments;
         let mut ends_line = true;
         while let Some((option, others)) = rest.split_first()
-            && let Some(letters) = option.strip_prefix('-')
-            && !letters.is_empty()
-            && letters
-                .chars()
-                .all(|letter| matches!(letter, 'n' | 'e' | 'E'))
+            && is_echo_option(option)
         {
-            if letters.contains(['e', 'E']) {
+            if option.contains(['e', 'E']) {
                 return self.wrong_arguments("echo", "of the options, only -n is supported");
             }
             ends_line = false;

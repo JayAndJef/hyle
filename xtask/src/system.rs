@@ -219,17 +219,26 @@ type Step = (
 /// Correcting, repeating and completing a line.
 fn typing(person: &mut Person) -> Result {
     let line = |text: &str| format!("{PROMPT} {text}");
-    let steps: [Step; 9] = [
+    let steps: [Step; 14] = [
         ("echo onw", &[&["backspace"]], "echo on"),
         ("e", &[&["home"], &["delete"]], "cho one"),
         ("e", &[&["end"]], "echo one"),
         ("two", &[&["ctrl", "a"]], "echo onetwo"),
-        ("", &[&["ctrl", "e"], &["ctrl", "w"]], "echo"),
+        ("x", &[], "xecho onetwo"),
+        (
+            "",
+            &[&["backspace"], &["ctrl", "e"], &["ctrl", "w"]],
+            "echo",
+        ),
         ("three", &[&["left"], &["left"]], "echo three"),
         ("", &[&["ctrl", "u"]], "ee"),
+        ("", &[&["right"]], "ee"),
+        ("x", &[], "exe"),
+        ("", &[&["ctrl", "d"]], "ex"),
         ("", &[&["ctrl", "c"]], ""),
         // The only command that starts like this.
         ("mkd", &[&["tab"]], "mkdir"),
+        ("/bin/spi", &[&["tab"]], "mkdir /bin/spin"),
     ];
     for (text, keys, expected) in steps {
         person.control.type_text(text)?;
@@ -247,6 +256,20 @@ fn typing(person: &mut Person) -> Result {
     let again = line("echo again");
     person.wait_for("the line before", COMMAND, |rows| {
         rows.last() == Some(&again)
+    })?;
+    person.control.press(&["down"])?;
+    person.wait_for("an empty line again", COMMAND, is_waiting)?;
+    // The first Tab finds nothing to add, and the second one lists what fits.
+    person.control.type_text("cat /bin/c")?;
+    person.control.press(&["tab"])?;
+    person.control.press(&["tab"])?;
+    let same = line("cat /bin/c");
+    person.wait_for("the list of names", COMMAND, |rows| {
+        let is_list = |row: &String| {
+            let names: Vec<_> = row.split_whitespace().collect();
+            names == ["cat", "clear", "cp", "crash"]
+        };
+        rows.iter().any(is_list) && rows.last() == Some(&same)
     })?;
     person.control.press(&["ctrl", "c"])
 }
@@ -285,29 +308,48 @@ fn stopping(person: &mut Person) -> Result {
 /// The shell says why a program has crashed, and everything goes on.
 fn a_crash(person: &mut Person) -> Result {
     let printed = person.run("crash")?;
-    check(!printed.is_empty(), "nothing about the crash", &printed)?;
+    // It is longer than a row.
+    let text = printed.concat();
+    let is_right = text.starts_with("crash: crashed: a forbidden access to memory")
+        && text.matches("0x").count() == 2;
+    check(is_right, "the reason of the crash is missing", &printed)?;
     person.expect("echo $?", &["139"])
 }
 
 /// A terminal that crashes takes only its own shell along, and both come back.
 fn crash_of_a_terminal(person: &mut Person) -> Result {
+    // Only a shell that goes on knows the first half of a line.
+    for number in ["3", "4", "1"] {
+        person.switch(number)?;
+        person.wait_for("another terminal", COMMAND, is_waiting)?;
+        person.type_line(&format!("echo {number} goes"))?;
+    }
     person.switch("2")?;
     person.wait_for("terminal 2", COMMAND, is_waiting)?;
     person.type_line("probe crash-terminal")?;
     person.control.press(&["ret"])?;
     person.wait_for("a new terminal 2", COMMAND, |rows| rows == [PROMPT])?;
     person.expect("echo new", &["new"])?;
-    person.switch("3")?;
-    let old = "this is 3".to_owned();
-    person.wait_for("the old terminal 3", COMMAND, |rows| rows.contains(&old))?;
-    person.switch("1")?;
-    person.wait_for("the old terminal 1", COMMAND, |rows| {
-        rows.contains(&"139".to_owned())
-    })?;
+    for number in ["3", "4", "1"] {
+        person.switch(number)?;
+        let half = format!("{PROMPT} echo {number} goes");
+        person.wait_for("the first half", COMMAND, |rows| rows.last() == Some(&half))?;
+        person.control.type_text(" on")?;
+        person.control.press(&["ret"])?;
+        let whole = format!("{number} goes on");
+        person.wait_for(&whole, COMMAND, |rows| {
+            rows.contains(&whole) && is_waiting(rows)
+        })?;
+    }
     let serial = person.machine.serial()?;
     let is_logged = serial.contains("init: terminal/2 has ")
-        && serial.contains("init: shell/2 was stopped, because it needs terminal/2");
-    check(is_logged, "the log does not say it", &[])
+        && serial.contains("init: shell/2 was stopped, because it needs terminal/2")
+        && serial.matches("was stopped, because").count() == 1;
+    check(
+        is_logged,
+        "the log does not say it, or says more",
+        &[serial],
+    )
 }
 
 /// Tools get only what the shell allows, and pass on only what they have.
@@ -331,9 +373,12 @@ fn tools(person: &mut Person) -> Result {
         &printed,
     )?;
     let printed = person.run("date")?;
-    check(printed.len() == 1, "no date", &printed)?;
+    let is_date = matches!(&printed[..], [row] if row.contains(" UTC 20"));
+    check(is_date, "no date", &printed)?;
+    person.type_line("sleep 2")?;
     let start = Instant::now();
-    person.expect("sleep 2", &[])?;
+    person.control.press(&["ret"])?;
+    person.wait_for("the end of `sleep 2`", COMMAND, is_waiting)?;
     let slept = start.elapsed();
     check(
         slept >= Duration::from_secs(2),
@@ -345,6 +390,16 @@ fn tools(person: &mut Person) -> Result {
     // The first time, servers may keep memory that they need from then on.
     person.run(&line)?;
     let before = person.run("free")?;
+    let numbers = before
+        .last()
+        .map_or("", |row| row.trim_start_matches("RAM:"));
+    let numbers: Vec<u64> = numbers
+        .split_whitespace()
+        .filter_map(|number| number.parse().ok())
+        .collect();
+    let is_right =
+        matches!(numbers[..], [all, used, free] if used > 0 && free > 0 && used + free == all);
+    check(is_right, "`free` does not say how much is free", &before)?;
     for _ in 0..20 {
         person.run(&line)?;
     }

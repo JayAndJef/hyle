@@ -337,8 +337,9 @@ fn built_in_commands() {
         // The folder before is still the same.
         ("cd - > to; cat ~/to", "/home/work\n", 0),
         ("cd a b", "cd: too many arguments\n", 2),
-        ("cd -P", "cd: there are no options\n", 2),
-        ("pwd -P", "pwd: there are no options\n", 2),
+        ("cd -P", "shell: cd has no options here\n", 2),
+        ("pwd -P", "shell: pwd has no options here\n", 2),
+        ("exit -x", "shell: exit has no options here\n", 2),
         (
             "echo -n a -n; echo -nn; echo -; echo -nx",
             "a -n-\n-nx\n",
@@ -346,7 +347,7 @@ fn built_in_commands() {
         ),
         (
             "echo -ne a",
-            "echo: of the options, only -n is supported\n",
+            "shell: of the options of echo, only -n is supported\n",
             2,
         ),
         ("echo", "\n", 0),
@@ -564,6 +565,39 @@ fn the_shell_ends() {
     });
 }
 
+/// Nothing of a line runs if an option in it is one that only bash has.
+#[test]
+fn a_wrong_option_leaves_all_files_alone() {
+    with_shell(|world, shell| {
+        run(world, shell, "echo old > new");
+        for command in [
+            "echo -e a",
+            "echo -n -nE a",
+            "cd -P work",
+            "pwd a -L",
+            "exit -x",
+        ] {
+            let (printed, result) = run(world, shell, &format!("echo b; {command} > new"));
+            assert!(printed.starts_with("shell: "), "{command}: {printed}");
+            assert_eq!(result, 2, "{command}");
+            assert_eq!(
+                world.file("home/new").as_deref(),
+                Some("old\n"),
+                "{command}"
+            );
+        }
+        // These are no options.
+        let (printed, _) = run(
+            world,
+            shell,
+            "echo a -e; echo -x -e; echo $? -e; cd -; exit -a5",
+        );
+        assert_eq!(printed, "shell: exit has no options here\n");
+        let (printed, _) = run(world, shell, "echo a -e; echo -x -e; echo $? -e");
+        assert_eq!(printed, "a -e\n-x -e\n0 -e\n");
+    });
+}
+
 /// Runs the same lines in the shell and in bash, for the commands that both have.
 #[test]
 fn built_in_commands_do_the_same_in_bash() {
@@ -575,7 +609,7 @@ fn built_in_commands_do_the_same_in_bash() {
         "cd none; echo $?; cd a.txt; echo $?; pwd",
         "cd work; cd none; cd -; cd ''; echo $?; pwd",
         "cd work a; echo $?; pwd",
-        "cd -x; echo $?; pwd -x; echo $?; pwd a b",
+        "pwd a b",
         "cd work/../work; pwd; cd ./; cd -; cd none/..; echo $?",
         "cd work; cd ../../home//work/; pwd; cd -",
         "exit; echo no",

@@ -26,6 +26,7 @@ extern crate alloc;
 mod crashes;
 pub mod plan;
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -44,6 +45,7 @@ use runtime::files::Files;
 use runtime::links::Links;
 use runtime::log::Log;
 use runtime::root::{Root, RootCalls, Settings, StartError};
+use runtime::start::{PANICKED, WRONG_PAGE};
 use runtime::terminal::Terminal;
 
 use crashes::Crashes;
@@ -63,9 +65,12 @@ const FILES_OWN_PAGES: u64 = 2_500;
 /// How many Pages of memory a program gets at least, whatever its share is.
 const LEAST_PAGES: u64 = 200;
 
-/// The codes of a program that has panicked, and of one with a wrong start page. A shell ends
-/// with others when somebody tells it to.
-const FAILED: [u64; 2] = [101, 102];
+/// The codes of a program that has panicked, and of one with a wrong start page. A shell cannot
+/// end with them when somebody tells it to.
+const FAILED: [u64; 2] = [PANICKED, WRONG_PAGE];
+
+/// How many messages wait for a log server at most.
+const MAX_MESSAGES: usize = 200;
 
 /// What only the real system can do.
 pub trait System {
@@ -139,7 +144,7 @@ pub struct Init<'a, S, C = SystemCalls> {
     /// How many Pages all programs with [`Share::Sixths`] get together.
     shared_pages: u64,
     /// What has happened, until there is a log server to write it down.
-    messages: Vec<String>,
+    messages: VecDeque<String>,
 }
 
 impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
@@ -172,7 +177,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             links: Links::new(root),
             states: Default::default(),
             shared_pages: free.saturating_sub(taken.saturating_add(OWN_PAGES)),
-            messages: Vec::new(),
+            messages: VecDeque::new(),
         };
         if screen.is_none() {
             init.note("there is no screen, so there are no terminals");
@@ -203,9 +208,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         }
     }
 
-    /// Notes something for the log.
+    /// Notes something for the log. If too much waits already, the oldest message is lost.
     fn note(&mut self, text: &str) {
-        self.messages.push(format!("init: {text}\n"));
+        if self.messages.len() >= MAX_MESSAGES {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(format!("init: {text}\n"));
     }
 
     /// Writes to the log what has been noted. Without a log server, it stays noted.
@@ -216,9 +224,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         // It connects again by itself, but the new server must have offered its service.
         self.system.settle(Program::Log.priority());
         let log = Log::with_calls(self.root.calls());
-        for message in self.messages.drain(..) {
-            // Without the log server, nobody can be told. `next_gone` will name it.
-            let _ = log.print(&message);
+        while let Some(message) = self.messages.front() {
+            // If the log server has ended, `next_gone` will name it. The new one gets the rest.
+            if log.print(message).is_err() {
+                return;
+            }
+            self.messages.pop_front();
         }
     }
 
@@ -348,10 +359,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 }
                 return true;
             }
-            if program == Program::Files
-                && let Err(failure) = self.fill_folder()
-            {
-                self.note(&format!("ERROR cannot fill /bin: {failure:?}"));
+            if program == Program::Files {
+                self.fill_folder();
             }
         }
         false
@@ -389,6 +398,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         });
         if let Err(failure) = result {
             self.stop(number);
+            self.forget(program, number);
             return Err(failure.into());
         }
         if let Some(state) = self.state_mut(program) {
@@ -471,26 +481,31 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         })
     }
 
-    /// Puts the tools into `/bin`.
-    fn fill_folder(&mut self) -> Result<(), Failure> {
+    /// Puts the tools into `/bin`. If one does not fit, the others can still work.
+    fn fill_folder(&mut self) {
         self.system.settle(Program::Files.priority());
-        let files = Files::new(self.link(Program::Files)?);
         for (name, contents) in self.archive.files() {
-            let Some(tool) = name.strip_prefix(TOOLS) else {
-                continue;
-            };
-            let how = How::Write {
-                also_read: false,
-                append: false,
-                create: Create::MustBeNew,
-                empty: false,
-            };
-            let stream = files.open(&format!("/bin/{tool}"), how)?.stream;
-            let result = stream.write(contents);
-            stream.close()?;
-            result?;
+            if let Some(tool) = name.strip_prefix(TOOLS)
+                && let Err(failure) = self.add_tool(tool, contents)
+            {
+                self.note(&format!("ERROR cannot put {tool} into /bin: {failure:?}"));
+            }
         }
-        Ok(())
+    }
+
+    /// Puts one tool into `/bin`.
+    fn add_tool(&self, tool: &str, contents: &[u8]) -> Result<(), Failure> {
+        let files = Files::new(self.link(Program::Files)?);
+        let how = How::Write {
+            also_read: false,
+            append: false,
+            create: Create::MustBeNew,
+            empty: false,
+        };
+        let stream = files.open(&format!("/bin/{tool}"), how)?.stream;
+        let result = stream.write(contents);
+        stream.close()?;
+        result
     }
 
     /// Returns the connection to a server.

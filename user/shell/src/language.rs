@@ -134,6 +134,8 @@ pub enum Refusal {
     Keyword(String),
     /// The first word is a command that is built into bash only.
     OnlyInBash(String),
+    /// A command that is built into the shell gets an option that only bash has.
+    Option(&'static str),
     /// A quote is not closed.
     OpenQuote(char),
     /// `\` is the last character.
@@ -187,6 +189,8 @@ impl fmt::Display for Refusal {
                     "{word} is a command of bash that this shell does not have"
                 );
             }
+            Self::Option("echo") => "of the options of echo, only -n is supported",
+            Self::Option(name) => return write!(f, "{name} has no options here"),
             Self::OpenQuote(quote) => return write!(f, "there is no second {quote}"),
             Self::LastBackslash => "there is nothing after the \\ at the end",
             Self::LastAnd => "there is no command after the && at the end",
@@ -320,6 +324,43 @@ impl Written {
     }
 }
 
+/// Checks the options of a command that is built into the shell, as far as they stand in the
+/// line. The command checks them again, because a `*` can become an option too.
+///
+/// # Errors
+/// [`Refusal::Option`] if there is one that only bash has.
+fn check_options(words: &[Word]) -> Result<(), Refusal> {
+    let mut words = words.iter().map(Word::text);
+    let is_wrong = |word: Option<&str>| word.is_some_and(|word| word.starts_with('-'));
+    match words.next().flatten() {
+        Some("echo") => {
+            let mut options = words.map_while(|word| word.filter(|word| is_echo_option(word)));
+            if options.any(|word| word.contains(['e', 'E'])) {
+                return Err(Refusal::Option("echo"));
+            }
+        }
+        Some("cd") if words.any(|word| word != Some("-") && is_wrong(word)) => {
+            return Err(Refusal::Option("cd"));
+        }
+        Some("pwd") if words.any(is_wrong) => return Err(Refusal::Option("pwd")),
+        Some("exit") => {
+            let is_number = |word: &str| word.parse::<i64>().is_ok();
+            if words.any(|word| is_wrong(word) && !word.is_some_and(is_number)) {
+                return Err(Refusal::Option("exit"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Returns whether `echo` of bash takes this word for an option.
+pub(crate) fn is_echo_option(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|letters| {
+        !letters.is_empty() && letters.chars().all(|one| matches!(one, 'n' | 'e' | 'E'))
+    })
+}
+
 /// Goes through a line from left to right.
 struct Parser<'a> {
     /// The whole line.
@@ -447,6 +488,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        check_options(&command.words)?;
         match (command.words.is_empty(), command.redirections.is_empty()) {
             (false, _) => Ok(Some(command)),
             (true, true) => Ok(None),
