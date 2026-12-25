@@ -76,6 +76,22 @@ impl<C: RootCalls> Links<C> {
         }
         Err(Error::LimitReached.into())
     }
+
+    /// Gives up the connection to a service, with its buffer. The next request connects again.
+    ///
+    /// Only a program that outlives its servers needs this, such as `init`: a link with a buffer
+    /// never finds the next server by itself.
+    pub fn reset(&mut self, service: Name) {
+        let mut links = self.links.iter_mut().filter_map(OnceCell::get_mut);
+        let Some(link) = links.find(|link| link.service == service) else {
+            return;
+        };
+        { link.root.calls() }.delete(link.slot);
+        if let Some(buffer) = link.buffer.take() {
+            // It fails only if the server has taken the Pages with it. They are gone then.
+            let _ = link.root.unmap(buffer);
+        }
+    }
 }
 
 /// The connection to one server, with its buffer.
