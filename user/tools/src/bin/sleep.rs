@@ -1,10 +1,5 @@
-//! The program `sleep`. It ends at once, because nothing is written yet.
+//! The program `sleep`: waits.
 #![no_std]
 #![no_main]
 
-runtime::main!(main);
-
-/// Returns a code for "not written yet".
-const fn main(_argument: u64) -> u64 {
-    1
-}
+runtime::command!(tools::sleep);

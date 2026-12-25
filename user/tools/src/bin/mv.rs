@@ -1,10 +1,5 @@
-//! The program `mv`. It ends at once, because nothing is written yet.
+//! The program `mv`: gives files and folders another place.
 #![no_std]
 #![no_main]
 
-runtime::main!(main);
-
-/// Returns a code for "not written yet".
-const fn main(_argument: u64) -> u64 {
-    1
-}
+runtime::command!(tools::mv);
