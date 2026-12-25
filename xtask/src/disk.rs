@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redoxfs::{DiskFile, FileSystem, Node, TreePtr};
+use redoxfs::{DiskFile, FileSystem, Node, Transaction, TreePtr};
 
 use crate::Result;
 use crate::run::root;
@@ -111,7 +111,13 @@ pub fn make(path: &Path, size: u64, files: &[(&str, &[u8])]) -> Result {
     }
     system.disk.file.sync_all().map_err(fail)?;
     drop(system);
-    fs::rename(&new, path).map_err(|e| format!("cannot make {}: {e}", path.display()))
+    // Without the last step, a power cut soon after this could take the new name away again.
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
+    fs::rename(&new, path)
+        .and_then(|()| fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all())
+        .map_err(|e| format!("cannot make {}: {e}", path.display()))
 }
 
 /// Returns the names and contents of all files directly in `/home`, sorted by name. Folders have
@@ -125,32 +131,36 @@ pub fn read(path: &Path) -> Result<Vec<(String, Option<Vec<u8>>)>> {
     let disk = DiskFile::open(path).map_err(failed("open", path))?;
     let mut system =
         FileSystem::open(disk, None, None, false).map_err(failed("read the disk", path))?;
-    let mut found = system
-        .tx(|tx| {
-            let home = tx.find_node(TreePtr::root(), HOME)?;
-            let mut entries = Vec::new();
-            tx.child_nodes(home.ptr(), &mut entries)?;
-            let mut found = Vec::new();
-            for entry in entries {
-                let node = tx.read_tree(entry.node_ptr())?;
-                let contents = if node.data().is_file() {
-                    let size = usize::try_from(node.data().size()).unwrap_or(usize::MAX);
-                    let mut contents = vec![0; size];
-                    let mut place = 0;
-                    for piece in contents.chunks_mut(PIECE) {
-                        // The time stays as it is, because this is only a look.
-                        tx.read_node_inner(&node, place, piece)?;
-                        place += piece.len() as u64;
-                    }
-                    Some(contents)
-                } else {
-                    None
-                };
-                found.push((entry.name().unwrap_or("?").to_owned(), contents));
-            }
-            Ok(found)
-        })
-        .map_err(failed("read the files on", path))?;
+    let mut result = Ok(Vec::new());
+    let look = |tx: &mut Transaction<'_, DiskFile>| {
+        let home = tx.find_node(TreePtr::root(), HOME)?;
+        let mut entries = Vec::new();
+        tx.child_nodes(home.ptr(), &mut entries)?;
+        let mut found = Vec::new();
+        for entry in entries {
+            let node = tx.read_tree(entry.node_ptr())?;
+            let contents = if node.data().is_file() {
+                let size = usize::try_from(node.data().size()).unwrap_or(usize::MAX);
+                let mut contents = vec![0; size];
+                let mut place = 0;
+                for piece in contents.chunks_mut(PIECE) {
+                    tx.read_node_inner(&node, place, piece)?;
+                    place += piece.len() as u64;
+                }
+                Some(contents)
+            } else {
+                None
+            };
+            found.push((entry.name().unwrap_or("?").to_owned(), contents));
+        }
+        Ok(found)
+    };
+    // This is only a look. After a success, the library can write its list of free blocks afresh.
+    let _ = system.tx(|tx| {
+        result = look(tx);
+        Err::<(), _>(syscall::error::Error::new(syscall::error::EIO))
+    });
+    let mut found = result.map_err(failed("read the files on", path))?;
     found.sort();
     Ok(found)
 }
