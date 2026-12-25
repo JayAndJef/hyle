@@ -14,7 +14,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(10).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The name of the service.
 pub const SERVICE: &str = "clock";
@@ -30,6 +30,12 @@ pub const LISTEN: u16 = 18;
 
 /// The number of [`Request::Alarm`].
 pub const ALARM: u16 = 19;
+
+/// The number of [`Request::Zone`].
+pub const ZONE: u16 = 20;
+
+/// The number of [`Request::SetZone`].
+pub const SET_ZONE: u16 = 21;
 
 /// The most programs that can sleep at once.
 pub const MAX_SLEEPING: usize = 30;
@@ -91,6 +97,50 @@ impl Moment {
     }
 }
 
+/// The difference between the time of the user and UTC.
+///
+/// # Examples
+/// ```
+/// use protocol::clock::Zone;
+///
+/// let zone = Zone::new(60).unwrap();
+/// assert_eq!(zone.minutes(), 60);
+/// assert_eq!(Zone::new(-721), None);
+/// assert_eq!(Zone::default().minutes(), 0);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Zone(i16);
+
+impl Zone {
+    /// What is added to the minutes in a message, so that the number is never negative.
+    const ADDED: i16 = 1_440;
+
+    /// Returns `None` if `minutes` is not from -12 to 14 hours.
+    #[must_use]
+    pub const fn new(minutes: i16) -> Option<Self> {
+        match minutes {
+            -720..=840 => Some(Self(minutes)),
+            _ => None,
+        }
+    }
+
+    /// Returns the minutes that the user is ahead of UTC.
+    #[must_use]
+    pub const fn minutes(self) -> i16 {
+        self.0
+    }
+
+    /// Returns the number that goes into a message.
+    fn word(self) -> u64 {
+        self.0.saturating_add(Self::ADDED).unsigned_abs().into()
+    }
+
+    /// Undoes [`Zone::word`].
+    fn from_word(word: u64) -> Option<Self> {
+        Self::new(i16::try_from(word).ok()?.checked_sub(Self::ADDED)?)
+    }
+}
+
 /// Everything that a client can ask.
 ///
 /// # Examples
@@ -128,6 +178,10 @@ pub enum Request {
         /// When. 0 ends the alarm.
         milliseconds: u32,
     },
+    /// Asks for the time zone.
+    Zone,
+    /// Changes the time zone.
+    SetZone(Zone),
 }
 
 /// What the server answers on success, with one variant for each [`Request`].
@@ -146,6 +200,10 @@ pub enum Answer {
     Listen,
     /// The alarm is set, or gone.
     Alarm,
+    /// The time zone.
+    Zone(Zone),
+    /// The new time zone counts.
+    SetZone,
 }
 
 impl TypedRequest for Request {
@@ -155,13 +213,15 @@ impl TypedRequest for Request {
         let (operation, word) = match *self {
             Self::Describe => (DESCRIBE, 0),
             Self::Now => (NOW, 0),
-            Self::Sleep { milliseconds } => (SLEEP, milliseconds),
+            Self::Sleep { milliseconds } => (SLEEP, milliseconds.into()),
             Self::Listen { notification } => {
                 return Message::request(NUMBER, LISTEN, [0; 4]).with_capability(notification);
             }
-            Self::Alarm { milliseconds } => (ALARM, milliseconds),
+            Self::Alarm { milliseconds } => (ALARM, milliseconds.into()),
+            Self::Zone => (ZONE, 0),
+            Self::SetZone(zone) => (SET_ZONE, zone.word()),
         };
-        Message::request(NUMBER, operation, [u64::from(word), 0, 0, 0])
+        Message::request(NUMBER, operation, [word, 0, 0, 0])
     }
 
     fn decode(message: &Message) -> Result<Self, Error> {
@@ -191,6 +251,15 @@ impl TypedRequest for Request {
             ALARM => Self::Alarm {
                 milliseconds: pause()?,
             },
+            ZONE => {
+                let [] = message.arguments()?;
+                Self::Zone
+            }
+            SET_ZONE => {
+                let [zone] = message.arguments()?;
+                let zone = Zone::from_word(zone);
+                Self::SetZone(zone.ok_or(Error::InvalidArgument(Argument::Word1))?)
+            }
             _ => return Err(Error::UnknownOperation),
         })
     }
@@ -210,7 +279,8 @@ impl TypedAnswer for Answer {
                 let nanoseconds = u64::from(moment.nanoseconds);
                 Message::success([moment.seconds, nanoseconds, 0, 0])
             }
-            Self::Sleep | Self::Listen | Self::Alarm => Message::success([0; 4]),
+            Self::Zone(zone) => Message::success([zone.word(), 0, 0, 0]),
+            Self::Sleep | Self::Listen | Self::Alarm | Self::SetZone => Message::success([0; 4]),
         }
     }
 
@@ -229,6 +299,12 @@ impl TypedAnswer for Answer {
             Request::Sleep { .. } => done(Self::Sleep),
             Request::Listen { .. } => done(Self::Listen),
             Request::Alarm { .. } => done(Self::Alarm),
+            Request::Zone => {
+                let [zone] = message.results()?;
+                let zone = Zone::from_word(zone).ok_or(Failure::Malformed)?;
+                Ok(Self::Zone(zone))
+            }
+            Request::SetZone(_) => done(Self::SetZone),
         }
     }
 }

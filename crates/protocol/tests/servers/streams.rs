@@ -16,7 +16,7 @@ fn requests_and_answers_are_those_of_the_page() {
         message(0x5_0000, [0; 4]),
         0,
         describe,
-        [5, 1, 0, 0],
+        [5, 2, 0, 0],
         2,
     );
     check(
@@ -79,17 +79,18 @@ fn requests_and_answers_are_those_of_the_page() {
 }
 
 #[test]
-fn kind_tells_files_and_terminals_apart() {
+fn kind_tells_files_terminals_and_pipes_apart() {
     let request = Request::Kind { stream: 5 };
     let sent = message(0x5_0015, [5, 0, 0, 0]);
     let file = Kind::File(NonZeroU64::new(12).unwrap());
-    let other = Kind::Other { kind: 3, detail: 4 };
+    let other = Kind::Other { kind: 4, detail: 5 };
     for (kind, direction, words) in [
         (file, Direction::Read, [1, 1, 12, 0]),
         (file, Direction::Write, [1, 2, 12, 0]),
         (Kind::Terminal, Direction::Both, [2, 3, 0, 0]),
+        (Kind::Pipe, Direction::Read, [3, 1, 0, 0]),
         // A client must expect other numbers later.
-        (other, Direction::Read, [3, 1, 4, 0]),
+        (other, Direction::Read, [4, 1, 5, 0]),
     ] {
         check(request, sent, 1, Answer::Kind { kind, direction }, words, 3);
     }
@@ -97,6 +98,7 @@ fn kind_tells_files_and_terminals_apart() {
         [0, 1, 0, 0],
         [1, 1, 0, 0],
         [2, 1, 1, 0],
+        [3, 1, 1, 0],
         [1, 0, 1, 0],
         [1, 4, 1, 0],
     ];
@@ -130,7 +132,7 @@ fn wrong_requests_get_the_error_of_the_page() {
 
 #[test]
 fn constants_are_those_of_the_page() {
-    assert_eq!((streams::NUMBER.get(), VERSION.get()), (5, 1));
+    assert_eq!((streams::NUMBER.get(), VERSION.get()), (5, 2));
     let limits = (
         streams::BUFFER_PAGES,
         streams::MAX_STREAMS,

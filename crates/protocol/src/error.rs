@@ -179,3 +179,12 @@ impl From<Error> for Failure {
         Self::Error(error)
     }
 }
+
+/// Returns an error that only one protocol has. `number` is 100 or more.
+pub(crate) const fn own_error(number: u64) -> Error {
+    match ErrorNumber::new(number) {
+        Some(number) => Error::Other(number),
+        // Only the errors that all servers share have such a number.
+        None => Error::UnknownOperation,
+    }
+}

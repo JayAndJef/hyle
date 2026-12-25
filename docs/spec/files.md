@@ -1,10 +1,10 @@
 # The file server
 
-The file server keeps files and folders in one tree. It is an ordinary program, offers the service `files`, and speaks protocol 6, version 1, together with [streams](streams.md).
+The file server keeps files and folders in one tree. It is an ordinary program, offers the service `files`, and speaks protocol 6, version 2, together with [streams](streams.md).
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** a disk. All files are in RAM, so they are gone when the server ends. There are no users, no links, no permissions for single files, and nobody hears when a file changes.
+**Not done:** making a new file system on a disk. There are no users, no links, no permissions for single files, and nobody hears when a file changes.
 
 ## The tree
 
@@ -15,7 +15,7 @@ The tree starts at `/`. At the start, it has two folders:
 | `/bin` | The programs. Only `init` can change anything in it, or `/bin` itself |
 | `/home` | The files of the user |
 
-**A name** has 1 to 252 bytes of UTF-8, without `/` and without the byte 0. It is not `.` or `..`. Upper and lower case differ.
+**A name** has 1 to 252 bytes of UTF-8, without `/`, without `:` and without the byte 0. It is not `.` or `..`. The `:` is missing because RedoxFS does not allow it on a disk. Upper and lower case differ.
 
 **A path** has 1 to 1,024 bytes of UTF-8, without the byte 0. It consists of names with one or more `/` between them. With a `/` at the start it begins at the top, and otherwise in the current folder of the program. `.` stands for the folder itself, and `..` for the one above it. A `/` at the end is allowed if the path names a folder.
 
@@ -23,7 +23,27 @@ The server follows a path from name to name, and every folder on the way must ex
 
 **A path must stay reachable.** Written from the top of the tree and without `.` and `..`, it can have 4,096 bytes, with the `/` at its start.
 
-**What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed.
+**What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed. **The numbers of files in RAM have bit 63 set,** and those on the disk do not. So a file on the disk never has the number of one in `/bin`.
+
+## Where files are kept
+
+**On [the disk](disk.md),** if there is one with a file system of the kind RedoxFS. Only `/bin` is always in RAM, and `init` fills it at each start. If the disk has a folder `bin` too, nobody can see it.
+
+- **What a request has changed is stored when its answer comes,** also if the power fails right after that. A request that is interrupted has done everything or nothing. For `write`, that is each request by itself: a program that writes a long file with many requests can leave half of it.
+- So a program that replaces an important file writes a new one, and then calls [`rename`](#rename).
+- If the disk fails, the request fails with `DiskFailed`, and has changed nothing that a later request can see. If the server `disk` has ended, all requests that need it fail in this way until `init` has started it again. Nothing has to be opened again after that.
+- **After a failure while writing, the server first repairs the disk.** Nobody knows then which of the last blocks are stored. So before the next change, it writes the old state again as the newest one, and calls `flush`. Until that works, every change fails with `DiskFailed`. Otherwise a power cut could later leave a file system whose newest state points to blocks that are used for something else.
+- After `DiskFailed` for something that changes files, it is open whether the change is there after a restart of the computer.
+
+**The server looks for the file system once,** at its start, in the first 256 blocks of the disk. It connects to `disk` with `connect` and never waits for the service, because `init` could be waiting for `files`.
+
+**Some blocks are kept back,** 1 of 64 and at least 256, because RedoxFS needs free blocks also to remove something. When only these are left, `write` and everything that makes a file or folder fail with `Full`. `remove`, `rename` and emptying a file still work. `space` does not count them as free.
+
+A disk that was filled on Linux can hold links. They do not appear in a list, and a path that leads to one gets `NotFound`.
+
+**In RAM,** if there is no disk, it cannot be read, or it holds something else. The server writes the reason to the log. Then all files are gone when the server ends. **It never changes a disk that it does not understand.**
+
+If the disk can only be read, so can the files on it: every change fails with `NotAllowed`.
 
 ## What a program sees
 
@@ -86,6 +106,7 @@ Besides the [errors that all servers share](protocol.md#errors), the protocol ha
 | 103 | `Full` | The server has no room left for this |
 | 104 | `TooFar` | The position is more than 1 MiB behind the end of the file |
 | 105 | `PathTooLong` | From the top of the tree on, the path has more than 4,096 bytes |
+| 106 | `DiskFailed` | [The disk](#where-files-are-kept) does not work. Every operation that needs a file can fail with it |
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
 
@@ -194,7 +215,7 @@ Errors, in order:
 1. Both paths, first the old one.
 2. The old one does not exist: `NotFound`. It is a file, and the old path ends with `/`: `NotAFolder`.
 3. It is the top folder of the caller, or `/home`, or the caller may not change something at one of the two places: `NotAllowed`.
-4. Both name the same file or folder: no error, and nothing changes.
+4. Both name the same file or folder: no error, and nothing changes. One of them lies in `/bin` and the other one does not: `NotAllowed`, also for `init`, because these are two different places.
 5. The new path lies in the folder that is to be renamed: `InvalidArgument` with 2.
 6. The new path names a folder and the old one a file: `IsAFolder`. The other way round, or the old one is a file and the new path ends with `/`: `NotAFolder`.
 7. The new path names a folder that is not empty: `NotEmpty`.
@@ -268,14 +289,14 @@ Error: the caller has no buffer, or sees nothing: `NotAllowed`.
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages the server has for files | How many of them are free | 0 | 0 |
 
-A file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
+On a disk, these are its blocks, which have the size of a Page, without [those that are kept back](#where-files-are-kept). `/bin` does not count there. In RAM, a file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
 
 ## Reading and writing
 
 `read` and `write` are specified in [Streams](streams.md). For files:
 
 - `read` returns 0 bytes at the end of the file.
-- `write` replaces bytes, and makes the file longer where it goes beyond the end. If there is room for only a part, it takes that part. If there is none for the first byte, it fails with `Full`.
+- `write` replaces bytes, and makes the file longer where it goes beyond the end. If there is room for only a part, it takes that part. On a disk, the free blocks can lie apart, and then the server tries smaller parts first. If there is none for the first byte, it fails with `Full`.
 
 ## Settings
 
@@ -283,7 +304,8 @@ The server expects a [start page](start-page.md#settings-for-servers) with this 
 
 | Name | Means | Built in |
 |---|---|---|
-| `limit` | How many Pages it has for files | 4,096 |
+| `limit` | How many Pages it has for files in RAM | 4,096 |
+| `disk` | `yes`: use [the disk](#where-files-are-kept). `no`: keep everything in RAM | `no` |
 
 It can serve 128 programs at once. The next one gets `LimitReached`. A program that starts many others can use up these places, and all of the room for files.
 

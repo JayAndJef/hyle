@@ -4,28 +4,43 @@
 
 This page says which programs there are, and what they may do.
 
-**Not done:** settings in a file. All numbers on this page are in the code of `init`.
+**Not done:** starting servers only when somebody needs them.
 
 ## What it starts
 
-In this order, each with the [ports, interrupts and memory](process-server.md#give_ports) of its device:
+In this order, each with the [ports, interrupts and memory](process-server.md#give_ports) of its device. The numbers are those that are built in. [The settings of the system](settings.md#settings-of-the-system) can change them.
 
 | Program | Priority | May connect to | Devices |
 |---|---|---|---|
 | [`log`](log-server.md) | 58 | | Ports 0x3f8 to 0x3ff |
 | [`clock`](clock.md) | 55 | `log` | Ports 0x70 to 0x71, interrupt 8 |
-| [`files`](files.md) | 52 | `log`, `clock` | |
+| [`pci`](pci.md) | 57 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
+| [`disk`](disk.md) | 54 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [RAM for devices](process-server.md#allow_device_pages) |
+| [`files`](files.md) | 52 | `log`, `clock`, `disk` | |
+| [`pipes`](pipes.md) | 51 | `log` | |
 | [`power`](power.md) | 53 | `log` | Port 0xcf9 |
 | [`keyboard`](keyboard.md) | 56 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | `log`, `files`, `clock`, `power`, its terminal | |
+| [`shell`](shell.md), four times | 40 | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
 
+- **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
-- `/bin` holds every file of the archive whose name starts with `bin/`, and `/home` is empty.
+- `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
 - **Without a screen,** `init` writes that to the log. It then starts neither `keyboard` nor `screen`, terminals or shells.
+
+### The disk
+
+`init` asks [`pci`](pci.md#next_device) for all devices, and takes the first one with the maker `0x1af4` and the model `0x1042` or `0x1001`. It then permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example).
+
+| What is missing | What `init` does |
+|---|---|
+| The area with the settings, or a virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
+| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM |
+
+**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
 ## When a program ends
 
@@ -34,7 +49,10 @@ Whatever depends on it is stopped first, together with all that it has started. 
 | Ends | Stopped with it |
 |---|---|
 | `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
-| `files` | All shells. All files are gone, and `/bin` is filled again |
+| `pci` | `disk`, because nobody can switch it off otherwise |
+| `disk` | Nobody. `files` [connects again](files.md#where-files-are-kept) at its next request |
+| `files` | All shells. The files on the disk stay, and those in RAM are gone. `/bin` is filled again |
+| `pipes` | All shells |
 | `keyboard` | `screen`, all terminals, all shells |
 | `screen` | All terminals and shells |
 | A terminal | Its shell |
@@ -42,7 +60,18 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 `init` writes to the log what has ended and why.
 
-**If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`.
+**After the end of `disk`,** its RAM can be used again only when the device is certain to write no more:
+
+1. `init` calls [`take_back`](pci.md#take_back) at `pci`. If `pci` has ended too, it does so as soon as the new one runs.
+2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end.
+3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for the old driver and for this one. Otherwise it does not, and their RAM stays unused until the computer restarts.
+4. In both cases, it calls `take_back` again and starts the real `disk`.
+
+**`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.
+
+**If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. If `disk` is left stopped, `files` goes on with `/bin` alone.
+
+**A damaged file system can make `files` crash.** If it crashes twice before it has answered its first request, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is always a shell. It does the same if `files` must be started again while `disk` is left stopped.
 
 ## Example
 

@@ -64,9 +64,40 @@ impl Memory<'_> {
         for place in fake.places() {
             assert!(used_places.contains(&place), "{place:?} has left something");
         }
+        self.check_lent(fake, &mut owners);
         self.check_blocks(fake, &owners);
         self.check_devices(fake);
         self.frames.check();
+    }
+
+    /// Checks the RAM that devices can use: each range has a chunk for itself, and so has each
+    /// one that is gone. No program can have more than its share of them.
+    fn check_lent(&self, fake: &Fake, owners: &mut Owners) {
+        let mut in_use = BTreeMap::new();
+        for place in (0..self.programs.len()).filter_map(Place::new) {
+            let ranges = self.program(place).map(|p| p.ranges.as_slice());
+            for range in ranges.unwrap_or_default() {
+                let Source::Lent { first } = range.source else {
+                    continue;
+                };
+                assert_eq!(range.access, Access::ReadWrite);
+                assert!((1..=4).contains(&range.span.count), "{range:?}");
+                let old = in_use.insert(first.get(), (place, range.span.count));
+                assert_eq!(old, None, "{first:?} is lent twice");
+            }
+        }
+        for (place, chunk) in self.lent.chunks() {
+            let used = in_use.remove(&chunk.first_frame());
+            assert!(used.is_none_or(|(user, _)| Some(user) == place));
+            let count = used.map_or(0, |(_, count)| count);
+            for (frame, index) in chunk.frames().zip(0..) {
+                // The capabilities for all Pages of a range that is gone are gone too.
+                let object = (index < count).then_some(Object::Page);
+                owners.claim(frame, Parts::Quarters, object);
+                assert_eq!(fake.object(frame), object, "{frame:?} for a device");
+            }
+        }
+        assert!(in_use.is_empty(), "lent, but not noted: {in_use:?}");
     }
 
     /// Checks which device memory is mapped.
@@ -109,7 +140,7 @@ impl Memory<'_> {
                 format!("{numbers:?} {ranges:?} {shares:?} {borrowed:?} {tree:?}")
             })
             .collect();
-        let rest = (&self.frames, self.next_share, &self.devices);
+        let rest = (&self.frames, self.next_share, &self.devices, &self.lent);
         format!("{programs:?} {rest:?}")
     }
 
@@ -170,6 +201,10 @@ impl Memory<'_> {
                 }
                 // Only its PageTables count.
                 Source::Device { .. } => continue,
+                Source::Lent { .. } => {
+                    used += range.span.count;
+                    continue;
+                }
                 Source::Borrowed(number) => number,
             };
             used += room_pages(range.span.count);
@@ -307,6 +342,12 @@ impl Memory<'_> {
             }
         }
         for range in program.ranges.as_slice() {
+            if let Source::Lent { first } = range.source {
+                for (page, frame) in (range.span.first..range.span.end()).zip(first.get().0..) {
+                    let old = mapped.insert(page * PAGE_SIZE, (Frame(frame), range.access));
+                    assert_eq!(old, None, "Page {page:#x} is mapped twice");
+                }
+            }
             let borrow = range.borrowed().and_then(|number| program.borrow(number));
             let Some((borrow, number)) = borrow.and_then(|b| Some((b, b.share?))) else {
                 continue;
@@ -353,7 +394,8 @@ impl Memory<'_> {
                 "{frame:?} is for Page {page:#x} in no range"
             );
             if let Some(Area::Range(range)) = area {
-                assert!(!range.is_device(), "{frame:?} is for a Page of a device");
+                let is_other = range.is_device() || range.is_lent();
+                assert!(!is_other, "{frame:?} is for a Page of a device");
             }
             if let Some(Area::Range(range)) = area
                 && let Some(number) = range.borrowed()

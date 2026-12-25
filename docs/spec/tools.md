@@ -9,16 +9,23 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 | Tool | Does |
 |---|---|
 | `ls [-a] [-l] [paths]` | Lists folders, sorted by name. `-a` shows names that start with `.`, together with `.` and `..`. `-l` shows kind, size and time, one entry in each row. Into a terminal, it uses columns and colours |
+| `edit [file]` | [Changes a text](#edit) |
 | `cat [files]` | Prints files one after the other. `-` or no argument means `stdin` |
 | `cp [-r] from… to` | Copies files. With `-r` also folders |
 | `mv from… to` | Gives files and folders another place |
 | `rm [-r] [-f] paths` | Removes files. With `-r` also folders with all that is in them. With `-f`, it says nothing about files that do not exist |
 | `mkdir [-p] paths` | Makes folders. With `-p` also those on the way, and existing ones are no error |
+| `grep [-F] [-i] [-n] [-v] [-c] [-r] text [paths]` | [Prints the lines with a text](#grep) |
+| `wc [-l] [-w] [-c] [files]` | [Counts lines, words and bytes](#wc-head-and-tail) |
+| `head [-n number] [files]`, `tail [-n number] [files]` | [Prints the first or last lines](#wc-head-and-tail) |
+| `sort [-r] [-n] [-u] [files]` | [Sorts lines](#sort) |
+| `find [paths] [-name pattern] [-type f\|d]` | [Lists everything in folders](#find) |
+| `df` | Says how much room there is for files, in KiB |
 | `clear` | Clears the terminal |
 | `echo [-n] [words]` | Prints its arguments, as the built-in one does |
 | `ps` | Lists all programs: number, creator, state, memory and name |
 | `free` | Says how much RAM there is, in KiB |
-| `date` | Prints date and time in UTC |
+| `date` | Prints date and time, in [the time zone of the user](clock.md#zone). `ls -l` uses it too |
 | `sleep seconds` | Waits. Parts of a second are allowed, such as `0.5` |
 | `reboot` | Restarts the computer |
 | `crash` | Reads memory that it does not have, to show what happens then |
@@ -37,15 +44,82 @@ They compare the [numbers](files.md#look_up) of the files for that.
 
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
 
+## edit
+
+A full-screen editor for text in UTF-8, up to 16 MiB. The last row shows the name of the file, whether it has changed, and the keys.
+
+| Key | Does |
+|---|---|
+| Arrows, Home, End, Page Up, Page Down | Moves |
+| Ctrl+Home, Ctrl+End | Goes to the start or the end of the text |
+| Ctrl+S | Saves. Asks for a name if there is none |
+| Ctrl+Q | Ends. If something has changed, it asks: save, throw away, or go on |
+| Ctrl+F | Searches, from the cursor on and then from the start. Enter goes to the next place, and Escape ends it |
+| Ctrl+Z, Ctrl+Y | Takes back the last change, or makes it again |
+| Ctrl+K, Ctrl+U | Cuts a line, and puts in what was cut |
+
+**Saving never leaves half a file.** The text goes into a new file beside the old one, with `.new` at the end of its name, and then takes its place with [`rename`](files.md#rename). If there is something with this name already, such as after a power cut, `edit` asks whether to replace it. If saving fails, the text stays in the editor. That is so too if the name of the file has more than 248 bytes, because there is no room for `.new`.
+
+A file that does not exist is an empty text, and is made when it is saved.
+
+A file that is not UTF-8, or is larger, is not opened, and nothing happens to it. Tabs are shown as spaces up to the next multiple of 8. A line that is wider than the screen moves sideways. `edit` needs a terminal for `stdin` and `stdout`, and otherwise ends with 1.
+
+## grep
+
+Prints each line that has the text in it. An empty text is in every line.
+
+| Option | Means |
+|---|---|
+| `-F` | The text counts as it is |
+| `-i` | Upper and lower case of the letters A to Z do not matter |
+| `-n` | Shows the number of each line: `3:text` |
+| `-v` | Prints the lines without the text |
+| `-c` | Prints only how many lines there are |
+| `-r` | Searches folders with all that is in them, in the order of [`list`](files.md#list). Without a path, the current folder |
+
+**It knows no patterns.** On Linux, characters such as `.` and `*` have a meaning in the text. Here, a text with one of `\ [ ] * . ^ $` is refused with the result 2 unless `-F` is given.
+
+**With several files, or if `-r` finds a folder among the paths,** each row starts with the file: `a.txt:text`, `a.txt:3:text`, or `a.txt:2` for `-c`. The file has the path as it was given, and what `-r` has found below it. For `-r` without a path, it has only the part below the current folder.
+
+A folder without `-r` is an error. The result is 0 if a line was printed, 1 if there was none, and 2 after any error, also if lines were printed.
+
+## wc, head and tail
+
+**`wc`** prints the numbers always in the order lines, words, bytes, and then the name of the file. Without options, it prints all three. It counts the characters 10, so a last line without one does not count. Words are separated by spaces and the characters 9 to 13. For several files, a last row has the sums and the name `total`. The widths of the columns can differ from Linux.
+
+**`head` and `tail`** print 10 lines, or as many as `-n` says. The number has only digits: `-n -1`, `-n +3` and `-n 1K` have a meaning of their own on Linux, and are refused. For several files, a row `==> name <==` comes before each, with an empty line before all but the first.
+
+## sort
+
+Sorts the lines of all files together, by their bytes. If the last line has no character 10 at its end, it gets one.
+
+| Option | Means |
+|---|---|
+| `-n` | Sorts by the number at the start of the line, after spaces and tabs. It can have a `-` before it and a part after a point. A line without a number counts as 0, also one with `+5`. Lines with the same number are sorted by their bytes |
+| `-r` | Turns the order round |
+| `-u` | Prints only the first of several equal lines. With `-n`, lines with the same number are equal |
+
+## find
+
+Lists each path, and for a folder everything below it, a folder before what is in it. Without a path, it begins with `.`, and prints `.`, `./a` and so on.
+
+| Option | Only shows |
+|---|---|
+| `-name pattern` | What has a name like this. `*` stands for any characters and `?` for one. `[` and `\` have a meaning on Linux, and are refused |
+| `-type f`, `-type d` | Files, or folders |
+
+**The paths come first, and then the options,** each as a word of its own. Everything else is refused. If both options are given, both must fit.
+
 ## Options and results
 
-Options stand before or between the arguments. Several can share one `-`, as in `ls -la`. After `--`, everything is an argument.
+Options stand before or between the arguments. Several can share one `-`, as in `ls -la`. After `--`, everything is an argument. `find` has [rules of its own](#find).
 
 | Result | Means |
 |---|---|
 | 0 | Everything has worked |
 | 1 | Something has failed, and the tool has said what on `stderr`. If it was about one of several arguments, it has gone on with the others. If an option is wrong or an argument is missing, it has done nothing |
-| 2 | The same, but only from `ls` |
+| 2 | The same, but only from `ls`, `grep` and `sort`. For `grep`, 1 means that no line was found |
+| 141 | It has printed into [a pipe without a reader](pipes.md#when-nobody-reads), and says nothing |
 
 `rm -f` without a path does nothing, and that is no mistake.
 

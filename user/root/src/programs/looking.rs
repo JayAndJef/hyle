@@ -3,7 +3,7 @@
 use protocol::Error;
 use protocol::ProgramNumber;
 use protocol::memory::PROGRAM_PAGES;
-use protocol::programs::{ClockRate, Overview, ProgramNote, ProgramState, Screen};
+use protocol::programs::{ClockRate, Overview, PciArea, ProgramNote, ProgramState, Screen};
 
 use super::Programs;
 use super::memory::MemoryServer;
@@ -19,6 +19,8 @@ pub struct Computer {
     pub clock: ClockRate,
     /// How many Pages of RAM the kernel has given to the root program.
     pub pages: u64,
+    /// Where the settings of the PCI devices are, if the firmware says it.
+    pub pci: Option<PciArea>,
 }
 
 impl Computer {
@@ -30,6 +32,7 @@ impl Computer {
             is_steady: false,
         },
         pages: 0,
+        pci: None,
     };
 }
 
@@ -132,7 +135,7 @@ mod tests {
     use std::vec;
 
     use protocol::memory::Limit;
-    use protocol::programs::Priority;
+    use protocol::programs::{MAX_DEVICE_PROGRAMS, Priority};
 
     use super::*;
     use crate::frames::ChunkNote;
@@ -167,10 +170,12 @@ mod tests {
         let mut chunks = vec![ChunkNote::EMPTY; of_memory.chunks];
         let mut frames = vec![FrameNote::EMPTY; of_memory.frames];
         let mut owners = vec![memory::Program::EMPTY; 4];
+        let mut drivers = [memory::DriverNote::EMPTY; MAX_DEVICE_PROGRAMS];
         let memory = Memory::new(memory::Storage {
             chunks: &mut chunks,
             frames: &mut frames,
             programs: &mut owners,
+            drivers: &mut drivers,
         })
         .unwrap();
         let limit = Limit::new(1000).unwrap();

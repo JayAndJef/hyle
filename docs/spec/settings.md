@@ -1,0 +1,65 @@
+# Settings
+
+Settings are lines of text in two files. [`init`](init.md) reads both when locOS starts, and hands each server and shell [its part](start-page.md#settings-for-servers). A change counts from the next start.
+
+| File | For | Where it is |
+|---|---|---|
+| `system.conf` | What each program may use | In [the archive](archive.md), so it belongs to the system and only a new image changes it |
+| `/home/settings.conf` | What the user likes | On the disk. It need not exist |
+
+**Not done:** settings that count at once, and a tool for them. `edit /home/settings.conf` and `reboot` do it.
+
+## The format
+
+```text
+# The keyboard on my desk
+keyboard = de
+prompt = "> "
+```
+
+- One setting in each line, `name = value`. Spaces around both do not count.
+- A `#` at the start of a line, apart from spaces, makes it a comment. Empty lines are allowed.
+- A name has 1 to 48 characters: small letters, digits, `-`, `.` and `/`.
+- A value goes to the end of its line. If it starts and ends with `"`, these two are removed and everything between them counts, also spaces.
+- The text is UTF-8, a line has at most 1,024 bytes and the file at most 65,536. A 13 before the end of a line is ignored.
+- If a name comes twice, the last one with a right value counts.
+- A value that is a single `"` is this character.
+
+**A mistake never keeps locOS from starting.** For a line that is no setting, a name that nobody knows, or a value that makes no sense, `init` writes the file, the number of the line and the reason to the log. The value that is built in counts then. If the file is too long or not UTF-8, all of it is ignored.
+
+## Settings of the user
+
+| Name | Values | Built in |
+|---|---|---|
+| `keyboard` | `us`, `uk`, `de`, `fr`, `dvorak`, `colemak` | `us` |
+| `font` | `auto`, `8x16`, `12x24`, `16x32` | `auto`: the largest with at least 100 characters in a row |
+| `colours` | `dark` for light text on black, `light` for the opposite | `dark` |
+| `time-zone` | The difference to UTC, from `-12:00` to `+14:00` | `+00:00` |
+| `prompt` | What the shell shows before each line, up to 100 bytes. `{folder}` stands for the current folder | `"{folder}$ "` |
+
+A time zone is a fixed difference. Nothing changes by itself in summer.
+
+## Settings of the system
+
+The first part of a name says which program is meant, by its name in [the list](init.md#what-it-starts). `terminal` and `shell` mean all four.
+
+| Name | Value | Example |
+|---|---|---|
+| `….priority` | From 1 to 61 | `files.priority = 52` |
+| `….memory` | A number of Pages, or a share of what is left after those, such as `2/6` | `shell.memory = 1/6` |
+| `….ports` | First and last port | `keyboard.ports = 0x60-0x64` |
+| `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 8` |
+
+Numbers are decimal, or start with `0x`. **All shares together can be at most 1.** If they are more, none of them counts. The same goes for a priority that breaks [the order](init.md#what-it-starts): a program must have a lower one than each server that it uses.
+
+Which program may connect to which service is not a setting. It follows from what the programs do.
+
+## Example
+
+`/home/settings.conf` with a mistake in line 2:
+
+| Line | Text | Result |
+|---|---|---|
+| 1 | `keyboard = de` | The German layout |
+| 2 | `font = huge` | The log says `init: /home/settings.conf, line 2: wrong value`, and `auto` counts |
+| 3 | `prompt = "> "` | The prompt is `>` and a space |

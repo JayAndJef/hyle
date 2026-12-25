@@ -20,7 +20,7 @@ use crate::client::Connection;
 pub use load::{Loaded, MAX_ENTRIES, Settings, StartError};
 #[cfg(feature = "stand-in")]
 pub(crate) use memory::sealed::Sealed;
-pub use memory::{DeviceMapping, Mapping, RootCalls, Usage};
+pub use memory::{DeviceMapping, DevicePages, Mapping, RootCalls, Usage};
 
 /// The root program, as one of its clients sees it.
 ///

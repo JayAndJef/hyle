@@ -15,7 +15,7 @@ pub use arguments::{
     FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
 };
 pub use ending::{Crash, Ending};
-pub use looking::{ClockRate, Colour, Overview, ProgramNote, ProgramState, Screen};
+pub use looking::{ClockRate, Colour, Overview, PciArea, ProgramNote, ProgramState, Screen};
 
 use crate::badge::ProgramNumber;
 use crate::common::{DESCRIBE, Description};
@@ -30,7 +30,7 @@ use crate::name::Name;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(3).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -109,6 +109,19 @@ pub const CLOCK_RATE: u16 = 41;
 
 /// The number of [`Request::Creator`].
 pub const CREATOR: u16 = 42;
+
+/// The number of [`Request::PciArea`].
+pub const PCI_AREA: u16 = 43;
+
+/// The number of [`Request::AllowDevicePages`].
+pub const ALLOW_DEVICE_PAGES: u16 = 44;
+
+/// The number of [`Request::DeviceIsOff`].
+pub const DEVICE_IS_OFF: u16 = 45;
+
+/// How many programs can have the permission of [`Request::AllowDevicePages`], together with
+/// those whose Pages wait for [`Request::DeviceIsOff`].
+pub const MAX_DEVICE_PROGRAMS: usize = 16;
 
 /// The slot in which every program finds the Endpoint of the root program when it starts.
 /// Both of its protocols use it.
@@ -345,6 +358,18 @@ pub enum Request {
         /// The number of the client.
         program: u64,
     },
+    /// Asks where the settings of the PCI devices are.
+    PciArea,
+    /// Lets a new program have RAM that a device can use.
+    AllowDevicePages {
+        /// The number of the new program.
+        program: u64,
+    },
+    /// Promises that the device of a program that has ended writes to no RAM any more.
+    DeviceIsOff {
+        /// The number of the program.
+        program: u64,
+    },
 }
 
 /// Reads the arguments of [`Request::Fill`].
@@ -459,6 +484,9 @@ impl TypedRequest for Request {
             Self::Memory => (MEMORY, [0; 4]),
             Self::ClockRate => (CLOCK_RATE, [0; 4]),
             Self::Creator { program } => (CREATOR, [*program, 0, 0, 0]),
+            Self::PciArea => (PCI_AREA, [0; 4]),
+            Self::AllowDevicePages { program } => (ALLOW_DEVICE_PAGES, [*program, 0, 0, 0]),
+            Self::DeviceIsOff { program } => (DEVICE_IS_OFF, [*program, 0, 0, 0]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -607,6 +635,18 @@ impl TypedRequest for Request {
                 let [program] = message.arguments()?;
                 Ok(Self::Creator { program })
             }
+            PCI_AREA => {
+                let [] = message.arguments()?;
+                Ok(Self::PciArea)
+            }
+            ALLOW_DEVICE_PAGES => {
+                let [program] = message.arguments()?;
+                Ok(Self::AllowDevicePages { program })
+            }
+            DEVICE_IS_OFF => {
+                let [program] = message.arguments()?;
+                Ok(Self::DeviceIsOff { program })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -731,6 +771,18 @@ pub enum Answer {
         /// `None` for `init`.
         creator: Option<ProgramNumber>,
     },
+    /// Where the settings of the PCI devices are.
+    PciArea {
+        /// `None` if the firmware does not say it.
+        area: Option<PciArea>,
+    },
+    /// The new program may have RAM for a device.
+    AllowDevicePages,
+    /// The RAM of the device can be used again.
+    DeviceIsOff {
+        /// How many Pages are free again.
+        pages: u64,
+    },
 }
 
 /// Reads the number of a program that can end while others go on. That is never `init`.
@@ -791,6 +843,8 @@ impl TypedAnswer for Answer {
                 let creator = creator.map_or(0, ProgramNumber::get);
                 Message::success([creator, 0, 0, 0])
             }
+            Self::PciArea { area } => Message::success(area.map_or([0; 4], |area| area.words())),
+            Self::DeviceIsOff { pages } => Message::success([*pages, 0, 0, 0]),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -802,7 +856,8 @@ impl TypedAnswer for Answer {
             | Self::GiveInterrupt
             | Self::GiveMemory
             | Self::SetName
-            | Self::AllowInspect => Message::success([0; 4]),
+            | Self::AllowInspect
+            | Self::AllowDevicePages => Message::success([0; 4]),
         }
     }
 
@@ -925,6 +980,18 @@ impl TypedAnswer for Answer {
                     _ => Some(ProgramNumber::new(creator).ok_or(Failure::Malformed)?),
                 };
                 Ok(Self::Creator { creator })
+            }
+            Request::PciArea => {
+                let area = match message.results()? {
+                    [0, 0, 0] => None,
+                    words => Some(PciArea::from_words(words).ok_or(Failure::Malformed)?),
+                };
+                Ok(Self::PciArea { area })
+            }
+            Request::AllowDevicePages { .. } => done(Self::AllowDevicePages),
+            Request::DeviceIsOff { .. } => {
+                let [pages] = message.results()?;
+                Ok(Self::DeviceIsOff { pages })
             }
         }
     }

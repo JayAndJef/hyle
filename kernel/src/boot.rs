@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use abi::{BootInfo, Screen, UntypedBlock};
+use abi::{BootInfo, PciArea, Screen, UntypedBlock};
 use kcore::acpi::Controllers;
 use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
@@ -513,6 +513,11 @@ fn build_core(
     core.boot_ranges(slot(&core, interrupts)?, slot(&core, ports)?);
 
     let archive = taken.archive.map_or((0, 0), |file| (ARCHIVE, file.size));
+    let pci = taken.hardware.firmware.pci.map(|area| PciArea {
+        address: area.address.raw(),
+        first_bus: u64::from(area.first_bus),
+        bus_count: u64::from(area.bus_count),
+    });
     let mut info = BootInfo {
         magic: BootInfo::MAGIC,
         slots: size.bytes() / SlotAddr::SIZE - 1,
@@ -523,6 +528,7 @@ fn build_core(
         archive_size: archive.1,
         clock_rate,
         clock_is_steady: u64::from(cpu::is_counter_steady()),
+        pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],
         devices: [UntypedBlock::default(); BootInfo::MAX_DEVICES],

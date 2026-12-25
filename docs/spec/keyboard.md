@@ -4,7 +4,7 @@ The keyboard server turns what the keyboard sends into keys. It is an ordinary p
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** USB keyboards, other layouts than the American one, the lights for Caps Lock, and telling when a key is let go. A computer without the old PS/2 controller has no keyboard here.
+**Not done:** USB keyboards, keys that change the next one such as `´`, the lights for Caps Lock, and telling when a key is let go. A computer without the old PS/2 controller has no keyboard here.
 
 ## Who may use it
 
@@ -37,6 +37,8 @@ A key is one number of 64 bits:
 | `0x11_0005` | Home | `0x11_000a` | Delete |
 
 F1 to F12 are `0x11_0011` to `0x11_001c`. No key has the number 0. The server ignores all other keys, and Shift, Ctrl, Alt and Caps Lock alone. The keys of the number block give what is printed on them, as if Num Lock were always on.
+
+**With other layouts than `us`,** the right Alt key is AltGr. It chooses the third character of a key, such as `{` on a German keyboard, and does not count as Alt.
 
 A key that is held down comes again and again. The keyboard does that by itself. Caps Lock changes only once until it is let go.
 
@@ -71,6 +73,14 @@ Errors, in order: no capability has arrived, or it cannot be signalled: `Invalid
 The server keeps 64 keys that nobody has asked for. Further ones are lost.
 
 Error: the caller has not called `listen`: `NotAllowed`.
+
+## Settings
+
+The server expects a [start page](start-page.md#settings-for-servers) with this setting:
+
+| Name | Means | Built in |
+|---|---|---|
+| `layout` | Which characters the keys have: `us`, `uk`, `de`, `fr`, `dvorak` or `colemak` | `us` |
 
 ## Example
 

@@ -1,10 +1,10 @@
 # The clock
 
-The clock server knows the date and the time, and wakes programs after a while. It is an ordinary program, offers the service `clock`, and speaks protocol 10, version 1.
+The clock server knows the date and the time, and wakes programs after a while. It is an ordinary program, offers the service `clock`, and speaks protocol 10, version 2.
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** setting the clock, time zones, and time from the network. The server believes that the clock of the computer shows UTC, as in QEMU. Pauses are exact to about 8 ms. Nothing keeps one program from using up all places together with programs that it has started.
+**Not done:** setting the clock, time zones that change in summer, and time from the network. The server believes that the clock of the computer shows UTC, as in QEMU. Pauses are exact to about 8 ms. Nothing keeps one program from using up all places together with programs that it has started.
 
 ## Where the time comes from
 
@@ -21,6 +21,8 @@ So the time never goes backwards while the server runs, and has a fixed error of
 | 17 | `0xa_0011` | [`sleep`](#sleep) | Answers after a while. **Waits** |
 | 18 | `0xa_0012` | [`listen`](#listen) | Says where the caller hears of its alarm |
 | 19 | `0xa_0013` | [`alarm`](#alarm) | Signals after a while |
+| 20 | `0xa_0014` | [`zone`](#zone) | Returns the time zone |
+| 21 | `0xa_0015` | [`set_zone`](#zone) | Changes it |
 
 There is no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0.
 
@@ -65,6 +67,21 @@ Errors, in order: no capability has arrived, or it cannot be signalled: `Invalid
 A program has one alarm. A new one replaces it, and 0 ends it. It signals once, and never early. The program reads the time to find out whether a signal was the alarm.
 
 Errors, in order: more than 2^32 − 1: `InvalidArgument` with 1. The caller has not called `listen`: `NotAllowed`.
+
+## zone
+
+`zone()` returns the difference between the time of the user and UTC, in minutes. Tools that print a time add it. The server itself never uses it. `set_zone(minutes)` changes it, and only `init` can do that, after it has read [the settings](settings.md).
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request `zone` | 0 | 0 | 0 | 0 |
+| Answer | The difference + 1,440 | 0 | 0 | 0 |
+| Request `set_zone` | The difference + 1,440 | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The 1,440 minutes of a day keep the number from being negative: `+01:00` is 1,500. At the start of the server, it is 1,440, which is UTC.
+
+Errors of `set_zone`, in order: the number is not from 720 to 2,280: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`.
 
 ## Example
 

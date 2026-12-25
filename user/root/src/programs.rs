@@ -484,9 +484,7 @@ impl<'a> Programs<'a> {
             },
             Request::GivePorts { program, ports } => {
                 let place = self.table.new_child(caller, program)?;
-                if self.table.caller(caller)?.number != ProgramNumber::INIT {
-                    return Err(Error::NotAllowed);
-                }
+                self.table.needs_init(caller)?;
                 let program = self.table.caller_mut(place)?;
                 if program.has_ports {
                     return Err(Error::AlreadyExists);
@@ -501,18 +499,14 @@ impl<'a> Programs<'a> {
             }
             Request::GiveInterrupt { program, interrupt } => {
                 let place = self.table.new_child(caller, program)?;
-                if self.table.caller(caller)?.number != ProgramNumber::INIT {
-                    return Err(Error::NotAllowed);
-                }
+                self.table.needs_init(caller)?;
                 let index = self.table.caller_mut(place)?.add_interrupt(interrupt)?;
                 outside.machine.give_interrupt(place, index, interrupt);
                 Answer::GiveInterrupt
             }
             Request::GiveMemory { program, range } => {
                 let place = self.table.new_child(caller, program)?;
-                if self.table.caller(caller)?.number != ProgramNumber::INIT {
-                    return Err(Error::NotAllowed);
-                }
+                self.table.needs_init(caller)?;
                 if !outside.memory.has_device_memory(range) {
                     return Err(Error::NotFound);
                 }
@@ -520,9 +514,7 @@ impl<'a> Programs<'a> {
                 Answer::GiveMemory
             }
             Request::Screen => {
-                if self.table.caller(caller)?.number != ProgramNumber::INIT {
-                    return Err(Error::NotAllowed);
-                }
+                self.table.needs_init(caller)?;
                 Answer::Screen {
                     screen: self.computer.screen,
                 }
@@ -553,6 +545,25 @@ impl<'a> Programs<'a> {
             Request::Creator { program } => Answer::Creator {
                 creator: self.creator_of(caller, program)?,
             },
+            Request::PciArea => {
+                self.table.needs_init(caller)?;
+                Answer::PciArea {
+                    area: self.computer.pci,
+                }
+            }
+            Request::AllowDevicePages { program } => {
+                let place = self.table.new_child(caller, program)?;
+                self.table.needs_init(caller)?;
+                let number = self.table.caller(place)?.number;
+                outside.memory.allow_device_pages(place, number)?;
+                Answer::AllowDevicePages
+            }
+            Request::DeviceIsOff { program } => {
+                self.table.needs_init(caller)?;
+                Answer::DeviceIsOff {
+                    pages: outside.memory.device_is_off(outside.machine, program)?,
+                }
+            }
         };
         Ok(Some(answer.into()))
     }

@@ -246,6 +246,12 @@ impl Fake {
         }
     }
 
+    /// Returns the physical address of a frame. All RAM lies in one piece here, from 1 MiB on.
+    #[must_use]
+    pub const fn address_of(frame: Frame) -> u64 {
+        0x10_0000 + frame.0 as u64 * 4096
+    }
+
     /// Adds the device memory of the computer: Untypeds as in the boot information. Their
     /// order is the one in which the kernel puts them into slots.
     ///
@@ -610,6 +616,10 @@ impl Machine for Fake {
         };
         self.make(frame, Parts::Quarters, Object::Page);
         self.bytes.insert(frame, bytes);
+    }
+
+    fn device_address(&self, frame: Frame) -> u64 {
+        Self::address_of(frame)
     }
 
     fn make_kept_table(&mut self, block: Frame, place: Place) {

@@ -9,6 +9,7 @@ use protocol::programs::{
     INTERRUPT_SLOTS, Interrupt, ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, StartAddress,
 };
 use protocol::{Badge, ProgramNumber, ThreadNumber};
+use root::frames::{Run, address_of};
 use root::machine::{
     Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
@@ -35,6 +36,8 @@ pub struct Real {
     rooms: Rooms,
     /// How many Untypeds of RAM the kernel has given. Those of device memory are behind them.
     untypeds: u32,
+    /// Where the chunks lie.
+    runs: &'static [Run],
 }
 
 /// Stops the root program if the kernel has refused a call.
@@ -60,7 +63,7 @@ pub fn slot_of(capability: Capability) -> SlotName {
 
 impl Real {
     /// Finds out what the processor can do.
-    pub fn new(archive: &'static [u8], rooms: Rooms, untypeds: u32) -> Self {
+    pub fn new(archive: &'static [u8], rooms: Rooms, untypeds: u32, runs: &'static [Run]) -> Self {
         // The kernel looks at the size before it looks at the slots. This one is empty, so
         // the call never makes anything.
         let result = kernel::retype(TEMPORARY, object::THREAD, 12, 1, ARRIVED);
@@ -69,6 +72,7 @@ impl Real {
             has_avx512: result == Err(abi::Error::EmptySlot),
             rooms,
             untypeds,
+            runs,
         }
     }
 
@@ -124,6 +128,12 @@ impl Machine for Real {
 
     fn clear(&mut self, block: Frame) {
         must(kernel::revoke(slots::block(block)));
+    }
+
+    fn device_address(&self, frame: Frame) -> u64 {
+        let address = address_of(self.runs, frame);
+        assert!(address.is_some(), "{frame:?} lies nowhere");
+        address.unwrap_or(0)
     }
 
     fn make_page(&mut self, frame: Frame, contents: Contents) {

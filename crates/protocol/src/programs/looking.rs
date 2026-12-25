@@ -1,7 +1,7 @@
 //! What programs can find out about the computer and about each other.
 
 use crate::badge::ProgramNumber;
-use crate::memory::{DeviceAddress, DeviceRange, PAGE_SIZE};
+use crate::memory::{DEVICE_END, DeviceAddress, DeviceRange, PAGE_SIZE};
 
 /// Which bits of a pixel hold one colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -276,4 +276,56 @@ pub struct ClockRate {
     pub per_second: u64,
     /// Whether it always runs at this speed.
     pub is_steady: bool,
+}
+
+/// Where the settings of all PCI devices are: 1 MiB for each bus, one after the other.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::PciArea;
+///
+/// let area = PciArea::from_words([0xb000_0000, 0, 256]).unwrap();
+/// assert_eq!((area.address.get(), area.first_bus, area.bus_count), (0xb000_0000, 0, 256));
+/// assert_eq!(area.words(), [0xb000_0000, 0, 256, 0]);
+/// assert_eq!(PciArea::from_words([0xb000_0000, 1, 256]), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PciArea {
+    /// The physical address of the settings of the first bus, a multiple of 1 MiB.
+    pub address: DeviceAddress,
+    /// The number of the first bus.
+    pub first_bus: u8,
+    /// How many buses there are, 1 to 256.
+    pub bus_count: u16,
+}
+
+impl PciArea {
+    /// How many bytes the settings of one bus take.
+    pub const BUS_SIZE: u64 = 1 << 20;
+
+    /// Reads an area as the kernel and the root program pass it on. Returns `None` if there can
+    /// be no such area.
+    #[must_use]
+    pub fn from_words([address, first_bus, bus_count]: [u64; 3]) -> Option<Self> {
+        let is_possible = address != 0
+            && address.is_multiple_of(Self::BUS_SIZE)
+            && (1..=256).contains(&bus_count)
+            && first_bus.checked_add(bus_count)? <= 256
+            && address.checked_add(bus_count.checked_mul(Self::BUS_SIZE)?)? <= DEVICE_END;
+        if !is_possible {
+            return None;
+        }
+        Some(Self {
+            address: DeviceAddress::new(address)?,
+            first_bus: u8::try_from(first_bus).ok()?,
+            bus_count: u16::try_from(bus_count).ok()?,
+        })
+    }
+
+    /// Undoes [`PciArea::from_words`]. The last word is 0.
+    #[must_use]
+    pub fn words(self) -> [u64; 4] {
+        let [first, count] = [u64::from(self.first_bus), u64::from(self.bus_count)];
+        [self.address.get(), first, count, 0]
+    }
 }

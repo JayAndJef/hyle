@@ -42,8 +42,11 @@ const NAME_OF: u64 = 0x2_0027;
 const MEMORY: u64 = 0x2_0028;
 const CLOCK_RATE: u64 = 0x2_0029;
 const CREATOR: u64 = 0x2_002a;
+const PCI_AREA: u64 = 0x2_002b;
+const ALLOW_DEVICE_PAGES: u64 = 0x2_002c;
+const DEVICE_IS_OFF: u64 = 0x2_002d;
 
-const LABELS: [u64; 27] = [
+const LABELS: [u64; 30] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -71,6 +74,9 @@ const LABELS: [u64; 27] = [
     MEMORY,
     CLOCK_RATE,
     CREATOR,
+    PCI_AREA,
+    ALLOW_DEVICE_PAGES,
+    DEVICE_IS_OFF,
 ];
 
 /// The part that is free for `map`.
@@ -120,7 +126,7 @@ fn wrong(number: u64) -> Error {
 
 /// Values for a word: both sides of every limit, parts of names and text, and Pages
 /// together with access.
-const WORDS: [u64; 36] = [
+const WORDS: [u64; 38] = [
     0,
     1,
     2,
@@ -136,6 +142,9 @@ const WORDS: [u64; 36] = [
     // The last interrupt, and the one after it.
     175,
     176,
+    // The number of all buses, and the settings of the first one.
+    256,
+    0xb000_0000,
     // The last port, and the number of all ports.
     0xffff,
     0x1_0000,
@@ -197,9 +206,10 @@ fn first_wrong(conditions: &[(u64, bool)]) -> Option<u64> {
 fn expected_error(message: &Message) -> Option<Error> {
     let words = message.words;
     let used = match message.label {
-        DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE => 0,
+        DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE | PCI_AREA => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
+        ALLOW_DEVICE_PAGES | DEVICE_IS_OFF => 1,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
         GIVE_INTERRUPT => 2,
         FILL | ALLOW | SET_NAME => 4,
@@ -314,6 +324,14 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
         MEMORY => (4, second <= first && third <= fourth),
         CLOCK_RATE => (2, first > 0 && second <= 1),
         CREATOR => (1, first <= HIGHEST),
+        PCI_AREA => {
+            // The last bus has at most the number 255.
+            let is_count = (1..=256).contains(&third) && second <= 256 - third;
+            let is_place = first != 0 && first.is_multiple_of(1 << 20);
+            let ends = is_count && first <= DEVICE_END - (third << 20);
+            (3, words[..3] == [0; 3] || (is_place && ends))
+        }
+        DEVICE_IS_OFF => (1, true),
         _ => (0, true),
     };
     right && words[used..].iter().all(|word| *word == 0)
@@ -585,6 +603,17 @@ fn requests() -> Vec<(Request, Message)> {
             CREATOR,
             [u64::MAX, 0, 0, 0],
         ),
+        (Request::PciArea, PCI_AREA, [0; 4]),
+        (
+            Request::AllowDevicePages { program: 7 },
+            ALLOW_DEVICE_PAGES,
+            [7, 0, 0, 0],
+        ),
+        (
+            Request::DeviceIsOff { program: u64::MAX },
+            DEVICE_IS_OFF,
+            [u64::MAX, 0, 0, 0],
+        ),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -617,7 +646,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 2));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 3));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -645,9 +674,12 @@ fn the_constants_are_those_of_the_page() {
         programs::MEMORY,
         programs::CLOCK_RATE,
         programs::CREATOR,
+        programs::PCI_AREA,
+        programs::ALLOW_DEVICE_PAGES,
+        programs::DEVICE_IS_OFF,
     ];
     // There is no operation 30.
-    assert!(operations.into_iter().eq((16..=29).chain(31..=42)));
+    assert!(operations.into_iter().eq((16..=29).chain(31..=45)));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
     let interrupts = programs::INTERRUPT_SLOTS.map(SlotName::raw);
@@ -664,6 +696,7 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(programs::MAX_CONNECTIONS, 32);
     assert_eq!(programs::MAX_WATCHED, 128);
     assert_eq!(programs::MAX_DEVICE_GRANTS, 8);
+    assert_eq!(programs::MAX_DEVICE_PROGRAMS, 16);
     assert_eq!(programs::INIT_NAME, "init");
 }
 
@@ -965,7 +998,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 2, 0, 0]),
+            without([2, 3, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),

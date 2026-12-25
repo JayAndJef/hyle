@@ -25,7 +25,7 @@ use crate::frames::ChunkNote;
 use crate::machine::{
     Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
-use crate::memory::{self, FrameNote, Memory, Program as MemoryNote};
+use crate::memory::{self, DriverNote, FrameNote, Memory, Program as MemoryNote};
 use crate::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
 use crate::programs::table::{Kept, Phase, State};
 use crate::programs::{self, Answers, Outside, Program, Programs, Sizes, Storage};
@@ -36,6 +36,7 @@ struct Notes {
     chunks: Vec<ChunkNote>,
     frames: Vec<FrameNote>,
     owners: Vec<MemoryNote>,
+    drivers: Vec<DriverNote>,
     programs: Vec<Program>,
     numbers: Vec<u64>,
     services: Vec<u16>,
@@ -51,6 +52,7 @@ impl Notes {
             chunks: vec![ChunkNote::EMPTY; of_memory.chunks],
             frames: vec![FrameNote::EMPTY; of_memory.frames],
             owners: vec![MemoryNote::EMPTY; places],
+            drivers: vec![DriverNote::EMPTY; MAX_DEVICE_PROGRAMS],
             programs: vec![Program::EMPTY; sizes.programs],
             // What the space holds at first does not matter.
             numbers: vec![7; sizes.numbers],
@@ -64,6 +66,7 @@ impl Notes {
             chunks: &mut self.chunks,
             frames: &mut self.frames,
             programs: &mut self.owners,
+            drivers: &mut self.drivers,
         };
         let of_programs = Storage {
             programs: &mut self.programs,

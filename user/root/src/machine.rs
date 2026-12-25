@@ -5,6 +5,8 @@
 
 use protocol::memory::{Access, DeviceAccess, PROGRAM_PAGES};
 
+use crate::frames::FRAMES_PER_CHUNK;
+
 /// The most programs that there can be at once. A computer with less RAM has room for fewer,
 /// as [`places_for`] says.
 pub const PLACES: usize = protocol::programs::MAX_PROGRAMS as usize;
@@ -61,6 +63,20 @@ impl Place {
 /// The number of a piece of 16 KiB of RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Chunk(pub u32);
+
+impl Chunk {
+    /// Returns its first frame.
+    #[must_use]
+    pub const fn first_frame(self) -> Frame {
+        Frame(self.0.saturating_mul(FRAMES_PER_CHUNK))
+    }
+
+    /// Returns all of its frames, in their order.
+    pub fn frames(self) -> impl Iterator<Item = Frame> {
+        let first = self.first_frame().0;
+        (first..first.saturating_add(FRAMES_PER_CHUNK)).map(Frame)
+    }
+}
 
 /// The number of a piece of 4 KiB of RAM. Frame `4 * n` is the first one of chunk `n`.
 /// Blocks of 8 and 16 KiB are named by their first frame.
@@ -134,6 +150,9 @@ pub trait Machine {
 
     /// Makes a frame of a chunk in quarters a Page.
     fn make_page(&mut self, frame: Frame, contents: Contents);
+
+    /// Returns where a frame is for a device: its physical address.
+    fn device_address(&self, frame: Frame) -> u64;
 
     /// Makes a block of 8 KiB the CapTable in which the root program keeps its own
     /// capabilities for a program, such as the one for its AddressSpace. This comes before

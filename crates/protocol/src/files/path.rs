@@ -16,7 +16,7 @@ pub const MAX_FROM_TOP: usize = 4_096;
 /// use protocol::files::check_name;
 ///
 /// assert_eq!(check_name(b"a.txt"), Some("a.txt"));
-/// for wrong in [&b""[..], b".", b"..", b"a/b", b"a\0", b"\xff"] {
+/// for wrong in [&b""[..], b".", b"..", b"a/b", b"a\0", b"a:b", b"\xff"] {
 ///     assert_eq!(check_name(wrong), None);
 /// }
 /// ```
@@ -25,7 +25,7 @@ pub fn check_name(bytes: &[u8]) -> Option<&str> {
     let name = str::from_utf8(bytes).ok()?;
     let is_valid = (1..=MAX_NAME).contains(&name.len())
         && !matches!(name, "." | "..")
-        && !bytes.iter().any(|byte| matches!(byte, b'/' | 0));
+        && !bytes.iter().any(|byte| matches!(byte, b'/' | b':' | 0));
     is_valid.then_some(name)
 }
 

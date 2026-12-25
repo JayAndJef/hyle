@@ -45,6 +45,24 @@ pub struct Buffer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutsideBuffer;
 
+/// A number that the processor reads or writes in one step: `u8`, `u16`, `u32` and `u64`.
+pub trait Word: Copy + sealed::Sealed {}
+
+/// Keeps others from implementing [`Word`].
+mod sealed {
+    /// Has no functions.
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for u8 {}
+impl sealed::Sealed for u16 {}
+impl sealed::Sealed for u32 {}
+impl sealed::Sealed for u64 {}
+impl Word for u8 {}
+impl Word for u16 {}
+impl Word for u32 {}
+impl Word for u64 {}
+
 impl Buffer {
     /// Describes `pages` Pages from `start` on.
     ///
@@ -91,6 +109,42 @@ impl Buffer {
         // SAFETY: as in `read`.
         unsafe { copy_bytes(bytes.as_ptr(), to, bytes.len()) };
         Ok(())
+    }
+
+    /// Reads a number in one step.
+    ///
+    /// # Errors
+    /// [`OutsideBuffer`] if it is not inside the buffer, or if `place` is not a multiple of its
+    /// size.
+    pub(crate) fn read_word<W: Word>(&self, place: u64) -> Result<W, OutsideBuffer> {
+        let from = self.find_word::<W>(place)?;
+        // SAFETY: `find_word` has checked that the buffer has the number there, and that it lies
+        // at a multiple of its size. Every value of these bytes is a number.
+        Ok(unsafe { from.read_volatile() })
+    }
+
+    /// Writes a number in one step.
+    ///
+    /// # Errors
+    /// As for [`read_word`](Self::read_word). The buffer has not changed then.
+    pub(crate) fn write_word<W: Word>(&self, place: u64, word: W) -> Result<(), OutsideBuffer> {
+        let to = self.find_word::<W>(place)?;
+        // SAFETY: as in `read_word`.
+        unsafe { to.write_volatile(word) };
+        Ok(())
+    }
+
+    /// Returns the address of a number.
+    ///
+    /// # Errors
+    /// As for [`read_word`](Self::read_word).
+    fn find_word<W: Word>(&self, place: u64) -> Result<*mut W, OutsideBuffer> {
+        let address = self.find(place, size_of::<W>())?.cast::<W>();
+        if address.is_aligned() {
+            Ok(address)
+        } else {
+            Err(OutsideBuffer)
+        }
     }
 
     /// Returns the address of `place`.

@@ -25,7 +25,7 @@ fn requests_and_answers_are_those_of_the_page() {
         message(0x6_0000, [0; 4]),
         0,
         describe,
-        [6, 1, 0, 0],
+        [6, 2, 0, 0],
         2,
     );
     check(
@@ -246,7 +246,7 @@ fn answers_that_make_no_sense_are_refused() {
 fn constants_are_those_of_the_page() {
     assert_eq!(
         (files::NUMBER.get(), VERSION.get(), files::SERVICE),
-        (6, 1, "files")
+        (6, 2, "files")
     );
     let errors = [
         files::NOT_A_FOLDER,

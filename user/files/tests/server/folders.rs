@@ -119,7 +119,16 @@ fn errors_of_list_come_in_the_order_of_the_page() {
         Err(Error::NotAllowed)
     );
     let long = [b'n'; 253];
-    for after in [&b"."[..], b"..", b"a/b", b"/", b"a\0", b"\xff", &long] {
+    for after in [
+        &b"."[..],
+        b"..",
+        b"a/b",
+        b"/",
+        b"a:b",
+        b"a\0",
+        b"\xff",
+        &long,
+    ] {
         // Before that, only a mistake in the path itself counts.
         assert_eq!(list(&init, b"", after), Err(wrong(1)));
         assert_eq!(list(&init, b"/", after), Err(wrong(2)));

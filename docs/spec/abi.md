@@ -154,7 +154,7 @@ Every field is a 64-bit number, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6c6f_634f_5300_0003`: "locOS" and the version of this layout |
+| `magic` | `0x6c6f_634f_5300_0004`: "locOS" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
@@ -163,6 +163,7 @@ Every field is a 64-bit number, in this order:
 | `archive_size` | Its size in bytes, or 0 |
 | `clock_rate` | How often the processor's counter counts in one second. Programs read it with `rdtsc`. The number comes from the processor, or from a measurement of 10 ms, which is not exact. It is never 0: the kernel does not start if it cannot find out |
 | `clock_is_steady` | 1 if the processor promises that the counter always runs at the same speed ("invariant TSC"). Otherwise 0 |
+| `pci` | 3 numbers that say where [the settings of the PCI devices](#the-settings-of-pci-devices) are. All are 0 if the firmware does not say it |
 | `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
 | `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
 | `devices` | 150 pairs of numbers: the same for each Untyped of device memory |
@@ -183,6 +184,18 @@ The bootloader can load a second file for the first program, the [archive](archi
 - The archive can have at most 512 MiB. The kernel does not start with a larger one.
 - A file of 0 bytes counts as none: `archive` and `archive_size` are both 0.
 - Like the program's own Pages, those of the archive have no capability and come from no Untyped. Their RAM is never used for something else.
+
+### The settings of PCI devices
+
+The firmware puts [the settings](pci.md) of all devices into one area, with 1 MiB for each bus: 32 devices with 8 functions of 4,096 bytes. The fields, in this order:
+
+| Field | Meaning |
+|---|---|
+| `address` | The physical address of the settings of the first bus. It is a multiple of 1 MiB |
+| `first_bus` | The number of the first bus |
+| `bus_count` | How many buses there are, 1 to 256 |
+
+The kernel takes them from the firmware's table MCFG, and only for the first group of buses (segment 0). It does not use the area itself, and does not check what is there. If the table is missing or damaged, or names an address above 2^47, all three are 0 and the kernel starts all the same.
 
 ### The screen
 

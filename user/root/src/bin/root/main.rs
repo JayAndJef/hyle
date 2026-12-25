@@ -24,10 +24,10 @@ use core::panic::PanicInfo;
 
 use abi::{BootInfo, object};
 use protocol::memory::Limit;
-use protocol::programs::{ClockRate, Screen};
-use root::frames::ChunkNote;
-use root::machine::places_for;
-use root::memory::{self, FrameNote, Memory};
+use protocol::programs::{ClockRate, MAX_DEVICE_PROGRAMS, PciArea, Screen};
+use root::frames::{ChunkNote, Run};
+use root::machine::{Chunk, places_for};
+use root::memory::{self, DriverNote, FrameNote, Memory};
 use root::programs::{self, Computer, Programs};
 use runtime::calls::SystemCalls;
 use runtime::kernel;
@@ -94,6 +94,7 @@ fn make_service(
         programs,
         waiting,
         replies,
+        runs,
     } = prepare(info, places);
     let Some(mut memory) = Memory::new(memory) else {
         stop("the notes do not fit the RAM")
@@ -109,12 +110,13 @@ fn make_service(
             is_steady: info.clock_is_steady == 1,
         },
         pages: all,
+        pci: PciArea::from_words([info.pci.address, info.pci.first_bus, info.pci.bus_count]),
     });
     say!("root: {free} of {all} Pages of RAM are free, for up to {places} programs");
     let devices = usize::try_from(info.device_count).unwrap_or(0);
     memory.add_devices(info.devices.get(..devices).unwrap_or(&[]));
     let untypeds = u32::try_from(info.untyped_count).unwrap_or(0);
-    let machine = Real::new(archive, Rooms::new(places), untypeds);
+    let machine = Real::new(archive, Rooms::new(places), untypeds, runs);
     (Service::new(programs, memory, machine, waiting), replies)
 }
 
@@ -128,6 +130,8 @@ struct Prepared {
     waiting: &'static mut [Option<Kept>],
     /// One Reply for each program, one for the cleaner, and one that is always free.
     replies: &'static mut [ReplyState],
+    /// Where the chunks lie.
+    runs: &'static [Run],
 }
 
 /// Makes the objects of the root program itself, and cuts the rest of the RAM into chunks.
@@ -151,6 +155,8 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
         Notes::pages::<u16>(lists.waiting),
         Notes::pages::<Option<Kept>>(places),
         Notes::pages::<ReplyState>(reply_count),
+        Notes::pages::<DriverNote>(MAX_DEVICE_PROGRAMS),
+        Notes::pages::<Run>(BootInfo::MAX_UNTYPED),
     ];
     let pages: usize = pages.iter().sum();
     // A PageTable of the lowest level holds 512 Pages, and one of the next level 512 of those.
@@ -175,7 +181,7 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
     }
     supply.make(object::ENDPOINT, 0, 1, slots::ENDPOINT);
     supply.make_replies(reply_count);
-    cleaner::start(&supply);
+    cleaner::start(&mut supply);
 
     let mut notes = Notes::new(&mut supply);
     let supply_ref = &mut supply;
@@ -192,14 +198,21 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
     let replies = notes.list(supply_ref, reply_count, |index| {
         ReplyState::new(slots::reply(index))
     });
+    let drivers = notes.copies(supply_ref, MAX_DEVICE_PROGRAMS, &DriverNote::EMPTY);
+    let runs = notes.list(supply_ref, BootInfo::MAX_UNTYPED, |_| Run {
+        first: Chunk(0),
+        address: 0,
+    });
 
     // The tables and the notes have taken some of the RAM, so there are fewer chunks.
-    let real = memory::Sizes::new(supply.cut(most));
+    let (count, runs) = supply.cut(info, most, runs);
+    let real = memory::Sizes::new(count);
     let storage = real.and_then(|real| {
         Some(memory::Storage {
             chunks: chunks.get_mut(..real.chunks)?,
             frames: frames.get_mut(..real.frames)?,
             programs: memories,
+            drivers,
         })
     });
     let Some(memory) = storage else {
@@ -210,6 +223,7 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
         programs,
         waiting,
         replies,
+        runs,
     }
 }
 

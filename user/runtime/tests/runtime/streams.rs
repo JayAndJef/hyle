@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use protocol::memory::Pages;
+use protocol::pipes::NO_READER;
 use protocol::start_page::{self, Streams};
 use protocol::streams::{Answer, BUFFER_PAGES, Direction, Kind, Request, VERSION};
 use protocol::{Error, Failure};
@@ -27,6 +28,10 @@ struct OneStream<C: RootCalls> {
     writes: usize,
     /// How many bytes fit in all.
     room: usize,
+    /// What is behind the stream.
+    kind: Kind,
+    /// The error if nothing fits.
+    full: Error,
 }
 
 impl<C: RootCalls> Server for OneStream<C> {
@@ -60,7 +65,7 @@ impl<C: RootCalls> Server for OneStream<C> {
                 let room = self.room - self.written.len();
                 let count = usize::try_from(count).unwrap().min(1_000).min(room);
                 if count == 0 {
-                    return Err(Error::OutOfMemory);
+                    return Err(self.full);
                 }
                 let mut bytes = vec![0; count];
                 buffer.read(0, &mut bytes).unwrap();
@@ -70,7 +75,7 @@ impl<C: RootCalls> Server for OneStream<C> {
                 }
             }
             Request::Kind { stream: 5 } => Answer::Kind {
-                kind: Kind::File(NonZeroU64::MIN),
+                kind: self.kind,
                 direction: Direction::Both,
             },
             Request::Close { stream: 5 } => Answer::Close,
@@ -81,10 +86,21 @@ impl<C: RootCalls> Server for OneStream<C> {
     }
 }
 
-/// Runs a test with a program whose `stdin`, `stdout` and `stderr` are the stream.
+/// Runs a test with a program whose `stdin`, `stdout` and `stderr` are a file.
 fn with_program(
     unread: &[u8],
     room: usize,
+    test: impl FnOnce(&Command<runtime::stand_in::Node<'_, '_>>),
+) -> (Vec<u8>, usize) {
+    let kind = Kind::File(NonZeroU64::MIN);
+    with_stream(unread, room, (kind, Error::OutOfMemory), test)
+}
+
+/// The same with any kind of stream, and the error that it returns when it is full.
+fn with_stream(
+    unread: &[u8],
+    room: usize,
+    (kind, full): (Kind, Error),
     test: impl FnOnce(&Command<runtime::stand_in::Node<'_, '_>>),
 ) -> (Vec<u8>, usize) {
     let root = StandIn::root();
@@ -95,6 +111,8 @@ fn with_program(
         unread: unread.to_vec(),
         writes: 0,
         room,
+        kind,
+        full,
     });
     {
         let network = Network::new(&root);
@@ -202,6 +220,8 @@ fn a_link_with_a_buffer_finds_the_next_server_only_after_a_reset() {
             unread: Vec::new(),
             writes: 0,
             room: 10,
+            kind: Kind::Terminal,
+            full: Error::OutOfMemory,
         })
     };
     let (first, second) = (server(7), server(8));
@@ -235,4 +255,25 @@ fn without_a_stream_there_is_nothing_to_read() {
     let mut out = command.stdout();
     out.add(b"lost");
     assert_eq!(out.finish(), Err(Failure::Error(Error::NotFound)));
+}
+
+#[test]
+fn only_a_pipe_can_be_without_a_reader() {
+    let other = Kind::Other { kind: 4, detail: 0 };
+    for (kind, error, expected) in [
+        (Kind::Pipe, NO_READER, true),
+        (Kind::Pipe, Error::Gone, false),
+        // The same number means something else there.
+        (Kind::File(NonZeroU64::MIN), NO_READER, false),
+        (other, NO_READER, false),
+    ] {
+        with_stream(b"", 3, (kind, error), |command| {
+            let mut out = command.stdout();
+            out.write_str("abc").unwrap();
+            assert!(!out.has_no_reader(), "it still fits");
+            out.write_str("d").unwrap();
+            assert_eq!(out.has_no_reader(), expected, "{kind:?}, {error:?}");
+            assert_eq!(out.finish(), Err(Failure::Error(error)));
+        });
+    }
 }

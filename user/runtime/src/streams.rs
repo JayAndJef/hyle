@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use protocol::pipes::NO_READER;
 use protocol::streams::{self, Answer, Direction, Kind, Request};
 use protocol::{Failure, ProgramNumber};
 
@@ -240,6 +241,19 @@ impl<'a, C: RootCalls> Writer<'a, C> {
                 log.print(if part.invalid().is_empty() { "" } else { "?" })
             }),
         };
+    }
+
+    /// Sends what is collected, and returns whether nobody can ever read it, because the stream
+    /// leads to a pipe without a reader. A program should end then with the code
+    /// [`NO_READER_CODE`](protocol::pipes::NO_READER_CODE).
+    pub fn has_no_reader(&mut self) -> bool {
+        self.flush();
+        let Target::Stream(stream) = &self.target else {
+            return false;
+        };
+        // For other servers, this error could mean something else.
+        self.result == Err(Failure::Error(NO_READER))
+            && matches!(stream.kind(), Ok((Kind::Pipe, _)))
     }
 
     /// Sends the rest.

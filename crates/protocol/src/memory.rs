@@ -18,7 +18,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(1).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(3).unwrap();
 
 /// The number of [`Request::Map`].
 pub const MAP: u16 = 16;
@@ -37,6 +37,9 @@ pub const USAGE: u16 = 20;
 
 /// The number of [`Request::MapDevice`].
 pub const MAP_DEVICE: u16 = 21;
+
+/// The number of [`Request::DevicePages`].
+pub const DEVICE_PAGES: u16 = 22;
 
 /// The size of a Page in bytes.
 pub const PAGE_SIZE: u64 = 4096;
@@ -94,6 +97,13 @@ pub const PIECE_PAGES: u64 = 256;
 
 /// How many pieces of device memory the root program can keep for all programs together.
 pub const MAX_PIECES: u64 = 63;
+
+/// The most Pages that one [`Request::DevicePages`] can name.
+pub const MAX_DEVICE_PAGES: u64 = 4;
+
+/// How many ranges of RAM for a device a program can have, together with those that it has
+/// already ended.
+pub const MAX_DEVICE_PAGES_RANGES: u64 = 64;
 
 /// The first physical address after all that a computer can have.
 pub const DEVICE_END: u64 = 1 << 47;
@@ -195,6 +205,12 @@ pub enum Request {
         /// Where the range lies in the program.
         place: Place,
     },
+    /// Makes a new range of RAM that a device can use too, with Read and Write. The caller
+    /// must be allowed to have such RAM.
+    DevicePages {
+        /// Where the range lies in the program, with at most [`MAX_DEVICE_PAGES`] Pages.
+        place: Place,
+    },
 }
 
 /// Reads a range from words 1 and 2. If both are right alone, but the end is too high,
@@ -246,6 +262,13 @@ impl TypedRequest for Request {
                 };
                 let size = join_pages(pages, access.number());
                 (MAP_DEVICE, [device.get(), size, address, 0])
+            }
+            Self::DevicePages { place } => {
+                let (address, pages) = match place {
+                    Place::Any(pages) => (0, *pages),
+                    Place::At(range) => (range.address().get(), range.pages()),
+                };
+                (DEVICE_PAGES, [pages.get(), address, 0, 0])
             }
         };
         Message::request(NUMBER, operation, words)
@@ -321,6 +344,20 @@ impl TypedRequest for Request {
                     place,
                 })
             }
+            DEVICE_PAGES => {
+                let [pages, address] = message.arguments()?;
+                let pages = Pages::new(pages)
+                    .filter(|pages| pages.get() <= MAX_DEVICE_PAGES)
+                    .ok_or(Error::InvalidArgument(Argument::Word1))?;
+                let place = match address {
+                    0 => Place::Any(pages),
+                    _ => Address::new(address)
+                        .and_then(|address| Range::new(address, pages))
+                        .map(Place::At)
+                        .ok_or(Error::InvalidArgument(Argument::Word2))?,
+                };
+                Ok(Self::DevicePages { place })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -385,6 +422,13 @@ pub enum Answer {
         /// Where it starts. It follows the same rules as [`Answer::Map`].
         address: Address,
     },
+    /// The range exists.
+    DevicePages {
+        /// Where it starts in the program. It follows the same rules as [`Answer::Map`].
+        address: Address,
+        /// Where it starts for the device.
+        device: DeviceAddress,
+    },
 }
 
 /// Reads the range of an answer. Returns `None` if the server may not answer with it, to a
@@ -399,8 +443,7 @@ fn answered_range(wanted: Option<Address>, address: u64, pages: u64) -> Option<R
 }
 
 /// Reads the address of a new range, for a client that has asked for `place`.
-fn answered_address(place: &Place, message: &Message) -> Result<Address, Failure> {
-    let [address] = message.results()?;
+fn answered_address(place: &Place, address: u64) -> Result<Address, Failure> {
     let (wanted, pages) = match place {
         Place::Any(pages) => (None, *pages),
         Place::At(range) => (Some(range.address()), range.pages()),
@@ -423,6 +466,9 @@ impl TypedAnswer for Answer {
             Self::Map { address } | Self::MapDevice { address } => {
                 Message::success([address.get(), 0, 0, 0])
             }
+            Self::DevicePages { address, device } => {
+                Message::success([address.get(), device.get(), 0, 0])
+            }
             Self::Unmap => Message::success([0; 4]),
             Self::Share { share } => Message::success([*share, 0, 0, 0]),
             Self::MapShared { range, access } => {
@@ -440,12 +486,20 @@ impl TypedAnswer for Answer {
                 Ok(Self::Describe { version })
             }
             Request::Map { place, .. } => {
-                let address = answered_address(place, message)?;
+                let [address] = message.results()?;
+                let address = answered_address(place, address)?;
                 Ok(Self::Map { address })
             }
             Request::MapDevice { place, .. } => {
-                let address = answered_address(place, message)?;
+                let [address] = message.results()?;
+                let address = answered_address(place, address)?;
                 Ok(Self::MapDevice { address })
+            }
+            Request::DevicePages { place } => {
+                let [address, device] = message.results()?;
+                let address = answered_address(place, address)?;
+                let device = DeviceAddress::new(device).ok_or(Failure::Malformed)?;
+                Ok(Self::DevicePages { address, device })
             }
             Request::Unmap { .. } => {
                 let [] = message.results()?;

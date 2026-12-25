@@ -1,10 +1,10 @@
 # The memory server
 
-The memory server gives programs memory at the addresses they ask for, and lets them share it. It is a part of the root program and speaks protocol 1, version 2.
+The memory server gives programs memory at the addresses they ask for, and lets them share it. It is a part of the root program and speaks protocol 1, version 3.
 
 What holds for all servers is in [The protocol for servers](protocol.md). How a program is started and ended is in [The process server](process-server.md).
 
-**Not done:** changing the access of memory that is in use, large Pages, and memory that a device can read or write.
+**Not done:** changing the access of memory that is in use, and large Pages.
 
 ## The memory of a program
 
@@ -40,7 +40,7 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 `usage` returns the sum. It can reach the limit, but never exceed it. The root program also takes about 10 % of the RAM for itself when it starts. No program pays for that.
 
-A program can have at most 128 ranges. At most 32 of them can be shared by other programs, and at most 64 can be device memory. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program or is device memory.
+A program can have at most 128 ranges. At most 32 of them can be shared by other programs, at most 64 can be device memory, and at most 64 [RAM for a device](#device_pages). Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program, is device memory, or is RAM for a device.
 
 ## Operations
 
@@ -53,6 +53,7 @@ A program can have at most 128 ranges. At most 32 of them can be shared by other
 | 19 | `0x1_0013` | [`map_shared`](#map_shared) | Makes a range out of what another program shares |
 | 20 | `0x1_0014` | [`usage`](#usage) | Says how much memory the program has |
 | 21 | `0x1_0015` | [`map_device`](#map_device) | Makes a range out of the memory of a device |
+| 22 | `0x1_0016` | [`device_pages`](#device_pages) | Makes a range of RAM that a device can use too |
 
 There is no `buffer`, and no operation waits. The protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count.
 
@@ -170,6 +171,29 @@ If it fails, nothing has changed.
 | 2 | The same for `0x8010_0000`, at the address `0x2000_0010_0000` | `0x2000_0010_0000`, right behind the first one |
 | 3 | `map_device(0x803e_8000, 1 Page, kind 0, 0)` | `NotAllowed`: this is the first Page behind the 1,000 |
 | 4 | `unmap(0x2000_0000_0000, 1 Page)` | Success. All 256 Pages of step 1 are gone |
+
+## device_pages
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | How many Pages, 1 to 4 | The address, or 0 for any | 0 | 0 |
+| Answer | The address | The address for the device | 0 | 0 |
+
+Makes a range of RAM that the program can read and write, and that lies in one piece for the device too. A device needs addresses of its own kind: it knows nothing about AddressSpaces. The second address is meant for the device alone, and is a multiple of 4,096 below 2^47. For now it is the physical one, but a driver should not count on that. Only programs with [the permission](process-server.md#allow_device_pages) can use this.
+
+The Pages are there at once, are full of zeros, and count towards the limit like others. They cannot be shared, or copied with `fill`.
+
+**A device can go on writing after its driver has ended.** So the root program does not use these Pages again, neither after `unmap` nor after the end of the program, until `init` says that [the device is off](process-server.md#device_is_off). Until then, they count for nobody, and [`memory`](process-server.md#memory) shows them as used. `unmap` for a part of the range ends all of it.
+
+Errors, in order:
+
+1. `pages` is not from 1 to 4: `InvalidArgument` with 1. The address is not valid, or the range would end too high: 2.
+2. The program has no permission: `NotAllowed`.
+3. Something in the target range is in use: `AlreadyExists`.
+4. The program would have more than its limit, more than 128 ranges, or more than 64 of this kind, together with those that it has ended with `unmap`: `LimitReached`.
+5. There is not enough free RAM in one piece: `OutOfMemory`.
+
+**Example:** a driver asks for 1 Page and gets `0x2000_0000_0000` and `0x1f3_7000`. It writes a command to the first address, and tells the disk to read it from the second one.
 
 ## usage
 

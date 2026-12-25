@@ -74,6 +74,7 @@ fn paths_that_are_not_valid_are_refused() {
     let wrong_paths = [
         &b""[..],
         b"a\0",
+        b"a/b:c",
         b"\0",
         b"home/\0/x",
         b"\xff",
