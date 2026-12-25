@@ -40,7 +40,7 @@ F1 to F12 are `0x11_0011` to `0x11_001c`. No key has the number 0. The server ig
 
 **With other layouts than `us`,** the right Alt key is AltGr. It chooses the third character of a key, such as `{` on a German keyboard, and does not count as Alt.
 
-A key that is held down comes again and again. The keyboard does that by itself.
+A key that is held down comes again and again. The keyboard does that by itself. Caps Lock changes only once until it is let go.
 
 ## Operations
 

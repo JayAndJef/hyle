@@ -2,12 +2,13 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use core::mem;
 use core::ops::Bound;
 
 use protocol::Error;
 use protocol::files::{EntryKind, FULL};
 
-use crate::bytes::Bytes;
+use crate::bytes::{Bytes, Spare};
 use crate::memory;
 use crate::store::{Node, Number, Space, Store};
 
@@ -24,6 +25,8 @@ pub(crate) struct Ram {
     items: BTreeMap<Number, Item>,
     /// The highest number so far. None is used twice.
     last: Number,
+    /// The memory of files that are gone.
+    spare: Spare,
     /// How many Pages there are.
     limit: u64,
     /// How many of them count as used: 1 for each item, and 1 for each piece of a file. Only the
@@ -93,6 +96,7 @@ impl Ram {
         Self {
             items: BTreeMap::from([(TOP, Item { time, contents })]),
             last: TOP,
+            spare: Spare::default(),
             limit,
             used: 1,
         }
@@ -180,8 +184,11 @@ impl Ram {
 
     /// Frees what a file or folder has used.
     fn drop_item(&mut self, number: Number) {
-        if let Some(item) = self.items.remove(&number) {
+        if let Some(mut item) = self.items.remove(&number) {
             self.used = self.used.saturating_sub(item.pages());
+            if let Contents::File { bytes, .. } = &mut item.contents {
+                self.spare.take_from(bytes);
+            }
         }
     }
 }
@@ -297,23 +304,30 @@ impl Store for Ram {
     ) -> Result<usize, Error> {
         let room = usize::try_from(self.free()).unwrap_or(usize::MAX);
         let position = usize::try_from(position).map_err(|_| FULL)?;
-        let file = self.file(file)?;
-        let before = file.bytes.pieces();
-        let count = file.bytes.write(position, bytes, room);
+        let mut spare = mem::take(&mut self.spare);
+        let result = self.file(file).map(|file| {
+            let before = file.bytes.pieces();
+            let count = file.bytes.write(position, bytes, room, &mut spare);
+            if count > 0 {
+                *file.time = time;
+            }
+            (count, file.bytes.pieces().saturating_sub(before))
+        });
+        self.spare = spare;
+        let (count, added) = result?;
         if count == 0 {
             return Err(FULL);
         }
-        *file.time = time;
-        let added = file.bytes.pieces().saturating_sub(before);
         self.used = self.used.saturating_add(in_64_bits(added));
         Ok(count)
     }
 
     fn clear(&mut self, file: Number, time: u64) -> Result<(), Error> {
         let file = self.file(file)?;
-        let freed = file.bytes.pieces();
-        *file.bytes = Bytes::default();
+        let mut old = mem::take(file.bytes);
         *file.time = time;
+        let freed = old.pieces();
+        self.spare.take_from(&mut old);
         self.used = self.used.saturating_sub(in_64_bits(freed));
         Ok(())
     }

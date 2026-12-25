@@ -71,6 +71,7 @@ use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::calls::SystemCalls;
 use runtime::clients::Clients;
 use runtime::either::Either;
+use runtime::reserve::has_memory;
 use runtime::root::{Root, RootCalls};
 use runtime::server::{Call, Context, Kept, Outcome, Server};
 use runtime::slots::FreeSlots;
@@ -88,6 +89,10 @@ type Answer = Either<terminal::Answer, streams::Answer>;
 
 /// How many bytes the server copies out of a buffer at a time.
 const PIECE: usize = 4_096;
+
+/// How many bytes must be free before the server keeps an admission, so that it does not run out
+/// of memory. An admission needs far less.
+const RESERVE: usize = 1 << 16;
 
 /// The size of each buffer.
 const PAGES: Pages = Pages::new(BUFFER_PAGES).unwrap();
@@ -276,6 +281,9 @@ impl<D: Display, C: RootCalls> TerminalServer<D, C> {
                 Answer::Close
             }
             Request::Admit { stream, program } => {
+                if !has_memory(RESERVE) {
+                    return Err(Error::LimitReached);
+                }
                 self.users.let_in(client, program, stream)?;
                 Answer::Admit
             }

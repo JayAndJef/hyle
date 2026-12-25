@@ -46,7 +46,7 @@ impl Init {
             let Ok(protocol::programs::Ending::Exited { code }) = ending else {
                 panic!("{ending:?}");
             };
-            // 101 is the code of a program that has panicked.
+            // 357 is the code of a program that has panicked.
             assert!(
                 code > 1000 && code >= last,
                 "only {code} Pages, before {last}"

@@ -9,8 +9,10 @@ A microkernel in Rust for 64-bit x86, in the style of seL4. It is at an early st
 You need `rustup`, `git`, a C linker, `xorriso` and `qemu-system-x86_64`.
 
 ```sh
-cargo xtask qemu
+cargo xtask run
 ```
+
+This opens locOS in a window. Type `help` there. `cargo xtask qemu` boots the program that tests the kernel instead.
 
 `cargo xtask` lists the other commands. Some need more tools:
 

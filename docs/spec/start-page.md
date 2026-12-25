@@ -46,7 +46,9 @@ A creator can do whatever it wants with a new program anyway. So a mistake here 
 2. Every word ends within the used bytes, and is UTF-8. After the last word, no used byte is left.
 3. The name of a stream is a valid name or empty, and its number is 0 exactly if the name is empty.
 
-If something is wrong, the program ends with the code 102. It cannot find out how many Pages it was given. So if the argument is no address of a Page, or fewer Pages are there than bytes 12 to 15 say, it crashes.
+If something is wrong, the program ends with the code 358, which is 256 + 102. After a panic, it is 357, or 256 + 101. A shell shows the lowest 8 bits. It cannot end with a code above 255 itself, so nobody can take its `exit` for such a failure.
+
+The program cannot find out how many Pages it was given. So if the argument is no address of a Page, or fewer Pages are there than bytes 12 to 15 say, it crashes.
 
 ## What the streams are for
 

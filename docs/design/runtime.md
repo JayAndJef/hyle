@@ -22,7 +22,8 @@
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `users` | Knows [who uses which stream](#the-users-of-streams) of a server | On the host |
 | `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
-| `panic` | Prints the reason of a panic, and ends the program with the code 101 | |
+| `reserve` | Says whether memory is left, before a server keeps something | On the host |
+| `panic` | Prints the reason of a panic, and ends the program with the code 357 | |
 | `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
 | `calls` | Two small traits: the system calls that `client` and `server` need | |
 | `stand_in` | Imitates the kernel and the root program for tests | On the host |
@@ -219,7 +220,7 @@ A `Printer` collects up to 32 characters for one request. It sends them earlier 
 | 2 | `connect("log")`, with slot 255 for the capability | 2, the number of the log server |
 | 3 | `write("the answer is 42\n")` through slot 255 | Success, and `[7] the answer is 42` is on the serial port |
 
-**A panic** prints its reason in the same way, and ends the program with 101. If printing the reason panics too, the handler does not print again, but ends the program at once.
+**A panic** prints its reason in the same way, and ends the program with 357. If printing the reason panics too, the handler does not print again, but ends the program at once.
 
 ## What a server keeps for its clients
 

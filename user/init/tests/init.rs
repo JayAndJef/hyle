@@ -25,6 +25,7 @@ use runtime::links::Links;
 use runtime::server::{Call, Outcome, Server};
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, Reachable, StandIn};
+use runtime::start::PANICKED;
 
 const PAGE: usize = 4096;
 /// The number of `init`.
@@ -45,7 +46,7 @@ struct Notes {
     given: BTreeMap<u64, ProgramNumber>,
     /// Who controls the terminal server with this number as a program.
     controls: BTreeMap<u64, ProgramNumber>,
-    /// Programs that end with 101 as soon as they run, by name, and how often.
+    /// Programs that panic as soon as they run, by name, and how often.
     broken: BTreeMap<String, u32>,
 }
 
@@ -216,7 +217,7 @@ impl World {
             left.map(|left| *left -= 1).is_some()
         };
         if is_broken {
-            return self.end(name, 101);
+            return self.end(name, PANICKED);
         }
         let notes = self.notes.clone();
         let server: Box<dyn Reachable> = match name {
@@ -511,7 +512,7 @@ fn each_ending_takes_those_along_who_depend_on_it() {
     for name in ALL {
         let (world, mut init) = started();
         let before = world.running();
-        world.end(name, 101);
+        world.end(name, PANICKED);
         init.step();
         world.check(&init);
         let mut expected = vec![name];
@@ -536,7 +537,7 @@ fn each_ending_takes_those_along_who_depend_on_it() {
         assert_eq!(changed(&before, &world), expected, "{name}");
         let log = &world.notes.borrow().log;
         assert!(
-            log.contains(&format!("init: {name} has ended with 101\n")),
+            log.contains(&format!("init: {name} has ended with 357\n")),
             "{log}"
         );
         for other in expected.iter().filter(|other| **other != name) {
@@ -550,7 +551,7 @@ fn each_ending_takes_those_along_who_depend_on_it() {
 fn after_a_crash_of_files_the_tools_are_there_again() {
     let (world, mut init) = started();
     for _ in 0..3 {
-        world.end("files", 101);
+        world.end("files", PANICKED);
         init.step();
         world.check(&init);
         let shell = world.running()["shell/4"];
@@ -565,7 +566,7 @@ fn five_crashes_within_a_minute_are_the_end() {
     let (world, mut init) = started();
     for crash in 1..=5 {
         world.time.set(world.time.get() + 14_000);
-        world.end("terminal/2", 101);
+        world.end("terminal/2", PANICKED);
         init.step();
         world.check(&init);
         assert_eq!(world.running().contains_key("terminal/2"), crash < 5);
@@ -576,7 +577,7 @@ fn five_crashes_within_a_minute_are_the_end() {
     assert!(world.notes.borrow().log.contains(end));
 
     // The others are still looked after.
-    world.end("shell/1", 101);
+    world.end("shell/1", PANICKED);
     init.step();
     assert_eq!(world.running().len(), 12);
 }
@@ -589,8 +590,11 @@ fn slow_crashes_and_a_shell_that_wants_to_end_do_not_count() {
         init.step();
         world.end("shell/3", 7);
         init.step();
+        // What `exit 101` gives, or `exit` after a tool that has panicked.
+        world.end("shell/3", 101);
+        init.step();
         world.time.set(world.time.get() + 15_000);
-        world.end("clock", 101);
+        world.end("clock", PANICKED);
         init.step();
         world.check(&init);
         assert_eq!(world.running().len(), 14);
@@ -720,7 +724,7 @@ proptest! {
             world.time.set(world.time.get() + 60_000);
             for index in round {
                 if world.running().contains_key(ALL[index]) {
-                    world.end(ALL[index], 101);
+                    world.end(ALL[index], PANICKED);
                 }
             }
             init.step();
@@ -728,5 +732,39 @@ proptest! {
             prop_assert!(world.running().keys().eq(ALL.iter()));
             prop_assert_eq!(world.root.server().created(), 14);
         }
+    }
+}
+
+/// The log server and another program end together, and the next log server ends at once.
+#[test]
+fn no_message_is_lost_when_the_log_server_ends_twice() {
+    let (world, mut init) = started();
+    world.notes.borrow_mut().broken.insert("log".to_owned(), 1);
+    world.end("log", PANICKED);
+    world.end("terminal/2", PANICKED);
+    for _ in 0..5 {
+        init.step();
+        world.clone().settle(1);
+    }
+    world.check(&init);
+    let log = &world.notes.borrow().log;
+    assert!(log.contains("terminal/2 has ended with 357"), "{log}");
+}
+
+/// The file server keeps at most 64 admissions for `init`.
+#[test]
+fn a_failed_start_leaves_no_admission() {
+    for refused in 2..40 {
+        let (world, mut init) = started();
+        for _ in 0..70 {
+            world.time.set(world.time.get() + 60_000);
+            world.end("shell/1", 0);
+            let mut server = world.root.server();
+            server.refuse_program_after(ProgramNumber::INIT, refused, Error::OutOfMemory);
+            drop(server);
+            init.step();
+        }
+        let log = &world.notes.borrow().log;
+        assert!(world.running().contains_key("shell/1"), "{refused}: {log}");
     }
 }

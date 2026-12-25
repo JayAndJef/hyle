@@ -90,10 +90,10 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | `cd [folder]` | Changes the current folder. Without an argument to `/home`, and `cd -` to the one before, which it also prints. With more than one argument, the result is 2 |
 | `pwd` | Prints the current folder. It ignores arguments that are no options |
 | `echo [-n] [words]` | Prints its arguments, with one space between two. With `-n` without a new line at the end |
-| `exit [number]` | Ends the shell with the lowest 8 bits of this number, or with the last result. [`init`](init.md) starts a new one. With an argument that is no number, or more than one, the shell goes on with the result 2, and the rest of the line does not run |
+| `exit [number]` | Ends the shell with the lowest 8 bits of this number, or with the last result. [`init`](init.md) starts a new one. With an argument that is no number, the result is 2 and the line goes on. With more than one, the result is 2 as well, but the rest of the line does not run |
 | `help` | Lists the commands. This is the only one that prints something else than bash |
 
-**`echo`** takes every argument at the start for an option if it consists of `-` and one or more `n`, such as `-nn`. If there is also an `e` or `E` among these letters, and no other, that would be an option of bash which this shell does not have. Then the result is 2. For the other three, an argument that starts with `-` is refused in the same way, apart from `cd -` and negative numbers.
+**`echo`** takes every argument at the start for an option if it consists of `-` and one or more `n`, such as `-nn`. If there is also an `e` or `E` among these letters, and no other, that would be an option of bash which this shell does not have. Then the result is 2. For the other three, an argument that starts with `-` is refused in the same way, apart from `cd -` and negative numbers. If the option stands in the line as it is, the whole line is refused before anything runs. If it comes from a `*`, that shows only when the command runs.
 
 **In a pipeline,** the shell starts `/bin/echo` for `echo`, which prints the same.
 

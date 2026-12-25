@@ -295,8 +295,9 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
                     Ok((Kind::File(number), _)) => Some(number),
                     _ => None,
                 };
-                self.close(target, to.stream);
-                copied.then_some(number)
+                // Both happen, also if the first one has failed.
+                let is_closed = self.close(target, to.stream);
+                (copied && is_closed).then_some(number)
             }
             Err(failure) if failure == IS_A_FOLDER.into() => {
                 self.tool
@@ -308,8 +309,11 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
                 None
             }
         };
-        self.close(source, from);
-        copied
+        if self.close(source, from) {
+            copied
+        } else {
+            None
+        }
     }
 
     /// Copies all bytes from one stream into another. Both come with their paths. Returns
@@ -331,11 +335,12 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
         }
     }
 
-    /// Closes a stream. A program can have only 32 of them.
-    fn close(&self, path: &str, stream: Stream<'_, C>) {
-        // All bytes have arrived before, so this changes nothing for the result.
-        if let Err(failure) = stream.close() {
+    /// Closes a stream. A program can have only 32 of them. Returns `false` after a message.
+    fn close(&self, path: &str, stream: Stream<'_, C>) -> bool {
+        let result = stream.close();
+        if let Err(failure) = result {
             self.tool.report(path, failure);
         }
+        result.is_ok()
     }
 }

@@ -1163,7 +1163,7 @@ mod tests {
         }
         for text in [
             "[1] init: all checks passed: 4\nroot: init ended with code 0\n",
-            "root: init ended with code 101\r\n",
+            "root: init ended with code 357\r\n",
         ] {
             assert!(init_has_ended(text), "{text}");
         }
