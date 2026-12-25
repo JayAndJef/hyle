@@ -4,7 +4,7 @@ The file server keeps files and folders in one tree. It is an ordinary program, 
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** a disk. All files are in RAM, so they are gone when the server ends. There are no users, no links, no permissions for single files, and nobody hears when a file changes.
+**Not done:** making a new file system on a disk. There are no users, no links, no permissions for single files, and nobody hears when a file changes.
 
 ## The tree
 
@@ -24,6 +24,19 @@ The server follows a path from name to name, and every folder on the way must ex
 **A path must stay reachable.** Written from the top of the tree and without `.` and `..`, it can have 4,096 bytes, with the `/` at its start.
 
 **What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed.
+
+## Where files are kept
+
+**On [the disk](disk.md),** if there is one with a file system of the kind RedoxFS. Only `/bin` is always in RAM, and `init` fills it at each start. If the disk has a folder `bin` too, nobody can see it.
+
+- **What a request has changed is stored when its answer comes,** also if the power fails right after that. A request that is interrupted has done everything or nothing. For `write`, that is each request by itself: a program that writes a long file with many requests can leave half of it.
+- So a program that replaces an important file writes a new one, and then calls [`rename`](#rename).
+- If the disk fails, the request fails with `DiskFailed`, and has changed nothing that a later request can see. If the server `disk` has ended, all requests that need it fail in this way until `init` has started it again. Nothing has to be opened again after that.
+- After `DiskFailed` for something that changes files, it is open whether the change is there after a restart of the computer.
+
+**In RAM,** if there is no disk, it cannot be read, or it holds something else. The server writes the reason to the log. Then all files are gone when the server ends. **It never changes a disk that it does not understand.**
+
+If the disk can only be read, so can the files on it: every change fails with `NotAllowed`.
 
 ## What a program sees
 
@@ -86,6 +99,7 @@ Besides the [errors that all servers share](protocol.md#errors), the protocol ha
 | 103 | `Full` | The server has no room left for this |
 | 104 | `TooFar` | The position is more than 1 MiB behind the end of the file |
 | 105 | `PathTooLong` | From the top of the tree on, the path has more than 4,096 bytes |
+| 106 | `DiskFailed` | [The disk](#where-files-are-kept) does not work. Every operation that needs a file can fail with it |
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
 
@@ -268,7 +282,7 @@ Error: the caller has no buffer, or sees nothing: `NotAllowed`.
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages the server has for files | How many of them are free | 0 | 0 |
 
-A file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
+On a disk, these are its blocks, which have the size of a Page. `/bin` does not count there. In RAM, a file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
 
 ## Reading and writing
 
@@ -283,7 +297,8 @@ The server expects a [start page](start-page.md#settings-for-servers) with this 
 
 | Name | Means | Built in |
 |---|---|---|
-| `limit` | How many Pages it has for files | 4,096 |
+| `limit` | How many Pages it has for files in RAM | 4,096 |
+| `disk` | `yes`: use [the disk](#where-files-are-kept). `no`: keep everything in RAM | `no` |
 
 It can serve 128 programs at once. The next one gets `LimitReached`. A program that starts many others can use up these places, and all of the room for files.
 

@@ -60,7 +60,9 @@ The runtime connects to the service of a stream when the program first uses it.
 
 **A program without a start page prints to [the log](log-server.md)** with all four. So does a server that has a start page without streams, if it may connect to `log`.
 
-**If a stream has gone,** the text is lost and the program goes on. A tool that wants to know uses the functions that return an error.
+**If nobody can read the text any more,** because `stdout` leads to [a pipe without a reader](pipes.md#when-nobody-reads), `print!` ends the program with the code 141.
+
+**If a stream has gone** in another way, the text is lost and the program goes on. A tool that wants to know uses the functions that return an error.
 
 ## Example
 
