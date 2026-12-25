@@ -1025,6 +1025,8 @@ impl RootStandIn {
         program.ended_after = self.ended;
         self.ended += 1;
         program.pages.clear();
+        // Now others can have it.
+        program.devices = Some(Vec::new());
         self.services.retain(|(_, server)| *server != number);
         self.shares
             .retain(|_, share| share.owner != number && share.to != number);
