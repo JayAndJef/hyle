@@ -25,6 +25,7 @@ runtime = { path = "../runtime", features = ["heap"] }
 files = { path = "../files" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 runtime = { path = "../runtime", features = ["stand-in"] }
+settings = { path = "../../crates/settings" }
 terminal = { path = "../terminal" }
 
 [lints]

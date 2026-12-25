@@ -12,6 +12,7 @@
 //! | `src/typing.rs` | Reading a line, with the three above |
 //! | `src/running.rs` | Running a line: redirections, and waiting for the end of a program |
 //! | `src/starting.rs` | Starting one program, with everything that it gets |
+//! | `src/settings.rs` | Reading the words of the start page, and making the prompt |
 //! | `src/built_in.rs` | `cd`, `pwd`, `echo`, `exit` and `help` |
 //! | `src/bin/shell.rs` | The program around it |
 //! | `tests/shell` | The tests, for any system |
@@ -36,11 +37,13 @@ pub mod language;
 pub mod names;
 pub mod replace;
 mod running;
+mod settings;
 mod starting;
 mod typing;
 pub mod view;
 
 pub use running::{CrashText, Shell, Signals, meaning};
+pub use settings::{Ignored, Settings};
 
 use protocol::files::{IS_A_FOLDER, NOT_A_FOLDER, PATH_TOO_LONG};
 use protocol::{Error, Failure};

@@ -11,5 +11,6 @@ mod editor;
 mod language;
 mod replace;
 mod running;
+mod settings;
 mod stand_ins;
 mod view;

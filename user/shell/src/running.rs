@@ -1,6 +1,5 @@
 //! Running lines: redirections, commands, and waiting for the end of a program.
 
-use alloc::format;
 use alloc::string::String;
 use core::fmt::{self, Write as _};
 use core::num::NonZeroU64;
@@ -21,6 +20,7 @@ use crate::language::{self, Redirection, RedirectionKind, parse};
 use crate::names::{BUILT_IN, belongs_to_bash};
 use crate::reason;
 use crate::replace::{TooLong, replace, replace_name};
+use crate::settings::Settings;
 use crate::typing::{Typed, Typing};
 use crate::view::View;
 
@@ -76,6 +76,8 @@ pub struct Shell<'a, C, S> {
     pub(crate) last: u8,
     /// The folder before the last `cd`.
     pub(crate) folder_before: Option<String>,
+    /// What the start page says.
+    settings: Settings,
 }
 
 /// The files that the redirections of one command have opened.
@@ -124,7 +126,13 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
             typing: Typing::new(View::new(terminal.size()?)),
             last: 0,
             folder_before: None,
+            settings: Settings::default(),
         })
+    }
+
+    /// Changes the settings. [`new`](Self::new) begins with those that are built in.
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
     }
 
     /// Returns the result of the last command.
@@ -148,7 +156,7 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
                 out.finish()
             };
             let typed = self.typing.read(
-                &format!("{folder}$ "),
+                &self.settings.prompt(&folder),
                 self.terminal,
                 self.files,
                 &mut self.signals,
