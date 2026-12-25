@@ -20,7 +20,7 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 24] = [
+const GUARDED: [&str; 25] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
@@ -37,6 +37,7 @@ const GUARDED: [&str; 24] = [
     "user/init/tests",
     "user/shell/tests",
     "user/tools/tests",
+    "user/edit/tests",
     "user/files/tests",
     "user/pipes/tests",
     "user/pci/tests",
@@ -49,7 +50,7 @@ const GUARDED: [&str; 24] = [
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
 /// that end with one of the others may contain it. If there are no others, none may.
-const UNSAFE: [(&str, &[&str]); 17] = [
+const UNSAFE: [(&str, &[&str]); 18] = [
     ("crates", &["mem.rs"]),
     ("user/root", &["window.rs"]),
     (
@@ -63,6 +64,8 @@ const UNSAFE: [(&str, &[&str]); 17] = [
     ("user/init", &["bin/init.rs"]),
     ("user/shell", &[]),
     ("user/tools", &[]),
+    // One of its tests limits the memory, with an allocator of its own.
+    ("user/edit", &["edit/memory.rs"]),
     ("user/files", &[]),
     ("user/pipes", &[]),
     ("user/pci", &[]),

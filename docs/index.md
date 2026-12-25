@@ -26,9 +26,10 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/init` | [The first program](spec/init.md), which starts all others |
 | `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting](spec/power.md) |
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
+| `user/pci`, `user/disk` | The servers for [the settings of devices](spec/pci.md) and for [the disk](spec/disk.md) |
 | `user/files` | [The file server](spec/files.md) |
 | `user/pipes` | [The server for pipes](spec/pipes.md) |
-| `user/shell`, `user/tools` | [The shell](spec/shell.md) and [the programs in `/bin`](spec/tools.md) |
+| `user/shell`, `user/tools`, `user/edit` | [The shell](spec/shell.md), [the programs in `/bin`](spec/tools.md) and [the editor](spec/tools.md#edit) |
 | `user/system-test` | A test of the whole system: a first program that takes the place of `init`, and its helper |
 | `user/ktest` | The program that tests the kernel in QEMU |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
@@ -52,4 +53,4 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`settings`](api/settings/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`files`](api/files/index.html), [`pipes`](api/pipes/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`settings`](api/settings/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`pci`](api/pci/index.html), [`disk`](api/disk/index.html), [`files`](api/files/index.html), [`pipes`](api/pipes/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`edit`](api/edit/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).

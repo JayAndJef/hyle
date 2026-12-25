@@ -887,9 +887,9 @@ const FILES: [(&str, &str); 12] = [
 ];
 
 /// The programs that `init` puts into `/bin`.
-const TOOLS: [&str; 22] = [
-    "cat", "clear", "cp", "crash", "date", "df", "echo", "find", "free", "grep", "head", "ls",
-    "mkdir", "mv", "ps", "reboot", "rm", "sleep", "sort", "spin", "tail", "wc",
+const TOOLS: [&str; 23] = [
+    "cat", "clear", "cp", "crash", "date", "df", "echo", "edit", "find", "free", "grep", "head",
+    "ls", "mkdir", "mv", "ps", "reboot", "rm", "sleep", "sort", "spin", "tail", "wc",
 ];
 
 /// The file with the settings of the system, which goes into the archive.

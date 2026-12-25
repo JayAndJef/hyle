@@ -18,7 +18,7 @@ pub const PROGRAM_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// the system with its helper, all servers, and the client of the example server. They cannot be
 /// built in one call with `ktest` or `root`: each of those has a panic handler of its own, and
 /// cargo would give all of them that of the runtime.
-pub const PROGRAM_PACKAGES: [&str; 32] = [
+pub const PROGRAM_PACKAGES: [&str; 34] = [
     "-p",
     "system-test",
     "-p",
@@ -49,8 +49,10 @@ pub const PROGRAM_PACKAGES: [&str; 32] = [
     "shell",
     "-p",
     "tools",
+    "-p",
+    "edit",
     "--features",
-    "init/program,shell/program,tools/program,example/program,log/program,clock/program,pci/program,disk/program,files/program,pipes/program,keyboard/program,power/program,screen/program,terminal/program",
+    "init/program,shell/program,tools/program,edit/program,example/program,log/program,clock/program,pci/program,disk/program,files/program,pipes/program,keyboard/program,power/program,screen/program,terminal/program",
 ];
 
 /// Returns the top folder of the repository.

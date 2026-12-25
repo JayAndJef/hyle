@@ -9,6 +9,7 @@ members = [
     "kernel",
     "user/clock",
     "user/disk",
+    "user/edit",
     "user/example",
     "user/files",
     "user/init",

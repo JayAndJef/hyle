@@ -480,8 +480,8 @@ fn pipelines(person: &mut Person) -> Result {
         person.expect(line, &[])?;
     }
     person.expect(
-        "cat big one big big > more; mv more big; wc -c big",
-        &["15367 big"],
+        "cat big one big big > more; mv more big; wc -c < big",
+        &["15367"],
     )?;
     let line = "cat big big big big big big big big big big | cat | wc -l";
     person.expect(line, &["15370"])?;

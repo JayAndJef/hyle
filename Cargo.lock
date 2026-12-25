@@ -280,6 +280,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "edit"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "files",
+ "proptest",
+ "protocol",
+ "runtime",
+ "terminal",
+]
+
+[[package]]
 name = "endian-num"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
