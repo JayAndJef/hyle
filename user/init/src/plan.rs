@@ -1,14 +1,35 @@
 //! Which programs there are, what they may do, and who depends on whom.
 //!
-//! This is the table of `docs/spec/init.md`. Everything that can become a setting later stands
-//! here.
+//! This is the table of `docs/spec/init.md`. [`built_in`] has what `system.conf` can change.
 
-use protocol::programs::{Permission, PortRange};
+use protocol::programs::Permission;
 use protocol::terminal::TerminalNumber;
-use protocol::{Name, clock, files, keyboard, log, power, screen};
+use protocol::{Name, clock, disk, files, keyboard, log, pci, pipes, power, screen};
+use settings::{Interrupts, Memory, Ports, Share};
 
-/// How many programs there are: six servers, four terminals and four shells.
-pub const COUNT: usize = 14;
+/// How many programs there are: nine servers, four terminals and four shells.
+pub const COUNT: usize = 17;
+
+/// How many entries the settings have. All terminals have one together, and so have the shells.
+pub const KINDS: usize = 11;
+
+/// The name of all terminals in the settings, and of their file in the archive.
+const TERMINAL: &str = "terminal";
+
+/// The same for the shells.
+const SHELL: &str = "shell";
+
+/// The priority of all tools, so a shell needs a higher one.
+const TOOL_PRIORITY: u64 = 20;
+
+/// The interrupt of the disk. It is the first one that a device can send as a message.
+const DISK_INTERRUPT: u64 = 128;
+
+/// How much `files` gets of what is left after all numbers of Pages.
+const FILES_SHARE: Share = Share::new(2, 6).unwrap();
+
+/// How much each shell gets of it.
+const SHELL_SHARE: Share = Share::new(1, 6).unwrap();
 
 /// One of the programs that `init` keeps running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,8 +38,14 @@ pub enum Program {
     Log,
     /// The clock server.
     Clock,
+    /// The server that finds the devices.
+    Pci,
+    /// The driver of the disk.
+    Disk,
     /// The file server.
     Files,
+    /// The server for pipes.
+    Pipes,
     /// The power server.
     Power,
     /// The keyboard server.
@@ -31,18 +58,6 @@ pub enum Program {
     Shell(TerminalNumber),
 }
 
-/// How much of the RAM that `init` can give away a program gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Share {
-    /// So many Pages. These come first.
-    Pages(u64),
-    /// So many sixths of what is left after them.
-    Sixths(u64),
-}
-
-/// The most services that a program may use or offer here.
-const MOST_SERVICES: usize = 5;
-
 impl Program {
     /// All programs, in the order in which they are started. Nobody depends on a later one.
     pub const ALL: [Self; COUNT] = {
@@ -50,7 +65,10 @@ impl Program {
         [
             Self::Log,
             Self::Clock,
+            Self::Pci,
+            Self::Disk,
             Self::Files,
+            Self::Pipes,
             Self::Power,
             Self::Keyboard,
             Self::Screen,
@@ -65,18 +83,21 @@ impl Program {
         ]
     };
 
-    /// Returns the name of its file in the archive.
+    /// Returns the name of its file in the archive, which is also its name in the settings.
     #[must_use]
     pub const fn file(self) -> &'static str {
         match self {
             Self::Log => log::SERVICE,
             Self::Clock => clock::SERVICE,
+            Self::Pci => pci::SERVICE,
+            Self::Disk => disk::SERVICE,
             Self::Files => files::SERVICE,
+            Self::Pipes => pipes::SERVICE,
             Self::Power => power::SERVICE,
             Self::Keyboard => keyboard::SERVICE,
             Self::Screen => screen::SERVICE,
-            Self::Terminal(_) => "terminal",
-            Self::Shell(_) => "shell",
+            Self::Terminal(_) => TERMINAL,
+            Self::Shell(_) => SHELL,
         }
     }
 
@@ -95,36 +116,25 @@ impl Program {
         }
     }
 
-    /// Returns its priority. A server has a higher one than its clients, and a driver has a
-    /// higher one than other servers.
+    /// Returns the servers to which it may connect, by their [files](Self::file). A shell gets
+    /// its own terminal alone.
     #[must_use]
-    pub const fn priority(self) -> u64 {
+    pub const fn uses(self) -> &'static [&'static str] {
         match self {
-            Self::Log => 58,
-            Self::Keyboard => 56,
-            Self::Clock => 55,
-            Self::Screen => 54,
-            Self::Power => 53,
-            Self::Files => 52,
-            Self::Terminal(_) => 50,
-            Self::Shell(_) => 40,
-        }
-    }
-
-    /// Returns how much memory it gets, on a screen with `width` pixels in a row. A server that
-    /// has a buffer for each client needs 16 Pages for each of them. A shell needs most of its
-    /// share for the tools.
-    ///
-    /// A terminal keeps 1,000 old lines and two screens, with up to 16 bytes for each character.
-    /// The smallest characters are 8 pixels wide, so that is 0.6 Pages for each pixel of a row.
-    #[must_use]
-    pub const fn share(self, width: u32) -> Share {
-        match self {
-            Self::Log | Self::Clock | Self::Keyboard | Self::Power => Share::Pages(500),
-            Self::Screen => Share::Pages(1_500),
-            Self::Terminal(_) => Share::Pages(1_600 + width as u64 * 3 / 5),
-            Self::Files => Share::Sixths(2),
-            Self::Shell(_) => Share::Sixths(1),
+            Self::Log => &[],
+            Self::Clock | Self::Pci | Self::Pipes | Self::Power | Self::Keyboard => &[log::SERVICE],
+            Self::Disk => &[log::SERVICE, clock::SERVICE, pci::SERVICE],
+            Self::Files => &[log::SERVICE, clock::SERVICE, disk::SERVICE],
+            Self::Screen => &[log::SERVICE, keyboard::SERVICE],
+            Self::Terminal(_) => &[log::SERVICE, screen::SERVICE],
+            Self::Shell(_) => &[
+                log::SERVICE,
+                files::SERVICE,
+                clock::SERVICE,
+                pipes::SERVICE,
+                power::SERVICE,
+                TERMINAL,
+            ],
         }
     }
 
@@ -133,9 +143,12 @@ impl Program {
     #[must_use]
     pub fn needs(self, other: Self) -> bool {
         match self {
+            Self::Disk => other == Self::Pci,
             Self::Screen => other == Self::Keyboard,
             Self::Terminal(_) => other == Self::Screen,
-            Self::Shell(number) => other == Self::Files || other == Self::Terminal(number),
+            Self::Shell(number) => {
+                [Self::Files, Self::Pipes, Self::Terminal(number)].contains(&other)
+            }
             _ => false,
         }
     }
@@ -143,27 +156,32 @@ impl Program {
     /// Returns whether the program is of any use without a screen.
     #[must_use]
     pub const fn works_without_screen(self) -> bool {
-        matches!(self, Self::Log | Self::Clock | Self::Files | Self::Power)
+        !matches!(
+            self,
+            Self::Keyboard | Self::Screen | Self::Terminal(_) | Self::Shell(_)
+        )
+    }
+
+    /// Returns whether the program starts only when `init` knows the settings of the user. The
+    /// others must run before, because the settings are in a file.
+    #[must_use]
+    pub const fn waits_for_settings(self) -> bool {
+        !matches!(
+            self,
+            Self::Log | Self::Clock | Self::Pci | Self::Disk | Self::Files
+        )
     }
 
     /// Calls `each` with every service that it may offer or connect to.
     pub fn services(self, mut each: impl FnMut(Name, Permission)) {
-        let connects: [Option<Self>; MOST_SERVICES] = match self {
-            Self::Log => [None; MOST_SERVICES],
-            Self::Clock | Self::Power | Self::Keyboard => [Some(Self::Log), None, None, None, None],
-            Self::Files => [Some(Self::Log), Some(Self::Clock), None, None, None],
-            Self::Screen => [Some(Self::Log), Some(Self::Keyboard), None, None, None],
-            Self::Terminal(_) => [Some(Self::Log), Some(Self::Screen), None, None, None],
-            Self::Shell(number) => [
-                Some(Self::Log),
-                Some(Self::Files),
-                Some(Self::Clock),
-                Some(Self::Power),
-                Some(Self::Terminal(number)),
-            ],
-        };
-        for name in connects.into_iter().flatten().filter_map(Self::name) {
-            each(name, Permission::Connect);
+        for server in self.uses() {
+            let name = match self {
+                Self::Shell(number) if *server == TERMINAL => Self::Terminal(number).name(),
+                _ => Name::new(server),
+            };
+            if let Some(name) = name {
+                each(name, Permission::Connect);
+            }
         }
         if !matches!(self, Self::Shell(_))
             && let Some(name) = self.name()
@@ -171,32 +189,82 @@ impl Program {
             each(name, Permission::Offer);
         }
     }
+}
 
-    /// Returns the ports of its device.
-    #[must_use]
-    pub const fn ports(self) -> Option<PortRange> {
-        match self {
-            Self::Log => PortRange::new(log::FIRST_PORT, log::PORT_COUNT),
-            Self::Clock => PortRange::new(clock::FIRST_PORT, clock::PORT_COUNT),
-            Self::Keyboard => PortRange::new(keyboard::FIRST_PORT, keyboard::PORT_COUNT),
-            Self::Power => PortRange::new(power::PORT, 1),
-            _ => None,
-        }
-    }
-
-    /// Returns the number of its interrupt.
-    #[must_use]
-    pub const fn interrupt(self) -> Option<u64> {
-        match self {
-            Self::Clock => Some(clock::INTERRUPT),
-            Self::Keyboard => Some(keyboard::INTERRUPT),
-            _ => None,
-        }
-    }
+/// Returns what `system.conf` can change, as it is without that file, on a screen with `width`
+/// pixels in a row. Each entry has the name of a [file](Program::file).
+///
+/// **Priorities:** a server has a higher one than its clients, and a driver has a higher one
+/// than other servers.
+///
+/// **Memory:** a server that has a buffer for each client needs 16 Pages for each of them.
+/// `pipes` needs 16 more for each pipe, and four shells with 7 commands each need 1,100 in all.
+/// A shell needs most of its share for the tools. A terminal keeps 1,000 old lines and two
+/// screens, with up to 16 bytes for each character. The smallest characters are 8 pixels wide,
+/// so that is 0.6 Pages for each pixel of a row.
+#[must_use]
+pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
+    let [number, ..] = TerminalNumber::ALL;
+    let entry = |program: Program, priority, memory| settings::Program {
+        name: program.file(),
+        count: 1,
+        uses: program.uses(),
+        priority,
+        lowest_priority: 1,
+        memory,
+        ports: None,
+        interrupts: Interrupts::default(),
+    };
+    let ports = |first: u64, count: u64| Ports::new(first, first.saturating_add(count - 1));
+    let interrupt = |number| Interrupts::new([number]).unwrap_or_default();
+    let terminal = u64::from(width).saturating_mul(3) / 5;
+    [
+        settings::Program {
+            ports: ports(log::FIRST_PORT, log::PORT_COUNT),
+            ..entry(Program::Log, 58, Memory::Pages(500))
+        },
+        settings::Program {
+            ports: ports(clock::FIRST_PORT, clock::PORT_COUNT),
+            interrupts: interrupt(clock::INTERRUPT),
+            ..entry(Program::Clock, 55, Memory::Pages(500))
+        },
+        entry(Program::Pci, 57, Memory::Pages(500)),
+        settings::Program {
+            interrupts: interrupt(DISK_INTERRUPT),
+            ..entry(Program::Disk, 54, Memory::Pages(500))
+        },
+        entry(Program::Files, 52, Memory::Share(FILES_SHARE)),
+        entry(Program::Pipes, 51, Memory::Pages(2_000)),
+        settings::Program {
+            ports: ports(power::PORT, 1),
+            ..entry(Program::Power, 53, Memory::Pages(500))
+        },
+        settings::Program {
+            ports: ports(keyboard::FIRST_PORT, keyboard::PORT_COUNT),
+            interrupts: interrupt(keyboard::INTERRUPT),
+            ..entry(Program::Keyboard, 56, Memory::Pages(500))
+        },
+        entry(Program::Screen, 54, Memory::Pages(1_500)),
+        settings::Program {
+            count: 4,
+            ..entry(
+                Program::Terminal(number),
+                50,
+                Memory::Pages(terminal.saturating_add(1_600)),
+            )
+        },
+        settings::Program {
+            count: 4,
+            lowest_priority: TOOL_PRIORITY + 1,
+            ..entry(Program::Shell(number), 40, Memory::Share(SHELL_SHARE))
+        },
+    ]
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]
@@ -209,25 +277,63 @@ mod tests {
     }
 
     #[test]
+    fn every_program_has_its_settings() {
+        let table = built_in(1_280);
+        for entry in table {
+            let programs = Program::ALL.into_iter();
+            let count = programs.filter(|one| one.file() == entry.name).count();
+            assert_eq!(count, usize::try_from(entry.count).unwrap(), "{entry:?}");
+        }
+        assert_eq!(table.iter().map(|one| one.count).sum::<u32>(), 17);
+    }
+
+    #[test]
     fn every_server_has_a_higher_priority_than_its_clients() {
-        for client in Program::ALL {
-            client.services(|name, permission| {
-                if permission == Permission::Connect {
-                    let server = Program::ALL
-                        .into_iter()
-                        .find(|one| one.name() == Some(name));
-                    assert!(server.is_some_and(|server| server.priority() > client.priority()));
-                }
-            });
+        let table = built_in(1_280);
+        for client in &table {
+            for server in table.iter().filter(|one| client.uses.contains(&one.name)) {
+                assert!(server.priority > client.priority, "{client:?} {server:?}");
+            }
+            assert!(client.priority >= client.lowest_priority, "{client:?}");
+        }
+    }
+
+    /// The file in the image says what is built in. So nobody reads a wrong number there.
+    #[test]
+    fn the_file_in_the_image_changes_nothing() {
+        let text = include_str!("../system.conf");
+        let table = built_in(1_280);
+        let entry = |name| table.iter().find(|entry| entry.name == name).unwrap();
+        // Without its values, only the file counts.
+        let empty = table.map(|entry| settings::Program {
+            memory: Memory::Pages(1),
+            ports: None,
+            interrupts: Interrupts::default(),
+            ..entry
+        });
+        let read = settings::system(text.as_bytes(), &empty, |mistake| panic!("{mistake:?}"));
+        for program in read {
+            if program.name == TERMINAL {
+                assert_eq!(program.memory, Memory::Pages(1));
+                assert_eq!(entry(TERMINAL).memory, Memory::Pages(2_368));
+                assert!(text.contains("# terminal.memory = 2368\n"));
+            } else {
+                assert_eq!(program, *entry(program.name));
+            }
+            let line = format!("\n{}.priority = {}\n", program.name, program.priority);
+            assert!(text.contains(&line), "{line}");
         }
     }
 
     #[test]
     fn the_shares_are_a_whole() {
-        let sixths = Program::ALL.map(|program| match program.share(1_280) {
-            Share::Pages(_) => 0,
-            Share::Sixths(sixths) => sixths,
+        let shares = built_in(1_280).map(|one| match one.memory {
+            Memory::Pages(pages) => {
+                assert!(pages > 0, "{one:?}");
+                0
+            }
+            Memory::Share(share) => share.of(6_000) * u64::from(one.count),
         });
-        assert_eq!(sixths.iter().sum::<u64>(), 6);
+        assert_eq!(shares.iter().sum::<u64>(), 6_000);
     }
 }

@@ -44,6 +44,7 @@ fn table() -> [Program<'static>; 11] {
         count: 1,
         uses,
         priority,
+        lowest_priority: 1,
         memory: Memory::Pages(500),
         ports: None,
         interrupts: Interrupts::default(),
@@ -84,6 +85,7 @@ fn table() -> [Program<'static>; 11] {
         },
         Program {
             count: 4,
+            lowest_priority: 21,
             memory: share(1),
             ..server(
                 "shell",

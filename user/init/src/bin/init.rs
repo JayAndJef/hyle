@@ -56,6 +56,15 @@ impl System for Computer {
         }
         let _ = self.root.wait(program);
     }
+
+    /// Does the same again and again. This does not depend on the clock server, which can be
+    /// missing.
+    fn pause(&mut self, milliseconds: u64, priority: u64) {
+        let end = self.milliseconds().saturating_add(milliseconds);
+        while self.milliseconds() < end {
+            self.settle(priority);
+        }
+    }
 }
 
 /// Starts everything. `archive_size` is the size of the archive in bytes.

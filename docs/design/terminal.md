@@ -46,7 +46,7 @@ These are seven steps, but only one small message each. Nobody can type so fast 
 | `colours = light` | `screen` | `colours=light` |
 | `prompt = "> "` | Each `shell` | `prompt=> `, without the quotes |
 
-**Not done:** `init` does not read the file yet. So everything that is built in counts.
+**So `files` must run before the keyboard and the screen.** `init` reads the file once, right after `files` has answered for the first time, and starts everything else after that. If `files` never answers, what is built in counts, and there are terminals all the same.
 
 **A terminal knows nothing about `colours`.** It asks `screen` for colour 7 on colour 0, whatever that looks like. `screen` exchanges the colours at the last moment, when it turns their numbers into pixels. So nothing else has to know which way round they are.
 

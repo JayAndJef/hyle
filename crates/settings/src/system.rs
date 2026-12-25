@@ -30,8 +30,11 @@ pub struct Program<'a> {
     /// The names of the servers that it uses. It must have a lower priority than each of them.
     /// A name that is not in the table does not count.
     pub uses: &'a [&'a str],
-    /// `….priority`, from 1 to 61.
+    /// `….priority`, from [`lowest_priority`](Self::lowest_priority) to 61.
     pub priority: u64,
+    /// The lowest priority that the file can choose, at least 1. A program that starts others
+    /// must stay above them.
+    pub lowest_priority: u64,
     /// `….memory`.
     pub memory: Memory,
     /// `….ports`.
@@ -183,6 +186,7 @@ struct Lines {
 ///     count: 1,
 ///     uses: &[],
 ///     priority: 58,
+///     lowest_priority: 1,
 ///     memory: Memory::Pages(500),
 ///     ports: None,
 ///     interrupts: Interrupts::default(),
@@ -213,7 +217,8 @@ pub fn system<'a, const N: usize>(
         let (program, lines) = found.ok_or(Reason::UnknownName)?;
         match setting {
             "priority" => {
-                let priority = number(value).filter(|one| (1..=MAX_PRIORITY).contains(one));
+                let allowed = program.lowest_priority..=MAX_PRIORITY;
+                let priority = number(value).filter(|one| allowed.contains(one));
                 program.priority = priority.ok_or(Reason::WrongValue)?;
                 lines.priority = Some(line);
             }
