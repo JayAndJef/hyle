@@ -1,0 +1,362 @@
+# The process server
+
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 1.
+
+What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
+
+**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing interrupts and device memory to a program, handing over a running program to another creator, and a setting for the largest number of programs. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
+
+## The life of a program
+
+| State | Meaning | How it is left |
+|---|---|---|
+| New | [`create`](#create) has made it. It has memory, but does not run | `begin`, `stop`, or its creator ends |
+| Running | `begin` has started it | It [ends](#how-a-program-ends), or a program above it has ended and its turn comes |
+| Ending | Its Thread is destroyed. The root program is cleaning up | Everything that belongs to it is gone |
+| Ended | Its memory is free again. Its number and its result are kept | Its creator has asked for the result with `wait` |
+
+**The creator** of a program is the one that has called `create`. A program, those that it has created, those that they have created, and so on are a **family**. If a program ends, [its whole family ends](#how-a-program-ends). So the creator of a program is always there.
+
+**How many programs there can be** follows from the RAM: one for every 80 Pages that the kernel has given to the root program, but at most 4,096. This counts all states, and `init`. A program further down in a family that ends counts until it is cleaned up. 80 Pages are the least that a program can have, so with less than 1.25 GiB, the memory runs out first.
+
+No program ever gets the highest number, 2^48 − 1. The root program uses it for itself.
+
+### What a program gives to others
+
+A program can only give away what it has. The [limit](memory-server.md#the-limit) of a new program is taken out of the limit of its creator:
+
+- **From `create` on,** the whole limit of the new program counts for the creator, also what the new program does not use.
+- **When the program ends,** nothing changes until its whole family is gone. Then it counts as 80 Pages, until its creator has asked for the result with `wait`. After that it counts as nothing.
+- **What counts for a program that ends** needs no rule of its own. All of it is a part of that program's limit, and comes back with it.
+
+So a family never has more than the limit of its first program.
+
+**Example:** program 5 creates program 6 with a limit of 1,000 Pages, and 6 creates 7 with 600.
+
+| Step | Counts for 5 | Counts for 6 |
+|---|---|---|
+| Before | 0 | |
+| 5 creates 6 | 1,000 for program 6 | 0 |
+| 6 creates 7 | 1,000 for program 6 | 600 for program 7 |
+| 6 ends, and 7 with it | 1,000, until both are gone | |
+| Both are gone | 80 for the result of 6 | |
+| 5 asks for the result | 0 | |
+
+### What a program starts with
+
+| Place | Holds |
+|---|---|
+| `rdi` | The argument of `begin` |
+| `rsp` | The end of [the stack](memory-server.md#addresses), a multiple of 16 |
+| All other registers | What `set_registers` of [the kernel](abi.md#the-first-program) puts there |
+| Slot 1 | The Endpoint of the root program, for both of its protocols, with the rights Write and Extra and the program's number as the badge |
+| Slot 2 | The ports from [`give_ports`](#give_ports), or nothing. The runtime uses this slot for nothing else |
+| Slots 3 to 255 | Nothing |
+
+A program has no capability for its own Thread, CapTable, AddressSpace or Pages. So it can use its slots with `copy`, `move` and `delete`, but cannot make kernel objects or Threads.
+
+### The first program, `init`
+
+The root program starts one program by itself: the ELF file with the name `init` in [the archive](archive.md). All others are started by `init`, or by programs that it has started.
+
+- It has the number 1, the priority 62, and a Thread without AVX-512.
+- Its limit is the size of all RAM that the kernel has given to the root program, in Pages. The root program needs some of that for itself, so `init` can never use that much itself. But the limits that it gives to others count at once, so its requests can fail with `LimitReached` while RAM is free.
+- `rdi` holds the size of the archive in bytes. The archive [lies in its memory](memory-server.md#addresses) and counts towards its limit. The rest of the last Page is 0.
+- If there is no archive, it is damaged, it has no `init`, or `init` cannot be started, the root program writes that to the serial port and does nothing more.
+- If `init` ends, all other programs end too. None of them runs again. Then the root program writes to the serial port how `init` has ended, and does nothing more.
+
+### How a program ends
+
+| `how` | What has happened | Word 3 of [`wait`](#wait) | Word 4 |
+|---|---|---|---|
+| 0 | It has called `exit` | Its code | 0 |
+| 1 | Somebody has stopped it, or it never ran | 0 | 0 |
+| 2 + 256 × fault | It has [crashed](threads.md#faults): `fault` is the processor's number. 14 is a [forbidden access](memory-server.md#the-memory-of-a-program) | For fault 14, the address that it wanted. Otherwise 0 | Word 4 of [the kernel's message](messages.md#faults): in most cases the address of the instruction |
+
+In all three cases, the whole family ends, in two rounds. From the start on, the program is Ending.
+
+**First, everything stops.** The root program destroys the Thread of the program at once, then those of the programs that it has created, and so on downwards. A creator always comes before its own programs. Otherwise, the order is open. A program further down goes on until its turn comes, and until then it is Running for itself and for all others. It can even create another one, but only within its own limit, so this comes to an end.
+
+**Then everything is taken back.** Which program comes first is open. For each one, the root program does this, in this order:
+
+1. It takes back all capabilities that it has given to the program, with every copy.
+2. It takes back the program's services and Endpoint. Whoever waits for an answer gets `Gone`. Until then, others can still connect to the services, and nobody else can offer their names.
+3. It ends its shares, and frees its memory.
+4. It tells everybody who has asked to [hear of it](#hearing-that-a-program-has-ended).
+
+When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
+
+**This happens in small steps.** One step stops one program, or does a part of the work for one program: at most 256 Pages, in which the PageTables are counted, or telling 64 others. Between two steps, the root program answers every request that has come before. So nobody has to wait for a whole family to get an answer.
+
+**The cleaning needs processor time,** at the priority of the creator of the family. If several creators wait, all of it is done at the highest of their priorities. Programs with a lower one get their answers meanwhile, but do not run until everything is clean. So the end of a large family still holds them up.
+
+If the root program still keeps a request with the number of the ended program, it answers `Gone` as soon as the Thread is destroyed. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of a program whose Thread has been destroyed also gets `Gone`.
+
+## Services
+
+A service is a name under which clients find a server. A program can offer up to 4, and gets the requests for all of them at one Endpoint. There is room for 4 of every program, so nobody can use up the services of others.
+
+**Permissions:** a program can only connect to a name, or offer it, if its creator has [allowed](#allow) that. If not, the answer is `NotAllowed`, whether or not there is such a service.
+
+- `init` may connect to everything and offer everything.
+- Every program may offer names that start with its own number and `/`, such as `4/shell` for program 4.
+- No name has a special meaning. Every program can use `create`, because it can only give away what it has.
+
+## Hearing that a program has ended
+
+1. A program calls [`listen`](#listen) once, with a capability for a Notification.
+2. It calls [`watch`](#watch) for each program of which it wants to hear.
+3. After each signal, it calls [`next_gone`](#next_gone) until the answer is 0.
+
+A server does this for its clients, and a client that waits for signals for its server. The creator can also use `wait`.
+
+`watch` and `next_gone` work without `listen` too. The caller then gets no signal, and has to ask.
+
+## Operations
+
+| Number | Label | Operation | Does |
+|---|---|---|---|
+| 0 | `0x2_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
+| 16 | `0x2_0010` | [`create`](#create) | Makes a new program |
+| 17 | `0x2_0011` | [`fill`](#fill) | Copies memory into it |
+| 18 | `0x2_0012` | [`allow`](#allow) | Lets it use or offer a service |
+| 19 | `0x2_0013` | [`begin`](#begin) | Starts it |
+| 20 | `0x2_0014` | [`exit`](#exit) | Ends the caller |
+| 21 | `0x2_0015` | [`stop`](#stop) | Ends a program that the caller has created |
+| 22 | `0x2_0016` | [`wait`](#wait) | Returns how a program has ended. **Waits** |
+| 23 | `0x2_0017` | [`make`](#make) | Gives the caller a new kernel object |
+| 24 | `0x2_0018` | [`offer`](#offer) | Registers a service |
+| 25 | `0x2_0019` | [`connect`](#connect) | Finds a service |
+| 26 | `0x2_001a` | [`connect_later`](#connect_later) | The same, but **waits** until the service exists |
+| 27 | `0x2_001b` | [`listen`](#listen) | Says where the caller hears of ended programs |
+| 28 | `0x2_001c` | [`watch`](#watch) | Asks to hear of one program |
+| 29 | `0x2_001d` | [`next_gone`](#next_gone) | Returns one that has ended |
+| 31 | `0x2_001f` | [`give_ports`](#give_ports) | Hands I/O ports to a new program |
+| 32 | `0x2_0020` | [`unwatch`](#unwatch) | Ends a `watch` |
+
+There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
+
+**Whose program:** `fill`, `allow`, `give_ports`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+
+## create
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The [limit](memory-server.md#the-limit) in Pages | The priority | 0, or 1 for [AVX-512](threads.md#floating-point-and-vector-registers) | 0 |
+| Answer | The number of the program | 0 | 0 | 0 |
+
+Errors, in order:
+
+1. The limit is too small for an empty program, the priority is above 62, or word 3 is above 1: `InvalidArgument` with 1, 2 or 3.
+2. The priority is above the caller's own: `NotAllowed`.
+3. The computer has no AVX-512: `NotFound`.
+4. There is no room for another program: `LimitReached`.
+5. The caller has less left of its own limit: `LimitReached`.
+6. There is not enough free RAM for an empty program: `OutOfMemory`. The root program hands out RAM in pieces of 4 Pages, and some parts of a program need 2 or 4 Pages next to each other. 21 pieces that are free as a whole are always enough. With fewer, this can happen although 80 or more Pages are free.
+
+The limit is no promise that so much RAM is free. The root program itself has the priority 63.
+
+## fill
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The address there | The address in the caller | `pages` + `access` × 2^32 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Makes a [range](memory-server.md#the-memory-of-a-program) in a new program and copies `pages` Pages of the caller's memory into it. The Pages of the caller can lie in its ranges, in its stack and, for `init`, in the archive. `access` is for the new program, and has the same meaning as for [`map`](memory-server.md#map).
+
+Errors, in order:
+
+1. The address there is not valid by the rules of `map`: `InvalidArgument` with 2. 0 is not valid either.
+2. The address in the caller is no multiple of 4,096: `InvalidArgument` with 3.
+3. `pages` is not from 1 to 64, or `access` is not 1, 3 or 5: `InvalidArgument` with 4.
+4. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+5. A Page of the caller is not its memory, or lies in a range that another program shares with it: `NotFound`.
+6. Something in the target range is in use: `AlreadyExists`.
+7. The new program would have more than its limit, or more than 128 ranges: `LimitReached`.
+8. There is not enough free RAM: `OutOfMemory`.
+
+If it fails, nothing has changed.
+
+## allow
+
+| | Word 1 | Words 2 to 4 |
+|---|---|---|
+| Request | The program + `what` × 2^48 | The name |
+| Answer | 0 | 0 |
+
+`what` is 1 to let the program connect, 2 to let it offer the name, or 3 for both. A second `allow` for the same name adds to the first.
+
+Errors, in order:
+
+1. `what` is not 1, 2 or 3: `InvalidArgument` with 1. The name is not valid: 2.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller may not do this itself: `NotAllowed`. It may pass on connecting to a service that it may *offer*, too.
+4. The program has 16 names already: `LimitReached`.
+
+## begin
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The address of the first instruction | The argument | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Errors, in order: the address is not below `0x7000_0000_0000`: `InvalidArgument` with 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+
+If nothing can be executed at the address, the program begins and crashes at once.
+
+## exit
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | A code that the caller chooses. 0 means success | 0 | 0 | 0 |
+
+The caller never sees an answer, because it has ended. If another program has called with a borrowed capability, it gets `Gone`.
+
+## stop
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The answer comes at once. The program and its family are then Ending, but not all of them are gone yet. `wait` says when they are.
+
+If the program is Ending or has ended already, nothing changes. Its result stays until `wait` has returned it. If a program that is still new is stopped, it also leaves a result.
+
+Error: the program is not one of the caller: `NotFound`.
+
+## wait
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program, or 0 for whichever ends first | 0 | 0 | 0 |
+| Answer | The program | [`how`](#how-a-program-ends) | See there | See there |
+
+The answer comes when the whole family of the program is gone. All that it had is free then.
+
+If the program has ended already, or for 0 any program of the caller, the answer comes at once. For 0, the one that has ended first comes first. A program has ended when its whole family is gone, so what counts is the end of the cleaning, and not when it was stopped. Afterwards, the number names nothing any more. That is so even if nobody receives the answer.
+
+Errors, in order:
+
+1. The program is not one of the caller, or for 0 the caller has none that is Running, Ending or Ended: `NotFound`.
+2. The program is still new, so it would never end: `NotAllowed`.
+
+## make
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 2 for a Notification, 3 for a Reply | 0 | 0 | 0 |
+| Answer, with a capability | 0 | 0 | 0 | 0 |
+
+The capability has all rights and no badge, so the program can make copies with badges. The object lives until the program ends, also if the program deletes its capability or has named no empty slot for it. Its memory is a part of the 80 Pages that every program has, so this never fails for lack of RAM.
+
+Errors, in order: another number: `InvalidArgument` with 1. The program has 32 objects from `make` already: `LimitReached`.
+
+## offer
+
+| | Words 1 to 3 | Word 4 |
+|---|---|---|
+| Request | The name | 0 |
+| Answer, with a capability | 0 | 0 |
+
+The capability is for the Endpoint where the caller receives the requests. It has only the Read right, so a server cannot give away access to itself. Every later `offer` returns the same Endpoint.
+
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not offer it: `NotAllowed`. Somebody offers it already, also the caller itself: `AlreadyExists`. The caller offers 4 services: `LimitReached`.
+
+A service ends with its server.
+
+## connect
+
+| | Words 1 to 3 | Word 4 |
+|---|---|---|
+| Request | The name | 0 |
+| Answer, with a capability | The number of the server in word 1 | 0 |
+
+The capability has the rights Write and Extra, and the number of the caller as its badge. If the caller has connected to the same server before, the older capability disappears.
+
+Errors, in order: the name is not valid: `InvalidArgument` with 1. The caller may not connect to it, or offers it itself: `NotAllowed`. There is no such service: `NotFound`. The caller is connected with 32 other servers whose services have not been [taken back](#how-a-program-ends): `LimitReached`.
+
+## connect_later
+
+This is `connect`, but if there is no such service, the answer comes as soon as somebody offers it. If many wait, the root program answers 64 of them at a time, and other requests in between. So programs can be started in any order. The other errors are the same.
+
+## listen
+
+| | Word 1 | Word 2 | Word 3 | Word 4 | Capability |
+|---|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 | A Notification with the Write right |
+| Answer | 0 | 0 | 0 | 0 | |
+
+It follows [the rules for signals](protocol.md#hearing-of-something-later): the root program signals once at the start, and a second `listen` replaces the first. If the second one fails, the first one stays. If the caller takes the Notification back, it hears nothing more until it calls `listen` again, but the programs that it watches stay.
+
+Error: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5.
+
+## watch
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Asking twice changes nothing.
+
+Errors, in order:
+
+1. The program does not run, or it is neither a client nor a server of the caller, nor created by it: `NotFound`. So a server that asks too late knows it at once, and nobody can find out which other programs run.
+2. The caller watches 128 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
+
+## unwatch
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The caller does not want to hear of this program any more. If it has ended already, `next_gone` does not return it any more. A signal for it can still come. If the caller does not watch the program, nothing changes. It has no errors, so the answer does not say whether there is such a program.
+
+## next_gone
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | A program that the caller has watched and that has ended, or 0 if there is no other | 0 | 0 | 0 |
+
+Each one is returned once, in the order in which the root program has cleaned them up. It has no errors.
+
+## give_ports
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The first port | How many ports | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program gets a capability for these [I/O ports](devices.md#ports) in slot 2. It is taken back when the program ends, with every copy.
+
+**Only `init` can do this.** Some ports control the whole computer, so whoever gets one of those must be trusted like the root program. `init` cannot pass on this permission. The root program does not check whether two programs get the same port.
+
+Errors, in order:
+
+1. The first port is above 65,535: `InvalidArgument` with 2. There are no ports in the range, or it goes beyond 65,535: 3.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller is not `init`: `NotAllowed`.
+4. The program has ports already: `AlreadyExists`.
+
+## Example
+
+`init` (1) starts a server and a client, in the wrong order. The numbers of the new programs are 2 and 3.
+
+| Step | Program | Request | Answer |
+|---|---|---|---|
+| 1 | 1 | `create(1000, 10, 0)` | 2, for the client. 1,000 Pages now count for program 1 |
+| 2 | 1 | `fill(2, …)` for each part of its file, `allow(2, 1, "echo")`, `begin(2, …)` | Success |
+| 3 | 2 | `connect_later("echo")` | None yet |
+| 4 | 1 | `create(1000, 20, 0)`, `fill(3, …)`, `allow(3, 2, "echo")`, `begin(3, …)` | 3, for the server. Then success |
+| 5 | 3 | `offer("echo")` | The Endpoint to receive from |
+| 6 | | | Program 2 gets its answer from step 3: 3, and a capability with badge 2 |
+| 7 | 2 | Sends a request to program 3 | Program 3 sees the badge 2 |
+| 8 | 3 | `make(2)`, and `listen` with the new Notification | Success, and the signal at the start |
+| 9 | 3 | `watch(2)`, because it wants to keep something for program 2 | Success |
+| 10 | 2 | `exit(0)` | |
+| 11 | 3 | Hears a signal, and calls `next_gone()` | 2, and then 0 |
+| 12 | 1 | `wait(0)` | 2, `how` 0, code 0 |

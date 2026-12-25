@@ -49,14 +49,19 @@ impl Buffer {
     /// Describes `pages` Pages from `start` on.
     ///
     /// # Safety
-    /// - The Pages must be mapped in this program so that it can read and write them, for as
-    ///   long as the value exists.
+    /// - The Pages must be mapped in this program so that it can read them, and also write to
+    ///   them if anybody calls [`write`](Self::write), for as long as the value exists.
     /// - This program must use them only through values of this type.
     #[must_use]
     pub const unsafe fn new(start: NonNull<u8>, pages: usize) -> Self {
         // It does not overflow, because so many bytes are mapped.
         let size = pages.saturating_mul(PAGE);
         Self { start, size }
+    }
+
+    /// Returns a pointer to the first byte.
+    pub(crate) const fn start(&self) -> NonNull<u8> {
+        self.start
     }
 
     /// Returns how many bytes there are.

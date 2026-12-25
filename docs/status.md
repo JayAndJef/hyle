@@ -1,6 +1,8 @@
 # Status
 
-**M0 to M7 are finished.** The kernel boots in QEMU and starts one test program with all free RAM. That program creates objects, builds address spaces and runs several Threads, which take turns. They pass messages, wait for signals, and handle the faults of others. It also drives two devices through ports, device memory and interrupts, and serves a client and a device with one Thread. The kernel is ready for a program that runs others: it passes on an archive with more programs.
+**M0 to M8 are finished.** The kernel boots in QEMU and starts the root program, which runs other programs. Each of them has its own memory, gets RAM when it first uses it, and can crash without harm to the rest. Programs find servers by name and share memory with them. The first one, `init`, is a test of all this for now. So there is no shell yet, and nothing to use.
+
+A second image boots the kernel with a program that tests the kernel alone.
 
 | Milestone | Adds |
 |---|---|
@@ -12,8 +14,9 @@
 | M5 | Interrupts, I/O ports and device memory |
 | M6 | What servers need: waiting for a message and a signal at once, an archive with more programs, and more facts about the computer |
 | M7 | Floating point and vectors in programs: x87, MMX, SSE and AVX, and AVX-512 in Threads of 4,096 bytes. Bases of `fs` and `gs` for each Thread |
+| M8 | [The protocol for servers](spec/protocol.md), the library for programs, and the root program: [the memory server](spec/memory-server.md) and [the process server](spec/process-server.md). [The log server](spec/log-server.md) prints for all programs |
 
-Work on programs that run on this kernel has begun. `user/runtime` is the library on which they are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. The [example server](spec/example-server.md) uses it.
+`user/runtime` is the library on which programs are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. [Write your first server](guide/first-server.md) shows how to use it.
 
 ## Not done
 
@@ -24,8 +27,11 @@ Work on programs that run on this kernel has begun. `user/runtime` is the librar
 - A Thread cannot send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
-- The root program does not exist yet, so nothing starts other programs, and no server hears when a client ends.
-- The runtime cannot map a buffer yet. Its code for copying in and out is tested only on the host, and no server uses it.
+- Programs can use the ports of a device if `init` gives them away, but not its interrupts or its memory. The root program keeps those for itself.
+- If the root program crashes, nobody can go on for long: each program stops at its next request or its next new Page. One that only computes goes on. If `init` ends, all other programs end too.
+- **Nothing limits processor time.** A program that always computes keeps all with a lower priority from running, and one that always prints holds up those with [the same priority](spec/log-server.md#write).
+- A program has one Thread, and cannot learn its own number.
+- The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 
 ## What the checks do not cover
@@ -44,6 +50,8 @@ Work on programs that run on this kernel has begun. `user/runtime` is the librar
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried has 18 KB.** Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
+- **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `init` in QEMU.
+- **The whole system is booted with 160 MiB of RAM.** Its start has been tried by hand with 32 MiB to 2.9 GiB, and never with 4,096 programs at once.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
@@ -57,6 +65,8 @@ Work on programs that run on this kernel has begun. `user/runtime` is the librar
 
 ## Known problems
 
+- **A client can go on waiting although its server has ended.** [The protocol](spec/protocol.md#when-somebody-ends) and [the process server](spec/process-server.md#how-a-program-ends) promise that it gets `Gone`. That is true for servers that answer with their own Replies. But a server can also receive with a Reply that another program has lent to it. The caller then waits until that other program answers or ends, or until somebody stops the caller. The root program cannot see this. Only the client is harmed, and only by two programs that work together.
+- **One request can hold up all other programs for longer than the protocol wants.** Programs that work together can copy a capability for one Page or Endpoint into all their slots. A single request, or a step after the end of a program, then makes the kernel remove all copies, and only the root program runs meanwhile. Each copy takes about 1 µs on a laptop: 30 ms for 32,000 of them, as measured. With 4,096 programs, about a million copies are possible, which would take about a second. That needs 1.25 GiB of RAM for one family.
 - The old kernel in `legacy/` sometimes hangs while booting. Our checks build it but do not run it.
 
 ## Tried and failed

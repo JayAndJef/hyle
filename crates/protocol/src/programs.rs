@@ -1,0 +1,658 @@
+//! Protocol 2: starts and ends programs, and connects them with each other. The root
+//! program serves it.
+//!
+//! `docs/spec/process-server.md` specifies it.
+
+mod arguments;
+mod ending;
+
+use core::num::{NonZeroU16, NonZeroU64};
+
+use abi::SlotName;
+
+pub use arguments::{
+    FillRange, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
+};
+pub use ending::{Crash, Ending};
+
+use crate::badge::ProgramNumber;
+use crate::common::{DESCRIBE, Description};
+use crate::error::{Argument, Error, Failure};
+use crate::memory::{Access, Address, Limit, Pages, Range, join_pages, split_pages};
+use crate::message::{Message, TypedAnswer, TypedRequest};
+use crate::name::Name;
+
+/// The number of this protocol.
+pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
+
+/// The version that this module describes.
+pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+
+/// The number of [`Request::Create`].
+pub const CREATE: u16 = 16;
+
+/// The number of [`Request::Fill`].
+pub const FILL: u16 = 17;
+
+/// The number of [`Request::Allow`].
+pub const ALLOW: u16 = 18;
+
+/// The number of [`Request::Begin`].
+pub const BEGIN: u16 = 19;
+
+/// The number of [`Request::Exit`].
+pub const EXIT: u16 = 20;
+
+/// The number of [`Request::Stop`].
+pub const STOP: u16 = 21;
+
+/// The number of [`Request::Wait`].
+pub const WAIT: u16 = 22;
+
+/// The number of [`Request::Make`].
+pub const MAKE: u16 = 23;
+
+/// The number of [`Request::Offer`].
+pub const OFFER: u16 = 24;
+
+/// The number of [`Request::Connect`].
+pub const CONNECT: u16 = 25;
+
+/// The number of [`Request::ConnectLater`].
+pub const CONNECT_LATER: u16 = 26;
+
+/// The number of [`Request::Listen`].
+pub const LISTEN: u16 = 27;
+
+/// The number of [`Request::Watch`].
+pub const WATCH: u16 = 28;
+
+/// The number of [`Request::NextGone`].
+pub const NEXT_GONE: u16 = 29;
+
+/// The number of [`Request::GivePorts`]. There is no operation 30.
+pub const GIVE_PORTS: u16 = 31;
+
+/// The number of [`Request::Unwatch`].
+pub const UNWATCH: u16 = 32;
+
+/// The slot in which every program finds the Endpoint of the root program when it starts.
+/// Both of its protocols use it.
+pub const ROOT_SLOT: SlotName = SlotName::own(1);
+
+/// The slot in which a program finds the ports from [`Request::GivePorts`]. Without them, it
+/// is empty, and is used for nothing else.
+pub const PORTS_SLOT: SlotName = SlotName::own(2);
+
+/// The last slot of every program. Those after [`PORTS_SLOT`] are empty when it starts.
+pub const LAST_SLOT: SlotName = SlotName::own(255);
+
+/// The priority of the root program, which is above those of all others.
+pub const ROOT_PRIORITY: u64 = 63;
+
+/// The name of the file in the archive that becomes the first program.
+pub const INIT_NAME: &str = "init";
+
+/// The most programs that there can be at once, in all states and with `init`. With less than
+/// 1.25 GiB of RAM there are fewer: one for every
+/// [`PROGRAM_PAGES`](crate::memory::PROGRAM_PAGES).
+pub const MAX_PROGRAMS: u64 = 4096;
+
+/// The most Pages that one [`Request::Fill`] can copy.
+pub const MAX_FILL_PAGES: u64 = 64;
+
+/// The most names that a program can have from [`Request::Allow`].
+pub const MAX_NAMES: u64 = 16;
+
+/// The most services that a program can offer.
+pub const MAX_SERVICES: u64 = 4;
+
+/// The most objects that a program can have from [`Request::Make`].
+pub const MAX_OBJECTS: u64 = 32;
+
+/// The most servers to which a program can be connected at once.
+pub const MAX_CONNECTIONS: u64 = 32;
+
+/// The most programs that a program can watch, together with those that have ended and
+/// that it has not asked for yet.
+pub const MAX_WATCHED: u64 = 128;
+
+/// Where the number of the permission starts in word 1 of [`Request::Allow`].
+const PERMISSION_SHIFT: u32 = 48;
+
+/// Everything that a client can ask.
+///
+/// The number of a program can be any number here, also one that no program can have. The
+/// page has no `InvalidArgument` for that: the server looks for the program, and answers
+/// `NotFound`.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::{Permission, Request};
+/// use protocol::{Argument, Error, Name, ProgramNumber, TypedRequest};
+///
+/// let name = Name::new("echo").unwrap();
+/// let program = ProgramNumber::new(3);
+/// let request = Request::Allow { program, permission: Permission::Offer, name };
+/// let mut message = request.encode();
+/// assert_eq!(message.label, 0x2_0012);
+/// assert_eq!(message.words, [0x0002_0000_0000_0003, 0x6f68_6365, 0, 0]);
+///
+/// // Without the permission.
+/// message.words[0] = 3;
+/// assert_eq!(
+///     Request::decode(&message),
+///     Err(Error::InvalidArgument(Argument::Word1)),
+/// );
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Asks which version the server speaks.
+    Describe,
+    /// Makes a new program, which does not run yet.
+    Create {
+        /// How many Pages it may have.
+        limit: Limit,
+        /// Its priority.
+        priority: Priority,
+        /// Whether its Thread can use AVX-512.
+        avx512: bool,
+    },
+    /// Makes a range in a new program, and copies memory of the caller into it.
+    Fill {
+        /// The number of the new program.
+        program: u64,
+        /// The range in the new program.
+        target: FillRange,
+        /// Where the Pages of the caller start. There are as many as in the range.
+        source: SourceAddress,
+        /// What the new program may do with the range.
+        access: Access,
+    },
+    /// Lets a new program use or offer a service.
+    Allow {
+        /// The number of the new program. The message has only 48 bits for it, and `None`
+        /// if they are 0, which is the number of no program.
+        program: Option<ProgramNumber>,
+        /// What it may do.
+        permission: Permission,
+        /// The name of the service.
+        name: Name,
+    },
+    /// Starts a new program.
+    Begin {
+        /// The number of the program.
+        program: u64,
+        /// Where its first instruction is.
+        start: StartAddress,
+        /// What `rdi` holds when it starts.
+        argument: u64,
+    },
+    /// Ends the caller. There is no [`Answer`] for it, because nobody is left to get one.
+    Exit {
+        /// What the creator of the caller gets to know. 0 means success.
+        code: u64,
+    },
+    /// Ends a program that the caller has created, with its family.
+    Stop {
+        /// The number of the program.
+        program: u64,
+    },
+    /// Returns how a program of the caller has ended. Waits until its whole family is gone.
+    Wait {
+        /// The number of the program. `None` is for whichever ends first.
+        program: Option<NonZeroU64>,
+    },
+    /// Gives the caller a new kernel object.
+    Make {
+        /// What to make.
+        kind: ObjectKind,
+    },
+    /// Registers a service of the caller.
+    Offer {
+        /// The name under which clients find it.
+        name: Name,
+    },
+    /// Finds a service.
+    Connect {
+        /// Its name.
+        name: Name,
+    },
+    /// Finds a service. Waits until it exists.
+    ConnectLater {
+        /// Its name.
+        name: Name,
+    },
+    /// Says where the caller hears of programs that have ended.
+    Listen {
+        /// The slot of a capability for a Notification with the Write right. Only the
+        /// server can find out whether it is one.
+        notification: SlotName,
+    },
+    /// Asks to hear when a program ends.
+    Watch {
+        /// The number of the program.
+        program: u64,
+    },
+    /// Asks for a program that has ended and that the caller has watched.
+    NextGone,
+    /// Hands I/O ports to a new program.
+    GivePorts {
+        /// The number of the new program.
+        program: u64,
+        /// The ports.
+        ports: PortRange,
+    },
+    /// Asks not to hear any more when a program ends.
+    Unwatch {
+        /// The number of the program.
+        program: u64,
+    },
+}
+
+/// Reads the arguments of [`Request::Fill`].
+fn decode_fill([program, there, here, size]: [u64; 4]) -> Result<Request, Error> {
+    let there = Address::new(there).ok_or(Error::InvalidArgument(Argument::Word2))?;
+    let (pages, access) = split_pages(size);
+    // If the number of Pages is right alone, but the end is too high, that is an error of
+    // the address, so it counts before one in word 3.
+    let target = match Pages::new(pages) {
+        Some(pages) if pages.get() <= MAX_FILL_PAGES => {
+            let range = Range::new(there, pages).ok_or(Error::InvalidArgument(Argument::Word2))?;
+            FillRange::new(range)
+        }
+        _ => None,
+    };
+    let source = SourceAddress::new(here).ok_or(Error::InvalidArgument(Argument::Word3))?;
+    let target = target.ok_or(Error::InvalidArgument(Argument::Word4))?;
+    let access = Access::from_bits(access).ok_or(Error::InvalidArgument(Argument::Word4))?;
+    Ok(Request::Fill {
+        program,
+        target,
+        source,
+        access,
+    })
+}
+
+/// Reads a name that starts in word 1.
+fn decode_name(message: &Message) -> Result<Name, Error> {
+    Name::from_words(message.arguments()?).ok_or(Error::InvalidArgument(Argument::Word1))
+}
+
+/// Puts a name into the first three words.
+fn name_words(name: &Name) -> [u64; 4] {
+    let [first, second, third] = name.words();
+    [first, second, third, 0]
+}
+
+impl TypedRequest for Request {
+    type Answer = Answer;
+
+    fn encode(&self) -> Message {
+        let (operation, words) = match self {
+            Self::Describe => (DESCRIBE, [0; 4]),
+            Self::Create {
+                limit,
+                priority,
+                avx512,
+            } => {
+                let words = [limit.get(), priority.get(), u64::from(*avx512), 0];
+                (CREATE, words)
+            }
+            Self::Fill {
+                program,
+                target,
+                source,
+                access,
+            } => {
+                let target = target.get();
+                let size = join_pages(target.pages(), access.bits());
+                let there = target.address().get();
+                (FILL, [*program, there, source.get(), size])
+            }
+            Self::Allow {
+                program,
+                permission,
+                name,
+            } => {
+                let program = program.map_or(0, ProgramNumber::get);
+                let [first, second, third] = name.words();
+                let word = program | (permission.number() << PERMISSION_SHIFT);
+                (ALLOW, [word, first, second, third])
+            }
+            Self::Begin {
+                program,
+                start,
+                argument,
+            } => (BEGIN, [*program, start.get(), *argument, 0]),
+            Self::Exit { code } => (EXIT, [*code, 0, 0, 0]),
+            Self::Stop { program } => (STOP, [*program, 0, 0, 0]),
+            Self::Wait { program } => {
+                let program = program.map_or(0, NonZeroU64::get);
+                (WAIT, [program, 0, 0, 0])
+            }
+            Self::Make { kind } => (MAKE, [kind.number(), 0, 0, 0]),
+            Self::Offer { name } => (OFFER, name_words(name)),
+            Self::Connect { name } => (CONNECT, name_words(name)),
+            Self::ConnectLater { name } => (CONNECT_LATER, name_words(name)),
+            Self::Listen { notification } => {
+                return Message::request(NUMBER, LISTEN, [0; 4]).with_capability(*notification);
+            }
+            Self::Watch { program } => (WATCH, [*program, 0, 0, 0]),
+            Self::NextGone => (NEXT_GONE, [0; 4]),
+            Self::GivePorts { program, ports } => {
+                (GIVE_PORTS, [*program, ports.first(), ports.count(), 0])
+            }
+            Self::Unwatch { program } => (UNWATCH, [*program, 0, 0, 0]),
+        };
+        Message::request(NUMBER, operation, words)
+    }
+
+    fn decode(message: &Message) -> Result<Self, Error> {
+        match message.operation(NUMBER)? {
+            DESCRIBE => {
+                let [] = message.arguments()?;
+                Ok(Self::Describe)
+            }
+            CREATE => {
+                let [limit, priority, avx512] = message.arguments()?;
+                let limit = Limit::new(limit).ok_or(Error::InvalidArgument(Argument::Word1))?;
+                let priority =
+                    Priority::new(priority).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                let avx512 = match avx512 {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::InvalidArgument(Argument::Word3)),
+                };
+                Ok(Self::Create {
+                    limit,
+                    priority,
+                    avx512,
+                })
+            }
+            FILL => decode_fill(message.arguments()?),
+            ALLOW => {
+                let [word, first, second, third] = message.arguments()?;
+                let permission = Permission::from_number(word >> PERMISSION_SHIFT)
+                    .ok_or(Error::InvalidArgument(Argument::Word1))?;
+                let name = Name::from_words([first, second, third])
+                    .ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::Allow {
+                    program: ProgramNumber::new(word & ProgramNumber::MAX),
+                    permission,
+                    name,
+                })
+            }
+            BEGIN => {
+                let [program, start, argument] = message.arguments()?;
+                let start =
+                    StartAddress::new(start).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::Begin {
+                    program,
+                    start,
+                    argument,
+                })
+            }
+            EXIT => {
+                let [code] = message.arguments()?;
+                Ok(Self::Exit { code })
+            }
+            STOP => {
+                let [program] = message.arguments()?;
+                Ok(Self::Stop { program })
+            }
+            WAIT => {
+                let [program] = message.arguments()?;
+                Ok(Self::Wait {
+                    program: NonZeroU64::new(program),
+                })
+            }
+            MAKE => {
+                let [kind] = message.arguments()?;
+                let kind =
+                    ObjectKind::from_number(kind).ok_or(Error::InvalidArgument(Argument::Word1))?;
+                Ok(Self::Make { kind })
+            }
+            OFFER => decode_name(message).map(|name| Self::Offer { name }),
+            CONNECT => decode_name(message).map(|name| Self::Connect { name }),
+            CONNECT_LATER => decode_name(message).map(|name| Self::ConnectLater { name }),
+            LISTEN => {
+                let [] = message.arguments()?;
+                let notification = message
+                    .capability
+                    .ok_or(Error::InvalidArgument(Argument::Capability))?;
+                Ok(Self::Listen { notification })
+            }
+            WATCH => {
+                let [program] = message.arguments()?;
+                Ok(Self::Watch { program })
+            }
+            NEXT_GONE => {
+                let [] = message.arguments()?;
+                Ok(Self::NextGone)
+            }
+            GIVE_PORTS => {
+                let [program, first, count] = message.arguments()?;
+                if first > PortRange::LAST {
+                    return Err(Error::InvalidArgument(Argument::Word2));
+                }
+                let ports =
+                    PortRange::new(first, count).ok_or(Error::InvalidArgument(Argument::Word3))?;
+                Ok(Self::GivePorts { program, ports })
+            }
+            UNWATCH => {
+                let [program] = message.arguments()?;
+                Ok(Self::Unwatch { program })
+            }
+            _ => Err(Error::UnknownOperation),
+        }
+    }
+}
+
+/// What the server answers on success, with one variant for each [`Request`] but
+/// [`Request::Exit`].
+///
+/// If an answer has to bring a capability and none has arrived, decoding fails with
+/// [`Failure::Malformed`]. This also happens if the client has named no empty slot for it.
+///
+/// # Examples
+/// ```
+/// use abi::SlotName;
+/// use protocol::programs::{Answer, Request};
+/// use protocol::{Failure, Name, ProgramNumber, TypedAnswer};
+///
+/// let request = Request::Connect { name: Name::new("echo").unwrap() };
+/// let server = ProgramNumber::new(3).unwrap();
+/// let answer = Answer::Connect { server, capability: SlotName::own(9) };
+/// let mut message = answer.encode();
+/// assert_eq!((message.label, message.words), (0, [3, 0, 0, 0]));
+/// assert_eq!(Answer::decode(&request, &message), Ok(answer));
+///
+/// message.capability = None;
+/// assert_eq!(Answer::decode(&request, &message), Err(Failure::Malformed));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The server speaks this protocol.
+    Describe {
+        /// Its version, which is [`VERSION`] for a server built with this module.
+        version: NonZeroU64,
+    },
+    /// The program is new.
+    Create {
+        /// Its number.
+        program: ProgramNumber,
+    },
+    /// The memory is copied.
+    Fill,
+    /// The new program has the permission.
+    Allow,
+    /// The program runs.
+    Begin,
+    /// The program and its family are ending, or have ended already.
+    Stop,
+    /// A program has ended. Its number names nothing any more.
+    Wait {
+        /// Its number, which is the one that the client has asked for, if any.
+        program: ProgramNumber,
+        /// How it has ended.
+        ending: Ending,
+    },
+    /// The object exists.
+    Make {
+        /// The slot of a capability for it, with all rights and no badge.
+        capability: SlotName,
+    },
+    /// Clients can find the service.
+    Offer {
+        /// The slot of a capability for the Endpoint where the caller receives the
+        /// requests, with the Read right.
+        capability: SlotName,
+    },
+    /// The service exists.
+    Connect {
+        /// The number of the server.
+        server: ProgramNumber,
+        /// The slot of a capability for its Endpoint, with the rights Write and Extra.
+        capability: SlotName,
+    },
+    /// The service exists now.
+    ConnectLater {
+        /// The number of the server.
+        server: ProgramNumber,
+        /// The slot of a capability for its Endpoint, with the rights Write and Extra.
+        capability: SlotName,
+    },
+    /// The server has signalled once, and will do so when a watched program ends.
+    Listen,
+    /// The caller hears when the program ends.
+    Watch,
+    /// The next program that has ended.
+    NextGone {
+        /// Its number, or `None` if there is no other.
+        program: Option<ProgramNumber>,
+    },
+    /// The new program has the ports.
+    GivePorts,
+    /// The caller does not watch the program any more.
+    Unwatch,
+}
+
+/// Reads the number of a program that can end while others go on. That is never `init`.
+fn decode_program(number: u64) -> Result<ProgramNumber, Failure> {
+    ProgramNumber::new(number)
+        .filter(|program| *program != ProgramNumber::INIT)
+        .ok_or(Failure::Malformed)
+}
+
+/// Reads the answer to [`Request::Connect`] and [`Request::ConnectLater`].
+fn decode_connection(message: &Message) -> Result<(ProgramNumber, SlotName), Failure> {
+    let [server] = message.results()?;
+    let server = ProgramNumber::new(server).ok_or(Failure::Malformed)?;
+    let capability = message.capability.ok_or(Failure::Malformed)?;
+    Ok((server, capability))
+}
+
+impl TypedAnswer for Answer {
+    type Request = Request;
+
+    fn encode(&self) -> Message {
+        match self {
+            Self::Describe { version } => Description {
+                protocol: NUMBER,
+                version: *version,
+            }
+            .encode(),
+            Self::Create { program } => Message::success([program.get(), 0, 0, 0]),
+            Self::Wait { program, ending } => {
+                let [how, third, fourth] = ending.words();
+                Message::success([program.get(), how, third, fourth])
+            }
+            Self::Make { capability } | Self::Offer { capability } => {
+                Message::success([0; 4]).with_capability(*capability)
+            }
+            Self::Connect { server, capability } | Self::ConnectLater { server, capability } => {
+                Message::success([server.get(), 0, 0, 0]).with_capability(*capability)
+            }
+            Self::NextGone { program } => {
+                let program = program.map_or(0, ProgramNumber::get);
+                Message::success([program, 0, 0, 0])
+            }
+            Self::Fill
+            | Self::Allow
+            | Self::Begin
+            | Self::Stop
+            | Self::Listen
+            | Self::Watch
+            | Self::GivePorts
+            | Self::Unwatch => Message::success([0; 4]),
+        }
+    }
+
+    fn decode(request: &Request, message: &Message) -> Result<Self, Failure> {
+        // The answer to a request that returns nothing.
+        let done = |answer: Self| {
+            let [] = message.results()?;
+            Ok(answer)
+        };
+        match request {
+            Request::Describe => {
+                let Description { version, .. } = Description::decode(NUMBER, message)?;
+                Ok(Self::Describe { version })
+            }
+            Request::Create { .. } => {
+                let [program] = message.results()?;
+                let program = decode_program(program)?;
+                Ok(Self::Create { program })
+            }
+            Request::Fill { .. } => done(Self::Fill),
+            Request::Allow { .. } => done(Self::Allow),
+            Request::Begin { .. } => done(Self::Begin),
+            Request::Exit { .. } => {
+                // An error can come, but nothing that reports success.
+                let [_, _, _, _] = message.results()?;
+                Err(Failure::Malformed)
+            }
+            Request::Stop { .. } => done(Self::Stop),
+            Request::Wait { program: wanted } => {
+                let [program, how, third, fourth] = message.results()?;
+                if wanted.is_some_and(|wanted| wanted.get() != program) {
+                    return Err(Failure::Malformed);
+                }
+                let program = decode_program(program)?;
+                let ending = Ending::from_words([how, third, fourth]).ok_or(Failure::Malformed)?;
+                Ok(Self::Wait { program, ending })
+            }
+            Request::Make { .. } => {
+                let [] = message.results()?;
+                let capability = message.capability.ok_or(Failure::Malformed)?;
+                Ok(Self::Make { capability })
+            }
+            Request::Offer { .. } => {
+                let [] = message.results()?;
+                let capability = message.capability.ok_or(Failure::Malformed)?;
+                Ok(Self::Offer { capability })
+            }
+            Request::Connect { .. } => {
+                let (server, capability) = decode_connection(message)?;
+                Ok(Self::Connect { server, capability })
+            }
+            Request::ConnectLater { .. } => {
+                let (server, capability) = decode_connection(message)?;
+                Ok(Self::ConnectLater { server, capability })
+            }
+            Request::Listen { .. } => done(Self::Listen),
+            Request::Watch { .. } => done(Self::Watch),
+            Request::NextGone => {
+                let [program] = message.results()?;
+                let program = match program {
+                    0 => None,
+                    _ => Some(decode_program(program)?),
+                };
+                Ok(Self::NextGone { program })
+            }
+            Request::GivePorts { .. } => done(Self::GivePorts),
+            Request::Unwatch { .. } => done(Self::Unwatch),
+        }
+    }
+}

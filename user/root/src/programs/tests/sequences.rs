@@ -1,0 +1,856 @@
+//! Random sequences of requests, faults, ends and steps from many programs. After each one,
+//! the process server must have done what the model allows, and no more.
+//!
+//! Endings take several steps, and all other things happen in between: requests of programs
+//! that are still to be stopped, new endings, and requests of others. After each of them,
+//! every program that waits for nothing also asks how much memory it has.
+
+use std::format;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+use proptest::prelude::*;
+use protocol::memory::{ARCHIVE_START, Access, CHOICE_START, PAGE_SIZE, STACK_START};
+use protocol::programs::{Permission, Request};
+use protocol::{Badge, Message, Name, TypedRequest};
+
+use super::model::{Model, Rest};
+use super::subject::{Arrived, Computer, Subject};
+use super::{EXIT, LISTEN, World, allow, begin, computer, connect, connect_later, create};
+use super::{library, number, offer, stop, unwatch, wait, watch};
+use protocol::programs::ObjectKind;
+
+/// One step: what happens, and random numbers that choose the details.
+#[derive(Clone, Debug)]
+pub(super) struct Step {
+    what: What,
+    who: u8,
+    dice: [u8; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum What {
+    /// `create`, up to three times `allow`, and `begin`.
+    Spawn,
+    /// `create` alone, with random arguments.
+    Create,
+    Allow,
+    Begin,
+    Fill,
+    Stop,
+    Exit,
+    Wait,
+    WaitAny,
+    Make,
+    MakeMany,
+    Offer,
+    Connect,
+    ConnectLater,
+    /// A program further down offers a service, and somebody connects to it and watches it.
+    /// By chance alone, this is rare.
+    Meet,
+    Listen,
+    TakeBack,
+    Watch,
+    Unwatch,
+    NextGone,
+    GivePorts,
+    Share,
+    Map,
+    Unmap,
+    MapShared,
+    Usage,
+    /// Any label and words.
+    Anything,
+    PageFault,
+    Crash,
+    EndInit,
+    /// One to four steps of the endings.
+    Step,
+    /// All steps that are left.
+    Settle,
+}
+
+/// `memory` says how often a step is about memory.
+pub(super) fn steps(
+    length: std::ops::Range<usize>,
+    memory: u32,
+) -> impl Strategy<Value = Vec<Step>> {
+    let about_memory = prop_oneof![
+        4 => Just(What::Map),
+        2 => Just(What::Unmap),
+        5 => Just(What::Share),
+        5 => Just(What::MapShared),
+        3 => Just(What::Fill),
+        6 => Just(What::PageFault),
+        1 => Just(What::Usage),
+    ];
+    let what = prop_oneof![
+        8 => Just(What::Spawn),
+        4 => Just(What::Create),
+        3 => Just(What::Allow),
+        2 => Just(What::Begin),
+        1 => Just(What::Fill),
+        4 => Just(What::Stop),
+        4 => Just(What::Exit),
+        4 => Just(What::Wait),
+        4 => Just(What::WaitAny),
+        2 => Just(What::Make),
+        1 => Just(What::MakeMany),
+        8 => Just(What::Offer),
+        8 => Just(What::Connect),
+        5 => Just(What::ConnectLater),
+        4 => Just(What::Meet),
+        4 => Just(What::Listen),
+        2 => Just(What::TakeBack),
+        8 => Just(What::Watch),
+        4 => Just(What::NextGone),
+        4 => Just(What::Unwatch),
+        2 => Just(What::GivePorts),
+        2 => Just(What::Share),
+        3 => Just(What::Anything),
+        1 => Just(What::PageFault),
+        2 => Just(What::Crash),
+    ];
+    let ending = prop_oneof![5 => Just(What::Step), 1 => Just(What::Settle)];
+    let what = prop_oneof![
+        240 - memory => what,
+        60 => ending,
+        memory => about_memory,
+        1 => Just(What::EndInit),
+    ];
+    let step = (what, any::<u8>(), any::<[u8; 4]>());
+    let step = step.prop_map(|(what, who, dice)| Step { what, who, dice });
+    proptest::collection::vec(step, length)
+}
+
+/// The process server and its model, side by side.
+struct Run<'a> {
+    world: World<'a>,
+    model: Model,
+    /// The ranges that there have been: the program, the address, and the bits of the access.
+    ranges: Vec<(u64, u64, u64)>,
+    /// The shares that there have been: the owner, the borrower, and the number.
+    shares: Vec<(u64, u64, u64)>,
+    /// How many programs ask after each message how much memory they have.
+    asking: usize,
+}
+
+/// Picks one of these, if there is any.
+fn one_of(from: &[u64], dice: u8) -> Option<u64> {
+    from.get(usize::from(dice).checked_rem(from.len())?)
+        .copied()
+}
+
+/// The names of real services that most steps are about.
+const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+/// Two names that had a meaning in an earlier version. Now they are like all others.
+const OLD_NAMES: [&str; 2] = ["programs", "print"];
+
+const PERMISSIONS: [Permission; 3] = [
+    Permission::Connect,
+    Permission::Offer,
+    Permission::ConnectAndOffer,
+];
+
+/// An address in the first 48 Pages that the memory server gives out.
+fn near(dice: u8) -> u64 {
+    CHOICE_START + PAGE_SIZE * u64::from(dice % 48)
+}
+
+/// An access that `map` allows.
+fn access(dice: u8) -> u64 {
+    [3, 3, 1, 5][usize::from(dice % 4)]
+}
+
+impl<'a> Run<'a> {
+    /// Starts `init`.
+    fn new(subject: std::boxed::Box<dyn Subject + 'a>, computer: Computer) -> Self {
+        let mut world = World::around(subject, computer);
+        world.is_patient = false;
+        world.boot();
+        let model = Model::new(computer, &world.seen());
+        Self {
+            world,
+            model,
+            ranges: Vec::new(),
+            shares: Vec::new(),
+            asking: 12,
+        }
+    }
+
+    /// Picks a program: mostly one that runs, and sometimes any number.
+    fn any_program(&self, dice: u8) -> u64 {
+        match one_of(&self.model.running(), dice) {
+            Some(running) if dice < 224 => running,
+            _ => u64::from(dice) % (self.model.next + 2),
+        }
+    }
+
+    /// Picks a program that `who` can name in a request, and sometimes any other.
+    /// With `has_begun`, mostly one in this state.
+    fn child_of(&self, who: u64, dice: u8, has_begun: Option<bool>) -> u64 {
+        let mut children = self.model.children(who);
+        if let Some(has_begun) = has_begun
+            && !dice.is_multiple_of(8)
+        {
+            children.retain(|child| {
+                let child = &self.model.programs[child];
+                child.rest == Rest::All && child.has_begun == has_begun
+            });
+        }
+        match one_of(&children, dice / 2) {
+            Some(child) if dice < 232 => child,
+            _ => self.any_program(dice),
+        }
+    }
+
+    fn name(&self, dice: u8) -> Name {
+        let mut names = NAMES.into_iter().chain(OLD_NAMES);
+        let text = match names.nth(usize::from(dice % 10)) {
+            Some(text) => String::from(text),
+            None => {
+                let owner = self.any_program(dice / 10);
+                let start = ["", "", "", "+", "0"][usize::from(dice / 10 % 5)];
+                format!("{start}{owner}/x")
+            }
+        };
+        Name::new(&text).unwrap()
+    }
+
+    /// Which programs of `who` have not begun.
+    fn new_children(&self, who: u64) -> impl Iterator<Item = u64> {
+        let children = self.model.children(who).into_iter();
+        children.filter(|child| {
+            let child = &self.model.programs[child];
+            !child.has_begun && child.rest == Rest::All
+        })
+    }
+
+    /// Picks the address of a range of `who`, or any near those.
+    fn range_of(&self, who: u64, dice: u8, other: u8) -> u64 {
+        let ranges = self.ranges.iter().filter(|(owner, ..)| *owner == who);
+        let ranges: Vec<u64> = ranges.map(|(_, address, _)| *address).collect();
+        let range = one_of(&ranges, dice / 4).filter(|_| !dice.is_multiple_of(4));
+        range.unwrap_or_else(|| near(other))
+    }
+
+    /// Whether the last request of `who` has succeeded. Returns word 1 of the answer.
+    fn result(&self, who: u64) -> Option<u64> {
+        let (message, _) = self.world.last.get(&who)?;
+        (message.label == 0).then_some(message.words[0])
+    }
+
+    /// Picks a name, mostly one for which `is_good` holds.
+    fn good_name(&self, dice: u8, is_good: impl Fn(&str) -> bool) -> Name {
+        let mut good = NAMES.into_iter().filter(|name| is_good(name));
+        let count = good.clone().count();
+        match usize::from(dice / 8).checked_rem(count) {
+            Some(index) if !dice.is_multiple_of(8) => Name::new(good.nth(index).unwrap()).unwrap(),
+            _ => self.name(dice),
+        }
+    }
+
+    /// Picks who does this: mostly somebody for whom it can succeed.
+    fn who(&self, step: &Step) -> u64 {
+        let mut running = self.model.running();
+        let can_connect = |who: &u64, is_offered: bool| {
+            NAMES.iter().any(|name| {
+                self.model.may_connect(*who, name)
+                    && self.model.server(name).is_some() == is_offered
+                    && self.model.server(name) != Some(*who)
+            })
+        };
+        if !step.who.is_multiple_of(4) {
+            running.retain(|who| match step.what {
+                What::Spawn | What::Create => self.model.left(*who) >= 80,
+                What::Fill | What::GivePorts => self.new_children(*who).next().is_some(),
+                What::Allow | What::Begin | What::Stop | What::Wait | What::WaitAny => {
+                    !self.model.children(*who).is_empty()
+                }
+                // Half of those that end by themselves have created others.
+                What::Exit | What::Crash => {
+                    let has_children = !self.model.children(*who).is_empty();
+                    *who != 1 && (has_children || step.who.is_multiple_of(2))
+                }
+                What::Watch => {
+                    let programs = &self.model.programs;
+                    let mut others = programs.values();
+                    !programs[who].servers.is_empty() || others.any(|own| own.servers.contains(who))
+                }
+                What::Unwatch | What::NextGone => !self.model.programs[who].watched.is_empty(),
+                What::Connect => can_connect(who, true),
+                What::ConnectLater => can_connect(who, false),
+                _ => true,
+            });
+        }
+        let who = one_of(&running, step.who / 4).filter(|_| step.who < 240);
+        who.unwrap_or_else(|| self.any_program(step.who)).max(1)
+    }
+
+    /// Returns all programs that run, and further down of which somebody is watched.
+    fn watched_families(&self) -> Vec<u64> {
+        let programs = &self.model.programs;
+        let is_watched = |number: &u64| programs.values().any(|own| own.watched.contains(number));
+        let mut running = self.model.running();
+        running.retain(|first| {
+            let below = self.model.family(*first).into_iter().skip(1);
+            *first != 1 && below.clone().any(|member| is_watched(&member))
+        });
+        running
+    }
+
+    /// Picks a limit for a new program: a part of what its creator has left, exactly that,
+    /// or one Page more.
+    fn limit(&self, who: u64, dice: u8) -> u64 {
+        let left = match self.model.programs.get(&who) {
+            Some(program) if program.rest == Rest::All => self.model.left(who),
+            _ => 100,
+        };
+        let limit = match dice % 8 {
+            0 => 80,
+            1 => left,
+            2 => left + 1,
+            3 | 4 => left / 2,
+            5 => left / 4,
+            _ => left.min(90 + 3 * u64::from(dice / 8)),
+        };
+        limit.max(80)
+    }
+
+    /// Does one step, and lets everybody ask how much memory it has.
+    pub(super) fn go(&mut self, step: &Step) {
+        self.step(step);
+        let asking = self.model.running();
+        let waiting = self.model.waiting();
+        let asking = asking.into_iter().filter(|who| !waiting.contains(who));
+        for who in asking.take(self.asking).collect::<Vec<_>>() {
+            self.words(who, 0x1_0014, [0; 4]);
+        }
+    }
+
+    /// Does the next piece of work for the programs that end.
+    fn next_step(&mut self) -> bool {
+        let has_more = self.world.step();
+        let seen = self.world.seen();
+        self.model.step(has_more, &self.world.events, &seen);
+        self.compare();
+        has_more
+    }
+
+    /// Finishes all endings.
+    fn settle(&mut self) {
+        let mut count = 0;
+        while self.next_step() {
+            count += 1;
+            assert!(count < 100_000, "the steps never end");
+        }
+        // Without work, a step does nothing.
+        assert!(!self.next_step() && self.world.events.is_empty());
+    }
+
+    fn step(&mut self, step: &Step) {
+        let [first, second, third, fourth] = step.dice;
+        let who = self.who(step);
+        match step.what {
+            What::Spawn => {
+                let limit = self.limit(who, first ^ fourth);
+                self.ask(who, &create(limit, u64::from(third % 4) / 3));
+                let created = self.model.next - 1;
+                let rounds = [(first, second), (second, third), (third, fourth)];
+                for (what, dice) in rounds {
+                    let what = PERMISSIONS[usize::from(what % 3)];
+                    // Mostly names that the creator can pass on, so that programs of
+                    // different families meet.
+                    let is_there = self.model.programs.contains_key(&who);
+                    let name =
+                        self.good_name(dice, |name| is_there && self.model.may_offer(who, name));
+                    self.ask(who, &allow(created, what, name.as_str()));
+                }
+                self.ask(who, &begin(created));
+            }
+            What::Create => {
+                let priority = match fourth % 4 {
+                    0 => u64::from(second % 63),
+                    _ => 0,
+                };
+                let mut request = create(self.limit(who, first), priority);
+                if let Request::Create { avx512, .. } = &mut request {
+                    *avx512 = third.is_multiple_of(4);
+                }
+                self.ask(who, &request);
+            }
+            What::Allow => {
+                let child = self.child_of(who, first, Some(false));
+                let what = PERMISSIONS[usize::from(second % 3)];
+                let name = self.name(third);
+                self.ask(who, &allow(child, what, name.as_str()));
+            }
+            What::Begin => {
+                let child = self.child_of(who, first, Some(false));
+                self.ask(who, &begin(child));
+            }
+            What::Fill => {
+                let new: Vec<u64> = self.new_children(who).collect();
+                let child = one_of(&new, first).filter(|_| first < 224);
+                let child = child.unwrap_or_else(|| self.child_of(who, first, None));
+                let source = match second % 8 {
+                    0 => 0,
+                    1 | 2 => STACK_START + PAGE_SIZE * u64::from(third % 66),
+                    3 | 4 => ARCHIVE_START + PAGE_SIZE * u64::from(third % 4),
+                    _ => self.range_of(who, third, first),
+                };
+                let pages = 1 + u64::from(second / 8 % 3);
+                let words = [child, near(fourth), source, access(third) << 32 | pages];
+                self.words(who, 0x2_0011, words);
+            }
+            What::Stop => {
+                let child = self.child_of(who, first, Some(true));
+                let families = self.watched_families();
+                match one_of(&families, second / 2).filter(|_| second % 2 == 0) {
+                    Some(first) => self.ask(self.model.programs[&first].creator, &stop(first)),
+                    None => self.ask(who, &stop(child)),
+                }
+            }
+            What::Exit if who == 1 => {}
+            What::Exit => self.ask(who, &Request::Exit { code: first.into() }),
+            What::Wait => {
+                let child = self.child_of(who, first, Some(true));
+                self.ask(who, &wait(child));
+            }
+            What::WaitAny => self.ask(who, &wait(0)),
+            What::Make | What::MakeMany => {
+                let count = match step.what {
+                    What::MakeMany => 12,
+                    _ => 1,
+                };
+                for index in 0..count {
+                    let kind = match (first ^ index) % 2 {
+                        0 => ObjectKind::Notification,
+                        _ => ObjectKind::Reply,
+                    };
+                    self.ask(who, &Request::Make { kind });
+                }
+            }
+            What::Offer => {
+                let is_running = self.model.running().contains(&who);
+                let name =
+                    self.good_name(first, |name| is_running && self.model.may_offer(who, name));
+                self.ask(who, &offer(name.as_str()));
+            }
+            What::Connect => {
+                let is_running = self.model.running().contains(&who);
+                let name = self.good_name(first, |name| {
+                    let is_offered = self.model.server(name).is_some();
+                    is_running && is_offered && self.model.may_connect(who, name)
+                });
+                self.ask(who, &connect(name.as_str()));
+            }
+            What::ConnectLater => {
+                let is_running = self.model.running().contains(&who);
+                let name = self.good_name(first, |name| {
+                    let is_offered = self.model.server(name).is_some();
+                    is_running && !is_offered && self.model.may_connect(who, name)
+                });
+                self.ask(who, &connect_later(name.as_str()));
+            }
+            What::Meet => {
+                let mut below = self.model.running();
+                below.retain(|number| self.model.programs[number].creator > 1);
+                let Some(server) = one_of(&below, first) else {
+                    return;
+                };
+                let name = self.good_name(second, |name| {
+                    self.model.server(name).is_none() && self.model.may_offer(server, name)
+                });
+                self.ask(server, &offer(name.as_str()));
+                // `init` may connect to everything.
+                let mut others = self.model.running();
+                others.retain(|other| self.model.may_connect(*other, name.as_str()));
+                let client = one_of(&others, third).unwrap_or(1);
+                self.ask(client, &connect(name.as_str()));
+                self.ask(client, &watch(server));
+            }
+            What::Listen => {
+                let arrived = match first % 8 {
+                    0 => None,
+                    1 => Some(Arrived::Useless),
+                    _ => Some(self.notification(who, second)),
+                };
+                self.message(who, LISTEN.encode(), arrived);
+            }
+            What::TakeBack => {
+                let kept = self.model.notifications();
+                if let Some(notification) = one_of(&kept, first) {
+                    self.model.take_back(notification);
+                    self.world.subject.take_back(notification);
+                }
+            }
+            What::Watch => {
+                let programs = &self.model.programs;
+                let servers = programs.get(&who).map(|own| &own.servers);
+                let clients = programs
+                    .iter()
+                    .filter(|(_, own)| own.servers.contains(&who));
+                let clients = clients.map(|(client, _)| client);
+                let partners = servers.into_iter().flatten().chain(clients);
+                let partners: Vec<u64> = partners.copied().collect();
+                let program = match first % 4 {
+                    0 | 1 => one_of(&partners, second),
+                    2 => Some(self.child_of(who, second, None)),
+                    _ => None,
+                };
+                let program = program.unwrap_or_else(|| self.any_program(second));
+                self.ask(who, &watch(program));
+            }
+            What::Unwatch => {
+                let own = self.model.programs.get(&who);
+                let watched = own.map(|own| own.watched.iter().copied().collect());
+                let watched: Vec<u64> = watched.unwrap_or_default();
+                let program = one_of(&watched, second).filter(|_| !first.is_multiple_of(4));
+                let program = program.unwrap_or_else(|| self.any_program(second));
+                self.ask(who, &unwatch(program));
+            }
+            What::GivePorts => {
+                let child = self.child_of(who, first, Some(false));
+                let port = [0, 0x3f8, 0xffff, 0x1_0000][usize::from(second % 4)];
+                let count = [1, 8, 0, 0x1_0000][usize::from(third % 4)];
+                for _ in 0..=fourth % 2 {
+                    self.words(who, 0x2_001f, [child, port, count, 0]);
+                }
+            }
+            What::Step => {
+                for _ in 0..=first % 4 {
+                    self.next_step();
+                }
+            }
+            What::Settle => self.settle(),
+            What::NextGone => self.ask(who, &Request::NextGone),
+            What::Share => {
+                // Mostly somebody who has a range and a partner.
+                let running = self.model.running();
+                let partners_of = |who: u64| -> Vec<u64> {
+                    let running = running.iter().copied();
+                    running
+                        .filter(|other| self.model.knows(who, *other))
+                        .collect()
+                };
+                let good = self.ranges.iter().filter(|(owner, ..)| {
+                    running.contains(owner) && !partners_of(*owner).is_empty()
+                });
+                let good: Vec<_> = good.collect();
+                let index = usize::from(second / 8).checked_rem(good.len());
+                let (who, address, bits) = match index {
+                    Some(index) if !second.is_multiple_of(8) => *good[index],
+                    _ => (who, near(third), 3),
+                };
+                let program = one_of(&partners_of(who), first / 4);
+                let program = program.filter(|_| !first.is_multiple_of(4));
+                let program = program.unwrap_or_else(|| self.any_program(first));
+                let access = if fourth < 128 { 1 } else { bits & 3 };
+                let pages = 1 + u64::from(fourth % 4) / 2;
+                let words = [address, access << 32 | pages, program, 0];
+                self.words(who, 0x1_0012, words);
+                if let Some(share) = self.result(who) {
+                    self.shares.push((who, program, share));
+                }
+            }
+            What::Map => {
+                let address = if first.is_multiple_of(4) {
+                    near(second)
+                } else {
+                    0
+                };
+                let pages = match third {
+                    0..=239 => 1 + u64::from(third % 12),
+                    // So many that their end takes more than one step.
+                    _ => 256,
+                };
+                let access = access(fourth);
+                self.words(who, 0x1_0010, [address, pages, access, 0]);
+                if let Some(address) = self.result(who) {
+                    self.ranges.push((who, address, access));
+                }
+            }
+            What::Unmap => {
+                let pages = 1 + u64::from(second % 6);
+                let address = self.range_of(who, first, third);
+                self.words(who, 0x1_0011, [address, pages, 0, 0]);
+            }
+            What::MapShared => {
+                let running = self.model.running();
+                let good = self.shares.iter().filter(|(owner, borrower, _)| {
+                    running.contains(owner) && running.contains(borrower)
+                });
+                let good: Vec<_> = good.collect();
+                let index = usize::from(first).checked_rem(good.len());
+                let (who, share) = match index {
+                    Some(index) if second % 8 > 1 => (good[index].1, good[index].2),
+                    // The right share, but the wrong program.
+                    Some(index) if second % 8 == 1 => (who, good[index].2),
+                    _ => (who, u64::from(first)),
+                };
+                let address = match third % 4 {
+                    0 => near(fourth),
+                    _ => 0,
+                };
+                self.words(who, 0x1_0013, [share, address, 0, 0]);
+                if let Some(address) = self.result(who) {
+                    self.ranges.push((who, address, 3));
+                }
+            }
+            What::Usage => self.words(who, 0x1_0014, [0; 4]),
+            What::Anything => {
+                let protocol = u64::from(first % 4);
+                let label = protocol << 16 | u64::from(second % 36);
+                let words = [first, second, third, fourth].map(|dice| match dice % 4 {
+                    0 | 1 => 0,
+                    2 => u64::from(dice / 16),
+                    _ => u64::MAX - u64::from(dice),
+                });
+                // Not the end of `init`, because the sequence would end with it.
+                if label != 0x2_0014 || who != 1 {
+                    let arrived = third.is_multiple_of(3).then_some(Arrived::Useless);
+                    let words = Message {
+                        label,
+                        words,
+                        capability: None,
+                    };
+                    self.message(who, words, arrived);
+                }
+            }
+            What::PageFault => {
+                // `init` only reads its stack and its archive, because the sequence would
+                // end with it.
+                let (kind, wanted) = match who {
+                    1 => (1 + first % 2, Access::Read),
+                    _ => (
+                        first % 8,
+                        [Access::Read, Access::ReadWrite][usize::from(fourth % 2)],
+                    ),
+                };
+                let address = match kind {
+                    0 => 0x1000 + u64::from(second),
+                    1 => STACK_START + PAGE_SIZE * u64::from(second % 64),
+                    2 => ARCHIVE_START + PAGE_SIZE * u64::from(second % 3),
+                    _ => self.range_of(who, second, third) + u64::from(third),
+                };
+                // A program can do what its Page allows without a fault.
+                if !self.world.subject.can_reach(who, address, wanted) {
+                    let code = if wanted == Access::Read { 4 } else { 6 };
+                    self.fault(who, [14, address, code, 0x5000]);
+                    let is_there = self.world.subject.can_reach(who, address, wanted);
+                    let continues = !self.world.resumed().is_empty();
+                    assert!(!continues || is_there, "the fault would come again");
+                }
+            }
+            What::Crash if who == 1 => {}
+            What::Crash => {
+                let fault = u64::from(first % 20);
+                self.fault(who, [fault, u64::from(second), 0, third.into()]);
+            }
+            What::EndInit => self.ask(1, &EXIT),
+        }
+    }
+
+    /// Makes a new Notification of `who`, or sometimes of another program.
+    fn notification(&mut self, who: u64, dice: u8) -> Arrived {
+        let owner = match dice % 4 {
+            0 => self.any_program(dice),
+            _ => who,
+        };
+        self.world.next_notification += 1;
+        let notification = self.world.next_notification;
+        self.world.subject.own(notification, owner);
+        self.model.own(notification, owner);
+        if self.model.revoked.contains(&notification) {
+            self.world.subject.take_back(notification);
+        }
+        Arrived::Notification(notification)
+    }
+
+    fn ask(&mut self, who: u64, request: &Request) {
+        // Every fourth capability that nobody has asked for is one.
+        let arrived = who.is_multiple_of(4).then_some(Arrived::Useless);
+        self.message(who, request.encode(), arrived);
+    }
+
+    fn words(&mut self, who: u64, label: u64, words: [u64; 4]) {
+        let message = Message {
+            label,
+            words,
+            capability: None,
+        };
+        self.message(who, message, None);
+    }
+
+    fn message(&mut self, who: u64, message: Message, arrived: Option<Arrived>) {
+        self.world
+            .handle(Badge::Request(number(who)), message, arrived);
+        let mut message = message;
+        message.capability = arrived.map(|_| super::LAST_SLOT);
+        let seen = self.world.seen();
+        let events = &self.world.events;
+        self.model.message(who, &message, arrived, events, &seen);
+        self.compare();
+    }
+
+    fn fault(&mut self, who: u64, words: [u64; 4]) {
+        self.world.fault(who, words);
+        let seen = self.world.seen();
+        self.model.fault(who, words, &self.world.events, &seen);
+        self.compare();
+    }
+
+    /// The loop and the model agree about who waits, and about `init`.
+    fn compare(&self) {
+        assert_eq!(self.world.open, self.model.waiting());
+        assert_eq!(self.world.subject.init_ending(), self.model.init_ending);
+    }
+
+    /// Ends all programs, and does all steps that are left. Then nothing may be left of any.
+    ///
+    /// After the end of `init`, the real root program does all steps at once. Here, others can
+    /// ask in between, because the library treats `init` like every other program.
+    fn finish(mut self) {
+        if self.model.init_ending.is_none() {
+            for child in self.model.children(1) {
+                self.ask(1, &stop(child));
+            }
+            self.settle();
+            // Every program of `init` has exactly one result.
+            let mut children = self.model.children(1);
+            while !children.is_empty() {
+                self.ask(1, &wait(0));
+                let child = self.result(1).expect("a result");
+                assert!(children.contains(&child));
+                children.retain(|other| *other != child);
+            }
+            self.ask(1, &wait(0));
+            assert_eq!(self.result(1), None);
+            self.words(1, 0x1_0014, [0; 4]);
+            assert_eq!(self.model.running(), [1]);
+            self.ask(1, &EXIT);
+        }
+        self.settle();
+        assert!(self.model.programs.is_empty());
+        let seen = self.world.seen();
+        self.world.is_checked = true;
+        self.world.check(true);
+        assert_eq!(seen.free, self.world.computer.pages, "RAM is lost");
+        // Whoever still asks gets `Gone`.
+        self.ask(1, &EXIT);
+        self.ask(self.model.next, &Request::NextGone);
+    }
+}
+
+/// Does all this on a computer with nothing but `init`, and ends everything.
+pub(super) fn run<'a>(
+    subject: std::boxed::Box<dyn Subject + 'a>,
+    computer: Computer,
+    steps: &[Step],
+) {
+    let mut run = Run::new(subject, computer);
+    for step in steps {
+        run.go(step);
+    }
+    run.finish();
+}
+
+/// How often a test runs. `ROOT_CASES` can ask for more.
+fn cases(default: u32) -> ProptestConfig {
+    let wanted = std::env::var("ROOT_CASES").ok();
+    let cases = wanted.and_then(|wanted| wanted.parse().ok());
+    ProptestConfig {
+        cases: cases.unwrap_or(default),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+/// A small computer: with RAM for 4 to 24 programs. Half of them have fewer places than the page
+/// says, because otherwise the limits nearly always run out first.
+pub(super) fn small_computer() -> impl Strategy<Value = Computer> {
+    (4_u64..25, 0_u64..80, 0_u64..12, any::<[bool; 2]>()).prop_map(
+        |(places, more, less, [avx512, is_narrow])| {
+            let given = places * 80 + more;
+            // The root program keeps up to 10 % for itself.
+            let pages = (given - given * less / 100).next_multiple_of(4) + 4;
+            let computer = computer(pages.max(240), given);
+            Computer {
+                avx512,
+                places: if is_narrow { places / 2 + 1 } else { places },
+                ..computer
+            }
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(cases(300))]
+
+    /// Requests for places and limits often fail here.
+    #[test]
+    fn few_programs_behave_like_the_model(
+        steps in steps(1..150, 10),
+        computer in small_computer(),
+    ) {
+        library::with(computer, |subject| run(subject, computer, &steps));
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(10))]
+
+    /// Nearly all places are in use at the start, by families of different depths.
+    #[test]
+    fn many_programs_behave_like_the_model(steps in steps(1..100, 10), crowd in 130_u64..148) {
+        let computer = computer(150 * 84, 150 * 80);
+        library::with(computer, |subject| {
+            let mut run = Run::new(subject, computer);
+            run.asking = 3;
+            // With so many programs, `check` takes milliseconds. The model looks every time.
+            run.world.is_checked = false;
+            let mut creator = 1;
+            for index in 0..crowd {
+                // Every eighth one starts a chain, and the others are children of `init`.
+                let limit = 80 * (8 - index % 8).min(1 + (crowd - 1 - index));
+                if index % 8 == 0 || index % 16 > 8 {
+                    creator = 1;
+                }
+                let limit = if creator == 1 && index % 16 > 8 { 80 } else { limit };
+                run.ask(creator, &create(limit, 5));
+                let new = run.model.next - 1;
+                run.ask(creator, &allow(new, Permission::Connect, "a"));
+                if index % 8 != 7 || index % 16 < 8 {
+                    run.ask(creator, &begin(new));
+                    creator = new;
+                }
+            }
+            for (index, step) in steps.iter().enumerate() {
+                run.world.is_checked = index % 10 == 0;
+                run.go(step);
+            }
+            run.world.is_checked = false;
+            run.finish();
+        });
+    }
+}
+
+proptest! {
+    #![proptest_config(cases(100))]
+
+    /// Most requests are about memory here, on a computer with 1 to 4 MiB of RAM. An empty
+    /// program needs about 320 KiB.
+    #[test]
+    fn both_servers_work_together(
+        steps in steps(1..200, 120),
+        chunks in 60_u64..250,
+        avx512: bool,
+    ) {
+        let computer = Computer { avx512, ..computer(4 * chunks, 4 * chunks + chunks / 2) };
+        library::with(computer, |subject| run(subject, computer, &steps));
+    }
+}

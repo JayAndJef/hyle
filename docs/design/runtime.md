@@ -2,23 +2,31 @@
 
 `user/runtime` is the library on which every program is built. It holds the start of a program, the system calls, and the rules of [the protocol for servers](../spec/protocol.md) that are the same for all of them.
 
-**Not done:** mapping a buffer, requests to the root program, a heap, and more than one Thread in a program. A server therefore does not hear by itself when a client ends.
+[Write your first server](../guide/first-server.md) shows how to use it. This page explains how it works and why.
+
+**Not done:** more than one Thread in a program. The heap never gives memory back to the root program, and searches a list for each allocation. The parts that ask the root program are tested only with a stand-in, until the root program runs.
 
 ## Parts
 
 | Module | Does | Tested |
 |---|---|---|
 | `kernel` | Makes the system calls | In QEMU |
-| `client` | Sends a typed request, and returns a typed answer or a failure | On the host and in QEMU |
+| `client` | Sends a typed request, and returns a typed answer or a failure. Opens the buffer of a server | On the host and in QEMU |
+| `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
+| `slots` | Knows which of the slots 3 to 254 are empty | On the host |
+| `log` | [Prints](#printing) through the log server | On the host |
+| `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
+| `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
+| `panic` | Prints the reason of a panic, and ends the program with the code 101 | |
 | `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
 | `calls` | Two small traits: the system calls that `client` and `server` need | |
-| `stand_in` | Imitates the kernel for tests | On the host |
+| `stand_in` | Imitates the kernel and the root program for tests | On the host |
 | `buffer` | Copies in and out of shared Pages | On the host |
-| `example` | [The example server](../spec/example-server.md), to copy | On the host and in QEMU |
+| `example` | The smallest server with [the protocol of the example server](../spec/example-server.md), for `ktest`. The one to copy is in `user/example` | On the host and in QEMU |
 
 "On the host" means with `cargo test`, on the system where locOS is compiled.
 
-Unsafe code is only in `kernel`, `buffer`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
+Unsafe code is only in `kernel`, `buffer`, `heap`, `root::memory`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
 
 ## A server is a struct
 
@@ -56,6 +64,12 @@ What the loop does so that no server has to:
 | Every request gets an answer | See the next section |
 | The Notification is named in each call | The trait below the loop takes it as an argument of every call that waits |
 
+### Many Replies
+
+A request always gets the first Reply that is free. So those with a kept request are at the front, and the loop remembers how many Replies that are. To find the older request of a program, it looks only at those. This takes time by the number of programs that wait, and not by the number of Replies.
+
+**`LargeLoop`** does the same as `Loop`, but gets its Replies as a slice. The root program uses it, because it knows only at the start how many programs there can be. Everything but the space for the Replies is in one type that both use.
+
 ### No answer gets lost
 
 - **The client has disappeared.** `reply` then fails with `NoCaller`, and `reply_recv` does not even report it. Both mean that the Reply is free again.
@@ -65,7 +79,7 @@ What the loop does so that no server has to:
 
 ### Keeping a request
 
-`keep` returns a `Kept`, which is used up by answering. It holds the slot of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
+`keep` returns a `Kept`, which is used up by answering. It holds the index of the Reply and a count of the requests that were kept with it. If the loop has given up the request, the count or the Reply does not fit any more, and the answer goes nowhere. So a late answer cannot reach the wrong request, even if a server ignores `given_up`.
 
 **Example:** a server has the Replies in the slots 11 and 12.
 
@@ -93,6 +107,109 @@ No call only looks at a slot. The runtime moves the capability to its own slot i
 
 `Connection::ask_for_capability` names a slot for a capability in the answer. If one arrives that the answer does not name, it is deleted.
 
+## Asking the root program
+
+`Root` has one function for each operation of [the memory server](../spec/memory-server.md) and [the process server](../spec/process-server.md). Most of them send one request. These do more:
+
+| Function | What it adds |
+|---|---|
+| `map`, `map_at` | More than 256 Pages take several requests. If a later one fails, those before it are undone, the last one first |
+| `map` | It lets the root program choose the place of the first piece, and asks for the others right behind it. If something is in the way there, it starts again at a higher address |
+| `unmap` | It goes from front to back. Only the first piece can be refused, because a range is split in two only there. So a failure still means that nothing has changed |
+| `fill` | More than 64 Pages take several requests. No request undoes a `fill`, so after a failure the new program must be stopped |
+| `make_notification`, `make_reply`, `offer`, `connect` | They take an empty slot from `FreeSlots`, and give it back if the request fails |
+
+**`share` is never split.** Each request gives a share of its own with its own number, and a share cannot be ended alone. So more than 256 Pages are an `InvalidArgument`.
+
+A `Mapping` is what `map` returns: an address, a size and the access. It copies in and out like [the buffer](#the-buffer), and has no destructor. Memory that nobody gives back stays until the program ends.
+
+## Starting a program
+
+`Root::start` turns an ELF file into a running program:
+
+1. It checks the whole file, without asking the root program: the rules of [the kernel's own check](boot.md), that every segment lies where `map` allows it, and that all of it fits into the limit.
+2. `create` makes the program.
+3. `fill` copies the segments. Whole Pages come directly from the file, if they lie at a multiple of 4,096 there, as in an archive. All others go through one Page on the stack, with zeros where the file has nothing.
+4. `allow` gives it the services.
+5. `begin` starts it.
+
+If a step after `create` fails, the program is stopped and its result fetched. So nothing is left of it. `Root::load` leaves out the last step, for a program that has to be told its own number.
+
+**A file may have 64 entries in its segment table.** The check compares each segment with all others. A file of 4 MB can have 65,535 entries, which would be over two billion comparisons.
+
+The check is `kcore::elf`, which the kernel uses for the first program. So every program that starts others contains a part of `kcore`.
+
+## Printing
+
+`println!` sends text to [the log server](../spec/log-server.md). It works anywhere in a program, also in the panic handler, so it cannot ask for a list of empty slots. Two slots therefore never come from `FreeSlots`:
+
+| Slot | Kept for |
+|---|---|
+| 2 | [The ports](../spec/process-server.md#give_ports) that `init` can give to a new program |
+| 255 | The capability of the log server |
+
+`Log` remembers nothing. It sends each piece of text with the capability in slot 255, and only if that fails with `Gone`, it connects and tries once more:
+
+| Situation | What happens |
+|---|---|
+| The first `println!` | Slot 255 is empty. `connect` fills it |
+| The log server has ended, and there is a new one | The same |
+| There is no log server | `connect` fails with `NotFound`. The rest of this line is lost |
+| The program may not connect to `log` | `connect` fails with `NotAllowed`. The rest of this line is lost |
+| The program is the log server | The same, because no program may connect to itself |
+
+**It never waits for a server.** It uses `connect` and not `connect_later`. Otherwise a program that starts before the log server would stop at its first line, also if it is needed to start that server.
+
+**If the log server ends and starts again, a line can be damaged.** Printing does not know how far the old server had come:
+
+- **It can be cut.** If a line takes several requests, its first part may have gone to the old server, which took it along. The new one then prints only the rest.
+- **It can appear twice.** If the old server ended after it had written the line and before it answered, the program gets `Gone`, and sends the text again to the new one.
+
+A `Printer` collects up to 32 characters for one request. It sends them earlier at the end of a line, or when it is dropped. After an error, it sends nothing more.
+
+**Example:** `println!("the answer is {}", 42)` is the first line of program 7.
+
+| Step | Request | Answer |
+|---|---|---|
+| 1 | `write("the answer is 42\n")` through slot 255 | None: the slot is empty, which the runtime turns into `Gone` |
+| 2 | `connect("log")`, with slot 255 for the capability | 2, the number of the log server |
+| 3 | `write("the answer is 42\n")` through slot 255 | Success, and `[7] the answer is 42` is on the serial port |
+
+**A panic** prints its reason in the same way, and ends the program with 101. If printing the reason panics too, the handler does not print again, but ends the program at once.
+
+## What a server keeps for its clients
+
+`Clients<T, PLACES>` holds a `T` for each client, for at most `PLACES` clients. It follows [the rules about ended clients](../spec/protocol.md#when-somebody-ends), so that a server cannot forget one of them:
+
+| Step | What happens |
+|---|---|
+| `new` | It calls `listen` with the Notification of the server |
+| `find_or_add` for a new client | If no place is free: `LimitReached`. Then it calls `watch`. If the client has ended, that fails, and the answer is `Gone`. Only then does it keep something |
+| `open_buffer` | It does the same, then maps Pages and shares them with this client. Asking again returns the same number |
+| `buffer` | It returns the buffer of this client, or `NotAllowed` if there is none |
+| `forget_ended`, after each signal | It asks `next_gone` until nobody is left. For each one, it hands out what was kept, and unmaps the buffer |
+
+Every client gets new Pages, which are full of zeros. So no client sees what another one has written.
+
+## The heap
+
+`Heap` keeps a list of free blocks, sorted by address. The list lies in the free blocks themselves. All sizes are multiples of 16 bytes.
+
+1. **An allocation** takes the first block that is large enough. What is left of it before and after stays in the list.
+2. **If there is none,** the heap asks for more Pages: at least 16, so that it does not ask for every small thing. If the root program refuses that, the heap asks for no more than it needs. If that fails too, it returns null.
+3. **Freeing** puts the block back, and joins it with its neighbours if they are free too.
+
+**Example:** a new heap gets a request for 100 bytes. It maps 16 Pages, which are 65,536 bytes, and hands out the first 112. One block of 65,424 bytes is left. After the 112 bytes are freed, there is one block of 65,536 bytes again.
+
+A program puts it to use with two lines, and the feature `heap`:
+
+```rust,ignore
+#[global_allocator]
+static HEAP: Heap = Heap::new();
+```
+
+Tests give the heap memory of their own, through the trait `PageSource`.
+
 ## Testing a server
 
 The stand-in runs the server in the real loop. Only the trait `ServerCalls` below it is different: it keeps lists of messages and Replies instead of calling the kernel. If no message is left, it returns the error `Cancelled`, and the loop ends until the test sends something else. So everything happens in one Thread, and in the same order each time.
@@ -118,8 +235,15 @@ fn a_program_finds_its_number_again() {
 | Faults | `stand_in.fault(fault)` |
 | Messages that no correct client sends | `stand_in.message(badge, message)` |
 | Few Replies | `StandIn::<_, 2>::with_replies(server)` |
+| The root program | `StandIn::root()`. `Root::with_calls(root.client(7))` is what program 7 has in slot 1 |
+| A program that ends | `root.end(number)`, and then `server.signal(1)` for the server that has asked to be told |
+| A request to the root program that fails | `root.server().refuse_after(count, error)` |
+| What the root program was asked | `root.server().requests()` |
+| Which programs a server watches | `root.server().watched(number)` |
 
-`user/runtime/tests/runtime/example.rs` has a complete example.
+`user/example/tests/server.rs` has a complete example. `user/log/tests/server.rs` shows how to test a server that drives a device: the device is behind a trait.
+
+**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended and in which order, as the pages say. Whoever still waits when it is stopped gets `Gone`. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables, services or connections. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
 
 **What it cannot show:** priorities, rights, messages that wait while the server works, and whether the system calls are right. `ktest` tests the last one with a real server.
 
@@ -128,10 +252,19 @@ fn a_program_finds_its_number_again() {
 A server consists of a library with the `struct`, and a small program that makes its objects and calls `Loop::run`. The `Cargo.toml` of a program needs:
 
 - `build = "../runtime/link.rs"`, which passes on the linker script. A library cannot do that for the programs that use it.
-- The feature `program` of the runtime, for the functions for bytes. On the host, they would exist twice. So a package with both parts gives its program `required-features`, and `cargo test` leaves it out.
+- The features `program` and `panic-handler` of the runtime, for the functions for bytes and the end after a panic. On the host, both would exist twice. So a package with both parts gives its program `required-features`, and `cargo test` leaves it out.
 - For the tests, the feature `stand-in` under `[dev-dependencies]`.
 
-The program itself has `runtime::program!(main)`, which makes the first instruction, and a `#[panic_handler]` of its own. The macro is made for the first program: `main` gets the boot information.
+The program itself has one of two macros, which make the first instruction:
+
+| Macro | For | `main` gets | When `main` returns |
+|---|---|---|---|
+| `runtime::main!(main)` | Every program that the root program starts | The argument of `begin` | The program ends, with the number that it returns as its code |
+| `runtime::program!(main)` | The first program after the kernel, which is the root program or `ktest` | The boot information | It never returns |
+
+The first program also needs a `#[panic_handler]` of its own, because it has nobody to ask for `exit`. Cargo joins the features of all packages that it builds in one call. So `ktest` or the root program must not be built in one call with programs that use the feature `panic-handler`.
+
+**Unwinding:** the library `alloc` comes compiled, and names the function `_Unwind_Resume`. Our programs abort instead and never call it. The linker script gives it the address 0, where nothing can be executed.
 
 ## The buffer
 

@@ -1,0 +1,64 @@
+//! The empty slots of a program.
+
+use std::collections::BTreeSet;
+
+use abi::SlotName;
+use proptest::prelude::*;
+use runtime::slots::FreeSlots;
+
+#[test]
+fn every_slot_from_3_to_254_comes_once() {
+    let mut slots = FreeSlots::new();
+    assert_eq!(slots.count(), 252);
+    let all: Vec<_> = std::iter::from_fn(|| slots.take()).collect();
+    assert!(all.into_iter().eq((3..=254).map(SlotName::own)));
+    assert_eq!((slots.count(), slots.take()), (0, None));
+}
+
+#[test]
+fn a_slot_with_a_purpose_never_comes() {
+    let mut slots = FreeSlots::new();
+    while slots.take().is_some() {}
+    // Slot 0, the root program's, that for ports, that for printing, one behind the last, and
+    // one of another CapTable.
+    for slot in [
+        SlotName::own(0),
+        SlotName::own(1),
+        SlotName::own(2),
+        SlotName::own(255),
+        SlotName::own(256),
+        SlotName::new(1, 7),
+    ] {
+        slots.give_back(slot);
+        assert_eq!(slots.take(), None, "{slot:?}");
+    }
+    slots.give_back(SlotName::own(254));
+    slots.give_back(SlotName::own(254));
+    assert_eq!(slots.take(), Some(SlotName::own(254)));
+    assert_eq!(slots.take(), None);
+}
+
+proptest! {
+    /// No slot is given out twice, and always the lowest one that is free.
+    #[test]
+    fn it_behaves_like_a_set(steps in prop::collection::vec(prop::option::of(0_usize..300), 0..600)) {
+        let mut slots = FreeSlots::new();
+        let mut free: BTreeSet<u32> = (3..=254).collect();
+        let mut taken = Vec::new();
+        for step in steps {
+            match step {
+                Some(index) if index < taken.len() => {
+                    let slot = taken.swap_remove(index);
+                    free.insert(slot);
+                    slots.give_back(SlotName::own(slot));
+                }
+                _ => {
+                    let slot = free.pop_first();
+                    prop_assert_eq!(slots.take(), slot.map(SlotName::own));
+                    taken.extend(slot);
+                }
+            }
+            prop_assert_eq!(slots.count(), free.len());
+        }
+    }
+}

@@ -20,24 +20,31 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 7] = [
+const GUARDED: [&str; 11] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
     "crates/kcore/tests",
     "crates/kcore/proofs",
+    "user/example/tests",
+    "user/init",
     "user/ktest",
+    "user/log/tests",
+    "user/root/tests",
     "user/runtime/tests",
 ];
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
-/// that end with one of the others may contain it.
-const UNSAFE: [(&str, &[&str]); 2] = [
+/// that end with one of the others may contain it. If there are no others, none may.
+const UNSAFE: [(&str, &[&str]); 5] = [
     ("crates", &["mem.rs"]),
+    ("user/root", &["window.rs"]),
     (
         "user/runtime",
-        &["buffer.rs", "kernel.rs", "memory.rs", "start.rs"],
+        &["buffer.rs", "heap.rs", "kernel.rs", "memory.rs", "start.rs"],
     ),
+    ("user/init", &["forbidden.rs", "init/main.rs"]),
+    ("user/log", &[]),
 ];
 
 /// One thing taken on trust.
@@ -115,7 +122,10 @@ fn entries_in(source: &Source) -> Vec<Entry> {
         let reason = if trusted && !word.starts_with("assume_init") {
             reason_above(&lines[..line - 1], "//")
         } else if let ("unsafe", Some((_, files))) = (word.as_str(), safe) {
-            Err(format!("unsafe code belongs in {}", files.join(", ")))
+            Err(match files {
+                [] => "this folder has no unsafe code".to_owned(),
+                _ => format!("unsafe code belongs in {}", files.join(", ")),
+            })
         } else if let Some((from, to)) = inside {
             if word == "allow" {
                 Err("use `expect`, which reports when it is no longer needed".to_owned())
@@ -358,6 +368,7 @@ mod tests {
         assert_eq!(entries_in(&source("user/runtime/src/mem.rs")).len(), 1);
         assert!(entries_in(&source("user/runtime/src/buffer.rs")).is_empty());
         assert!(entries_in(&source("user/ktest/src/lib.rs")).is_empty());
+        assert_eq!(entries_in(&source("user/log/src/bin/server.rs")).len(), 1);
     }
 
     #[test]

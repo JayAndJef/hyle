@@ -1,5 +1,6 @@
 //! Builds a bootable disc image and runs it in QEMU.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use crate::run::{KERNEL_TARGET, PROGRAM_TARGET, command, logged, root, work_dir};
+use crate::run::{INIT_PACKAGES, KERNEL_TARGET, PROGRAM_TARGET, command, logged, root, work_dir};
 
 /// The Limine bootloader, `v10.x-binary` at a fixed commit.
 const LIMINE_URL: &str = "https://github.com/limine-bootloader/limine.git";
@@ -73,15 +74,6 @@ impl Cpu {
         }
     }
 
-    /// Returns how much RAM the computer gets. A real processor clears 128 MiB in about
-    /// two turns, which is too fast for the test that wants to interrupt a long call.
-    const fn ram(self) -> &'static str {
-        match self {
-            Self::Host => "2G",
-            Self::Max | Self::NoAvx | Self::NoXsave => "512M",
-        }
-    }
-
     /// Returns the end of the line in which the kernel says what programs can use.
     /// Without it, a boot could pass although it has tested other registers. The
     /// processor of this computer can be any, so [`boot_all`] uses it only if it has
@@ -95,14 +87,83 @@ impl Cpu {
     }
 }
 
+/// What an image has besides the kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Image {
+    /// A program of `ktest` as the first program, and an archive that `ktest` reads.
+    Ktest(&'static str),
+    /// The whole system: the root program, and an archive with `init` and the programs
+    /// that it starts.
+    System,
+}
+
+impl Image {
+    /// The image with the program that tests the kernel.
+    pub const KTEST: Self = Self::Ktest(KTEST);
+
+    /// Returns the start of the names of its files, so that no boot uses another image.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Ktest(_) => "locos",
+            Self::System => "locos-system",
+        }
+    }
+
+    /// Returns the package and the name of the first program.
+    const fn first_program(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ktest(program) => (KTEST, program),
+            Self::System => (ROOT, ROOT),
+        }
+    }
+
+    /// Returns how much RAM the computer gets.
+    const fn ram(self, cpu: Cpu) -> &'static str {
+        match (self, cpu) {
+            // A real processor clears 128 MiB in about two turns, which is too fast for the
+            // test that wants to interrupt a long call.
+            (Self::Ktest(_), Cpu::Host) => "2G",
+            (Self::Ktest(_), _) => "512M",
+            // `init` uses all RAM several times. It is a little more than the root program
+            // needs, so that this does not take too long.
+            (Self::System, _) => "160M",
+        }
+    }
+
+    /// Returns what must happen when it is booted, if all is well. `registers` is the end
+    /// of the kernel's line about the vector registers, if it matters.
+    fn passes(self, registers: Option<&'static str>) -> Expected {
+        match self {
+            Self::Ktest(_) => Expected {
+                code: Some(PASSED),
+                start: "ktest: passed",
+                end: String::new(),
+                registers,
+                has_log_server: false,
+            },
+            Self::System => Expected {
+                code: None,
+                start: INIT_PASSED,
+                end: INIT_PASSED.to_owned(),
+                registers,
+                has_log_server: true,
+            },
+        }
+    }
+}
+
 /// How the kernel's line about the vector registers starts.
 const REPORT: &str = "locOS: programs can use ";
 
 /// What that line ends with if programs can use AVX-512.
 const AVX_512: &str = "AVX and AVX-512";
 
-/// How long one boot may take before it counts as a hang.
+/// How long a boot of `ktest` may take before it counts as a hang.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long the whole system may take. In a debug build, each Page that a program uses for
+/// the first time takes about a thousandth of a second, and `init` uses all of them twice.
+const SYSTEM_TIME_LIMIT: Duration = Duration::from_secs(300);
 
 /// QEMU's exit code when the kernel reports success.
 const PASSED: i32 = 33;
@@ -128,12 +189,57 @@ struct Computer {
     machine: &'static str,
     /// The processor.
     cpu: Cpu,
+    /// How much RAM it has, as QEMU wants it.
+    ram: &'static str,
 }
+
+/// What a line of the root program starts with that says how `init` has ended.
+const INIT_ENDED: &str = "root: init ended";
+
+/// The line that the root program prints if `init` has ended with 0.
+const INIT_PASSED: &str = "root: init ended with code 0";
+
+/// The number of `init` as a program.
+const INIT: u64 = 1;
+
+/// What programs other than `init` must print in the whole system, in this order, and nothing
+/// else. The log server puts the number of the program in front of each line. Lines with the
+/// same letter here come from one program, and all others from different ones.
+///
+/// The programs cannot see the serial port, so only this shows whether lines mix, and whether
+/// the log server ends those that nobody ends.
+const LINES: [(char, &str); 5] = [
+    // Printed between the two parts of the next line.
+    ('a', "lines: hello"),
+    ('b', "lines: one, two"),
+    // Its program has ended without ending the line.
+    ('c', "lines: bye"),
+    // The log server is started again between these two.
+    ('d', "restart: before"),
+    ('d', "restart: after"),
+];
+
+/// What a line of `init` starts with that says what it has checked.
+const CHECKED: &str = "init: ok: ";
+
+/// What a line of `init` starts with that says what this computer cannot test.
+const NOT_TESTED: &str = "init: NOT TESTED: ";
+
+/// The start of the last line of `init`. The number of lines with [`CHECKED`] follows.
+const ALL_CHECKED: &str = "init: all checks passed: ";
+
+/// How often `init` starts the log server again. Each time, there is an empty line, because a
+/// new server first ends the line in which the old one may have ended.
+const RESTARTS: usize = 2;
+
+/// What programs print while there is no log server. It must never appear.
+const LOST: &str = "restart: lost";
 
 /// What must happen when a program is booted.
 struct Expected {
-    /// QEMU's exit code.
-    code: i32,
+    /// QEMU's exit code. `None` if the system does not end by itself. Then the line below
+    /// decides alone, and the computer is turned off when it is there.
+    code: Option<i32>,
     /// The start of a line that the serial port must print. An exit code alone
     /// could come from something else.
     start: &'static str,
@@ -141,10 +247,15 @@ struct Expected {
     end: String,
     /// The end of the line that starts with [`REPORT`], if it matters.
     registers: Option<&'static str>,
+    /// Whether programs print through the log server, so that [`check_lines`] applies.
+    has_log_server: bool,
 }
 
-/// The program that tests the kernel.
+/// The program that tests the kernel, and its package.
 const KTEST: &str = "ktest";
+
+/// The root program, and its package.
+const ROOT: &str = "root";
 
 /// A program that does something forbidden, which the kernel must stop.
 struct Forbidden {
@@ -229,44 +340,49 @@ const FORBIDDEN: [Forbidden; 12] = [
 pub fn boot_all() -> Result<String> {
     for build in [Build::Debug, Build::Release] {
         for (firmware, name) in FIRMWARE {
-            boot(1, firmware, build, Cpu::Max)
+            boot(1, Image::KTEST, firmware, build, Cpu::Max)
                 .map_err(|reason| format!("{} build, {name}: {reason}", build.name()))?;
         }
+        boot_system(build)
+            .map_err(|reason| format!("{} build, whole system: {reason}", build.name()))?;
     }
     let _lock = lock()?;
-    let iso = build_iso(KTEST, Build::Debug)?;
+    let ktest = Image::KTEST;
+    let iso = build_iso(ktest, Build::Debug)?;
     // The firmware says where the hole is, and each kind has its own way.
     for (firmware, name) in FIRMWARE {
         let computer = Computer {
             firmware,
             machine: PC_WITH_HOLE,
-            cpu: Cpu::Max,
+            ..pc(ktest, Cpu::Max)
         };
-        boot_once(&iso, computer, &ktest_passes(Cpu::Max.report()))
+        boot_once(&iso, computer, &ktest.passes(Cpu::Max.report()))
             .map_err(|reason| format!("RAM with a hole, {name}: {reason}"))?;
     }
     for (cpu, name) in [(Cpu::NoAvx, "AVX"), (Cpu::NoXsave, "XSAVE")] {
-        boot_once(&iso, pc(cpu), &ktest_passes(cpu.report()))
+        boot_once(&iso, pc(ktest, cpu), &ktest.passes(cpu.report()))
             .map_err(|reason| format!("without {name}: {reason}"))?;
     }
     let avx_512 = match missing_for_avx_512() {
         None => {
-            boot_once(&iso, pc(Cpu::Host), &ktest_passes(Some(AVX_512)))
+            boot_once(&iso, pc(ktest, Cpu::Host), &ktest.passes(Some(AVX_512)))
                 .map_err(|reason| format!("with AVX-512: {reason}"))?;
             "with AVX-512 on this computer's processor".to_owned()
         }
         Some(reason) => format!("AVX-512 NOT TESTED ({reason})"),
     };
 
-    let stopped = |program: &str, start, end, cpu: Cpu, registers| {
+    let stopped = |program, start, end, cpu: Cpu, registers| {
         let expected = Expected {
-            code: FAILED,
+            code: Some(FAILED),
             start,
             end,
             registers,
+            has_log_server: false,
         };
-        let iso = build_iso(program, Build::Debug)?;
-        boot_once(&iso, pc(cpu), &expected).map_err(|reason| format!("{program}: {reason}"))
+        let iso = build_iso(Image::Ktest(program), Build::Debug)?;
+        boot_once(&iso, pc(Image::Ktest(program), cpu), &expected)
+            .map_err(|reason| format!("{program}: {reason}"))
     };
     let ended = "ERROR no Thread is left to run";
     let report = Cpu::Max.report();
@@ -283,27 +399,34 @@ pub fn boot_all() -> Result<String> {
     let count = FORBIDDEN.len();
     Ok(format!(
         "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
-         without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped"
+         without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
+         the whole system in both builds"
     ))
 }
 
-/// Returns an ordinary PC with this processor.
-const fn pc(cpu: Cpu) -> Computer {
+/// Boots the whole system, and once more on this computer's processor if that has AVX-512.
+fn boot_system(build: Build) -> Result {
+    boot(1, Image::System, Firmware::Bios, build, Cpu::Max)?;
+    if missing_for_avx_512().is_none() {
+        let _lock = lock()?;
+        let iso = build_iso(Image::System, build)?;
+        boot_once(
+            &iso,
+            pc(Image::System, Cpu::Host),
+            &Image::System.passes(Some(AVX_512)),
+        )
+        .map_err(|reason| format!("with AVX-512: {reason}"))?;
+    }
+    Ok(())
+}
+
+/// Returns an ordinary PC with this processor, for this image.
+const fn pc(image: Image, cpu: Cpu) -> Computer {
     Computer {
         firmware: Firmware::Bios,
         machine: PC,
         cpu,
-    }
-}
-
-/// Returns what must happen when the test program is booted. `registers` is the end of
-/// the kernel's line about the vector registers, if it matters.
-const fn ktest_passes(registers: Option<&'static str>) -> Expected {
-    Expected {
-        code: PASSED,
-        start: "ktest: passed",
-        end: String::new(),
-        registers,
+        ram: image.ram(cpu),
     }
 }
 
@@ -338,19 +461,25 @@ fn lock() -> Result<File> {
 /// # Errors
 /// Fails on the first boot that does not report success, or if another VM of
 /// ours is running.
-pub fn boot(times: u32, firmware: Firmware, build: Build, cpu: Cpu) -> Result<String> {
+pub fn boot(
+    times: u32,
+    image: Image,
+    firmware: Firmware,
+    build: Build,
+    cpu: Cpu,
+) -> Result<String> {
     if times == 0 {
         return Err("asked for 0 boots, which would prove nothing".to_owned());
     }
     let _lock = lock()?;
-    let iso = build_iso(KTEST, build)?;
+    let iso = build_iso(image, build)?;
     let computer = Computer {
         firmware,
-        ..pc(cpu)
+        ..pc(image, cpu)
     };
     let start = Instant::now();
     for run in 1..=times {
-        boot_once(&iso, computer, &ktest_passes(cpu.report()))
+        boot_once(&iso, computer, &image.passes(cpu.report()))
             .map_err(|reason| format!("boot {run} of {times}: {reason}"))?;
     }
     let average =
@@ -366,7 +495,7 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     let mut qemu = memory_limited("qemu-system-x86_64");
     qemu.args(["-M", computer.machine])
         .args(computer.cpu.arguments())
-        .args(["-m", computer.cpu.ram()])
+        .args(["-m", computer.ram])
         .args(["-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         // A device made for testing drivers.
@@ -386,27 +515,43 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         .spawn()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
     let start = Instant::now();
+    let time_limit = if expected.code.is_some() {
+        TIME_LIMIT
+    } else {
+        SYSTEM_TIME_LIMIT
+    };
     let status = loop {
         match vm.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < TIME_LIMIT => thread::sleep(Duration::from_millis(50)),
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if expected.code.is_none() && init_has_ended(&read_serial(&serial)) => {
+                // Both can fail only if QEMU has already gone.
+                let _ = vm.kill();
+                let _ = vm.wait();
+                break None;
+            }
+            Ok(None) if start.elapsed() < time_limit => thread::sleep(Duration::from_millis(50)),
             outcome => {
                 // Both can fail only if QEMU has already gone.
                 let _ = vm.kill();
                 let _ = vm.wait();
                 let why = match outcome {
                     Err(e) => format!("lost track of QEMU: {e}"),
-                    _ => format!("no result after {}s", TIME_LIMIT.as_secs()),
+                    _ => format!("no result after {}s", time_limit.as_secs()),
                 };
                 return Err(format!("{why} (serial log: {})", serial.display()));
             }
         }
     };
-    let text = fs::read(&serial).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
+    let text = read_serial(&serial);
     let is_expected =
         |line: &str| line.starts_with(expected.start) && line.ends_with(&expected.end);
-    if status.code() == Some(expected.code) && text.lines().any(is_expected) {
+    let code = status.and_then(|status| status.code());
+    let is_code_right = expected.code.is_none() || code == expected.code;
+    if is_code_right && text.lines().any(is_expected) {
+        if expected.has_log_server {
+            check_lines(&text)
+                .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
+        }
         let mut reports = text.lines().filter_map(|line| line.strip_prefix(REPORT));
         return match expected.registers {
             Some(end) if !reports.any(|report| report.ends_with(end)) => Err(format!(
@@ -417,11 +562,122 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         };
     }
     let clue = text.lines().rfind(|line| line.contains("ERROR"));
+    let status = status.map_or_else(|| "turned off".to_owned(), |status| status.to_string());
     Err(format!(
         "{}, QEMU {status} (serial log: {})",
         clue.map_or_else(|| format!("missing: {}", expected.start), str::to_owned),
         serial.display()
     ))
+}
+
+/// Checks everything that the serial port has printed in the whole system.
+///
+/// From the first line of a program on, each line must be a whole one: of `init`, one of
+/// [`LINES`], of the kernel or of the root program.
+///
+/// **The kernel and the root program write without the log server,** so they could write into
+/// the middle of a line. In this run, they do so only after a mistake, and then the check may
+/// fail. The root program prints once more when `init` has ended. By then, the last line of
+/// `init` is complete, because the log server answers only after that. The kernel prints
+/// nothing after the boot but errors, and that an interrupt has come which nobody expects. All
+/// of those are turned off here.
+fn check_lines(text: &str) -> Result {
+    // No check in `init` causes one on purpose.
+    if let Some(error) = text.lines().find(|line| line.contains("ERROR")) {
+        return Err(error.to_owned());
+    }
+    if text.contains(LOST) {
+        return Err(format!("printed without a log server: {LOST}"));
+    }
+    let mut printed = Vec::new();
+    let mut empty = 0;
+    // What the bootloader prints before does not matter.
+    let lines = text.lines().skip_while(|line| numbered(line).is_none());
+    for line in lines {
+        match numbered(line) {
+            Some((_, text)) if has_number(text) => return Err(format!("mixed lines: {line}")),
+            Some(line) => printed.push(line),
+            None if line.is_empty() => empty += 1,
+            None if line.starts_with("locOS: ") || line.starts_with("root: ") => {}
+            None => return Err(format!("not a whole line of anybody: {line}")),
+        }
+    }
+    if empty != RESTARTS {
+        return Err(format!("{empty} empty lines instead of {RESTARTS}"));
+    }
+    let (init, others): (Vec<_>, Vec<_>) =
+        printed.into_iter().partition(|(number, _)| *number == INIT);
+    check_init(&init)?;
+    check_others(&others)
+}
+
+/// Checks the lines of `init`: the last one says how many checks there were.
+fn check_init(lines: &[(u64, &str)]) -> Result {
+    let mut seen = BTreeSet::new();
+    let mut checked = 0;
+    let mut end = None;
+    for (_, line) in lines {
+        if let Some(line) = end {
+            return Err(format!("init has printed more after: {line}"));
+        }
+        if !seen.insert(line) {
+            return Err(format!("init has printed twice: {line}"));
+        }
+        if line.starts_with(CHECKED) {
+            checked += 1;
+        } else if line.starts_with(ALL_CHECKED) {
+            end = Some(line);
+        } else if !line.starts_with(NOT_TESTED) {
+            return Err(format!("not a whole line of init: {line}"));
+        }
+    }
+    match end {
+        Some(line) if **line == format!("{ALL_CHECKED}{checked}") => Ok(()),
+        Some(line) => Err(format!("{checked} lines with \"{CHECKED}\", but: {line}")),
+        None => Err(format!("missing: {ALL_CHECKED}")),
+    }
+}
+
+/// Checks that all other programs have printed [`LINES`].
+fn check_others(lines: &[(u64, &str)]) -> Result {
+    let found = lines.iter().map(|(_, text)| *text);
+    if !found.eq(LINES.map(|(_, text)| text)) {
+        return Err(format!("programs have printed something else: {lines:?}"));
+    }
+    let programs: Vec<_> = LINES.iter().map(|(letter, _)| letter).zip(lines).collect();
+    for (letter, (number, _)) in &programs {
+        for (other_letter, (other_number, _)) in &programs {
+            if (letter == other_letter) != (number == other_number) {
+                return Err(format!("lines of the wrong programs: {lines:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the number of the program in a line of the log server, and what stands behind it.
+fn numbered(line: &str) -> Option<(u64, &str)> {
+    let (number, text) = line.strip_prefix('[')?.split_once("] ")?;
+    let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+    Some((number.parse().ok().filter(|_| is_number)?, text))
+}
+
+/// Returns whether the start of another line is within this text.
+fn has_number(text: &str) -> bool {
+    let mut places = text.match_indices('[');
+    places.any(|(place, _)| text.get(place..).and_then(numbered).is_some())
+}
+
+/// Returns what the serial port has printed until now.
+fn read_serial(log: &Path) -> String {
+    let text = fs::read(log).unwrap_or_default();
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// Returns whether the root program has printed a whole line about the end of `init`.
+fn init_has_ended(text: &str) -> bool {
+    let mut lines = text.split_inclusive('\n');
+    lines.any(|line| line.starts_with(INIT_ENDED) && line.ends_with('\n'))
 }
 
 /// Describes a call to `program` that the system stops if it uses over 3 GB of
@@ -442,22 +698,45 @@ fn memory_limited(program: &str) -> Command {
     }
 }
 
-/// Returns the archive for the disc image. `ktest` checks that it can read exactly
+/// Returns the archive for an image with `ktest`, which checks that it can read exactly
 /// these files.
-fn programs() -> Result<Vec<u8>> {
+fn files_for_ktest() -> Result<Vec<u8>> {
     // 251 does not divide 4,096, so no two Pages of this file are the same.
     let numbers: Vec<u8> = (0..251).cycle().take(10_000).collect();
-    let files: [(&str, &[u8]); 2] = [("hello", b"Hello, locOS!"), ("numbers", &numbers)];
+    write_archive(&[("hello", b"Hello, locOS!"), ("numbers", &numbers)])
+}
+
+/// Returns the archive for the whole system. `built` is the folder with the programs.
+fn files_for_system(built: &Path) -> Result<Vec<u8>> {
+    let mut files = Vec::new();
+    for name in [
+        "init",
+        "helper",
+        "log-server",
+        "example-server",
+        "example-client",
+    ] {
+        let path = built.join(name);
+        let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        files.push((name, file));
+    }
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, file)| (*name, &file[..]))
+        .collect();
+    write_archive(&files)
+}
+
+/// Puts files into an archive.
+fn write_archive(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     let fail = |e| format!("cannot write the archive: {e:?}");
-    let mut archive = vec![0; archive::size(&files).map_err(fail)?];
-    archive::write(&files, &mut archive).map_err(fail)?;
+    let mut archive = vec![0; archive::size(files).map_err(fail)?];
+    archive::write(files, &mut archive).map_err(fail)?;
     Ok(archive)
 }
 
-/// Builds the kernel, the test programs, and a disc image that boots the kernel
-/// through BIOS or UEFI with `program` as the first program. The image also has the
-/// archive.
-fn build_iso(program: &str, build: Build) -> Result<PathBuf> {
+/// Builds the kernel, the programs, and a disc image that boots through BIOS or UEFI.
+fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     let limine = fetch_limine()?;
     let mut kernel = command("cargo", &["build", "-p", "kernel"]);
     kernel
@@ -468,22 +747,41 @@ fn build_iso(program: &str, build: Build) -> Result<PathBuf> {
             "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
             "-C relocation-model=static",
         );
-    let mut programs_build = command("cargo", &["build", "-p", "ktest"]);
-    programs_build.args(["--target", PROGRAM_TARGET]).env(
-        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-        "-C relocation-model=static",
-    );
-    for (log, compile) in [
-        ("kernel-build", &mut kernel),
-        ("ktest-build", &mut programs_build),
-    ] {
+    let build_programs = |packages: &[&str]| {
+        let mut compile = command("cargo", &["build"]);
+        compile
+            .args(packages)
+            .args(["--target", PROGRAM_TARGET])
+            .env(
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                "-C relocation-model=static",
+            );
+        compile
+    };
+    let (package, first_program) = image.first_program();
+    let first = match image {
+        Image::Ktest(_) => build_programs(&["-p", package]),
+        // Without the feature, there is only the library.
+        Image::System => build_programs(&["-p", package, "--features", "program"]),
+    };
+    let mut compile = vec![("kernel-build", kernel), ("first-program-build", first)];
+    if image == Image::System {
+        let mut others = build_programs(&INIT_PACKAGES);
+        // The archive lies in RAM, and names of functions would make up most of it.
+        others
+            .env("CARGO_PROFILE_DEV_STRIP", "symbols")
+            .env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
+        compile.push(("init-build", others));
+    }
+    for (log, mut compile) in compile {
         if build == Build::Release {
             compile.arg("--release");
         }
-        logged(log, compile)?;
+        logged(log, &mut compile)?;
     }
 
-    let disc = work_dir()?.join(format!("disc-{}", build.name()));
+    let name = format!("{}-{}", image.name(), build.name());
+    let disc = work_dir()?.join(format!("disc-{name}"));
     let boot = disc.join("boot/limine");
     // Leftovers from an earlier image would end up in this one.
     let _ = fs::remove_dir_all(&disc);
@@ -491,11 +789,17 @@ fn build_iso(program: &str, build: Build) -> Result<PathBuf> {
     let built = |triple| root().join("target").join(triple).join(build.name());
     let kernel = built(KERNEL_TARGET).join("kernel");
     copy(&kernel, &disc.join("boot/kernel.elf"))?;
-    let program = built(PROGRAM_TARGET).join(program);
-    copy(&program, &disc.join("boot/program.elf"))?;
+    let programs = built(PROGRAM_TARGET);
+    copy(
+        &programs.join(first_program),
+        &disc.join("boot/program.elf"),
+    )?;
     let archive = disc.join("boot/programs.archive");
-    fs::write(&archive, programs()?)
-        .map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
+    let files = match image {
+        Image::Ktest(_) => files_for_ktest()?,
+        Image::System => files_for_system(&programs)?,
+    };
+    fs::write(&archive, files).map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
     copy(
         &root().join("kernel/limine.conf"),
         &boot.join("limine.conf"),
@@ -508,7 +812,7 @@ fn build_iso(program: &str, build: Build) -> Result<PathBuf> {
         copy(&limine.join(name), &boot.join(name))?;
     }
 
-    let iso = work_dir()?.join(format!("locos-{}.iso", build.name()));
+    let iso = work_dir()?.join(format!("{name}.iso"));
     let mut image = command(
         "xorriso",
         &["-as", "mkisofs", "-b", "boot/limine/limine-bios-cd.bin"],
@@ -577,17 +881,132 @@ fn copy(from: &Path, to: &Path) -> Result {
 mod tests {
     use archive::Archive;
 
-    use super::programs;
+    use super::{check_lines, files_for_ktest, init_has_ended};
 
     /// The test in `ktest` relies on these files.
     #[test]
     fn the_archive_holds_the_files_for_ktest() {
-        let bytes = programs().unwrap();
+        let bytes = files_for_ktest().unwrap();
         let files: Vec<_> = Archive::new(&bytes).unwrap().files().collect();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0], ("hello", &b"Hello, locOS!"[..]));
         let (name, numbers) = files[1];
         assert_eq!((name, numbers.len()), ("numbers", 10_000));
         assert!((0..10_000).all(|i| usize::from(numbers[i]) == i % 251));
+    }
+
+    /// What the serial port prints if all is well.
+    const PRINTED: &str = "bootloader\nlocOS: booted\nroot: 9 Pages of RAM are free\n\n\
+        [1] init: ok: a\n[9] lines: hello\n[8] lines: one, two\n[10] lines: bye\n\
+        [1] init: ok: b\n[20] restart: before\n\n[20] restart: after\r\n\
+        [1] init: NOT TESTED: c\n[1] init: ok: d\n\n[1] init: ok: e\n\
+        [1] init: all checks passed: 4\nroot: init ended with code 0\n";
+
+    #[test]
+    fn a_boot_without_mistakes_is_accepted() {
+        assert_eq!(check_lines(PRINTED), Ok(()));
+        // With AVX-512, everything can be tested. A whole line of the kernel does no harm.
+        for (from, to) in [
+            ("[1] init: NOT TESTED: c\n", ""),
+            ("[9] lines", "locOS: something\n[9] lines"),
+        ] {
+            assert!(PRINTED.contains(from), "{from}");
+            assert_eq!(check_lines(&PRINTED.replace(from, to)), Ok(()), "{to}");
+        }
+    }
+
+    #[test]
+    fn every_line_is_checked() {
+        for (from, to) in [
+            // Mixed, with and without the number of the second line.
+            ("[8] lines: one, two", "[8] lines: one, [9] lines: hello"),
+            ("[1] init: ok: a", "[1] init: o[9] k: a"),
+            ("[1] init: ok: a", "[1] init: ok: a[9] b"),
+            (
+                "[1] init: ok: a\n[9] lines: hello",
+                "[1] init: ok: a[9] lines: hello\n",
+            ),
+            ("[1] init: ok: b", "[1] init: olocOS: something\nk: b"),
+            // In the wrong order.
+            (
+                "[9] lines: hello\n[8] lines: one, two",
+                "[8] lines: one, two\n[9] lines: hello",
+            ),
+            (
+                "[1] init: all checks passed: 4\n",
+                "[1] init: all checks passed: 4\n[1] init: NOT TESTED: f\n",
+            ),
+            // The number of the program is missing, or is no number.
+            ("[1] init: ok: b", "init: ok: b"),
+            ("[1] init: all", "[] init: all"),
+            ("[1] init: all", "[a] init: all"),
+            ("[1] init: all", "[+1] init: all"),
+            // It is that of another program.
+            ("[1] init: ok: a", "[2] init: ok: a"),
+            ("[1] init: ok: b", "[4] init: ok: b"),
+            ("[1] init: all", "[4] init: all"),
+            ("[9] lines: hello", "[1] lines: hello"),
+            ("[9] lines: hello", "[8] lines: hello"),
+            ("[10] lines: bye", "[9] lines: bye"),
+            ("[10] lines: bye", "[20] lines: bye"),
+            ("[20] restart: after", "[21] restart: after"),
+            // A line is missing.
+            ("[1] init: ok: a\n", ""),
+            ("[1] init: ok: b\n", ""),
+            ("[1] init: all checks passed: 4\n", ""),
+            ("[10] lines: bye\n", ""),
+            // There is one too many.
+            ("[1] init: ok: b\n", "[1] init: ok: b\n[1] init: ok: b\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\n[10] lines: bye\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\n[5] hello\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\n[5] \n"),
+            ("[1] init: ok: a\n", "[5] hello\n[1] init: ok: a\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\nhello\n"),
+            ("[1] init: ok: b\n", "[1] init: ok: b\n[1] init: hello\n"),
+            // One line instead of another.
+            ("[1] init: ok: b\n", "[1] init: ok: a\n"),
+            // Not a whole line.
+            ("bye\n", "bye[1] \n"),
+            ("[1] init: ok: b", "[1] init"),
+            ("passed: 4", "passed: "),
+            ("passed: 4", "passed: 5"),
+            // The log server does not end the line of the one before it, or was not started
+            // again.
+            ("before\n\n", "before\n"),
+            ("[10]", "\n[10]"),
+            // Errors of a program, of the kernel and of the root program.
+            ("[10] lines: bye\n", "[10] lines: bye\n[5] ERROR x\n"),
+            ("[1] init: ok: a\n", "ERROR x\n[1] init: ok: a\n"),
+            ("[10] lines: bye\n", "[10] lines: bye\nERROR root: x\n"),
+            // Printed without a log server.
+            (
+                "[20] restart: after",
+                "[20] restart: lost\n[20] restart: after",
+            ),
+            ("[1] init: ok: d", "[1] init: ok: drestart: lost"),
+        ] {
+            assert!(PRINTED.contains(from), "{from}");
+            let changed = PRINTED.replace(from, to);
+            assert!(check_lines(&changed).is_err(), "{from} -> {to}");
+        }
+        assert!(check_lines("").is_err());
+    }
+
+    #[test]
+    fn only_a_whole_line_of_the_root_program_ends_a_boot() {
+        for text in [
+            "",
+            "[1] init: ok: something\n",
+            "[1] root: init ended with code 0\n",
+            "root: init ended with code 0",
+        ] {
+            assert!(!init_has_ended(text), "{text}");
+        }
+        for text in [
+            "[1] init: all checks passed: 4\nroot: init ended with code 0\n",
+            "root: init ended with code 101\r\n",
+        ] {
+            assert!(init_has_ended(text), "{text}");
+        }
     }
 }

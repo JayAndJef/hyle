@@ -18,6 +18,9 @@
 - [Invariants](spec/invariants.md)
 - [The protocol for servers](spec/protocol.md)
 - [The example server](spec/example-server.md)
+- [The memory server](spec/memory-server.md)
+- [The process server](spec/process-server.md)
+- [The log server](spec/log-server.md)
 
 # Design
 
@@ -26,7 +29,12 @@
 - [Threads and address spaces](design/threads.md)
 - [Messages](design/messages.md)
 - [Devices](design/devices.md)
+- [The root program](design/root.md)
 - [The runtime](design/runtime.md)
+
+# Guide
+
+- [Write your first server](guide/first-server.md)
 
 # Working on locOS
 

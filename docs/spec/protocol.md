@@ -29,13 +29,14 @@ A client sends every request with `call`, so it always waits for an answer.
 | Words | The arguments, as the page of the protocol says. Words that the request does not use are 0 |
 | Capability | None, unless the page says so |
 
-Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. So no label of a request can equal `0xfa17`, the label of a fault. Any other label, below 65,536 or from 2^32 on, gets the answer `UnknownOperation`. A server can offer several protocols on one Endpoint.
+Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The protocols from 65,000 on are for tests and examples: they have no page here, and two of them can have the same number. So no label of a request can equal `0xfa17`, the label of a fault. Any other label, below 65,536 or from 2^32 on, gets the answer `UnknownOperation`. A server can offer several protocols on one Endpoint.
 
 | Number | Protocol |
 |---|---|
-| 1 | Memory, at the root program |
-| 2 | Programs, at the root program |
+| 1 | [Memory](memory-server.md), at the root program |
+| 2 | [Programs](process-server.md), at the root program |
 | 3 | [The example server](example-server.md) |
+| 4 | [The log](log-server.md) |
 
 ### Operations that every protocol has
 
@@ -141,7 +142,7 @@ So programs do not use the buffer directly. Only the runtime does, and it copies
 
 - **Calls only go down.** Every server has its place in an order, with the root program at the bottom. A server only calls servers below itself, and never a client. The root program calls nobody. Otherwise two programs could wait for each other for ever.
 - **A server never uses a request that can take long.** Some requests are answered only when something happens, such as a key press. The page of a protocol marks them with "waits". Only programs that serve nobody may use them. A server [asks for a signal](#hearing-of-something-later) instead. Otherwise it could wait for something that only its own client can do.
-- **A server has a higher priority than every program that can call it.** Otherwise a client that never waits could keep the server from running. Whoever starts the programs chooses the priorities.
+- **A server has a higher priority than every program that can call it.** Otherwise a client that never waits could keep the server from running. Whoever starts the programs chooses the priorities. `init` has the highest one that a program can have, so a server that `init` calls can only have the same. The two then take turns.
 - **One request is a small amount of work.** The page of the protocol gives a limit, such as 256 Pages. The runtime splits larger jobs.
 - **A server never waits for one client.** If an answer takes time, the server keeps the client's Reply and receives the next request with another one.
 - **One Reply always stays free.** Without a free one, a server could not even refuse a request. So a server with 8 Replies keeps at most 7 requests, and answers `LimitReached` if it would have to keep another one. It still answers requests that need no waiting.
@@ -164,7 +165,7 @@ When it happens, the server calls `signal`, which never waits. The client then a
 
 Only the root program knows when a program ends, whether by itself, by a fault, or because somebody has stopped it. Other programs hear of it in two ways: a `call` returns, or they have asked to be told.
 
-**To be told,** a program gives the root program a Notification once. Then it names the programs of which it wants to hear. If one of them ends, the root program signals, and the program asks which one it was. If the named program has ended already, the root program says so at once.
+**[To be told](process-server.md#hearing-that-a-program-has-ended),** a program gives the root program a Notification once. Then it names the programs of which it wants to hear. If one of them ends, the root program signals, and the program asks which one it was. If the named program has ended already, the root program says so at once.
 
 **A server ends:**
 

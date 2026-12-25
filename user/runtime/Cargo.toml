@@ -8,18 +8,24 @@ publish.workspace = true
 [features]
 # What only a program for locOS needs, and what must not exist twice on another system.
 program = []
+# What a program does when it panics, unless it has a handler of its own.
+panic-handler = []
+# Memory for `Box` and `Vec`.
+heap = []
 # The stand-in for the kernel, with which servers are tested on another system.
 stand-in = []
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+# Only for its reader of ELF files, which has no part of the kernel in it.
+kcore = { path = "../../crates/kcore" }
 protocol = { path = "../../crates/protocol" }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Turns the stand-in on for the tests here. Under the name `runtime`, cargo would take
 # `--features runtime/stand-in` for a feature of this entry, and not of the package.
-itself = { package = "runtime", path = ".", features = ["stand-in"] }
+itself = { package = "runtime", path = ".", features = ["stand-in", "heap"] }
 
 [lints]
 workspace = true

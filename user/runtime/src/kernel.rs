@@ -453,7 +453,12 @@ pub fn debug_write(byte: u8) -> Result<(), Error> {
 /// Ends QEMU and reports whether the test passed.
 pub fn debug_exit(passed: bool) -> ! {
     let _ = call(number::DEBUG_EXIT, [u64::from(!passed), 0, 0, 0, 0]);
-    // The kernel has no such call. An invalid instruction stops the program.
+    // The kernel has no such call.
+    crash()
+}
+
+/// Stops the program with an invalid instruction, which is fault 6.
+pub fn crash() -> ! {
     // SAFETY: `ud2` causes a fault and does nothing else.
     unsafe { asm!("ud2", options(noreturn, nomem, nostack)) }
 }

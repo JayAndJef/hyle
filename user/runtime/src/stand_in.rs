@@ -8,6 +8,9 @@
 //! Capabilities are plain numbers here. A number is the slot in which *every* client has
 //! that capability. The server has slots of its own, as in locOS.
 //!
+//! A server that asks the root program needs a second stand-in, whose server is the
+//! [root program on paper](root).
+//!
 //! What it does not imitate: priorities, waiting senders, rights, and a client that names
 //! no slot for a capability in its answer.
 //!
@@ -51,14 +54,17 @@
 //! ```
 #![expect(clippy::panic, reason = "a test fails by panicking")]
 
+pub mod root;
+
 use std::cell::{RefCell, RefMut};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::vec::Vec;
 
 use abi::SlotName;
 use protocol::{Badge, Failure, Message, ProgramNumber, TypedRequest};
 
-use crate::calls::{Receiver, ServerCalls, SlotCalls};
+use crate::calls::{ClientCalls, Receiver, ServerCalls, SlotCalls};
 use crate::client::understand;
 use crate::kernel::Received;
 use crate::server::{AfterFault, Fault, Loop, Server, Slots};
@@ -249,6 +255,7 @@ impl<S: Server, const REPLIES: usize> StandIn<S, REPLIES> {
         let kernel = &mut self.state.borrow_mut().kernel;
         kernel.capabilities.remove(&capability.raw());
         kernel.slots.retain(|_, held| *held != capability);
+        kernel.arrived.retain(|_, held| *held != capability);
     }
 
     /// Returns how often the server has signalled this Notification.
@@ -334,6 +341,67 @@ impl<'a, S: Server, const REPLIES: usize> Client<'a, S, REPLIES> {
     }
 }
 
+/// With this, a [`Connection`](crate::client::Connection) of a test reaches the server of the
+/// stand-in, whatever slot it names. A capability in an answer goes into the slot that the
+/// client names for it. It keeps its number too.
+///
+/// # Panics
+/// If the server keeps the request. A real client would wait then.
+impl<S: Server, const REPLIES: usize> ClientCalls for Client<'_, S, REPLIES> {
+    fn call(
+        &mut self,
+        _endpoint: SlotName,
+        mut request: Message,
+        target: Option<SlotName>,
+    ) -> Result<Received, abi::Error> {
+        let number = self.number.get();
+        let mut state = self.stand_in.state.borrow_mut();
+        let arrived = &state.kernel.arrived;
+        request.capability = request
+            .capability
+            .map(|slot| *arrived.get(&(number, slot.raw())).unwrap_or(&slot));
+        let position = state.deliver(number, request, true);
+        let answer = match state.kernel.progress(position) {
+            Progress::Answered(answer) => answer,
+            Progress::NotSent => return Err(abi::Error::EmptySlot),
+            Progress::Nobody => return Err(abi::Error::NoReply),
+            Progress::Queued | Progress::Received => {
+                panic!("the server keeps the request, and the client would wait for ever")
+            }
+        };
+        let mut has_capability = false;
+        if let (Some(target), Some(capability)) = (target, answer.capability) {
+            let slots = &mut state.kernel.arrived;
+            // As in the kernel, a full slot is no error.
+            let slot = slots.entry((number, target.raw()));
+            has_capability = matches!(slot, Entry::Vacant(_));
+            slot.or_insert(capability);
+        }
+        Ok(Received {
+            badge: 0,
+            label: answer.label,
+            words: answer.words,
+            has_capability,
+            is_signal: false,
+        })
+    }
+}
+
+impl<S, const REPLIES: usize> SlotCalls for Client<'_, S, REPLIES> {
+    fn is_empty(&mut self, slot: SlotName) -> bool {
+        let kernel = &self.stand_in.state.borrow().kernel;
+        let has_arrived = kernel
+            .arrived
+            .contains_key(&(self.number.get(), slot.raw()));
+        !has_arrived && !kernel.exists(slot)
+    }
+
+    fn delete(&mut self, slot: SlotName) {
+        let kernel = &mut self.stand_in.state.borrow_mut().kernel;
+        kernel.arrived.remove(&(self.number.get(), slot.raw()));
+    }
+}
+
 /// A request that a client has sent.
 #[derive(Debug)]
 pub struct Pending<'a, S, R, const REPLIES: usize = 8> {
@@ -410,6 +478,9 @@ struct Kernel {
     bits: u64,
     /// The capabilities in the slots of the server.
     slots: BTreeMap<u64, SlotName>,
+    /// The capabilities that have arrived with answers, by the number of the client and its
+    /// slot.
+    arrived: BTreeMap<(u64, u64), SlotName>,
     /// Every capability that exists, and for a Notification, how often the server has
     /// signalled it.
     capabilities: BTreeMap<u64, Option<u64>>,

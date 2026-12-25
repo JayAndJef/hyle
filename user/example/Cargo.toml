@@ -1,0 +1,33 @@
+[package]
+name = "example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the two programs. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "example-server"
+path = "src/bin/server.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "example-client"
+path = "src/bin/client.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime" }
+
+[dev-dependencies]
+runtime = { path = "../runtime", features = ["stand-in"] }
+
+[lints]
+workspace = true
