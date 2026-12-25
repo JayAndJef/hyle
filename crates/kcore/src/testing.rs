@@ -27,6 +27,7 @@ pub(crate) const MACHINE: Machine = Machine {
             (1 << 9) | 0b111,
         ],
         device: 0b1_1000,
+        combine: 0b0_1000,
         set_by_processor: 0b110_0000,
         kernel: [
             (256, 0x7000_0003),

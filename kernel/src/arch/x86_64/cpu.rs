@@ -171,11 +171,12 @@ pub fn is_counter_steady() -> bool {
 }
 
 /// Chooses the kinds of caching that page tables can ask for. With both caching bits
-/// set in an entry, the CPU does not cache the page.
+/// set in an entry, the CPU does not cache the page. With only the first one, it
+/// collects writes (write-combining), instead of write-through as after a reset.
 pub fn set_caching_types() {
-    // SAFETY: this is the value after a reset. Limine changes only kinds that the
-    // kernel's page tables do not use.
-    unsafe { write_msr(Msr::Pat, 0x0007_0406_0007_0406) };
+    // SAFETY: all other kinds are as after a reset. Limine changes only kinds that the
+    // kernel's page tables do not use, and no entry has only the first caching bit yet.
+    unsafe { write_msr(Msr::Pat, 0x0007_0106_0007_0106) };
 }
 
 /// Returns the first physical address that the CPU cannot use.

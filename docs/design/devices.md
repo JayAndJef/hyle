@@ -51,7 +51,7 @@ Numbers 0 to 15 report changes and are active high, unless the table says otherw
 1. Read the firmware's tables while the bootloader's page tables are in use, and copy what is needed. This needs revision 5 of the bootloader's protocol, which Limine has from version 10 on. It maps these tables, separates the firmware's RAM from other reserved addresses, and turns off hardware that could redirect interrupts.
 2. Map the registers of each I/O APIC into the kernel's half, uncached, before the first program's top table gets its copy of it. They are at `0xffff_ffff_c000_0000`, one Page each. Stop with an error if there are more than 8, or if one lies in RAM.
 3. Switch to the kernel's page tables. Read how many lines each controller has, and mask all of them, except those that the firmware handles itself. A controller that does not answer has no lines. Write each entry once as one that reports changes, because that clears a state that the firmware can have left behind.
-4. Set the processor's table of caching types (PAT) to its default. The entry with both caching bits set then means "not cached", whatever else the firmware has set up.
+4. Set the processor's table of caching types (PAT). An entry with both caching bits set then means "not cached", whatever else the firmware has set up. One with only bit 3 means [Combine](../spec/address-spaces.md#access), which x86-64 calls write-combining. The default there would be write-through, which nobody needs.
 5. Compute the device memory, as below, and create the `Core`.
 
 ## Numbers for the processor
@@ -94,7 +94,7 @@ It then takes away every entry that is not known to be reserved, the firmware's,
 
 The rest is split into aligned powers of two, like free RAM. If there are more than 150 pieces, the smallest are left out, and the kernel says so on the serial port.
 
-`TableFormat` gets the bits for a Page of device memory, which `page_entry` adds.
+`TableFormat` gets the bits for a Page of device memory, which `page_entry` adds. There are two kinds: `device` for no caching, and `combine` for collecting writes.
 
 ## Signatures
 
@@ -126,7 +126,7 @@ pub struct Machine {
     /// The address for interrupt messages, and the value for interrupt 0.
     pub message_address: u64, pub first_vector: u64,
 }
-pub struct TableFormat { /* as before, and: */ pub device: u64 }
+pub struct TableFormat { /* as before, and: */ pub device: u64, pub combine: u64 }
 
 // kcore::ops
 impl Core {
