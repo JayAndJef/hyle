@@ -25,6 +25,9 @@ pub const MAX_SIZE: usize = MAX_PAGES * 4_096;
 /// How many bytes a stream has.
 const STREAM_SIZE: usize = 32;
 
+/// How many bytes the length of a word has.
+const LENGTH_SIZE: usize = 4;
+
 /// Where the first stream is.
 const STREAMS_AT: usize = 24;
 
@@ -98,11 +101,11 @@ pub struct Streams {
 ///     stdout: Some(stream("files", 5)),
 ///     stderr: Some(stream("terminal/1", 2)),
 /// };
-/// let mut page = [0; 4096];
-/// let used = write(&mut page, &streams, ["ls", "-l"]).unwrap();
-/// assert_eq!(used, 132);
+/// let mut page = Vec::new();
+/// let used = write(&streams, ["ls", "-l"], |bytes| page.extend(bytes));
+/// assert_eq!((used, page.len()), (Some(132), 132));
 ///
-/// let start = StartPage::read(&page[..used]).unwrap();
+/// let start = StartPage::read(&page).unwrap();
 /// assert_eq!(start.streams(), streams);
 /// assert!(start.words().eq(["ls", "-l"]));
 /// ```
@@ -197,42 +200,35 @@ fn read_word(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((str::from_utf8(word).ok()?, rest))
 }
 
-/// Writes a start page, and zeros behind it up to the end of `page`. Returns how many bytes
-/// are used.
+/// Passes the bytes of a start page to `put`, piece by piece. Returns how many they are. The
+/// rest of the last Page must be zeros, which are not among them.
 ///
-/// Returns `None` if `page` has too few bytes, or if more than [`MAX_SIZE`] would be used. The
-/// contents make no sense then.
+/// Returns `None` if there would be more than [`MAX_SIZE`]. Then `put` has got nothing.
 pub fn write<'a>(
-    page: &mut [u8],
     streams: &Streams,
-    words: impl IntoIterator<Item = &'a str>,
+    words: impl IntoIterator<Item = &'a str> + Clone,
+    mut put: impl FnMut(&[u8]),
 ) -> Option<usize> {
-    let size = page.len();
-    let (header, mut rest) = page.split_first_chunk_mut::<HEADER_SIZE>()?;
-    let mut count = 0_u32;
-    for word in words {
-        let (length, after) = rest.split_first_chunk_mut()?;
-        *length = u32::try_from(word.len()).ok()?.to_le_bytes();
-        let (place, after) = after.split_at_mut_checked(word.len())?;
-        place.copy_from_slice(word.as_bytes());
-        rest = after;
+    let (mut size, mut count) = (HEADER_SIZE, 0_u32);
+    for word in words.clone() {
+        size = size.checked_add(LENGTH_SIZE)?.checked_add(word.len())?;
+        // Ends it early, also if there are words without end.
+        if size > MAX_SIZE {
+            return None;
+        }
         count = count.checked_add(1)?;
     }
-    rest.fill(0);
-    let used = size.checked_sub(rest.len())?;
-    if used > MAX_SIZE {
-        return None;
+    put(&MAGIC);
+    for number in [VERSION, u32::try_from(size).ok()?, count, 0] {
+        put(&number.to_le_bytes());
     }
-    let (start, places) = header.split_at_mut_checked(STREAMS_AT)?;
-    let numbers = [VERSION, u32::try_from(used).ok()?, count, 0];
-    let (magic, others) = start.split_first_chunk_mut()?;
-    *magic = MAGIC;
-    for (place, number) in others.as_chunks_mut().0.iter_mut().zip(numbers) {
-        *place = number.to_le_bytes();
+    for stream in [streams.stdin, streams.stdout, streams.stderr] {
+        put(&Stream::to_bytes(stream));
     }
-    let streams = [streams.stdin, streams.stdout, streams.stderr];
-    for (place, stream) in places.as_chunks_mut().0.iter_mut().zip(streams) {
-        *place = Stream::to_bytes(stream);
+    for word in words {
+        // It fits, because every word is shorter than the page.
+        put(&u32::try_from(word.len()).unwrap_or(0).to_le_bytes());
+        put(word.as_bytes());
     }
-    Some(used)
+    Some(size)
 }

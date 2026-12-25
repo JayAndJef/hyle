@@ -52,12 +52,12 @@ fn requests_and_answers_are_those_of_the_page() {
         [0; 4],
         0,
     );
-    let admit = Request::Admit {
+    let request = Request::Admit {
         stream: 5,
         program: program(31),
     };
     check(
-        admit,
+        request,
         message(0x5_0013, [5, 31, 0, 0]),
         2,
         Answer::Admit,

@@ -227,15 +227,20 @@ pub struct Context<'a, R> {
 impl<R: TypedRequest> Context<'_, R> {
     /// Answers a request that the server has kept.
     ///
-    /// If nobody waits for the answer any more, nothing happens. If the capability for the
-    /// answer has disappeared, the client gets [`Error::Gone`].
-    pub fn answer(&mut self, kept: Kept, answer: Result<R::Answer, Error>) {
+    /// Returns whether the client has got it. If nobody waits for the answer any more, nothing
+    /// happens. If the capability for the answer has disappeared, the client gets
+    /// [`Error::Gone`]. A server that hands out something only once, such as a line that
+    /// somebody has typed, can then give it to another client.
+    pub fn answer(&mut self, kept: Kept, answer: Result<R::Answer, Error>) -> bool {
         let Kept { reply, count } = kept;
         let state = self.replies.states.get(reply);
         let is_right = state.is_some_and(|state| state.count == count && state.client.is_some());
-        if is_right && let Some(slot) = self.replies.free(reply) {
-            send(self.calls, slot, encode(answer));
-        }
+        // Checked first: the Reply can belong to another request by now, and must stay so.
+        is_right
+            && self
+                .replies
+                .free(reply)
+                .is_some_and(|slot| send(self.calls, slot, encode(answer)))
     }
 
     /// Signals a client that has asked for that. Returns whether it worked. If not, the
@@ -363,13 +368,15 @@ fn encode<A: TypedAnswer>(answer: Result<A, Error>) -> Message {
 
 /// Answers whoever is connected to a Reply. The client always gets an answer, if there still
 /// is one: if this one cannot be sent, because its capability has disappeared, it is
-/// [`Error::Gone`].
-fn send(calls: &mut dyn ServerCalls, reply: SlotName, answer: Message) {
+/// [`Error::Gone`]. Returns whether somebody has got this answer.
+fn send(calls: &mut dyn ServerCalls, reply: SlotName, answer: Message) -> bool {
     match calls.reply(reply, answer) {
+        Ok(()) => true,
         // Without a caller, nobody misses the answer.
-        Ok(()) | Err(abi::Error::NoCaller) => {}
+        Err(abi::Error::NoCaller) => false,
         Err(_) => {
             let _ = calls.reply(reply, Error::Gone.encode());
+            false
         }
     }
 }

@@ -2,29 +2,29 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use abi::SlotName;
-use protocol::memory::{self, Access, Address, CHOICE_START, MAP_END, MAP_START, SharedAccess};
-use protocol::programs::{self, Ending, Interrupt, Permission, PortRange, Priority, StartAddress};
-use protocol::{Argument, Error, Failure, Name, ProgramNumber};
+use protocol::memory::{
+    self, Access, Address, CHOICE_START, DeviceAccess, DeviceAddress, DeviceRange, Limit, MAP_END,
+    MAP_START, SharedAccess,
+};
+use protocol::programs::{
+    self, Ending, Interrupt, Permission, PortRange, Priority, ProgramState, Screen, StartAddress,
+};
+use protocol::{Argument, Error, Failure, ProgramNumber};
+use runtime::buffer::OutsideBuffer;
 use runtime::either::Either;
 use runtime::root::{Root, RootCalls};
 use runtime::slots::FreeSlots;
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::{LIMIT, RootStandIn};
 
+use crate::common::{name, number};
+
 const PAGE: u64 = 4096;
 /// The largest range of one request, in bytes.
 const MIB: u64 = 1 << 20;
 
-fn number(program: u64) -> ProgramNumber {
-    ProgramNumber::new(program).unwrap()
-}
-
 fn address(address: u64) -> Address {
     Address::new(address).unwrap()
-}
-
-fn name(text: &str) -> Name {
-    Name::new(text).unwrap()
 }
 
 const fn failure(error: Error) -> Failure {
@@ -289,7 +289,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((1, 1)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((2, 2)));
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn objects_and_services_go_into_free_slots() {
     // A failure uses up no slot.
     let again = server.offer(name("echo"), &mut slots);
     assert_eq!(again, Err(failure(Error::AlreadyExists)));
-    assert_eq!(slots.count(), 245);
+    assert_eq!(slots.count(), 237);
 
     let mut slots = FreeSlots::new();
     let missing = client.connect(name("other"), &mut slots);
@@ -591,4 +591,107 @@ fn a_kept_request_of_a_stopped_program_gets_gone() {
     let server = Root::with_calls(stand_in.client(7));
     server.offer(name("echo"), &mut FreeSlots::new()).unwrap();
     assert!(matches!(bystander.result(), Some(Ok(_))));
+}
+
+#[test]
+fn programs_have_names_and_can_look_at_others() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    let limit = Limit::new(100).unwrap();
+    let new = || {
+        init.create(limit, Priority::new(5).unwrap(), false)
+            .unwrap()
+    };
+    let (first, second) = (new(), new());
+    init.set_name(first, name("shell/1")).unwrap();
+    init.allow_inspect(first).unwrap();
+    let start = StartAddress::new(0x40_0000).unwrap();
+    init.begin(first, start, 0).unwrap();
+    assert_eq!(
+        init.set_name(first, name("late")),
+        Err(failure(Error::NotAllowed))
+    );
+
+    let shell = Root::with_calls(stand_in.client(first.get()));
+    let mut found = Vec::new();
+    let mut last = 0;
+    while let Some(note) = shell.next_program(last).unwrap() {
+        last = note.program.get();
+        found.push((last, note.state, note.creator));
+    }
+    let creator = Some(ProgramNumber::INIT);
+    let expected = [
+        (1, ProgramState::Running, None),
+        (first.get(), ProgramState::Running, creator),
+        (second.get(), ProgramState::New, creator),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(shell.name_of(first), Ok(Some(name("shell/1"))));
+    assert_eq!(shell.name_of(second), Ok(None));
+    assert_eq!(shell.name_of(number(77)), Err(failure(Error::NotFound)));
+    let overview = shell.overview().unwrap();
+    assert_eq!(overview.programs, 3);
+    assert!(overview.free < overview.pages);
+
+    init.begin(second, start, 0).unwrap();
+    let other = Root::with_calls(stand_in.client(second.get()));
+    assert_eq!(other.next_program(0), Err(failure(Error::NotAllowed)));
+    assert_eq!(other.name_of(first), Err(failure(Error::NotAllowed)));
+    assert_eq!(other.overview(), Err(failure(Error::NotAllowed)));
+    // Everybody may ask this.
+    assert!(other.clock_rate().unwrap().is_steady);
+    assert_eq!(other.creator(first), Ok(creator));
+    assert_eq!(other.creator(ProgramNumber::INIT), Ok(None));
+}
+
+#[test]
+fn the_memory_of_a_device_takes_several_requests() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    let program = init.create(Limit::new(100).unwrap(), Priority::new(5).unwrap(), false);
+    let program = program.unwrap();
+    let range = |address, pages| {
+        let address = DeviceAddress::new(address).unwrap();
+        DeviceRange::new(address, pages).unwrap()
+    };
+    let screen = range(0x8000_0000, 1_000);
+    init.give_memory(program, screen).unwrap();
+    assert_eq!(stand_in.server().devices(program), [screen]);
+    init.begin(program, StartAddress::new(0x40_0000).unwrap(), 0)
+        .unwrap();
+
+    let root = Root::with_calls(stand_in.client(program.get()));
+    let combine = DeviceAccess::Combine;
+    // One Page more than it may use. What was mapped before is undone.
+    let more = root.map_device(range(0x8000_0000, 1_001), combine);
+    assert_eq!(more.unwrap_err(), failure(Error::NotAllowed));
+    let before = stand_in.server().requests().len();
+    let memory = root.map_device(screen, combine).unwrap();
+    assert_eq!(stand_in.server().requests().len(), before + 4);
+    assert_eq!(memory.size(), 4_096_000);
+    assert_eq!(memory.write(4_095_995, b"locOS"), Ok(()));
+    memory.finish();
+    assert_eq!(memory.write(4_095_996, b"locOS"), Err(OutsideBuffer));
+    // It counts for nobody.
+    assert_eq!(root.usage().unwrap().used, 80);
+    let again = root.map_device(range(0x8000_1000, 1), combine);
+    assert_eq!(again.unwrap_err(), failure(Error::AlreadyExists));
+}
+
+#[test]
+fn only_init_hears_about_the_screen() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    assert_eq!(init.screen(), Ok(None));
+    let words = [
+        0x8000_0000,
+        0x0320_0000_0500,
+        0x0020_0000_1400,
+        0x0800_0808_0810,
+    ];
+    let screen = Screen::from_words(words);
+    stand_in.server().set_screen(screen);
+    assert_eq!(init.screen(), Ok(screen));
+    let other = Root::with_calls(stand_in.client(7));
+    assert_eq!(other.screen(), Err(failure(Error::NotAllowed)));
 }

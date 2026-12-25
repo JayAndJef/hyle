@@ -9,7 +9,8 @@
 //! that capability. The server has slots of its own, as in locOS.
 //!
 //! A server that asks the root program needs a second stand-in, whose server is the
-//! [root program on paper](root).
+//! [root program on paper](root). A [`Network`] joins several servers, for programs that talk to
+//! more than one.
 //!
 //! What it does not imitate: priorities, waiting senders, rights, and a client that names
 //! no slot for a capability in its answer.
@@ -54,7 +55,10 @@
 //! ```
 #![expect(clippy::panic, reason = "a test fails by panicking")]
 
+mod network;
 pub mod root;
+
+pub use network::{Network, Node, Reachable};
 
 use std::cell::{RefCell, RefMut};
 use std::collections::VecDeque;

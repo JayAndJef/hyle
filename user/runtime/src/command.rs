@@ -1,0 +1,159 @@
+//! What a program has that gets words and streams from its creator: a tool such as `ls`, the
+//! shell, or a server with settings.
+//!
+//! [`command!`](crate::command!) makes the start of such a program.
+
+use protocol::start_page::{self, Streams};
+use protocol::{Failure, Name};
+
+use crate::calls::SystemCalls;
+use crate::links::{Link, Links};
+use crate::log::Log;
+use crate::root::{Root, RootCalls};
+use crate::start;
+use crate::streams::{Stream, Writer};
+
+/// The three streams of a program, and its links to servers.
+///
+/// All functions of a tool get it, and print with [`stdout`](Self::stdout). So a test can run
+/// them with a [stand-in](crate::stand_in).
+#[derive(Debug)]
+pub struct Command<C = SystemCalls> {
+    /// The root program.
+    root: Root<C>,
+    /// The servers.
+    links: Links<C>,
+    /// The streams from the start page.
+    streams: Streams,
+}
+
+impl<C: Copy> Command<C> {
+    /// Starts without a link.
+    #[must_use]
+    pub const fn new(root: Root<C>, streams: Streams) -> Self {
+        Self {
+            root,
+            links: Links::new(root),
+            streams,
+        }
+    }
+
+    /// Returns the root program.
+    #[must_use]
+    pub const fn root(&self) -> &Root<C> {
+        &self.root
+    }
+
+    /// Returns the three streams, to pass them on.
+    #[must_use]
+    pub const fn streams(&self) -> Streams {
+        self.streams
+    }
+}
+
+impl<C: RootCalls> Command<C> {
+    /// Returns the link to a service.
+    ///
+    /// # Errors
+    /// `LimitReached` if the program uses 8 other services.
+    pub fn link(&self, service: Name) -> Result<&Link<C>, Failure> {
+        self.links.get(service)
+    }
+
+    /// Returns the stream that a [start page](protocol::start_page) names. `None` if it names
+    /// none, or if the program uses too many services.
+    #[must_use]
+    pub fn stream(&self, stream: Option<start_page::Stream>) -> Option<Stream<'_, C>> {
+        let start_page::Stream { service, number } = stream?;
+        let link = self.link(service).ok()?;
+        Some(Stream::new(link, number.get()))
+    }
+
+    /// Returns the stream for reading, if the program has one.
+    #[must_use]
+    pub fn stdin(&self) -> Option<Stream<'_, C>> {
+        self.stream(self.streams.stdin)
+    }
+
+    /// Prints. Without a stream for it, the text goes to the log.
+    #[must_use]
+    pub fn stdout(&self) -> Writer<'_, C> {
+        self.writer(self.streams.stdout)
+    }
+
+    /// Prints messages about errors. Without a stream for it, the text goes to the log.
+    #[must_use]
+    pub fn stderr(&self) -> Writer<'_, C> {
+        self.writer(self.streams.stderr)
+    }
+
+    /// Does what both functions above have in common.
+    fn writer(&self, stream: Option<start_page::Stream>) -> Writer<'_, C> {
+        match self.stream(stream) {
+            Some(stream) => Writer::to_stream(stream),
+            None => Writer::to_log(Log::with_calls(self.root.calls())),
+        }
+    }
+}
+
+/// Prints to `stdout` of this program. [`print!`](crate::print) uses it.
+#[must_use]
+pub fn stdout() -> Writer<'static> {
+    start::command().map_or_else(|| Writer::to_log(Log::new()), Command::stdout)
+}
+
+/// Prints to `stderr` of this program. [`eprint!`](crate::eprint) uses it.
+#[must_use]
+pub fn stderr() -> Writer<'static> {
+    start::command().map_or_else(|| Writer::to_log(Log::new()), Command::stderr)
+}
+
+/// Prints text to `stdout`. A program without a start page prints to the log.
+///
+/// If the text cannot be printed, it is lost. [`Command::stdout`] tells of that.
+#[macro_export]
+macro_rules! print {
+    ($($text:tt)*) => {{
+        use core::fmt::Write as _;
+        // `Writer` never returns an error here.
+        let _ = write!($crate::command::stdout(), $($text)*);
+    }};
+}
+
+/// Prints a line to `stdout`. A program without a start page prints to the log, and so does a
+/// server. Nothing happens if it may not connect to `log`, or if there is no such service.
+///
+/// [`say!`](crate::say) asks the kernel instead, which works only in tests of the kernel.
+///
+/// # Examples
+/// ```no_run
+/// runtime::println!("20 + 22 = {}", 20 + 22);
+/// ```
+#[macro_export]
+macro_rules! println {
+    ($($text:tt)*) => {{
+        use core::fmt::Write as _;
+        // `Writer` never returns an error here.
+        let _ = writeln!($crate::command::stdout(), $($text)*);
+    }};
+}
+
+/// Prints text to `stderr`. Otherwise like [`print!`](crate::print).
+#[macro_export]
+macro_rules! eprint {
+    ($($text:tt)*) => {{
+        use core::fmt::Write as _;
+        // `Writer` never returns an error here.
+        let _ = write!($crate::command::stderr(), $($text)*);
+    }};
+}
+
+/// Prints a line to `stderr`. Otherwise like [`println!`](crate::println).
+#[macro_export]
+macro_rules! eprintln {
+    ($($text:tt)*) => {{
+        use core::fmt::Write as _;
+        // `Writer` never returns an error here.
+        let _ = writeln!($crate::command::stderr(), $($text)*);
+    }};
+}

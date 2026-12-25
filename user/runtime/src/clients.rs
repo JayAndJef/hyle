@@ -126,6 +126,14 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
         self.places.iter().flatten().map(|entry| &entry.kept)
     }
 
+    /// Returns who has created a client, or `None` for `init`.
+    ///
+    /// # Errors
+    /// [`Error::Gone`] if the client has ended.
+    pub fn creator(&self, client: ProgramNumber) -> Result<Option<ProgramNumber>, Error> {
+        self.root.creator(client).map_err(|_| Error::Gone)
+    }
+
     /// Returns the answer to a client that asks for its [buffer](crate::client::Connection::open_buffer).
     /// The first time, it makes one with `pages` Pages. After that, it is always the same.
     ///

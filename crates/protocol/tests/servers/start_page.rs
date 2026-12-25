@@ -11,21 +11,26 @@ fn stream(service: &str, number: u64) -> Option<Stream> {
     })
 }
 
-/// The page of the example, with 4,096 bytes.
+/// Writes a page into a list.
+fn written(streams: &Streams, words: &[&str]) -> Option<Vec<u8>> {
+    let mut page = Vec::new();
+    let size = write(streams, words.iter().copied(), |bytes| page.extend(bytes));
+    assert_eq!(size.unwrap_or(0), page.len());
+    size.map(|_| page)
+}
+
+/// The page of the example.
 fn example() -> Vec<u8> {
     let streams = Streams {
         stdin: stream("terminal/1", 1),
         stdout: stream("files", 5),
         stderr: stream("terminal/1", 2),
     };
-    let mut page = vec![0xff; 4096];
-    assert_eq!(write(&mut page, &streams, ["ls", "-l"]), Some(132));
-    page
+    written(&streams, &["ls", "-l"]).unwrap()
 }
 
 #[test]
 fn the_example_has_the_bytes_of_the_page() {
-    let page = example();
     let mut bytes = b"locOSrun\x01\0\0\0\x84\0\0\0\x02\0\0\0\0\0\0\0".to_vec();
     for (service, number) in [("terminal/1", 1), ("files", 5), ("terminal/1", 2)] {
         let start = bytes.len();
@@ -34,27 +39,22 @@ fn the_example_has_the_bytes_of_the_page() {
         bytes.extend(u64::to_le_bytes(number));
     }
     bytes.extend(b"\x02\0\0\0ls\x02\0\0\0-l");
-    // Zeros up to the end, also if something else was there before.
-    bytes.resize(4096, 0);
-    assert_eq!(page, bytes);
+    assert_eq!(example(), bytes);
 }
 
 #[test]
 fn a_page_without_streams_and_words_is_right() {
-    let mut page = [0xff; HEADER_SIZE];
-    assert_eq!(write(&mut page, &Streams::default(), []), Some(120));
+    let page = written(&Streams::default(), &[]).unwrap();
+    assert_eq!(page.len(), 120);
     let start = StartPage::read(&page).unwrap();
-    assert_eq!(
-        (start.streams(), start.words().count()),
-        (Streams::default(), 0)
-    );
+    let found = (start.streams(), start.words().count());
+    assert_eq!(found, (Streams::default(), 0));
 }
 
 #[test]
 fn every_check_of_the_page_is_made() {
-    let used = 132;
-    let page = &example()[..used];
-    assert!(StartPage::read(page).is_some());
+    let page = example();
+    assert!(StartPage::read(&page).is_some());
     let changes: [(usize, &[u8]); 14] = [
         // The mark, the version, how many bytes are used, and the zeros behind.
         (0, b"L"),
@@ -76,7 +76,7 @@ fn every_check_of_the_page_is_made() {
         (130, &[0xff]),
     ];
     for (place, bytes) in changes {
-        let mut page = page.to_vec();
+        let mut page = page.clone();
         page[place..place + bytes.len()].copy_from_slice(bytes);
         assert!(StartPage::read(&page).is_none(), "{place}: {bytes:x?}");
     }
@@ -86,34 +86,27 @@ fn every_check_of_the_page_is_made() {
 fn a_page_has_a_largest_size() {
     let streams = Streams::default();
     let word = "a".repeat(MAX_SIZE - HEADER_SIZE - 4);
-    let mut page = vec![0; MAX_SIZE + 4096];
-    assert_eq!(write(&mut page, &streams, [&*word]), Some(MAX_SIZE));
-    assert!(StartPage::read(&page[..MAX_SIZE]).is_some());
-    assert_eq!(write(&mut page, &streams, [&*word, ""]), None);
-    // The page itself is too small.
-    assert_eq!(write(&mut page[..HEADER_SIZE + 5], &streams, ["ab"]), None);
-    assert_eq!(write(&mut page[..HEADER_SIZE - 1], &streams, []), None);
+    let page = written(&streams, &[&word]).unwrap();
+    assert_eq!(page.len(), MAX_SIZE);
+    assert!(StartPage::read(&page).is_some());
+    assert_eq!(written(&streams, &[&word, ""]), None);
 
-    // Before the rest is read, its size is checked.
+    // The size is checked before the rest is read.
     let size = |used: u32| {
-        let mut header = [0; HEADER_SIZE];
-        header.copy_from_slice(&example()[..HEADER_SIZE]);
+        let mut header = *example().first_chunk::<HEADER_SIZE>().unwrap();
         header[12..16].copy_from_slice(&used.to_le_bytes());
         StartPage::used_size(&header)
     };
-    assert_eq!(
-        [119, 120, 262_144, 262_145].map(size),
-        [None, Some(120), Some(262_144), None]
-    );
+    let sizes = [119, 120, 262_144, 262_145].map(size);
+    assert_eq!(sizes, [None, Some(120), Some(262_144), None]);
 }
 
 proptest! {
     #[test]
     fn words_come_back_as_they_were(words: Vec<String>) {
-        let mut page = vec![0; MAX_SIZE];
-        let used = write(&mut page, &Streams::default(), words.iter().map(String::as_str));
-        let start = StartPage::read(&page[..used.unwrap()]).unwrap();
-        prop_assert!(start.words().eq(words));
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        let page = written(&Streams::default(), &words).unwrap();
+        prop_assert!(StartPage::read(&page).unwrap().words().eq(words));
     }
 
     #[test]
