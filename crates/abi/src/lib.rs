@@ -212,6 +212,19 @@ pub struct Screen {
     pub blue_size: u64,
 }
 
+/// Where the firmware has put the settings of all PCI devices: 1 MiB for each bus. All
+/// fields are 0 if it does not say it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PciArea {
+    /// The physical address of the settings of the first bus, a multiple of 1 MiB.
+    pub address: u64,
+    /// The number of the first bus.
+    pub first_bus: u64,
+    /// How many buses there are, 1 to 256.
+    pub bus_count: u64,
+}
+
 /// What the kernel tells the first program about its capabilities and the computer. It
 /// lies at the start of two Pages, whose address is in `rdi` when the program starts.
 /// The rest of them is 0.
@@ -237,6 +250,8 @@ pub struct BootInfo {
     /// 1 if the processor promises that this counter always runs at the same speed,
     /// otherwise 0.
     pub clock_is_steady: u64,
+    /// Where the settings of the PCI devices are.
+    pub pci: PciArea,
     /// The screen.
     pub screen: Screen,
     /// Each Untyped of RAM, largest first. The first is in slot
@@ -248,7 +263,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0003;
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0004;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -413,6 +428,9 @@ mod tests {
             offset_of!(BootInfo, archive_size),
             offset_of!(BootInfo, clock_rate),
             offset_of!(BootInfo, clock_is_steady),
+            offset_of!(BootInfo, pci.address),
+            offset_of!(BootInfo, pci.first_bus),
+            offset_of!(BootInfo, pci.bus_count),
             offset_of!(BootInfo, screen.address),
             offset_of!(BootInfo, screen.width),
             offset_of!(BootInfo, screen.height),
@@ -432,10 +450,10 @@ mod tests {
         }
         assert_eq!(offset_of!(UntypedBlock, start), 0);
         assert_eq!(offset_of!(UntypedBlock, size), 8);
-        assert_eq!(offset_of!(BootInfo, untyped), 160);
-        assert_eq!(offset_of!(BootInfo, devices), 160 + 200 * 16);
-        assert_eq!(size_of::<BootInfo>(), 5760);
-        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0003);
+        assert_eq!(offset_of!(BootInfo, untyped), 184);
+        assert_eq!(offset_of!(BootInfo, devices), 184 + 200 * 16);
+        assert_eq!(size_of::<BootInfo>(), 5784);
+        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0004);
     }
 
     #[test]

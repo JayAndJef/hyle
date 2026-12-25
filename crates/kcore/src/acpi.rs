@@ -1,5 +1,5 @@
-//! Finding the interrupt controllers for devices (I/O APICs) in the tables of the
-//! firmware (ACPI).
+//! Finding the interrupt controllers for devices (I/O APICs) and the settings of PCI devices
+//! in the tables of the firmware (ACPI).
 //!
 //! The firmware leaves a first table, the RSDP. It says where a list of other
 //! tables is. One of those, the MADT, lists the interrupt controllers, and says how
@@ -11,6 +11,9 @@
 //! 3. [`list_entry`] returns the address of each table, and [`is_madt`] recognises
 //!    the one that is needed.
 //! 4. [`table_length`] says how long that one is, and [`Controllers::new`] reads it.
+//!
+//! Another table, the MCFG, says where the settings of the PCI devices are. [`PciArea::new`]
+//! reads it. The kernel only passes that on, so it starts without this table too.
 //!
 //! These functions only look at bytes. Whatever the bytes contain, nothing here
 //! panics, reads outside them, or takes more steps than there are bytes. But the
@@ -31,8 +34,17 @@ const OLD_ROOT: usize = 20;
 /// The size of the RSDP since the second version.
 const NEW_ROOT: usize = 36;
 
-/// Where the entries of the MADT start.
+/// Where the entries of the MADT and of the MCFG start.
 const FIRST_ENTRY: usize = 44;
+
+/// The size of an entry of the MCFG.
+const PCI_ENTRY: usize = 16;
+
+/// How many bytes the settings of one bus take: 32 devices with 8 functions of 4,096 bytes.
+const BUS_SIZE: u64 = 1 << 20;
+
+/// Where the addresses end that the first program can use.
+const HIGHEST_ADDRESS: u64 = 1 << 47;
 
 /// The longest table that is accepted: 16 MiB. Real ones are far shorter. With a
 /// damaged length of up to 4 GiB, checking the sum would take seconds.
@@ -147,6 +159,78 @@ pub fn table_length(header: &[u8]) -> Result<usize, BootError> {
 #[must_use]
 pub fn is_madt(header: &[u8]) -> bool {
     bytes_at(header, 0) == Some(*b"APIC")
+}
+
+/// Reports whether a table is the MCFG, from its first bytes.
+#[must_use]
+pub fn is_mcfg(header: &[u8]) -> bool {
+    bytes_at(header, 0) == Some(*b"MCFG")
+}
+
+/// Where the settings of all PCI devices are: 1 MiB for each bus, one after the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciArea {
+    /// The physical address of the settings of the first bus.
+    pub address: PhysAddr,
+    /// The number of the first bus.
+    pub first_bus: u8,
+    /// How many buses there are, 1 to 256.
+    pub bus_count: u16,
+}
+
+impl PciArea {
+    /// Reads the MCFG. Only the first group of buses counts, which has the number 0.
+    /// Returns `None` if the table is damaged, has no such group, or names a place that
+    /// cannot be right.
+    ///
+    /// # Examples
+    /// ```
+    /// use kcore::acpi::PciArea;
+    /// use kcore::addr::PhysAddr;
+    ///
+    /// let mut table = [0_u8; 60];
+    /// table[..4].copy_from_slice(b"MCFG");
+    /// table[4] = 60;
+    /// // The address, group 0, and the buses 0 to 255.
+    /// table[44..52].copy_from_slice(&0xe000_0000_u64.to_le_bytes());
+    /// table[55] = 255;
+    /// let sum = table.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
+    /// table[9] = 0_u8.wrapping_sub(sum);
+    ///
+    /// let area = PciArea::new(&table).unwrap();
+    /// assert_eq!(area.address, PhysAddr::new(0xe000_0000));
+    /// assert_eq!((area.first_bus, area.bus_count), (0, 256));
+    /// ```
+    #[must_use]
+    pub fn new(table: &[u8]) -> Option<Self> {
+        let table = whole_table(table, *b"MCFG").ok()?;
+        let mut at = FIRST_ENTRY;
+        while let Some(address) = u64_at(table, at) {
+            let group = u16_at(table, at.checked_add(8)?)?;
+            let [first, last] = bytes_at(table, at.checked_add(10)?)?;
+            if group == 0 {
+                return Self::checked(address, first, last);
+            }
+            at = at.checked_add(PCI_ENTRY)?;
+        }
+        None
+    }
+
+    /// Checks what an entry says. Its address is that of bus 0, also if this bus is not in
+    /// the area.
+    fn checked(bus_0: u64, first: u8, last: u8) -> Option<Self> {
+        let bus_count = u16::from(last.checked_sub(first)?).checked_add(1)?;
+        let address = bus_0.checked_add(u64::from(first).checked_mul(BUS_SIZE)?)?;
+        let size = u64::from(bus_count).checked_mul(BUS_SIZE)?;
+        let is_possible = bus_0 != 0
+            && address.is_multiple_of(BUS_SIZE)
+            && address.checked_add(size)? <= HIGHEST_ADDRESS;
+        is_possible.then_some(Self {
+            address: PhysAddr::new(address),
+            first_bus: first,
+            bus_count,
+        })
+    }
 }
 
 /// Returns the address in entry `index` of the list, or `None` after the last one.
@@ -868,6 +952,74 @@ mod tests {
     }
 
     /// Builds an RSDP with these addresses. Version 0 has no wide one.
+    /// Builds an MCFG with these entries: address, group, first and last bus.
+    fn mcfg(entries: &[(u64, u16, u8, u8)]) -> Vec<u8> {
+        let mut content = std::vec![0; 8];
+        for (address, group, first, last) in entries {
+            content.extend_from_slice(&address.to_le_bytes());
+            content.extend_from_slice(&group.to_le_bytes());
+            content.extend_from_slice(&[*first, *last, 0, 0, 0, 0]);
+        }
+        table(b"MCFG", &content)
+    }
+
+    fn area(entries: &[(u64, u16, u8, u8)]) -> Option<(u64, u8, u16)> {
+        let area = PciArea::new(&mcfg(entries))?;
+        Some((area.address.raw(), area.first_bus, area.bus_count))
+    }
+
+    #[test]
+    fn the_first_group_of_buses_counts() {
+        // What QEMU describes.
+        let qemu = (0xb000_0000, 0, 0, 255);
+        assert_eq!(area(&[qemu]), Some((0xb000_0000, 0, 256)));
+        let other = (0xc000_0000, 1, 0, 255);
+        assert_eq!(area(&[other, qemu]), Some((0xb000_0000, 0, 256)));
+        assert_eq!(area(&[other]), None);
+        assert_eq!(area(&[]), None);
+        // The address is that of bus 0, also if the first one is another.
+        assert_eq!(
+            area(&[(0xb000_0000, 0, 16, 31)]),
+            Some((0xb100_0000, 16, 16))
+        );
+        assert_eq!(area(&[(0xb000_0000, 0, 7, 7)]), Some((0xb070_0000, 7, 1)));
+    }
+
+    #[test]
+    fn an_impossible_area_counts_as_none() {
+        for entry in [
+            (0, 0, 0, 255),
+            (0, 0, 1, 255),
+            (0xb000_1000, 0, 0, 255),
+            (0xb000_0000, 0, 9, 8),
+            ((1 << 47) - (255 << 20), 0, 0, 255),
+            (1 << 47, 0, 0, 0),
+            (u64::MAX - 0xf_ffff, 0, 0, 255),
+        ] {
+            assert_eq!(area(&[entry]), None, "{entry:x?}");
+        }
+        let highest = ((1 << 47) - (256 << 20), 0, 0, 255);
+        assert_eq!(area(&[highest]), Some((highest.0, 0, 256)));
+    }
+
+    #[test]
+    fn a_damaged_mcfg_counts_as_none() {
+        let good = mcfg(&[(0xb000_0000, 0, 0, 255)]);
+        assert!(is_mcfg(&good) && !is_madt(&good));
+        assert_eq!(PciArea::new(&qemu()), None);
+        for length in 0..good.len() {
+            assert_eq!(PciArea::new(&good[..length]), None);
+        }
+        let mut wrong = good;
+        wrong[45] ^= 1;
+        assert_eq!(PciArea::new(&wrong), None);
+        // An entry that ends too early.
+        let mut content = std::vec![0; 8];
+        content.extend_from_slice(&0xb000_0000_u64.to_le_bytes());
+        content.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(PciArea::new(&table(b"MCFG", &content)), None);
+    }
+
     fn root(version: u8, narrow: u32, wide: u64) -> [u8; 36] {
         let mut root = [0x22; 36];
         root[..8].copy_from_slice(b"RSD PTR ");
@@ -1063,6 +1215,19 @@ mod proofs {
         let table = any_part(&table);
         if let Ok(whole) = whole_table(table, kani::any()) {
             assert!(whole.len() >= HEADER && whole.len() <= table.len());
+        }
+    }
+
+    /// Whatever an entry of the MCFG says, an area that is accepted lies in the addresses
+    /// that a program can use, and starts with a whole bus.
+    #[kani::proof]
+    fn any_pci_area_is_possible() {
+        let (first, last) = (kani::any(), kani::any());
+        if let Some(area) = PciArea::checked(kani::any(), first, last) {
+            assert!(area.first_bus == first && area.bus_count >= 1 && area.bus_count <= 256);
+            assert!(area.address.raw().is_multiple_of(BUS_SIZE));
+            let size = u64::from(area.bus_count) * BUS_SIZE;
+            assert!(area.address.raw() + size <= HIGHEST_ADDRESS);
         }
     }
 

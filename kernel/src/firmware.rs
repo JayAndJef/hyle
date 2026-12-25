@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use kcore::acpi::{self, Controllers, Root};
+use kcore::acpi::{self, Controllers, PciArea, Root};
 use kcore::addr::PhysAddr;
 use kcore::boot::BootError;
 
@@ -20,6 +20,8 @@ pub struct Firmware {
     pub root: PhysAddr,
     /// The interrupt controllers for devices.
     pub controllers: Controllers,
+    /// Where the settings of the PCI devices are, if it says that.
+    pub pci: Option<PciArea>,
 }
 
 /// Why the kernel cannot use the firmware's tables.
@@ -64,6 +66,7 @@ pub fn read(answers: &Answers<'_>) -> Result<Firmware, Problem> {
     let list = table(answers, root_table.list)?;
     root_table.check_list(list)?;
     let mut index = 0;
+    let (mut controllers, mut pci) = (None, None);
     while let Some(address) = acpi::list_entry(list, root_table.is_wide, index) {
         index += 1;
         // Real firmware has empty and wrong entries in this list. They are no reason
@@ -71,16 +74,21 @@ pub fn read(answers: &Answers<'_>) -> Result<Firmware, Problem> {
         let Ok(table) = table(answers, address) else {
             continue;
         };
-        if acpi::is_madt(table) {
-            return Ok(Firmware {
-                root,
-                controllers: Controllers::new(table)?,
-            });
+        if controllers.is_none() && acpi::is_madt(table) {
+            controllers = Some(Controllers::new(table)?);
+        }
+        if pci.is_none() && acpi::is_mcfg(table) {
+            pci = PciArea::new(table);
         }
     }
-    Err(missing(
+    let controllers = controllers.ok_or(missing(
         "the firmware does not describe the interrupt controllers",
-    ))
+    ))?;
+    Ok(Firmware {
+        root,
+        controllers,
+        pci,
+    })
 }
 
 /// Returns the bytes of the table at this address, header included.

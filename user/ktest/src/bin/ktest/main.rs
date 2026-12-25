@@ -125,6 +125,17 @@ fn computer(info: &BootInfo) {
     assert_ne!(info.clock_rate, 0);
     assert!(info.clock_is_steady <= 1);
 
+    // QEMU's `q35` always has them. The settings of the first device start with its maker,
+    // which is Intel.
+    let pci = &info.pci;
+    say!("ktest: {pci:x?}");
+    assert_eq!((pci.first_bus, pci.bus_count), (0, 256));
+    let end = pci.address + pci.bus_count * (1 << 20);
+    let mut blocks = info.devices[..info.device_count as usize].iter();
+    let is_there =
+        blocks.any(|block| block.start <= pci.address && end <= block.start + (1 << block.size));
+    assert!(is_there, "no device memory at {:#x}", pci.address);
+
     let screen = &info.screen;
     // QEMU always has one.
     assert_ne!(*screen, Screen::default(), "the screen is missing");
