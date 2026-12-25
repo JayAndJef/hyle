@@ -1,10 +1,8 @@
 //! Running lines, against the stand-ins.
 
-use std::fmt::Write as _;
-
 use protocol::files::{Create, How};
 use protocol::keyboard::{Key, KeyCode, Special};
-use protocol::memory::Limit;
+use protocol::memory::{self, Limit};
 use protocol::programs::{self, Crash, Ending, Permission};
 use protocol::start_page::Stream;
 use protocol::terminal::{Stop, Way};
@@ -41,11 +39,9 @@ fn the_example_on_the_page() {
         ("echo \"$?\" '$?'", "0 $?\n", 0),
         ("cat none && echo yes", "cat: none: not found\n", 1),
         ("echo hi > new; cat < new", "hi\n", 0),
-        (
-            "echo hi | cat",
-            "shell: pipes and || are not supported\n",
-            2,
-        ),
+        ("echo hi | cat", "hi\n", 0),
+        // This `lines` is `wc -l`.
+        ("cat none | lines", "cat: none: not found\n0\n", 0),
     ]);
 }
 
@@ -204,7 +200,7 @@ fn what_a_program_gets() {
         assert_eq!(ran.streams.stdout.unwrap().service, name("files"));
         assert_eq!(ran.streams.stderr, Some(terminal(2)));
         let services = |extra: &[&str]| -> Vec<_> {
-            let usual = ["files", "clock", TERMINAL_NAME];
+            let usual = ["files", "clock", "pipes", TERMINAL_NAME];
             let all = usual.iter().chain(extra);
             all.map(|one| (name(one), Permission::Connect)).collect()
         };
@@ -385,7 +381,19 @@ fn built_in_commands() {
 /// Whichever request to a server fails, nothing is left of the command, and the next one works.
 #[test]
 fn after_every_error_nothing_is_left() {
-    let line = "cat < a.txt > out > out2; ps >> out; code 5";
+    // One `wait` for each of the three programs.
+    fail_everywhere("cat < a.txt > out > out2; ps >> out; code 5", 3);
+}
+
+/// The same for a pipeline, in which the others may go on, and for `2>`.
+#[test]
+fn after_every_error_nothing_is_left_of_a_pipeline() {
+    fail_everywhere("print a 2> e | cat | none 2>> e | lines > out; code 5", 4);
+}
+
+/// Runs a line, which ends with `code 5`, again and again, and lets another request fail each
+/// time. `programs` is how many the line starts.
+fn fail_everywhere(line: &str, programs: usize) {
     let mut stopped = 0;
     // For each of the three servers, one request later in each round, until the line is over.
     for server in 0..3 {
@@ -394,6 +402,7 @@ fn after_every_error_nothing_is_left() {
             with_shell(|world, shell| {
                 // The shell has its buffers already.
                 run(world, shell, "cat < a.txt > first");
+                world.printed();
                 let before = world.root.server().requests().len();
                 let error = Error::LimitReached;
                 match server {
@@ -405,9 +414,13 @@ fn after_every_error_nothing_is_left() {
                 // Ending a program also sends an `Exit` that comes too late, and that the
                 // stand-in does not count.
                 let mut ended = Vec::new();
+                // The root program does not count what a program asks that was stopped.
                 let mut is_late = |(client, request): &(_, _)| {
+                    if let Either::Second(programs::Request::Stop { program }) = request {
+                        ended.push(number(*program));
+                    }
                     let exits = matches!(request, Either::Second(programs::Request::Exit { .. }));
-                    let is_late = exits && ended.contains(client);
+                    let is_late = ended.contains(client);
                     ended.extend(exits.then_some(*client));
                     is_late
                 };
@@ -443,11 +456,20 @@ fn after_every_error_nothing_is_left() {
                     stopped += 1;
                     return;
                 }
+                // It never refuses this for memory that is there. A server that hears so has more
+                // memory left than it should.
+                let unmaps = matches!(
+                    refused,
+                    Some((_, Either::First(memory::Request::Unmap { .. }))) if server == 0
+                );
+                if unmaps {
+                    return;
+                }
                 world.check_nothing_is_left();
                 world.printed();
                 assert_eq!(
-                    run(world, shell, "echo a; cat < a.txt"),
-                    ("a\none\n".into(), 0)
+                    run(world, shell, "echo a; cat < a.txt; echo b | cat"),
+                    ("a\none\nb\n".into(), 0)
                 );
             });
             if is_over {
@@ -457,8 +479,7 @@ fn after_every_error_nothing_is_left() {
             }
         }
     }
-    // One `wait` for each of the three programs.
-    assert_eq!(stopped, 3);
+    assert_eq!(stopped, programs);
 }
 
 /// If the shell cannot hear when a program ends, the program must not go on.
@@ -487,16 +508,13 @@ fn a_program_that_cannot_be_watched_is_stopped() {
 #[test]
 fn a_shell_with_little_memory_starts_nothing() {
     with_shell(|world, shell| {
-        let memory = world.root.client(SHELL);
-        let root = runtime::root::Root::with_calls(memory);
+        let root = runtime::root::Root::with_calls(world.root.client(SHELL));
         let left = |root: &runtime::root::Root<_>| {
             let usage = root.usage().unwrap();
             usage.limit.get() - usage.used
         };
         let mapped = left(&root) - 100;
-        let _memory = root
-            .map(mapped, protocol::memory::Access::ReadWrite)
-            .unwrap();
+        let _memory = root.map(mapped, memory::Access::ReadWrite).unwrap();
         // Half of 100 is not enough for any program.
         assert!(Limit::new(50).is_none());
         let expected = "code: cannot be started: there is not enough memory\n";
@@ -648,17 +666,16 @@ fn built_in_commands_do_the_same_in_bash() {
                 let starts = ["cd: ", "pwd: ", "exit: ", "shell: ", "cat_is_missing: "];
                 !starts.iter().any(|start| line.starts_with(start))
             };
-            let mut text = String::new();
-            for line in printed.split_inclusive('\n').filter(is_message) {
-                text += line;
-            }
-            write!(text, "[{}]", end.unwrap_or(shell.last_result())).unwrap();
-            own.push(text);
+            let lines = printed.split_inclusive('\n').filter(is_message);
+            own.push((
+                lines.collect::<String>(),
+                end.unwrap_or(shell.last_result()),
+            ));
         });
     }
     if let Some(from_bash) = crate::bash::run_lines(&lines) {
         for ((line, own), from_bash) in lines.iter().zip(own).zip(from_bash) {
-            assert_eq!(own, from_bash, "{line}");
+            assert_eq!(own, (from_bash.printed, from_bash.result), "{line}");
         }
     }
 }

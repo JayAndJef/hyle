@@ -1,23 +1,22 @@
-//! Running lines: redirections, commands, and waiting for the end of a program.
+//! Running lines: which pipelines run, redirections, and commands that are built in.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
-use core::num::NonZeroU64;
 
 use abi::SlotName;
 use protocol::files::{Create, How, SERVICE};
-use protocol::programs::{Crash, Ending};
-use protocol::start_page::{self, Streams};
-use protocol::terminal::{Stop, Way};
-use protocol::{Error, Failure, Name, ProgramNumber};
+use protocol::terminal::Way;
+use protocol::{Error, Failure, Name};
 use runtime::command::Command;
 use runtime::files::Files;
 use runtime::root::RootCalls;
 use runtime::streams::{Stream, Writer};
 use runtime::terminal::Terminal;
 
-use crate::language::{self, Redirection, RedirectionKind, parse};
-use crate::names::{BUILT_IN, belongs_to_bash};
+use crate::ending::{INTERRUPTED, NOT_STARTED};
+use crate::language::{self, Output, Redirection, RedirectionKind, Refusal, parse};
+use crate::names::{BUILT_IN, belongs_to_bash, runs_only_alone};
 use crate::reason;
 use crate::replace::{TooLong, replace, replace_name};
 use crate::settings::Settings;
@@ -27,14 +26,8 @@ use crate::view::View;
 /// The result of a line that was refused.
 const REFUSED: u8 = 2;
 
-/// The result of a command that is there, but cannot be started.
-pub const NOT_STARTED: u8 = 126;
-
-/// The result after Ctrl+C.
-const INTERRUPTED: u8 = 130;
-
-/// The result after Ctrl+\.
-const QUIT: u8 = 131;
+/// The result of a command with a redirection that has failed.
+const NOT_REDIRECTED: u8 = 1;
 
 /// The system call that no stand-in for a server can take over.
 pub trait Signals {
@@ -46,7 +39,7 @@ pub trait Signals {
     fn wait(&mut self) -> Result<(), Failure>;
 }
 
-/// What happens after a command.
+/// What happens after a pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     /// The line goes on. This is the result.
@@ -65,11 +58,11 @@ pub struct Shell<'a, C, S> {
     /// The file server.
     pub(crate) files: Files<'a, C>,
     /// The terminal.
-    terminal: Terminal<'a, C>,
+    pub(crate) terminal: Terminal<'a, C>,
     /// The name of its service, for the programs.
     pub(crate) terminal_name: Name,
     /// Waits for the terminal and for the ends of programs.
-    signals: S,
+    pub(crate) signals: S,
     /// The line that is typed.
     typing: Typing,
     /// The result of the last command.
@@ -81,17 +74,19 @@ pub struct Shell<'a, C, S> {
 }
 
 /// The files that the redirections of one command have opened.
-struct Opened<'a, C> {
+pub(crate) struct Opened<'a, C> {
     /// The one for `<`.
-    stdin: Option<Stream<'a, C>>,
+    pub(crate) stdin: Option<Stream<'a, C>>,
     /// The one for `>` or `>>`.
-    stdout: Option<Stream<'a, C>>,
+    pub(crate) stdout: Option<Stream<'a, C>>,
+    /// The one for `2>` or `2>>`.
+    pub(crate) stderr: Option<Stream<'a, C>>,
 }
 
 impl<C: RootCalls> Opened<'_, C> {
     /// Gives up the files. A program that has been admitted to them can go on.
-    fn close(self) {
-        for stream in [self.stdin, self.stdout].into_iter().flatten() {
+    pub(crate) fn close(self) {
+        for stream in [self.stdin, self.stdout, self.stderr].into_iter().flatten() {
             // It fails only if the server has ended, and the stream with it.
             let _ = stream.close();
         }
@@ -177,25 +172,24 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
 
     /// Runs one line. Returns a code if the shell is to end.
     pub fn run_line(&mut self, line: &str) -> Option<u8> {
-        let commands = match parse(line) {
-            Ok(commands) => commands,
+        let pipelines = match parse(line) {
+            Ok(pipelines) => pipelines,
             Err(refusal) => {
-                self.complain(format_args!("shell: {refusal}"));
-                self.last = REFUSED;
+                self.last = self.refuse(&refusal);
                 return None;
             }
         };
-        if commands.is_empty() {
+        if pipelines.is_empty() {
             return None;
         }
         // Once for the whole line. The terminal forgets a Ctrl+C at this moment, and one between
         // two commands must not get lost. If it fails, the terminal has ended.
         let _ = self.terminal.set_way(Way::Lines);
-        for command in &commands {
-            if command.needs_success && self.last != 0 {
+        for pipeline in &pipelines {
+            if !pipeline.condition.fits(self.last) {
                 continue;
             }
-            match self.run_command(command) {
+            match self.run_pipeline(&pipeline.commands) {
                 After::Next(result) => self.last = result,
                 After::StopLine(result) => {
                     self.last = result;
@@ -207,48 +201,50 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         None
     }
 
-    /// Runs one command.
-    fn run_command(&mut self, command: &language::Command) -> After {
-        let words = match replace(&command.words, self.last, &self.files) {
-            Ok(words) => words,
-            Err(TooLong) => {
-                self.complain(format_args!("shell: the names for * are too long together"));
-                return After::Next(NOT_STARTED);
-            }
-        };
-        let name = words.first().map_or("", String::as_str);
-        // A `*` can have become such a name. Bash would run something of its own.
-        if belongs_to_bash(name) {
-            let refusal = language::Refusal::OnlyInBash(name.into());
-            self.complain(format_args!("shell: {refusal}"));
-            return After::StopLine(REFUSED);
-        }
-        let opened = match self.redirect(&command.redirections) {
-            Ok(opened) => opened,
-            Err((name, failure)) => {
-                self.complain(format_args!("shell: {name}: {}", reason(failure)));
-                return After::Next(1);
-            }
-        };
-        let after = if BUILT_IN.contains(&name) {
-            let out = match opened.stdout {
-                Some(stream) => Writer::to_stream(stream),
-                None => self.command.stdout(),
+    /// Runs the commands of one pipeline.
+    fn run_pipeline(&mut self, commands: &[language::Command]) -> After {
+        // All of them before anything runs: a `*` can have become the name of a command that is
+        // refused, and then none of them may run.
+        let replace = |command: &language::Command| replace(&command.words, self.last, &self.files);
+        let words: Vec<_> = commands.iter().map(replace).collect();
+        let is_alone = commands.len() == 1;
+        for name in words.iter().flatten().filter_map(|words| words.first()) {
+            let refusal = if belongs_to_bash(name) {
+                Refusal::OnlyInBash(name.clone())
+            } else if !is_alone && runs_only_alone(name) {
+                Refusal::OnlyAlone(name.clone())
+            } else {
+                continue;
             };
-            self.run_built_in(&words, out)
-        } else {
-            self.run_program(name, &words, &opened)
+            return After::StopLine(self.refuse(&refusal));
+        }
+        match (commands, words.as_slice()) {
+            ([command], [Ok(words)]) if is_built_in(words) => self.run_alone(command, words),
+            _ => self.run_programs(commands, words),
+        }
+    }
+
+    /// Runs a command that is built into the shell.
+    fn run_alone(&mut self, command: &language::Command, words: &[String]) -> After {
+        let Some(opened) = self.redirect(&command.redirections) else {
+            return After::Next(NOT_REDIRECTED);
         };
+        let out = match opened.stdout {
+            Some(stream) => Writer::to_stream(stream),
+            None => self.command.stdout(),
+        };
+        let after = self.run_built_in(words, out, opened.stderr);
         opened.close();
         after
     }
 
-    /// Opens the files of all redirections, from left to right. If one fails, those before it
-    /// are closed again, and its name is returned.
-    fn redirect(&self, redirections: &[Redirection]) -> Result<Opened<'a, C>, (String, Failure)> {
+    /// Opens the files of all redirections, from left to right. If one fails, this says so,
+    /// closes those before it again, and returns `None`.
+    fn redirect(&self, redirections: &[Redirection]) -> Option<Opened<'a, C>> {
         let mut opened = Opened {
             stdin: None,
             stdout: None,
+            stderr: None,
         };
         for Redirection { kind, name } in redirections {
             let name = replace_name(name, self.last);
@@ -258,10 +254,15 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
                 create: Create::IfMissing,
                 empty: !append,
             };
-            let (how, place) = match kind {
-                RedirectionKind::Read => (How::Read, &mut opened.stdin),
-                RedirectionKind::Replace => (write(false), &mut opened.stdout),
-                RedirectionKind::Append => (write(true), &mut opened.stdout),
+            let (how, output) = match kind {
+                RedirectionKind::Read => (How::Read, None),
+                RedirectionKind::Replace(output) => (write(false), Some(output)),
+                RedirectionKind::Append(output) => (write(true), Some(output)),
+            };
+            let place = match output {
+                None => &mut opened.stdin,
+                Some(Output::Stdout) => &mut opened.stdout,
+                Some(Output::Stderr) => &mut opened.stderr,
             };
             match self.files.open(&name, how) {
                 Ok(file) => {
@@ -270,199 +271,49 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
                     }
                 }
                 Err(failure) => {
+                    let text = format_args!("shell: {name}: {}", reason(failure));
+                    self.complain(opened.stderr, text);
                     opened.close();
-                    return Err((name, failure));
+                    return None;
                 }
             }
         }
-        Ok(opened)
+        Some(opened)
     }
 
-    /// Runs a program until it ends.
-    fn run_program(&mut self, name: &str, words: &[String], opened: &Opened<'_, C>) -> After {
-        let own = self.command.streams();
-        let streams = Streams {
-            stdin: opened.stdin.map_or(own.stdin, |stream| self.name(stream)),
-            stdout: opened.stdout.map_or(own.stdout, |stream| self.name(stream)),
-            stderr: own.stderr,
-        };
-        let program = match self.start(name, words, &streams) {
-            Ok(program) => program,
-            Err(problem) => {
-                self.complain(format_args!("{name}: {problem}"));
-                return After::Next(problem.result());
-            }
-        };
-        let stop = self.wait_for_end(program);
-        let ending = self.command.root().wait(program);
-        // It may have ended before `next_gone` was asked for it.
-        let _ = self.command.root().unwatch(program);
-        self.take_back(program, &streams);
-        let result = match ending {
-            Ok(ending) => {
-                if let Ending::Crashed(crash) = ending {
-                    self.complain(format_args!("{name}: {}", CrashText(crash)));
-                }
-                meaning(ending, stop)
-            }
-            Err(failure) => {
-                self.complain(format_args!("{name}: {}", reason(failure)));
-                NOT_STARTED
-            }
-        };
-        if stop == Some(Stop::CtrlC) {
-            After::StopLine(result)
-        } else {
-            After::Next(result)
-        }
+    /// Opens the files for a command that is a program. If the command cannot run, this says so
+    /// and returns its result.
+    pub(crate) fn prepare(
+        &self,
+        command: &language::Command,
+        words: Result<Vec<String>, TooLong>,
+    ) -> Result<(Vec<String>, Opened<'a, C>), u8> {
+        let words = words.map_err(|TooLong| {
+            let text = format_args!("shell: the names for * are too long together");
+            self.complain(None, text);
+            NOT_STARTED
+        })?;
+        let opened = self.redirect(&command.redirections);
+        Ok((words, opened.ok_or(NOT_REDIRECTED)?))
     }
 
-    /// Names a stream of the file server for a start page.
-    fn name(&self, stream: Stream<'_, C>) -> Option<start_page::Stream> {
-        Some(start_page::Stream {
-            service: Name::new(SERVICE)?,
-            number: NonZeroU64::new(stream.number())?,
-        })
+    /// Says why a line does not run. Returns its result.
+    fn refuse(&self, refusal: &Refusal) -> u8 {
+        self.complain(None, format_args!("shell: {refusal}"));
+        REFUSED
     }
 
-    /// Waits until a program ends by itself, or stops it if somebody presses Ctrl+C or Ctrl+\.
-    /// Returns which of the two it was, also if the program was faster. After this, `wait` does
-    /// not take long.
-    fn wait_for_end(&mut self, program: ProgramNumber) -> Option<Stop> {
-        let root = self.command.root();
-        match root.watch(program) {
-            Ok(()) => {}
-            // It has ended already.
-            Err(Failure::Error(Error::NotFound)) => return self.next_stop(),
-            // Nobody would say when it ends, so it must not go on.
-            Err(_) => {
-                let _ = root.stop(program);
-                return None;
-            }
-        }
-        loop {
-            loop {
-                match root.next_gone() {
-                    Ok(Some(gone)) if gone == program => return self.next_stop(),
-                    // One that has ended before the shell has looked at it.
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => {
-                        let _ = root.stop(program);
-                        return None;
-                    }
-                }
-            }
-            let stop = self.next_stop();
-            if stop.is_some() || self.signals.wait().is_err() {
-                let _ = root.stop(program);
-                return stop;
-            }
-        }
-    }
-
-    /// Returns whether somebody has pressed Ctrl+C or Ctrl+\ since the last time.
-    fn next_stop(&self) -> Option<Stop> {
-        // Only the controller of a terminal may ask this. A shell that was started from another
-        // one is not, and Ctrl+C ends it as a whole.
-        self.terminal.next_stop().unwrap_or(None)
-    }
-
-    /// Prints a line to `stderr`.
-    pub(crate) fn complain(&self, text: fmt::Arguments<'_>) {
+    /// Prints a line to the `stderr` of a command: to the file if there is a redirection, and
+    /// otherwise to where the shell prints its own errors.
+    pub(crate) fn complain(&self, stderr: Option<Stream<'a, C>>, text: fmt::Arguments<'_>) {
+        let mut out = stderr.map_or_else(|| self.command.stderr(), Writer::to_stream);
         // If nobody can read it, nobody can be told of that either.
-        let _ = writeln!(self.command.stderr(), "{text}");
+        let _ = writeln!(out, "{text}");
     }
 }
 
-/// Returns the result of a program that has ended like this. `stop` says whether the shell has
-/// stopped it, and why.
-///
-/// # Examples
-/// ```
-/// use protocol::programs::{Crash, Ending};
-/// use protocol::terminal::Stop;
-/// use shell::meaning;
-///
-/// assert_eq!(meaning(Ending::Exited { code: 258 }, None), 2);
-/// assert_eq!(meaning(Ending::Stopped, Some(Stop::CtrlC)), 130);
-/// // It has divided by zero.
-/// let crash = Crash::new(0, 0, 0x40_0000).unwrap();
-/// assert_eq!(meaning(Ending::Crashed(crash), None), 136);
-/// ```
-#[must_use]
-pub fn meaning(ending: Ending, stop: Option<Stop>) -> u8 {
-    match (ending, stop) {
-        (Ending::Exited { code }, _) => {
-            let [lowest, ..] = code.to_le_bytes();
-            lowest
-        }
-        (Ending::Crashed(crash), _) => match crash.fault() {
-            6 => 128 + 4,
-            0 | 16 | 19 => 128 + 8,
-            _ => 128 + 11,
-        },
-        (Ending::Stopped, Some(Stop::CtrlC)) => INTERRUPTED,
-        (Ending::Stopped, Some(Stop::CtrlBackslash)) => QUIT,
-        // The shell has stopped it because it could not wait for it.
-        (Ending::Stopped, None) => NOT_STARTED,
-    }
-}
-
-/// Says what has happened in a crash: the kind of the fault, the address of the instruction, and
-/// for a forbidden access the address that the program wanted.
-#[derive(Clone, Copy, Debug)]
-pub struct CrashText(pub Crash);
-
-impl fmt::Display for CrashText {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let fault = self.0.fault();
-        let kind = match fault {
-            0 => "a division by zero, or one with a result that is too large",
-            6 => "an instruction that does not exist",
-            13 => "a forbidden instruction or address",
-            14 => "a forbidden access to memory",
-            16 | 19 => "a wrong calculation with floating-point numbers",
-            _ => "a fault",
-        };
-        write!(f, "crashed: {kind} (number {fault})")?;
-        if let Some(address) = self.0.address() {
-            write!(f, ", at the address {address:#x}")?;
-        }
-        write!(f, ", by the instruction at {:#x}", self.0.instruction())
-    }
-}
-
-/// Why a program has not been started.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Problem {
-    /// There is no such command.
-    NoCommand,
-    /// There is no file with this path.
-    NoFile,
-    /// The path leads to something that is no program.
-    NoProgram(&'static str),
-    /// A request has failed.
-    Failed(&'static str, Failure),
-}
-
-impl Problem {
-    /// Returns the result of the command.
-    const fn result(&self) -> u8 {
-        match self {
-            Self::NoCommand | Self::NoFile => 127,
-            Self::NoProgram(_) | Self::Failed(..) => NOT_STARTED,
-        }
-    }
-}
-
-impl fmt::Display for Problem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoCommand => f.write_str("there is no such command"),
-            Self::NoFile => f.write_str("not found"),
-            Self::NoProgram(why) => f.write_str(why),
-            Self::Failed(step, failure) => write!(f, "{step}: {}", reason(*failure)),
-        }
-    }
+/// Returns whether these are the words of a command that is built into the shell.
+fn is_built_in(words: &[String]) -> bool {
+    let name = words.first().map_or("", String::as_str);
+    BUILT_IN.contains(&name)
 }
