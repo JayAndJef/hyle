@@ -62,6 +62,8 @@ mod memory;
 mod output;
 #[cfg(feature = "panic-handler")]
 mod panic;
+#[cfg(feature = "heap")]
+pub mod reserve;
 pub mod root;
 pub mod server;
 pub mod slots;

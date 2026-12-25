@@ -112,7 +112,7 @@ Errors, in order:
 
 1. The program is 0 or above 2^48 − 1, or is the caller: `InvalidArgument` with 2.
 2. The caller is no user of the stream: `NotFound`.
-3. The caller has 64 admissions waiting at this server: `LimitReached`.
+3. The caller has 64 admissions waiting at this server, or the server has nearly no memory left: `LimitReached`.
 
 ## take_back
 

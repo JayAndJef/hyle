@@ -22,6 +22,7 @@
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `users` | Knows [who uses which stream](#the-users-of-streams) of a server | On the host |
 | `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
+| `reserve` | Says whether memory is left, before a server keeps something | On the host |
 | `panic` | Prints the reason of a panic, and ends the program with the code 357 | |
 | `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
 | `calls` | Two small traits: the system calls that `client` and `server` need | |
