@@ -31,6 +31,9 @@ pub trait MemoryServer {
     /// [`device_is_off`](Self::device_is_off) for them.
     fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error>;
 
+    /// Returns whether [`device_is_off`](Self::device_is_off) knows the program with this number.
+    fn has_device_pages(&self, number: u64) -> bool;
+
     /// Frees all RAM that the device of the program with this number could use. Returns how many
     /// Pages the program had asked for.
     ///
@@ -137,6 +140,10 @@ impl MemoryServer for Memory<'_> {
 
     fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error> {
         self.allow_device_pages(place, number)
+    }
+
+    fn has_device_pages(&self, number: u64) -> bool {
+        self.has_device_pages(number)
     }
 
     fn device_is_off(&mut self, machine: &mut impl Machine, number: u64) -> Result<u64, Error> {

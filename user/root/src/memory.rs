@@ -303,6 +303,12 @@ impl<'a> Memory<'a> {
         self.lent.allow(place, number)
     }
 
+    /// Returns whether [`device_is_off`](Self::device_is_off) knows the program with this number.
+    #[must_use]
+    pub fn has_device_pages(&self, number: u64) -> bool {
+        self.lent.has(number)
+    }
+
     /// Frees all RAM that the device of a program could use. The caller promises that the device
     /// writes to no RAM any more. Returns how many Pages the program had asked for.
     ///

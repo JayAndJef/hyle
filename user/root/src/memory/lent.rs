@@ -105,6 +105,13 @@ impl<'a> Lent<'a> {
         }
     }
 
+    /// Returns whether the program with this number has or had the permission, and its device is
+    /// not off yet.
+    pub(crate) fn has(&self, number: u64) -> bool {
+        let mut drivers = self.drivers.iter().filter_map(|note| note.0.as_ref());
+        drivers.any(|driver| driver.number.get() == number)
+    }
+
     /// Forgets a program whose device is off, and returns its chunks and how many Pages it had
     /// asked for.
     ///
