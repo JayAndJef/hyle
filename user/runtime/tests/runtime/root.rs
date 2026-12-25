@@ -676,6 +676,16 @@ fn the_memory_of_a_device_takes_several_requests() {
     assert_eq!(root.usage().unwrap().used, 80);
     let again = root.map_device(range(0x8000_1000, 1), combine);
     assert_eq!(again.unwrap_err(), failure(Error::AlreadyExists));
+
+    // Once the program has ended, another one can have it.
+    let limit = Limit::new(100).unwrap();
+    let next = init
+        .create(limit, Priority::new(5).unwrap(), false)
+        .unwrap();
+    let taken = init.give_memory(next, screen);
+    assert_eq!(taken, Err(failure(Error::AlreadyExists)));
+    stand_in.end(program.get());
+    assert_eq!(init.give_memory(next, screen), Ok(()));
 }
 
 #[test]
