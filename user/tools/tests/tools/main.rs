@@ -8,7 +8,6 @@
 
 mod computer;
 mod copying;
-mod files_on_paper;
 mod linux;
 mod listing;
 mod long_paths;

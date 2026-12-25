@@ -1,9 +1,10 @@
-//! A computer on paper, with a small shell that runs one tool after the other.
+//! A computer on paper with the real file server, and with a small shell that runs one tool after the other.
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
 
 use abi::SlotName;
+use files::FileServer;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::start_page::{self, Streams};
 use protocol::{Error, Message, Name, ProgramNumber};
@@ -16,11 +17,19 @@ use runtime::root::Root;
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Client, Network, Node, Reachable, StandIn};
 
-use crate::files_on_paper::FilesOnPaper;
 use crate::others_on_paper::{Clock, Console, ERRORS, INPUT, OUTPUT, Power};
 
 /// The time of every file: midnight on 28 June 2026.
 pub const TIME: u64 = 1_782_604_800;
+
+/// A clock for the file server that stands still.
+struct FixedTime;
+
+impl files::Clock for FixedTime {
+    fn seconds(&mut self) -> u64 {
+        TIME
+    }
+}
 
 /// What programs reach the root program with.
 pub type Calls = Node<'static, 'static>;
@@ -112,14 +121,13 @@ impl World {
     }
 
     /// Does the same with so many Pages for files.
-    pub fn with_limit(limit: usize) -> Self {
+    pub fn with_limit(limit: u64) -> Self {
         let root = keep(StandIn::root());
         let network = keep(Network::new(root));
         let server_root = |number| Root::with_calls(root.client(number));
 
-        // This is the only place that knows which file server it is.
-        let files = FilesOnPaper::new(server_root(2), root.notification(), limit, TIME);
-        let files = keep(StandIn::new(files));
+        let files = FileServer::new(server_root(2), root.notification(), FixedTime, limit);
+        let files = keep(StandIn::new(files.unwrap()));
 
         let files = keep(Watched {
             server: files,
