@@ -44,6 +44,9 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The pr
 | 9 | [The keyboard](keyboard.md) |
 | 10 | [The clock](clock.md) |
 | 11 | [Power](power.md) |
+| 12 | [PCI Express](pci.md) |
+| 13 | [The disk](disk.md) |
+| 14 | [Pipes](pipes.md) |
 
 ### Operations that every protocol has
 

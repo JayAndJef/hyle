@@ -148,10 +148,13 @@ A server does this for its clients, and a client that waits for signals for its 
 | 40 | `0x2_0028` | [`memory`](#memory) | Says how much RAM is free |
 | 41 | `0x2_0029` | [`clock_rate`](#clock_rate) | Says how fast the processor's counter runs |
 | 42 | `0x2_002a` | [`creator`](#creator) | Says who has created a client |
+| 43 | `0x2_002b` | [`pci_area`](#pci_area) | Says where the settings of the PCI devices are |
+| 44 | `0x2_002c` | [`allow_device_pages`](#allow_device_pages) | Lets a new program have RAM that a device can use |
+| 45 | `0x2_002d` | [`device_is_off`](#device_is_off) | Frees the RAM that a device has used |
 
 There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `allow_device_pages`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -483,6 +486,41 @@ Every program can read the counter with `rdtsc`, and may ask this. The numbers c
 A server needs this if a program tells it something about another one. The numbers of programs that do not exist yet can be guessed. So the server believes only [the creator](#the-life-of-a-program).
 
 Error: the program does not run, or is not a client of the caller: `NotFound`. A client is a program that has [connected](#connect) to it. `init` has no creator, so for `init` the answer is 0.
+
+## pci_area
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | The physical address of [the settings](abi.md#the-settings-of-pci-devices) of the first bus | The number of this bus | How many buses there are | 0 |
+
+If the firmware does not say it, all words are 0. `init` permits [`pci`](pci.md) to use this area with [`give_memory`](#give_memory), which fails if the firmware has named a place that is no device memory.
+
+Error: the caller is not `init`: `NotAllowed`.
+
+## allow_device_pages
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program can use [`device_pages`](memory-server.md#device_pages) from now on. Doing it twice changes nothing.
+
+**Only `init` can do this,** and it cannot pass on this permission. Whoever knows the physical address of a Page and controls a device can make that device write to any RAM.
+
+Errors, in order: the program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`. The caller is not `init`: `NotAllowed`. 16 other programs have the permission, or have left Pages for which nobody has called `device_is_off`: `LimitReached`.
+
+## device_is_off
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | How many Pages are free again | 0 | 0 | 0 |
+
+`init` promises that the device of this program writes to no RAM any more. Then the root program can use the Pages from [`device_pages`](memory-server.md#device_pages) for others. The program has ended, and `wait` can have returned its result already.
+
+Errors, in order: the caller is not `init`: `NotAllowed`. The program had no permission for such Pages, or somebody has called this for it before: `NotFound`. It has not ended yet, with all that belongs to it: `NotAllowed`.
 
 ## Example
 
