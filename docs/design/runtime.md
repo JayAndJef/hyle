@@ -123,7 +123,7 @@ No call only looks at a slot. The runtime moves the capability to its own slot i
 | `map` | It lets the root program choose the place of the first piece, and asks for the others right behind it. If something is in the way there, it starts again at a higher address |
 | `unmap` | It goes from front to back. Only the first piece can be refused, because a range is split in two only there. So a failure still means that nothing has changed |
 | `fill` | More than 64 Pages take several requests. No request undoes a `fill`, so after a failure the new program must be stopped |
-| `map_device` | More than 256 Pages take several requests. The first piece can be anywhere, and the others must come right behind it. If one fails, those before it are undone |
+| `map_device` | More than 256 Pages take several requests. The first piece can be anywhere, and the others must come right behind it. If one fails, those before it are undone. `unmap_device` gives all of it back |
 | `make_notification`, `make_reply`, `offer`, `connect` | They take an empty slot from `FreeSlots`, and give it back if the request fails |
 
 **`share` is never split.** Each request gives a share of its own with its own number, and a share cannot be ended alone. So more than 256 Pages are an `InvalidArgument`.

@@ -679,6 +679,10 @@ fn the_memory_of_a_device_takes_several_requests() {
     assert_eq!(root.usage().unwrap().used, 80);
     let again = root.map_device(range(0x8000_1000, 1), combine);
     assert_eq!(again.unwrap_err(), failure(Error::AlreadyExists));
+    let before = stand_in.server().requests().len();
+    assert_eq!(root.unmap_device(memory), Ok(()));
+    assert_eq!(stand_in.server().requests().len(), before + 4);
+    let _again = root.map_device(screen, combine).unwrap();
 
     // Once the program has ended, another one can have it.
     let limit = Limit::new(100).unwrap();

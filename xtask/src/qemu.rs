@@ -99,7 +99,8 @@ pub enum Image {
     SystemTest,
     /// The whole system, as people use it.
     System,
-    /// The same with [`PROBE`] in `/bin`, and with a way to make a terminal crash.
+    /// The same with [`PROBE`] in `/bin`, and with ways to make a terminal and the
+    /// driver of the disk crash.
     SystemWithProbe,
 }
 
@@ -870,10 +871,12 @@ const TEST_FILES: [(&str, &str); 5] = [
 ];
 
 /// The programs that `init` starts, and `init` itself.
-const FILES: [(&str, &str); 10] = [
+const FILES: [(&str, &str); 12] = [
     ("init", "init"),
     ("log", "log-server"),
     ("clock", "clock-server"),
+    ("pci", "pci-server"),
+    ("disk", "disk-server"),
     ("files", "files-server"),
     ("pipes", "pipes-server"),
     ("power", "power-server"),
@@ -967,7 +970,7 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     if !matches!(image, Image::Ktest(_)) {
         let mut others = build_programs(&PROGRAM_PACKAGES);
         if image == Image::SystemWithProbe {
-            others.args(["--features", "terminal/testing"]);
+            others.args(["--features", "terminal/testing,disk/testing"]);
         }
         // The archive lies in RAM, and names of functions would make up most of it.
         others
