@@ -47,6 +47,7 @@
 - [The root program](design/root.md)
 - [The runtime](design/runtime.md)
 - [From a key to the screen](design/terminal.md)
+- [Pipes](design/pipes.md)
 
 # Guide
 
