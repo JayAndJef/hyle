@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `clients` to `views` | The whole suite in `tests/server` once more. See there |
 //! | `opening` | Which disks the server uses, and what it says about others |
+//! | `names` | Names that the library would lose, and how it stores them |
 //! | `failures` | A disk that fails, ends and comes back, and one that is full |
 //! | `cuts` | Power cuts at any moment, also after failures |
 //! | `service` | The way to the server `disk`, with an imitation of that server |
@@ -44,6 +45,7 @@ mod views;
 mod check;
 mod cuts;
 mod failures;
+mod names;
 mod opening;
 mod paper;
 mod place;

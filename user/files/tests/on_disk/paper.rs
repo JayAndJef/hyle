@@ -353,7 +353,18 @@ impl Blocks for Paper {
             if fails && (state.is_gone || state.dice.one_in(2)) {
                 continue;
             }
-            let bytes: Bytes = Rc::new(*bytes);
+            let mut bytes = *bytes;
+            if fails && state.dice.one_in(2) {
+                // The block is a mixture then, also without a power cut.
+                let old = Rc::clone(&state.seen[block]);
+                let parts = bytes.chunks_mut(SECTOR).zip(old.chunks(SECTOR));
+                for (part, old) in parts {
+                    if state.dice.one_in(2) {
+                        part.copy_from_slice(old);
+                    }
+                }
+            }
+            let bytes: Bytes = Rc::new(bytes);
             state.seen[block] = Rc::clone(&bytes);
             state.image.waiting.push((block, bytes));
             // The power can also fail between two blocks of one write.

@@ -15,6 +15,8 @@
 //! | Mixes up its list of removed files that are still open, as soon as that has a second block | [`MAX_NAMELESS`] |
 //! | Can write after a request that only reads, at every 1,024th state | [`DiskFiles::read`] never ends a transaction with success |
 //! | Sets no times of folders, and none backwards | [`touch`] |
+//! | Loses names without an error if too many long ones, or too many with the same checksum, are in one block of a folder | [`DiskFiles::add_name`] counts them |
+//! | Stores a block of a folder as the compiler lays it out | A test notices if a new compiler does it in another way |
 //! | Takes a failed read for a name that does not exist, in some places | [`CachedDisk`] refuses to write after one |
 //! | Believes every header with the right checksum | [`DiskFiles::open`] checks what it can |
 //!
@@ -30,10 +32,10 @@ use core::fmt;
 use protocol::Error;
 use protocol::files::{DISK_FAILED, EntryKind, FULL, check_name};
 use redoxfs::{
-    BLOCK_SIZE, FileSystem, HEADER_RING, Header, Node as DiskNode, SIGNATURE, Transaction,
-    TreeData, TreePtr, VERSION,
+    BLOCK_SIZE, DirEntry, FileSystem, HEADER_RING, Header, Node as DiskNode, SIGNATURE,
+    Transaction, TreeData, TreePtr, VERSION,
 };
-use syscall::error::{self as code, EEXIST, EIO, ENOENT, ENOMEM, ENOSPC};
+use syscall::error::{self as code, EAGAIN, EEXIST, EIO, ENOENT, ENOMEM, ENOSPC};
 
 use crate::blocks::{BLOCK, Blocks, Broken, MOST};
 use crate::cached::{CachedDisk, RedoxDisk};
@@ -252,7 +254,11 @@ impl<D: RedoxDisk> DiskFiles<D> {
     /// afresh, so that it does not have to go through a long one the next time.
     fn tidy(&mut self) -> DiskResult {
         self.repair()?;
-        self.clean_up()?;
+        match self.clean_up() {
+            // They can wait until there is more memory.
+            Err(error) if error.errno == ENOMEM => {}
+            result => result?,
+        }
         self.fs.disk.begin();
         let result = self.fs.cleanup();
         self.note(result)
@@ -310,6 +316,47 @@ impl<D: RedoxDisk> DiskFiles<D> {
             self.repair()?;
         }
         self.attempt(change)
+    }
+
+    /// Changes something and adds a name to `folder`, which has `added` names more then. A
+    /// `rename` can also take names away from it.
+    ///
+    /// When the library splits a full block of names, one half can be too large for a block: if
+    /// more than 16 names have the same checksum of 32 bits, or if all long names come to the same
+    /// side. It loses the names that do not fit, and says nothing. A split makes the folder
+    /// larger, so only then all names are counted, before and after. The folder also stays as
+    /// large if a block disappears in the same moment, by a `rename` within it. That is not
+    /// noticed.
+    fn add_name<T>(
+        &mut self,
+        folder: TreePtr<DiskNode>,
+        added: isize,
+        change: impl Fn(&mut Step<'_, D>) -> DiskResult<T>,
+    ) -> DiskResult<T> {
+        let result = self.change(|step| {
+            let before = step.read_tree(folder)?.data().size();
+            let result = change(step)?;
+            let after = step.read_tree(folder)?.data().size();
+            // Before the first name, a folder has no block at all.
+            let is_split = before > 0 && before != after;
+            (!is_split)
+                .then_some(result)
+                .ok_or(code::Error::new(EAGAIN))
+        });
+        match result {
+            Err(error) if error.errno == EAGAIN => {}
+            result => return result,
+        }
+        let mut before = 0;
+        self.change(|step| {
+            before = entries_of(step, folder)?.len();
+            let result = change(step)?;
+            let after = entries_of(step, folder)?.len();
+            let is_complete = before.checked_add_signed(added) == Some(after);
+            is_complete
+                .then_some(result)
+                .ok_or(code::Error::new(ENOSPC))
+        })
     }
 
     /// Does the same, if the state of the disk is known.
@@ -370,6 +417,12 @@ impl<D: RedoxDisk> DiskFiles<D> {
         let unused = self.nameless.iter().copied();
         let unused: Vec<u32> = unused.filter(|id| !held.contains_key(id)).collect();
         self.attempt(|step| {
+            let mut bytes = 0_u64;
+            for id in &unused {
+                let node = step.read_tree(TreePtr::new(*id))?;
+                bytes = bytes.saturating_add(memory_for_records(&node));
+            }
+            check_for_records(bytes)?;
             for id in &unused {
                 fill_last_record(step, TreePtr::new(*id))?;
             }
@@ -643,10 +696,19 @@ fn lengthen(node: &mut TreeData<DiskNode>) -> DiskResult<bool> {
     Ok(full != size)
 }
 
+/// Returns how much memory the library needs to free all records of a file.
+fn memory_for_records(node: &TreeData<DiskNode>) -> u64 {
+    let records = node.data().size() / record_size(node);
+    records.min(node.data().blocks()).saturating_mul(FOR_RECORD)
+}
+
 /// Makes sure that there is memory to free all records of a file.
 fn check_records(node: &TreeData<DiskNode>) -> DiskResult {
-    let records = node.data().size() / record_size(node);
-    let bytes = records.min(node.data().blocks()).saturating_mul(FOR_RECORD);
+    check_for_records(memory_for_records(node))
+}
+
+/// Makes sure that there is so much memory, and what every change needs.
+fn check_for_records(bytes: u64) -> DiskResult {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     memory::check_for(bytes.saturating_add(FOR_CHANGING)).map_err(|_| code::Error::new(ENOMEM))
 }
@@ -671,8 +733,27 @@ fn find<D: RedoxDisk>(
     }
 }
 
-/// Makes sure that a name leads to this number. If more than 16 names in a folder have the same
-/// checksum of 32 bits, the library can lose one of them without an error.
+/// Returns everything in a folder, also what programs do not see.
+fn entries_of<D: RedoxDisk>(
+    step: &mut Step<'_, D>,
+    folder: TreePtr<DiskNode>,
+) -> DiskResult<Vec<DirEntry>> {
+    let size = step.read_tree(folder)?.data().size();
+    // The library puts all entries into this `Vec`, and could not report that there is no memory
+    // for more. So the `Vec` is large enough from the start.
+    let most = (size / BLOCK_SIZE).saturating_mul(MAX_ENTRIES);
+    let most = usize::try_from(most).unwrap_or(usize::MAX);
+    let mut entries = Vec::new();
+    let has_room = entries.try_reserve_exact(most).is_ok();
+    if !has_room {
+        return Err(code::Error::new(ENOMEM));
+    }
+    step.child_nodes(folder, &mut entries)?;
+    Ok(entries)
+}
+
+/// Makes sure that a name leads to this number. The library can lose a new name without an error,
+/// as [`DiskFiles::add_name`] says.
 fn check_entry<D: RedoxDisk>(
     step: &mut Step<'_, D>,
     folder: TreePtr<DiskNode>,
@@ -680,7 +761,7 @@ fn check_entry<D: RedoxDisk>(
     id: u32,
 ) -> DiskResult {
     let is_there = find(step, folder, name)?.is_some_and(|node| node.id() == id);
-    is_there.then_some(()).ok_or(code::Error::new(EIO))
+    is_there.then_some(()).ok_or(code::Error::new(ENOSPC))
 }
 
 /// Writes a part of a file, with zeros between its end and `position`.
@@ -775,15 +856,8 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
         mut each: impl FnMut(&str, Node) -> bool,
     ) -> Result<(), Error> {
         let folder = pointer(folder)?;
-        let node = self.look_into(|step| step.read_tree(folder))?;
-        // The library puts all entries into this `Vec`, and could not report that there is no
-        // memory for more. So the `Vec` is large enough from the start.
-        let most = (node.data().size() / BLOCK_SIZE).saturating_mul(MAX_ENTRIES);
-        let most = usize::try_from(most).unwrap_or(usize::MAX);
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(most).map_err(|_| FULL)?;
         self.look_into(|step| {
-            step.child_nodes(folder, &mut entries)?;
+            let mut entries = entries_of(step, folder)?;
             entries.retain(|entry| {
                 let name = entry.name().and_then(|name| check_name(name.as_bytes()));
                 name.is_some_and(|name| name > after)
@@ -816,7 +890,7 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
             EntryKind::File => DiskNode::MODE_FILE | 0o644,
             EntryKind::Folder => DiskNode::MODE_DIR | 0o755,
         };
-        let node = self.change(|step| {
+        let node = self.add_name(folder, 1, |step| {
             let node = step.create_node(folder, name, mode, time, 0)?;
             check_entry(step, folder, name, node.id())?;
             touch(step, folder, time)?;
@@ -864,7 +938,12 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
             Some(node) => Some((self.leaves(&node)?, node)),
             None => None,
         };
-        let result = self.change(|step| {
+        // `to` gets a name. It loses one if something is replaced, and one if it is also `from`.
+        let mut added = 1_isize;
+        for is_lost in [replaced.is_some(), from.id() == to.id()] {
+            added = added.saturating_sub(isize::from(is_lost));
+        }
+        let result = self.add_name(to, added, |step| {
             if let Some((leaves, node)) = &replaced {
                 leaves.prepare(step, node)?;
             }

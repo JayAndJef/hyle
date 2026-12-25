@@ -18,8 +18,8 @@
 //! started and after. Then the sequence goes on with one of these disks, so a mistake in the
 //! repair shows as well.
 //!
-//! `LOCOS_CUTS=5000 cargo test -p files --release --test on_disk cuts` runs so many sequences of
-//! each kind.
+//! `LOCOS_CUTS=100 cargo test -p files --release --test on_disk cuts` runs so many sequences of
+//! each kind. The stand-ins never give memory back, so 100 need about 3 GB of RAM.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::collections::BTreeMap;

@@ -82,6 +82,9 @@ The server also does this at its start. If it has crashed before, what it reads 
 | `disk` has ended | Each request fails with `DiskFailed` until it is back. If something was written before the end and not flushed, the next request fails too, and the change is repaired as above |
 | Another disk is there afterwards | If its size differs, everything fails until the server starts again. The server does not notice another disk of the same size |
 | The file system is damaged | A wrong checksum gives `DiskFailed`. At the start, the server also checks all headers and the list of free blocks. If something is wrong, it does not use the disk and changes nothing on it |
+| More names with the same checksum than a block can hold | The library would lose one of them, new or old. The server counts the names when a block of a folder is split, and refuses the new one with `Full` |
+| There is too little memory to free a removed file | It is freed later, also if the server has started again meanwhile |
+| A new compiler lays out a struct of the library in another way | Old disks could not be read. A test compares the layout with the one of today |
 | Somebody has damaged the disk on purpose, with right checksums | The library can panic. The server ends, and the files stay as they are |
 
 The reference of the module `redox` lists each mistake of the library with the function that works around it.
@@ -99,6 +102,19 @@ These times come from a laptop, with an imitation of a disk that answers at once
 | Making a file with 100 bytes | 0.2 ms | 2.2 ms, at most 59 ms |
 
 It gets slower because the library copies its list of free blocks for each request, and writes it afresh from time to time. The more rows of free blocks there are, the longer that takes.
+
+**A disk with very many gaps can stop everything for seconds.** The library goes through all rows for each block that it frees, so the time grows with the square of their number. Two programs that write large files in turns, and then remove one, make many rows:
+
+| What | 19,015 rows | 95,272 rows |
+|---|---|---|
+| Removing that file | 0.27 s | 7.8 s |
+| The slowest change after that | 0.09 s | 2.1 s |
+| Opening the file system | 0.33 s | 9.6 s |
+| The same in a debug build | | 208 s |
+
+Terminals and shells wait meanwhile, because `files` has a higher priority. The library itself would have to change to avoid that.
+
+**Memory:** to list a folder, the server needs 177 KB for each block of 4 KiB with names, because the library returns all names at once. For 5,000 names of 35 bytes, that is 12 MB. If there is less, `list` fails with `Full`. The same goes for a new name when a block of the folder is split.
 
 ## How it is tested
 

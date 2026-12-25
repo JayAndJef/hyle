@@ -4,7 +4,7 @@
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again.
 
-**Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
+**Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. Each worktree of git has a disk of its own, and `git worktree remove` deletes it without a question. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
 
 A second image boots the kernel with a program that tests the kernel alone.
 
@@ -45,6 +45,8 @@ A second image boots the kernel with a program that tests the kernel alone.
 - The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
+- [A disk with very many gaps](design/disk-files.md#what-it-costs) stops all programs below `files` for seconds at a time.
+- If the file server has only a few MiB of RAM left, it can refuse to read or remove files on a disk with many gaps.
 - One program can use up all of the room for files, and all pipes. The file server also never gives back the memory for names and admissions, so it can serve fewer programs after somebody has used much of it.
 - `sleep` begins again if the clock server crashes meanwhile.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
