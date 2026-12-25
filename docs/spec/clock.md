@@ -1,6 +1,6 @@
 # The clock
 
-The clock server knows the date and the time, and wakes programs after a while. It is an ordinary program, offers the service `clock`, and speaks protocol 10, version 1.
+The clock server knows the date and the time, and wakes programs after a while. It is an ordinary program, offers the service `clock`, and speaks protocol 10, version 2.
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 

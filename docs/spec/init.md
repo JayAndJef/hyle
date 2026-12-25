@@ -24,21 +24,23 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`terminal`](terminal.md), four times | 50 | `log`, `screen` | |
 | [`shell`](shell.md), four times | 40 | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
 
-- **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone).
+- **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
-- `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one.
+- `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
 - **Without a screen,** `init` writes that to the log. It then starts neither `keyboard` nor `screen`, terminals or shells.
 
 ### The disk
 
-`init` asks [`pci`](pci.md#next_device) for all devices, and takes the first one with the maker `0x1af4` and the model `0x1042` or `0x1001`. The rest is as in [the example there](pci.md#example).
+`init` asks [`pci`](pci.md#next_device) for all devices, and takes the first one with the maker `0x1af4` and the model `0x1042` or `0x1001`. It then permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example).
 
 | What is missing | What `init` does |
 |---|---|
 | The area with the settings, or a virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
 | An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM |
+
+**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
 ## When a program ends
 
@@ -58,11 +60,18 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 `init` writes to the log what has ended and why.
 
-**After the end of `disk`,** `init` calls [`take_back`](pci.md#take_back) at `pci`, and only then [`device_is_off`](process-server.md#device_is_off) at the root program. If `take_back` fails, it does not call the second one, and the RAM of the driver stays unused until the computer restarts. If `pci` has ended too, this happens as soon as the new one runs.
+**After the end of `disk`,** its RAM can be used again only when the device is certain to write no more:
+
+1. `init` calls [`take_back`](pci.md#take_back) at `pci`. If `pci` has ended too, it does so as soon as the new one runs.
+2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end.
+3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for the old driver and for this one. Otherwise it does not, and their RAM stays unused until the computer restarts.
+4. In both cases, it calls `take_back` again and starts the real `disk`.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.
 
 **If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. If `disk` is left stopped, `files` goes on with `/bin` alone.
+
+**A damaged file system can make `files` crash.** If it crashes twice before it has answered its first request, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is always a shell. It does the same if `files` must be started again while `disk` is left stopped.
 
 ## Example
 

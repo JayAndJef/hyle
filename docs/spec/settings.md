@@ -22,7 +22,8 @@ prompt = "> "
 - A name has 1 to 48 characters: small letters, digits, `-`, `.` and `/`.
 - A value goes to the end of its line. If it starts and ends with `"`, these two are removed and everything between them counts, also spaces.
 - The text is UTF-8, a line has at most 1,024 bytes and the file at most 65,536. A 13 before the end of a line is ignored.
-- If a name comes twice, the last one counts.
+- If a name comes twice, the last one with a right value counts.
+- A value that is a single `"` is this character.
 
 **A mistake never keeps locOS from starting.** For a line that is no setting, a name that nobody knows, or a value that makes no sense, `init` writes the file, the number of the line and the reason to the log. The value that is built in counts then. If the file is too long or not UTF-8, all of it is ignored.
 

@@ -1,6 +1,6 @@
 # The memory server
 
-The memory server gives programs memory at the addresses they ask for, and lets them share it. It is a part of the root program and speaks protocol 1, version 2.
+The memory server gives programs memory at the addresses they ask for, and lets them share it. It is a part of the root program and speaks protocol 1, version 3.
 
 What holds for all servers is in [The protocol for servers](protocol.md). How a program is started and ended is in [The process server](process-server.md).
 
@@ -179,7 +179,7 @@ If it fails, nothing has changed.
 | Request | How many Pages, 1 to 4 | The address, or 0 for any | 0 | 0 |
 | Answer | The address | The address for the device | 0 | 0 |
 
-Makes a range of RAM that the program can read and write, and that lies in one piece for the device too. A device needs addresses of its own kind: it knows nothing about AddressSpaces. The second address is meant for the device alone. For now it is the physical one, but a driver should not count on that. Only programs with [the permission](process-server.md#allow_device_pages) can use this.
+Makes a range of RAM that the program can read and write, and that lies in one piece for the device too. A device needs addresses of its own kind: it knows nothing about AddressSpaces. The second address is meant for the device alone, and is a multiple of 4,096 below 2^47. For now it is the physical one, but a driver should not count on that. Only programs with [the permission](process-server.md#allow_device_pages) can use this.
 
 The Pages are there at once, are full of zeros, and count towards the limit like others. They cannot be shared, or copied with `fill`.
 

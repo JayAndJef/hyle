@@ -14,11 +14,13 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 **A device that is switched on can write to all RAM.** Nothing stops it yet, so its driver must be trusted like the kernel. When a driver ends, the server switches its device off.
 
+**Switched off** means that the device may begin nothing new: it may not use RAM, and sends no interrupts. Its registers still answer. What it had begun before can still arrive in RAM afterwards, and only [a reset](disk.md#after-a-crash) by its own driver ends that for certain.
+
 ## Places
 
 Every device has a **place**, a number from 0 to 65,535: bus × 256 + device × 8 + function. In lists it is written as `03:00.0`, which is bus 3, device 0, function 0.
 
-The server looks for devices once, at its start. It begins at the first bus, and follows every bridge to the buses behind it. Bridges are devices themselves and appear in the list.
+The server looks for devices once, at its start. It begins at the first bus, and follows every bridge to the buses behind it. Each bus is searched only once, and only if its number is above that of the bus of its bridge and within [the area](abi.md#the-settings-of-pci-devices). So a wrong number in a bridge cannot make the search endless. Bridges are devices themselves and appear in the list.
 
 ## Operations
 
@@ -32,7 +34,7 @@ The server looks for devices once, at its start. It begins at the first bus, and
 | 20 | `0xc_0014` | [`read_setting`](#read_setting) | The driver | Reads the settings of its device |
 | 21 | `0xc_0015` | [`switch_on`](#switch_on) | The driver | Lets its device work |
 
-There is no `buffer`, and no operation waits. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. After that, `NotAllowed` for the wrong caller counts first. The sections below list the other errors, in order. The protocol has one error of its own:
+There is no `buffer`, and no operation waits. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors, in order. `NotAllowed` for the wrong caller comes after those of wrong arguments, and before all others. The protocol has one error of its own:
 
 | Number | Name | Means |
 |---|---|---|
@@ -58,7 +60,9 @@ Error: the place is above 65,535: `InvalidArgument` with 1.
 
 A device can have up to six areas with registers. The size is 0 if there is no area with this number, if it consists of ports instead of memory, or if it is the second half of the one before. The address is that from the settings, and the server does not check it.
 
-**To find the size, the server must switch the device off for a moment.** So `init` asks only for a device that nobody uses.
+**To find the size, the server must stop the registers of the device for a moment.** So `init` asks only for a device that nobody uses.
+
+The registers of one device can lie in several areas. A virtio disk in QEMU has the table for its messages in area 1, and the others in area 4. So `init` asks for all six, and permits the driver to use each one whose size is not 0, rounded up to whole Pages.
 
 Errors, in order: the place is above 65,535: `InvalidArgument` with 1. The number is above 5: 2. There is no device: `NotFound`. It is handed over: `AlreadyExists`. It is a bridge: `NotAllowed`.
 
@@ -69,7 +73,7 @@ Errors, in order: the place is above 65,535: `InvalidArgument` with 1. The numbe
 | Request | The place | The program | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The program can be new and need not have connected yet.
+The program can be new and need not have connected yet. The server switches the device off first, in case the firmware has left it on, and lets its registers answer.
 
 Errors, in order: the place is above 65,535: `InvalidArgument` with 1. The program is 0, 1 or above 2^48 − 1: 2. There is no device: `NotFound`. It is a bridge: `NotAllowed`. The device is handed over already, or the program has another one: `AlreadyExists`. 32 devices are handed over: `LimitReached`.
 
@@ -80,9 +84,11 @@ Errors, in order: the place is above 65,535: `InvalidArgument` with 1. The progr
 | Request | The place | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The server forbids the device to use memory and to send messages, and waits until it has finished what it had begun, for 100 ms at most. **After the answer, the device writes to no RAM any more,** and the driver has lost it. Then `init` can tell [the root program](process-server.md#device_is_off) that the RAM of the driver is free. If nobody has the device, it is switched off all the same.
+The server switches the device off, and the driver has lost it. If the device says that something is still on its way, the server waits for that, for 100 ms at most. If nobody has the device, it is switched off all the same.
 
-Errors, in order: the place is above 65,535: `InvalidArgument` with 1. There is no device: `NotFound`. It is a bridge: `NotAllowed`. The device has not finished after 100 ms: `Gone`. Then its RAM must never be used again.
+**This alone does not make the RAM of the driver free,** because not every device says what is on its way. [`init`](init.md#when-a-program-ends) also has the device reset.
+
+Errors, in order: the place is above 65,535: `InvalidArgument` with 1. There is no device: `NotFound`. It is a bridge: `NotAllowed`.
 
 ## read_setting
 
@@ -93,7 +99,7 @@ Errors, in order: the place is above 65,535: `InvalidArgument` with 1. There is 
 
 The caller's own device is meant. Settings that do not exist read as 0 or as all ones, depending on the device.
 
-Errors, in order: the number of bytes is not 1, 2 or 4: `InvalidArgument` with 2. The first byte is no multiple of it, or is 4,096 or more: 1.
+Errors, in order: the first byte is 4,096 or more: `InvalidArgument` with 1. The number of bytes is not 1, 2 or 4: 2. The first byte is no multiple of it: 1.
 
 ## switch_on
 
@@ -102,7 +108,7 @@ Errors, in order: the number of bytes is not 1, 2 or 4: `InvalidArgument` with 2
 | Request | 0 | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The caller's own device may read and write memory from now on, answers at its registers, and sends its interrupts as messages. The old line for interrupts is switched off. The driver chooses the messages itself, in a table among the registers of its device. Doing it twice changes nothing.
+The caller's own device may read and write RAM from now on, and sends its interrupts as messages. The old line for interrupts is switched off. The driver chooses the messages itself, in a table among the registers of its device. Doing it twice changes nothing.
 
 Error: the device has no table for messages: `NoMessages`. Then it stays switched off.
 
@@ -114,11 +120,12 @@ Error: the device has no table for messages: `NoMessages`. Then it stays switche
 |---|---|---|---|---|
 | 1 | 1 | `pci` | `next_device(0)` | 1, `00:00.0`, a bridge to the processor |
 | 2 | 1 | `pci` | `next_device(1)` | 1, `00:03.0`, `0x1042_1af4`, `0x01_0000`: a virtio disk |
-| 3 | 1 | `pci` | `area(00:03.0, 4)` | `0xc000_0000`, 16,384 |
-| 4 | 1 | Root program | `create(…)`, `give_memory(7, 0xc000_0000, 4)`, `allow_device_pages(7)` | Program 7 |
+| 3 | 1 | `pci` | `area(00:03.0, 0)` to `area(00:03.0, 5)` | Area 1: `0xfebd_1000`, 4,096. Area 4: `0xc000_0000`, 16,384. All others have the size 0 |
+| 4 | 1 | Root program | `create(…)`, `give_memory(7, 0xfebd_1000, 1)`, `give_memory(7, 0xc000_0000, 4)`, `allow_device_pages(7)` | Program 7 |
 | 5 | 1 | `pci` | `hand_over(00:03.0, 7)` | Success |
 | 6 | 7 | `pci` | `read_setting(0, 2)` | `0x1af4` |
 | 7 | 7 | `pci` | `switch_on()` | Success |
 | 8 | 7 | | Crashes | `pci` hears of it, and switches the device off |
 | 9 | 1 | `pci` | `take_back(00:03.0)` | Success |
-| 10 | 1 | Root program | `device_is_off(7)` | 17: so many Pages are free again |
+| 10 | 1 | | Starts `disk` as program 8, [only to reset the device](disk.md#after-a-crash), and hands it over | Program 8 ends with the code 0 |
+| 11 | 1 | Root program | `device_is_off(7)`, `device_is_off(8)` | 17 and 0: so many Pages are free again |

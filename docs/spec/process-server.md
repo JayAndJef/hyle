@@ -1,6 +1,6 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 2.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 3.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
@@ -509,7 +509,7 @@ The new program can use [`device_pages`](memory-server.md#device_pages) from now
 
 **Only `init` can do this,** and it cannot pass on this permission. Whoever knows the physical address of a Page and controls a device can make that device write to any RAM.
 
-Errors, in order: the program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`. The caller is not `init`: `NotAllowed`. 16 other programs have the permission, or have left Pages for which nobody has called `device_is_off`: `LimitReached`.
+Errors, in order: the program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`. The caller is not `init`: `NotAllowed`. 16 other programs have or had the permission, and nobody has called `device_is_off` for them: `LimitReached`.
 
 ## device_is_off
 

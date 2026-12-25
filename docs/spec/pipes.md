@@ -20,7 +20,11 @@ A pipe has two [streams](streams.md#numbers-and-users): one for writing and one 
 
 An admission counts as a user until it is used or taken back. So a pipe does not end before the program that was admitted has begun. **Whoever makes a pipe should close its own ends,** or a reader waits for bytes that can only come from itself.
 
-If several programs read, each byte goes to one of them. Whoever has waited longest gets its answer first. `read` and `write` can wait for 128 programs together, which is as many as the server serves.
+A program that never uses its stream keeps its admission, also after its end. So whoever has admitted it calls [`take_back`](streams.md#take_back) as soon as it has ended, while the others still run. In `sleep 1 | cat`, `cat` would wait for ever otherwise, because `sleep` never writes.
+
+If several programs read, each byte goes to one of them. Whoever has waited longest gets its answer first.
+
+**`read` and `write` can wait for 30 programs together,** as many as [`sleep`](clock.md#sleep) can, because a server can keep only so many requests. The next one gets `LimitReached`. So the shell has at most 7 commands in a pipeline, which is 28 for all four shells.
 
 ## Operations
 
@@ -65,5 +69,6 @@ The shell, program 20, runs `ls | cat`.
 | 5 | 31 | `write(2, 6)`, `a.txt` and 10 | 6. Program 32 gets the 6 bytes |
 | 6 | 32 | `read(1, 65536)` | Waits |
 | 7 | 31 | Ends | Program 32 gets 0, the end |
-| 8 | 32 | Ends | Nobody uses the pipe, so it is gone |
-| 9 | 20 | `take_back(31)`, `take_back(32)` | Success, with nothing to end |
+| 8 | 20 | `take_back(31)` | Success, with nothing to end |
+| 9 | 32 | Ends | Nobody uses the pipe, so it is gone |
+| 10 | 20 | `take_back(32)` | Success, with nothing to end |

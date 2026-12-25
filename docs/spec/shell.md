@@ -10,7 +10,9 @@ The shell reads commands from a [terminal](terminal.md) and starts programs. loc
 
 A line is a list of pipelines with `;`, `&&` or `||` between them, and is carried out from left to right. `a; b` runs both. `a && b` runs `b` only if the last result is 0, and `a || b` only if it is not. If one is left out, the result stays, so in `a && b || c`, `c` runs if `a` or `b` has failed. A `;` at the end is allowed. An empty line does nothing.
 
-**A pipeline** is a row of up to 16 commands with `|` between them. Each one reads what the one before it prints. All of them run at the same time. The shell goes on when all have ended, and the result is that of the last one.
+**A pipeline** is a row of up to 7 commands with `|` between them. Each one reads what the one before it prints. All of them run at the same time. The shell goes on when all have ended, and the result is that of the last one.
+
+If one of them cannot be started, the others run all the same: `nosuch | wc -l` prints 0, and its result is 0. As soon as one has ended, or could not be started, the shell calls [`take_back`](streams.md#take_back) for it at `pipes`, while the others still run. So `sleep 1 | cat` ends after a second.
 
 A command is a row of words, with redirections anywhere between them. The first word names the command, and the others are its arguments.
 
@@ -38,7 +40,9 @@ A command is a row of words, with redirections anywhere between them. The first 
 | `< file` | `stdin` comes from the file |
 | `2> file`, `2>> file` | The same as `>` and `>>`, for `stderr` |
 
-The `2` must stand directly before the `>`, and be a word of its own: `echo 2> a` empties `a`, and `echo x2> a` prints `x2` into it. In a pipeline, a redirection counts more than the pipe.
+The `2` must stand directly before the `>`, and be a word of its own without quotes: `echo 2> a` empties `a`. `echo x2> a`, `echo "2"> a` and `echo \2> a` print into it. Every other word that has only digits is refused there, also `02`, because it is the number of a stream in bash. In a pipeline, a redirection counts more than the pipe.
+
+**What the shell itself says about a command goes to the `stderr` of this command,** as far as its redirections have been carried out: `nosuch 2> e`, `cd none 2> e` and `cat 2> e < none` all put the message into `e`.
 
 They are carried out from left to right before the command runs, so with `> a > b`, both files are emptied and only `b` gets the text. If one fails, the command does not run and its result is 1. **This is where the shell differs from bash:** `< folder` fails here, while bash opens the folder and leaves the error to the command.
 
@@ -52,7 +56,8 @@ A line with any of these is refused as a whole, unless the character is in quote
 | Everything with `$` other than `$?` and `` ` ``, also within `"` | `$NAME`, `$(ls)` |
 | `!`, also within `"` | `!!` |
 | `?`, `[` and `]` | `a?` |
-| Other redirections | `1>`, `3>`, `0<`, `2>&1`, `>&`, `&>`, `<<`, `<>`, `>\|` |
+| Other redirections | `1>`, `3>`, `12>`, `02>`, `0<`, `2<`, `2>&1`, `>&`, `&>`, `<<`, `<>`, `>\|` |
+| More than 7 commands in a pipeline | |
 | A built-in command in a pipeline, apart from `echo` | `cd a \| cat`. In bash, it would run in a copy of the shell and change nothing here |
 | `*` in the name of a redirection | `> a*` |
 | A redirection without a command | `> a` |
@@ -74,7 +79,7 @@ As the first word of a command and without quotes, these are refused:
 - **Of its language:** `if then else elif fi case esac for select while until do done in function time { } ! [[ ]] coproc`
 - **Built in:** `. : [ alias bg bind break builtin caller command compgen complete compopt continue declare dirs disown enable eval exec export false fc fg getopts hash history jobs kill let local logout mapfile popd printf pushd read readarray readonly return set shift shopt source suspend test times trap true type typeset ulimit umask unalias unset wait`
 
-Those that are built in are refused with quotes too. If `*` puts one of them, or a name with `%` at its start, in the first place, that shows only when the command runs. Then its result is 2, and the rest of the line does not run.
+Those that are built in are refused with quotes too. If `*` puts one of them, or a name with `%` at its start, in the first place, that shows only when the command runs. Then its result is 2, and the rest of the line does not run. In a pipeline, none of its commands runs then.
 
 ## Commands
 
@@ -104,7 +109,7 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | `inspect` | Only `/bin/ps` and `/bin/free` |
 | The service `power` | Only `/bin/reboot` |
 | Priority | 20 |
-| Memory | 16,384 Pages, or half of what the shell has left if that is less |
+| Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
 The last two permissions depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name.
@@ -148,6 +153,14 @@ The shell reads by [keys](terminal.md#two-ways-of-reading) while it waits for a 
 
 The prompt is the current folder, followed by `$` and a space, unless [the settings](settings.md) say something else. It always begins at the start of a row, also if a program has not ended its last line.
 
+## Settings
+
+The shell gets a [start page](start-page.md#settings-for-servers) with this setting:
+
+| Name | Means | Built in |
+|---|---|---|
+| `prompt` | What it shows before each line, as [the settings of the user](settings.md#settings-of-the-user) describe | `{folder}$ ` |
+
 ## Example
 
 The folder `/home` has the files `a.txt` with `one`, and `b c.txt` with `two`.
@@ -158,5 +171,6 @@ The folder `/home` has the files `a.txt` with `one`, and `b c.txt` with `two`.
 | `echo "$?" '$?'` | `0 $?` | 0 |
 | `cat none && echo yes` | `cat: none: not found`, on `stderr` | 1 |
 | `echo hi > new; cat < new` | `hi` | 0 |
-| `echo hi \| cat` | A message that pipes are not supported | 2 |
+| `echo hi \| cat` | `hi` | 0 |
+| `cat none \| wc -l` | `0`, and on `stderr` the message of `cat` | 0 |
 | `crash` | The reason and two addresses | 139 |

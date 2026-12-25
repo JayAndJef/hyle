@@ -1,6 +1,6 @@
 # Streams
 
-A stream is a row of bytes that a program reads or writes in pieces: the text that somebody types, the contents of a file, or what a program prints. This page specifies the requests for that, protocol 5, version 1.
+A stream is a row of bytes that a program reads or writes in pieces: the text that somebody types, the contents of a file, or what a program prints. This page specifies the requests for that, protocol 5, version 2.
 
 There is no server only for streams. [The file server](files.md), [the terminals](terminal.md) and [the pipes](pipes.md) each speak this protocol, next to one of their own. So a program that can print does not need to know whether its text goes to a screen or into a file.
 
