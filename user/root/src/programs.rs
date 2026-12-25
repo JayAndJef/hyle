@@ -487,6 +487,15 @@ impl<'a> Programs<'a> {
                 self.unwatch(caller, program);
                 Answer::Unwatch
             }
+            Request::GiveInterrupt { program, interrupt } => {
+                let place = self.table.new_child(caller, program)?;
+                if self.table.caller(caller)?.number != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                let index = self.table.caller_mut(place)?.add_interrupt(interrupt)?;
+                outside.machine.give_interrupt(place, index, interrupt);
+                Answer::GiveInterrupt
+            }
         };
         Ok(Some(answer.into()))
     }

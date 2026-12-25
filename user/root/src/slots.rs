@@ -75,8 +75,10 @@ pub enum Part {
 
 /// Where the objects of a place start in its kept table.
 const FIRST_OBJECT: u32 = 9;
-/// Where its connections start. The last one is in slot 72 of 127.
+/// Where its connections start.
 const FIRST_CONNECTION: u32 = FIRST_OBJECT + 32;
+/// Where the interrupts start that `init` has given to it. The last one is in slot 76 of 127.
+const FIRST_INTERRUPT: u32 = FIRST_CONNECTION + 32;
 
 /// Turns a small number into an index. A number that is too large leads to a slot that does
 /// not exist, which the kernel refuses.
@@ -127,6 +129,12 @@ pub fn object(place: Place, number: usize) -> SlotName {
 pub fn connection(connection: Connection) -> SlotName {
     let slot = FIRST_CONNECTION.saturating_add(index(connection.index));
     of_place(connection.client, slot)
+}
+
+/// Returns the slot with one of the interrupts from `give_interrupt`.
+#[must_use]
+pub fn interrupt(place: Place, number: usize) -> SlotName {
+    of_place(place, FIRST_INTERRUPT.saturating_add(index(number)))
 }
 
 /// How many chunks can be used, if there are so many places and the own CapTable has this
@@ -248,6 +256,7 @@ mod tests {
             all.extend((0..32).map(|number| object(client, number)));
             let to = |index| Connection { client, index };
             all.extend((0..32).map(|index| connection(to(index))));
+            all.extend((0..4).map(|number| interrupt(client, number)));
         }
         for number in 0..BLOCKS {
             all.push(rooms.slot(Frame(number * 2)));
@@ -270,8 +279,8 @@ mod tests {
     #[test]
     fn everything_of_a_place_fits_into_its_kept_table() {
         let client = place(4095);
-        let last = connection(Connection { client, index: 31 });
-        assert_eq!(last.index(), 72);
+        let last = interrupt(client, 3);
+        assert_eq!(last.index(), 76);
         assert!(last.index() <= u64::from(LAST));
         assert_eq!(last.table(), kept_table(client).index());
     }

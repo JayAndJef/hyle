@@ -8,6 +8,8 @@
 //! | 18 | `news` | | Word 1: how many programs wait. Word 2: how many clients have ended. Word 3: the last of them, or 0 |
 //! | 19 | `lend` | With a capability for the root program | None, because the server ends the program with it |
 //! | 20 | `lent` | | Word 1: the limit of the program that has lent its capability. Word 2: 1 if everything else was right |
+//! | 21 | `lend_timer` | With a capability for the interrupt of the timer | |
+//! | 22 | `has_timer` | | Word 1: 1 if the server still has that capability, otherwise 0 |
 
 use core::num::NonZeroU16;
 
@@ -39,6 +41,10 @@ pub enum Request {
     Lend(SlotName),
     /// Asks what the server has done with it.
     Lent,
+    /// Lends this capability for the interrupt of the timer to the server.
+    LendTimer(SlotName),
+    /// Asks whether the server still has it.
+    HasTimer,
 }
 
 /// What the server answers on success.
@@ -64,6 +70,10 @@ pub enum Answer {
         /// Whether `exit` was answered with `Gone`, and the capability is gone too.
         is_gone: bool,
     },
+    /// The server has the capability for the timer.
+    LendTimer,
+    /// Whether it still has it.
+    HasTimer(bool),
 }
 
 impl TypedRequest for Request {
@@ -80,6 +90,8 @@ impl TypedRequest for Request {
             Self::News => message(2, [0; 4]),
             Self::Lend(slot) => message(3, [0; 4]).with_capability(slot),
             Self::Lent => message(4, [0; 4]),
+            Self::LendTimer(slot) => message(5, [0; 4]).with_capability(slot),
+            Self::HasTimer => message(6, [0; 4]),
         }
     }
 
@@ -98,6 +110,12 @@ impl TypedRequest for Request {
                 capability.map(Self::Lend).ok_or(missing)
             }
             Some(4) => message.arguments().map(|[]| Self::Lent),
+            Some(5) => {
+                let [] = message.arguments()?;
+                let missing = Error::InvalidArgument(Argument::Capability);
+                message.capability.map(Self::LendTimer).ok_or(missing)
+            }
+            Some(6) => message.arguments().map(|[]| Self::HasTimer),
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -116,6 +134,8 @@ impl TypedAnswer for Answer {
                 last,
             } => [waiting, ended, last, 0],
             Self::Lent { limit, is_gone } => [limit, u64::from(is_gone), 0, 0],
+            Self::LendTimer => [0; 4],
+            Self::HasTimer(has_it) => [u64::from(has_it), 0, 0, 0],
         })
     }
 
@@ -143,6 +163,10 @@ impl TypedAnswer for Answer {
                     is_gone: is_gone == 1,
                 })
             }
+            Request::LendTimer(_) => message.results().map(|[]| Self::LendTimer),
+            Request::HasTimer => message
+                .results()
+                .map(|[has_it]| Self::HasTimer(has_it == 1)),
         }
     }
 }

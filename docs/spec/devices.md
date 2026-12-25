@@ -50,7 +50,7 @@ What comes between the signal and `acknowledge` is not lost: if the device needs
 - `bind` puts a copy of the capability for the Notification into a table of the kernel. The copy is a child of the one given, so *revoking* that one ends the connection. *Deleting* it does not, because the copy keeps the Notification alive.
 - `bind` with 0 instead of a Notification ends the connection.
 - Without a connection, nobody hears an interrupt. `bind` with 0 switches the line off at once. If the capability was revoked, the kernel does it when the next interrupt comes. Messages are ignored. `acknowledge` then does nothing.
-- The connection stays if the capability for the Interrupts is deleted. A driver that has lost it can get one more signal, but cannot `acknowledge` it.
+- The connection stays if the capability for the Interrupts is deleted or revoked. A driver that has lost it can get one more signal from a line, because it cannot `acknowledge` it. Messages go on arriving until the connection ends.
 
 **Several devices can share a line.** Then a server must hold the connection, signal all their drivers, wait until each has served its device, and only then `acknowledge`. One driver that never answers silences the others.
 

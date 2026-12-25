@@ -44,7 +44,9 @@ use protocol::memory::{
     self, Access, Address, CHOICE_START, Limit, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range,
     SharedAccess,
 };
-use protocol::programs::{self, Ending, MAX_WATCHED, ObjectKind, Permission, PortRange};
+use protocol::programs::{
+    self, Ending, INTERRUPT_SLOTS, Interrupt, MAX_WATCHED, ObjectKind, Permission, PortRange,
+};
 use protocol::{Argument, Error, Name, ProgramNumber};
 
 use super::{Client, StandIn};
@@ -114,6 +116,8 @@ struct Program {
     names: Vec<(Name, Permission)>,
     /// Its I/O ports.
     ports: Option<PortRange>,
+    /// Its interrupts, in the order of their slots.
+    interrupts: Vec<Interrupt>,
     /// The programs of which it wants to hear.
     watched: BTreeSet<ProgramNumber>,
     /// Those that have ended and that it has not asked for.
@@ -135,6 +139,7 @@ impl Program {
             contents: BTreeMap::new(),
             names: Vec::new(),
             ports: None,
+            interrupts: Vec::new(),
             watched: BTreeSet::new(),
             gone: VecDeque::new(),
             listens: false,
@@ -287,6 +292,14 @@ impl RootStandIn {
     #[must_use]
     pub fn ports(&self, program: ProgramNumber) -> Option<PortRange> {
         self.programs.get(&program)?.ports
+    }
+
+    /// Returns the interrupts that a program has been given. The first one is in the first of
+    /// [`INTERRUPT_SLOTS`], and so on.
+    #[must_use]
+    pub fn interrupts(&self, program: ProgramNumber) -> &[Interrupt] {
+        let program = self.programs.get(&program);
+        program.map_or(&[], |program| &program.interrupts)
     }
 
     /// Returns the programs that this one watches, also those that have ended and that it has
@@ -674,6 +687,20 @@ impl RootStandIn {
                 client.watched.retain(|watched| watched.get() != program);
                 client.gone.retain(|gone| gone.get() != program);
                 programs::Answer::Unwatch
+            }
+            programs::Request::GiveInterrupt { program, interrupt } => {
+                let program = self.new_one(client, program)?;
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                if program.interrupts.contains(&interrupt) {
+                    return Err(Error::AlreadyExists);
+                }
+                if program.interrupts.len() == INTERRUPT_SLOTS.len() {
+                    return Err(Error::LimitReached);
+                }
+                program.interrupts.push(interrupt);
+                programs::Answer::GiveInterrupt
             }
         }))
     }

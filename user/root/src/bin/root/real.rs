@@ -5,7 +5,9 @@
 
 use abi::{BootInfo, SlotName, object, rights};
 use protocol::memory::Access;
-use protocol::programs::{ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, StartAddress};
+use protocol::programs::{
+    INTERRUPT_SLOTS, Interrupt, ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, StartAddress,
+};
 use protocol::{Badge, ProgramNumber, ThreadNumber};
 use root::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
 use root::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
@@ -237,6 +239,20 @@ impl ProgramMachine for Real {
 
     fn take_ports(&mut self, place: Place) {
         take_back(slots::part(place, Part::Ports));
+    }
+
+    fn give_interrupt(&mut self, place: Place, index: usize, interrupt: Interrupt) {
+        let kept = slots::interrupt(place, index);
+        let all = SlotName::own(BootInfo::INTERRUPTS);
+        must(kernel::narrow(all, kept, interrupt.get(), 1));
+        // The library never gives more than there are slots. The kernel would refuse this one.
+        let nowhere = SlotName::own(u32::MAX);
+        let slot = INTERRUPT_SLOTS.get(index).copied().unwrap_or(nowhere);
+        give(kept, place, slot);
+    }
+
+    fn take_interrupt(&mut self, place: Place, index: usize) {
+        take_back(slots::interrupt(place, index));
     }
 
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64) {

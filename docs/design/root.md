@@ -28,7 +28,7 @@ The library has no `unsafe` and makes no system call. It decides, and `Machine` 
 There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-server.md#the-life-of-a-program). So their number is known only at the start.
 
 - **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.6 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.1 KiB, and the loop the rest.
-- **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, objects and connections. These are 72 of its 127 slots. The own table of the root program needs one slot for each place.
+- **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, interrupts, objects and connections. These are 76 of its 127 slots. The own table of the root program needs one slot for each place.
 - **Rooms for borrowed Pages** are CapTables of 8 KiB with 127 places. Each needs a slot in the own table, which follows from the number of its block. The table from the kernel has [one slot for each Page of RAM](#slots), rounded down to a power of two, so there is room for one for every 2 Pages. If there are too few slots, the root program leaves some of the RAM unused.
 - **No request looks at everything known about all programs.** The numbers of all programs lie in one short list, which can be searched. The services lie in a list that is sorted by their names, and so do the programs that wait for one. Whoever has created, watched or connected to a program is found through links between the programs, and not by looking at all of them.
 
@@ -205,12 +205,12 @@ Five halves fill two and a half chunks. So a program needs 84 Pages of free RAM 
 
 The Endpoint is made with the program, also if it never offers a service. So `offer` cannot fail for lack of an object, and always gives out the same one.
 
-**Capabilities for the program.** The root program keeps a copy of everything that it gives away: its own Endpoint with the program's number, and one for each connection. What the program gets is a copy of this copy. `revoke` on the kept one therefore takes back what the program has, and all that it has lent to others.
+**Capabilities for the program.** The root program keeps a copy of everything that it gives away: its own Endpoint with the program's number, and one for each connection. The ports and interrupts from `init` are kept too: `narrow` makes each of them from the capability for all, which the kernel has given to the root program. What the program gets is a copy of what is kept. `revoke` on the kept one therefore takes back what the program has, and all that it has lent to others.
 
 **Ending it.** The first part happens at once, or when its creator ends. Each of the others is one step, or several if it says so:
 
 1. `revoke` the frame of the Thread, and answer the kept request with `Gone`. From here on, the program does nothing. Then its own programs end in the same way, and their results are forgotten.
-2. `revoke` the kept Endpoint of the root program, the kept ports, and all connections of the program. Delete its kept Notification.
+2. `revoke` the kept Endpoint of the root program, the kept ports and interrupts, and all connections of the program. Delete its kept Notification.
 3. `revoke` the frame with its Endpoint and objects. Waiting clients get `Gone`. Its services are gone.
 4. Forget the connections of its clients, 64 in each step.
 5. End its shares and those it has borrowed, and free all other blocks, 256 Pages in each step.
@@ -220,13 +220,14 @@ If `init` ends, `is_over` is true at once, and `init_ending` says what the root 
 
 ## What `programs` knows
 
-One list has an entry of 4,152 bytes for each place, and never grows.
+One list has an entry of 4,216 bytes for each place, and never grows.
 
 | For each program | What follows from it |
 |---|---|
 | Its creator, its own programs, and their results in the order in which they ended | `wait` takes the first result |
 | Up to 16 names, with whether it may connect and offer | `allow` works only before the program runs, so permissions never change afterwards |
 | Up to 4 services | They are also in the sorted list of all services |
+| Whether it has ports, and up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
 | Up to 32 places of servers | Each is linked with the other connections to the same server, so its clients are found too |
 | Up to 128 programs that it watches, or that have ended without its asking | An end moves an entry from one use to the other, so the sum never grows by itself. Each is linked with the others who watch the same program. `unwatch` frees either kind |
 | Whether it listens | If a signal fails, it does not any more |

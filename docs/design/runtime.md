@@ -13,7 +13,7 @@
 | `kernel` | Makes the system calls | In QEMU |
 | `client` | Sends a typed request, and returns a typed answer or a failure. Opens the buffer of a server | On the host and in QEMU |
 | `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
-| `slots` | Knows which of the slots 3 to 254 are empty | On the host |
+| `slots` | Knows which of the slots 7 to 254 are empty | On the host |
 | `log` | [Prints](#printing) through the log server | On the host |
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
@@ -141,11 +141,12 @@ The check is `kcore::elf`, which the kernel uses for the first program. So every
 
 ## Printing
 
-`println!` sends text to [the log server](../spec/log-server.md). It works anywhere in a program, also in the panic handler, so it cannot ask for a list of empty slots. Two slots therefore never come from `FreeSlots`:
+`println!` sends text to [the log server](../spec/log-server.md). It works anywhere in a program, also in the panic handler, so it cannot ask for a list of empty slots. The capability of the log server therefore has a slot that never comes from `FreeSlots`. The same holds for what `init` can give to a new program:
 
 | Slot | Kept for |
 |---|---|
-| 2 | [The ports](../spec/process-server.md#give_ports) that `init` can give to a new program |
+| 2 | [The ports](../spec/process-server.md#give_ports) |
+| 3 to 6 | [The interrupts](../spec/process-server.md#give_interrupt), in the order in which `init` has given them |
 | 255 | The capability of the log server |
 
 `Log` remembers nothing. It sends each piece of text with the capability in slot 255, and only if that fails with `Gone`, it connects and tries once more:
@@ -243,7 +244,7 @@ fn a_program_finds_its_number_again() {
 
 `user/example/tests/server.rs` has a complete example. `user/log/tests/server.rs` shows how to test a server that drives a device: the device is behind a trait.
 
-**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended and in which order, as the pages say. Whoever still waits when it is stopped gets `Gone`. But it knows no permissions apart from that of `init` to give ports, and counts no PageTables, services or connections. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
+**The stand-in for the root program is not the root program.** It gives out memory, shares it, takes limits out of those of the creator, and tells who has ended and in which order, as the pages say. Whoever still waits when it is stopped gets `Gone`. But it knows no permissions apart from that of `init` to give ports and interrupts, and counts no PageTables, services or connections. A program that nobody has created has a limit of 3,000 Pages. A family ends at once, and not in steps.
 
 **What it cannot show:** priorities, rights, messages that wait while the server works, and whether the system calls are right. `ktest` tests the last one with a real server.
 

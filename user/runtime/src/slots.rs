@@ -1,7 +1,7 @@
 //! Which slots of a program are empty.
 
 use abi::SlotName;
-use protocol::programs::PORTS_SLOT;
+use protocol::programs::INTERRUPT_SLOTS;
 
 use crate::calls::SlotCalls;
 use crate::log::LOG_SLOT;
@@ -9,8 +9,15 @@ use crate::log::LOG_SLOT;
 /// How many slots a program has, with slot 0, which nobody can use.
 const SLOTS: usize = 256;
 
-/// Hands out the empty slots of a program, from 3 to 254. Slot 1 is that of the root program,
-/// slot 2 is kept for [I/O ports](PORTS_SLOT), and slot 255 for [printing](LOG_SLOT).
+/// The last slot before those that a program can use as it likes.
+const LAST_KEPT: SlotName = {
+    let [.., last] = INTERRUPT_SLOTS;
+    last
+};
+
+/// Hands out the empty slots of a program, from 7 to 254. Slot 1 is that of the root program,
+/// slot 2 is kept for [I/O ports](protocol::programs::PORTS_SLOT), slots 3 to 6 for
+/// [interrupts](INTERRUPT_SLOTS), and slot 255 for [printing](LOG_SLOT).
 ///
 /// It only counts. If a program makes a second one, or uses slots without asking, two
 /// capabilities want the same slot, and the second one does not arrive. So make one when the
@@ -22,11 +29,11 @@ const SLOTS: usize = 256;
 /// use runtime::slots::FreeSlots;
 ///
 /// let mut slots = FreeSlots::new();
-/// assert_eq!(slots.take(), Some(SlotName::own(3)));
-/// assert_eq!(slots.take(), Some(SlotName::own(4)));
+/// assert_eq!(slots.take(), Some(SlotName::own(7)));
+/// assert_eq!(slots.take(), Some(SlotName::own(8)));
 ///
-/// slots.give_back(SlotName::own(3));
-/// assert_eq!(slots.take(), Some(SlotName::own(3)));
+/// slots.give_back(SlotName::own(7));
+/// assert_eq!(slots.take(), Some(SlotName::own(7)));
 /// ```
 #[derive(Debug)]
 pub struct FreeSlots {
@@ -39,8 +46,10 @@ impl FreeSlots {
     #[must_use]
     pub const fn new() -> Self {
         let mut free = [true; SLOTS];
-        let [none, root, ports, .., log] = &mut free;
+        let [none, root, ports, one, two, three, four, .., log] = &mut free;
         (*none, *root, *ports, *log) = (false, false, false, false);
+        // The slots for interrupts.
+        (*one, *two, *three, *four) = (false, false, false, false);
         Self { free }
     }
 
@@ -54,7 +63,7 @@ impl FreeSlots {
     /// Makes a slot free again. It must be empty, as after `move`, or after a request that
     /// has failed. Slots that never belong to the empty ones are ignored.
     pub fn give_back(&mut self, slot: SlotName) {
-        if PORTS_SLOT.raw() < slot.raw()
+        if LAST_KEPT.raw() < slot.raw()
             && slot.raw() < LOG_SLOT.raw()
             && let Ok(index) = usize::try_from(slot.raw())
             && let Some(is_free) = self.free.get_mut(index)

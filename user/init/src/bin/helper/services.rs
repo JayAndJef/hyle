@@ -4,7 +4,7 @@ use alloc::format;
 
 use orders::{PRINT, PROGRAMS, failure, name, post};
 use protocol::memory::Limit;
-use protocol::programs::{Ending, Permission, PortRange, Priority};
+use protocol::programs::{Ending, Interrupt, Permission, PortRange, Priority};
 use protocol::{Error, ProgramNumber, log};
 use runtime::calls::{SlotCalls, SystemCalls};
 use runtime::log::Log;
@@ -100,6 +100,12 @@ impl Helper {
         let ports = PortRange::new(log::FIRST_PORT, log::PORT_COUNT).unwrap();
         assert_eq!(root.give_ports(child, ports), Err(not_allowed));
         assert_eq!(root.give_ports(ProgramNumber::INIT, ports), Err(not_found));
+        // The same holds for interrupts.
+        let keyboard = Interrupt::new(1).unwrap();
+        let given = root.give_interrupt(child, keyboard);
+        assert_eq!(given, Err(not_allowed));
+        let given = root.give_interrupt(ProgramNumber::INIT, keyboard);
+        assert_eq!(given, Err(not_found));
         root.stop(child).unwrap();
         assert_eq!(root.wait(child), Ok(Ending::Stopped));
     }

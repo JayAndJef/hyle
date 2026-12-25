@@ -9,8 +9,8 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 use protocol::memory::{Access, Address, Limit, Pages, Range};
 use protocol::programs::{
-    self, Answer, Crash, Ending, FillRange, ObjectKind, Permission, PortRange, Priority, Request,
-    SourceAddress, StartAddress, VERSION,
+    self, Answer, Crash, Ending, FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority,
+    Request, SourceAddress, StartAddress, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -31,8 +31,9 @@ const WATCH: u64 = 0x2_001c;
 const NEXT_GONE: u64 = 0x2_001d;
 const GIVE_PORTS: u64 = 0x2_001f;
 const UNWATCH: u64 = 0x2_0020;
+const GIVE_INTERRUPT: u64 = 0x2_0021;
 
-const LABELS: [u64; 17] = [
+const LABELS: [u64; 18] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -50,6 +51,7 @@ const LABELS: [u64; 17] = [
     NEXT_GONE,
     GIVE_PORTS,
     UNWATCH,
+    GIVE_INTERRUPT,
 ];
 
 /// The part that is free for `map`.
@@ -96,7 +98,7 @@ fn wrong(number: u64) -> Error {
 
 /// Values for a word: both sides of every limit, parts of names and text, and Pages
 /// together with access.
-const WORDS: [u64; 30] = [
+const WORDS: [u64; 32] = [
     0,
     1,
     2,
@@ -109,6 +111,9 @@ const WORDS: [u64; 30] = [
     80,
     START,
     0x2000_0000_0800,
+    // The last interrupt, and the one after it.
+    175,
+    176,
     // The last port, and the number of all ports.
     0xffff,
     0x1_0000,
@@ -167,6 +172,7 @@ fn expected_error(message: &Message) -> Option<Error> {
         DESCRIBE | LISTEN | NEXT_GONE => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS => 3,
+        GIVE_INTERRUPT => 2,
         FILL | ALLOW => 4,
         _ => return Some(Error::UnknownOperation),
     };
@@ -199,6 +205,7 @@ fn expected_error(message: &Message) -> Option<Error> {
             (2, second <= 0xffff),
             (3, third > 0 && third <= 0x1_0000 - second.min(0xffff)),
         ]),
+        GIVE_INTERRUPT => first_wrong(&[(2, second <= 175)]),
         _ => None,
     };
     argument.map(wrong)
@@ -317,6 +324,13 @@ fn give_ports(program: u64, first: u64, count: u64) -> Request {
     }
 }
 
+fn give_interrupt(program: u64, interrupt: u64) -> Request {
+    Request::GiveInterrupt {
+        program,
+        interrupt: Interrupt::new(interrupt).unwrap(),
+    }
+}
+
 /// Requests with their numbers, among them the smallest and the largest.
 fn requests() -> Vec<(Request, Message)> {
     let [first, second, third] = LONGEST;
@@ -425,6 +439,13 @@ fn requests() -> Vec<(Request, Message)> {
             UNWATCH,
             [u64::MAX, 0, 0, 0],
         ),
+        (give_interrupt(4, 12), GIVE_INTERRUPT, [4, 12, 0, 0]),
+        (give_interrupt(0, 0), GIVE_INTERRUPT, [0; 4]),
+        (
+            give_interrupt(u64::MAX, 175),
+            GIVE_INTERRUPT,
+            [u64::MAX, 175, 0, 0],
+        ),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -475,11 +496,15 @@ fn the_constants_are_those_of_the_page() {
         programs::NEXT_GONE,
         programs::GIVE_PORTS,
         programs::UNWATCH,
+        programs::GIVE_INTERRUPT,
     ];
     // There is no operation 30.
-    assert!(operations.into_iter().eq((16..=29).chain(31..=32)));
+    assert!(operations.into_iter().eq((16..=29).chain(31..=33)));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
+    let interrupts = programs::INTERRUPT_SLOTS.map(SlotName::raw);
+    assert_eq!(interrupts, [3, 4, 5, 6]);
+    assert_eq!((programs::MAX_INTERRUPTS, Interrupt::LAST), (4, 175));
     assert_eq!(programs::LAST_SLOT.raw(), 255);
     assert_eq!(programs::ROOT_PRIORITY, 63);
     assert_eq!((Priority::MAX, Priority::INIT.get()), (62, 62));
@@ -570,6 +595,10 @@ fn every_wrong_value_gives_its_number() {
     let too_many = [0, 0x1_0000 - 0x3f8 + 1, 0x1_0000, u64::MAX];
     check_word(GIVE_PORTS, valid_ports, 1, &[0x1_0000, u64::MAX], 2);
     check_word(GIVE_PORTS, valid_ports, 2, &too_many, 3);
+    let valid_interrupt = [4, 12, 0, 0];
+    // The third one would be fine with 8 bits, and the fourth one with 32.
+    let too_high = [176, 255, 256 + 12, (1 << 32) + 12, u64::MAX];
+    check_word(GIVE_INTERRUPT, valid_interrupt, 1, &too_high, 2);
 
     for (label, valid, unused) in [
         (DESCRIBE, [0; 4], 0..4),
@@ -586,6 +615,7 @@ fn every_wrong_value_gives_its_number() {
         (WATCH, [2, 0, 0, 0], 1..4),
         (UNWATCH, [2, 0, 0, 0], 1..4),
         (GIVE_PORTS, valid_ports, 3..4),
+        (GIVE_INTERRUPT, valid_interrupt, 2..4),
         (NEXT_GONE, [0; 4], 0..4),
     ] {
         for position in unused {
@@ -598,7 +628,7 @@ fn every_wrong_value_gives_its_number() {
 }
 
 #[test]
-fn every_permission_and_every_priority() {
+fn every_permission_every_priority_and_every_interrupt() {
     for what in 0..=0xffff_u64 {
         let result = Request::decode(&message(ALLOW, [(what << 48) + 2, ECHO, 0, 0]));
         assert_eq!(result.is_ok(), (1..=3).contains(&what));
@@ -613,6 +643,10 @@ fn every_permission_and_every_priority() {
         assert_eq!(
             Priority::new(what).map(Priority::get),
             (what <= 62).then_some(what)
+        );
+        assert_eq!(
+            Interrupt::new(what).map(Interrupt::get),
+            (what <= 175).then_some(what)
         );
     }
 }
@@ -657,6 +691,8 @@ fn the_first_of_two_errors_counts() {
         (CONNECT_LATER, [0, 0, 0, 1], 0),
         (GIVE_PORTS, [2, 0x1_0000, 0, 0], 2),
         (GIVE_PORTS, [2, 0x1_0000, 0, 1], 0),
+        (GIVE_INTERRUPT, [2, 176, 1, 0], 0),
+        (GIVE_INTERRUPT, [2, 176, 0, 1], 0),
         // Without the capability as well.
         (LISTEN, [0, 0, 0, 1], 0),
     ] {
@@ -797,6 +833,11 @@ fn every_answer_of_the_page_has_its_numbers() {
             Answer::Unwatch,
             without([0; 4]),
         ),
+        (
+            give_interrupt(4, 12),
+            Answer::GiveInterrupt,
+            without([0; 4]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));
@@ -851,7 +892,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_0020_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_0022_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),

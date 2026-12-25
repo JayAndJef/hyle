@@ -5,8 +5,8 @@ use core::num::NonZeroU64;
 use abi::SlotName;
 use protocol::memory::{Access, Address, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Answer, Ending, FillRange, MAX_FILL_PAGES, ObjectKind, Permission, PortRange, Priority,
-    Request, SourceAddress, StartAddress,
+    Answer, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Permission, PortRange,
+    Priority, Request, SourceAddress, StartAddress,
 };
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
 
@@ -547,6 +547,46 @@ impl<C: RootCalls> Root<C> {
         self.done(&Request::GivePorts {
             program: program.get(),
             ports,
+        })
+    }
+
+    /// Hands one interrupt to a new program, which finds a capability for it in the first of
+    /// [`INTERRUPT_SLOTS`](protocol::programs::INTERRUPT_SLOTS) that is still empty. A program
+    /// can have up to 4. Only `init` may do this.
+    ///
+    /// The new program connects the interrupt with [`kernel::bind`]. If two programs get the
+    /// same one, only the last one that does so hears it.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
+    ///   `init`.
+    /// - [`Error::AlreadyExists`] if the new program has this interrupt already.
+    /// - [`Error::LimitReached`] if it has 4 others.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use protocol::ProgramNumber;
+    /// use protocol::programs::Interrupt;
+    /// use runtime::root::Root;
+    ///
+    /// # let new_program = ProgramNumber::new(2).unwrap();
+    /// // The keyboard goes into slot 3, and the mouse into slot 4.
+    /// for number in [1, 12] {
+    ///     let interrupt = Interrupt::new(number).unwrap();
+    ///     Root::new().give_interrupt(new_program, interrupt)?;
+    /// }
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn give_interrupt(
+        &self,
+        program: ProgramNumber,
+        interrupt: Interrupt,
+    ) -> Result<(), Failure> {
+        self.done(&Request::GiveInterrupt {
+            program: program.get(),
+            interrupt,
         })
     }
 

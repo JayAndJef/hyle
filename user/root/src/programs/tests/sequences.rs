@@ -56,6 +56,8 @@ enum What {
     Unwatch,
     NextGone,
     GivePorts,
+    /// One to six times `give_interrupt` for one program.
+    GiveInterrupts,
     Share,
     Map,
     Unmap,
@@ -108,6 +110,7 @@ pub(super) fn steps(
         4 => Just(What::NextGone),
         4 => Just(What::Unwatch),
         2 => Just(What::GivePorts),
+        2 => Just(What::GiveInterrupts),
         2 => Just(What::Share),
         3 => Just(What::Anything),
         1 => Just(What::PageFault),
@@ -266,7 +269,9 @@ impl<'a> Run<'a> {
         if !step.who.is_multiple_of(4) {
             running.retain(|who| match step.what {
                 What::Spawn | What::Create => self.model.left(*who) >= 80,
-                What::Fill | What::GivePorts => self.new_children(*who).next().is_some(),
+                What::Fill | What::GivePorts | What::GiveInterrupts => {
+                    self.new_children(*who).next().is_some()
+                }
                 What::Allow | What::Begin | What::Stop | What::Wait | What::WaitAny => {
                     !self.model.children(*who).is_empty()
                 }
@@ -472,6 +477,13 @@ impl<'a> Run<'a> {
                 let client = one_of(&others, third).unwrap_or(1);
                 self.ask(client, &connect(name.as_str()));
                 self.ask(client, &watch(server));
+                // If this is `init`, it hears of two programs of one family. That shows
+                // whether the news come in the right order.
+                let mut above = server;
+                while self.model.programs[&above].creator > 1 {
+                    above = self.model.programs[&above].creator;
+                }
+                self.ask(client, &watch(above));
             }
             What::Listen => {
                 let arrived = match first % 8 {
@@ -519,6 +531,15 @@ impl<'a> Run<'a> {
                 let count = [1, 8, 0, 0x1_0000][usize::from(third % 4)];
                 for _ in 0..=fourth % 2 {
                     self.words(who, 0x2_001f, [child, port, count, 0]);
+                }
+            }
+            What::GiveInterrupts => {
+                let child = self.child_of(who, first, Some(false));
+                let numbers = [0, 1, 4, 12, 16, 175, 176];
+                for index in 0..=fourth % 6 {
+                    // With 0, it is the same number each time.
+                    let number = numbers[usize::from(second % 7 + index * (third % 3)) % 7];
+                    self.words(who, 0x2_0021, [child, number, 0, 0]);
                 }
             }
             What::Step => {

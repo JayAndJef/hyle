@@ -15,8 +15,8 @@
 
 use protocol::memory::Limit;
 use protocol::programs::{
-    Ending, MAX_CONNECTIONS, MAX_NAMES, MAX_OBJECTS, MAX_SERVICES, MAX_WATCHED, Permission,
-    Priority,
+    Ending, Interrupt, MAX_CONNECTIONS, MAX_INTERRUPTS, MAX_NAMES, MAX_OBJECTS, MAX_SERVICES,
+    MAX_WATCHED, Permission, Priority,
 };
 use protocol::{Error, Name, ProgramNumber};
 
@@ -184,6 +184,8 @@ pub struct Program {
     pub(super) has_endpoint: bool,
     /// Whether it has got ports.
     pub(super) has_ports: bool,
+    /// The interrupts that it has got, in this order.
+    pub(super) interrupts: [Option<Interrupt>; length(MAX_INTERRUPTS)],
     /// How many objects it has from `make`.
     pub(super) objects: usize,
 
@@ -228,6 +230,7 @@ impl Program {
         clients: Chain::EMPTY,
         has_endpoint: false,
         has_ports: false,
+        interrupts: [None; _],
         objects: 0,
         listens: false,
         watched: [Watched::FREE; _],
@@ -296,6 +299,22 @@ impl Program {
         allowed.connect |= permission != Permission::Offer;
         allowed.offer |= permission != Permission::Connect;
         Ok(())
+    }
+
+    /// Notes another interrupt, and returns its index.
+    ///
+    /// # Errors
+    /// - [`Error::AlreadyExists`] if the program has this one already.
+    /// - [`Error::LimitReached`] if it has 4 others.
+    pub(super) fn add_interrupt(&mut self, interrupt: Interrupt) -> Result<usize, Error> {
+        if self.interrupts.contains(&Some(interrupt)) {
+            return Err(Error::AlreadyExists);
+        }
+        let mut entries = self.interrupts.iter_mut().enumerate();
+        let free = entries.find(|(_, entry)| entry.is_none());
+        let (index, entry) = free.ok_or(Error::LimitReached)?;
+        *entry = Some(interrupt);
+        Ok(index)
     }
 
     /// Returns whether it offers a service with this name.
