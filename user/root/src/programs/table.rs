@@ -188,6 +188,10 @@ pub struct Program {
     pub(super) has_ports: bool,
     /// The interrupts that it has got, in this order.
     pub(super) interrupts: [Option<Interrupt>; length(MAX_INTERRUPTS)],
+    /// Its name for people, if it has one.
+    pub(super) name: Option<Name>,
+    /// Whether it may look at other programs.
+    pub(super) may_inspect: bool,
     /// The device memory that it may use, in the order in which `init` has permitted it.
     pub(super) grants: [Option<DeviceRange>; length(MAX_DEVICE_GRANTS)],
     /// Its neighbours in the list of all programs with such a permission.
@@ -237,6 +241,8 @@ impl Program {
         has_endpoint: false,
         has_ports: false,
         interrupts: [None; _],
+        name: None,
+        may_inspect: false,
         grants: [None; _],
         grantees: Links::NONE,
         objects: 0,
@@ -352,8 +358,8 @@ impl Program {
         self.objects < length(MAX_OBJECTS)
     }
 
-    /// Returns the place of this program, if it is connected to it.
-    fn is_connected_to(&self, server: Place) -> bool {
+    /// Returns whether it is connected to the server at this place.
+    pub(super) fn is_connected_to(&self, server: Place) -> bool {
         let mut servers = self.servers.iter();
         servers.any(|entry| entry.server == Some(server))
     }
@@ -743,6 +749,21 @@ impl<'a> Table<'a> {
         // The number of a free place is 0.
         let number = ProgramNumber::new(number)?.get();
         Place::new(self.numbers.iter().position(|found| *found == number)?)
+    }
+
+    /// Returns where the program with the lowest number above this one is, in any state.
+    pub(super) fn next_after(&self, number: u64) -> Option<Place> {
+        // The number of a free place is 0, so it is never above.
+        let numbers = self.numbers.iter().enumerate();
+        let above = numbers.filter(|(_, found)| **found > number);
+        let (index, _) = above.min_by_key(|(_, found)| **found)?;
+        Place::new(index)
+    }
+
+    /// Returns how many programs there are, in all states, and how many there can be.
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let used = self.numbers.iter().filter(|number| **number != 0);
+        (used.count(), self.numbers.len())
     }
 
     /// Returns where the program with this number is, if it runs.

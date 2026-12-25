@@ -1,0 +1,266 @@
+//! What programs can find out about the computer and about each other.
+
+use protocol::Error;
+use protocol::ProgramNumber;
+use protocol::memory::PROGRAM_PAGES;
+use protocol::programs::{ClockRate, Overview, ProgramNote, ProgramState, Screen};
+
+use super::Programs;
+use super::memory::MemoryServer;
+use super::table::State;
+use crate::machine::Place;
+
+/// What the kernel has said about the computer, as far as programs can ask for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Computer {
+    /// Where the screen is, if there is one.
+    pub screen: Option<Screen>,
+    /// How fast the processor's counter runs.
+    pub clock: ClockRate,
+    /// How many Pages of RAM the kernel has given to the root program.
+    pub pages: u64,
+}
+
+impl Computer {
+    /// A computer about which nothing is known.
+    pub(super) const UNKNOWN: Self = Self {
+        screen: None,
+        clock: ClockRate {
+            per_second: 1,
+            is_steady: false,
+        },
+        pages: 0,
+    };
+}
+
+impl Programs<'_> {
+    /// Notes what the kernel has said about the computer. This comes before the first program.
+    /// Without it, there is no screen, no RAM, and a counter that counts once in a second.
+    pub fn set_computer(&mut self, computer: Computer) {
+        self.computer = computer;
+    }
+
+    /// Checks that a program has the permission `inspect`.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if it does not.
+    pub(super) fn needs_inspect(&self, caller: Place) -> Result<(), Error> {
+        if self.table.caller(caller)?.may_inspect {
+            Ok(())
+        } else {
+            Err(Error::NotAllowed)
+        }
+    }
+
+    /// Carries out `next_program`.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if the caller does not have `inspect`.
+    pub(super) fn next_program(
+        &self,
+        memory: &impl MemoryServer,
+        caller: Place,
+        after: u64,
+    ) -> Result<Option<ProgramNote>, Error> {
+        self.needs_inspect(caller)?;
+        let place = self.table.next_after(after);
+        let found = place.and_then(|place| Some((place, self.table.get(place)?)));
+        Ok(found.and_then(|(place, program)| {
+            let (state, pages) = match program.state {
+                State::Free => return None,
+                State::New => (ProgramState::New, memory.used_pages(place)),
+                State::Running => (ProgramState::Running, memory.used_pages(place)),
+                // After the last step of its memory, this is 0. Its creator gets the limit back
+                // only after everybody who watches the program has heard of the end.
+                State::Ending(_) => (ProgramState::Ending, memory.used_pages(place)),
+                State::Ended => (ProgramState::Ended, PROGRAM_PAGES),
+            };
+            Some(ProgramNote {
+                program: program.number,
+                state,
+                pages,
+                creator: self.number_at(program.creator),
+            })
+        }))
+    }
+
+    /// Carries out `memory`.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if the caller does not have `inspect`.
+    pub(super) fn overview(
+        &self,
+        memory: &impl MemoryServer,
+        caller: Place,
+    ) -> Result<Overview, Error> {
+        self.needs_inspect(caller)?;
+        let (programs, places) = self.table.counts();
+        let number = |count| u64::try_from(count).unwrap_or(u64::MAX);
+        Ok(Overview {
+            pages: self.computer.pages,
+            free: memory.free_pages(),
+            programs: number(programs),
+            places: number(places),
+        })
+    }
+
+    /// Carries out `creator`.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the program does not run, or is not connected to the caller.
+    pub(super) fn creator_of(
+        &self,
+        caller: Place,
+        program: u64,
+    ) -> Result<Option<ProgramNumber>, Error> {
+        let place = self.table.running(program).ok_or(Error::NotFound)?;
+        let client = self.table.get(place).ok_or(Error::NotFound)?;
+        if !client.is_connected_to(caller) {
+            return Err(Error::NotFound);
+        }
+        Ok(self.number_at(client.creator))
+    }
+
+    /// Returns the number of the program at a place.
+    fn number_at(&self, place: Option<Place>) -> Option<ProgramNumber> {
+        Some(self.table.get(place?)?.number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec;
+
+    use protocol::memory::Limit;
+    use protocol::programs::Priority;
+
+    use super::*;
+    use crate::frames::ChunkNote;
+    use crate::memory::{self, FrameNote, Memory};
+    use crate::program_machine::Connection;
+    use crate::programs::table::Phase;
+    use crate::programs::{Program, Sizes, Storage};
+
+    fn number(number: u64) -> ProgramNumber {
+        ProgramNumber::new(number).unwrap()
+    }
+
+    fn place(index: usize) -> Place {
+        Place::new(index).unwrap()
+    }
+
+    /// Runs a test with only the notes about programs: `init`, which may look at others, and
+    /// with these numbers the programs that it has created. There are 4 places.
+    fn with(numbers: &[u64], test: impl FnOnce(&mut Programs, &Memory)) {
+        let sizes = Sizes::new(4).unwrap();
+        let mut entries = vec![Program::EMPTY; sizes.programs];
+        let mut numbers_of = vec![0; sizes.numbers];
+        let (mut services, mut waiting) = (vec![0; sizes.services], vec![0; sizes.waiting]);
+        let mut programs = Programs::new(Storage {
+            programs: &mut entries,
+            numbers: &mut numbers_of,
+            services: &mut services,
+            waiting: &mut waiting,
+        })
+        .unwrap();
+        let of_memory = memory::Sizes::new(5).unwrap();
+        let mut chunks = vec![ChunkNote::EMPTY; of_memory.chunks];
+        let mut frames = vec![FrameNote::EMPTY; of_memory.frames];
+        let mut owners = vec![memory::Program::EMPTY; 4];
+        let memory = Memory::new(memory::Storage {
+            chunks: &mut chunks,
+            frames: &mut frames,
+            programs: &mut owners,
+        })
+        .unwrap();
+        let limit = Limit::new(1000).unwrap();
+        let table = &mut programs.table;
+        table
+            .add(ProgramNumber::INIT, None, limit, Priority::INIT)
+            .unwrap();
+        table.caller_mut(place(0)).unwrap().may_inspect = true;
+        for new in numbers {
+            let creator = Some(place(0));
+            table
+                .add(number(*new), creator, limit, Priority::INIT)
+                .unwrap();
+        }
+        test(&mut programs, &memory);
+    }
+
+    #[test]
+    fn programs_come_in_the_order_of_their_numbers() {
+        // The places say nothing about the numbers.
+        with(&[9, 4, 7], |programs, memory| {
+            let next = |after| {
+                let found = programs.next_program(memory, place(0), after).unwrap();
+                found.map(|note| (note.program.get(), note.creator.map(ProgramNumber::get)))
+            };
+            assert_eq!(next(0), Some((1, None)));
+            assert_eq!(next(1), Some((4, Some(1))));
+            assert_eq!(next(5), Some((7, Some(1))));
+            assert_eq!(next(7), Some((9, Some(1))));
+            assert_eq!(next(9), None);
+            assert_eq!(next(u64::MAX), None);
+        });
+    }
+
+    #[test]
+    fn a_state_has_its_number_and_its_pages() {
+        let cases = [
+            (State::New, ProgramState::New, 0),
+            (State::Running, ProgramState::Running, 0),
+            (State::Ending(Phase::Children), ProgramState::Ending, 0),
+            (State::Ending(Phase::Watchers), ProgramState::Ending, 0),
+            (State::Ended, ProgramState::Ended, 80),
+        ];
+        for (state, expected, pages) in cases {
+            with(&[2], |programs, memory| {
+                programs.table.caller_mut(place(1)).unwrap().state = state;
+                let found = programs.next_program(memory, place(0), 1).unwrap();
+                let found = found.map(|note| (note.state, note.pages));
+                assert_eq!(found, Some((expected, pages)));
+            });
+        }
+    }
+
+    #[test]
+    fn only_a_program_with_inspect_can_look() {
+        with(&[2], |programs, memory| {
+            let refused = Err(Error::NotAllowed);
+            assert_eq!(programs.next_program(memory, place(1), 0), refused);
+            assert_eq!(programs.overview(memory, place(1)), Err(Error::NotAllowed));
+            let expected = Overview {
+                pages: 0,
+                free: 20,
+                programs: 2,
+                places: 4,
+            };
+            assert_eq!(programs.overview(memory, place(0)), Ok(expected));
+        });
+    }
+
+    #[test]
+    fn a_server_learns_only_about_its_clients() {
+        with(&[2, 3], |programs, _| {
+            let connection = Connection {
+                client: place(2),
+                index: 0,
+            };
+            let table = &mut programs.table;
+            table.add_connection(connection, place(1)).unwrap();
+            for index in 0..3 {
+                table.caller_mut(place(index)).unwrap().state = State::Running;
+            }
+            let of =
+                |programs: &Programs, caller, program| programs.creator_of(place(caller), program);
+            assert_eq!(of(programs, 1, 3), Ok(Some(ProgramNumber::INIT)));
+            // Not the other way round, not for its creator, and not for a number in between.
+            for (caller, program) in [(2, 2), (0, 3), (1, 1), (1, 2), (1, 4), (1, 0)] {
+                assert_eq!(of(programs, caller, program), Err(Error::NotFound));
+            }
+            programs.table.caller_mut(place(2)).unwrap().state = State::Ending(Phase::Children);
+            assert_eq!(of(programs, 1, 3), Err(Error::NotFound));
+        });
+    }
+}

@@ -34,6 +34,7 @@
 mod check;
 mod cleaning;
 mod endings;
+mod looking;
 pub mod memory;
 mod services;
 mod table;
@@ -41,13 +42,16 @@ mod table;
 mod tests;
 
 use protocol::memory::{Access, Limit, PAGE_SIZE, STACK_END};
-use protocol::programs::{Answer, Crash, Ending, Priority, Request, StartAddress, VERSION};
-use protocol::{Badge, Error, Label, Message, ProgramNumber, TypedAnswer, TypedRequest};
+use protocol::programs::{
+    Answer, Crash, Ending, INIT_NAME, Priority, Request, StartAddress, VERSION,
+};
+use protocol::{Badge, Error, Label, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
 use crate::chain::Chain;
 use crate::machine::Place;
 use crate::program_machine::{Capability, NewThread, ProgramMachine};
 use cleaning::Priorities;
+pub use looking::Computer;
 use memory::{Fill, MemoryServer, Outcome};
 pub use table::{Program, Sizes, Storage};
 use table::{State, Table};
@@ -166,6 +170,8 @@ pub struct Programs<'a> {
     priorities: Priorities,
     /// How `init` has ended.
     init_ending: Option<Ending>,
+    /// What the kernel has said about the computer.
+    computer: Computer,
 }
 
 /// Returns what a program has tried to do, from the processor's code for a page fault.
@@ -192,6 +198,7 @@ impl<'a> Programs<'a> {
             announcing: Chain::EMPTY,
             priorities: Priorities::NONE,
             init_ending: None,
+            computer: Computer::UNKNOWN,
         })
     }
 
@@ -225,6 +232,9 @@ impl<'a> Programs<'a> {
         let pages = pages.map_err(|_| Error::LimitReached)?;
         let number = self.create(outside, None, limit, Priority::INIT, false)?;
         let place = self.table.find(number.get()).ok_or(Error::NotFound)?;
+        let init = self.table.caller_mut(place)?;
+        init.name = Name::new(INIT_NAME);
+        init.may_inspect = true;
         let added = outside.memory.add_archive(outside.machine, place, pages);
         if let Err(error) = added {
             // There is no other program yet, so this ends soon.
@@ -509,15 +519,40 @@ impl<'a> Programs<'a> {
                 self.table.add_grant(place, range)?;
                 Answer::GiveMemory
             }
-            // Not done yet.
-            Request::Screen
-            | Request::SetName { .. }
-            | Request::AllowInspect { .. }
-            | Request::NextProgram { .. }
-            | Request::NameOf { .. }
-            | Request::Memory
-            | Request::ClockRate
-            | Request::Creator { .. } => return Err(Error::UnknownOperation),
+            Request::Screen => {
+                if self.table.caller(caller)?.number != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                Answer::Screen {
+                    screen: self.computer.screen,
+                }
+            }
+            Request::SetName { program, name } => {
+                let place = self.table.new_child(caller, program)?;
+                self.table.caller_mut(place)?.name = Some(name);
+                Answer::SetName
+            }
+            Request::AllowInspect { program } => {
+                let place = self.table.new_child(caller, program)?;
+                self.needs_inspect(caller)?;
+                self.table.caller_mut(place)?.may_inspect = true;
+                Answer::AllowInspect
+            }
+            Request::NextProgram { after } => Answer::NextProgram {
+                program: self.next_program(outside.memory, caller, after)?,
+            },
+            Request::NameOf { program } => {
+                self.needs_inspect(caller)?;
+                let place = self.table.find(program).ok_or(Error::NotFound)?;
+                Answer::NameOf {
+                    name: self.table.get(place).and_then(|program| program.name),
+                }
+            }
+            Request::Memory => Answer::Memory(self.overview(outside.memory, caller)?),
+            Request::ClockRate => Answer::ClockRate(self.computer.clock),
+            Request::Creator { program } => Answer::Creator {
+                creator: self.creator_of(caller, program)?,
+            },
         };
         Ok(Some(answer.into()))
     }

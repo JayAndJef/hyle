@@ -27,7 +27,7 @@ The library has no `unsafe` and makes no system call. It decides, and `Machine` 
 
 There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-server.md#the-life-of-a-program). So their number is known only at the start.
 
-- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.8 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.4 KiB, and the loop the rest.
+- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.7 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.4 KiB, and the loop the rest.
 - **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, interrupts, objects and connections. These are 76 of its 127 slots. The own table of the root program needs one slot for each place.
 - **Rooms for borrowed Pages** are CapTables of 8 KiB with 127 places. Each needs a slot in the own table, which follows from the number of its block. The table from the kernel has [one slot for each Page of RAM](#slots), rounded down to a power of two, so there is room for one for every 2 Pages. If there are too few slots, the root program leaves some of the RAM unused.
 - **No request looks at everything known about all programs.** The numbers of all programs lie in one short list, which can be searched. The services lie in a list that is sorted by their names, and so do the programs that wait for one. Whoever has created, watched or connected to a program is found through links between the programs, and not by looking at all of them.
@@ -214,6 +214,8 @@ For the archive, step 3 also copies the contents. The root program maps the new 
 5. Copy its segments with `fill`, from the archive in its own memory. The last Page of a segment also has what follows in the file, so the root program writes zeros there. Then add empty Pages for the rest of the segment.
 6. Start it, and serve.
 
+Before step 4, the library also gets what the boot information says about device memory and about the computer.
+
 Any mistake up to here, such as an archive without `init`, is printed, and the root program stops. Like the runtime, it refuses a file with more than 64 entries in its segment table, because the time for checking a file grows with the square of that number.
 
 **Text** goes to the serial port directly, through the capability for the ports. So it also works in a kernel without the calls for tests. The root program waits a limited time for the port, and what it has not taken by then is lost.
@@ -257,13 +259,15 @@ If `init` ends, `is_over` is true at once, and `init_ending` says what the root 
 
 ## What `programs` knows
 
-One list has an entry of 4,416 bytes for each place, and never grows.
+One list has an entry of 4,440 bytes for each place, and never grows.
 
 | For each program | What follows from it |
 |---|---|
 | Its creator, its own programs, and their results in the order in which they ended | `wait` takes the first result |
 | Up to 16 names, with whether it may connect and offer | `allow` works only before the program runs, so permissions never change afterwards |
 | Up to 4 services | They are also in the sorted list of all services |
+| Its name for people, if it has one | The name of `init` is `init`, and nothing else follows from a name |
+| Whether it may look at others | Only `init` can do that at first. `allow_inspect` passes it on, before the program runs |
 | Whether it has ports, and up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
 | Up to 8 ranges of device memory that it may use | All programs with such ranges are linked in one list, so that `give_memory` finds out whether a Page belongs to somebody already. Only `init` can make this list longer |
 | Up to 32 places of servers | Each is linked with the other connections to the same server, so its clients are found too |
@@ -271,7 +275,13 @@ One list has an entry of 4,416 bytes for each place, and never grows.
 | Whether it listens | If a signal fails, it does not any more |
 | What its kept request waits for | It has only one |
 
-An ended program keeps its place until `wait` has returned its result, but only its number, its creator, and how it has ended. The links of the others lead only to programs that are not gone yet.
+An ended program keeps its place until `wait` has returned its result, but only its number, its creator, its name, and how it has ended. The links of the others lead only to programs that are not gone yet.
+
+**What the kernel says about the computer** comes in through `set_computer`, before the first program: where the screen is, how fast the processor's counter runs, and how many Pages of RAM there are. `programs` passes it on to whoever may ask.
+
+**`next_program`** searches the list of all numbers for the lowest one above that in the request. So it needs no order, and nothing has to be kept between two requests. A list of all 4,096 programs takes as many searches of 32 KiB each.
+
+A program that is ending still counts what is left of its memory. That is 0 from the last step of its memory on. Its creator gets the limit back a little later, after all who watch the program have heard of the end. From then on, the program has ended and counts as 80 Pages.
 
 ## Between `programs` and the loop
 

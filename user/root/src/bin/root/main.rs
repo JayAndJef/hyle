@@ -24,10 +24,11 @@ use core::panic::PanicInfo;
 
 use abi::{BootInfo, object};
 use protocol::memory::Limit;
+use protocol::programs::{ClockRate, Screen};
 use root::frames::ChunkNote;
 use root::machine::places_for;
 use root::memory::{self, FrameNote, Memory};
-use root::programs::{self, Programs};
+use root::programs::{self, Computer, Programs};
 use runtime::calls::SystemCalls;
 use runtime::kernel;
 use runtime::server::{Kept, LargeLoop, ReplyState};
@@ -97,10 +98,18 @@ fn make_service(
     let Some(mut memory) = Memory::new(memory) else {
         stop("the notes do not fit the RAM")
     };
-    let Some(programs) = Programs::new(programs) else {
+    let Some(mut programs) = Programs::new(programs) else {
         stop("the lists of programs have the wrong size")
     };
     let (free, all) = (memory.free_pages(), all_pages(info));
+    programs.set_computer(Computer {
+        screen: Screen::from_boot(&info.screen),
+        clock: ClockRate {
+            per_second: info.clock_rate,
+            is_steady: info.clock_is_steady == 1,
+        },
+        pages: all,
+    });
     say!("root: {free} of {all} Pages of RAM are free, for up to {places} programs");
     let devices = usize::try_from(info.device_count).unwrap_or(0);
     memory.add_devices(info.devices.get(..devices).unwrap_or(&[]));
