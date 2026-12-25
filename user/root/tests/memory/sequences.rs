@@ -18,6 +18,8 @@
 //! - Each program has as many PageTables as the model says.
 //! - The Pages of devices are mapped where the model says and nowhere else, and as many
 //!   pieces of device memory are in use as they need.
+//! - The RAM for devices is mapped where the model says. Until its device is off, no other
+//!   program can use it, and it is not free.
 //! - `Memory::check` finds nothing wrong: each block has one owner, and the notes agree
 //!   with the kernel on paper.
 
@@ -27,9 +29,10 @@ use proptest::prelude::*;
 use protocol::Error;
 use protocol::memory::{
     ARCHIVE_START, Access, CHOICE_START, DEVICE_END, DeviceAccess, MAP_END, MAP_START,
-    MAX_BORROWED, MAX_DEVICE_RANGES, MAX_PIECES, MAX_RANGES, MAX_SHARES, PAGE_SIZE, PIECE_PAGES,
-    STACK_START,
+    MAX_BORROWED, MAX_DEVICE_PAGES, MAX_DEVICE_PAGES_RANGES, MAX_DEVICE_RANGES, MAX_PIECES,
+    MAX_RANGES, MAX_SHARES, PAGE_SIZE, PIECE_PAGES, STACK_START,
 };
+use protocol::programs::MAX_DEVICE_PROGRAMS;
 use root::fake::{ChunkState, Fake};
 use root::machine::{Frame, Parts};
 
@@ -133,6 +136,26 @@ struct Device {
     kind: DeviceAccess,
 }
 
+/// RAM for a device that a program has now.
+#[derive(Clone, Copy, Debug)]
+struct Lent {
+    /// The first Page.
+    first: u64,
+    /// How many there are.
+    count: u64,
+    /// The physical address.
+    device: u64,
+}
+
+/// A program that has or had the permission for RAM for a device, until that is off.
+#[derive(Clone, Debug)]
+struct Driver {
+    /// Its place, as long as it is there.
+    place: Option<usize>,
+    /// All ranges that it has ever had: the physical address, and how many Pages.
+    ranges: Vec<(u64, u64)>,
+}
+
 /// One program.
 #[derive(Clone, Debug, Default)]
 struct Program {
@@ -144,6 +167,8 @@ struct Program {
     borrowed: Vec<Borrowed>,
     /// Its ranges of device memory.
     devices: Vec<Device>,
+    /// Its ranges of RAM for a device.
+    lent: Vec<Lent>,
     /// How many Pages of the archive it has.
     archive: u64,
 }
@@ -169,11 +194,13 @@ impl Program {
         let own = self.own.keys().copied();
         let devices = self.devices.iter();
         let devices = devices.flat_map(|range| range.first..range.first + range.count);
-        let own = own.chain(devices);
+        let lent = self.lent.iter();
+        let lent = lent.flat_map(|range| range.first..range.first + range.count);
+        let own = own.chain(devices).chain(lent);
         own.chain(borrowed).chain(archive).chain(STACK..STACK + 64)
     }
 
-    /// Returns how many frames it has, without those for its Thread and its objects.
+    /// Returns how many frames it has, without those for its Thread, its objects and a device.
     fn frames(&self) -> u64 {
         let replaced = self
             .borrowed
@@ -193,7 +220,8 @@ impl Program {
         let borrowed = self.borrowed.iter();
         let borrowed = borrowed.map(|b| 2 * b.count.div_ceil(127) + b.replaced.len() as u64);
         let more_tables = tables(self.pages()).len() as u64 - 3;
-        let own = self.own.len() as u64 + self.archive;
+        let lent: u64 = self.lent.iter().map(|range| range.count).sum();
+        let own = self.own.len() as u64 + self.archive + lent;
         80 + own + borrowed.sum::<u64>() + 2 * more_tables
     }
 
@@ -203,7 +231,7 @@ impl Program {
             let before = page.checked_sub(1).and_then(|before| self.own.get(&before));
             before != Some(access)
         });
-        (starts.count() + self.borrowed.len() + self.devices.len()) as u64
+        (starts.count() + self.borrowed.len() + self.devices.len() + self.lent.len()) as u64
     }
 
     /// Returns the first Page and the size of each range.
@@ -223,6 +251,7 @@ impl Program {
         for _ in 0..3 {
             spans.extend(self.borrowed.iter().map(|range| (range.first, range.count)));
             spans.extend(self.devices.iter().map(|range| (range.first, range.count)));
+            spans.extend(self.lent.iter().map(|range| (range.first, range.count)));
         }
         spans
     }
@@ -239,11 +268,17 @@ impl Program {
         ranges.find(|range| overlap((range.first, range.count), (page, 1)))
     }
 
+    /// Returns the range of RAM for a device with this Page.
+    fn lent_at(&self, page: u64) -> Option<&Lent> {
+        let mut ranges = self.lent.iter();
+        ranges.find(|range| overlap((range.first, range.count), (page, 1)))
+    }
+
     /// Returns whether nothing is at these Pages.
     fn is_free(&self, first: u64, count: u64) -> bool {
         let is_free = |page| {
             let is_own = self.own.contains_key(&page) || self.device_at(page).is_some();
-            !is_own && self.borrowed_at(page).is_none()
+            !is_own && self.borrowed_at(page).is_none() && self.lent_at(page).is_none()
         };
         (first..first + count).all(is_free)
     }
@@ -269,6 +304,10 @@ struct Model {
     contents: BTreeMap<Identity, u64>,
     /// The highest number of a share so far, for each owner.
     seen: BTreeSet<u64>,
+    /// The programs with RAM for a device that is not off, by their numbers.
+    drivers: BTreeMap<u64, Driver>,
+    /// The numbers for which a device is off already.
+    off: Vec<u64>,
 }
 
 /// How many blocks of each size are free.
@@ -293,11 +332,16 @@ impl Room {
 
 impl Model {
     /// Returns how much is free. The model knows how many blocks are in use, and the kernel
-    /// how the chunks are split.
+    /// how the chunks are split. A chunk with RAM for a device holds nothing else, so all of it is
+    /// in use.
     fn room(&self, fake: &Fake) -> Room {
+        let drivers = self.drivers.values();
+        let ranges = drivers.flat_map(|driver| &driver.ranges);
+        let lent: BTreeSet<u32> = ranges.map(|(device, _)| frame_at(*device).0 / 4).collect();
         let count = |state| {
-            let chunks = fake.chunks().iter();
-            chunks.filter(|&&chunk| chunk == state).count() as u64
+            let chunks = fake.chunks().iter().zip(0..);
+            let chunks = chunks.filter(|(_, number)| !lent.contains(number));
+            chunks.filter(|&(&chunk, _)| chunk == state).count() as u64
         };
         let programs = || self.programs.values();
         // The other two are the AddressSpace and the CapTable for what is kept.
@@ -326,6 +370,9 @@ impl Model {
         }
         if let Some(&access) = program.own.get(&page) {
             return Some(found(access));
+        }
+        if program.lent_at(page).is_some() {
+            return Some(found(RW));
         }
         let range = &program.borrowed[program.borrowed_at(page)?];
         let identity = match range.share {
@@ -449,6 +496,68 @@ impl Model {
         (checked.map(|()| new), extent > MAX_PIECES)
     }
 
+    /// Returns the number of a program that may have RAM for a device.
+    fn driver_at(&self, who: usize) -> Option<u64> {
+        let mut drivers = self.drivers.iter();
+        let found = drivers.find(|(_, driver)| driver.place == Some(who));
+        found.map(|(number, _)| *number)
+    }
+
+    /// Returns whether `allow_device_pages` can succeed.
+    fn allow_device_pages(&self, who: usize) -> Result<(), Error> {
+        if self.driver_at(who).is_none() && self.drivers.len() == MAX_DEVICE_PROGRAMS {
+            return Err(Error::LimitReached);
+        }
+        Ok(())
+    }
+
+    /// Checks a request for RAM for a device, and returns the first Page and the changed program.
+    /// `first` is `None` if the server chooses. Also returns whether `OutOfMemory` would be right
+    /// too: the page promises nothing if a part of a chunk is free, but no whole one.
+    fn lend(
+        &self,
+        fake: &Fake,
+        who: usize,
+        first: Option<u64>,
+        count: u64,
+    ) -> (Result<(u64, Program), Error>, bool) {
+        let program = &self.programs[&who];
+        let Some(number) = self.driver_at(who) else {
+            return (Err(Error::NotAllowed), false);
+        };
+        let first = first.unwrap_or_else(|| program.choose(count));
+        if !program.is_free(first, count) {
+            return (Err(Error::AlreadyExists), false);
+        }
+        let mut changed = program.clone();
+        let device = 0;
+        changed.lent.push(Lent {
+            first,
+            count,
+            device,
+        });
+        // Those that it has given back count for this limit too.
+        if self.drivers[&number].ranges.len() as u64 == MAX_DEVICE_PAGES_RANGES {
+            return (Err(Error::LimitReached), false);
+        }
+        let checked = self.check(fake, who, &changed, count);
+        let more = tables(changed.pages()).len() - tables(program.pages()).len();
+        let is_sure = self.room(fake).fits(1, more as u64, 0);
+        (checked.map(|()| (first, changed)), !is_sure)
+    }
+
+    /// Returns what `device_is_off` answers: how many Pages the program has had in all.
+    fn device_is_off(&mut self, number: u64) -> Result<u64, Error> {
+        let driver = self.drivers.get(&number).ok_or(Error::NotFound)?;
+        if driver.place.is_some() {
+            return Err(Error::NotAllowed);
+        }
+        let pages = driver.ranges.iter().map(|(_, count)| count).sum();
+        self.drivers.remove(&number);
+        self.off.push(number);
+        Ok(pages)
+    }
+
     /// Gives memory back.
     fn unmap(&mut self, who: usize, first: u64, count: u64) -> Result<(), Error> {
         let span = first..first + count;
@@ -459,6 +568,9 @@ impl Model {
             .retain(|range| range.first + range.count <= first || first + count <= range.first);
         changed
             .devices
+            .retain(|range| !overlap((range.first, range.count), (first, count)));
+        changed
+            .lent
             .retain(|range| !overlap((range.first, range.count), (first, count)));
         if changed.ranges() > MAX_RANGES {
             return Err(Error::LimitReached);
@@ -597,7 +709,7 @@ impl Model {
             .map(|page| {
                 let found = self.find(source, page)?;
                 let borrows = &self.programs[&source];
-                let is_own = borrows.borrowed_at(page).is_none();
+                let is_own = borrows.borrowed_at(page).is_none() && borrows.lent_at(page).is_none();
                 is_own.then(|| self.value(found.page.unwrap()))
             })
             .collect();
@@ -622,6 +734,9 @@ impl Model {
     fn end(&mut self, who: usize) {
         self.end_shares(|share| share.owner == who || share.borrower == who);
         self.programs.remove(&who);
+        if let Some(number) = self.driver_at(who) {
+            self.drivers.get_mut(&number).unwrap().place = None;
+        }
         self.forget_contents();
     }
 
@@ -652,6 +767,14 @@ impl Model {
                 .collect();
             devices.sort_by_key(|(address, ..)| *address);
             assert_eq!(world.device_pages(who), devices, "devices of {who}");
+            for range in &program.lent {
+                for page in 0..range.count {
+                    let address = (range.first + page) * PAGE_SIZE;
+                    let frame = world.fake.reach(at(who), address, RW);
+                    let device = frame.map(Fake::address_of);
+                    assert_eq!(device, Some(range.device + page * PAGE_SIZE));
+                }
+            }
             for (address, frame, access) in world.fake.mapped(at(who)) {
                 let found = self.find(who, address / PAGE_SIZE);
                 let found = found.expect("a Page outside all ranges");
@@ -662,6 +785,16 @@ impl Model {
                 let same = *pages.entry(page).or_insert(frame);
                 assert_eq!(same, frame, "two frames for one Page");
             }
+        }
+        // What a device can still use is mapped nowhere else.
+        let ranges = || self.drivers.values().flat_map(|driver| &driver.ranges);
+        let frames = ranges().flat_map(|&(device, count)| {
+            (0..count).map(move |page| frame_at(device + page * PAGE_SIZE))
+        });
+        let frames: BTreeSet<Frame> = frames.collect();
+        for (&(who, page), frame) in &pages {
+            let is_lent = self.programs[&who].lent_at(page).is_some();
+            assert_eq!(is_lent, frames.contains(frame), "{who} at Page {page:#x}");
         }
         let frames: BTreeSet<_> = pages.values().collect();
         assert_eq!(frames.len(), pages.len(), "one frame for two Pages");
@@ -696,6 +829,14 @@ enum Kind {
     Map,
     /// Makes a range of device memory.
     MapDevice,
+    /// Gives the permission for RAM for a device, once or twice.
+    Permit,
+    /// Makes a range of RAM for a device.
+    Lend,
+    /// Makes up to 70 of them, and gives each one back at once.
+    LendMany,
+    /// Says that a device is off, mostly for a program that has ended.
+    Off,
     /// Gives memory back.
     Unmap,
     /// Shares memory.
@@ -708,6 +849,8 @@ enum Kind {
     Fill,
     /// Ends a program.
     End,
+    /// Ends a program that has RAM for a device.
+    EndDriver,
 }
 
 /// Chooses a number of Pages: mostly few, and sometimes one around a limit.
@@ -725,12 +868,17 @@ fn op() -> impl Strategy<Value = Op> {
         3 => Just(Kind::Create),
         6 => Just(Kind::Map),
         6 => Just(Kind::MapDevice),
+        2 => Just(Kind::Permit),
+        8 => Just(Kind::Lend),
+        1 => Just(Kind::LendMany),
+        3 => Just(Kind::Off),
         3 => Just(Kind::Unmap),
         7 => Just(Kind::Share),
         7 => Just(Kind::MapShared),
         9 => Just(Kind::Touch),
         4 => Just(Kind::Fill),
         1 => Just(Kind::End),
+        2 => Just(Kind::EndDriver),
     ];
     let program = || (0..PLACES.len()).prop_map(|index| PLACES[index]);
     let access = prop_oneof![3 => Just(RW), 1 => Just(R), 1 => Just(RX)];
@@ -834,6 +982,14 @@ fn is_valid(first: u64, count: u64) -> bool {
     MAP_START / PAGE_SIZE <= first && first + count <= MAP_END / PAGE_SIZE
 }
 
+/// Returns whether a step looks for a program for which it can succeed.
+fn chooses_itself(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::MapShared | Kind::Lend | Kind::LendMany | Kind::EndDriver
+    )
+}
+
 /// Does one step in both worlds, and compares the answers.
 fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker: u64) {
     let Op {
@@ -853,13 +1009,23 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
     if second.0 % 16 != 0 {
         let existing: Vec<_> = match kind {
             Kind::MapShared => model.shares.iter().map(|share| share.borrower).collect(),
+            Kind::EndDriver => {
+                let programs = model.programs.iter();
+                let has_some = programs.filter(|(_, program)| !program.lent.is_empty());
+                has_some.map(|(who, _)| *who).collect()
+            }
+            Kind::Lend | Kind::LendMany => {
+                let drivers = model.drivers.values();
+                drivers.filter_map(|driver| driver.place).collect()
+            }
             _ => model.programs.keys().copied().collect(),
         };
-        if !existing.is_empty()
-            && (matches!(kind, Kind::MapShared) || !model.programs.contains_key(&who))
-        {
+        if !existing.is_empty() && (chooses_itself(kind) || !model.programs.contains_key(&who)) {
             who = existing[usize::from(second.1) % existing.len()];
         }
+    }
+    if let Kind::Off = kind {
+        return turn_off(world, model, address);
     }
     if !model.programs.contains_key(&who) {
         assert_eq!(world.map(who, 0, 1, RW), Err(Error::Gone));
@@ -877,7 +1043,7 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
     let wanted = (second.0 & 16 != 0).then_some(first);
     let at_address = wanted.map_or(0, |first| first * PAGE_SIZE);
     match kind {
-        Kind::Create => {}
+        Kind::Create | Kind::Off => {}
         Kind::Map if wanted.is_none() || is_valid(first, count) => {
             let expected = model.map(&world.fake, who, wanted, count, access);
             let answer = world.map(who, at_address, count, access);
@@ -895,6 +1061,36 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
             assert_eq!(answer, expected.map(|range| range.first * PAGE_SIZE));
             if let Ok(range) = expected {
                 model.programs.get_mut(&who).unwrap().devices.push(range);
+            }
+        }
+        Kind::Permit => {
+            for _ in 0..=address.1 % 2 {
+                let expected = model.allow_device_pages(who);
+                let answer = world.allow_device_pages(who);
+                assert_eq!(answer.map(|_| ()), expected);
+                if let Ok(number) = answer {
+                    let place = Some(who);
+                    let ranges = Vec::new();
+                    let driver = Driver { place, ranges };
+                    model.drivers.entry(number).or_insert(driver);
+                }
+            }
+        }
+        Kind::Lend => {
+            let count = 1 + count % MAX_DEVICE_PAGES;
+            if wanted.is_none() || is_valid(first, count) {
+                lend(world, model, who, wanted, count);
+            }
+        }
+        Kind::LendMany => {
+            for index in 0..70 {
+                let count = 1 + index % MAX_DEVICE_PAGES;
+                let Some(first) = lend(world, model, who, None, count) else {
+                    break;
+                };
+                let page = first + index / 4 % count;
+                assert_eq!(model.unmap(who, page, 1), Ok(()));
+                assert_eq!(world.unmap(who, page * PAGE_SIZE, 1), Ok(()));
             }
         }
         Kind::Unmap if is_valid(first, count) => {
@@ -966,7 +1162,8 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
                 assert_eq!(answer, expected);
             }
         }
-        Kind::End => {
+        Kind::EndDriver if model.programs[&who].lent.is_empty() => {}
+        Kind::End | Kind::EndDriver => {
             model.end(who);
             world.end(who);
         }
@@ -978,6 +1175,58 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
         // To copy from a program into itself, or into one that does not exist.
         _ => {}
     }
+}
+
+/// Asks for RAM for a device in both worlds. Returns the first Page if that succeeds.
+fn lend(
+    world: &mut World,
+    model: &mut Model,
+    who: usize,
+    wanted: Option<u64>,
+    count: u64,
+) -> Option<u64> {
+    let (expected, is_open) = model.lend(&world.fake, who, wanted, count);
+    let at_address = wanted.map_or(0, |first| first * PAGE_SIZE);
+    let answer = world.lend(who, count, at_address);
+    if expected.is_ok() && is_open && answer == Err(Error::OutOfMemory) {
+        return None;
+    }
+    let addresses = answer.map(|(address, _)| address);
+    let (first, changed) = match expected {
+        Ok(expected) => expected,
+        Err(error) => {
+            assert_eq!(addresses, Err(error));
+            return None;
+        }
+    };
+    assert_eq!(addresses, Ok(first * PAGE_SIZE));
+    let (_, device) = answer.unwrap();
+    model.programs.insert(who, changed);
+    let program = model.programs.get_mut(&who).unwrap();
+    program.lent.last_mut().unwrap().device = device;
+    let number = model.driver_at(who).unwrap();
+    let ranges = &mut model.drivers.get_mut(&number).unwrap().ranges;
+    ranges.push((device, count));
+    Some(first)
+}
+
+/// Says that a device is off: mostly for a program that has ended, and sometimes for one that
+/// runs, one whose device is off already, or a number that means nothing.
+fn turn_off(world: &mut World, model: &mut Model, (kind, choice): (u8, u16)) {
+    let ended = |driver: &Driver| driver.place.is_none();
+    let drivers = model.drivers.iter();
+    let good = drivers.filter(|(_, driver)| ended(driver) || kind.is_multiple_of(4));
+    let good: Vec<u64> = match kind % 8 {
+        1 => model.off.clone(),
+        2 => vec![FIRST_NUMBER, 5000 + world.driver_count],
+        _ => good.map(|(number, _)| *number).collect(),
+    };
+    let Some(index) = usize::from(choice).checked_rem(good.len()) else {
+        return;
+    };
+    let expected = model.device_is_off(good[index]);
+    let answer = world.device_is_off(good[index]);
+    assert_eq!(answer, expected);
 }
 
 /// Makes a program at a place, unless there is one.
@@ -1018,8 +1267,8 @@ fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
 }
 
 /// Runs a sequence. Two of the programs may not share with each other. At first, the last
-/// one uses `held` pieces of device memory.
-fn run(chunks: usize, limits: [u64; 4], held: u64, ops: &[Op]) {
+/// one uses `held` pieces of device memory, and `ended` programs with a device have come and gone.
+fn run(chunks: usize, limits: [u64; 4], held: u64, ended: usize, ops: &[Op]) {
     with_devices(chunks, &DEVICES, |world| {
         let mut model = Model::default();
         for (place, start, pages) in GRANTS {
@@ -1036,6 +1285,22 @@ fn run(chunks: usize, limits: [u64; 4], held: u64, ops: &[Op]) {
             create(world, &mut model, who, limits);
         }
         model.compare(world);
+        for number in 0..ended {
+            let who = PLACES[3];
+            create(world, &mut model, who, [PLENTY; 4]);
+            let Ok(driver) = world.allow_device_pages(who) else {
+                break;
+            };
+            let place = Some(who);
+            let ranges = Vec::new();
+            model.drivers.insert(driver, Driver { place, ranges });
+            if number % 8 == 0 {
+                lend(world, &mut model, who, None, 1);
+            }
+            model.end(who);
+            world.end(who);
+            model.compare(world);
+        }
         // Something to share from the start.
         for who in PLACES {
             if model.programs.contains_key(&who) {
@@ -1069,6 +1334,11 @@ fn run(chunks: usize, limits: [u64; 4], held: u64, ops: &[Op]) {
             world.end(who);
             model.compare(world);
         }
+        for number in model.drivers.keys().copied().collect::<Vec<_>>() {
+            let expected = model.device_is_off(number);
+            assert_eq!(world.device_is_off(number), expected);
+            model.compare(world);
+        }
         world.assert_all_free();
     });
 }
@@ -1099,8 +1369,9 @@ proptest! {
             2 => Just(PLENTY),
         ]),
         held in prop_oneof![3 => Just(0), 2 => 55..=63_u64],
+        ended in prop_oneof![3 => Just(0), 1 => 13..=16_usize],
         ops in prop::collection::vec(op(), 1..90),
     ) {
-        run(chunks, limits, held, &ops);
+        run(chunks, limits, held, ended, &ops);
     }
 }
