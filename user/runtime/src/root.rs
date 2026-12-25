@@ -74,8 +74,8 @@ impl<C: Copy> Root<C> {
         }
     }
 
-    /// Returns what sends the requests.
-    pub(crate) const fn calls(&self) -> C {
+    /// Returns what sends the requests, for example for a [`Log`](crate::log::Log).
+    pub const fn calls(&self) -> C {
         self.calls
     }
 
