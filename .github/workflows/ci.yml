@@ -27,5 +27,9 @@ jobs:
       - name: Install mdBook
         run: cargo install --locked mdbook@0.5.4
       - run: cargo xtask check
+      # The line that `xtask` prints is often not enough, and the logs are gone afterwards.
+      - name: Show the end of each log
+        if: failure()
+        run: tail -n 60 target/xtask/*.log
       - name: List what the checks take on trust
         run: cargo xtask trust
