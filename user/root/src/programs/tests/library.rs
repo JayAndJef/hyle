@@ -14,18 +14,21 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use protocol::memory::{Access, Limit, PAGE_SIZE};
+use abi::UntypedBlock;
+use protocol::memory::{Access, DeviceAccess, Limit, PAGE_SIZE};
 use protocol::programs::{Ending, Interrupt, ObjectKind, Permission, PortRange, StartAddress};
 use protocol::{Badge, Error, Message, ProgramNumber};
 
 use super::subject::{Arrived, Computer, Event, Given, Seen, Subject, Thread as SeenThread};
 use crate::fake::{ChunkState, Fake as Ram, Object};
 use crate::frames::ChunkNote;
-use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
+use crate::machine::{
+    Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
+};
 use crate::memory::{self, FrameNote, Memory, Program as MemoryNote};
 use crate::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
 use crate::programs::table::{Kept, Phase, State};
-use crate::programs::{Answers, Outside, Program, Programs, Sizes, Storage};
+use crate::programs::{self, Answers, Outside, Program, Programs, Sizes, Storage};
 
 /// The space for the notes of both servers, for one computer.
 #[derive(Debug)]
@@ -138,11 +141,25 @@ struct Real<'a> {
 impl<'a> Real<'a> {
     fn new(notes: &'a mut Notes, computer: Computer) -> Self {
         let archive = u32::try_from(super::ARCHIVE.div_ceil(PAGE_SIZE)).unwrap();
+        let devices = computer.devices.iter();
+        let devices: Vec<_> = devices
+            .map(|&(start, size)| UntypedBlock { start, size })
+            .collect();
         let (of_memory, of_programs) = notes.split();
+        let mut memory = Memory::new(of_memory).unwrap();
+        memory.add_devices(&devices);
+        let mut programs = Programs::new(of_programs).unwrap();
+        programs.set_computer(programs::Computer {
+            screen: computer.screen,
+            clock: computer.clock,
+            pages: computer.given,
+        });
+        let mut ram = Ram::new(chunks_of(computer), archive);
+        ram.add_devices(&devices);
         Self {
-            programs: Programs::new(of_programs).unwrap(),
-            memory: Memory::new(of_memory).unwrap(),
-            machine: Fake::new(Ram::new(chunks_of(computer), archive), computer.avx512),
+            programs,
+            memory,
+            machine: Fake::new(ram, computer.avx512),
             answers: Loop::default(),
         }
     }
@@ -261,8 +278,13 @@ impl Subject for Real<'_> {
     }
 
     fn can_reach(&self, program: u64, address: u64, access: Access) -> bool {
-        let place = self.machine.place_of(program);
-        place.is_some_and(|place| self.machine.ram.reach(place, address, access).is_some())
+        let Some(place) = self.machine.place_of(program) else {
+            return false;
+        };
+        let ram = &self.machine.ram;
+        let is_device = ram.device_page(place, address).is_some();
+        let is_allowed = is_device && access != Access::ReadExecute;
+        is_allowed || ram.reach(place, address, access).is_some()
     }
 
     fn write(&mut self, program: u64, address: u64, value: u64) -> bool {
@@ -404,6 +426,14 @@ impl Fake {
                 seen.memory.insert(*number);
             }
         }
+        for (place, address, physical, kind) in self.ram.device_mappings() {
+            let pages: &mut Vec<_> = seen.devices.entry(number(&place.index())).or_default();
+            pages.push((address, physical, kind));
+        }
+        for pages in seen.devices.values_mut() {
+            pages.sort_by_key(|(address, ..)| *address);
+        }
+        seen.device_pieces = self.ram.device_pieces().try_into().unwrap();
         seen
     }
 
@@ -637,6 +667,26 @@ impl Machine for Fake {
 
     fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access) {
         self.ram.map_borrowed(page, to, address, access);
+    }
+
+    fn split_device(&mut self, node: DeviceNode, size: u32, lower: u8) {
+        self.ram.split_device(node, size, lower);
+    }
+
+    fn clear_device(&mut self, node: DeviceNode) {
+        self.ram.clear_device(node);
+    }
+
+    fn make_device_pages(&mut self, node: DeviceNode, first: DevicePage, count: u16) {
+        self.ram.make_device_pages(node, first, count);
+    }
+
+    fn map_device(&mut self, page: DevicePage, place: Place, address: u64, access: DeviceAccess) {
+        self.ram.map_device(page, place, address, access);
+    }
+
+    fn unmap_device(&mut self, page: DevicePage) {
+        self.ram.unmap_device(page);
     }
 }
 

@@ -10,8 +10,8 @@ use std::fmt::Debug;
 use std::string::String;
 use std::vec::Vec;
 
-use protocol::memory::Access;
-use protocol::programs::{Ending, ObjectKind};
+use protocol::memory::{Access, DeviceAccess};
+use protocol::programs::{ClockRate, Ending, ObjectKind, Screen};
 use protocol::{Badge, Error, Message};
 
 /// A computer, and how much of it the kernel has given to the root program.
@@ -26,7 +26,16 @@ pub(super) struct Computer {
     /// 4,096. The limits then nearly always run out first, so some tests have fewer.
     pub(super) places: u64,
     pub(super) avx512: bool,
+    /// The Untypeds of device memory, by their addresses: the start, and the size as a power
+    /// of two.
+    pub(super) devices: &'static [(u64, u64)],
+    pub(super) screen: Option<Screen>,
+    pub(super) clock: ClockRate,
 }
+
+/// A Page of a device that a program can use: the address, the physical address, and the
+/// kind.
+pub(super) type DevicePage = (u64, u64, DeviceAccess);
 
 /// A capability that comes with a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +113,10 @@ pub(super) struct Seen {
     pub(super) interrupts: BTreeMap<u64, Vec<u64>>,
     /// Who has an AddressSpace.
     pub(super) memory: BTreeSet<u64>,
+    /// The Pages of devices that each program can use, by their addresses.
+    pub(super) devices: BTreeMap<u64, Vec<DevicePage>>,
+    /// How many pieces of 1 MiB hold these Pages.
+    pub(super) device_pieces: u64,
     /// How many Pages of RAM belong to nobody.
     pub(super) free: u64,
     /// How many pieces of 4 Pages are free as a whole.
@@ -121,6 +134,7 @@ impl Seen {
             && !self.ports.contains_key(&program)
             && !self.interrupts.contains_key(&program)
             && !self.memory.contains(&program)
+            && !self.devices.contains_key(&program)
             && !self
                 .connections
                 .iter()
@@ -171,7 +185,8 @@ pub(super) trait Subject: Debug {
     /// Lets the owner of a Notification take it back.
     fn take_back(&mut self, notification: u64);
 
-    /// Whether a program can use an address without a fault.
+    /// Whether a program can use an address without a fault. That can also be the memory of
+    /// a device.
     fn can_reach(&self, program: u64, address: u64, access: Access) -> bool;
 
     /// Writes to the start of a Page, as a program. Returns `false` for a fault.

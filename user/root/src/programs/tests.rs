@@ -8,12 +8,14 @@
 
 mod connecting;
 mod creating;
+mod devices;
 mod ending;
 mod families;
 mod hearing;
 mod interrupts;
 mod library;
 mod limits;
+mod looking;
 mod messages;
 mod mistakes;
 mod model;
@@ -28,10 +30,13 @@ use std::boxed::Box;
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec::Vec;
 
-use protocol::memory::{Limit, Request as MemoryRequest};
+use protocol::memory::{
+    Address, DeviceAccess, DeviceAddress, DeviceRange, Limit, PAGE_SIZE, Pages, Range,
+};
+use protocol::memory::{PIECE_PAGES, Place, Request as MemoryRequest};
 use protocol::programs::{
-    Answer, Ending, Interrupt, LAST_SLOT, ObjectKind, Permission, PortRange, Priority, Request,
-    StartAddress,
+    Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, Permission, PortRange,
+    Priority, Request, Screen, StartAddress,
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
@@ -75,6 +80,35 @@ const COMPUTER: Computer = Computer {
     ..computer(3600, 128 * 80 + 79)
 };
 
+/// The screen of the example of `screen`.
+const SCREEN: Screen = Screen {
+    address: 0x8000_0000,
+    width: 1280,
+    height: 800,
+    row_size: 5120,
+    bits_per_pixel: 32,
+    red: Colour { shift: 16, size: 8 },
+    green: Colour { shift: 8, size: 8 },
+    blue: Colour { shift: 0, size: 8 },
+};
+
+const CLOCK: ClockRate = ClockRate {
+    per_second: 3_000_000_000,
+    is_steady: true,
+};
+
+/// The device memory of all tests: small Untypeds and a hole in the first MiB, a large one
+/// with the screen, and one at the end of all addresses.
+const DEVICES: &[(u64, u64)] = &[
+    (0xa_0000, 17),
+    (0xc_0000, 12),
+    (0xc_2000, 13),
+    (0xe_0000, 17),
+    (0x10_0000, 20),
+    (0x8000_0000, 28),
+    ((1 << 47) - (1 << 30), 30),
+];
+
 /// Returns a computer on which the programs can use so many Pages together, and the kernel
 /// has given so many to the root program.
 const fn computer(pages: u64, given: u64) -> Computer {
@@ -84,6 +118,9 @@ const fn computer(pages: u64, given: u64) -> Computer {
         given,
         places,
         avx512: false,
+        devices: DEVICES,
+        screen: Some(SCREEN),
+        clock: CLOCK,
     }
 }
 
@@ -149,6 +186,48 @@ fn give_interrupt(program: u64, interrupt: u64) -> Request {
         program,
         interrupt: Interrupt::new(interrupt).unwrap(),
     }
+}
+
+fn device_range(address: u64, pages: u64) -> DeviceRange {
+    DeviceRange::new(DeviceAddress::new(address).unwrap(), pages).unwrap()
+}
+
+fn give_memory(program: u64, address: u64, pages: u64) -> Request {
+    Request::GiveMemory {
+        program,
+        range: device_range(address, pages),
+    }
+}
+
+/// Asks for device memory at an address, or at any if that is 0.
+fn map_device(physical: u64, pages: u64, access: DeviceAccess, address: u64) -> MemoryRequest {
+    let pages = Pages::new(pages).unwrap();
+    MemoryRequest::MapDevice {
+        device: DeviceAddress::new(physical).unwrap(),
+        access,
+        place: match address {
+            0 => Place::Any(pages),
+            _ => Place::At(Range::new(Address::new(address).unwrap(), pages).unwrap()),
+        },
+    }
+}
+
+fn unmap(address: u64, pages: u64) -> MemoryRequest {
+    let (address, pages) = (Address::new(address).unwrap(), Pages::new(pages).unwrap());
+    MemoryRequest::Unmap {
+        range: Range::new(address, pages).unwrap(),
+    }
+}
+
+fn set_name(program: u64, text: &str) -> Request {
+    Request::SetName {
+        program,
+        name: name(text),
+    }
+}
+
+fn allow_inspect(program: u64) -> Request {
+    Request::AllowInspect { program }
 }
 
 fn offer(text: &str) -> Request {
@@ -527,6 +606,15 @@ impl<'a> World<'a> {
         for number in small.chain(seen.ports.keys()).chain(seen.interrupts.keys()) {
             assert!(seen.endpoints.contains(number), "{number} is gone");
         }
+        // No Page of a device is mapped twice, and what is mapped belongs to somebody.
+        let pages = seen.devices.values().flatten();
+        let physical: BTreeSet<u64> = pages.clone().map(|(_, physical, _)| *physical).collect();
+        assert_eq!(physical.len(), pages.count(), "a Page is mapped twice");
+        let owners: BTreeSet<u64> = seen.devices.keys().copied().collect();
+        assert!(owners.is_subset(&seen.memory), "{owners:?}");
+        let pieces = physical.iter().map(|at| at / (PIECE_PAGES * PAGE_SIZE));
+        let pieces = pieces.collect::<BTreeSet<_>>().len();
+        assert_eq!(seen.device_pieces, u64::try_from(pieces).unwrap());
         // A kept request gets its answer as soon as the Thread is gone.
         assert!(self.open.is_subset(&threads), "somebody waits for ever");
         if is_settled {
