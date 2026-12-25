@@ -9,7 +9,9 @@
 mod computer;
 mod copying;
 mod linux;
+mod linux_texts;
 mod listing;
+mod little_memory;
 mod long_paths;
 mod no_reader;
 mod others_on_paper;
