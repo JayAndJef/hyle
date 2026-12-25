@@ -3,8 +3,8 @@
 //! `docs/design/root.md` describes both sides. As a trait, it also lets the tests of this
 //! module run without the real memory server.
 
-use protocol::Error;
 use protocol::memory::{Access, Answer, DeviceRange, Limit, Request};
+use protocol::{Error, ProgramNumber};
 
 pub use crate::memory::{Fill, ObjectFrames, Others, Outcome};
 
@@ -23,6 +23,20 @@ pub trait MemoryServer {
     /// Returns whether all of this is device memory that the kernel has given to the root
     /// program.
     fn has_device_memory(&self, range: DeviceRange) -> bool;
+
+    /// Lets the program at a place have RAM that a device can use too.
+    ///
+    /// # Errors
+    /// [`Error::LimitReached`] if 16 others have or had this permission, and nobody has called
+    /// [`device_is_off`](Self::device_is_off) for them.
+    fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error>;
+
+    /// Frees all RAM that the device of the program with this number could use. Returns how many
+    /// Pages the program had asked for.
+    ///
+    /// # Errors
+    /// Those that `docs/spec/process-server.md` lists for `device_is_off`, but for the first one.
+    fn device_is_off(&mut self, machine: &mut impl Machine, number: u64) -> Result<u64, Error>;
 
     /// Makes the memory of a new program: AddressSpace, stack and CapTable, and chooses the
     /// frames for its Thread and objects. Its whole limit counts for `creator`. Only `init`
@@ -119,6 +133,14 @@ impl MemoryServer for Memory<'_> {
 
     fn has_device_memory(&self, range: DeviceRange) -> bool {
         self.has_device_memory(range)
+    }
+
+    fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error> {
+        self.allow_device_pages(place, number)
+    }
+
+    fn device_is_off(&mut self, machine: &mut impl Machine, number: u64) -> Result<u64, Error> {
+        self.device_is_off(machine, number)
     }
 
     fn create(

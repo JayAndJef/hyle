@@ -122,6 +122,7 @@ fn any_path() -> impl Strategy<Value = Text> {
     let wrong = select(vec![
         Text::new(""),
         Text::new("a\0"),
+        Text::new("a:b"),
         Text::new(b"a/\xff"),
         Text::new([b'n'; 253]),
         Text::new([b'/'; 1_025]),

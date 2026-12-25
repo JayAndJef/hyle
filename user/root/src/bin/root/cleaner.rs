@@ -50,7 +50,7 @@ extern "C" fn clean(_: u64) -> ! {
 
 /// Makes the Thread and starts it. It sends its first request as soon as the caller waits for
 /// messages.
-pub fn start(supply: &Supply) {
+pub fn start(supply: &mut Supply) {
     supply.make(object::THREAD, 11, 1, CLEANER);
     let thread = ThreadNumber::default();
     let program = programs::CLEANER;

@@ -250,7 +250,7 @@ fn parent(path: &str) -> &str {
 fn is_name(bytes: &[u8]) -> bool {
     let is_text = str::from_utf8(bytes).is_ok();
     let is_special = [&b"."[..], b".."].contains(&bytes);
-    let has_wrong = bytes.contains(&b'/') || bytes.contains(&0);
+    let has_wrong = [b'/', b':', 0].iter().any(|byte| bytes.contains(byte));
     (1..=252).contains(&bytes.len()) && is_text && !is_special && !has_wrong
 }
 
@@ -968,7 +968,7 @@ impl Model {
         match request {
             Request::Describe(protocol) => {
                 used = 2;
-                assert_eq!((one, two), (*protocol, 1));
+                assert_eq!((one, two), (*protocol, 2));
             }
             Request::Buffer(_) => {
                 used = 2;

@@ -3,6 +3,9 @@
 //!
 //! [`command!`](crate::command!) makes the start of such a program.
 
+use core::fmt::{self, Write as _};
+
+use protocol::pipes::NO_READER_CODE;
 use protocol::start_page::{self, Streams};
 use protocol::{Failure, Name};
 
@@ -108,20 +111,31 @@ pub fn stderr() -> Writer<'static> {
     start::command().map_or_else(|| Writer::to_log(Log::new()), Command::stderr)
 }
 
+/// Prints to `stdout` of this program, for [`print!`](crate::print). If nobody can ever read the
+/// text, the program ends with the code [`NO_READER_CODE`].
+pub fn print(text: fmt::Arguments<'_>) {
+    let mut out = stdout();
+    // `Writer` never returns an error here.
+    let _ = out.write_fmt(text);
+    if out.has_no_reader() {
+        Root::new().exit(NO_READER_CODE);
+    }
+}
+
 /// Prints text to `stdout`. A program without a start page prints to the log.
 ///
-/// If the text cannot be printed, it is lost. [`Command::stdout`] tells of that.
+/// If `stdout` leads to a pipe without a reader, the program ends with the code 141. If the text
+/// cannot be printed for another reason, it is lost. [`Command::stdout`] tells of that.
 #[macro_export]
 macro_rules! print {
-    ($($text:tt)*) => {{
-        use core::fmt::Write as _;
-        // `Writer` never returns an error here.
-        let _ = write!($crate::command::stdout(), $($text)*);
-    }};
+    ($($text:tt)*) => {
+        $crate::command::print(format_args!($($text)*))
+    };
 }
 
 /// Prints a line to `stdout`. A program without a start page prints to the log, and so does a
-/// server. Nothing happens if it may not connect to `log`, or if there is no such service.
+/// server. Nothing happens if it may not connect to `log`, or if there is no such service. If
+/// nobody can ever read the text, it does the same as [`print!`](crate::print).
 ///
 /// [`say!`](crate::say) asks the kernel instead, which works only in tests of the kernel.
 ///
@@ -131,11 +145,12 @@ macro_rules! print {
 /// ```
 #[macro_export]
 macro_rules! println {
-    ($($text:tt)*) => {{
-        use core::fmt::Write as _;
-        // `Writer` never returns an error here.
-        let _ = writeln!($crate::command::stdout(), $($text)*);
-    }};
+    () => {
+        $crate::command::print(format_args!("\n"))
+    };
+    ($($text:tt)*) => {
+        $crate::command::print(format_args!("{}\n", format_args!($($text)*)))
+    };
 }
 
 /// Prints text to `stderr`. Otherwise like [`print!`](crate::print).

@@ -3,6 +3,7 @@
 use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
+use core::sync::atomic::{Ordering, fence};
 
 use protocol::memory::{
     Access, Address, Answer, DeviceAccess, DeviceAddress, DeviceRange, Limit, MAP_END, MAP_START,
@@ -11,7 +12,7 @@ use protocol::memory::{
 use protocol::{Argument, Error, Failure, ProgramNumber};
 
 use super::{Root, pieces};
-use crate::buffer::{Buffer, OutsideBuffer};
+use crate::buffer::{Buffer, OutsideBuffer, Word};
 use crate::calls::{ClientCalls, SystemCalls};
 
 /// The calls with which a program asks the root program and uses the memory that it gets.
@@ -158,10 +159,98 @@ impl DeviceMapping {
         self.contents.write(place, bytes)
     }
 
+    /// Reads a register in one step. Reading can change something in the device.
+    ///
+    /// # Errors
+    /// [`OutsideBuffer`] if it does not exist, or if `place` is not a multiple of its size.
+    pub fn read_register<W: Word>(&self, place: u64) -> Result<W, OutsideBuffer> {
+        self.contents.read_word(place)
+    }
+
+    /// Writes to a register in one step. If the memory was mapped as
+    /// [`DeviceAccess::Registers`], the device gets everything in the order in which it was
+    /// written.
+    ///
+    /// # Errors
+    /// As for [`read_register`](Self::read_register). Nothing has changed then.
+    pub fn write_register<W: Word>(&self, place: u64, word: W) -> Result<(), OutsideBuffer> {
+        self.contents.write_word(place, word)
+    }
+
     /// Sends everything to the device that the processor has collected.
     pub fn finish(&self) {
         // SAFETY: the instruction only waits. It changes no memory and no register.
         unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+    }
+}
+
+/// RAM that a device can read and write too, until [`Root::unmap_device_pages`] or until this
+/// program ends.
+///
+/// The device can change it at any time, so the value gives out no reference.
+#[derive(Debug)]
+#[must_use = "without it, nobody can use the memory or give it back"]
+pub struct DevicePages {
+    /// Where it starts in this program.
+    address: Address,
+    /// Where it starts for the device.
+    device: DeviceAddress,
+    /// How many Pages it has.
+    pages: Pages,
+    /// Copies in and out.
+    contents: Buffer,
+}
+
+impl DevicePages {
+    /// Returns the address of the first Page for the device. It means nothing to this program.
+    #[must_use]
+    pub const fn device(&self) -> DeviceAddress {
+        self.device
+    }
+
+    /// Returns how many bytes there are.
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        self.contents.size()
+    }
+
+    /// Fills `copy` with the bytes from `place` on.
+    ///
+    /// # Errors
+    /// [`OutsideBuffer`] if one of them does not exist. `copy` has not changed then.
+    pub fn read(&self, place: u64, copy: &mut [u8]) -> Result<(), OutsideBuffer> {
+        self.contents.read(place, copy)
+    }
+
+    /// Copies `bytes` to the bytes from `place` on.
+    ///
+    /// # Errors
+    /// [`OutsideBuffer`] if one of them does not exist. Nothing has changed then.
+    pub fn write(&self, place: u64, bytes: &[u8]) -> Result<(), OutsideBuffer> {
+        self.contents.write(place, bytes)
+    }
+
+    /// Reads a number in one step, so that it is not half old and half new.
+    ///
+    /// # Errors
+    /// [`OutsideBuffer`] if it does not exist, or if `place` is not a multiple of its size.
+    pub fn read_word<W: Word>(&self, place: u64) -> Result<W, OutsideBuffer> {
+        self.contents.read_word(place)
+    }
+
+    /// Writes a number in one step.
+    ///
+    /// # Errors
+    /// As for [`read_word`](Self::read_word). Nothing has changed then.
+    pub fn write_word<W: Word>(&self, place: u64, word: W) -> Result<(), OutsideBuffer> {
+        self.contents.write_word(place, word)
+    }
+
+    /// Keeps the order: the device sees everything that was written before this call no later
+    /// than what is written after it, and what is read after it is not older than what was read
+    /// before.
+    pub fn keep_order(&self) {
+        fence(Ordering::SeqCst);
     }
 }
 
@@ -492,6 +581,56 @@ impl<C: RootCalls> Root<C> {
         // nobody else knows its address.
         let contents = unsafe { Buffer::new(self.calls.find(start), pages) };
         Ok(DeviceMapping { contents })
+    }
+
+    /// Gets RAM that a device can use too, at an address that is free. It lies in one piece for
+    /// the device, is full of zeros, and counts towards the limit.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::InvalidArgument`] with [`Argument::Word1`] if there are more than 4 Pages.
+    /// - [`Error::NotAllowed`] if this program may not have such RAM.
+    /// - [`Error::LimitReached`] if this program would have more than its limit, more than 128
+    ///   ranges, or more than 64 of this kind, together with those that it has given back.
+    /// - [`Error::OutOfMemory`] if there is not enough free RAM in one piece.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use protocol::memory::Pages;
+    /// use runtime::root::Root;
+    ///
+    /// let memory = Root::new().device_pages(Pages::new(1).unwrap())?;
+    /// assert_eq!(memory.write(0, b"a command"), Ok(()));
+    /// // The driver tells the device to read the command from here.
+    /// let place = memory.device().get();
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn device_pages(&self, pages: Pages) -> Result<DevicePages, Failure> {
+        let place = Place::Any(pages);
+        let answer = self.connection.ask(&Request::DevicePages { place })?;
+        let Answer::DevicePages { address, device } = answer else {
+            return Err(Failure::Malformed);
+        };
+        let count = usize::try_from(pages.get()).unwrap_or(usize::MAX);
+        // SAFETY: as in `mapping`. The device can change the memory at any time, which a
+        // `Buffer` allows.
+        let contents = unsafe { Buffer::new(self.calls.find(address), count) };
+        Ok(DevicePages {
+            address,
+            device,
+            pages,
+            contents,
+        })
+    }
+
+    /// Gives RAM for a device back. Nobody else gets it before `init` has said that
+    /// [the device is off](Self::device_is_off).
+    ///
+    /// # Errors
+    /// Only those that every function has.
+    pub fn unmap_device_pages(&self, memory: DevicePages) -> Result<(), Failure> {
+        let DevicePages { address, pages, .. } = memory;
+        self.unmap_piece(address, 0, pages.get())
     }
 
     /// Returns how much memory this program has, and how much it may have.

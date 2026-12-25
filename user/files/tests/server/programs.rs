@@ -10,8 +10,8 @@ fn describe_names_both_protocols() {
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let program = world.new_program(20, 1);
-    assert_eq!(program.ask(0x5_0000, &[]), Ok([5, 1, 0, 0]));
-    assert_eq!(program.ask(0x6_0000, &[]), Ok([6, 1, 0, 0]));
+    assert_eq!(program.ask(0x5_0000, &[]), Ok([5, 2, 0, 0]));
+    assert_eq!(program.ask(0x6_0000, &[]), Ok([6, 2, 0, 0]));
 }
 
 #[test]

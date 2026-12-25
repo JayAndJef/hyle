@@ -70,6 +70,7 @@
 mod badge;
 pub mod clock;
 pub mod common;
+pub mod disk;
 mod error;
 pub mod example;
 pub mod files;
@@ -78,6 +79,8 @@ pub mod log;
 pub mod memory;
 mod message;
 mod name;
+pub mod pci;
+pub mod pipes;
 pub mod power;
 pub mod programs;
 pub mod screen;

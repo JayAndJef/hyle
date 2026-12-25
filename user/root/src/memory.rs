@@ -18,9 +18,11 @@
 //! | `share`, `usage`, `describe` | Nothing |
 //! | `map_device` | 256 Pages of a device and 6 PageTables. Up to 2 new pieces, for which 53 Untypeds are split and 512 Pages made |
 //! | `map_shared` | 3 rooms and 6 PageTables |
-//! | `unmap` | The 256 Pages of the request. Up to 128 shares end, with 3 rooms each. Up to 32 borrowed ranges disappear, with 3 rooms, and 256 Pages if their shares have ended before. Up to 64 ranges of device memory disappear, with 766 Pages and 63 pieces |
+//! | `device_pages` | 1 chunk with 4 Pages, and 6 PageTables |
+//! | `unmap` | The 256 Pages of the request. Up to 128 shares end, with 3 rooms each. Up to 32 borrowed ranges disappear, with 3 rooms, and 256 Pages if their shares have ended before. Up to 64 ranges of device memory disappear, with 766 Pages and 63 pieces, and up to 64 with RAM for a device, with 4 Pages each |
 //! | A page fault | 1 frame |
 //! | One step of [`Memory::end`] | 256 Pages, or as many shares. Up to 2 pieces of device memory |
+//! | [`Memory::device_is_off`] | 64 chunks |
 //!
 //! A **room** is a block of 8 KiB for the capabilities of borrowed Pages. It can hold up to
 //! 127 mappings, and the kernel removes each of them. So if several programs have borrowed
@@ -36,6 +38,7 @@
 mod check;
 mod devices;
 mod index;
+mod lent;
 mod list;
 mod program;
 mod ranges;
@@ -48,19 +51,19 @@ use protocol::memory::{
     SharedAccess, TABLE_PAGES, VERSION,
 };
 use protocol::programs::{FillRange, SourceAddress};
-use protocol::{Argument, Error};
+use protocol::{Argument, Error, ProgramNumber};
 
 pub use self::index::FrameNote;
+pub use self::lent::DriverNote;
 pub use self::program::Program;
 
 use self::devices::Devices;
 use self::index::{Index, Key, Progress, table_number};
+use self::lent::Lent;
 use self::program::{Borrow, Core, SHARES, Share, ShareEntry, ShareNumber};
-use self::ranges::{ProgramRange, Source, Span, allows};
+use self::ranges::{PackedFrame, ProgramRange, Source, Span, allows};
 use crate::chain::{Linked, Links};
-#[cfg(feature = "fake")]
-use crate::frames::FRAMES_PER_CHUNK;
-use crate::frames::{ChunkNote, Frames, Need, frames_in};
+use crate::frames::{ChunkNote, FRAMES_PER_CHUNK, Frames, Need, frames_in};
 use crate::machine::{Borrowed, Contents, Frame, Machine, PLACES, Parts, Place, places_for};
 
 /// The Pages of the stack.
@@ -170,7 +173,8 @@ impl Sizes {
 /// # Examples
 /// ```
 /// use root::frames::ChunkNote;
-/// use root::memory::{FrameNote, Memory, Program, Sizes, Storage};
+/// use protocol::programs::MAX_DEVICE_PROGRAMS;
+/// use root::memory::{DriverNote, FrameNote, Memory, Program, Sizes, Storage};
 ///
 /// // 1 MiB of RAM.
 /// let sizes = Sizes::new(64).unwrap();
@@ -178,6 +182,7 @@ impl Sizes {
 ///     chunks: &mut vec![ChunkNote::EMPTY; sizes.chunks],
 ///     frames: &mut vec![FrameNote::EMPTY; sizes.frames],
 ///     programs: &mut vec![Program::EMPTY; sizes.programs],
+///     drivers: &mut [DriverNote::EMPTY; MAX_DEVICE_PROGRAMS],
 /// })
 /// .map(|memory| memory.free_pages());
 /// assert_eq!(memory, Some(256));
@@ -190,6 +195,9 @@ pub struct Storage<'a> {
     pub frames: &'a mut [FrameNote],
     /// One for each place, so this decides how many programs there can be.
     pub programs: &'a mut [Program],
+    /// One for each program that can have RAM for a device. There must be
+    /// [`MAX_DEVICE_PROGRAMS`](protocol::programs::MAX_DEVICE_PROGRAMS).
+    pub drivers: &'a mut [DriverNote],
 }
 
 /// Where a Page of a program is.
@@ -216,6 +224,8 @@ pub struct Memory<'a> {
     next_share: u64,
     /// Which device memory is mapped.
     devices: Devices,
+    /// Which RAM devices can use.
+    lent: Lent<'a>,
 }
 
 /// Returns how many blocks of 8 KiB the capabilities for this many borrowed Pages need.
@@ -249,6 +259,7 @@ impl<'a> Memory<'a> {
             chunks,
             frames,
             programs,
+            drivers,
         } = storage;
         let sizes = Sizes::new(chunks.len())?;
         if sizes.frames != frames.len() || !(1..=PLACES).contains(&programs.len()) {
@@ -263,6 +274,7 @@ impl<'a> Memory<'a> {
             programs,
             next_share: 1,
             devices: Devices::new(),
+            lent: Lent::new(drivers)?,
         })
     }
 
@@ -278,6 +290,33 @@ impl<'a> Memory<'a> {
     #[must_use]
     pub fn has_device_memory(&self, range: DeviceRange) -> bool {
         self.devices.has(Span::of_device(range))
+    }
+
+    /// Lets the program at a place have RAM that a device can use too. Twice is the same as once.
+    ///
+    /// # Errors
+    /// - [`Error::Gone`] if there is no program at this place.
+    /// - [`Error::LimitReached`] if 16 others have or had this permission, and nobody has called
+    ///   [`device_is_off`](Self::device_is_off) for them.
+    pub fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error> {
+        self.program(place).ok_or(Error::Gone)?;
+        self.lent.allow(place, number)
+    }
+
+    /// Frees all RAM that the device of a program could use. The caller promises that the device
+    /// writes to no RAM any more. Returns how many Pages the program had asked for.
+    ///
+    /// # Errors
+    /// - [`Error::NotFound`] if the program had no permission, or if this was called before.
+    /// - [`Error::NotAllowed`] if something is left of the program itself.
+    pub fn device_is_off(&mut self, machine: &mut impl Machine, number: u64) -> Result<u64, Error> {
+        let (chunks, pages) = self.lent.forget(number)?;
+        for chunk in chunks.as_slice() {
+            for frame in chunk.frames() {
+                self.frames.give_back(machine, frame);
+            }
+        }
+        Ok(pages)
     }
 
     /// Returns how many Pages count for the program at a place, as `usage` says. It is 0 if
@@ -486,6 +525,7 @@ impl<'a> Memory<'a> {
                 access,
                 place: target,
             } => self.map_device(machine, place, (device, access), target, others),
+            Request::DevicePages { place: target } => self.device_pages(machine, place, target),
         }
     }
 
@@ -550,7 +590,9 @@ impl<'a> Memory<'a> {
             };
             let before = self.free_pages();
             let count = match range.source {
-                Source::Own | Source::Device { .. } => range.span.count.min(room),
+                Source::Own | Source::Device { .. } | Source::Lent { .. } => {
+                    range.span.count.min(room)
+                }
                 // A borrowed range disappears as a whole. So its new Pages, which can be as
                 // many as one step may free, go before the PageTables.
                 Source::Borrowed(_) if range.span.count > left => return Some(()),
@@ -582,6 +624,9 @@ impl<'a> Memory<'a> {
                 // None of these Pages becomes free RAM, but all of them are work.
                 let work = pieces.saturating_mul(PIECE_PAGES).saturating_add(count);
                 left = left.saturating_sub(work);
+            }
+            if range.is_lent() {
+                left = left.saturating_sub(count);
             }
             left = left.saturating_sub(self.free_pages().saturating_sub(before));
         }
@@ -625,6 +670,7 @@ impl<'a> Memory<'a> {
         debug_assert_eq!(rest, (CORE_PAGES, 0), "{place:?} still has something");
         let core = program.core.take();
         program.reset();
+        self.lent.end(place);
         let core = core?;
         machine.clear(core.address_space);
         self.frames.give_back(machine, core.address_space);
@@ -817,8 +863,18 @@ impl<'a> Memory<'a> {
                 };
                 pieces = self.devices.unmap(machine, pages);
             }
+            Source::Lent { first } => {
+                let offset = part.first.checked_sub(range.span.first)?;
+                let first = first.get().0.checked_add(u32::try_from(offset).ok()?)?;
+                // The device can still write to them. So `lent` keeps them.
+                for (frame, _) in (first..).zip(0..part.count) {
+                    machine.clear(Frame(frame));
+                }
+                self.count(place, |used| used.saturating_sub(part.count));
+            }
         }
-        // Pages of a device have no frames, so this does nothing for them.
+        // These Pages are not in the tree if they belong to a device or are lent to one, so this
+        // does nothing for them.
         self.free_pages_in(machine, place, part);
         self.leave_tables(machine, place, part);
         self.program_mut(place)?.ranges.remove(part)?;
@@ -878,6 +934,72 @@ impl<'a> Memory<'a> {
         program.ranges.insert(new).ok_or(Error::LimitReached)?;
         Ok(Answer::MapDevice {
             address: range.address(),
+        })
+    }
+
+    /// Carries out `device_pages`. Each range gets a chunk of its own, so that its Pages lie next
+    /// to each other. What it does not need of the chunk stays empty.
+    fn device_pages(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        target: Target,
+    ) -> Result<Answer, Error> {
+        let has_most = match self.lent.check(place) {
+            Ok(()) => false,
+            Err(Error::LimitReached) => true,
+            Err(error) => return Err(error),
+        };
+        let range = match target {
+            Target::At(range) => range,
+            Target::Any(count) => self.choose(place, count)?,
+        };
+        let span = Span::of(range);
+        let program = self.program(place).ok_or(Error::Gone)?;
+        if program.ranges.first_in(span).is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let tables = self.missing_tables(place, span);
+        let more = tables
+            .saturating_mul(TABLE_PAGES)
+            .saturating_add(span.count);
+        if has_most || program.ranges.is_full() || program.used.saturating_add(more) > program.limit
+        {
+            return Err(Error::LimitReached);
+        }
+        let need = Need {
+            chunks: 1,
+            halves: tables,
+            frames: 0,
+        };
+        if !self.frames.fits(need) || span.count > u64::from(FRAMES_PER_CHUNK) {
+            return Err(Error::OutOfMemory);
+        }
+
+        let chunk = self.frames.take_quarters(machine);
+        let chunk = chunk.ok_or(Error::OutOfMemory)?;
+        let added = self.lent.add(place, chunk, span.count);
+        added.ok_or(Error::LimitReached)?;
+        self.enter_tables(machine, place, span)?;
+        for (frame, page) in chunk.frames().zip(span.first..span.end()) {
+            machine.make_page(frame, Contents::Empty);
+            let address = page.saturating_mul(PAGE_SIZE);
+            machine.map_page(frame, place, address, Access::ReadWrite);
+        }
+        self.count(place, |used| used.saturating_add(span.count));
+        let first = chunk.first_frame();
+        let new = ProgramRange {
+            span,
+            access: Access::ReadWrite,
+            source: Source::Lent {
+                first: PackedFrame::new(first),
+            },
+        };
+        let program = self.program_mut(place).ok_or(Error::Gone)?;
+        program.ranges.insert(new).ok_or(Error::LimitReached)?;
+        Ok(Answer::DevicePages {
+            address: range.address(),
+            device: DeviceAddress::new(machine.device_address(first)).ok_or(Error::OutOfMemory)?,
         })
     }
 
@@ -1086,7 +1208,7 @@ impl<'a> Memory<'a> {
     /// Returns with what a Page must be filled to be a copy of this one.
     ///
     /// Fails with [`Error::NotFound`] if the program has no such Page, if another one shares or
-    /// has shared it, or if it belongs to a device.
+    /// has shared it, or if it belongs to a device or is lent to one.
     fn contents(&self, place: Place, page: u64) -> Result<Contents, Error> {
         let area = self.area(place, page).ok_or(Error::NotFound)?;
         // What the Page holds if it has never been used.
@@ -1123,7 +1245,7 @@ impl<'a> Memory<'a> {
         wanted: Access,
     ) -> Option<()> {
         let area = self.area(place, page)?;
-        let is_device = matches!(area, Area::Range(range) if range.is_device());
+        let is_there = matches!(area, Area::Range(range) if range.is_device() || range.is_lent());
         let (access, contents, borrowed) = match area {
             Area::Stack => (Access::ReadWrite, Contents::Empty, None),
             Area::Archive(number) => (Access::Read, Contents::Archive(number), None),
@@ -1135,7 +1257,7 @@ impl<'a> Memory<'a> {
         if !allows(access, wanted) {
             return None;
         }
-        if is_device {
+        if is_there {
             // It has been mapped with its range, so there is nothing to do.
             return Some(());
         }

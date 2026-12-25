@@ -5,7 +5,7 @@ use core::num::NonZeroU64;
 use abi::SlotName;
 use protocol::memory::{Access, Address, DeviceRange, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Overview,
+    Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Overview, PciArea,
     Permission, PortRange, Priority, ProgramNote, Request, Screen, SourceAddress, StartAddress,
 };
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
@@ -713,6 +713,50 @@ impl<C: RootCalls> Root<C> {
         let program = client.get();
         match self.connection.ask(&Request::Creator { program })? {
             Answer::Creator { creator } => Ok(creator),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns where the settings of the PCI devices are, or `None` if the firmware does not
+    /// say it.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if this program is not `init`.
+    pub fn pci_area(&self) -> Result<Option<PciArea>, Failure> {
+        match self.connection.ask(&Request::PciArea)? {
+            Answer::PciArea { area } => Ok(area),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Lets a new program have [RAM for a device](Self::device_pages). Such a program must be
+    /// trusted completely: its device can write to any RAM.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
+    ///   `init`.
+    /// - [`Error::LimitReached`] if 16 others have the permission, or have left Pages for which
+    ///   nobody has called [`device_is_off`](Self::device_is_off).
+    pub fn allow_device_pages(&self, program: ProgramNumber) -> Result<(), Failure> {
+        let program = program.get();
+        self.done(&Request::AllowDevicePages { program })
+    }
+
+    /// Promises that the device of a program that has ended writes to no RAM any more, so that
+    /// others can get its Pages. Returns how many there are.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotAllowed`] if this program is not `init`.
+    /// - [`Error::NotFound`] if the other one had no permission for such Pages, or if this was
+    ///   called for it before.
+    /// - [`Error::NotAllowed`] if it has not ended yet, with all that belongs to it.
+    pub fn device_is_off(&self, program: ProgramNumber) -> Result<u64, Failure> {
+        let program = program.get();
+        match self.connection.ask(&Request::DeviceIsOff { program })? {
+            Answer::DeviceIsOff { pages } => Ok(pages),
             _ => Err(OTHER_ANSWER),
         }
     }

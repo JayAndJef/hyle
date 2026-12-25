@@ -15,14 +15,14 @@ pub use path::{MAX_FROM_TOP, MAX_NAME, MAX_PATH, check_name, check_path};
 
 use crate::badge::ProgramNumber;
 use crate::common::{BUFFER, Buffer, DESCRIBE, Description};
-use crate::error::{Argument, Error, ErrorNumber, Failure};
+use crate::error::{Argument, Error, Failure, own_error};
 use crate::message::{Message, TypedAnswer, TypedRequest};
 
 /// The number of this protocol.
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(6).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The name of the service.
 pub const SERVICE: &str = "files";
@@ -78,6 +78,9 @@ pub const TOO_FAR: Error = own_error(104);
 /// From the top of the tree on, the path has more than [`MAX_FROM_TOP`] bytes.
 pub const PATH_TOO_LONG: Error = own_error(105);
 
+/// The disk does not work.
+pub const DISK_FAILED: Error = own_error(106);
+
 /// How many Pages the buffer has.
 pub const BUFFER_PAGES: u64 = 16;
 
@@ -92,15 +95,6 @@ pub const DEFAULT_LIMIT: u64 = 4_096;
 
 /// How many programs the server can serve at once.
 pub const MAX_CLIENTS: usize = 128;
-
-/// Returns an error that only this protocol has.
-const fn own_error(number: u64) -> Error {
-    match ErrorNumber::new(number) {
-        Some(number) => Error::Other(number),
-        // No number above is one of the errors that all servers share.
-        None => Error::UnknownOperation,
-    }
-}
 
 /// Everything that a client can ask.
 ///

@@ -24,7 +24,7 @@ pub use chip::Device;
 use core::mem;
 
 use abi::SlotName;
-use protocol::clock::{Answer, MAX_LISTENING, MAX_SLEEPING, Request, VERSION};
+use protocol::clock::{Answer, MAX_LISTENING, MAX_SLEEPING, Request, VERSION, Zone};
 use protocol::programs::ClockRate;
 use protocol::{Error, Failure, ProgramNumber};
 use runtime::calls::SystemCalls;
@@ -66,6 +66,8 @@ pub struct ClockServer<D, C = SystemCalls> {
     clients: Clients<Client, PLACES, C>,
     /// Slots for their Notifications.
     slots: FreeSlots,
+    /// The time zone of the user. The server itself never needs it.
+    zone: Zone,
 }
 
 impl<D: Device, C: RootCalls> ClockServer<D, C> {
@@ -85,6 +87,7 @@ impl<D: Device, C: RootCalls> ClockServer<D, C> {
             time: Time::new(device, rate),
             clients: Clients::new(root, notification)?,
             slots,
+            zone: Zone::default(),
         })
     }
 
@@ -215,6 +218,14 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
                 let answer = self.alarm(call.client(), milliseconds)?;
                 self.set_ticking();
                 answer
+            }
+            Request::Zone => Answer::Zone(self.zone),
+            Request::SetZone(zone) => {
+                if call.client() != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                self.zone = zone;
+                Answer::SetZone
             }
         };
         Ok(Outcome::Answer(answer))

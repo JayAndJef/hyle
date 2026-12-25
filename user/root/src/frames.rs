@@ -5,7 +5,42 @@
 //! one for each size of the split chunks that have a free block. So taking and giving back
 //! a block takes the same few steps, however much RAM there is.
 
+use protocol::memory::PAGE_SIZE;
+
 use crate::machine::{Chunk, Frame, Machine, Parts};
+
+/// Chunks whose RAM lies in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// The first of them. The run ends where the next one begins.
+    pub first: Chunk,
+    /// The physical address of the first one.
+    pub address: u64,
+}
+
+/// Returns the physical address of a frame, or `None` if it is in none of the runs. They are
+/// sorted by their first chunks.
+///
+/// # Examples
+/// ```
+/// use root::frames::{Run, address_of};
+/// use root::machine::{Chunk, Frame};
+///
+/// let runs = [
+///     Run { first: Chunk(0), address: 0x80_0000 },
+///     Run { first: Chunk(10), address: 0x10_0000 },
+/// ];
+/// // The second frame of chunk 9, and the first one of chunk 11.
+/// assert_eq!(address_of(&runs, Frame(37)), Some(0x82_5000));
+/// assert_eq!(address_of(&runs, Frame(44)), Some(0x10_4000));
+/// ```
+#[must_use]
+pub fn address_of(runs: &[Run], frame: Frame) -> Option<u64> {
+    let after = runs.partition_point(|run| run.first.first_frame() <= frame);
+    let run = runs.get(after.checked_sub(1)?)?;
+    let offset = u64::from(frame.0.checked_sub(run.first.first_frame().0)?);
+    run.address.checked_add(offset.checked_mul(PAGE_SIZE)?)
+}
 
 /// How many frames a chunk has.
 pub const FRAMES_PER_CHUNK: u32 = 4;
@@ -189,6 +224,14 @@ impl<'a> Frames<'a> {
     /// Takes a block of 16 KiB. Returns `None` if no chunk is free.
     pub fn take_chunk(&mut self) -> Option<Chunk> {
         self.take_free(State::Whole, 0)
+    }
+
+    /// Takes all four blocks of a chunk in quarters, so that they lie next to each other. Returns
+    /// `None` if no chunk is free. Each of them goes back with [`give_back`](Self::give_back).
+    pub fn take_quarters(&mut self, machine: &mut impl Machine) -> Option<Chunk> {
+        let chunk = self.take_free(State::Split(Parts::Quarters), 0)?;
+        machine.split(chunk, Parts::Quarters);
+        Some(chunk)
     }
 
     /// Takes a block of 8 or 4 KiB. Returns `None` if none is free, and no chunk to split

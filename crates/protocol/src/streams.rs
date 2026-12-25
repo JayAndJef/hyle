@@ -1,5 +1,5 @@
-//! Protocol 5: reads and writes bytes in pieces. The file server and the terminals serve it,
-//! next to a protocol of their own.
+//! Protocol 5: reads and writes bytes in pieces. The file server, the terminals and the
+//! pipes serve it, next to a protocol of their own.
 //!
 //! `docs/spec/streams.md` specifies it.
 
@@ -14,7 +14,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(5).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The number of [`Request::Read`].
 pub const READ: u16 = 16;
@@ -114,9 +114,11 @@ pub enum Kind {
     File(NonZeroU64),
     /// A terminal.
     Terminal,
+    /// A pipe.
+    Pipe,
     /// Something that this version does not know.
     Other {
-        /// Its number, from 3 on.
+        /// Its number, from 4 on.
         kind: u64,
         /// What the server says about it.
         detail: u64,
@@ -129,6 +131,7 @@ impl Kind {
         match self {
             Self::File(number) => (1, number.get()),
             Self::Terminal => (2, 0),
+            Self::Pipe => (3, 0),
             Self::Other { kind, detail } => (kind, detail),
         }
     }
@@ -139,7 +142,8 @@ impl Kind {
             (0, _) => None,
             (1, number) => NonZeroU64::new(number).map(Self::File),
             (2, 0) => Some(Self::Terminal),
-            (2, _) => None,
+            (3, 0) => Some(Self::Pipe),
+            (2 | 3, _) => None,
             _ => Some(Self::Other { kind, detail }),
         }
     }

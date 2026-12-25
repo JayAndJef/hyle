@@ -1,8 +1,11 @@
-//! Tests of the protocols of all servers from M9, against their pages in `docs/spec/`.
+//! Tests of the protocols of all servers from M9 and M10, against their pages in `docs/spec/`.
 #![expect(clippy::unwrap_used, reason = "a helper that fails must stop the test")]
 
 mod devices;
+mod disk;
 mod files;
+mod pci;
+mod pipes;
 mod start_page;
 mod streams;
 mod terminal;

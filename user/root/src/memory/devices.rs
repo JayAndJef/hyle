@@ -528,11 +528,12 @@ mod tests {
     use protocol::memory::{
         Answer, DeviceAddress, DeviceRange, Limit, Pages, Place as Target, Range, Request,
     };
+    use protocol::programs::MAX_DEVICE_PROGRAMS;
 
     use super::*;
     use crate::fake::Fake;
     use crate::frames::ChunkNote;
-    use crate::memory::{FrameNote, Memory, Others, Program, Sizes, Storage};
+    use crate::memory::{DriverNote, FrameNote, Memory, Others, Program, Sizes, Storage};
 
     /// The size of a piece in bytes.
     const MIB: u64 = 1 << 20;
@@ -567,10 +568,12 @@ mod tests {
         let mut chunks = vec![ChunkNote::EMPTY; sizes.chunks];
         let mut frames = vec![FrameNote::EMPTY; sizes.frames];
         let mut programs = vec![Program::EMPTY; 3];
+        let mut drivers = [DriverNote::EMPTY; MAX_DEVICE_PROGRAMS];
         let mut memory = Memory::new(Storage {
             chunks: &mut chunks,
             frames: &mut frames,
             programs: &mut programs,
+            drivers: &mut drivers,
         })
         .unwrap();
         let mut fake = Fake::new(CHUNKS, 0);

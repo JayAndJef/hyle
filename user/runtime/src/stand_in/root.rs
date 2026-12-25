@@ -17,6 +17,8 @@
 //! - Services exist, but nobody can send a request to their Endpoints. A
 //!   [`Network`](super::Network) can.
 //! - The memory of a device is ordinary memory, full of zeros at first.
+//! - Every program that nobody has created may have RAM for a device. An imitation of a device
+//!   finds this RAM with [`RootStandIn::device_pages`].
 //! - A program ends at once with all that it has created, and not in steps.
 //!
 //! # Examples
@@ -44,12 +46,13 @@ use std::vec::Vec;
 
 use abi::SlotName;
 use protocol::memory::{
-    self, Access, Address, CHOICE_START, DeviceAddress, DeviceRange, Limit, PAGE_SIZE,
-    PROGRAM_PAGES, Pages, Place, Range, SharedAccess,
+    self, Access, Address, CHOICE_START, DeviceAddress, DeviceRange, Limit,
+    MAX_DEVICE_PAGES_RANGES, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range, SharedAccess,
 };
 use protocol::programs::{
-    self, ClockRate, Ending, INTERRUPT_SLOTS, Interrupt, MAX_DEVICE_GRANTS, MAX_WATCHED,
-    ObjectKind, Overview, Permission, PortRange, ProgramNote, ProgramState, Screen,
+    self, ClockRate, Ending, INTERRUPT_SLOTS, Interrupt, MAX_DEVICE_GRANTS, MAX_DEVICE_PROGRAMS,
+    MAX_WATCHED, ObjectKind, Overview, PciArea, Permission, PortRange, ProgramNote, ProgramState,
+    Screen,
 };
 use protocol::{Argument, Error, Name, ProgramNumber};
 
@@ -89,6 +92,9 @@ const OBJECT_COUNT: u32 = 200;
 /// Where the last Pages for `fill` seem to be.
 const SOURCE: u64 = 0x1000;
 
+/// The address of the first RAM for a device, as the device sees it.
+const FOR_DEVICES: u64 = 0x1000_0000;
+
 /// Memory for the addresses of a program from one multiple of 16 MiB to the next. It exists
 /// until the test ends, so that every pointer stays valid.
 type Area = &'static [Cell<u8>];
@@ -102,6 +108,8 @@ struct Page {
     share: Option<u64>,
     /// If it belongs to a device, its physical address.
     device: Option<u64>,
+    /// If it is RAM for a device, the number of the range.
+    lent: Option<u64>,
 }
 
 impl Page {
@@ -111,6 +119,7 @@ impl Page {
             access,
             share: None,
             device: None,
+            lent: None,
         }
     }
 }
@@ -134,6 +143,10 @@ struct Program {
     inspects: bool,
     /// Which memory of devices it may use. `None` for all.
     devices: Option<Vec<DeviceRange>>,
+    /// Whether it may have RAM for a device.
+    has_device: bool,
+    /// All of this RAM that it has ever got, until `init` says that the device is off.
+    lent: Vec<Lent>,
     /// How many Pages it may have.
     limit: u64,
     /// Its Pages, by their numbers.
@@ -173,6 +186,8 @@ impl Program {
             } else {
                 Some(Vec::new())
             },
+            has_device: creator.is_none(),
+            lent: Vec::new(),
             limit,
             pages: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -243,6 +258,15 @@ impl Program {
     }
 }
 
+/// RAM that a device can use.
+#[derive(Clone, Copy, Debug)]
+struct Lent {
+    /// Where it starts for the device.
+    device: u64,
+    /// The memory.
+    bytes: &'static [Cell<u8>],
+}
+
 /// A range that one program allows another one to map.
 #[derive(Clone, Copy, Debug)]
 struct Share {
@@ -301,6 +325,10 @@ pub struct RootStandIn {
     requests: Vec<(ProgramNumber, Request)>,
     /// What [`Root::screen`](crate::root::Root::screen) returns.
     screen: Option<Screen>,
+    /// What [`Root::pci_area`](crate::root::Root::pci_area) returns.
+    pci: Option<PciArea>,
+    /// How many Pages have been given out for devices.
+    lent: u64,
     /// How many requests are still carried out before one is refused, and with which error. If
     /// there is a program, only its requests count.
     refusal: Option<(Option<ProgramNumber>, usize, Error)>,
@@ -332,6 +360,30 @@ impl RootStandIn {
     /// Sets what `init` hears about the screen. At first, there is none.
     pub const fn set_screen(&mut self, screen: Option<Screen>) {
         self.screen = screen;
+    }
+
+    /// Sets what `init` hears about the settings of the PCI devices. At first, there are none.
+    pub const fn set_pci_area(&mut self, area: Option<PciArea>) {
+        self.pci = area;
+    }
+
+    /// Returns the RAM that a device finds at an address of its own, up to the end of the range.
+    /// It is there until `init` says that the device is off, also after `unmap`. `None` if the
+    /// device may not use this address.
+    #[must_use]
+    pub fn device_pages(&self, device: u64) -> Option<&'static [Cell<u8>]> {
+        let mut lent = self.programs.values().flat_map(|program| &program.lent);
+        lent.find_map(|lent| {
+            let place = usize::try_from(device.checked_sub(lent.device)?).ok()?;
+            lent.bytes.get(place..).filter(|bytes| !bytes.is_empty())
+        })
+    }
+
+    /// Returns whether a program may have RAM for a device.
+    #[must_use]
+    pub fn has_device(&self, program: ProgramNumber) -> bool {
+        let program = self.programs.get(&program);
+        program.is_some_and(|program| program.has_device)
     }
 
     /// Makes `creator` the creator of a program that nobody has created, for servers that ask
@@ -567,12 +619,18 @@ impl RootStandIn {
                 }
             }
             memory::Request::Unmap { range } => {
-                let removed = numbers(range).filter_map(|page| program.pages.remove(&page));
-                // The whole borrowed range ends, also outside of the request.
-                let shares: Vec<_> = removed.filter_map(|page| page.share).collect();
-                program
-                    .pages
-                    .retain(|_, page| page.share.is_none_or(|share| !shares.contains(&share)));
+                let removed: Vec<_> = numbers(range)
+                    .filter_map(|page| program.pages.remove(&page))
+                    .collect();
+                // The whole range ends if it is borrowed or for a device, also outside of the
+                // request.
+                program.pages.retain(|_, page| {
+                    let is_same = |other: &Page| {
+                        (page.share.is_some() && other.share == page.share)
+                            || (page.lent.is_some() && other.lent == page.lent)
+                    };
+                    !removed.iter().any(is_same)
+                });
                 self.shares.retain(|_, share| {
                     let is_apart = share.range.end() <= range.address().get()
                         || range.end() <= share.range.address().get();
@@ -587,7 +645,9 @@ impl RootStandIn {
             } => {
                 for number in numbers(range) {
                     let page = program.pages.get(&number);
-                    let page = page.filter(|page| page.share.is_none() && page.device.is_none());
+                    let page = page.filter(|page| {
+                        page.share.is_none() && page.device.is_none() && page.lent.is_none()
+                    });
                     let page = page.ok_or(Error::NotFound)?;
                     if page.access.bits() & access.bits() != access.bits() {
                         return Err(Error::NotAllowed);
@@ -682,6 +742,43 @@ impl RootStandIn {
                 self.clear(client, range);
                 memory::Answer::MapDevice {
                     address: range.address(),
+                }
+            }
+            memory::Request::DevicePages { place } => {
+                if !program.has_device {
+                    return Err(Error::NotAllowed);
+                }
+                let range = match place {
+                    Place::Any(pages) => program.choose(pages)?,
+                    Place::At(range) => range,
+                };
+                program.check(range, range.pages().get(), given)?;
+                if count(program.lent.iter()) == MAX_DEVICE_PAGES_RANGES {
+                    return Err(Error::LimitReached);
+                }
+                let before = self.lent;
+                self.lent = before.saturating_add(range.pages().get());
+                let device = FOR_DEVICES.saturating_add(before.saturating_mul(PAGE_SIZE));
+                let address = DeviceAddress::new(device).ok_or(Error::OutOfMemory)?;
+                let program = self.running(client)?;
+                for number in numbers(range) {
+                    let page = Page {
+                        lent: Some(device),
+                        ..Page::new(Access::ReadWrite)
+                    };
+                    program.pages.insert(number, page);
+                }
+                self.clear(client, range);
+                let size = range.end().saturating_sub(range.address().get());
+                let bytes = self.area(client, range.address().get());
+                let bytes = usize::try_from(size)
+                    .ok()
+                    .and_then(|size| bytes.get(..size));
+                let bytes = bytes.ok_or(Error::OutOfMemory)?;
+                self.running(client)?.lent.push(Lent { device, bytes });
+                memory::Answer::DevicePages {
+                    address: range.address(),
+                    device: address,
                 }
             }
         })
@@ -952,6 +1049,48 @@ impl RootStandIn {
                 programs::Answer::Creator {
                     creator: (number != ProgramNumber::INIT).then_some(parent),
                 }
+            }
+            programs::Request::PciArea => {
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                programs::Answer::PciArea { area: self.pci }
+            }
+            programs::Request::AllowDevicePages { program } => {
+                self.new_one(client, program)?;
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                let mut others = 0;
+                for (number, other) in &self.programs {
+                    // Those that nobody has created do not count.
+                    let is_other = number.get() >= FIRST_CREATED && number.get() != program;
+                    others += usize::from(is_other && other.has_device);
+                }
+                if others >= MAX_DEVICE_PROGRAMS {
+                    return Err(Error::LimitReached);
+                }
+                self.new_one(client, program)?.has_device = true;
+                programs::Answer::AllowDevicePages
+            }
+            programs::Request::DeviceIsOff { program } => {
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let program = self.programs.get_mut(&number).ok_or(Error::NotFound)?;
+                if !program.has_device {
+                    return Err(Error::NotFound);
+                }
+                if program.ending.is_none() {
+                    return Err(Error::NotAllowed);
+                }
+                program.has_device = false;
+                let mut pages = 0;
+                for lent in core::mem::take(&mut program.lent) {
+                    pages += count(lent.bytes.chunks(PAGE));
+                }
+                programs::Answer::DeviceIsOff { pages }
             }
         }))
     }

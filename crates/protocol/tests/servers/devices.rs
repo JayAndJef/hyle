@@ -119,7 +119,7 @@ fn clock_messages_are_those_of_the_page() {
         message(0xa_0000, [0; 4]),
         0,
         describe,
-        [10, 1, 0, 0],
+        [10, 2, 0, 0],
         2,
     );
     let moment = Moment::new(1_782_604_800, 250_000_000).unwrap();
@@ -157,7 +157,7 @@ fn clock_messages_are_those_of_the_page() {
         assert_eq!(decoded, wrong(Argument::Word1));
     }
     check_needs_capability::<Request>(0xa_0012);
-    check_unknown::<Request>(&[0, 0x9_0010, 0xa_0001, 0xa_000f, 0xa_0014, 0x1_000a_0010]);
+    check_unknown::<Request>(&[0, 0x9_0010, 0xa_0001, 0xa_000f, 0xa_0016, 0x1_000a_0010]);
     check_malformed(
         &Request::Now,
         &[[0, 1_000_000_000, 0, 0], [0, 1 << 32, 0, 0]],
@@ -195,7 +195,7 @@ fn constants_are_those_of_the_pages() {
     let numbers = [keyboard::NUMBER, clock::NUMBER, power::NUMBER].map(|number| number.get());
     assert_eq!(numbers, [9, 10, 11]);
     let versions = [keyboard::VERSION, clock::VERSION, power::VERSION];
-    assert_eq!(versions.map(|version| version.get()), [1; 3]);
+    assert_eq!(versions.map(|version| version.get()), [1, 2, 1]);
     let services = [keyboard::SERVICE, clock::SERVICE, power::SERVICE];
     assert_eq!(services, ["keyboard", "clock", "power"]);
     let ports = keyboard::FIRST_PORT..keyboard::FIRST_PORT + keyboard::PORT_COUNT;
@@ -219,5 +219,30 @@ proptest! {
             let has_no_key = held >= 8 || code == 0 || (0xd800..0xe000).contains(&code);
             prop_assert!(has_no_key || code >= 0x11_0000);
         }
+    }
+}
+
+#[test]
+fn time_zones_are_never_negative_in_a_message() {
+    use clock::{Answer, Request, Zone};
+
+    for (minutes, word) in [(60, 1_500), (0, 1_440), (-720, 720), (840, 2_280)] {
+        let zone = Zone::new(minutes).unwrap();
+        let sent = message(0xa_0014, [0; 4]);
+        check(
+            Request::Zone,
+            sent,
+            0,
+            Answer::Zone(zone),
+            [word, 0, 0, 0],
+            1,
+        );
+        let sent = message(0xa_0015, [word, 0, 0, 0]);
+        check(Request::SetZone(zone), sent, 1, Answer::SetZone, [0; 4], 0);
+    }
+    for word in [0, 719, 2_281, u64::MAX] {
+        let sent = message(0xa_0015, [word, 0, 0, 0]);
+        assert_eq!(Request::decode(&sent), wrong(Argument::Word1));
+        check_malformed(&Request::Zone, &[[word, 0, 0, 0]]);
     }
 }

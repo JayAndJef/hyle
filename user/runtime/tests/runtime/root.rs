@@ -1,13 +1,16 @@
 //! Asking the root program: what is split, and what is undone.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
+use std::cell::Cell;
+
 use abi::SlotName;
 use protocol::memory::{
     self, Access, Address, CHOICE_START, DeviceAccess, DeviceAddress, DeviceRange, Limit, MAP_END,
-    MAP_START, SharedAccess,
+    MAP_START, Pages, SharedAccess,
 };
 use protocol::programs::{
-    self, Ending, Interrupt, Permission, PortRange, Priority, ProgramState, Screen, StartAddress,
+    self, Ending, Interrupt, PciArea, Permission, PortRange, Priority, ProgramState, Screen,
+    StartAddress,
 };
 use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::buffer::OutsideBuffer;
@@ -216,11 +219,11 @@ fn two_programs_share_memory() {
 }
 
 #[repr(align(4096))]
-struct Pages([u8; 130 * 4096]);
+struct AlignedPages([u8; 130 * 4096]);
 
 /// Pages of which each is filled with its own number.
-fn numbered() -> Box<Pages> {
-    let mut pages = Box::new(Pages([0; 130 * 4096]));
+fn numbered() -> Box<AlignedPages> {
+    let mut pages = Box::new(AlignedPages([0; 130 * 4096]));
     for (page, number) in pages.0.chunks_mut(4096).zip(1..) {
         page.fill(number);
     }
@@ -289,7 +292,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((2, 2)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 3)));
 }
 
 #[test]
@@ -686,6 +689,80 @@ fn the_memory_of_a_device_takes_several_requests() {
     assert_eq!(taken, Err(failure(Error::AlreadyExists)));
     stand_in.end(program.get());
     assert_eq!(init.give_memory(next, screen), Ok(()));
+}
+
+#[test]
+fn ram_for_a_device_stays_until_the_device_is_off() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    let create = || {
+        let limit = Limit::new(100).unwrap();
+        init.create(limit, Priority::new(5).unwrap(), false)
+            .unwrap()
+    };
+    let start = StartAddress::new(0x40_0000).unwrap();
+    let pages = |count| Pages::new(count).unwrap();
+    let (driver, other) = (create(), create());
+    init.allow_device_pages(driver).unwrap();
+    init.begin(driver, start, 0).unwrap();
+    init.begin(other, start, 0).unwrap();
+    let late = init.allow_device_pages(other);
+    assert_eq!(late, Err(failure(Error::NotAllowed)));
+
+    let other = Root::with_calls(stand_in.client(other.get()));
+    let refused = other.device_pages(pages(1));
+    assert_eq!(refused.unwrap_err(), failure(Error::NotAllowed));
+
+    let root = Root::with_calls(stand_in.client(driver.get()));
+    let too_many = root.device_pages(pages(5));
+    let word_1 = Error::InvalidArgument(Argument::Word1);
+    assert_eq!(too_many.unwrap_err(), failure(word_1));
+    let memory = root.device_pages(pages(4)).unwrap();
+    assert_eq!((memory.size(), root.usage().unwrap().used), (0x4000, 84));
+
+    // Both sides see what the other one writes.
+    memory.write_word(0x3ffc, 0x0403_0201_u32).unwrap();
+    memory.keep_order();
+    let device = memory.device().get();
+    let seen = |place| stand_in.server().device_pages(device + place);
+    let last = seen(0x3ffc).unwrap();
+    assert!(last.iter().map(Cell::get).eq([1, 2, 3, 4]));
+    last[3].set(9);
+    assert_eq!(memory.read_word::<u8>(0x3fff), Ok(9));
+    assert_eq!(memory.read_word::<u64>(0x3ff8), Ok(0x0903_0201 << 32));
+    assert!(seen(0x4000).is_none());
+
+    // Only whole numbers at multiples of their size.
+    assert_eq!(memory.read_word::<u32>(0x3ffe), Err(OutsideBuffer));
+    assert_eq!(memory.read_word::<u16>(1), Err(OutsideBuffer));
+    assert_eq!(memory.write_word(0x4000, 1_u8), Err(OutsideBuffer));
+
+    root.unmap_device_pages(memory).unwrap();
+    assert_eq!(root.usage().unwrap().used, 80);
+    assert!(seen(0).is_some(), "the device can still write here");
+    let _second = root.device_pages(pages(1)).unwrap();
+    let is_off = init.device_is_off(driver);
+    assert_eq!(is_off, Err(failure(Error::NotAllowed)));
+    stand_in.end(driver.get());
+    init.wait(driver).unwrap();
+    let is_off = other.device_is_off(driver);
+    assert_eq!(is_off, Err(failure(Error::NotAllowed)));
+    assert_eq!(init.device_is_off(driver), Ok(5));
+    assert!(seen(0).is_none());
+    let twice = init.device_is_off(driver);
+    assert_eq!(twice, Err(failure(Error::NotFound)));
+}
+
+#[test]
+fn only_init_hears_where_the_pci_devices_are() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    assert_eq!(init.pci_area(), Ok(None));
+    let area = Some(PciArea::from_words([0xb000_0000, 0, 256]).unwrap());
+    stand_in.server().set_pci_area(area);
+    assert_eq!(init.pci_area(), Ok(area));
+    let other = Root::with_calls(stand_in.client(2));
+    assert_eq!(other.pci_area(), Err(failure(Error::NotAllowed)));
 }
 
 #[test]

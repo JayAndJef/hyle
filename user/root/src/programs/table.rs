@@ -795,6 +795,18 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Checks that the caller is `init`.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if it is not.
+    pub(super) fn needs_init(&self, caller: Place) -> Result<(), Error> {
+        if self.caller(caller)?.number == ProgramNumber::INIT {
+            Ok(())
+        } else {
+            Err(Error::NotAllowed)
+        }
+    }
+
     /// Returns where a service is in the list, or where it would be.
     ///
     /// # Errors

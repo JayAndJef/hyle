@@ -5,7 +5,7 @@ use protocol::memory::{
 };
 
 use super::list::List;
-use crate::machine::DevicePage;
+use crate::machine::{DevicePage, Frame};
 
 /// Pages in a row, by their numbers: the address divided by 4,096.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +58,23 @@ pub(crate) const fn allows(access: Access, wanted: Access) -> bool {
     wanted.bits() & !access.bits() == 0
 }
 
+/// The number of a frame, as bytes. A number would have to start at a multiple of 4, which would
+/// make each range 8 bytes larger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackedFrame([u8; 4]);
+
+impl PackedFrame {
+    /// Stores the number of a frame.
+    pub(crate) const fn new(frame: Frame) -> Self {
+        Self(frame.0.to_ne_bytes())
+    }
+
+    /// Returns the frame.
+    pub(crate) const fn get(self) -> Frame {
+        Frame(u32::from_ne_bytes(self.0))
+    }
+}
+
 /// Whose Pages the ones of a range are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -72,6 +89,11 @@ pub(crate) enum Source {
         first: DevicePage,
         /// How they are mapped.
         access: DeviceAccess,
+    },
+    /// They are RAM that a device can use too.
+    Lent {
+        /// The first one. The others follow it.
+        first: PackedFrame,
     },
 }
 
@@ -99,13 +121,18 @@ impl ProgramRange {
     pub(crate) const fn borrowed(&self) -> Option<u8> {
         match self.source {
             Source::Borrowed(number) => Some(number),
-            Source::Own | Source::Device { .. } => None,
+            Source::Own | Source::Device { .. } | Source::Lent { .. } => None,
         }
     }
 
     /// Returns whether its Pages belong to a device.
     pub(crate) const fn is_device(&self) -> bool {
         matches!(self.source, Source::Device { .. })
+    }
+
+    /// Returns whether its Pages are RAM that a device can use too.
+    pub(crate) const fn is_lent(&self) -> bool {
+        matches!(self.source, Source::Lent { .. })
     }
 
     /// Returns whether both are one range, because `next` starts where this one ends.

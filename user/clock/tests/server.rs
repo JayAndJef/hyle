@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use clock::{ClockServer, Device};
 use proptest::prelude::*;
-use protocol::clock::{Answer, MAX_LISTENING, MAX_SLEEPING, Moment, Request, VERSION};
+use protocol::clock::{Answer, MAX_LISTENING, MAX_SLEEPING, Moment, Request, VERSION, Zone};
 use protocol::programs::ClockRate;
 use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::root::{Root, RootCalls};
@@ -511,4 +511,20 @@ proptest! {
             prop_assert_eq!(device.is_ticking(), waits);
         }
     }
+}
+
+#[test]
+fn only_init_changes_the_time_zone() {
+    let root = StandIn::root();
+    let device = Shared::new(&REGISTERS);
+    let server = start(&root, &device, true);
+    let [init, other] = [1, 31].map(|number| server.client(number));
+    assert_eq!(other.ask(Request::Zone), Ok(Answer::Zone(Zone::default())));
+    let zone = Zone::new(-330).unwrap();
+    let refused = other.ask(Request::SetZone(zone));
+    assert_eq!(refused, Err(Failure::Error(Error::NotAllowed)));
+    assert_eq!(init.ask(Request::SetZone(zone)), Ok(Answer::SetZone));
+    assert_eq!(other.ask(Request::Zone), Ok(Answer::Zone(zone)));
+    // The time itself stays in UTC.
+    assert_eq!(other.ask(Request::Now), now(START, 0));
 }
