@@ -1,6 +1,7 @@
 //! What programs can find out about the computer and about each other.
 
 use crate::badge::ProgramNumber;
+use crate::memory::{DeviceAddress, DeviceRange, PAGE_SIZE};
 
 /// Which bits of a pixel hold one colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +86,26 @@ impl Screen {
             blue: colour(screen.blue_shift, screen.blue_size)?,
         };
         screen.has_pixels().then_some(screen)
+    }
+
+    /// Returns the Pages in which the pixels lie. `None` if they would end behind the last
+    /// address that a device can have.
+    ///
+    /// # Examples
+    /// ```
+    /// use protocol::programs::Screen;
+    ///
+    /// // 1,280 × 800 pixels with 4 bytes each, not at the start of a Page.
+    /// let words = [0x8000_0100, 0x0320_0000_0500, 0x0020_0000_1400, 0x0800_0808_0810];
+    /// let memory = Screen::from_words(words).unwrap().memory().unwrap();
+    /// assert_eq!((memory.address().get(), memory.pages()), (0x8000_0000, 1_001));
+    /// ```
+    #[must_use]
+    pub fn memory(&self) -> Option<DeviceRange> {
+        let offset = self.address % PAGE_SIZE;
+        let address = DeviceAddress::new(self.address.checked_sub(offset)?)?;
+        let size = u64::from(self.row_size).checked_mul(u64::from(self.height))?;
+        DeviceRange::new(address, size.checked_add(offset)?.div_ceil(PAGE_SIZE))
     }
 
     /// Reports whether there is anything to see.
