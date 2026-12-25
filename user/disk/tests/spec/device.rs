@@ -179,9 +179,8 @@ pub struct Device {
     pub resets: usize,
     /// The features that the driver has accepted.
     pub accepted: u64,
-    /// Whether the driver has cleared bits of the status when it gave up. A driver must never
-    /// do that (2.1.1).
-    pub has_lost_bits: bool,
+    /// Whether the driver has given up since the start.
+    pub has_given_up: bool,
 
     status: u8,
     /// Whether the device has reset itself, and the driver has not reset it since.
@@ -269,7 +268,7 @@ impl Device {
             other_writes: 0,
             resets: 0,
             accepted: 0,
-            has_lost_bits: false,
+            has_given_up: false,
             status: 0,
             has_forgotten: false,
             reset_until: None,
@@ -812,13 +811,13 @@ impl Device {
         }
         assert_eq!(self.reset_until, None, "the reset is not finished yet");
         let own = self.status & !NEEDS_RESET;
+        // "The driver MUST NOT clear a device status bit" (2.1.1), also when it gives up.
+        assert_eq!(new & own, own, "the driver takes bits of the status back");
         if new & FAILED != 0 {
-            // A test of its own looks at this, so that all others can go on.
-            self.has_lost_bits |= new & own != own;
+            self.has_given_up = true;
             self.status |= FAILED;
             return;
         }
-        assert_eq!(new & own, own, "the driver takes bits of the status back");
         assert_eq!(own & FAILED, 0, "after giving up, only a reset helps");
         let added = new & !self.status;
         match added {

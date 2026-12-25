@@ -339,7 +339,8 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
                 Ok(facts)
             }
             Err(trouble) => {
-                self.set_status(common, GIVEN_UP);
+                // A driver may set bits, but clear none.
+                self.set_status(common, self.status() | GIVEN_UP);
                 self.state = State::Unknown;
                 Err(trouble)
             }

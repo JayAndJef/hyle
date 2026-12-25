@@ -98,16 +98,14 @@ fn a_disk_that_refuses_the_features() {
     world.check_works();
 }
 
-/// "The driver MUST NOT clear a device status bit" (2.1.1), also when it sets the one for giving
-/// up.
+/// The imitation checks that the driver keeps the other bits.
 #[test]
-#[ignore = "the driver writes only the bit for giving up, and so clears those that it has set"]
-fn giving_up_keeps_the_other_bits_of_the_status() {
+fn the_driver_tells_a_device_that_it_gives_up() {
     let mut device = Device::new(4);
     device.refuses_features = true;
     let mut world = World::new(device);
     assert_eq!(world.ask(FILES, SIZE, []), failure(DISK_FAILED));
-    assert!(!world.state().device.has_lost_bits);
+    assert!(world.state().device.has_given_up);
 }
 
 #[test]
