@@ -556,4 +556,5 @@ version = "0.1.0"
 dependencies = [
  "archive",
  "clap",
+ "spleen-font",
 ]

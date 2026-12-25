@@ -41,7 +41,9 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask check` | Runs the quick checks |
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
-| `cargo xtask qemu --os` | Boots the whole system in QEMU |
+| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal |
+| `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
+| `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask docs` | Builds this site into `target/site` |
 | `cargo xtask trust` | Lists what the checks accept without proof: assumptions, skipped tests and silenced warnings |
 

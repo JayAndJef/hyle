@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::run::{KERNEL_TARGET, PROGRAM_PACKAGES, PROGRAM_TARGET, command, logged, read_log};
-use crate::{Result, docs, prose, qemu, trust};
+use crate::{Result, docs, prose, qemu, system, trust};
 
 /// The nightly compiler Miri needs. The crates themselves build with stable Rust.
 const MIRI_TOOLCHAIN: &str = "+nightly-2026-12-01";
@@ -40,8 +40,15 @@ struct Gate {
     run: fn() -> Result<String>,
 }
 
+/// Uses the whole system through its keyboard and its screen, in both builds.
+fn test_system() -> Result<String> {
+    let builds = [qemu::Build::Debug, qemu::Build::Release];
+    let results: Result<Vec<_>> = builds.into_iter().map(system::test).collect();
+    results.map(|results| results.join("; "))
+}
+
 /// Every gate.
-const GATES: [Gate; 13] = [
+const GATES: [Gate; 14] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -96,6 +103,11 @@ const GATES: [Gate; 13] = [
         name: "qemu",
         stage: Stage::Last,
         run: qemu::boot_all,
+    },
+    Gate {
+        name: "system",
+        stage: Stage::Last,
+        run: test_system,
     },
     Gate {
         name: "sequences",
