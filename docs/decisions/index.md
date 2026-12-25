@@ -333,3 +333,71 @@ Each server could have a loop of its own, as the examples for seL4 do. Then each
 The loop reaches the kernel through a small trait. The stand-in for tests implements that trait and uses the same loop, instead of imitating the loop too. So both cannot drift apart. The cost is that a server cannot receive messages in any other way.
 
 *Added after M7.*
+
+## 62. The kernel can collect writes to device memory
+
+Drawing on a screen writes megabytes in small pieces. Without a cache, each piece is a trip of its own to the device. With *write-combining*, the processor joins up to 64 bytes into one. So `map_page` got one more bit for it, which works only for device memory. The cost is that the order of such writes is not certain, so nobody may use it for registers.
+
+*Added in M9.*
+
+## 63. `root` hands out device memory in two steps
+
+`init` permits a range, which costs nothing, and the program maps only what it needs. One step would be simpler, but the settings of PCI Express alone can take 65,536 Pages, and `init` would have to know which of them a driver will use.
+
+`root` divides device memory into pieces of 1 MiB, and keeps a note only for pieces that are in use, at most 63. A capability for each Page of all devices would need tables that grow with the computer.
+
+*Added in M9.*
+
+## 64. A program sees others only with a permission
+
+`ps` needs a list of all programs. In Linux, everybody can read it, which tells an attacker what runs. Here, it needs `inspect`, and only who has it can pass it on. It allows looking, and nothing else.
+
+*Added in M9.*
+
+## 65. Streams are a protocol, not a server and not part of the kernel
+
+`cat` must not care whether its text goes to a terminal or into a file. In Linux, the kernel hides the difference. Here, each server that has text speaks the same few requests, next to its own. A server that only passes on text between the two would cost two more messages for every piece. The cost is that each such server has to follow the rules for users of a stream, so the runtime has one implementation for all.
+
+*Added in M9.*
+
+## 66. Without a word from its creator, a program sees no files
+
+A new program could start with everything that its creator sees, as in Linux. But then a program limited to a folder could start another one, which `files` cannot connect with the first, and which would see everything. So the default is nothing, and each creator passes on at most what it has itself. The cost is one more request for every program that is started.
+
+An admission is believed only if it comes from the creator, which `root` can tell. Otherwise anybody could push streams at a program that it does not expect.
+
+*Added in M9.*
+
+## 67. Words and streams come in a Page of the new program
+
+The argument of `begin` is one number. The words of a command could also be fetched with messages, but the creator would have to wait until each new program has asked. A Page with a fixed format needs no server, and works before the program has any connection. The kernel and `root` know nothing about it.
+
+*Added in M9.*
+
+## 68. A few libraries from others, only without adapters
+
+Decoding the keyboard, drawing a font and taking escape codes apart are solved problems. So `keyboard` uses `pc-keyboard`, `screen` uses `spleen-font`, and `terminal` uses `vte`. For the disk, `redoxfs` 0.9.0 is planned. All work without `std`, and have a licence that fits to ours.
+
+- **We call a library directly, or not at all.** If it needed a layer of ours to fit, we would have to understand both.
+- **Never in `abi`, `kcore`, `kernel` or `root`,** and each only in one server. So a mistake in one harms only that server.
+- **The exact version stands in `Cargo.toml`.** We read what a new version changes before we take it.
+
+*Added in M9.*
+
+## 69. Each terminal is a program of its own
+
+One server for all four would need less RAM. With four, a crash loses one terminal and its shell, and the others go on. The font and the pixels are in `screen`, so a terminal is small.
+
+*Added in M9.*
+
+## 70. The shell is a strict subset of bash
+
+Whatever the shell accepts does the same in bash. Everything else that has a meaning in bash is refused, with a message, before any part of the line runs. So nobody has to learn a new language, and no line does something unexpected. A test compares the shell with the real bash. The cost is that some simple things, such as `$NAME`, are refused although they could be printed as they are.
+
+*Added in M9.*
+
+## 71. After the end of a server, its clients are treated in two ways
+
+`log`, `clock` and `power` keep nothing that a client needs later. If one ends, `init` starts it again, and clients connect again by themselves. `files` and the terminals keep streams, which the new server cannot know. If one of them ends, `init` also stops the shells that used it, and with them their tools. The other way would be that each client opens everything again. Then every tool would need code for a case that it can hardly test.
+
+*Added in M9.*
