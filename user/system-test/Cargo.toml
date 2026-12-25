@@ -24,6 +24,11 @@ name = "helper"
 path = "src/bin/helper/main.rs"
 test = false
 
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+test = false
+
 [dependencies]
 abi = { path = "../../crates/abi" }
 archive = { path = "../../crates/archive" }

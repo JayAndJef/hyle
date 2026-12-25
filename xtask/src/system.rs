@@ -1,9 +1,8 @@
 //! Tests the whole system as a person uses it: by pressing keys and reading the screen.
 //!
-//! locOS has no special code for this, apart from [two things in this image](Image): the tool
-//! `probe`, and a way to make a terminal crash.
-//!
-//! [Image]: crate::qemu::Image::SystemWithProbe
+//! locOS has no special code for this, apart from two things in the image
+//! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, and a way to
+//! make a terminal crash.
 
 use std::fs;
 use std::path::PathBuf;
