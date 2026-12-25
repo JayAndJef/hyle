@@ -57,7 +57,7 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 
 `rights` has bit 0 for Read, bit 1 for Write and bit 2 for Extra. The kernel ignores the other bits, because asking for a right that does not exist is like asking for one the source lacks.
 
-`access` has the same three bits. Here an unknown bit is an error, because a program that asks for an access it does not get would only notice when it faults.
+`access` has the same three bits, and bit 3 for [Combine](address-spaces.md#access). Here an unknown bit is an error, because a program that asks for an access it does not get would only notice when it faults.
 
 The two debug calls need no capability, so they exist only in kernels that are built for tests, with the feature `testing`. In every other kernel they fail with `InvalidCall`. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result.
 

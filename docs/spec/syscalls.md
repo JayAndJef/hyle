@@ -37,7 +37,7 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `CannotCopy` | This kind of capability cannot be copied |
 | `InvalidBadge` | A badge was given for a capability that has one, or that cannot have one |
 | `InvalidAddress` | The address is not one that programs can use, or not a multiple of 4,096 where that is needed |
-| `InvalidAccess` | `access` lacks Read, has an unknown bit, or asks for a right that the capability lacks |
+| `InvalidAccess` | `access` lacks Read, has an unknown bit, asks for a right that the capability lacks, or asks for Combine for a Page of RAM |
 | `AlreadyMapped` | The capability is mapped already |
 | `AddressInUse` | Something is mapped at this address already |
 | `NoPageTable` | A PageTable is missing on the way to this address |
@@ -143,7 +143,7 @@ Checks, in order:
 
 1. `address` is a multiple of 4,096 below `0x7fff_ffff_f000` (`InvalidAddress`), and `access` has the bit for Read and no unknown one (`InvalidAccess`).
 2. `page` holds a Page, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `page`.
-3. The capability has every right in `access`: `InvalidAccess`.
+3. The capability has every right in `access`. If `access` has the bit for Combine, the Page is device memory: `InvalidAccess`.
 4. The capability is not mapped: `AlreadyMapped`.
 5. All three PageTables on the way exist: `NoPageTable`.
 6. Nothing is mapped at the address: `AddressInUse`.
