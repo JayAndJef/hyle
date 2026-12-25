@@ -192,6 +192,40 @@ fn the_other_requests_reach_the_server() {
 }
 
 #[test]
+fn a_link_with_a_buffer_finds_the_next_server_only_after_a_reset() {
+    let root = StandIn::root();
+    let server = |number| {
+        let notification = root.notification();
+        StandIn::new(OneStream {
+            clients: Clients::new(Root::with_calls(root.client(number)), notification).unwrap(),
+            written: Vec::new(),
+            unread: Vec::new(),
+            writes: 0,
+            room: 10,
+        })
+    };
+    let (first, second) = (server(7), server(8));
+    let network = Network::new(&root);
+    network.add(7, name("one"), &first).unwrap();
+    let mut links = runtime::links::Links::new(network.root(12));
+    let write = |links: &runtime::links::Links<_>, text: &[u8]| {
+        let link = links.get(name("one")).unwrap();
+        runtime::streams::Stream::new(link, 5).write(text)
+    };
+    assert_eq!(write(&links, b"a"), Ok(()));
+    network.end(7);
+    network.add(8, name("one"), &second).unwrap();
+    let gone = Err(Failure::Error(Error::Gone));
+    assert_eq!((write(&links, b"b"), write(&links, b"b")), (gone, gone));
+    links.reset(name("one"));
+    assert_eq!(write(&links, b"c"), Ok(()));
+    // The same server gives the same buffer again.
+    links.reset(name("one"));
+    assert_eq!(write(&links, b"d"), Ok(()));
+    assert_eq!(second.server().written, b"cd");
+}
+
+#[test]
 fn without_a_stream_there_is_nothing_to_read() {
     let root = StandIn::root();
     let network = Network::new(&root);
