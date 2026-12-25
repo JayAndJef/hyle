@@ -1,4 +1,5 @@
-//! The first program, which the root program starts. This one is a test of the whole system.
+//! A first program, which the root program starts as `init`. This one is a test of the whole
+//! system.
 //!
 //! First it starts the log server, because nobody can print without it. Then it prints one line
 //! for each point that it has checked. If all is well, it prints how many such lines there

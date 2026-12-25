@@ -9,7 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use crate::run::{INIT_PACKAGES, KERNEL_TARGET, PROGRAM_TARGET, command, logged, root, work_dir};
+use crate::run::{
+    KERNEL_TARGET, PROGRAM_PACKAGES, PROGRAM_TARGET, command, logged, root, work_dir,
+};
 
 /// The Limine bootloader, `v10.x-binary` at a fixed commit.
 const LIMINE_URL: &str = "https://github.com/limine-bootloader/limine.git";
@@ -709,14 +711,15 @@ fn files_for_ktest() -> Result<Vec<u8>> {
 /// Returns the archive for the whole system. `built` is the folder with the programs.
 fn files_for_system(built: &Path) -> Result<Vec<u8>> {
     let mut files = Vec::new();
-    for name in [
-        "init",
-        "helper",
-        "log-server",
-        "example-server",
-        "example-client",
+    for (name, program) in [
+        // The test takes the place of `init`.
+        ("init", "system-test"),
+        ("helper", "helper"),
+        ("log-server", "log-server"),
+        ("example-server", "example-server"),
+        ("example-client", "example-client"),
     ] {
-        let path = built.join(name);
+        let path = built.join(program);
         let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         files.push((name, file));
     }
@@ -766,7 +769,7 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     };
     let mut compile = vec![("kernel-build", kernel), ("first-program-build", first)];
     if image == Image::System {
-        let mut others = build_programs(&INIT_PACKAGES);
+        let mut others = build_programs(&PROGRAM_PACKAGES);
         // The archive lies in RAM, and names of functions would make up most of it.
         others
             .env("CARGO_PROFILE_DEV_STRIP", "symbols")

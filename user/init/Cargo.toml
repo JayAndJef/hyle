@@ -6,20 +6,27 @@ license.workspace = true
 publish.workspace = true
 build = "../runtime/link.rs"
 
-# What `init` and `helper` share. Neither can run on another system, so there are no tests
-# for `cargo test`.
-[lib]
-name = "orders"
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+required-features = ["program"]
 test = false
-doctest = false
-bench = false
 
 [dependencies]
 abi = { path = "../../crates/abi" }
 archive = { path = "../../crates/archive" }
-example = { path = "../example" }
 protocol = { path = "../../crates/protocol" }
-runtime = { path = "../runtime", features = ["program", "panic-handler", "heap"] }
+runtime = { path = "../runtime", features = ["heap"] }
+
+[dev-dependencies]
+files = { path = "../files" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+terminal = { path = "../terminal" }
 
 [lints]
 workspace = true
