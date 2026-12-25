@@ -170,6 +170,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "edit"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "files",
+ "proptest",
+ "protocol",
+ "runtime",
+ "terminal",
+]
+
+[[package]]
 name = "example"
 version = "0.1.0"
 dependencies = [
