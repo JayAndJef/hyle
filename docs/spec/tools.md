@@ -24,6 +24,17 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 | `crash` | Reads memory that it does not have, to show what happens then |
 | `spin` | Computes for ever, to be ended with Ctrl+C |
 
+**Some mistakes would destroy files,** so the tools refuse them as on Linux, with the result 1:
+
+| Refused | Because |
+|---|---|
+| `cp a a`, `mv a a`, also with two different paths to the same file | It would empty the file, or change nothing |
+| `cat a >> a` | It would never end |
+| `cp -r d d/e`, `mv d d/e` | A folder cannot lie in itself |
+| `rm -r` with a path that ends in `.` or `..`, or that is only `/` | It would remove the folder in which somebody works |
+
+They compare the [numbers](files.md#look_up) of the files for that.
+
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
 
 ## Options and results
@@ -33,8 +44,10 @@ Options stand before or between the arguments. Several can share one `-`, as in 
 | Result | Means |
 |---|---|
 | 0 | Everything has worked |
-| 1 | Something has failed. The tool has said what on `stderr`, and has gone on with the other arguments |
-| 2 | An option is wrong or an argument is missing. `ls` also uses 2 if it cannot list an argument, as on Linux |
+| 1 | Something has failed, and the tool has said what on `stderr`. If it was about one of several arguments, it has gone on with the others. If an option is wrong or an argument is missing, it has done nothing |
+| 2 | The same, but only from `ls` |
+
+`rm -f` without a path does nothing, and that is no mistake.
 
 A message starts with the name of the tool: `cat: none: not found`.
 

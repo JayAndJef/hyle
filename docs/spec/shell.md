@@ -18,12 +18,14 @@ A command is a row of words, with redirections anywhere between them. The first 
 | `'text'` | The text as it is |
 | `"text"` | The text as it is, apart from `\"`, `\\`, `` \` ``, `\$` and `$?` |
 | `\x` | The character `x` as it is |
-| `*` | Any row of characters, also none, in the name of a file |
-| `~` at the start of a word, alone or before `/` | `/home` |
+| `*` | Any row of characters, also none, in the path of a file |
+| `~` as a whole word, or `~/` at its start | `/home` |
 | `$?` | The [result](#results) of the last command |
 | `#` at the start of a word | The rest of the line is a comment |
 
-`*` never stands for `/`, and does not find a name that starts with `.` unless the pattern has this point too. The names that fit become words of their own, in the order of their bytes, as in bash with `LC_ALL=C`. If none fits, the word stays as it is.
+**In this order,** right before each command runs: the shell replaces `~`, `$?` and `*` in all its words, then it carries out the redirections, and then it starts the command. So `echo * > new` does not see `new`.
+
+`*` never stands for `/`, and does not find a name that starts with `.` unless the pattern has this point too. The names that fit become words of their own, in the order of their bytes, as in bash with `LC_ALL=C`. If none fits, the word stays as it is. A pattern with a `/` at its end finds only folders, and they keep the `/`.
 
 **Redirections:**
 
@@ -37,7 +39,7 @@ They are carried out from left to right before the command runs, so with `> a > 
 
 ## What is refused
 
-A line with any of these is refused as a whole, unless the character is in quotes or behind a `\`:
+A line with any of these is refused as a whole, unless the character is in quotes, behind a `\`, or in a comment:
 
 | What | Examples |
 |---|---|
@@ -48,14 +50,24 @@ A line with any of these is refused as a whole, unless the character is in quote
 | Other redirections | `2>`, `>&`, `&>`, `<<`, `<>`, `>\|` |
 | `*` in the name of a redirection | `> a*` |
 | A redirection without a command | `> a` |
-| `~` with a name | `~root` |
+| `~` at the start of a word with something else behind it, and `~` directly after `=` or `:` | `~root`, `~"/x"`, `a=~` |
+| `^` or `%` at the start of a command | `^a^b`, `%1` |
 | `NAME=value` and `NAME+=value` before a command | `A=1` |
-| A first word that bash keeps for its language | `if`, `for`, `while`, `function`, `time` |
-| The name of a command that is built into bash and that this shell does not have | `export`, `source`, `test`, `kill` |
+| A first word that bash keeps for its language | [The list](#words-that-belong-to-bash) |
+| The name of a command that is built into bash and that this shell does not have | [The list](#words-that-belong-to-bash) |
 | A line that is not finished | An open quote, `\` or `&&` at the end |
-| Nothing between two commands | `a ;; b`, `&& a` |
+| Nothing where a command must be | `a ;; b`, `&& a`, `;` |
 
-The result of a refused line is 2. A line can have 4,096 bytes. A command with all its words must fit into a [start page](start-page.md) of 64 Pages.
+The result of a refused line is 2. A line can have 4,096 bytes. A command with all its words must fit into a [start page](start-page.md) of 64 Pages. If the names for a `*` make it longer, only this command fails, with the result 126.
+
+### Words that belong to bash
+
+As the first word of a command and without quotes, these are refused:
+
+- **Of its language:** `if then else elif fi case esac for select while until do done in function time { } ! [[ ]] coproc`
+- **Built in:** `. : [ alias bg bind break builtin caller command compgen complete compopt continue declare dirs disown enable eval exec export false fc fg getopts hash history jobs kill let local logout mapfile popd printf pushd read readarray readonly return set shift shopt source suspend test times trap true type typeset ulimit umask unalias unset wait`
+
+Those that are built in are refused with quotes too.
 
 ## Commands
 
@@ -63,13 +75,13 @@ The result of a refused line is 2. A line can have 4,096 bytes. A command with a
 
 | Command | Does |
 |---|---|
-| `cd [folder]` | Changes the current folder. Without an argument to `/home`, and `cd -` to the one before, which it also prints |
-| `pwd` | Prints the current folder |
+| `cd [folder]` | Changes the current folder. Without an argument to `/home`, and `cd -` to the one before, which it also prints. With more than one argument, the result is 2 |
+| `pwd` | Prints the current folder. It ignores arguments that are no options |
 | `echo [-n] [words]` | Prints its arguments, with one space between two. With `-n` without a new line at the end |
-| `exit [number]` | Ends the shell with this result, or with the last one. `init` starts a new one |
+| `exit [number]` | Ends the shell with the lowest 8 bits of this number, or with the last result. [`init`](init.md) starts a new one. With an argument that is no number, or more than one, the shell goes on, with the results 2 and 1 |
 | `help` | Lists the commands. This is the only one that prints something else than bash |
 
-`echo` refuses arguments at the start that bash would take for its options `-e` and `-E`.
+**`echo`** takes every argument at the start for an option if it consists of `-` and one or more `n`, such as `-nn`. If there is also an `e` or `E` among these letters, and no other, that would be an option of bash which this shell does not have. Then the result is 2. For the other three, an argument that starts with `-` is refused in the same way, apart from `cd -` and negative numbers.
 
 **All others are programs.** A name with a `/` is a path. Without one, the shell looks in `/bin` only.
 
@@ -84,6 +96,7 @@ The result of a refused line is 2. A line can have 4,096 bytes. A command with a
 | The service `power` | Only `/bin/reboot` |
 | Priority | 20 |
 | Memory | 16,384 Pages, or half of what the shell has left if that is less |
+| Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
 The last two permissions depend on the full path of the file. Only `init` can change files in `/bin`, so no other program can get them by taking the name.
 
@@ -92,16 +105,19 @@ The last two permissions depend on the full path of the file. Only `init` can ch
 | Result | Means |
 |---|---|
 | 0 to 255 | What the program has returned, or the lowest 8 bits of it |
-| 1 | A redirection has failed, or a built-in command |
+| 1 | A redirection has failed, or a built-in command, if nothing else is said above |
 | 2 | The line was refused |
-| 126 | The file is no program, or could not be started |
+| 126 | The path leads to a folder or to a file that is no program, or the program could not be started |
 | 127 | There is no such command |
-| 130 | Ctrl+C or Ctrl+\ has ended it |
+| 130 | Ctrl+C has ended it |
+| 131 | Ctrl+\ has ended it |
 | 128 + a number | It has crashed. The number is that of the Unix signal for this fault: 4 for a wrong instruction, 8 for a wrong calculation, 11 for everything else |
 
 After a crash, the shell prints what has happened: the kind of the fault, the address of the instruction, and for a forbidden access the address that the program wanted.
 
-If somebody stops a command with Ctrl+C, the rest of the line does not run either.
+If somebody stops a command with Ctrl+C, the rest of the line does not run either. After Ctrl+\, it goes on, as after any other command that has failed.
+
+While a command runs, the shell [watches](process-server.md#watch) it and [listens](terminal.md#listen) to its terminal, with one Notification for both. It does not use `wait` until the command has ended, because it would not hear Ctrl+C then.
 
 ## Typing
 

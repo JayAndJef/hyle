@@ -40,13 +40,13 @@ A server gets its settings as words too. Each has the form `name=value`, such as
 
 ## What the program checks
 
-A creator can do whatever it wants with a new program anyway. So a mistake here does no harm to others, but it must not lead to an access outside the page. The runtime checks before `main` runs:
+A creator can do whatever it wants with a new program anyway. So a mistake here harms only the new program. The runtime checks before `main` runs:
 
 1. The bytes 0 to 11 are as above, and the number of used bytes is from 120 to 262,144.
 2. Every word ends within the used bytes, and is UTF-8. After the last word, no used byte is left.
 3. The name of a stream is a valid name or empty, and its number is 0 exactly if the name is empty.
 
-If something is wrong, the program ends with the code 102.
+If something is wrong, the program ends with the code 102. It cannot find out how many Pages it was given. So if the argument is no address of a Page, or fewer Pages are there than bytes 12 to 15 say, it crashes.
 
 ## What the streams are for
 

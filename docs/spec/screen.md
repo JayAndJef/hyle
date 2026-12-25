@@ -123,7 +123,7 @@ The server expects a [start page](start-page.md#settings-for-servers). The first
 | `screen` | The four words of [`screen`](process-server.md#screen) at the root program, as decimal numbers with a comma between two | |
 | `font` | 16, 24 or 32, the height of the characters | Chosen as above |
 
-`init` also [permits](process-server.md#give_memory) it to use the memory of the screen. It can draw on screens with 16 to 32 bits for a pixel, in whole bytes. With any other, it ends.
+`init` also [permits](process-server.md#give_memory) it to use the memory of the screen. It can draw on screens with 16 to 32 bits for a pixel, in whole bytes, whose memory has at most 64 MiB. With any other, it writes the reason to the log and ends.
 
 ## Example
 

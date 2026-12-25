@@ -87,6 +87,8 @@ The numbers 1 to 99 mean the same for every server:
 
 If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them. A badge that [the root program gives nobody](#who-is-asking) counts before all of them.
 
+Two kinds of `InvalidArgument` count later, because the server cannot see them in the message alone. A mistake in a place or a length for [the buffer](#the-buffer) counts after all other wrong arguments. One that depends on what the server knows counts where the page of the protocol lists it.
+
 From 100 on, each protocol has errors of its own. If a second protocol needs one of them, the error also gets a number in the common list. The first protocol goes on using its old number, and all others use the new one.
 
 A client must expect errors that it does not know, and treat them as a failure.

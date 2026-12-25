@@ -21,6 +21,7 @@
 - [The memory server](spec/memory-server.md)
 - [The process server](spec/process-server.md)
 - [The log server](spec/log-server.md)
+- [The first program](spec/init.md)
 - [Streams](spec/streams.md)
 - [The start page](spec/start-page.md)
 - [The file server](spec/files.md)

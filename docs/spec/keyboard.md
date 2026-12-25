@@ -24,7 +24,7 @@ A key is one number of 64 bits:
 | 34 | 1 if Alt was held down |
 | 35 to 63 | 0 |
 
-**A code below `0x11_0000`** is a character of Unicode. Shift and Caps Lock are already in it: Shift and `a` give `A`, with bit 32. Ctrl and Alt do not change it: Ctrl and `c` give `c`, with bit 33. Four keys use the characters that they have in ASCII: Backspace is 8, Tab is 9, Enter is 10 and Escape is 27.
+**A code below `0x11_0000`** is a character of Unicode. Shift and Caps Lock are already in it: Shift and `a` give `A`, with bit 32. Ctrl and Alt do not change it: Ctrl and `c` give `c`, with bit 33. With Caps Lock on, they give `C`, with bit 33. Four keys use the characters that they have in ASCII: Backspace is 8, Tab is 9, Enter is 10 and Escape is 27.
 
 **A code from `0x11_0000` on** is a key without a character:
 

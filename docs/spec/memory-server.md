@@ -40,7 +40,7 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 `usage` returns the sum. It can reach the limit, but never exceed it. The root program also takes about 10 % of the RAM for itself when it starts. No program pays for that.
 
-A program can have at most 128 ranges. At most 32 of them can be shared by other programs, and at most 32 can be device memory. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program or is device memory.
+A program can have at most 128 ranges. At most 32 of them can be shared by other programs, and at most 64 can be device memory. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program or is device memory.
 
 ## Operations
 
@@ -153,13 +153,12 @@ Errors, in order:
 
 1. The physical address is not a multiple of 4,096, or is 2^47 or more: `InvalidArgument` with 1.
 2. `pages` is not from 1 to 256, or `kind` is above 1: `InvalidArgument` with 2.
-3. The address alone is not valid: `InvalidArgument` with 3.
+3. The address is not valid, or the range would end too high: `InvalidArgument` with 3.
 4. Not all of these Pages lie in one range that the program may use: `NotAllowed`.
-5. The range would end too high in the memory of the program: `InvalidArgument` with 3.
-6. The program has mapped one of the Pages already, or something in the target range is in use: `AlreadyExists`.
-7. The program would have more than its limit, more than 128 ranges, or more than 32 of device memory: `LimitReached`.
-8. All programs together would have more than 16,384 such Pages, or the root program has no slots left for them: `LimitReached`.
-9. There is not enough free RAM for PageTables and slots: `OutOfMemory`.
+5. The program has mapped one of the Pages already, or something in the target range is in use: `AlreadyExists`.
+6. The program would have more than its limit, more than 128 ranges, or more than 64 of device memory: `LimitReached`.
+7. All programs together would have more than 16,384 such Pages, or the root program has no slots left for them: `LimitReached`.
+8. There is not enough free RAM for PageTables and slots: `OutOfMemory`.
 
 If it fails, nothing has changed.
 

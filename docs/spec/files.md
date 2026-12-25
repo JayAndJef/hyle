@@ -19,9 +19,11 @@ The tree starts at `/`. At the start, it has two folders:
 
 **A path** has 1 to 1,024 bytes of UTF-8, without the byte 0. It consists of names with one or more `/` between them. With a `/` at the start it begins at the top, and otherwise in the current folder of the program. `.` stands for the folder itself, and `..` for the one above it. A `/` at the end is allowed if the path names a folder.
 
-The server works out `.` and `..` from the text of the path alone, before it looks at the tree. So `a/../b` is `b`, even if there is no `a`.
+The server follows a path from name to name, and every folder on the way must exist, also before `..`. So `a/../b` is `b` only if there is a folder `a`.
 
-**What a file has:** its bytes, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a time too: when something was last added to it, removed or renamed.
+**A path must stay reachable.** Written from the top of the tree and without `.` and `..`, it can have 4,096 bytes.
+
+**What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed.
 
 ## What a program sees
 
@@ -36,9 +38,10 @@ A program sees only what [its creator](process-server.md#the-life-of-a-program) 
 - **Without an admission, a program sees nothing.** It gets `NotAllowed` for every request with a path. It can still use streams to which it was [admitted](streams.md#admitting-a-program).
 - **Nobody can pass on more than they have.** The top folder of the new program lies in that of its creator, and it can only write if its creator can.
 - `init` sees the whole tree and can write, without an admission.
-- The rules for admissions are [those of streams](streams.md#admitting-a-program): only the creator counts, and an admission ends with the one who has given it, until it is used.
+- The rules for admissions are [those of streams](streams.md#admitting-a-program): only the creator counts, and an admission ends with the one who has given it, until it is used. A later one replaces what the program sees.
+- **An open stream can be used by all its users,** also if they see nothing or may only read. What a program may do with a path is checked when the stream is opened.
 
-The server remembers both folders as text. If somebody renames such a folder, the program gets `NotFound` from then on, and if a new one takes the old name, it sees that one. Its top folder can never be reached from below, so this gives it nothing that its creator did not have.
+The server remembers both folders as text, from the top of the tree on. If somebody renames such a folder, the program gets `NotFound` from then on, and if a new one takes the old name, it sees that one. Its top folder can never be reached from below, so this gives it nothing that its creator did not have.
 
 **Example:** program 20 sees everything, and starts program 31 with the top folder `/home/work`, the current folder `/home/work/a` and only reading.
 
@@ -82,15 +85,17 @@ Besides the [errors that all servers share](protocol.md#errors), the protocol ha
 | 102 | `NotEmpty` | The folder is not empty |
 | 103 | `Full` | The server has no room left for this |
 | 104 | `TooFar` | The position is more than 1 MiB behind the end of the file |
+| 105 | `PathTooLong` | From the top of the tree on, the path has more than 4,096 bytes |
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
 
 1. The caller has no buffer: `NotAllowed`.
 2. The length is 0 or above 1,024, or the path is not valid by the rules above: `InvalidArgument` with the word of the length.
 3. The caller sees nothing: `NotAllowed`.
-4. A folder on the way does not exist: `NotFound`. It is a file: `NotAFolder`.
+4. A folder on the way does not exist: `NotFound`. It is a file: `NotAFolder`. The first of these on the way counts.
+5. The whole path is too long: `PathTooLong`.
 
-**To change something** in this page means: to make, remove, rename or write. If the caller may only read, or the place is `/bin` or in it and the caller is not `init`, that is `NotAllowed`.
+**To change something** in this page means: to make, remove or rename, or to open for writing. If the caller may only read, or the place is `/bin` or in it and the caller is not `init`, that is `NotAllowed`.
 
 ## open
 
@@ -152,6 +157,8 @@ Errors, in order: the name is not valid: `InvalidArgument` with 2, which counts 
 | Request | The length of the path | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
+The path can end with `/`.
+
 Errors, in order: the path. Something with this path exists: `AlreadyExists`. The caller may not change something here: `NotAllowed`. There is no room: `Full`.
 
 ## remove
@@ -195,7 +202,9 @@ Errors, in order:
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
 | Request | The length of the path | 0 | 0 | 0 |
-| Answer | 1 for a file, 2 for a folder | The size of a file. 0 for a folder | The time of the last change | 0 |
+| Answer | 1 for a file, 2 for a folder | The size of a file. 0 for a folder | The time of the last change | Its number, never 0 |
+
+Two paths with the same number lead to the same file or folder. When it is gone, another one can get the number.
 
 Errors, in order: the path. It does not exist: `NotFound`. It is a file, and the path ends with `/`: `NotAFolder`.
 
@@ -217,7 +226,7 @@ Errors, in order: the position is 2^48 or more: `InvalidArgument` with 2. The ca
 | Request | The program | The length of the path of the top folder | The length of the path of the current folder | 1 for reading, 3 for reading and writing |
 | Answer | 0 | 0 | 0 | 0 |
 
-Both paths are as the caller sees them. A second `admit_to` for the same program replaces the first, if it has not been used yet.
+Both paths are as the caller sees them. A second `admit_to` for the same program replaces the first.
 
 Errors, in order:
 
@@ -271,7 +280,7 @@ The server expects a [start page](start-page.md#settings-for-servers) with this 
 |---|---|---|
 | `limit` | How many Pages it has for files | 4,096 |
 
-It can serve 128 programs at once. The next one gets `LimitReached`.
+It can serve 128 programs at once. The next one gets `LimitReached`. A program that starts many others can use up these places, and all of the room for files.
 
 ## Example
 
@@ -285,5 +294,5 @@ Program 20 sees everything, and its current folder is `/home`.
 | 4 | `remove(4, 2)` | `work` | `NotEmpty` |
 | 5 | `rename(10, 5)` | `work/a.txtb.txt` | Success |
 | 6 | `write(7, 1)` | `!` | 1. The stream still leads to the same file |
-| 7 | `look_up(11)` | `/home/b.txt` | 1, 6, and the time |
+| 7 | `look_up(11)` | `/home/b.txt` | 1, 6, the time, and the number of the file |
 | 8 | `list(1, 0)` | `/` | 43 bytes, 0: `bin` and `home`, both folders |

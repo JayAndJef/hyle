@@ -6,7 +6,7 @@ There is no server only for streams. [The file server](files.md) and [the termin
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** waiting for several streams at once, and pipes from one program to another.
+**Not done:** waiting for several streams at once, and pipes from one program to another. Nothing keeps one program from using up all places of a server together with programs that it has started.
 
 ## Numbers and users
 
@@ -31,14 +31,17 @@ A program gets its first streams from the one that starts it. These are the usua
 1. The creator makes the new program with [`create`](process-server.md#create).
 2. It calls `admit` for each stream that the program may use, at the server of that stream.
 3. It writes the numbers of the streams into the start page, and starts the program.
-4. The program sends its first request with one of the numbers. The server finds the admission, and the program is a user from then on.
-5. When the program has ended, the creator calls `take_back`. This ends the admissions that were never used.
+4. The program sends its first request to the server, no matter which one. The server finds the admissions, and the program is a user of all these streams from then on.
+5. When the program has ended, the creator calls `take_back` at every server where it has admitted it. This ends the admissions that were never used.
 
-**Only the creator counts.** When a program uses a number for the first time, the server asks the root program for [its creator](process-server.md#creator). It ignores and forgets admissions from anybody else. Otherwise a program could guess the next number, and tell the server something about a program that is not its own.
+**Only the creator counts.** If a request comes from a program for which admissions wait, the server first asks the root program for [its creator](process-server.md#creator). Then it carries out those from the creator, and forgets all others for this program. Otherwise a program could guess the next number, and tell the server something about a program that is not its own.
 
 An admission belongs to the program that has given it, until it is used. It ends with that program. Each program can have 64 admissions waiting at one server.
 
-A server without room for another client answers the request in step 4 with `LimitReached`. The admission stays.
+- If the program uses the stream already, nothing changes.
+- If it is a user of 32 streams, the server forgets the admission.
+- A creator can also admit a program that runs already. That counts from the next request of the program on.
+- A server without room for another client answers the request in step 4 with `LimitReached`. The admissions stay.
 
 ## Operations
 
@@ -125,9 +128,9 @@ Ends everything that the caller has admitted this program to and that the progra
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
 | Request | The stream | 0 | 0 | 0 |
-| Answer | 1 for a file, 2 for a terminal | 1 for reading, 2 for writing, 3 for both | 0 | 0 |
+| Answer | 1 for a file, 2 for a terminal | 1 for reading, 2 for writing, 3 for both | For a file its [number](files.md#look_up), otherwise 0 | 0 |
 
-A program can use this to leave out colours in a file. It must expect other numbers in word 1 later.
+A program can use this to leave out colours in a file, or to notice that it reads from the file into which it writes. It must expect other numbers in word 1 later.
 
 Error: the caller is no user of the stream: `NotFound`.
 
@@ -145,4 +148,5 @@ The shell, program 20, runs `ls > a.txt`. It is a user of stream 2 at `terminal/
 | 6 | 31 | `files` | `write(5, 12)` | 12. The server has asked for the creator of 31, which is 20 |
 | 7 | 32 | `files` | `write(5, 1)` | `NotFound` |
 | 8 | 31 | | Ends | `files` hears of it. Nobody uses stream 5 any more, so it ends |
-| 9 | 20 | `terminal/1` | `take_back(31)` | Success. `ls` has printed no error, so its admission was still waiting |
+| 9 | 20 | `terminal/1` | `take_back(31)` | Success. `ls` has asked `terminal/1` nothing, so its admission was still waiting |
+| 10 | 20 | `files` | `take_back(31)` | Success. There was nothing left |

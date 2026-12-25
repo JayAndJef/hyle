@@ -13,9 +13,11 @@ Each terminal is a program of its own, so if one crashes, the others go on. They
 | 1 | Reading what is typed |
 | 2 | Printing |
 
+They last as long as the terminal, also without users.
+
 **The controller** is the program that `init` has named with [`control`](#control). That is the shell. It is a user of both streams from then on, and [admits](streams.md#admitting-a-program) the programs that it starts.
 
-If the controller ends, only `init` can name a new one. Other programs keep their streams.
+If the controller ends, only `init` can name a new one. If a terminal ends, [`init` also ends its shell](init.md#when-a-program-ends). Other programs keep their streams.
 
 ## Two ways of reading
 
@@ -29,14 +31,17 @@ If the controller ends, only `init` can name a new one. Other programs keep thei
 | Ctrl+U | Removes the whole line |
 | Ctrl+D | In an empty line: the end, so one `read` returns 0 bytes. Otherwise it finishes the line without the byte 10 |
 | Ctrl+C | Removes the line, and [asks the running program to stop](#stopping-a-program) |
-| Tab, and all other characters | Join the line |
+| Tab, and all other characters without Ctrl and Alt | Join the line |
 
-A line can have 1,024 bytes. Characters that do not fit are ignored. The terminal keeps up to 16 finished lines that nobody has read, and ignores Enter if there are more. If a program asks for fewer bytes than a line has, the next `read` returns the rest.
+Together with Ctrl, a letter means the same as its capital. All other keys do nothing: those without a character, Escape, and other characters with Ctrl or Alt.
+
+A line can have 1,024 bytes. Characters that do not fit are ignored. If a program asks for fewer bytes than a line has, the next `read` returns the rest. If a program has ended while it waited, its line goes to the next one that reads.
 
 **By keys:** one program gets every [key](keyboard.md#keys) at once, and the terminal shows nothing by itself. The shell and editors use this. A program asks for it with [`set_keys`](#set_keys), and gets the keys with [`next_key`](#next_key). While it lasts, `read` waits.
 
-- When a program changes to keys, text that was typed and not read becomes keys, and comes first. So nothing is lost if somebody types ahead.
-- When that program changes back or ends, the terminal reads by lines again. Keys that it has not fetched are lost.
+- When a program changes to keys, all that was typed and not read becomes keys again: finished lines, the unfinished one, and Ctrl+D. The person sees the text a second time if the program shows it.
+- When that program changes back or ends, the terminal reads by lines again. Keys that it has not fetched count as if they were typed at this moment, also Ctrl+C.
+- So nothing is lost if somebody types ahead. The terminal keeps 4,096 keys that nobody has read, in both ways together. It ignores further ones, apart from Ctrl+C and Ctrl+\ where they stop a program.
 
 **In both ways,** Shift with Page Up and Page Down scrolls through the last 1,000 lines. The terminal handles these two itself. Any other key leads back to the end.
 
@@ -54,7 +59,9 @@ For Ctrl+C and Ctrl+\, the terminal shows `^C` or `^\`, unless they are ordinary
 
 ## What can be printed
 
-Text is UTF-8. Bytes that are not appear as the character U+FFFD. Every character takes one column, and a full row goes on in the next one.
+Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character can be split over several requests, if the same program sends its parts one after the other. Every character takes one column.
+
+**After the last column,** the cursor stays there until the next character comes, which then goes to the next row. So a full row followed by the character 10 leaves no empty row.
 
 | Character | Effect |
 |---|---|
@@ -63,8 +70,9 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. Every characte
 | 9 | To the next column that is a multiple of 8 |
 | 10 | To the start of the next row. In the last row, everything moves up |
 | 13 | To the start of the row |
+| All others below 32, and 127 to 159 | Nothing |
 
-**Escape codes** begin with the character 27 and `[`. The terminal understands these, with the same meaning as on other systems:
+**Escape codes** begin with the character 27. Those that matter here go on with `[`. The terminal understands these, with the same meaning as on other systems:
 
 | Code | Does |
 |---|---|
@@ -112,7 +120,7 @@ Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1
 | Request | 0 | 0 | 0 | 0 | A Notification with the Write right |
 | Answer | 0 | 0 | 0 | 0 | |
 
-It follows [the rules for signals](protocol.md#hearing-of-something-later). The server signals when there is a new key for this program, and the controller also when somebody wants to stop the running program.
+It follows [the rules for signals](protocol.md#hearing-of-something-later). The server signals a program that reads by keys when there is a new key, and also after `set_keys(1)` if keys are there already. It signals the controller when somebody wants to stop the running program.
 
 Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. The caller is not a user of stream 1: `NotAllowed`.
 
@@ -123,7 +131,9 @@ Errors, in order: no capability has arrived, or it cannot be signalled: `Invalid
 | Request | 1 for keys, 0 for lines | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-If the controller asks for keys while another program has them, that one loses them. 0 changes nothing if the caller does not have the keys.
+If the controller asks for keys while another program has them, that one loses them. 0 changes nothing about the keys if the caller does not have them.
+
+If the controller calls this, the terminal first forgets that somebody wanted to stop a program. So an old Ctrl+C cannot reach the next command.
 
 Errors, in order: word 1 is above 1: `InvalidArgument` with 1. The caller is not a user of stream 1: `NotAllowed`. Another program has the keys, and the caller is not the controller: `AlreadyExists`.
 
@@ -134,8 +144,6 @@ Errors, in order: word 1 is above 1: `InvalidArgument` with 1. The caller is not
 | Request | 0 | 0 | 0 | 0 |
 | Answer | The [key](keyboard.md#keys) that was pressed first, or 0 if there is no other | 0 | 0 | 0 |
 
-The terminal keeps 1,024 keys. Further ones are lost.
-
 Error: the caller has not asked for keys, or has lost them: `NotAllowed`.
 
 ## next_stop
@@ -143,7 +151,9 @@ Error: the caller has not asked for keys, or has lost them: `NotAllowed`.
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
 | Request | 0 | 0 | 0 | 0 |
-| Answer | 1 if Ctrl+C or Ctrl+\ was pressed since the last time, otherwise 0 | 0 | 0 | 0 |
+| Answer | 1 after Ctrl+C, 2 after Ctrl+\, 0 if neither was pressed since the last request | 0 | 0 | 0 |
+
+If both were pressed, the last one counts.
 
 Error: the caller is not the controller: `NotAllowed`.
 
