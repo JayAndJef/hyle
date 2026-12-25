@@ -559,6 +559,7 @@ fn editing(person: &mut Person) -> Result {
     person.control.type_text("one")?;
     person.control.press(&["ret"])?;
     person.control.type_text("two")?;
+    person.control.press(&["ret"])?;
     person.wait_for("two rows of text", COMMAND, |rows| {
         rows.starts_with(&["one".to_owned(), "two".to_owned()])
     })?;
@@ -584,8 +585,11 @@ fn check_from_outside(path: &Path) -> Result {
         .map(|(name, contents)| (name.as_str(), contents.as_deref()))
         .collect();
     let kept = format!("{KEPT}\n");
-    let expected = [("kept", Some(kept.as_bytes())), ("text", Some(b"one\ntwo"))];
-    if texts == expected || texts == [expected[0], ("text", Some(b"one\ntwo\n"))] {
+    let expected = [
+        ("kept", Some(kept.as_bytes())),
+        ("text", Some(&b"one\ntwo\n"[..])),
+    ];
+    if texts == expected {
         Ok(())
     } else {
         Err(format!("the disk has other files: {texts:?}"))
