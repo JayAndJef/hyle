@@ -431,7 +431,7 @@ The target has the name of Linux, but [nothing of Linux gets in](../design/boot.
 **To run them,** they must be in [the archive](../spec/archive.md), and the first program has to start them. Until `init` knows them, `user/system-test` can take its place:
 
 1. In `xtask/src/run.rs`, add `"-p"`, `"counter"`, `"--features"` and `"counter/program"` to `PROGRAM_PACKAGES`, and make the number in its type higher by 4.
-2. In `xtask/src/qemu.rs`, add `counter-server` and `counter-client` to the names in `files_for_system`.
+2. In `xtask/src/qemu.rs`, add `("counter-server", "counter-server")` and the same for `counter-client` to `TEST_FILES`, and make the number in its type higher by 2.
 3. Add this function to the `impl Init` in `user/system-test/src/bin/system_test/services.rs`, and call it in `main` with `init.count();`, next to `init.exchange();`:
 
 ```rust,ignore
