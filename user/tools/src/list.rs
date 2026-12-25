@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use protocol::Failure;
+use protocol::clock::Zone;
 use protocol::files::EntryKind;
 use protocol::streams::Kind;
 use runtime::command::Command;
@@ -17,31 +18,35 @@ use runtime::terminal::Terminal;
 use crate::calendar::Date;
 use crate::path::join;
 use crate::table::columns;
-use crate::tool::{SUCCESS, Tool, visible};
+use crate::time::zone;
+use crate::tool::{Tool, visible};
 use crate::tree::Tree;
-
-/// The result if something has failed. All other tools have 1 for that.
-const FAILURE: u64 = 2;
 
 /// How wide a terminal is that does not say it.
 const USUAL_WIDTH: usize = 80;
 
 /// Lists what is in folders.
 pub fn ls<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
-    let tool = Tool::new("ls", command);
+    let tool = Tool::new("ls", command).failing_with(2);
     let Some(arguments) = tool.read(words, "al") else {
-        return FAILURE;
+        return tool.result(false);
     };
     let tree = match tool.files() {
         Ok(files) => Tree::new(files),
         Err(failure) => {
             tool.report("files", failure);
-            return FAILURE;
+            return tool.result(false);
         }
     };
     let look = Look {
         terminal: terminal_width(command),
         is_long: arguments.has('l'),
+        // Without a clock, UTC is the best guess.
+        zone: if arguments.has('l') {
+            zone(&tool).unwrap_or_default()
+        } else {
+            Zone::default()
+        },
     };
     let is_all = arguments.has('a');
     let mut paths = arguments.values;
@@ -65,8 +70,8 @@ pub fn ls<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
     let mut is_first = true;
     if !files.is_empty() {
         is_first = false;
-        if tool.print(&look.show(&files)) != SUCCESS {
-            return FAILURE;
+        if !tool.print(&look.show(&files)) {
+            return tool.result(false);
         }
     }
     for path in folders {
@@ -89,11 +94,11 @@ pub fn ls<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
         }
         text.push_str(&look.show(&entries));
         // One after the other, so that messages come between the right folders.
-        if tool.print(&text) != SUCCESS {
-            return FAILURE;
+        if !tool.print(&text) {
+            return tool.result(false);
         }
     }
-    if is_done { SUCCESS } else { FAILURE }
+    tool.result(is_done)
 }
 
 /// Gives a name to what `look_up` has found.
@@ -145,6 +150,8 @@ struct Look {
     terminal: Option<usize>,
     /// Whether each one gets a row with all that is known about it.
     is_long: bool,
+    /// The time zone for that.
+    zone: Zone,
 }
 
 impl Look {
@@ -159,7 +166,7 @@ impl Look {
                     EntryKind::File => '-',
                     EntryKind::Folder => 'd',
                 };
-                let (size, date) = (entry.size, Date::new(entry.time));
+                let (size, date) = (entry.size, Date::new(entry.time, self.zone));
                 let name = self.colour(entry);
                 // Writing into a `String` never fails.
                 let _ = writeln!(text, "{kind} {size:>width$} {date:#} {name}");

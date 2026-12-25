@@ -104,6 +104,12 @@ fn date_prints_the_time_of_the_clock() {
         world.run("date"),
         ran(0, "Sun Jun 28 00:01:01 UTC 2026\n", "")
     );
+    world.set_zone(330);
+    let text = "Sun Jun 28 05:31:01 +05:30 2026\n";
+    assert_eq!(world.run("date"), ran(0, text, ""));
+    world.set_zone(-60);
+    let text = "Sat Jun 27 23:01:01 -01:00 2026\n";
+    assert_eq!(world.run("date"), ran(0, text, ""));
     world.end(4);
     world.fails("date", "date: the clock: not found");
     world.fails("sleep 1", "sleep: the clock: not found");

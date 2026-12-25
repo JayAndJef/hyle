@@ -13,24 +13,24 @@ use runtime::root::RootCalls;
 
 use crate::copy::Target;
 use crate::path::has_no_name;
-use crate::tool::{FAILURE, Tool, reason, result};
+use crate::tool::{Tool, reason};
 use crate::tree::Tree;
 
 /// Gives files and folders another place.
 pub fn mv<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("mv", command);
     let Some(arguments) = tool.read(words, "") else {
-        return FAILURE;
+        return tool.result(false);
     };
     let tree = match tool.files() {
         Ok(files) => Tree::new(files),
         Err(failure) => {
             tool.report("files", failure);
-            return FAILURE;
+            return tool.result(false);
         }
     };
     let Some((sources, target)) = Target::find(&tool, &tree, &arguments.values) else {
-        return FAILURE;
+        return tool.result(false);
     };
     let mut moved = Vec::new();
     let mut is_done = true;
@@ -43,7 +43,7 @@ pub fn mv<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
             }
         }
     }
-    result(is_done)
+    tool.result(is_done)
 }
 
 /// Gives one file or folder the path `target`, and returns its number. `moved` has the numbers

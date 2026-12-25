@@ -6,24 +6,24 @@ use runtime::command::Command;
 use runtime::root::RootCalls;
 
 use crate::path::has_no_name;
-use crate::tool::{FAILURE, Tool, result};
+use crate::tool::Tool;
 use crate::tree::Tree;
 
 /// Makes folders.
 pub fn mkdir<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("mkdir", command);
     let Some(arguments) = tool.read(words, "p") else {
-        return FAILURE;
+        return tool.result(false);
     };
     if arguments.values.is_empty() {
         tool.complain("it needs a path");
-        return FAILURE;
+        return tool.result(false);
     }
     let tree = match tool.files() {
         Ok(files) => Tree::new(files),
         Err(failure) => {
             tool.report("files", failure);
-            return FAILURE;
+            return tool.result(false);
         }
     };
     let mut is_done = true;
@@ -38,7 +38,7 @@ pub fn mkdir<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item =
             is_done = false;
         }
     }
-    result(is_done)
+    tool.result(is_done)
 }
 
 /// Makes a folder and all on the way to it. Those that exist are no error. An error comes with
