@@ -42,7 +42,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - If a server with a high priority hangs while locOS starts, `init` waits for it for ever.
 - locOS needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
 - A shell that ends at once without a crash is started again without limit.
-- The keyboard must be PS/2, with the US layout. USB keyboards work only if the firmware imitates PS/2.
+- The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
 - One program can use up all of the room for files, and all pipes. The file server also never gives back the memory for names and admissions, so it can serve fewer programs after somebody has used much of it.
@@ -67,7 +67,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **The largest archive tried is the real one,** with 37 files. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **The test of the root program has 160 MiB of RAM,** and the one that presses keys has 512 MiB, always with BIOS, and with hardware virtualisation if the computer allows it. The real system was tried by hand with 96 MiB to 4 GiB, with UEFI, and without virtualisation. It was never tried with 4,096 programs at once.
-- **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that.
+- **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that. Its power cut only ends QEMU, so what the disk still had in its cache is not lost there. Of the settings of the user, it tries `time-zone` and a wrong `font`.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.

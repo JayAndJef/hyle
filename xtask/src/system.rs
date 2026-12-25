@@ -214,28 +214,26 @@ fn other_disks(build: Build) -> Result<usize> {
     let write = |bytes: &[u8]| {
         fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
     };
+    let read = || fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()));
     let disk = Some((&*path, Slot::FirstBus));
     let size = usize::try_from(disk::TEST_SIZE).map_err(|e| e.to_string())?;
 
     use_computer(build, None, &[("without a disk", without_a_disk)])?;
 
-    write(&vec![0; size])?;
+    let empty = vec![0; size];
+    write(&empty)?;
     use_computer(build, disk, &[("an empty disk", foreign_disk)])?;
-    let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    check(
-        bytes.iter().all(|byte| *byte == 0) && bytes.len() == size,
-        "an empty disk was changed",
-        &[],
-    )?;
+    check(read()? == empty, "an empty disk was changed", &[])?;
 
     // The headers are right, but what they lead to is gone.
     disk::make(&path, disk::TEST_SIZE, &[("lost", b"1")])?;
-    let mut bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut bytes = read()?;
     if let Some(rest) = bytes.get_mut(disk::HEADERS_SIZE..) {
         rest.fill(0xff);
     }
     write(&bytes)?;
     use_computer(build, disk, &[("a damaged disk", foreign_disk)])?;
+    check(read()? == bytes, "a damaged disk was changed", &[])?;
 
     let settings = b"font = huge\ntime-zone = +01:00\n";
     let filler = disk::noise(size - (2 << 20));
@@ -355,11 +353,16 @@ fn files(person: &mut Person) -> Result {
 
 /// Ctrl+C ends a program that never ends by itself.
 fn stopping(person: &mut Person) -> Result {
-    person.type_line("spin")?;
+    stop(person, "spin")
+}
+
+/// Runs a line that never ends by itself, and stops it with Ctrl+C.
+fn stop(person: &mut Person, line: &str) -> Result {
+    person.type_line(line)?;
     person.control.press(&["ret"])?;
     thread::sleep(Duration::from_millis(500));
     let rows = person.look()?;
-    check(!is_waiting(&rows), "`spin` has ended by itself", &rows)?;
+    check(!is_waiting(&rows), "the line has ended by itself", &rows)?;
     person.control.press(&["ctrl", "c"])?;
     person.wait_for("the prompt after Ctrl+C", REACTION, is_waiting)?;
     person.expect("echo $?", &["130"])
@@ -493,11 +496,7 @@ fn pipelines(person: &mut Person) -> Result {
     )?;
     person.expect("cat none 2> why || cat why", &["cat: none: not found"])?;
     person.expect("ls | grep zzz; echo $?", &["1"])?;
-    person.type_line("spin | cat | spin")?;
-    person.control.press(&["ret"])?;
-    thread::sleep(Duration::from_millis(500));
-    person.control.press(&["ctrl", "c"])?;
-    person.wait_for("the prompt after Ctrl+C", REACTION, is_waiting)?;
+    stop(person, "spin | cat | spin")?;
     person.expect("rm big one why; ls", &["x"])?;
 
     // No memory is lost by 200 pipelines.
@@ -543,8 +542,20 @@ fn crash_of_the_driver(person: &mut Person) -> Result {
 /// `reboot` starts the computer again, and the files are still there.
 fn restart(person: &mut Person) -> Result {
     person.expect("ls", &["kept  x"])?;
+    let count = |serial: String| serial.matches("locOS: booted").count();
+    let before = count(person.machine.serial()?);
     person.type_line("reboot")?;
     person.control.press(&["ret"])?;
+    // The screen alone does not tell a restart from a new shell.
+    let start = Instant::now();
+    while count(person.machine.serial()?) == before {
+        check(
+            start.elapsed() < START,
+            "the computer has not restarted",
+            &[],
+        )?;
+        thread::sleep(PAUSE);
+    }
     person.wait_for("the first prompt again", START, |rows| rows == [PROMPT])?;
     person.expect("ls", &["kept  x"])?;
     person.expect("cat kept", &[KEPT])
