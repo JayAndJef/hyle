@@ -15,7 +15,7 @@ use protocol::memory::{DeviceAccess, MAX_PIECES, PIECE_PAGES, Place, Request as 
 use protocol::programs::{Crash, Ending, ObjectKind, Permission, Request};
 use protocol::{Argument, Badge, Error, Message, Name, TypedRequest};
 
-use super::subject::{Arrived, Computer, Event, Given, Seen, Subject, Thread};
+use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject, Thread};
 
 /// Something that the tiny root program does wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,10 +176,52 @@ pub(super) enum Mistake {
     CreatorForStrangers,
     /// `creator` answers with the program of `init` at the top of the family.
     CreatorIsFirst,
+    /// RAM for a device does not count for its program.
+    LentIsFree,
+    /// RAM for a device goes on counting after `unmap`.
+    LentCountsForEver,
+    /// RAM for a device can be used again after `unmap`.
+    LentComesBack,
+    /// RAM for a device can be used again after the end of its program.
+    LentComesBackAtTheEnd,
+    /// RAM for a device stays mapped after the end of its program.
+    LentStaysMapped,
+    /// RAM for a device can never be used again.
+    LentIsLost,
+    /// The second Page for a device does not lie behind the first.
+    LentIsScattered,
+    /// Nobody needs a permission for RAM for a device.
+    LentForEverybody,
+    /// `unmap` takes only the Pages that it names out of RAM for a device.
+    UnmapSplitsLent,
+    /// RAM for a device can be shared.
+    SharesLent,
+    /// RAM for a device can be copied with `fill`.
+    FillsFromLent,
+    /// Ranges for a device that have been given back do not count towards the 64.
+    LentRangesComeBack,
+    /// Everybody can hand out the permission for RAM for a device.
+    EverybodyAllowsLent,
+    /// 17 programs can have RAM for a device.
+    OneDriverTooMany,
+    /// A program that has ended does not count towards the 16.
+    DriversAreForgotten,
+    /// Everybody can say that a device is off.
+    OffForEverybody,
+    /// A device can be off while its program is still there.
+    OffIsEarly,
+    /// A device can be off while programs below the driver are still there.
+    OffForgetsTheFamily,
+    /// `device_is_off` succeeds a second time.
+    OffTwice,
+    /// Everybody can ask for the settings of the PCI devices.
+    PciForEverybody,
+    /// `pci_area` says that there is none.
+    PciIsMissing,
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 78] = [
+    pub(super) const ALL: [Self; 99] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -258,6 +300,27 @@ impl Mistake {
         Self::CountsOnlyRunning,
         Self::CreatorForStrangers,
         Self::CreatorIsFirst,
+        Self::LentIsFree,
+        Self::LentCountsForEver,
+        Self::LentComesBack,
+        Self::LentComesBackAtTheEnd,
+        Self::LentStaysMapped,
+        Self::LentIsLost,
+        Self::LentIsScattered,
+        Self::LentForEverybody,
+        Self::UnmapSplitsLent,
+        Self::SharesLent,
+        Self::FillsFromLent,
+        Self::LentRangesComeBack,
+        Self::EverybodyAllowsLent,
+        Self::OneDriverTooMany,
+        Self::DriversAreForgotten,
+        Self::OffForEverybody,
+        Self::OffIsEarly,
+        Self::OffForgetsTheFamily,
+        Self::OffTwice,
+        Self::PciForEverybody,
+        Self::PciIsMissing,
     ];
 }
 
@@ -317,6 +380,25 @@ struct Device {
     kind: DeviceAccess,
 }
 
+/// RAM that a device can use too. All numbers are those of Pages.
+#[derive(Clone, Copy, Debug)]
+struct Lent {
+    first: u64,
+    count: u64,
+    physical: u64,
+}
+
+/// What a program with a device has got, until the device is off.
+#[derive(Clone, Debug, Default)]
+struct Driver {
+    /// All that nobody else can have: the first physical Page, and how many.
+    ranges: Vec<(u64, u64)>,
+    /// How many ranges there have been.
+    count: u64,
+    /// How many Pages it has asked for.
+    pages: u64,
+}
+
 /// Whether two ranges of Pages have one in common.
 fn overlap((a, a_count): (u64, u64), (b, b_count): (u64, u64)) -> bool {
     a < b + b_count && b < a + a_count
@@ -358,6 +440,11 @@ struct Program {
     devices: Vec<Device>,
     /// Whether its device Pages count, by mistake.
     counts_devices: bool,
+    lent: Vec<Lent>,
+    /// Whether RAM for a device does not count, by mistake.
+    lent_is_free: bool,
+    /// How many Pages count that it has given back, by mistake.
+    old_lent: u64,
 }
 
 impl Program {
@@ -391,6 +478,9 @@ impl Program {
             grants: Vec::new(),
             devices: Vec::new(),
             counts_devices: false,
+            lent: Vec::new(),
+            lent_is_free: false,
+            old_lent: 0,
         }
     }
 
@@ -416,11 +506,21 @@ impl Program {
         devices.find(|device| overlap((device.first, device.count), (page, 1)))
     }
 
+    fn lent(&self, page: u64) -> Option<&Lent> {
+        let mut lent = self.lent.iter();
+        lent.find(|lent| overlap((lent.first, lent.count), (page, 1)))
+    }
+
+    /// How many Pages it has that a device can use too.
+    fn lent_pages(&self) -> u64 {
+        self.lent.iter().map(|lent| lent.count).sum()
+    }
+
     fn is_free(&self, first: u64, count: u64) -> bool {
         let mut pages = first..first + count;
         pages.all(|page| {
             let is_own = self.own_access(page).is_some() || self.device(page).is_some();
-            !is_own && self.loan(page).is_none()
+            !is_own && self.loan(page).is_none() && self.lent(page).is_none()
         })
     }
 
@@ -444,6 +544,8 @@ impl Program {
         let devices = self.devices.iter();
         let devices = devices.flat_map(|device| device.first..device.first + device.count);
         let pages = pages.chain(devices.clone());
+        let lent = self.lent.iter();
+        let pages = pages.chain(lent.flat_map(|lent| lent.first..lent.first + lent.count));
         let tables = pages.flat_map(|page| (1..=3).map(move |level| (level, page >> (9 * level))));
         let tables: BTreeSet<(u32, u64)> = tables.collect();
         let loans = loans.map(|loan| 2 * loan.count.div_ceil(127) + length(loan.replaced.len()));
@@ -453,7 +555,12 @@ impl Program {
         } else {
             0
         };
-        80 + self.archive + own + loans.sum::<u64>() + devices
+        let lent = if self.lent_is_free {
+            0
+        } else {
+            self.lent_pages()
+        };
+        80 + self.archive + own + loans.sum::<u64>() + devices + lent + self.old_lent
     }
 }
 
@@ -486,6 +593,10 @@ pub(super) struct Tiny {
     stopped: Vec<u64>,
     /// The device memory of programs that are gone, by mistake.
     old_grants: Vec<(u64, u64)>,
+    /// The programs with the permission for RAM for a device, until that is off.
+    drivers: BTreeMap<u64, Driver>,
+    /// The programs whose device is off.
+    off: BTreeSet<u64>,
 }
 
 impl Tiny {
@@ -509,6 +620,8 @@ impl Tiny {
             init_ending: None,
             stopped: Vec::new(),
             old_grants: Vec::new(),
+            drivers: BTreeMap::new(),
+            off: BTreeSet::new(),
         })
     }
 
@@ -522,8 +635,19 @@ impl Tiny {
 
     fn free(&self) -> u64 {
         let programs = self.programs.values().filter(|program| program.has_memory);
-        let used: u64 = programs.map(|program| program.own() - program.freed).sum();
-        self.computer.pages.saturating_sub(used + self.lost)
+        // What a device can use is not free, whoever had it.
+        let used = programs.map(|program| {
+            let lent = if program.lent_is_free {
+                0
+            } else {
+                program.lent_pages()
+            };
+            program.own() - program.freed - lent - program.old_lent
+        });
+        let used: u64 = used.sum();
+        let lent = self.drivers.values().flat_map(|driver| &driver.ranges);
+        let lent: u64 = lent.map(|(_, count)| count).sum();
+        self.computer.pages.saturating_sub(used + lent + self.lost)
     }
 
     fn children(&self, creator: u64) -> Vec<u64> {
@@ -699,7 +823,12 @@ impl Tiny {
         // The page leaves the order open. Here, whoever was stopped last comes first, unless
         // another one is being cleaned up already.
         let is_busy = |last: &u64| self.programs[last].state != State::Ending(0);
-        let place = self.cleaning.len() - usize::from(self.cleaning.back().is_some_and(is_busy));
+        let mut place =
+            self.cleaning.len() - usize::from(self.cleaning.back().is_some_and(is_busy));
+        if self.does(Mistake::OffForgetsTheFamily) {
+            // The page allows this order too. With the other one, the driver is always the last.
+            place = 0;
+        }
         self.cleaning.insert(place, number);
         if !self.does(Mistake::GoneComesLate) {
             self.refuse_kept(number);
@@ -798,6 +927,16 @@ impl Tiny {
         if !self.does(Mistake::KeepsDevices) && self.lose_devices(number) {
             return false;
         }
+        if self.does(Mistake::LentComesBackAtTheEnd)
+            && let Some(driver) = self.drivers.get_mut(&number)
+        {
+            driver.ranges.clear();
+        }
+        if !self.does(Mistake::LentStaysMapped) {
+            // These Pages belong to nobody then, but they are not free.
+            self.at(number).lent.clear();
+        }
+        self.at(number).old_lent = 0;
         let part = if self.does(Mistake::StepIsLarge) {
             u64::MAX
         } else {
@@ -967,7 +1106,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 2, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 3, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1022,7 +1161,12 @@ impl Tiny {
                 let (first, count) = (range.address().get() / PAGE_SIZE, range.pages().get());
                 let source = source.get() / PAGE_SIZE;
                 let own = &self.programs[&who];
-                if (source..source + count).any(|page| own.own_access(page).is_none()) {
+                let copies_lent = self.does(Mistake::FillsFromLent);
+                let is_there = |page: u64| {
+                    let is_lent = copies_lent && own.lent(page).is_some();
+                    is_lent || own.own_access(page).is_some()
+                };
+                if !(source..source + count).all(is_there) {
                     return Err(Error::NotFound);
                 }
                 self.map(program, first, count, access)?;
@@ -1278,6 +1422,125 @@ impl Tiny {
                 }
                 Ok(Some(([creator, 0, 0, 0], None)))
             }
+            Request::PciArea => {
+                if who != 1 && !self.does(Mistake::PciForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                let area = self.computer.pci;
+                let area = area.filter(|_| !self.does(Mistake::PciIsMissing));
+                Ok(Some((area.map_or([0; 4], |area| area.words()), None)))
+            }
+            Request::AllowDevicePages { program } => {
+                self.new_child(who, program)?;
+                if who != 1 && !self.does(Mistake::EverybodyAllowsLent) {
+                    return Err(Error::NotAllowed);
+                }
+                let forgets = self.does(Mistake::DriversAreForgotten);
+                let numbers = self.drivers.keys();
+                let counts = |number: &&u64| !forgets || self.programs.contains_key(number);
+                let most = 16 + usize::from(self.does(Mistake::OneDriverTooMany));
+                let is_full = numbers.filter(counts).count() >= most;
+                if is_full && !self.drivers.contains_key(&program) {
+                    return Err(Error::LimitReached);
+                }
+                self.drivers.entry(program).or_default();
+                nothing
+            }
+            Request::DeviceIsOff { program } => {
+                if who != 1 && !self.does(Mistake::OffForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                if self.does(Mistake::OffTwice) && self.off.contains(&program) {
+                    return nothing;
+                }
+                let driver = self.drivers.get(&program).ok_or(Error::NotFound)?;
+                let is_there = self.programs.get(&program).is_some_and(|own| {
+                    let is_gone = self.does(Mistake::OffForgetsTheFamily) && !own.has_memory;
+                    own.state != State::Ended && !is_gone
+                });
+                if is_there && !self.does(Mistake::OffIsEarly) {
+                    return Err(Error::NotAllowed);
+                }
+                let pages = driver.pages;
+                if self.does(Mistake::LentIsLost) {
+                    self.lost += pages;
+                }
+                self.drivers.remove(&program);
+                self.off.insert(program);
+                Ok(Some(([pages, 0, 0, 0], None)))
+            }
+        }
+    }
+
+    /// Makes a range of RAM for a device.
+    fn device_pages(&mut self, who: u64, place: Place) -> Reply {
+        if self.does(Mistake::LentForEverybody) {
+            self.drivers.entry(who).or_default();
+        }
+        let driver = self.drivers.get(&who).ok_or(Error::NotAllowed)?;
+        let program = &self.programs[&who];
+        let (first, count) = match place {
+            Place::Any(pages) => (program.choose(pages.get()), pages.get()),
+            Place::At(range) => (range.address().get() / PAGE_SIZE, range.pages().get()),
+        };
+        if !program.is_free(first, count) {
+            return Err(Error::AlreadyExists);
+        }
+        let ranges = if self.does(Mistake::LentRangesComeBack) {
+            length(program.lent.len())
+        } else {
+            driver.count
+        };
+        if ranges == 64 {
+            return Err(Error::LimitReached);
+        }
+        // The lowest Pages that no device can use. All others have no addresses here.
+        let ranges = self.drivers.values().flat_map(|driver| &driver.ranges);
+        let ranges: Vec<_> = ranges.copied().collect();
+        let is_free = |first: &u64| !ranges.iter().any(|range| overlap(*range, (*first, count)));
+        let physical = (0x100..).find(is_free).unwrap();
+        self.change(who, |program| {
+            program.lent.push(Lent {
+                first,
+                count,
+                physical,
+            });
+        })?;
+        self.at(who).touched.extend(first..first + count);
+        let driver = self.drivers.get_mut(&who).unwrap();
+        driver.ranges.push((physical, count));
+        driver.count += 1;
+        driver.pages += count;
+        Ok(([first * PAGE_SIZE, physical * PAGE_SIZE, 0, 0], None))
+    }
+
+    /// Ends all ranges of RAM for a device with one of these Pages.
+    fn unmap_lent(&mut self, who: u64, first: u64, end: u64) {
+        let is_outside = |lent: &Lent| lent.first >= end || lent.first + lent.count <= first;
+        for old in core::mem::take(&mut self.at(who).lent) {
+            if is_outside(&old) {
+                self.at(who).lent.push(old);
+                continue;
+            }
+            if self.does(Mistake::LentComesBack) {
+                let driver = self.drivers.get_mut(&who).unwrap();
+                driver.ranges.retain(|range| range.0 != old.physical);
+            }
+            if self.does(Mistake::LentCountsForEver) {
+                self.at(who).old_lent += old.count;
+            }
+            if self.does(Mistake::UnmapSplitsLent) {
+                let pages = (0..old.count).map(|page| Lent {
+                    first: old.first + page,
+                    count: 1,
+                    physical: old.physical + page,
+                });
+                self.at(who).lent.extend(pages.filter(is_outside));
+            }
+            // What it held is lost.
+            let pages = old.first..old.first + old.count;
+            self.values
+                .retain(|home, _| home.0 != who || !pages.contains(&home.1));
         }
     }
 
@@ -1441,6 +1704,7 @@ impl Tiny {
         self.next += 1;
         let mut program = Program::new(creator, limit, thread);
         program.counts_devices = self.does(Mistake::DevicesCount);
+        program.lent_is_free = self.does(Mistake::LentIsFree);
         if creator == 0 && !self.does(Mistake::InitHasNoName) {
             program.name = Name::new("init");
         }
@@ -1498,7 +1762,7 @@ impl Tiny {
 
     fn memory(&mut self, who: u64, message: &Message) -> Reply {
         match MemoryRequest::decode(message)? {
-            MemoryRequest::Describe => Ok(([1, 2, 0, 0], None)),
+            MemoryRequest::Describe => Ok(([1, 3, 0, 0], None)),
             MemoryRequest::Usage => {
                 let given = self.given(who);
                 let used = self.programs[&who].own() + given;
@@ -1530,6 +1794,7 @@ impl Tiny {
                     .loans
                     .retain(|loan| loan.first >= end || loan.first + loan.count <= first);
                 self.unmap_devices(who, first, end);
+                self.unmap_lent(who, first, end);
                 let is_gone = |home: &(u64, u64)| home.0 == who && (first..end).contains(&home.1);
                 self.values.retain(|home, _| !is_gone(home));
                 let program = self.at(who);
@@ -1549,7 +1814,8 @@ impl Tiny {
                 let is_mistaken = self.does(Mistake::SharesDevices);
                 let pages = (first..first + count).map(|page| {
                     let is_device = is_mistaken && own.device(page).is_some();
-                    let device = is_device.then_some(&Access::ReadWrite);
+                    let is_lent = self.does(Mistake::SharesLent) && own.lent(page).is_some();
+                    let device = (is_device || is_lent).then_some(&Access::ReadWrite);
                     own.pages.get(&page).or(device)
                 });
                 let pages: Option<Vec<&Access>> = pages.collect();
@@ -1576,6 +1842,7 @@ impl Tiny {
                 Ok(([number, 0, 0, 0], None))
             }
             MemoryRequest::MapShared { share, address } => self.map_shared(who, share, address),
+            MemoryRequest::DevicePages { place } => self.device_pages(who, place),
             MemoryRequest::MapDevice {
                 device,
                 access,
@@ -1883,6 +2150,7 @@ impl Subject for Tiny {
         }
         let allowed = program.own_access(page);
         let allowed = allowed.or_else(|| program.loan(page).map(|loan| loan.access));
+        let allowed = allowed.or_else(|| program.lent(page).map(|_| Access::ReadWrite));
         let allows = |allowed: Access| access.bits() & !allowed.bits() == 0;
         program.touched.contains(&page) && allowed.is_some_and(allows)
     }
@@ -1906,6 +2174,24 @@ impl Subject for Tiny {
                 .device(address / PAGE_SIZE)
                 .is_none();
         can_read.then(|| self.values.get(&home).copied().unwrap_or(0))
+    }
+
+    fn ram_at(&self, physical: u64) -> RamUse {
+        let page = physical / PAGE_SIZE;
+        let users = self.programs.iter().flat_map(|(number, program)| {
+            let lent = program.lent.iter();
+            let here = lent.filter(move |lent| {
+                let is_second = self.does(Mistake::LentIsScattered) && page != lent.physical;
+                overlap((lent.physical, lent.count), (page, 1)) && !is_second
+            });
+            here.map(|lent| (*number, (lent.first + page - lent.physical) * PAGE_SIZE))
+        });
+        let users: Vec<_> = users.collect();
+        if users.is_empty() {
+            RamUse::Unmapped
+        } else {
+            RamUse::Mapped(users)
+        }
     }
 
     fn set_next_number(&mut self, number: u64) {

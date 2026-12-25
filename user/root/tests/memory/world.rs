@@ -1,19 +1,19 @@
 //! A computer with a memory server, and programs that use it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use abi::UntypedBlock;
 use protocol::memory::{
-    Access, Answer, DeviceAccess, DeviceAddress, DeviceRange, Limit, NUMBER, PAGE_SIZE, Request,
-    STACK_START,
+    Access, Answer, DEVICE_END, DeviceAccess, DeviceAddress, DeviceRange, Limit, NUMBER, PAGE_SIZE,
+    Request, STACK_START,
 };
-use protocol::programs::{FillRange, SourceAddress};
-use protocol::{Error, Message, TypedAnswer, TypedRequest};
-use root::fake::Fake;
+use protocol::programs::{FillRange, MAX_DEVICE_PROGRAMS, SourceAddress};
+use protocol::{Error, Message, ProgramNumber, TypedAnswer, TypedRequest};
+use root::fake::{ChunkState, Fake, Object};
 use root::frames::ChunkNote;
-use root::machine::{Machine, Place};
+use root::machine::{Frame, Machine, Parts, Place};
 use root::memory::{
-    Fill, FrameNote, Memory, Others, Outcome, PAGES_PER_STEP, Program, Sizes, Storage,
+    DriverNote, Fill, FrameNote, Memory, Others, Outcome, PAGES_PER_STEP, Program, Sizes, Storage,
 };
 
 /// The access for reading.
@@ -58,6 +58,21 @@ impl Others for Friends {
     }
 }
 
+/// RAM that a device can use, until somebody says that it is off.
+#[derive(Clone, Copy, Debug)]
+pub struct Lent {
+    /// The number of the program that has asked for it.
+    pub driver: u64,
+    /// The place of this program.
+    pub index: usize,
+    /// Where the program has got it.
+    pub address: u64,
+    /// Where it is for the device.
+    pub device: u64,
+    /// How many Pages it has.
+    pub pages: u64,
+}
+
 /// The computer.
 pub struct World<'a> {
     /// The memory server.
@@ -66,6 +81,12 @@ pub struct World<'a> {
     pub fake: Fake,
     /// Who may share with whom.
     pub friends: Friends,
+    /// The number of each program with the permission for RAM for a device, by its place.
+    pub drivers: BTreeMap<usize, u64>,
+    /// How many programs have got this permission so far.
+    pub driver_count: u64,
+    /// All RAM that devices can still use, also of programs that are gone.
+    pub lent: Vec<Lent>,
     /// Whether all notes are checked after each step.
     pub is_checked: bool,
 }
@@ -88,6 +109,7 @@ pub fn with_devices(chunks: usize, devices: &[(u64, u64)], test: impl FnOnce(&mu
         frames: &mut vec![FrameNote::EMPTY; sizes.frames],
         // More than a computer with so little RAM would have.
         programs: &mut vec![Program::EMPTY; 128],
+        drivers: &mut vec![DriverNote::EMPTY; MAX_DEVICE_PROGRAMS],
     })
     .map(|mut memory| {
         let mut fake = Fake::new(chunks, 3);
@@ -97,6 +119,9 @@ pub fn with_devices(chunks: usize, devices: &[(u64, u64)], test: impl FnOnce(&mu
             memory,
             fake,
             friends: Friends::default(),
+            drivers: BTreeMap::new(),
+            driver_count: 0,
+            lent: Vec::new(),
             is_checked: true,
         });
     });
@@ -113,7 +138,108 @@ impl World<'_> {
     pub fn check(&self) {
         if self.is_checked {
             self.memory.check(&self.fake);
+            self.check_lent();
         }
+    }
+
+    /// Checks the promise about RAM that a device can still use: nobody but the program that has
+    /// asked for it can use it, and nothing else is made of it.
+    fn check_lent(&self) {
+        let mut frames = BTreeSet::new();
+        for lent in &self.lent {
+            for page in 0..lent.pages {
+                let frame = frame_at(lent.device + page * PAGE_SIZE);
+                assert!(frames.insert(frame), "{frame:?} is there for two ranges");
+                let chunk = usize::try_from(frame.0 / 4).unwrap();
+                let is_page = match self.fake.chunks()[chunk] {
+                    ChunkState::Free => true,
+                    ChunkState::CapTable(_) => false,
+                    ChunkState::Split(Parts::Halves) => {
+                        self.fake.object(Frame(frame.0 & !1)).is_none()
+                    }
+                    ChunkState::Split(Parts::Quarters) => {
+                        matches!(self.fake.object(frame), None | Some(Object::Page))
+                    }
+                };
+                assert!(is_page, "{frame:?} is no Page, but a device can use it");
+            }
+        }
+        if frames.is_empty() {
+            return;
+        }
+        for place in self.fake.places() {
+            for (address, frame, _) in self.fake.mapped(place) {
+                if frames.contains(&frame) {
+                    let is_right = |lent: &Lent| {
+                        let offset = address.wrapping_sub(lent.address);
+                        lent.index == place.index()
+                            && self.drivers.get(&lent.index) == Some(&lent.driver)
+                            && offset < lent.pages * PAGE_SIZE
+                            && frame_at(lent.device + offset) == frame
+                    };
+                    let is_right = self.lent.iter().any(is_right);
+                    assert!(is_right, "{place:?} has a Page of a device at {address:#x}");
+                }
+            }
+        }
+    }
+
+    /// Lets a program have RAM for a device, and returns the number by which
+    /// [`device_is_off`](Self::device_is_off) knows it.
+    pub fn allow_device_pages(&mut self, index: usize) -> Result<u64, Error> {
+        let older = self.drivers.get(&index).copied();
+        // A number is never used again, although the place is.
+        let number = older.unwrap_or(5000 + self.driver_count);
+        self.checked(|world| {
+            let number = ProgramNumber::new(number).unwrap();
+            world.memory.allow_device_pages(at(index), number)
+        })?;
+        if older.is_none() {
+            self.drivers.insert(index, number);
+            self.driver_count += 1;
+        }
+        Ok(number)
+    }
+
+    /// Asks for RAM for a device at an address, or at any if that is 0. Returns the address, and
+    /// the one for the device. If it succeeds, all Pages have to be there, one behind the other
+    /// for both, and empty.
+    pub fn lend(&mut self, index: usize, pages: u64, address: u64) -> Result<(u64, u64), Error> {
+        let answer = self.ask(
+            index,
+            protocol::memory::DEVICE_PAGES,
+            [pages, address, 0, 0],
+        )?;
+        let [found, device, zeros @ ..] = answer;
+        assert_eq!(zeros, [0; 2]);
+        assert!(address == 0 || address == found);
+        assert!(found.is_multiple_of(PAGE_SIZE) && device.is_multiple_of(PAGE_SIZE));
+        assert!(device + pages * PAGE_SIZE <= DEVICE_END);
+        for offset in (0..pages).map(|page| page * PAGE_SIZE) {
+            for access in [R, RW] {
+                let frame = self.fake.reach(at(index), found + offset, access);
+                assert_eq!(frame.map(Fake::address_of), Some(device + offset));
+            }
+            assert_eq!(self.fake.reach(at(index), found + offset, RX), None);
+            assert_eq!(self.fake.read(at(index), found + offset), Some(0));
+        }
+        self.lent.push(Lent {
+            driver: self.drivers[&index],
+            index,
+            address: found,
+            device,
+            pages,
+        });
+        self.check();
+        Ok((found, device))
+    }
+
+    /// Promises that a device writes to no RAM any more, and returns the answer.
+    pub fn device_is_off(&mut self, number: u64) -> Result<u64, Error> {
+        let pages = self.checked(|world| world.memory.device_is_off(&mut world.fake, number))?;
+        self.lent.retain(|lent| lent.driver != number);
+        self.check();
+        Ok(pages)
     }
 
     /// Makes a program. It gets a Thread and objects like a real one.
@@ -158,6 +284,8 @@ impl World<'_> {
                 break;
             }
         }
+        self.drivers.remove(&index);
+        self.check();
         assert!(self.fake.is_empty(at(index)));
         assert_eq!(self.device_pages(index), []);
     }
@@ -380,6 +508,14 @@ impl World<'_> {
         assert_eq!(self.fake.device_mappings().count(), 0);
         assert_eq!(self.fake.device_pieces(), 0);
     }
+}
+
+/// Returns the frame with this physical address.
+pub fn frame_at(physical: u64) -> Frame {
+    let offset = physical - Fake::address_of(Frame(0));
+    let frame = Frame(u32::try_from(offset / PAGE_SIZE).unwrap());
+    assert_eq!(Fake::address_of(frame), physical);
+    frame
 }
 
 /// Makes a range out of numbers that are right.
