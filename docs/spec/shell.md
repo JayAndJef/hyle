@@ -2,7 +2,7 @@
 
 The shell reads commands from a [terminal](terminal.md) and starts programs. locOS has one for each terminal. It offers no service.
 
-**The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash. Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
+**The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash, with [one exception](#a-line). Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
 
 **Not done:** pipes, variables, scripts, programs in the background, and everything else that is [refused](#what-is-refused).
 
@@ -35,7 +35,7 @@ A command is a row of words, with redirections anywhere between them. The first 
 | `>> file` | The same, but the text is added at the end |
 | `< file` | `stdin` comes from the file |
 
-They are carried out from left to right before the command runs, so with `> a > b`, both files are emptied and only `b` gets the text. If one fails, the command does not run and its result is 1.
+They are carried out from left to right before the command runs, so with `> a > b`, both files are emptied and only `b` gets the text. If one fails, the command does not run and its result is 1. **This is where the shell differs from bash:** `< folder` fails here, while bash opens the folder and leaves the error to the command.
 
 ## What is refused
 
@@ -51,7 +51,8 @@ A line with any of these is refused as a whole, unless the character is in quote
 | `*` in the name of a redirection | `> a*` |
 | A redirection without a command | `> a` |
 | `~` at the start of a word with something else behind it, and `~` directly after `=` or `:` | `~root`, `~"/x"`, `a=~` |
-| `^` or `%` at the start of a command | `^a^b`, `%1` |
+| `^` at the start of a command, and `%` there also in quotes | `^a^b`, `%1`, `'%1'` |
+| Control characters other than Tab, also in quotes | The character 1 |
 | `NAME=value` and `NAME+=value` before a command | `A=1` |
 | A first word that bash keeps for its language | [The list](#words-that-belong-to-bash) |
 | The name of a command that is built into bash and that this shell does not have | [The list](#words-that-belong-to-bash) |
@@ -67,7 +68,7 @@ As the first word of a command and without quotes, these are refused:
 - **Of its language:** `if then else elif fi case esac for select while until do done in function time { } ! [[ ]] coproc`
 - **Built in:** `. : [ alias bg bind break builtin caller command compgen complete compopt continue declare dirs disown enable eval exec export false fc fg getopts hash history jobs kill let local logout mapfile popd printf pushd read readarray readonly return set shift shopt source suspend test times trap true type typeset ulimit umask unalias unset wait`
 
-Those that are built in are refused with quotes too.
+Those that are built in are refused with quotes too. If `*` puts one of them, or a name with `%` at its start, in the first place, that shows only when the command runs. Then its result is 2, and the rest of the line does not run.
 
 ## Commands
 
@@ -78,7 +79,7 @@ Those that are built in are refused with quotes too.
 | `cd [folder]` | Changes the current folder. Without an argument to `/home`, and `cd -` to the one before, which it also prints. With more than one argument, the result is 2 |
 | `pwd` | Prints the current folder. It ignores arguments that are no options |
 | `echo [-n] [words]` | Prints its arguments, with one space between two. With `-n` without a new line at the end |
-| `exit [number]` | Ends the shell with the lowest 8 bits of this number, or with the last result. [`init`](init.md) starts a new one. With an argument that is no number, or more than one, the shell goes on, with the results 2 and 1 |
+| `exit [number]` | Ends the shell with the lowest 8 bits of this number, or with the last result. [`init`](init.md) starts a new one. With an argument that is no number, or more than one, the shell goes on with the result 2, and the rest of the line does not run |
 | `help` | Lists the commands. This is the only one that prints something else than bash |
 
 **`echo`** takes every argument at the start for an option if it consists of `-` and one or more `n`, such as `-nn`. If there is also an `e` or `E` among these letters, and no other, that would be an option of bash which this shell does not have. Then the result is 2. For the other three, an argument that starts with `-` is refused in the same way, apart from `cd -` and negative numbers.
@@ -98,7 +99,7 @@ Those that are built in are refused with quotes too.
 | Memory | 16,384 Pages, or half of what the shell has left if that is less |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
-The last two permissions depend on the full path of the file. Only `init` can change files in `/bin`, so no other program can get them by taking the name.
+The last two permissions depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name.
 
 ## Results
 
@@ -132,11 +133,11 @@ The shell reads by [keys](terminal.md#two-ways-of-reading) while it waits for a 
 | Up, Down | Goes through the last 100 lines |
 | Tab | Completes the name of a command or a file. If there are several, it completes what they share, and a second Tab lists them |
 | Ctrl+L | Clears the screen |
-| Ctrl+C | Forgets the line, and begins a new one |
+| Ctrl+C | Forgets the line, and begins a new one. `$?` is 130 then |
 | Ctrl+D | In an empty line: ends the shell. Otherwise it is Delete |
 | Enter | Runs the line |
 
-The prompt is the current folder, followed by `$` and a space.
+The prompt is the current folder, followed by `$` and a space. It always begins at the start of a row, also if a program has not ended its last line.
 
 ## Example
 
