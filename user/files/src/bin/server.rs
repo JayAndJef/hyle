@@ -1,0 +1,76 @@
+//! The program around the [file server](files). It needs the permission to offer `files`, and
+//! asks `clock` for the time if it may connect to it.
+//!
+//! It expects a [start page](protocol::start_page), whose words can hold [`Settings`]. It ends
+//! only if something goes wrong, and writes the reason to the log. Its code is 1 if the root
+//! program has refused something, 101 for a panic, and 102 for a wrong start page.
+#![no_std]
+#![no_main]
+
+use files::{Clock, FileServer, Mistake, Settings};
+use protocol::clock::{self, Answer, Request};
+use protocol::files::SERVICE;
+use protocol::start_page::Words;
+use protocol::{Error, Failure, Name};
+use runtime::calls::SystemCalls;
+use runtime::command::Command;
+use runtime::links::Link;
+use runtime::root::Root;
+use runtime::server::{Loop, Slots};
+use runtime::slots::FreeSlots;
+
+runtime::command!(main);
+
+/// The server `clock`. It is below this one, and answers at once.
+struct ClockService(&'static Link);
+
+impl Clock for ClockService {
+    fn seconds(&mut self) -> u64 {
+        // The link connects by itself, also to a new clock after the end of the first one.
+        match self.0.ask(&Request::Now) {
+            Ok(Answer::Now(moment)) => moment.seconds(),
+            _ => 0,
+        }
+    }
+}
+
+/// Serves, and returns a code if that is not possible any more.
+fn main(command: &'static Command, words: Words<'static>) -> u64 {
+    // The first word is the name of the server.
+    let settings = Settings::read(words.skip(1), |word, mistake| match mistake {
+        Mistake::Unknown => runtime::println!("WARNING files: unknown setting `{word}`"),
+        Mistake::WrongValue => runtime::println!("WARNING files: wrong value in `{word}`"),
+    });
+    let Err(failure) = serve(command, settings);
+    runtime::println!("ERROR files: {failure:?}");
+    1
+}
+
+/// Makes what the server needs, and receives requests until it fails. Returns the reason.
+fn serve(
+    command: &'static Command,
+    settings: Settings,
+) -> Result<core::convert::Infallible, Failure> {
+    let root = Root::new();
+    let mut slots = FreeSlots::new();
+    let notification = root.make_notification(&mut slots)?;
+    let reply = root.make_reply(&mut slots)?;
+    let clock = Name::new(clock::SERVICE).ok_or(Error::NotFound)?;
+    let clock = ClockService(command.link(clock)?);
+    let mut server = FileServer::new(root, notification, clock, settings.limit)?;
+
+    // From here on, clients can send requests. So this comes last.
+    let name = Name::new(SERVICE).ok_or(Error::NotFound)?;
+    let endpoint = root.offer(name, &mut slots)?;
+    let slots = Slots {
+        endpoint,
+        // It answers every request at once, so one Reply is enough.
+        replies: [reply],
+        notification: Some(notification),
+        // None of its requests brings a capability.
+        target: None,
+    };
+    Loop::new(slots).run(&mut server, &mut SystemCalls);
+    // The Endpoint is gone, which happens only if the root program takes it back.
+    Err(Error::Gone.into())
+}

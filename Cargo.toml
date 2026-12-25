@@ -6,12 +6,18 @@ members = [
     "crates/kcore",
     "crates/protocol",
     "kernel",
+    "user/clock",
     "user/example",
+    "user/files",
     "user/init",
+    "user/keyboard",
     "user/ktest",
     "user/log",
+    "user/power",
     "user/root",
     "user/runtime",
+    "user/screen",
+    "user/terminal",
     "xtask",
 ]
 exclude = ["legacy"]

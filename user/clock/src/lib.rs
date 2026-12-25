@@ -1,0 +1,250 @@
+//! The clock server, as `docs/spec/clock.md` specifies it: date and time, pauses and alarms.
+//!
+//! | File | Has |
+//! |---|---|
+//! | `src/lib.rs` | The server as a `struct`, which makes no system call |
+//! | `src/chip.rs` | Reading the date from the clock chip, and its ticks |
+//! | `src/date.rs` | Turning a date into seconds since 1970 |
+//! | `src/time.rs` | What time it is, from the chip and the counter of the processor |
+//! | `src/bin/server.rs` | The program around the server, with the real devices |
+//! | `tests/server.rs` | Its tests, for any system |
+//!
+//! **Waiting** works with the ticks of the chip, 128 in a second. They run only while somebody
+//! waits. At each tick, the server looks who is due. So nothing has to be sorted, and the
+//! longest list has 94 programs.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod chip;
+mod date;
+mod time;
+
+pub use chip::Device;
+
+use core::mem;
+
+use abi::SlotName;
+use protocol::clock::{Answer, MAX_LISTENING, MAX_SLEEPING, Request, VERSION};
+use protocol::programs::ClockRate;
+use protocol::{Error, Failure, ProgramNumber};
+use runtime::calls::SystemCalls;
+use runtime::clients::Clients;
+use runtime::root::{Root, RootCalls};
+use runtime::server::{Call, Context, Kept, Outcome, Server};
+use runtime::slots::FreeSlots;
+
+use time::{Pause, Time};
+
+/// How many programs can wait at once, each for something else.
+const PLACES: usize = MAX_SLEEPING + MAX_LISTENING;
+
+/// What the server keeps for a program. It is a client only as long as there is something.
+#[derive(Debug, Default)]
+struct Client {
+    /// The request that is answered later, and when.
+    sleep: Option<(Kept, Pause)>,
+    /// Where it hears of its alarm.
+    notification: Option<SlotName>,
+    /// When its alarm is due. Only a program with a Notification has one.
+    alarm: Option<Pause>,
+}
+
+impl Client {
+    /// Returns whether it needs the ticks.
+    const fn waits(&self) -> bool {
+        self.sleep.is_some() || self.alarm.is_some()
+    }
+}
+
+/// The server. `D` is the chip with the counter, and `C` the kernel, or their stand-ins in a
+/// test.
+#[derive(Debug)]
+pub struct ClockServer<D, C = SystemCalls> {
+    /// The date and the pauses.
+    time: Time<D>,
+    /// Those who wait, or can be signalled.
+    clients: Clients<Client, PLACES, C>,
+    /// Slots for their Notifications.
+    slots: FreeSlots,
+}
+
+impl<D: Device, C: RootCalls> ClockServer<D, C> {
+    /// Reads the date. The root program signals `notification` when a client ends, and the
+    /// kernel when there is a tick. The server takes the slots for its clients out of `slots`.
+    ///
+    /// # Errors
+    /// As for [`Root::listen`].
+    pub fn new(
+        root: Root<C>,
+        notification: SlotName,
+        slots: FreeSlots,
+        device: D,
+        rate: ClockRate,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            time: Time::new(device, rate),
+            clients: Clients::new(root, notification)?,
+            slots,
+        })
+    }
+
+    /// Lets a program wait. Returns `None` if it need not.
+    fn sleep(
+        &mut self,
+        milliseconds: u32,
+        call: &mut Call<'_, Request>,
+    ) -> Result<Outcome<Answer>, Error> {
+        if milliseconds == 0 {
+            return Ok(Outcome::Answer(Answer::Sleep));
+        }
+        // The caller is not one of them: the loop has ended its older request already.
+        let sleeping = self.clients.iter().filter(|client| client.sleep.is_some());
+        if sleeping.count() >= MAX_SLEEPING {
+            return Err(Error::LimitReached);
+        }
+        let client = self.clients.find_or_add(call.client())?;
+        let pause = self.time.pause(milliseconds);
+        client.sleep = Some((call.keep()?, pause));
+        Ok(Outcome::Kept)
+    }
+
+    /// Takes the Notification of a program.
+    fn listen(&mut self, call: &mut Call<'_, Request>) -> Result<Answer, Error> {
+        let program = call.client();
+        let known = self.clients.find(program);
+        let known = known.and_then(|client| client.notification);
+        let slot = match known {
+            Some(slot) => slot,
+            None => self.slots.take().ok_or(Error::LimitReached)?,
+        };
+        if let Err(error) = call.take_notification(slot) {
+            // The one from before stays, if there is one.
+            if known.is_none() {
+                self.slots.give_back(slot);
+            }
+            return Err(error);
+        }
+        if known.is_some() {
+            return Ok(Answer::Listen);
+        }
+        let listening = self.clients.iter();
+        let listening = listening.filter(|client| client.notification.is_some());
+        let result = if listening.count() < MAX_LISTENING {
+            self.clients.find_or_add(program)
+        } else {
+            Err(Error::LimitReached)
+        };
+        match result {
+            Ok(client) => {
+                client.notification = Some(slot);
+                Ok(Answer::Listen)
+            }
+            Err(error) => {
+                call.delete(slot);
+                self.slots.give_back(slot);
+                Err(error)
+            }
+        }
+    }
+
+    /// Sets the alarm of a program, or ends it.
+    fn alarm(&mut self, program: ProgramNumber, milliseconds: u32) -> Result<Answer, Error> {
+        let client = self.clients.find(program);
+        let client = client.filter(|client| client.notification.is_some());
+        let client = client.ok_or(Error::NotAllowed)?;
+        client.alarm = (milliseconds > 0).then(|| self.time.pause(milliseconds));
+        Ok(Answer::Alarm)
+    }
+
+    /// Answers and signals everybody who is due.
+    fn wake(&mut self, context: &mut Context<'_, Request>) {
+        let now = self.time.passed();
+        let mut idle = [None; PLACES];
+        for ((program, client), idle) in self.clients.iter_mut().zip(&mut idle) {
+            if let Some((_, pause)) = &client.sleep
+                && pause.is_over(now)
+                && let Some((kept, _)) = client.sleep.take()
+            {
+                context.answer(kept, Ok(Answer::Sleep));
+            }
+            if client.alarm.is_some_and(|pause| pause.is_over(now)) {
+                client.alarm = None;
+                if let Some(slot) = client.notification
+                    && !context.signal(slot)
+                {
+                    // The program has taken it back.
+                    client.notification = None;
+                    context.delete(slot);
+                    self.slots.give_back(slot);
+                }
+            }
+            if !client.waits() && client.notification.is_none() {
+                *idle = Some(program);
+            }
+        }
+        for program in idle.into_iter().flatten() {
+            self.clients.forget(program);
+        }
+    }
+
+    /// Lets the chip tick exactly while somebody waits.
+    fn set_ticking(&mut self) {
+        let somebody_waits = self.clients.iter().any(Client::waits);
+        self.time.set_ticking(somebody_waits);
+    }
+}
+
+impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
+    type Request = Request;
+
+    fn request(
+        &mut self,
+        request: Request,
+        call: &mut Call<'_, Request>,
+    ) -> Result<Outcome<Answer>, Error> {
+        let answer = match request {
+            Request::Describe => Answer::Describe { version: VERSION },
+            Request::Now => Answer::Now(self.time.now()),
+            Request::Sleep { milliseconds } => {
+                let outcome = self.sleep(milliseconds, call);
+                self.set_ticking();
+                return outcome;
+            }
+            Request::Listen { .. } => self.listen(call)?,
+            Request::Alarm { milliseconds } => {
+                let answer = self.alarm(call.client(), milliseconds)?;
+                self.set_ticking();
+                answer
+            }
+        };
+        Ok(Outcome::Answer(answer))
+    }
+
+    fn signal(&mut self, _bits: u64, context: &mut Context<'_, Request>) {
+        let slots = &mut self.slots;
+        self.clients.forget_ended(|_, client| {
+            if let Some((kept, _)) = client.sleep {
+                // Nobody gets it, but it frees the Reply.
+                context.answer(kept, Err(Error::Gone));
+            }
+            if let Some(slot) = client.notification {
+                context.delete(slot);
+                slots.give_back(slot);
+            }
+        });
+        self.time.take_ticks();
+        self.wake(context);
+        self.set_ticking();
+    }
+
+    fn given_up(&mut self, client: ProgramNumber) {
+        // Another request of the same program follows directly.
+        if let Some(kept) = self.clients.find(client)
+            && mem::take(&mut kept.sleep).is_some()
+            && kept.notification.is_none()
+        {
+            self.clients.forget(client);
+        }
+        self.set_ticking();
+    }
+}
