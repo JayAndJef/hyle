@@ -72,7 +72,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 **If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. If `disk` is left stopped, `files` goes on with `/bin` alone.
 
-**A damaged file system can make `files` crash.** If it crashes twice before it has answered its first request, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is always a shell. It does the same if `files` must be started again while `disk` is left stopped.
+**A damaged file system can make `files` crash.** `files` looks through the disk before it offers its service, so `init` waits for it, for 30 seconds at most. After that, it stops `files`, and counts this as a crash. If `files` crashes twice before it has answered its first request, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is always a shell. It does the same if `files` must be started again while `disk` is left stopped.
 
 ## Example
 
