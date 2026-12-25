@@ -224,9 +224,12 @@ impl ProgramNote {
     pub(super) fn from_words([program, state, pages, creator]: [u64; 4]) -> Option<Self> {
         let program = ProgramNumber::new(program)?;
         let creator = match creator {
-            0 if program == ProgramNumber::INIT => None,
+            0 => None,
             _ => Some(ProgramNumber::new(creator)?),
         };
+        if creator.is_none() != (program == ProgramNumber::INIT) {
+            return None;
+        }
         Some(Self {
             program,
             state: ProgramState::from_number(state)?,
