@@ -5,6 +5,7 @@
 //! A failing one prints `ERROR`, the reason and the path of its full log.
 
 mod control;
+mod disk;
 mod docs;
 mod gates;
 mod lexer;
@@ -66,7 +67,8 @@ enum Command {
         #[arg(long)]
         kvm: bool,
     },
-    /// Opens locOS in a window. What the log server prints appears in this terminal
+    /// Opens locOS in a window. What the log server prints appears in this terminal. Files are
+    /// kept in disk.img
     Run {
         /// Compile without optimisations and with all debug checks
         #[arg(long)]
@@ -74,6 +76,12 @@ enum Command {
         /// Boot through UEFI instead of BIOS
         #[arg(long)]
         uefi: bool,
+        /// Make a new disk.img. If there is one, this asks before it deletes all files on it
+        #[arg(long)]
+        new_disk: bool,
+        /// Run without a disk, so that all files are lost at the end
+        #[arg(long, conflicts_with = "new_disk")]
+        no_disk: bool,
     },
 }
 
@@ -125,14 +133,25 @@ fn run(command: &Command) -> Result {
             };
             qemu::boot(*times, image, firmware, build, cpu).map(|summary| println!("{summary}"))
         }
-        Command::Run { debug, uefi } => {
+        Command::Run {
+            debug,
+            uefi,
+            new_disk,
+            no_disk,
+        } => {
             let firmware = if *uefi {
                 Firmware::Uefi
             } else {
                 Firmware::Bios
             };
             let build = if *debug { Build::Debug } else { Build::Release };
-            qemu::open_window(firmware, build)
+            // Before the build, which takes long, and nobody waits for a question then.
+            let disk = if *no_disk {
+                None
+            } else {
+                Some(disk::user_disk(*new_disk)?)
+            };
+            qemu::open_window(firmware, build, disk.as_deref())
         }
     }
 }

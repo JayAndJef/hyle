@@ -43,7 +43,8 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask check` | Runs the quick checks |
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
-| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal |
+| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
+| `cargo xtask run --new-disk` | The same with a new disk. It asks before it deletes the files on the old one. `--no-disk` runs without one |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
 | `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask docs` | Builds this site into `target/site` |

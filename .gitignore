@@ -4,6 +4,10 @@ target/
 /legacy/build/
 *.iso
 nvme-disk.img
+
+# The disk of `cargo xtask run`, with the files of the user
+/disk.img
+/disk.new
 iso_root*/
 
 # Downloaded boot files
