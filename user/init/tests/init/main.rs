@@ -76,6 +76,9 @@ struct Notes {
     home: Home,
     /// Whether the file server may run without a driver of the disk.
     may_lack_disk: bool,
+    /// Whether the file server crashes when `init` opens the settings of the user, unless it does
+    /// without the disk.
+    crashes_at_settings: bool,
 }
 
 /// What is at `/home`.
@@ -290,6 +293,18 @@ impl Server for CheckedFiles {
         call: &mut Call<'_, Self::Request>,
     ) -> Result<Outcome<<Self::Request as TypedRequest>::Answer>, Error> {
         if call.client() == ProgramNumber::INIT {
+            let reads = matches!(
+                request,
+                Either::First(files_service::Request::Open { how: How::Read, .. })
+            );
+            if reads && self.1.notes.borrow().crashes_at_settings {
+                let has_disk = self.1.words("files").0.contains(&"disk=yes".to_owned());
+                if has_disk && let Some(number) = self.1.running().get("files") {
+                    let exit = programs::Request::Exit { code: PANICKED };
+                    self.1.root.client(number.get()).begin(exit);
+                    return Err(Error::Gone);
+                }
+            }
             if !self.1.notes.borrow().may_lack_disk {
                 assert!(self.1.running().contains_key("disk"), "{request:?}");
             }

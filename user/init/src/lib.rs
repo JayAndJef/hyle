@@ -149,7 +149,9 @@ struct FilesState {
     has_disk: bool,
     /// Whether it has answered a request. Before that, it may still look through the disk.
     has_answered: bool,
-    /// How often it has crashed in a row without an answer.
+    /// Whether `init` has filled `/bin` and read the settings of the user.
+    is_prepared: bool,
+    /// How often it has crashed in a row before that.
     early_crashes: u32,
     /// Whether it must do without the disk from now on.
     stays_in_ram: bool,
@@ -456,18 +458,26 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
 
     /// Counts a crash, and gives up a program that crashes too often.
     fn count_crash(&mut self, program: Program) {
-        if program == Program::Files && self.files.has_disk && !self.files.has_answered {
-            self.files.early_crashes = self.files.early_crashes.saturating_add(1);
-            if self.files.early_crashes == EARLY_CRASHES {
-                self.files.stays_in_ram = true;
-                self.note("ERROR the disk makes files crash, so files are in RAM and will be lost");
-            }
-        }
         let now = self.system.milliseconds();
         let Some(state) = self.state_mut(program) else {
             return;
         };
-        if state.crashes.add(now) {
+        let is_too_often = state.crashes.add(now);
+        if program == Program::Files && self.files.has_disk {
+            if !self.files.is_prepared {
+                self.files.early_crashes = self.files.early_crashes.saturating_add(1);
+            }
+            if is_too_often || self.files.early_crashes >= EARLY_CRASHES {
+                // Without the disk, it gets as many tries as any other program.
+                self.files.stays_in_ram = true;
+                if let Some(state) = self.state_mut(program) {
+                    state.crashes = Crashes::default();
+                }
+                self.note("ERROR the disk makes files crash, so files are in RAM and will be lost");
+                return;
+            }
+        }
+        if is_too_often && let Some(state) = self.state_mut(program) {
             state.is_given_up = true;
             let name = name_of(program);
             self.note(&format!(
@@ -555,6 +565,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if program == Program::Files {
             self.files.has_disk = !self.files.stays_in_ram && self.number(Program::Disk).is_some();
             self.files.has_answered = false;
+            self.files.is_prepared = false;
         }
         let settings = self.settings(program)?;
         let number = self.launch(program, &settings)?;
@@ -736,7 +747,6 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             return false;
         }
         self.files.has_answered = true;
-        self.files.early_crashes = 0;
         self.fill_folder();
         self.home = if self.has_home() { HOME } else { TOP };
         if self.user.is_none()
@@ -749,7 +759,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 self.note_all(&mistakes);
             }
         }
-        self.is_still_there(Program::Files)
+        // Damage on the disk can also show when it is used for the first time.
+        self.files.is_prepared = self.is_still_there(Program::Files);
+        if self.files.is_prepared {
+            self.files.early_crashes = 0;
+        }
+        self.files.is_prepared
     }
 
     /// Waits until a server offers its service. Returns `false` if it ends before that, or takes

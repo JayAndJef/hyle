@@ -226,6 +226,35 @@ fn a_disk_that_makes_files_crash_twice_is_not_used() {
 }
 
 #[test]
+fn damage_that_shows_at_the_settings_leaves_a_shell() {
+    let (world, _init) = started_with(|notes| notes.crashes_at_settings = true);
+    assert_eq!(world.running().len(), 17);
+    assert_eq!(disk_of_files(&world), "disk=no");
+    let line = "ERROR the disk makes files crash, so files are in RAM and will be lost";
+    assert!(logged(&world, line));
+}
+
+#[test]
+fn damage_that_shows_later_leaves_a_shell() {
+    let (world, mut init) = started();
+    for crash in 1..=9 {
+        world.end("files", PANICKED);
+        init.step();
+        let expected = if crash < 5 { "disk=yes" } else { "disk=no" };
+        assert_eq!(disk_of_files(&world), expected);
+        assert!(world.running().contains_key("shell/1"));
+    }
+    // Without the disk, it is a program like the others.
+    world.end("files", PANICKED);
+    init.step();
+    assert!(!world.running().contains_key("files"));
+    assert!(logged(
+        &world,
+        "ERROR files crashes too often, and is not started again"
+    ));
+}
+
+#[test]
 fn a_file_server_that_never_answers_counts_as_crashed() {
     let (world, _init) = started_with(|notes| notes.silent = 2);
     assert_eq!(world.running().len(), 17);
