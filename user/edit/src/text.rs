@@ -9,7 +9,7 @@
 //! pieces of at most 4,096 bytes, and each one knows how many lines end in it and how wide it is.
 //! So an answer looks at these numbers for all pieces, which are at most about 8,200, and at the
 //! characters of only one or two pieces. A tree over the pieces would need fewer steps, but this
-//! takes less than 0.1 ms already, and is far simpler.
+//! is far simpler. A key with its drawing takes at most about 1 ms in the tests.
 //!
 //! # Memory
 //! - All large blocks have the same size. So the heap can always use a free one again, and never
