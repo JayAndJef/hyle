@@ -4,7 +4,7 @@
 
 [Write your first server](../guide/first-server.md) shows how to use it. This page explains how it works and why.
 
-**Not done:** more than one Thread in a program. The heap never gives memory back to the root program, and searches a list for each allocation. `files`, `terminal` and `users` have no server in locOS yet, so they have run only on the host. For `files` and `terminal`, there is not even a stand-in yet.
+**Not done:** more than one Thread in a program. The heap never gives memory back to the root program, and searches a list for each allocation.
 
 ## Parts
 

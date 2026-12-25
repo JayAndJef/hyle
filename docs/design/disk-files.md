@@ -2,7 +2,7 @@
 
 A disk can lose its power at any moment. This page says how [the file server](../spec/files.md#where-files-are-kept) stores a change so that afterwards the disk holds all of it or nothing, and never a half. The server does that with the library RedoxFS, and [the decision](../decisions/index.md#72-the-file-system-on-the-disk-is-redoxfs-090) says why that one.
 
-**Not done:** all of this has run only on the host, with an imitation of a disk. The imitation loses, swaps and tears writes, but only as we have imagined it. A real disk that says "stored" too early can still damage the file system, and nothing here can prevent that.
+**Not done:** nobody has tried this on a real disk. In QEMU, the test cuts the power once in each build. Thousands of cuts have run only on the host, with an imitation of a disk. The imitation loses, swaps and tears writes, but only as we have imagined it. A real disk that says "stored" too early can still damage the file system, and nothing here can prevent that.
 
 ## The parts
 

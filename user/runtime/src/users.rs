@@ -1,7 +1,7 @@
 //! Who uses the streams of a server, and whom they have admitted.
 //!
-//! [`Users`] follows the rules of `docs/spec/streams.md`. The file server and the terminals
-//! both have one. It asks nobody and sends nothing, so it can be tested alone.
+//! [`Users`] follows the rules of `docs/spec/streams.md`. The file server, the terminals and
+//! the server for pipes have one. It asks nobody and sends nothing, so it can be tested alone.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
