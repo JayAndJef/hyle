@@ -10,28 +10,28 @@ use runtime::files::Listed;
 use runtime::root::RootCalls;
 
 use crate::path::{has_no_name, push};
-use crate::tool::{FAILURE, SUCCESS, Tool, result};
+use crate::tool::Tool;
 use crate::tree::Tree;
 
 /// Removes files, and with `-r` also folders with all that is in them.
 pub fn rm<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("rm", command);
     let Some(arguments) = tool.read(words, "rf") else {
-        return FAILURE;
+        return tool.result(false);
     };
     let is_quiet = arguments.has('f');
     if arguments.values.is_empty() {
         if is_quiet {
-            return SUCCESS;
+            return tool.result(true);
         }
         tool.complain("it needs a path");
-        return FAILURE;
+        return tool.result(false);
     }
     let tree = match tool.files() {
         Ok(files) => Tree::new(files),
         Err(failure) => {
             tool.report("files", failure);
-            return FAILURE;
+            return tool.result(false);
         }
     };
     let remover = Remover {
@@ -43,7 +43,7 @@ pub fn rm<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
     for path in &arguments.values {
         is_done &= remover.remove(path, arguments.has('r'));
     }
-    result(is_done)
+    tool.result(is_done)
 }
 
 /// A folder that is being emptied.

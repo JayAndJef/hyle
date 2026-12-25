@@ -15,7 +15,7 @@ use runtime::root::RootCalls;
 use runtime::streams::Stream;
 
 use crate::path::{folder_of, join, last_part, push};
-use crate::tool::{FAILURE, Tool, result};
+use crate::tool::Tool;
 use crate::tree::Tree;
 
 /// How many bytes are copied at once. So many fit into the buffer of the file server.
@@ -25,17 +25,17 @@ const PIECE: usize = 1 << 16;
 pub fn cp<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("cp", command);
     let Some(arguments) = tool.read(words, "r") else {
-        return FAILURE;
+        return tool.result(false);
     };
     let tree = match tool.files() {
         Ok(files) => Tree::new(files),
         Err(failure) => {
             tool.report("files", failure);
-            return FAILURE;
+            return tool.result(false);
         }
     };
     let Some((sources, target)) = Target::find(&tool, &tree, &arguments.values) else {
-        return FAILURE;
+        return tool.result(false);
     };
     let mut copier = Copier {
         tool: &tool,
@@ -49,7 +49,7 @@ pub fn cp<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
     for source in sources {
         is_done &= copier.copy(source, &target.place_for(source));
     }
-    result(is_done)
+    tool.result(is_done)
 }
 
 /// Where `cp` and `mv` put things.

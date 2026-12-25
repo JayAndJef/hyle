@@ -71,6 +71,23 @@ fn cp_copies_the_deepest_folders() {
 }
 
 #[test]
+fn find_and_grep_reach_the_deepest_folders() {
+    on_a_small_stack(|| {
+        let world = deep();
+        let file = format!("{}y", last());
+        world.quietly(&format!("cp y {file}"));
+        let out = world.run("find deep y -name y").out;
+        assert_eq!(out, format!("{file}\ny\n"));
+        // The second path still begins in the current folder.
+        let out = world.run("grep -r y deep y").out;
+        assert_eq!(out, format!("{file}:y\ny:y\n"));
+        for tool in ["head", "tail", "sort", "grep y"] {
+            assert_eq!(world.run(&format!("{tool} {file}")).result, 0, "{tool}");
+        }
+    });
+}
+
+#[test]
 fn a_copy_that_would_lie_too_deep_is_an_error() {
     let world = deep();
     world.add("longer-name/");

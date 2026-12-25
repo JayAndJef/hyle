@@ -34,17 +34,17 @@ use runtime::command::Command;
 use runtime::files::Files;
 use runtime::root::RootCalls;
 
-use crate::tool::{FAILURE, Tool, result};
+use crate::tool::Tool;
 
 /// Prints how many lines each file has.
 pub fn lines<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("lines", command);
     let Some(arguments) = tool.read(words, "") else {
-        return FAILURE;
+        return tool.result(false);
     };
     if arguments.values.is_empty() {
         tool.complain("the name of a file is missing");
-        return FAILURE;
+        return tool.result(false);
     }
     let mut out = command.stdout();
     let mut is_done = true;
@@ -57,7 +57,8 @@ pub fn lines<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item =
             }
         }
     }
-    result(tool.finish(out) && is_done)
+    let has_arrived = tool.finish(out);
+    tool.result(has_arrived && is_done)
 }
 
 /// Counts the lines of one file.
@@ -72,11 +73,14 @@ What the parts do:
 | Part | Does |
 |---|---|
 | `Tool::new` | Remembers the name, which stands before every message |
-| `tool.read(words, "")` | Takes options apart. `""` means that there are none, and `"lr"` would allow `-l` and `-r` |
+| `tool.read(words, "")` | Takes options apart. `""` means that there are none, and `"lr"` would allow `-l` and `-r`. With `"n:"`, `-n` has a value, as in `-n 5` |
 | `tool.files()` | Connects to the file server. `tool.link("clock")` does the same for any other service |
 | `command.stdout()` | Collects text, and sends it when there is enough |
 | `tool.report` | Says on `stderr` why a request has failed, in words |
 | `tool.finish(out)` | Sends the rest, and says whether all of it has arrived |
+| `tool.result` | Returns 0 or 1. If the output leads to [a pipe without a reader](../spec/pipes.md#when-nobody-reads), it is 141, so every tool ends with it |
+
+**For large files, there is more:** `Inputs` in `input.rs` reads piece by piece, also from `stdin`, and `Output` in `output.rs` collects what is printed. `wc` in `count.rs` is a short example of both.
 
 **After a mistake, it goes on with the next file,** but the result is 1 in the end. All tools do that.
 
