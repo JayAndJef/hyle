@@ -863,7 +863,7 @@ fn there_can_be_holes_between_untypeds_in_one_piece() {
         for index in [9, 12] {
             world.create(index, PLENTY).unwrap();
         }
-        let owner = |index: usize| if index % 3 == 0 { 12 } else { 9 };
+        let owner = |index: usize| if index.is_multiple_of(3) { 12 } else { 9 };
         for round in 0..3 {
             for (index, &(start, size)) in devices.iter().enumerate() {
                 let pages = 1 << (size - 12);
