@@ -7,6 +7,7 @@ members = [
     "crates/protocol",
     "kernel",
     "user/clock",
+    "user/disk",
     "user/example",
     "user/files",
     "user/init",

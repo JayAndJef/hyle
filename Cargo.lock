@@ -170,6 +170,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+ "protocol",
+ "runtime",
+]
+
+[[package]]
 name = "example"
 version = "0.1.0"
 dependencies = [
