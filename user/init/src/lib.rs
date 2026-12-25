@@ -525,10 +525,14 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         false
     }
 
-    /// Returns whether a program cannot start, because one that it needs does not run.
+    /// Returns whether a program cannot start, because one that it needs does not run. If `pipes`
+    /// is given up, a shell can do without.
     fn lacks_a_server(&self, program: Program) -> bool {
         let mut others = Program::ALL.into_iter();
-        others.any(|other| program.needs(other) && self.number(other).is_none())
+        others.any(|other| {
+            let goes_without = other == Program::Pipes && self.is_given_up(other);
+            program.needs(other) && self.number(other).is_none() && !goes_without
+        })
     }
 
     /// Looks who has ended, and returns whether this program still runs.

@@ -520,11 +520,16 @@ impl World {
     /// Everything that must be true whenever `init` has nothing to do.
     fn check(&self, init: &Init<'static, Self, Node<'static, 'static>>) {
         let running = self.running();
+        let end = "init: ERROR pipes crashes too often, and is not started again\n";
+        let goes_without_pipes = self.notes.borrow().log.contains(end);
         for program in Program::ALL {
             let name = program.name().unwrap();
             assert_eq!(running.get(name.as_str()).copied(), init.number(program));
             for other in Program::ALL {
                 let is_alone = init.number(program).is_some() && init.number(other).is_none();
+                if other == Program::Pipes && goes_without_pipes {
+                    continue;
+                }
                 assert!(!(program.needs(other) && is_alone), "{program:?} {other:?}");
             }
         }
@@ -913,6 +918,32 @@ fn five_crashes_within_a_minute_are_the_end() {
 }
 
 #[test]
+fn shells_go_on_without_pipes() {
+    let (world, mut init) = started();
+    for crash in 1..=5 {
+        let before = world.running();
+        world.end("pipes", PANICKED);
+        init.step();
+        world.check(&init);
+        let after = world.running();
+        assert_eq!(after.contains_key("pipes"), crash < 5);
+        for shell in ["shell/1", "shell/2", "shell/3", "shell/4"] {
+            assert_ne!(
+                before[shell], after[shell],
+                "the old one has lost its pipes"
+            );
+        }
+    }
+    assert_eq!(world.running().len(), 16);
+
+    // That stays so if they have to start again for another reason.
+    world.end("files", PANICKED);
+    init.step();
+    world.check(&init);
+    assert_eq!(world.running().len(), 16);
+}
+
+#[test]
 fn slow_crashes_and_a_shell_that_wants_to_end_do_not_count() {
     let (world, mut init) = started();
     for _ in 0..20 {
@@ -949,7 +980,6 @@ fn a_program_that_crashes_at_once_does_not_keep_init_busy() {
         world.check(&init);
         let missing: &[&str] = match name {
             "files" => &["files", "shell/1", "shell/2", "shell/3", "shell/4"],
-            "pipes" => &["pipes", "shell/1", "shell/2", "shell/3", "shell/4"],
             "pci" => &["disk", "pci"],
             "keyboard" | "screen" => &[
                 "screen",
