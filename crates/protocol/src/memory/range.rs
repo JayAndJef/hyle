@@ -2,7 +2,7 @@
 
 use abi::rights;
 
-use super::{MAP_END, MAP_START, MAX_PAGES, PAGE_SIZE, PROGRAM_PAGES};
+use super::{DEVICE_END, MAP_END, MAP_START, MAX_PAGES, PAGE_SIZE, PROGRAM_PAGES};
 
 /// The address of a Page in the part of a program's memory that is free for `map`: a
 /// multiple of 4,096 from [`MAP_START`] on and below [`MAP_END`].
@@ -171,6 +171,112 @@ impl SharedAccess {
         [Self::Read, Self::ReadWrite]
             .into_iter()
             .find(|access| access.bits() == bits)
+    }
+}
+
+/// What kind of device memory a program maps. It can always read and write there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceAccess {
+    /// The registers of a device. Every access reaches it at once and in order.
+    Registers,
+    /// The memory of a screen. The processor collects writes.
+    Combine,
+}
+
+impl DeviceAccess {
+    /// Returns the number that goes into a message, called `kind` in the specification.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        match self {
+            Self::Registers => 0,
+            Self::Combine => 1,
+        }
+    }
+
+    /// Undoes [`DeviceAccess::number`]. Returns `None` for every other number.
+    #[must_use]
+    pub const fn from_number(number: u64) -> Option<Self> {
+        match number {
+            0 => Some(Self::Registers),
+            1 => Some(Self::Combine),
+            _ => None,
+        }
+    }
+}
+
+/// The physical address of a Page: a multiple of 4,096 below [`DEVICE_END`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceAddress(u64);
+
+impl DeviceAddress {
+    /// Returns `None` if no Page can start at `address`.
+    #[must_use]
+    pub const fn new(address: u64) -> Option<Self> {
+        if address < DEVICE_END && address.is_multiple_of(PAGE_SIZE) {
+            Some(Self(address))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the address itself.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Pages of device memory in a row, at least one.
+///
+/// # Examples
+/// ```
+/// use protocol::memory::{DeviceAddress, DeviceRange};
+///
+/// let start = DeviceAddress::new(0x8000_0000).unwrap();
+/// let screen = DeviceRange::new(start, 1_000).unwrap();
+/// assert_eq!(screen.end(), 0x803e_8000);
+/// assert_eq!(DeviceRange::new(start, 0), None);
+/// assert_eq!(DeviceRange::new(start, u64::MAX), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceRange {
+    /// Where the first Page starts.
+    address: DeviceAddress,
+    /// How many Pages there are.
+    pages: u64,
+}
+
+impl DeviceRange {
+    /// Returns `None` if there are no Pages, or if the range would end after
+    /// [`DEVICE_END`].
+    #[must_use]
+    pub const fn new(address: DeviceAddress, pages: u64) -> Option<Self> {
+        let most = DEVICE_END.saturating_sub(address.get()) / PAGE_SIZE;
+        if pages > 0 && pages <= most {
+            Some(Self { address, pages })
+        } else {
+            None
+        }
+    }
+
+    /// Returns where the first Page starts.
+    #[must_use]
+    pub const fn address(self) -> DeviceAddress {
+        self.address
+    }
+
+    /// Returns how many Pages there are.
+    #[must_use]
+    pub const fn pages(self) -> u64 {
+        self.pages
+    }
+
+    /// Returns the first address after the range.
+    #[must_use]
+    pub const fn end(self) -> u64 {
+        // `new` has made sure that this is at most `DEVICE_END`.
+        let size = self.pages.saturating_mul(PAGE_SIZE);
+        self.address.get().saturating_add(size)
     }
 }
 

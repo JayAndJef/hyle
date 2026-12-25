@@ -445,6 +445,8 @@ impl<'a> Memory<'a> {
                 limit: Limit::new(program.limit).ok_or(Error::Gone)?,
                 given: program.given,
             }),
+            // Not done yet.
+            Request::MapDevice { .. } => Err(Error::UnknownOperation),
         }
     }
 

@@ -513,6 +513,8 @@ impl RootStandIn {
                 limit: Limit::new(program.limit).ok_or(Error::NotFound)?,
                 given,
             },
+            // Not done yet.
+            memory::Request::MapDevice { .. } => return Err(Error::UnknownOperation),
         })
     }
 
@@ -702,6 +704,16 @@ impl RootStandIn {
                 program.interrupts.push(interrupt);
                 programs::Answer::GiveInterrupt
             }
+            // Not done yet.
+            programs::Request::Screen
+            | programs::Request::GiveMemory { .. }
+            | programs::Request::SetName { .. }
+            | programs::Request::AllowInspect { .. }
+            | programs::Request::NextProgram { .. }
+            | programs::Request::NameOf { .. }
+            | programs::Request::Memory
+            | programs::Request::ClockRate
+            | programs::Request::Creator { .. } => return Err(Error::UnknownOperation),
         }))
     }
 

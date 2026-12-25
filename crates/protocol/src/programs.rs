@@ -5,6 +5,7 @@
 
 mod arguments;
 mod ending;
+mod looking;
 
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -14,11 +15,14 @@ pub use arguments::{
     FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
 };
 pub use ending::{Crash, Ending};
+pub use looking::{ClockRate, Colour, Overview, ProgramNote, ProgramState, Screen};
 
 use crate::badge::ProgramNumber;
 use crate::common::{DESCRIBE, Description};
 use crate::error::{Argument, Error, Failure};
-use crate::memory::{Access, Address, Limit, Pages, Range, join_pages, split_pages};
+use crate::memory::{
+    Access, Address, DeviceAddress, DeviceRange, Limit, Pages, Range, join_pages, split_pages,
+};
 use crate::message::{Message, TypedAnswer, TypedRequest};
 use crate::name::Name;
 
@@ -26,7 +30,7 @@ use crate::name::Name;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -78,6 +82,33 @@ pub const UNWATCH: u16 = 32;
 
 /// The number of [`Request::GiveInterrupt`].
 pub const GIVE_INTERRUPT: u16 = 33;
+
+/// The number of [`Request::Screen`].
+pub const SCREEN: u16 = 34;
+
+/// The number of [`Request::GiveMemory`].
+pub const GIVE_MEMORY: u16 = 35;
+
+/// The number of [`Request::SetName`].
+pub const SET_NAME: u16 = 36;
+
+/// The number of [`Request::AllowInspect`].
+pub const ALLOW_INSPECT: u16 = 37;
+
+/// The number of [`Request::NextProgram`].
+pub const NEXT_PROGRAM: u16 = 38;
+
+/// The number of [`Request::NameOf`].
+pub const NAME_OF: u16 = 39;
+
+/// The number of [`Request::Memory`].
+pub const MEMORY: u16 = 40;
+
+/// The number of [`Request::ClockRate`].
+pub const CLOCK_RATE: u16 = 41;
+
+/// The number of [`Request::Creator`].
+pub const CREATOR: u16 = 42;
 
 /// The slot in which every program finds the Endpoint of the root program when it starts.
 /// Both of its protocols use it.
@@ -132,6 +163,9 @@ pub const MAX_WATCHED: u64 = 128;
 
 /// The most interrupts that a program can have: one for each of [`INTERRUPT_SLOTS`].
 pub const MAX_INTERRUPTS: u64 = 4;
+
+/// The most ranges of device memory that a program can have from [`Request::GiveMemory`].
+pub const MAX_DEVICE_GRANTS: u64 = 8;
 
 /// Where the number of the permission starts in word 1 of [`Request::Allow`].
 const PERMISSION_SHIFT: u32 = 48;
@@ -271,6 +305,46 @@ pub enum Request {
         /// The interrupt.
         interrupt: Interrupt,
     },
+    /// Asks where the memory of the screen is.
+    Screen,
+    /// Permits a new program to use device memory.
+    GiveMemory {
+        /// The number of the new program.
+        program: u64,
+        /// The memory.
+        range: DeviceRange,
+    },
+    /// Gives a new program a name for people.
+    SetName {
+        /// The number of the new program.
+        program: u64,
+        /// The name.
+        name: Name,
+    },
+    /// Lets a new program look at others.
+    AllowInspect {
+        /// The number of the new program.
+        program: u64,
+    },
+    /// Goes through all programs.
+    NextProgram {
+        /// The answer is the first program with a higher number. 0 to begin.
+        after: u64,
+    },
+    /// Asks for the name of a program.
+    NameOf {
+        /// The number of the program.
+        program: u64,
+    },
+    /// Asks how much RAM is free.
+    Memory,
+    /// Asks how fast the processor's counter runs.
+    ClockRate,
+    /// Asks who has created a client of the caller.
+    Creator {
+        /// The number of the client.
+        program: u64,
+    },
 }
 
 /// Reads the arguments of [`Request::Fill`].
@@ -370,6 +444,21 @@ impl TypedRequest for Request {
             Self::GiveInterrupt { program, interrupt } => {
                 (GIVE_INTERRUPT, [*program, interrupt.get(), 0, 0])
             }
+            Self::Screen => (SCREEN, [0; 4]),
+            Self::GiveMemory { program, range } => {
+                let words = [*program, range.address().get(), range.pages(), 0];
+                (GIVE_MEMORY, words)
+            }
+            Self::SetName { program, name } => {
+                let [first, second, third] = name.words();
+                (SET_NAME, [*program, first, second, third])
+            }
+            Self::AllowInspect { program } => (ALLOW_INSPECT, [*program, 0, 0, 0]),
+            Self::NextProgram { after } => (NEXT_PROGRAM, [*after, 0, 0, 0]),
+            Self::NameOf { program } => (NAME_OF, [*program, 0, 0, 0]),
+            Self::Memory => (MEMORY, [0; 4]),
+            Self::ClockRate => (CLOCK_RATE, [0; 4]),
+            Self::Creator { program } => (CREATOR, [*program, 0, 0, 0]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -476,6 +565,48 @@ impl TypedRequest for Request {
                     Interrupt::new(interrupt).ok_or(Error::InvalidArgument(Argument::Word2))?;
                 Ok(Self::GiveInterrupt { program, interrupt })
             }
+            SCREEN => {
+                let [] = message.arguments()?;
+                Ok(Self::Screen)
+            }
+            GIVE_MEMORY => {
+                let [program, address, pages] = message.arguments()?;
+                let address =
+                    DeviceAddress::new(address).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                let range = DeviceRange::new(address, pages)
+                    .ok_or(Error::InvalidArgument(Argument::Word3))?;
+                Ok(Self::GiveMemory { program, range })
+            }
+            SET_NAME => {
+                let [program, first, second, third] = message.arguments()?;
+                let name = Name::from_words([first, second, third])
+                    .ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::SetName { program, name })
+            }
+            ALLOW_INSPECT => {
+                let [program] = message.arguments()?;
+                Ok(Self::AllowInspect { program })
+            }
+            NEXT_PROGRAM => {
+                let [after] = message.arguments()?;
+                Ok(Self::NextProgram { after })
+            }
+            NAME_OF => {
+                let [program] = message.arguments()?;
+                Ok(Self::NameOf { program })
+            }
+            MEMORY => {
+                let [] = message.arguments()?;
+                Ok(Self::Memory)
+            }
+            CLOCK_RATE => {
+                let [] = message.arguments()?;
+                Ok(Self::ClockRate)
+            }
+            CREATOR => {
+                let [program] = message.arguments()?;
+                Ok(Self::Creator { program })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -570,6 +701,36 @@ pub enum Answer {
     Unwatch,
     /// The new program has the interrupt.
     GiveInterrupt,
+    /// Where the screen is.
+    Screen {
+        /// `None` if there is no screen.
+        screen: Option<Screen>,
+    },
+    /// The new program may use the memory.
+    GiveMemory,
+    /// The new program has the name.
+    SetName,
+    /// The new program may look at others.
+    AllowInspect,
+    /// The next program.
+    NextProgram {
+        /// `None` if there is none with a higher number.
+        program: Option<ProgramNote>,
+    },
+    /// The name of the program.
+    NameOf {
+        /// `None` if it has no name.
+        name: Option<Name>,
+    },
+    /// How much RAM there is.
+    Memory(Overview),
+    /// How fast the processor's counter runs.
+    ClockRate(ClockRate),
+    /// Who has created the client.
+    Creator {
+        /// `None` for `init`.
+        creator: Option<ProgramNumber>,
+    },
 }
 
 /// Reads the number of a program that can end while others go on. That is never `init`.
@@ -612,6 +773,24 @@ impl TypedAnswer for Answer {
                 let program = program.map_or(0, ProgramNumber::get);
                 Message::success([program, 0, 0, 0])
             }
+            Self::Screen { screen } => {
+                Message::success(screen.map_or([0; 4], |screen| screen.words()))
+            }
+            Self::NextProgram { program } => {
+                Message::success(program.map_or([0; 4], |program| program.words()))
+            }
+            Self::NameOf { name } => {
+                Message::success(name.map_or([0; 4], |name| name_words(&name)))
+            }
+            Self::Memory(overview) => Message::success(overview.words()),
+            Self::ClockRate(rate) => {
+                let steady = u64::from(rate.is_steady);
+                Message::success([rate.per_second, steady, 0, 0])
+            }
+            Self::Creator { creator } => {
+                let creator = creator.map_or(0, ProgramNumber::get);
+                Message::success([creator, 0, 0, 0])
+            }
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -620,7 +799,10 @@ impl TypedAnswer for Answer {
             | Self::Watch
             | Self::GivePorts
             | Self::Unwatch
-            | Self::GiveInterrupt => Message::success([0; 4]),
+            | Self::GiveInterrupt
+            | Self::GiveMemory
+            | Self::SetName
+            | Self::AllowInspect => Message::success([0; 4]),
         }
     }
 
@@ -689,6 +871,57 @@ impl TypedAnswer for Answer {
             Request::GivePorts { .. } => done(Self::GivePorts),
             Request::Unwatch { .. } => done(Self::Unwatch),
             Request::GiveInterrupt { .. } => done(Self::GiveInterrupt),
+            Request::GiveMemory { .. } => done(Self::GiveMemory),
+            Request::SetName { .. } => done(Self::SetName),
+            Request::AllowInspect { .. } => done(Self::AllowInspect),
+            Request::Screen => {
+                let screen = match message.results()? {
+                    [0, 0, 0, 0] => None,
+                    words => Some(Screen::from_words(words).ok_or(Failure::Malformed)?),
+                };
+                Ok(Self::Screen { screen })
+            }
+            Request::NextProgram { after } => {
+                let program = match message.results()? {
+                    [0, 0, 0, 0] => None,
+                    words => {
+                        let note = ProgramNote::from_words(words).ok_or(Failure::Malformed)?;
+                        if note.program.get() <= *after {
+                            return Err(Failure::Malformed);
+                        }
+                        Some(note)
+                    }
+                };
+                Ok(Self::NextProgram { program })
+            }
+            Request::NameOf { .. } => {
+                let name = match message.results()? {
+                    [0, 0, 0] => None,
+                    words => Some(Name::from_words(words).ok_or(Failure::Malformed)?),
+                };
+                Ok(Self::NameOf { name })
+            }
+            Request::Memory => Overview::from_words(message.results()?)
+                .map(Self::Memory)
+                .ok_or(Failure::Malformed),
+            Request::ClockRate => {
+                let [per_second, steady] = message.results()?;
+                if per_second == 0 || steady > 1 {
+                    return Err(Failure::Malformed);
+                }
+                Ok(Self::ClockRate(ClockRate {
+                    per_second,
+                    is_steady: steady == 1,
+                }))
+            }
+            Request::Creator { .. } => {
+                let [creator] = message.results()?;
+                let creator = match creator {
+                    0 => None,
+                    _ => Some(ProgramNumber::new(creator).ok_or(Failure::Malformed)?),
+                };
+                Ok(Self::Creator { creator })
+            }
         }
     }
 }

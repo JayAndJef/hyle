@@ -496,6 +496,16 @@ impl<'a> Programs<'a> {
                 outside.machine.give_interrupt(place, index, interrupt);
                 Answer::GiveInterrupt
             }
+            // Not done yet.
+            Request::Screen
+            | Request::GiveMemory { .. }
+            | Request::SetName { .. }
+            | Request::AllowInspect { .. }
+            | Request::NextProgram { .. }
+            | Request::NameOf { .. }
+            | Request::Memory
+            | Request::ClockRate
+            | Request::Creator { .. } => return Err(Error::UnknownOperation),
         };
         Ok(Some(answer.into()))
     }
