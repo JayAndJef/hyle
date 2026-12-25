@@ -80,6 +80,8 @@ Errors, in order:
 
 After the answer, everything is stored for which `write` has been answered before.
 
+If the server has had to reset the disk since then, such as after 5 seconds without an answer, nobody knows whether its cache has survived. So the next `flush` fails, even if the disk works again. **After a `flush` that has failed,** the next one counts only for what has been written since.
+
 Errors, in order: the caller has no buffer: `NotAllowed`. The disk does not store it: `DiskFailed`. Then nobody knows which blocks are stored.
 
 ## Settings

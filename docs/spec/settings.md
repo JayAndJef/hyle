@@ -56,7 +56,7 @@ Numbers are decimal, or start with `0x`. Three checks look at several settings t
 - **All numbers of Pages together must fit into what `init` can give away.** If they do not, no setting of the memory counts, and `init` writes that to the log without a line.
 - **A program must have a lower priority than each server that it uses,** see [the list](init.md#what-it-starts). A priority that breaks this order does not count.
 
-**Nobody checks whether two programs get the same port or interrupt.** The second one cannot be started then.
+**Nobody checks whether two programs get the same port or interrupt.** Both are started then. Both can use [the port](process-server.md#give_ports), but only the last one that connects itself with [the interrupt](process-server.md#give_interrupt) hears of it.
 
 If a file has more than 20 mistakes, the log has the first 20 and how many more there are.
 
