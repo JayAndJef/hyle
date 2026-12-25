@@ -35,7 +35,7 @@ If the controller ends, only `init` can name a new one. If a terminal ends, [`in
 
 Together with Ctrl, a letter means the same as its capital. All other keys do nothing: those without a character, Escape, and other characters with Ctrl or Alt.
 
-A line can have 1,024 bytes. Characters that do not fit are ignored. If a program asks for fewer bytes than a line has, the next `read` returns the rest. If a program has ended while it waited, its line goes to the next one that reads.
+A line can have 1,024 bytes together with the byte 10, so Enter always fits. Characters that do not fit are ignored. One `read` never returns more than one line. If a program asks for fewer bytes than a line has, the next `read` returns the rest. If a program has ended while it waited, its line goes to the next one that reads.
 
 **By keys:** one program gets every [key](keyboard.md#keys) at once, and the terminal shows nothing by itself. The shell and editors use this. A program asks for it with [`set_keys`](#set_keys), and gets the keys with [`next_key`](#next_key). While it lasts, `read` waits.
 
@@ -43,7 +43,7 @@ A line can have 1,024 bytes. Characters that do not fit are ignored. If a progra
 - When that program changes back or ends, the terminal reads by lines again. Keys that it has not fetched count as if they were typed at this moment, also Ctrl+C.
 - So nothing is lost if somebody types ahead. The terminal keeps 4,096 keys that nobody has read, in both ways together. It ignores further ones, apart from Ctrl+C and Ctrl+\ where they stop a program.
 
-**In both ways,** Shift with Page Up and Page Down scrolls through the last 1,000 lines. The terminal handles these two itself. Any other key leads back to the end.
+**In both ways,** Shift with Page Up and Page Down scrolls by one screen, through the last 1,000 lines that have left it at the top. The terminal handles these two itself. Any other key leads back to the end.
 
 ## Stopping a program
 
@@ -51,7 +51,7 @@ A line can have 1,024 bytes. Characters that do not fit are ignored. If a progra
 |---|---|---|
 | Ctrl+C | Reading by lines | The controller gets a signal |
 | Ctrl+C | Reading by keys | An ordinary key for the program that has asked for keys |
-| Ctrl+\ | Always | The controller gets a signal. If it reads by keys itself, it gets the key instead |
+| Ctrl+\ | Always | The controller gets a signal. If it reads by keys itself, it gets the key instead. The unfinished line stays |
 
 The terminal ends nothing. The controller hears the signal, asks with [`next_stop`](#next_stop), and decides. Ctrl+\ is for a program that reads by keys and hangs.
 
@@ -79,13 +79,13 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 | `A`, `B`, `C`, `D` | Moves the cursor up, down, right or left by a number of places |
 | `G`, `d` | Moves the cursor to a column or a row |
 | `H`, `f` | Moves the cursor to a row and a column, both from 1 on |
-| `J` | Clears from the cursor to the end (0), from the start to the cursor (1), or everything (2). 3 also forgets the lines for scrolling back |
+| `J` | Clears from the cursor to the end (0), from the start to the cursor (1), or everything (2). 3 does the same as 2, and also forgets the lines for scrolling back |
 | `K` | Clears the row: from the cursor on (0), up to it (1), or all of it (2) |
 | `m` | Chooses the look: 0 for normal, 1 bold, 4 underlined, 7 exchanged, 22, 24 and 27 for the end of these. 30 to 37, 90 to 97 and `38;5;N` for the colour, 39 for the usual one. 40 to 47, 100 to 107, `48;5;N` and 49 for the colour behind |
 | `?25h`, `?25l` | Shows or hides the cursor |
-| `?1049h`, `?1049l` | Changes to an empty second screen without scrolling back, and returns to the first |
+| `?1049h`, `?1049l` | Changes to an empty second screen without scrolling back, and returns to the first, with the cursor and the look from before |
 
-It ignores every other code as a whole. A code can be split over several requests. When the program that has asked for keys ends, the terminal shows the cursor, returns to the first screen and to the normal look.
+Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. When the program that has asked for keys ends, the terminal shows the cursor, returns to the first screen and to the normal look.
 
 ## Operations
 
@@ -109,7 +109,7 @@ None of these waits. Of the requests of [streams](streams.md), only `read` does.
 | Request | The program | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. The new program need not exist yet, or be a client.
+The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. If it waits in `read`, it gets `NotFound`. Keys that it has not fetched count as typed. The new program need not exist yet, or be a client.
 
 Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`.
 
@@ -131,11 +131,11 @@ Errors, in order: no capability has arrived, or it cannot be signalled: `Invalid
 | Request | 1 for keys, 0 for lines | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-If the controller asks for keys while another program has them, that one loses them. 0 changes nothing about the keys if the caller does not have them.
+If the controller asks for keys while another program has them, that one loses them, and the controller also gets those that were not fetched yet. 0 changes nothing about the keys if the caller does not have them.
 
 If the controller calls this, the terminal first forgets that somebody wanted to stop a program. So an old Ctrl+C cannot reach the next command.
 
-Errors, in order: word 1 is above 1: `InvalidArgument` with 1. The caller is not a user of stream 1: `NotAllowed`. Another program has the keys, and the caller is not the controller: `AlreadyExists`.
+Errors, in order: word 1 is above 1: `InvalidArgument` with 1. The caller is not a user of stream 1: `NotAllowed`. Another program has the keys, and the caller is not the controller: `AlreadyExists`, also with 0.
 
 ## next_key
 

@@ -30,7 +30,7 @@ A character that the font does not have appears as an empty box. The characters 
 
 Whoever may connect to the name `screen`. `init` says which program draws which terminal, with [`give`](#give). Nobody else can draw.
 
-**Alt+1 to Alt+4** choose which terminal is visible. The server handles these four keys itself, with or without Shift. All others go to the program of the visible terminal. Terminal 1 is visible at first.
+**Alt+1 to Alt+4** choose which terminal is visible. The server handles these four keys itself, with or without Shift, but not together with Ctrl. All others go to the program of the visible terminal. Terminal 1 is visible at first.
 
 ## Operations
 
@@ -54,7 +54,9 @@ No operation waits, and the protocol has no errors of its own. Every operation c
 | Request | The terminal, from 1 to 4 | The program | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The grid is cleared, and the program that has drawn it before has it no more. Keys that nobody has asked for are lost. The program need not exist yet, or be a client.
+The grid is cleared, and the program that has drawn it before has it no more. Keys that nobody has asked for are lost. The program need not exist yet, or be a client. From then on, the server keeps keys for it, also before it calls `listen`.
+
+If the program ends, its text stays until the next `give`.
 
 Errors, in order: the terminal is not from 1 to 4: `InvalidArgument` with 1. The program is 0 or above 2^48 − 1: 2. The caller is not `init`: `NotAllowed`. The program has another terminal already: `AlreadyExists`.
 
@@ -90,7 +92,7 @@ Errors, in order:
 | Request | The row | The column | 1 to show it, 0 to hide it | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The cursor is a cell with both colours exchanged. It is hidden at first.
+The cursor is a cell with both colours exchanged. If they were exchanged already, it shows them the usual way round. It is hidden at first.
 
 Errors, in order: word 3 is above 1: `InvalidArgument` with 3. The row or the column is outside the grid: 1 or 2.
 
