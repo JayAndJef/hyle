@@ -2,7 +2,7 @@
 
 The shell reads commands from a [terminal](terminal.md) and starts programs. locOS has one for each terminal. It offers no service.
 
-**The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash, with [one exception](#a-line). Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
+**The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash, with [three exceptions](#where-it-differs-from-bash). Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
 
 **Not done:** variables, scripts, programs in the background, and everything else that is [refused](#what-is-refused).
 
@@ -44,7 +44,17 @@ The `2` must stand directly before the `>`, and be a word of its own without quo
 
 **What the shell itself says about a command goes to the `stderr` of this command,** as far as its redirections have been carried out: `nosuch 2> e`, `cd none 2> e` and `cat 2> e < none` all put the message into `e`.
 
-They are carried out from left to right before the command runs, so with `> a > b`, both files are emptied and only `b` gets the text. If one fails, the command does not run and its result is 1. **This is where the shell differs from bash:** `< folder` fails here, while bash opens the folder and leaves the error to the command.
+They are carried out from left to right before the command runs, so with `> a > b`, both files are emptied and only `b` gets the text. If one fails, the command does not run and its result is 1.
+
+## Where it differs from bash
+
+| Case | Bash | This shell |
+|---|---|---|
+| `cat < folder` | Opens the folder, and `cat` fails | The redirection fails, and `cat` does not run |
+| Somebody renames the current folder, or removes it | Stays in the folder, whatever its name is | [Keeps the path](files.md#what-a-program-sees). Commands fail with "not found", or work in a new folder with the old name |
+| `cd //` | `pwd` prints `//` | `pwd` prints `/` |
+
+**The second one matters:** after `mv ~/a ~/b; mv ~/c ~/a`, a shell in `~/a` sees the files that were in `c`. So `rm *` would remove those.
 
 ## What is refused
 
