@@ -4,9 +4,11 @@
 //! The tools of this computer work in a new folder for each line, and no path in a line may
 //! lead out of it. Without the GNU tools, these tests do nothing.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::world::{Line, World};
@@ -80,7 +82,7 @@ impl Folder {
         {
             assert!(stays_inside(path), "{path} leads out of the folder");
         }
-        let mut command = Command::new(words[0]);
+        let mut command = Command::new(&gnu_tools().unwrap()[words[0]]);
         command.args(&words[1..]).current_dir(&self.0);
         command.env("LC_ALL", "C").stdin(Stdio::null());
         if let Some(path) = input {
@@ -146,19 +148,60 @@ fn stays_inside(path: &str) -> bool {
     !path.starts_with('/')
 }
 
-/// Returns whether the tools of this computer are the ones that everybody has on Linux.
-pub fn has_gnu_tools() -> bool {
-    let is_gnu = |(name, from): (&str, &str)| {
-        let version = Command::new(name).arg("--version").output();
-        let start = format!("{name} (GNU {from})");
-        version.is_ok_and(|done| done.stdout.starts_with(start.as_bytes()))
+/// The tools that the tests compare, and the GNU package of each.
+const COMPARED: [(&str, &str); 13] = [
+    ("cat", "coreutils"),
+    ("cp", "coreutils"),
+    ("echo", "coreutils"),
+    ("find", "findutils"),
+    ("grep", "grep"),
+    ("head", "coreutils"),
+    ("ls", "coreutils"),
+    ("mkdir", "coreutils"),
+    ("mv", "coreutils"),
+    ("rm", "coreutils"),
+    ("sort", "coreutils"),
+    ("tail", "coreutils"),
+    ("wc", "coreutils"),
+];
+
+/// Returns the program to start for each tool, if this computer has all of them from GNU.
+///
+/// Ubuntu 26.04 has tools of another project under most of these names, which differ in rare
+/// cases. It has those of GNU too, with `gnu` before the name.
+fn gnu_tools() -> Option<&'static BTreeMap<&'static str, String>> {
+    static TOOLS: OnceLock<Option<BTreeMap<&str, String>>> = OnceLock::new();
+    let find = |(name, package): (&'static str, &str)| {
+        let start = format!("{name} (GNU {package})");
+        let is_gnu = |program: &String| {
+            let version = Command::new(program).arg("--version").output();
+            version.is_ok_and(|done| done.stdout.starts_with(start.as_bytes()))
+        };
+        let program = [name.to_owned(), format!("gnu{name}")]
+            .into_iter()
+            .find(is_gnu);
+        if program.is_none() {
+            eprintln!("not compared: this computer has no `{name}` of GNU");
+        }
+        Some((name, program?))
     };
-    let tools = [("cp", "coreutils"), ("grep", "grep"), ("find", "findutils")];
-    let is_gnu = tools.into_iter().all(is_gnu);
-    if !is_gnu {
-        eprintln!("not compared: this computer has no GNU tools");
+    TOOLS
+        .get_or_init(|| COMPARED.into_iter().map(find).collect())
+        .as_ref()
+}
+
+/// Returns whether this computer has the tools that nearly everybody has on Linux.
+pub fn has_gnu_tools() -> bool {
+    gnu_tools().is_some()
+}
+
+/// Without the tools, all comparisons pass and say nothing. On GitHub, nobody would notice.
+#[test]
+fn github_has_the_tools() {
+    // GitHub sets this for everything that it runs.
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(has_gnu_tools());
     }
-    is_gnu
 }
 
 fn compare(lines: &[&str]) {
