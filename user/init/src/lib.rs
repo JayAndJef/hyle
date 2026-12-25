@@ -74,9 +74,9 @@ const OWN_PAGES: u64 = 1_000;
 /// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
 const FILES_OWN_PAGES: u64 = 2_500;
 
-/// How many Pages more it needs with a disk: 1,024 for the blocks that it remembers, and about as
-/// many for the work of RedoxFS.
-const DISK_PAGES: u64 = 2_000;
+/// How many Pages more it needs with a disk: 1,024 for the blocks that it remembers, 256 for a
+/// larger stack, and about 1,000 for the work of RedoxFS.
+const DISK_PAGES: u64 = 2_300;
 
 /// How few Pages for files the file server accepts.
 const LEAST_FILES: u64 = 3;

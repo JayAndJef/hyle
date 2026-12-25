@@ -22,6 +22,7 @@
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `users` | Knows [who uses which stream](#the-users-of-streams) of a server | On the host |
 | `heap` | Is a `GlobalAlloc` on top of `map` | On the host |
+| `stack` | Gives a program [a larger stack](#a-larger-stack) | On the host |
 | `reserve` | Says whether memory is left, before a server keeps something | On the host |
 | `panic` | Prints the reason of a panic, and ends the program with the code 357 | |
 | `server` | Has the trait `Server`, and the loop that receives and answers | On the host and in QEMU |
@@ -32,7 +33,7 @@
 
 "On the host" means with `cargo test`, on the system where locOS is compiled.
 
-Unsafe code is only in `kernel`, `buffer`, `heap`, `root::memory`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
+Unsafe code is only in `kernel`, `buffer`, `heap`, `stack`, `root::memory`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
 
 ## A server is a struct
 
@@ -263,6 +264,14 @@ Every function that can end a stream gets a closure. It is called once with the 
 A program puts it to use with the feature `heap` of the runtime, and `extern crate alloc`. The `static` for it is in the runtime. Cargo joins the features of all packages that it builds in one call, so a program can get the heap without asking for it. A heap that nobody uses maps nothing.
 
 Tests give the heap memory of their own, through the trait `PageSource`.
+
+## A larger stack
+
+The root program gives each program 256 KiB of stack. Every program pays for that, so it is no more. A program that needs more calls `with_stack(root, pages, run)`. It maps new memory at the end of all addresses for `map`, and calls `run` with that as the stack. When `run` returns, the old stack is back.
+
+The root program looks for free addresses from the other end. So below the new stack is nothing, unless the program itself has mapped something there. Using too much stack then ends the program, as with the usual one.
+
+**Example:** `files` with a disk uses 1 MiB, because RedoxFS keeps whole blocks of 4 KiB in local variables. In a debug build, it needs up to 320 KiB.
 
 ## Testing a server
 

@@ -11,6 +11,7 @@
 //! | [`log`] | Text for the log server |
 //! | [`client`] | Asking a server: a typed request in, a typed answer or a failure out |
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
+//! | [`stack`] | A larger stack for a program that needs one |
 //! | [`clients`] | What a server keeps for each client, with buffers, until the client ends |
 //! | `users` | Who uses the streams of a server |
 //! | [`buffer`] | Copying in and out of memory that a client and a server share |
@@ -67,6 +68,7 @@ pub mod reserve;
 pub mod root;
 pub mod server;
 pub mod slots;
+pub mod stack;
 #[cfg(feature = "stand-in")]
 pub mod stand_in;
 #[doc(hidden)]

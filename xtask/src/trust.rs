@@ -55,7 +55,14 @@ const UNSAFE: [(&str, &[&str]); 18] = [
     ("user/root", &["window.rs"]),
     (
         "user/runtime",
-        &["buffer.rs", "heap.rs", "kernel.rs", "memory.rs", "start.rs"],
+        &[
+            "buffer.rs",
+            "heap.rs",
+            "kernel.rs",
+            "memory.rs",
+            "stack.rs",
+            "start.rs",
+        ],
     ),
     ("user/system-test", &["forbidden.rs", "system_test/main.rs"]),
     ("user/log", &[]),

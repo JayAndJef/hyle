@@ -8,6 +8,7 @@
 //! | `failures` | A disk that fails, ends and comes back, and one that is full |
 //! | `cuts` | Power cuts at any moment, also after failures |
 //! | `service` | The way to the server `disk`, with an imitation of that server |
+//! | `stack` | How much stack the server needs |
 //! | `speed` | Nothing. It prints how long requests take, if somebody asks for it |
 //!
 //! The first group has one difference: the page does not say how many blocks something needs on
@@ -48,3 +49,4 @@ mod paper;
 mod place;
 mod service;
 mod speed;
+mod stack;

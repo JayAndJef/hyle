@@ -20,12 +20,17 @@ use runtime::links::Link;
 use runtime::root::Root;
 use runtime::server::{Loop, Slots};
 use runtime::slots::FreeSlots;
+use runtime::stack::with_stack;
 
 mod redox_disk;
 
 use redox_disk::ServerDisk;
 
 runtime::command!(main);
+
+/// How many Pages of stack the server gets if it uses the disk: 1 MiB. RedoxFS needs up to
+/// 320 KiB in a build without optimization. A test makes sure that half of this is enough.
+const DISK_STACK: u64 = 256;
 
 /// The server `clock`. It is below this one, and answers at once.
 struct ClockService(&'static Link);
@@ -47,7 +52,12 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
         Mistake::Unknown => runtime::println!("WARNING files: unknown setting `{word}`"),
         Mistake::WrongValue => runtime::println!("WARNING files: wrong value in `{word}`"),
     });
-    let Err(failure) = serve(command, settings);
+    let result = if settings.disk {
+        with_stack(Root::new(), DISK_STACK, || serve(command, settings))
+    } else {
+        Ok(serve(command, settings))
+    };
+    let (Ok(Err(failure)) | Err(failure)) = result;
     runtime::println!("ERROR files: {failure:?}");
     1
 }
