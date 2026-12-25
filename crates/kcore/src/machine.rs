@@ -58,6 +58,9 @@ pub struct TableFormat {
     /// Added to an entry that maps a Page of device memory, so that every access
     /// reaches the device.
     pub device: u64,
+    /// Added instead of `device` if the processor may collect writes before it sends
+    /// them to the device.
+    pub combine: u64,
     /// Bits that the processor sets by itself.
     pub set_by_processor: u64,
     /// The entries for the kernel that every AddressSpace gets: position, from
@@ -186,7 +189,7 @@ impl Machine {
             );
         }
         let [read, write, execute, both] = tables.pages;
-        let pages = read | write | execute | both | tables.device;
+        let pages = read | write | execute | both | tables.device | tables.combine;
         let bits = tables.table | tables.set_by_processor | pages;
         assert!(bits & ADDRESS == 0, "{bits:#x} overlaps the address");
         self.vectors.assert_valid();
@@ -206,7 +209,8 @@ impl TableFormat {
 
     /// Returns the entry that maps the Page at `page` with this access. Reading
     /// is always allowed, because the processor has no Pages without it. `device`
-    /// says whether this is device memory.
+    /// says whether this is device memory. [`TableFormat::combining_entry`] is the
+    /// other way to map that.
     pub(crate) const fn page_entry(&self, page: PhysAddr, access: Rights, device: bool) -> u64 {
         let [read, write, execute, both] = self.pages;
         let bits = match (access.write, access.extra) {
@@ -217,6 +221,12 @@ impl TableFormat {
         };
         let caching = if device { self.device } else { 0 };
         page.raw() | bits | caching
+    }
+
+    /// Returns the entry that maps the Page of device memory at `page`, so that the
+    /// processor may collect writes.
+    pub(crate) const fn combining_entry(&self, page: PhysAddr, access: Rights) -> u64 {
+        self.page_entry(page, access, false) | self.combine
     }
 
     /// Reports whether two entries are equal, apart from the bits that the
@@ -365,12 +375,20 @@ mod tests {
         assert_eq!(target(entry(true, false)), page);
         let device = MACHINE.tables.page_entry(page, Rights::ALL, true);
         assert_eq!(device, 0x5000 | both | MACHINE.tables.device);
+        let combining = MACHINE.tables.combining_entry(page, Rights::ALL);
+        assert_eq!(combining, 0x5000 | both | MACHINE.tables.combine);
     }
 
     #[test]
     #[should_panic(expected = "overlaps the address")]
     fn a_format_for_devices_that_changes_the_address_is_refused() {
         check(|machine| machine.tables.device = 1 << 51);
+    }
+
+    #[test]
+    #[should_panic(expected = "overlaps the address")]
+    fn a_format_for_collected_writes_that_changes_the_address_is_refused() {
+        check(|machine| machine.tables.combine = 1 << 12);
     }
 
     #[test]

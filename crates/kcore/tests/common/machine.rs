@@ -19,6 +19,8 @@ pub const X86: Machine = Machine {
         set_by_processor: 0b110_0000,
         // "Not cached": both caching bits, 3 and 4.
         device: 0b1_1000,
+        // "Combine": bit 3 alone.
+        combine: 0b0_1000,
         kernel: [
             (256, 0x20_0003),
             (511, 0x30_0003),
@@ -76,6 +78,7 @@ pub const ODD: Machine = Machine {
         pages: [0, 1 << 57, 0x210, 1 << 61 | 0x010],
         set_by_processor: 1 << 62 | 0x004,
         device: 1 << 56 | 0x020,
+        combine: 1 << 58 | 0x020,
         kernel: [
             (300, 0x7_0000_0400),
             (0, 0),

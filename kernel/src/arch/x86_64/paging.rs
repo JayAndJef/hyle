@@ -29,6 +29,9 @@ const LARGE: u64 = 1 << 7;
 /// The CPU does not cache the page. Both bits together mean that nothing else can
 /// change that.
 const UNCACHED: u64 = 1 << 3 | 1 << 4;
+/// The CPU does not cache the page either, but collects writes to it. This bit alone
+/// means that only after [`set_caching_types`](super::cpu::set_caching_types).
+const COMBINE: u64 = 1 << 3;
 /// Execution is forbidden.
 const NO_EXECUTE: u64 = 1 << 63;
 /// The bits that hold a physical address.
@@ -187,6 +190,7 @@ impl AddressSpace {
                 page | WRITABLE,
             ],
             device: UNCACHED,
+            combine: COMBINE,
             set_by_processor: SET_BY_CPU,
             kernel,
         })

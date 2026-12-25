@@ -177,11 +177,8 @@ fn device_memory_in_ram_breaks_rule_24() {
     });
 }
 
-/// Rule 6 for the bits of device memory: "The entry points to the capability's object",
-/// and devices.md: "Pages of it are mapped without caching".
-///
-/// AMBIGUOUS: no rule says in words that the entry of a device Page has these bits. An
-/// entry without them does not match its capability.
+/// Rule 6: "its caching fits the Page: RAM is cached, and device memory is either not
+/// cached or marked for Combine."
 #[test]
 #[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_cached_device_page_breaks_rule_6() {
@@ -192,11 +189,14 @@ fn a_cached_device_page_breaks_rule_6() {
         make(os, Kind::Page, 1, 11);
         assert_eq!(os.map_page(10, SPACE, ADDRESS, READ), Ok(()));
         assert_eq!(os.map_page(11, SPACE, ADDRESS + 0x1000, READ), Ok(()));
-        let bits = os.layout.machine.tables.device;
-        for slot in [10, 11] {
-            let entry = os.cap(at(slot)).mapped.unwrap();
-            let value = os.ram().unwrap().read(entry);
-            breaks(os, entry, value ^ bits, &[6]);
+        let format = os.layout.machine.tables;
+        let [device, ram] = [10, 11].map(|slot| os.cap(at(slot)).mapped.unwrap());
+        let value = os.ram().unwrap().read(device);
+        breaks(os, device, value ^ format.device, &[6]);
+        is_fine(os, device, value ^ format.device | format.combine);
+        let value = os.ram().unwrap().read(ram);
+        for wrong in [format.device, format.combine] {
+            breaks(os, ram, value | wrong, &[6]);
         }
     });
 }

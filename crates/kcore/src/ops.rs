@@ -727,19 +727,20 @@ impl Core {
 
     /// Makes the Page in `page` visible at `address` in the AddressSpace in
     /// `space`. `access` includes Read: `calls` checks that, and that no bit is
-    /// unknown.
+    /// unknown. With `combine`, the processor may collect writes.
     ///
     /// # Errors
     /// In this order: `InvalidAddress` if no Page can start at `address`,
     /// `InvalidAccess` without Read, `EmptySlot`
     /// or `WrongKind` for `page` and then for `space`, `InvalidAccess` for a right
-    /// that the capability lacks, `AlreadyMapped`, `NoPageTable`, `AddressInUse`.
+    /// that the capability lacks or for `combine` with RAM, `AlreadyMapped`, `NoPageTable`, `AddressInUse`.
     pub fn map_page(
         &mut self,
         page: SlotAddr,
         space: SlotAddr,
         address: ProgramAddr,
         access: Rights,
+        combine: bool,
     ) -> Result<(), Error> {
         if !address.is_page_start() {
             return Err(Error::InvalidAddress);
@@ -758,14 +759,18 @@ impl Core {
             _ => return Err(Error::WrongKind),
         };
         let top = self.address_space(space)?;
-        if !rights.include(access) {
+        if !rights.include(access) || (combine && !device) {
             return Err(Error::InvalidAccess);
         }
         if mapped.is_some() {
             return Err(Error::AlreadyMapped);
         }
         let entry = paging::place_for_page(&self.mem, top, address)?;
-        let value = self.machine.tables.page_entry(object, access, device);
+        let value = if combine {
+            self.machine.tables.combining_entry(object, access)
+        } else {
+            self.machine.tables.page_entry(object, access, device)
+        };
         paging::connect(&mut self.mem, page, entry, value);
         Ok(())
     }
@@ -2367,7 +2372,15 @@ mod tests {
                 (page, space, 0x1000, Rights::ALL, Error::AddressInUse),
             ] {
                 let result = ProgramAddr::new(address)
-                    .and_then(|address| program.core.map_page(page, space, address, access));
+                    .and_then(|address| program.core.map_page(page, space, address, access, false));
+                assert_eq!(result, Err(error));
+            }
+            // Combine is only for device memory.
+            let address = ProgramAddr::new(1 << 30).unwrap();
+            for (page, error) in [(device, Error::NoPageTable), (page, Error::InvalidAccess)] {
+                let result = program
+                    .core
+                    .map_page(page, space, address, Rights::ALL, true);
                 assert_eq!(result, Err(error));
             }
             program.check_rules();
@@ -2402,6 +2415,17 @@ mod tests {
                 assert_eq!(program.core.mem().read_entry(entry), expected);
                 program.check_rules();
             }
+            program.core.unmap(first).unwrap();
+            let (space, address) = (program.slot(3), ProgramAddr::new(0x5000).unwrap());
+            let combining = program
+                .core
+                .map_page(first, space, address, Rights::ALL, true);
+            assert_eq!(combining, Ok(()));
+            let (object, _) = program.core.cap(first).object().unwrap();
+            let entry = program.core.cap(first).mapped().unwrap();
+            let expected = MACHINE.tables.combining_entry(object, Rights::ALL);
+            assert_eq!(program.core.mem().read_entry(entry), expected);
+            program.check_rules();
             // The kernel cannot read it, and never touches it when it ends.
             let read = program.core.read_page(first, 0, &mut [0]);
             assert_eq!(read, Err(Error::DeviceMemory));

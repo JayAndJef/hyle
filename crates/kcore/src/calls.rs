@@ -297,10 +297,11 @@ fn revoke(core: &mut Core, arguments: [u64; 5], budget: &mut Budget) -> Result<P
 fn map_page(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [page, space, address, access, _] = arguments;
     let address = ProgramAddr::new_page(address)?;
-    let access = Rights::for_mapping(access)?;
+    let combine = access & abi::COMBINE != 0;
+    let access = Rights::for_mapping(access & !abi::COMBINE)?;
     let page = core.find(SlotName::from_raw(page))?;
     let space = core.find(SlotName::from_raw(space))?;
-    core.map_page(page, space, address, access)
+    core.map_page(page, space, address, access, combine)
 }
 
 /// `map_table(table, space, address)`
@@ -560,7 +561,9 @@ mod tests {
                 (number::MAP_PAGE, [99, 99, 0x5001, 0], Error::InvalidAddress),
                 (number::MAP_PAGE, [99, 99, 0x5000, 0], Error::InvalidAccess),
                 (number::MAP_PAGE, [99, 99, 0x5000, 6], Error::InvalidAccess),
-                (number::MAP_PAGE, [99, 99, 0x5000, 9], Error::InvalidAccess),
+                (number::MAP_PAGE, [99, 99, 0x5000, 8], Error::InvalidAccess),
+                (number::MAP_PAGE, [99, 99, 0x5000, 17], Error::InvalidAccess),
+                (number::MAP_PAGE, [50, 99, 0x5000, 9], Error::InvalidSlot),
                 (number::MAP_PAGE, [50, 99, 0x5000, 1], Error::InvalidSlot),
                 (
                     number::MAP_PAGE,

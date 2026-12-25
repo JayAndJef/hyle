@@ -210,7 +210,8 @@ impl Model {
                 space,
                 address,
                 access,
-            } => self.map_page(page, space, address, access),
+                combine,
+            } => self.map_page(page, space, address, access, combine),
             Deed::MapTable {
                 table,
                 space,
