@@ -8,33 +8,52 @@
 //! | Can turn Ctrl and a letter into a control character | The letter stays, so this is off |
 //! | Lets the key Num Lock turn the numbers off | They are always on, so the crate never hears of that key |
 //! | Takes Delete for the character 127 | It is a key without a character |
+//! | Turns Caps Lock at every byte for it, also when the key repeats | Only once until it is let go |
 
 use pc_keyboard::layouts::Us104Key;
-use pc_keyboard::{DecodedKey, HandleControl, KeyCode as Pressed, PS2Keyboard, ScancodeSet1};
+use pc_keyboard::{
+    DecodedKey, HandleControl, KeyCode as Pressed, KeyState, PS2Keyboard, ScancodeSet1,
+};
 use protocol::keyboard::{Key, KeyCode, Special};
 
-/// What the crate remembers between two bytes.
-pub(crate) type Decoder = PS2Keyboard<Us104Key, ScancodeSet1>;
+/// What has to be remembered between two bytes.
+pub(crate) struct Decoder {
+    /// What the crate remembers.
+    keyboard: PS2Keyboard<Us104Key, ScancodeSet1>,
+    /// Whether Caps Lock is held down.
+    caps_lock_is_down: bool,
+}
 
 /// The character that the crate returns for Delete.
 const DELETE: char = '\u{7f}';
 
 /// Starts with no key held down. The crate starts with Num Lock on.
 pub(crate) const fn start() -> Decoder {
-    Decoder::new(ScancodeSet1::new(), Us104Key, HandleControl::Ignore)
+    let keyboard = PS2Keyboard::new(ScancodeSet1::new(), Us104Key, HandleControl::Ignore);
+    Decoder {
+        keyboard,
+        caps_lock_is_down: false,
+    }
 }
 
 /// Takes the next byte. Returns a key if the byte completes one that the protocol knows.
 pub(crate) fn key(decoder: &mut Decoder, byte: u8) -> Option<Key> {
     // An unknown code is an error, and stands for no key. So do the answers of the keyboard.
-    let event = decoder.add_byte(byte).ok()??;
+    let event = decoder.keyboard.add_byte(byte).ok()??;
     if event.code == Pressed::NumpadLock {
         // It would turn Num Lock off. The key Pause contains this code too, and is ignored
         // anyway.
         return None;
     }
-    let code = code(decoder.process_keyevent(event)?)?;
-    let held = decoder.get_modifiers();
+    if event.code == Pressed::CapsLock {
+        let is_down = event.state != KeyState::Up;
+        if is_down && decoder.caps_lock_is_down {
+            return None;
+        }
+        decoder.caps_lock_is_down = is_down;
+    }
+    let code = code(decoder.keyboard.process_keyevent(event)?)?;
+    let held = decoder.keyboard.get_modifiers();
     Some(Key {
         code,
         shift: held.is_shifted(),

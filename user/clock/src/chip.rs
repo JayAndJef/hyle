@@ -123,6 +123,8 @@ pub fn set_ticking(device: &mut impl Device, is_ticking: bool) {
     if is_ticking {
         let a = device.read(A);
         device.write(A, a & 0x70 | RATE);
+        // The chip notes ticks also while they are off. An old one would come at once.
+        device.read(C);
     }
     let b = device.read(B) & !(TICKING | OTHERS | STANDS_STILL);
     device.write(B, if is_ticking { b | TICKING } else { b });

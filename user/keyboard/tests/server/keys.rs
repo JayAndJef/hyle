@@ -194,6 +194,17 @@ fn caps_lock_changes_only_letters() {
     }
 }
 
+/// A keyboard sends the code again and again while the key is held down.
+#[test]
+fn caps_lock_changes_once_until_it_is_let_go() {
+    let a: &[u8] = &[0x1e];
+    let release = up(CAPS_LOCK);
+    let found = keys(&[
+        CAPS_LOCK, a, CAPS_LOCK, a, CAPS_LOCK, a, &release, a, CAPS_LOCK, a,
+    ]);
+    assert_eq!(found, [0x41, 0x41, 0x41, 0x41, 0x61]);
+}
+
 /// The examples of the page in "Keys".
 #[test]
 fn ctrl_keeps_the_letter() {
