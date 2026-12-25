@@ -1,7 +1,7 @@
 //! Does what its argument says: an [`Order`] of `init`.
 //!
 //! It ends with 0 if everything was right, unless the order names another code. A failed
-//! check panics, which prints the reason and ends the program with 101.
+//! check panics, which prints the reason and ends the program with 357.
 #![no_std]
 #![no_main]
 #![expect(

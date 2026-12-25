@@ -64,7 +64,7 @@ impl Init {
             (name(PRINT), Permission::Offer),
         ];
         // Without the permission to print, so that it can be tested too. If a check in this
-        // helper fails, only its code 101 tells.
+        // helper fails, only its code 357 tells.
         let settings = runtime::root::Settings {
             limit: protocol::memory::Limit::new(LIMIT).unwrap(),
             priority: protocol::programs::Priority::new(HELPER).unwrap(),

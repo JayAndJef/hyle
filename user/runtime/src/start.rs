@@ -9,8 +9,13 @@ use protocol::start_page::{HEADER_SIZE, StartPage, Streams, Words};
 use crate::command::Command;
 use crate::root::Root;
 
-/// The code with which a program ends whose start page is wrong.
-const WRONG_PAGE: u64 = 102;
+/// The code with which a program ends that has panicked. Its lowest 8 bits are 101, which Rust
+/// uses on other systems. With the bit above them, no `exit` in a shell looks like a panic.
+pub const PANICKED: u64 = 256 + 101;
+
+/// The code with which a program ends whose start page is wrong. It is above 255 for the same
+/// reason as that of a panic.
+pub const WRONG_PAGE: u64 = 256 + 102;
 
 /// A value that only one Thread uses.
 struct OneThread<T>(T);
@@ -28,8 +33,8 @@ pub(crate) fn command() -> Option<&'static Command> {
     COMMAND.0.get()
 }
 
-/// Reads the start page, for [`command!`](crate::command!). Ends the program with the code 102
-/// if there is something wrong with it.
+/// Reads the start page, for [`command!`](crate::command!). Ends the program with the code
+/// [`WRONG_PAGE`] if there is something wrong with it.
 ///
 /// # Safety
 /// `argument` must be what the creator of this program has passed to `begin`: 0, or the
