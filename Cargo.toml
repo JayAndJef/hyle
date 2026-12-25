@@ -13,6 +13,7 @@ members = [
     "user/keyboard",
     "user/ktest",
     "user/log",
+    "user/pci",
     "user/power",
     "user/root",
     "user/runtime",
