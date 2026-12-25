@@ -99,7 +99,8 @@ pub struct Command {
 pub enum Refusal {
     /// It has more than [`MAX_LINE`] bytes.
     TooLong,
-    /// It has a character that no line can have: the end of a line, or the character 0.
+    /// It has a control character other than Tab. Bash removes some of them, such as the
+    /// character 1 in `"`, and the end of a line would begin a new one.
     WrongCharacter,
     /// `|` or `||`.
     Pipe,
@@ -147,7 +148,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::TooLong => "the line is too long",
-            Self::WrongCharacter => "the line has a character that cannot be in a line",
+            Self::WrongCharacter => "control characters are not supported",
             Self::Pipe => "pipes and || are not supported",
             Self::Background => "programs in the background are not supported",
             Self::Group(character) => {
@@ -216,7 +217,7 @@ pub fn parse(line: &str) -> Result<Vec<Command>, Refusal> {
     if line.len() > MAX_LINE {
         return Err(Refusal::TooLong);
     }
-    if line.contains(['\n', '\0']) {
+    if line.contains(|one: char| one.is_ascii_control() && one != '\t') {
         return Err(Refusal::WrongCharacter);
     }
     Parser::new(line).line()

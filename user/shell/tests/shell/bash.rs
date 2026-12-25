@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
-use shell::language::{RedirectionKind, Refusal, parse, quote};
-use shell::names::{BUILT_IN, KEYWORDS, ONLY_IN_BASH};
+use shell::language::{Command, RedirectionKind, Refusal, parse, quote};
+use shell::names::{BUILT_IN, KEYWORDS, ONLY_IN_BASH, belongs_to_bash};
 use shell::replace::{Folders, Item, replace, replace_name};
 
 /// How long bash may take for one batch.
@@ -233,6 +233,23 @@ struct Model {
 }
 
 impl Model {
+    /// Returns whether a `*` at the start of a command could become a name that belongs to bash,
+    /// such as that of a file `%`. The shell refuses this only when the line runs, see
+    /// `a_name_from_a_star_can_belong_to_bash`, so there is nothing to compare.
+    fn may_refuse(&self, line: &str) -> bool {
+        let commands = parse(line).unwrap();
+        let starts_with_star = |command: &Command| command.words[0].has_star();
+        let mut new = commands.iter().flat_map(|command| &command.redirections);
+        commands.iter().any(starts_with_star)
+            && (new.any(|new| belongs_to_bash(&replace_name(&new.name, self.last)))
+                || self
+                    .folder
+                    .list("")
+                    .unwrap()
+                    .iter()
+                    .any(|item| belongs_to_bash(&item.name)))
+    }
+
     /// Returns the notes for one line.
     fn run(&mut self, line: &str) -> String {
         let mut notes = String::new();
@@ -302,13 +319,22 @@ fn contents(folder: &Path) -> Vec<(String, String)> {
 /// first difference.
 fn compare(bash: &Path, lines: &[&str]) -> Result<(), String> {
     let playground = Playground::new();
-    let notes = playground.0.join("notes");
+    let mut model = Model {
+        folder: Real(playground.folder("model")),
+        last: 0,
+    };
     let mut script = String::from(PRELUDE);
-    for (number, line) in lines.iter().enumerate() {
+    let mut from_model = Vec::new();
+    for line in lines {
         assert!(is_harmless(line), "{line}");
-        write!(script, "__line {number}\n{line}\n").unwrap();
+        if !model.may_refuse(line) {
+            let number = from_model.len();
+            write!(script, "__line {number}\n{line}\n").unwrap();
+            from_model.push((line, format!("{number}\n{}", model.run(line))));
+        }
     }
     script += "__line end\n";
+    let notes = playground.0.join("notes");
     playground.bash(bash, &script, &[&notes]);
     let notes = read(&notes);
     let mut notes = notes.split("line ");
@@ -317,14 +343,8 @@ fn compare(bash: &Path, lines: &[&str]) -> Result<(), String> {
         Some("history\n"),
         "the history is not expanded"
     );
-
-    let mut model = Model {
-        folder: Real(playground.folder("model")),
-        last: 0,
-    };
-    for (number, line) in lines.iter().enumerate() {
+    for (line, from_model) in from_model {
         let from_bash = notes.next().unwrap_or("nothing: it has stopped before");
-        let from_model = format!("{number}\n{}", model.run(line));
         if from_bash != from_model {
             return Err(format!(
                 "{line:?}\n--- bash:\n{from_bash}\n--- this shell:\n{from_model}"
@@ -456,6 +476,9 @@ fn a_difference_is_noticed() {
     );
     // Bash finds no such line in the history, and does nothing.
     assert_eq!(run("a !zz"), "history\nline 0\n");
+    // Here bash loses the `\x01`.
+    let expected = "history\ncommand 2\n1:a\n3:\\\\a\nline 0\n";
+    assert_eq!(run("a \"\\\x01\\a\"''"), expected);
     // Why these are refused: they do something else than their characters say.
     assert_eq!(run("a b=~"), "history\ncommand 2\n1:a\n7:b=/home\nline 0\n");
     assert_eq!(run("'%1'; a $?"), "history\ncommand 2\n1:a\n1:1\nline 0\n");
@@ -493,8 +516,7 @@ fn piece() -> impl Strategy<Value = &'static str> {
             "=", ":", "+", "-", ".", "^", "%", ",", "@", "1", "2", "A=", "é", "\t", "_",
         ]),
         1 => prop::sample::select(vec![
-            "!", "$", "`", "?", "[", "]", "{", "}", "(", ")", "|", "&", "if", "time", "\r",
-            "\x01", "\x7f", "''", "\"\"",
+            "!", "$", "`", "?", "[", "]", "{", "}", "(", ")", "|", "&", "if", "time", "''", "\"\"",
         ]),
     ]
 }

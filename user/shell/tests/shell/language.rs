@@ -205,6 +205,9 @@ fn what_is_refused() {
         ("a >>> b", NoName),
         ("a\nb", WrongCharacter),
         ("a\0", WrongCharacter),
+        ("a '\x01'", WrongCharacter),
+        ("a \x7f", WrongCharacter),
+        ("a\r", WrongCharacter),
     ];
     for (line, expected) in cases {
         assert_eq!(refusal(line), *expected, "{line}");
@@ -212,7 +215,7 @@ fn what_is_refused() {
         assert!(!expected.to_string().contains('\n'));
         // The whole line is refused, also if the reason is at its end.
         assert!(parse(&format!("a; {line}")).is_err(), "{line}");
-        if !line.contains(['\n', '\0']) {
+        if *expected != WrongCharacter {
             assert_eq!(words(&format!("a #{line}")), ["a"]);
             assert_eq!(words(&format!("a {}", quote(line))), ["a", *line]);
             if !line.contains('\'') {
