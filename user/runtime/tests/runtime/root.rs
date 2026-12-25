@@ -705,3 +705,17 @@ fn only_init_hears_about_the_screen() {
     let other = Root::with_calls(stand_in.client(7));
     assert_eq!(other.screen(), Err(failure(Error::NotAllowed)));
 }
+
+#[test]
+fn a_refusal_can_be_for_one_program_only() {
+    let stand_in = StandIn::root();
+    let [first, second] = [5, 6].map(|number| Root::with_calls(stand_in.client(number)));
+    let number = ProgramNumber::new(6).unwrap();
+    let error = Error::OutOfMemory;
+    stand_in.server().refuse_program_after(number, 1, error);
+    assert!(first.usage().is_ok());
+    assert!(second.usage().is_ok());
+    assert!(first.usage().is_ok());
+    assert_eq!(second.usage().map(drop), Err(failure(error)));
+    assert!(second.usage().is_ok());
+}
