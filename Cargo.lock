@@ -64,6 +64,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -133,6 +139,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "clock"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+ "protocol",
+ "runtime",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -157,6 +173,16 @@ dependencies = [
 name = "example"
 version = "0.1.0"
 dependencies = [
+ "protocol",
+ "runtime",
+]
+
+[[package]]
+name = "files"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
  "protocol",
  "runtime",
 ]
@@ -214,6 +240,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyboard"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "pc-keyboard",
+ "proptest",
+ "protocol",
+ "runtime",
+]
+
+[[package]]
 name = "ktest"
 version = "0.1.0"
 dependencies = [
@@ -249,6 +286,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -262,6 +305,22 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "pc-keyboard"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73c53b65bbadd653c9d125e745d2659a3a060539b17d96ab1c59f9f5bfdacce5"
+
+[[package]]
+name = "power"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+ "protocol",
+ "runtime",
+]
 
 [[package]]
 name = "proc-macro2"
@@ -367,6 +426,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "screen"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+ "protocol",
+ "runtime",
+ "spleen-font",
+]
+
+[[package]]
+name = "spleen-font"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43744d8a750592871f6182fd1b9ba6a341d31da3ebf430c9d9d3634d49296600"
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -381,6 +457,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "terminal"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+ "protocol",
+ "runtime",
+ "vte",
 ]
 
 [[package]]
@@ -400,6 +487,16 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
 
 [[package]]
 name = "windows-link"

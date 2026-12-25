@@ -20,7 +20,7 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 11] = [
+const GUARDED: [&str; 17] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
@@ -32,11 +32,17 @@ const GUARDED: [&str; 11] = [
     "user/log/tests",
     "user/root/tests",
     "user/runtime/tests",
+    "user/clock/tests",
+    "user/files/tests",
+    "user/keyboard/tests",
+    "user/power/tests",
+    "user/screen/tests",
+    "user/terminal/tests",
 ];
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
 /// that end with one of the others may contain it. If there are no others, none may.
-const UNSAFE: [(&str, &[&str]); 5] = [
+const UNSAFE: [(&str, &[&str]); 11] = [
     ("crates", &["mem.rs"]),
     ("user/root", &["window.rs"]),
     (
@@ -45,6 +51,12 @@ const UNSAFE: [(&str, &[&str]); 5] = [
     ),
     ("user/init", &["forbidden.rs", "init/main.rs"]),
     ("user/log", &[]),
+    ("user/clock", &[]),
+    ("user/files", &[]),
+    ("user/keyboard", &[]),
+    ("user/power", &[]),
+    ("user/screen", &[]),
+    ("user/terminal", &[]),
 ];
 
 /// One thing taken on trust.
