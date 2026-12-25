@@ -23,9 +23,10 @@ jobs:
         with:
           # The trust report compares with the last milestone tag.
           fetch-depth: 0
-      # The same version as in pages.yml and README.md.
-      - name: Install mdBook
-        run: cargo install --locked mdbook@0.5.4
-      - run: cargo xtask check
-      - name: List what the checks take on trust
-        run: cargo xtask trust
+      - name: Only the tests, to find the one that fails
+        run: |
+          cargo test --no-fail-fast --workspace --exclude kernel --exclude ktest --exclude system-test > test.log 2>&1 && exit 0
+          grep -n "FAILED\|^failures:\|signal:\|^error" test.log | head -40
+          grep -n -A25 "^---- " test.log | head -200
+          tail -n 15 test.log
+          exit 1
