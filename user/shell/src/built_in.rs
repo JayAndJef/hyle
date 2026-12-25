@@ -169,7 +169,8 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         let Some((number, others)) = arguments.split_first() else {
             return After::Exit(self.last);
         };
-        let Ok(number) = number.parse::<i64>() else {
+        // Bash also takes spaces and Tabs around the number.
+        let Ok(number) = number.trim_matches([' ', '\t']).parse::<i64>() else {
             return self.wrong_arguments(stderr, "exit", "needs a number");
         };
         if !others.is_empty() {

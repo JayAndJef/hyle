@@ -371,7 +371,12 @@ fn built_in_commands() {
         assert_eq!(run(world, shell, "echo a").1, 1);
         shell.run_line("code 3");
         assert_eq!(shell.run_line("exit; echo no"), Some(3));
-        for (line, code) in [("exit 258", 2), ("exit -1", 255), ("exit +7 > new", 7)] {
+        for (line, code) in [
+            ("exit 258", 2),
+            ("exit -1", 255),
+            ("exit +7 > new", 7),
+            ("exit ' \t5 '", 5),
+        ] {
             assert_eq!(shell.run_line(line), Some(code), "{line}");
             world.check_nothing_is_left();
         }
@@ -644,6 +649,9 @@ fn built_in_commands_do_the_same_in_bash() {
         "exit; echo no",
         "exit 7; echo no",
         "exit -1",
+        "exit ' 5 '",
+        "exit '\t5'",
+        "exit ' '; echo no",
         "exit 256",
         "exit +3",
         "exit a; echo $?",
