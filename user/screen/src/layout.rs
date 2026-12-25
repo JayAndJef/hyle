@@ -11,8 +11,8 @@ use crate::font::FontSize;
 /// How many columns should fit, if a smaller font can do that.
 const ENOUGH_COLUMNS: u32 = 100;
 
-/// The most memory that a screen may have, 64 MiB.
-const MAX_MEMORY: u64 = 64 << 20;
+/// The most memory that a screen may have, 60 MiB.
+const MAX_MEMORY: u64 = 60 << 20;
 
 /// The places of the cells on a screen that the server can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub enum Unusable {
     Colours,
     /// A row has fewer bytes than its pixels need.
     RowSize,
-    /// It has more than 64 MiB of memory.
+    /// It has more than 60 MiB of memory.
     TooLarge,
     /// Not a single character fits.
     TooSmall,
@@ -48,7 +48,7 @@ impl fmt::Display for Unusable {
             Self::PixelSize => "its pixels do not have 16, 24 or 32 bits",
             Self::Colours => "its colours do not lie within the pixels",
             Self::RowSize => "its rows are shorter than their pixels",
-            Self::TooLarge => "it has more than 64 MiB of memory",
+            Self::TooLarge => "it has more than 60 MiB of memory",
             Self::TooSmall => "not a single character fits",
             Self::Address => "there can be no memory at its address",
         })
@@ -139,7 +139,7 @@ impl Layout {
     /// Returns where the first pixel of a row of pixels is, counted from the start of the
     /// range.
     pub(crate) fn row_start(&self, row: u64) -> u64 {
-        // At most 64 MiB, if the screen has this row.
+        // At most 60 MiB, if the screen has this row.
         (self.screen.address % PAGE_SIZE)
             .saturating_add(row.saturating_mul(u64::from(self.screen.row_size)))
     }

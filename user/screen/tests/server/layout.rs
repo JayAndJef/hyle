@@ -80,9 +80,9 @@ fn it_refuses_screens_that_it_cannot_use() {
         ..EXAMPLE
     };
     assert_eq!(refuse(screen_with(5_119, 800)), Unusable::RowSize);
-    // 64 MiB are 8,192 × 8,192 bytes.
-    assert!(Layout::new(screen_with(8_192, 8_192), None).is_ok());
-    assert_eq!(refuse(screen_with(8_192, 8_193)), Unusable::TooLarge);
+    // 60 MiB are 8,192 × 7,680 bytes.
+    assert!(Layout::new(screen_with(8_192, 7_680), None).is_ok());
+    assert_eq!(refuse(screen_with(8_192, 7_681)), Unusable::TooLarge);
     assert_eq!(refuse(screen_with(u32::MAX, u32::MAX)), Unusable::TooLarge);
     assert_eq!(refuse(screen(7, 800)), Unusable::TooSmall);
     assert_eq!(refuse(screen(1_280, 15)), Unusable::TooSmall);
