@@ -1113,6 +1113,12 @@ impl Os {
         self.kernel.waiting_at(object)
     }
 
+    /// Returns the callers of the live Endpoint at this address, the one that came
+    /// first first.
+    pub fn callers_of(&mut self, endpoint: u64) -> Vec<u64> {
+        self.kernel.callers_of(endpoint)
+    }
+
     /// Returns the bits that are set in the Notification at this address.
     pub fn bits(&self, notification: u64) -> u64 {
         self.kernel.bits(notification)

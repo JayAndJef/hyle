@@ -10,7 +10,7 @@ Only what the registers do not hold gets fields of its own.
 
 ## One waiting place per Thread
 
-A Thread waits for at most one thing. So its two queue links serve every queue: that of its priority, of an Endpoint, or of a Notification.
+A Thread waits for at most one thing. So its two queue links serve every queue: that of its priority, of an Endpoint, or of a Notification. While it waits for an answer, it is in no queue, and the same links serve the [list of callers](#the-callers-of-an-endpoint).
 
 | State | Number | 488: the object where it waits | 496: its Reply | 504: badge | 512 to 543: fault words | 544: its Notification |
 |---|---|---|---|---|---|---|
@@ -19,8 +19,8 @@ A Thread waits for at most one thing. So its two queue links serve every queue: 
 | Calling, in `call` | 4 | Endpoint | 0 | Set | 0 | 0 |
 | Faulting | 5 | Endpoint | 0 | Set | Set | 0 |
 | Receiving | 6 | Endpoint | Set, or 0 | 0 | 0 | Set, or 0 |
-| Awaiting the answer to a call | 7 | 0 | Set | 0 | 0 | 0 |
-| Awaiting the answer to a fault | 8 | 0 | Set | 0 | 0 | 0 |
+| Awaiting the answer to a call | 7 | Endpoint | Set | 0 | 0 | 0 |
+| Awaiting the answer to a fault | 8 | Endpoint | Set | 0 | 0 | 0 |
 | Awaiting a signal | 9 | Notification | 0 | 0 | 0 | 0 |
 
 Addresses are stored plus 1. Every other field in this table must be 0, and `check_all` tests that as a part of rule 17. The Thread's other bytes from 552 on stay zero.
@@ -31,13 +31,40 @@ Each has 64 bytes and starts as all zero, which means that nobody waits.
 
 | Object | Byte 48 | Byte 56 |
 |---|---|---|
-| Endpoint | Its first waiting Thread, plus 1 | 0 |
+| Endpoint | The first Thread in its queue, plus 1 | Its first caller, plus 1 |
 | Notification | Its first waiting Thread, or the one that uses it in `recv`, plus 1 | The bits |
 | Reply | Its Thread, plus 1 | 0 |
 
 **The queues are rings:** the last Thread's `next` is the first one, and the first one's `previous` is the last. A single Thread names itself in both. So one word is enough to find both ends. The queues of priorities stay as they are: with two ends, and links that are 0 there.
 
 Whether an Endpoint has senders or receivers is what the state of its first Thread says. It is not stored twice.
+
+## The callers of an Endpoint
+
+If an Endpoint dies, every Thread that waits for the answer to a message that came through it must wake. The Reply cannot tell the Endpoint about them, because the server chooses the Reply, and it can belong to somebody else. So the Endpoint has a second ring, its **list of callers**, and byte 56 names the first one.
+
+| Where | What it does |
+|---|---|
+| `pass` | A sender that now waits for an answer joins the list, as the last one. Byte 488 still names the Endpoint |
+| `leave_wait` | Takes it out again, as it does for a queue. An answer, the death of the Reply, `stop` and the death of the Thread all go through here |
+| `start_dying` | Puts the callers at the end of the queue and clears byte 56, because the header of a dying object needs that word |
+
+**Which word names the first Thread of a ring** is decided in one place, `ring_of`. For a Thread that waits for an answer at a live Endpoint, it is byte 56. In every other case it is byte 48. Byte 0 tells a live Endpoint from a dying one: it is 0 only in a live one.
+
+**Example:** Threads A and B have called, and the server has received both messages, with two Replies. C and D wait in `send`.
+
+```text
+                 byte 48        byte 56
+live             C, D           A, B
+dying            C, D, A, B     the link to the next dying object
+after one step   D, A, B
+```
+
+Joining two rings changes four links, however long they are. After that, the callers need no steps of a kind of their own: a step ends the wait of the first Thread, and its state decides what it gets. C and D get `Cancelled`, A and B get `NoReply`. Before its step comes, A can still get its answer, and then leaves the ring by itself.
+
+**What this costs:** at most four more words to write when a sender begins to wait for an answer, and at most five when that wait ends. No object grows.
+
+Only a live Endpoint gets new callers. The receiver has named it by a capability, or the sender has, and nothing dies between that check and `pass`.
 
 ## A Notification that a receiver uses
 
@@ -57,17 +84,17 @@ A Thread that waits in `recv` is in the ring of the Endpoint, so its queue links
 
 ## Dying with a queue
 
-Any number of Threads can wait at one Endpoint, so ending all waits takes any number of steps. The kernel already has a way to finish such work later: [dying containers](capabilities.md). An Endpoint or Notification that dies with Threads in its queue joins them.
+Any number of Threads can wait at one Endpoint, so ending all waits takes any number of steps. The kernel already has a way to finish such work later: [dying containers](capabilities.md). An Endpoint or Notification that dies with Threads in its queue joins them, and so does an Endpoint with callers.
 
 - `Container` gets the variants `Endpoint` and `Notification`, with a size of 64 bytes and no slots. `Cap::container()` returns `None` for the capabilities of these objects, so nothing looks for slots in them.
-- `delete` decides: if this was the last capability and byte 48 is not 0, the object starts dying. Otherwise it is finished at once.
+- `delete` decides: if this was the last capability and byte 48 is not 0, the object starts dying. For an Endpoint, byte 56 counts too. Otherwise it is finished at once.
 - The header takes the place of the last capability in the tree, as for a CapTable. Bytes 0 to 47 and 56 to 63 are written. **Byte 48 is left alone.** For these two kinds, `position` in `Cap::Dying` is that word: the first Thread, plus 1.
 - So a Thread that leaves the queue on its own changes the same word, whether the object is live or dying.
 - They join the list like CapTables and Threads. `sweep` does one step of the oldest object, which then becomes the newest. So everybody gets a turn: a large table does not hold up waiting Threads, and a program that lets many of its own objects die cannot keep those of others from being emptied.
 - **One step** ends the wait of the first Thread, if there is one. If the queue is empty after that, the same step finishes the object. If all Threads have left on their own, the next step only finishes it.
 - A woken Thread goes to the front of its queue. So Threads of one priority run in the reverse of the order in which they waited.
 
-A Notification with waiting Threads has no bits set, so byte 56 is free for the list.
+Byte 56 is free for the list: a Notification with waiting Threads has no bits set, and the callers of an Endpoint have moved to the queue.
 
 ## Passing a message
 
@@ -95,7 +122,7 @@ An answer goes the other way with the same `deliver`, and badge 0. For the answe
 
 One function, `end_wait(thread)`, takes a Thread out of whatever it waits for:
 
-1. It leaves the ring, if it is in one. If it has a Reply, that one forgets it. Its waiting fields become 0.
+1. It leaves the ring that it is in. If it has a Reply, that one forgets it. Its waiting fields become 0.
 2. By its old state: after a call, the result becomes `Cancelled`, or `NoReply` for state 7. After a fault, no register changes.
 
 What follows depends on who asks:

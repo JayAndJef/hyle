@@ -5,7 +5,8 @@
 //! calls by whichever Thread is current, there are combined steps: [`Run::meet`]
 //! chooses a client and a server, gives them what they need, and lets each make its
 //! call. [`Run::gather`] lets several Threads wait in one place, and
-//! [`Run::end_something`] takes away what somebody waits for.
+//! [`Run::end_something`] takes away what somebody waits for. In [`Run::serve_many`],
+//! several Threads wait for the answers of one server, and the Endpoint often dies.
 //!
 //! [`Run::replace_thread`] is for the vector registers. Chance alone almost never puts
 //! a new Thread where the last one that ran has died.
@@ -602,6 +603,64 @@ impl Run {
         }
     }
 
+    /// Two or three clients call a server at one Endpoint, or cause a fault. The server
+    /// receives each message with another Reply and answers none. Then it mostly waits at
+    /// the Endpoint itself, so that this has two callers and a queue, and mostly the
+    /// Endpoint dies.
+    pub(super) fn serve_many(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let count = 3 + usize::from(dice.roll(4) == 0);
+        let actors = self.actors(op, count);
+        let is_quiet = |run: &Self, cap: Capability| {
+            let has_all = cap.kind == Kind::Endpoint && cap.rights == Some(Rights::ALL);
+            has_all && run.os.model().waiting_at(cap.address).is_empty()
+        };
+        self.need(op, Kind::Endpoint, is_quiet);
+        let Some((&server, clients)) = actors.split_first() else {
+            return;
+        };
+        let Some(meeting) = self.name_of(server, dice, |cap| is_quiet(self, cap)) else {
+            return;
+        };
+        for client in clients {
+            let faults = dice.roll(3) == 0;
+            if faults {
+                self.attach_handler(*client, meeting);
+            }
+            if !self.let_run(*client) {
+                return;
+            }
+            if faults {
+                self.cause_fault(op);
+            } else {
+                let mut request = Self::request(CALL, dice);
+                request.first = meeting;
+                self.ask(&request, dice);
+            }
+            self.need(op, Kind::Reply, Self::is_free_reply);
+            let reply = self.name_of(server, dice, |cap| self.is_free_reply(cap));
+            let Some(reply) = reply.filter(|_| self.let_run(server)) else {
+                return;
+            };
+            let mut request = Self::request(RECV, dice);
+            (request.first, request.reply) = (meeting, reply);
+            self.ask(&request, dice);
+        }
+        let endpoint = self.os.model().named(server, meeting).ok();
+        let endpoint = endpoint.and_then(|slot| self.os.model().cap(slot));
+        if let Some(call) = dice.one_of(&[SEND, CALL, RECV, RECV, 0])
+            && call != 0
+            && self.let_run(server)
+        {
+            let mut request = Self::request(call, dice);
+            request.first = meeting;
+            self.ask(&request, dice);
+        }
+        if let Some(endpoint) = endpoint.filter(|_| dice.roll(4) > 0) {
+            self.take_away(endpoint.address, op);
+        }
+    }
+
     /// Empties an Untyped twice, and lets a Thread that starts at its first byte run
     /// after each time. The first one still owns the vector registers when it dies.
     pub(super) fn replace_thread(&mut self, op: &Op) {
@@ -673,8 +732,13 @@ impl Run {
             }
             1 => address,
             2 => state.reply().or(state.at()).unwrap(),
-            _ => state.at().or(state.reply()).unwrap(),
+            _ => state.at().or(state.via()).unwrap(),
         };
+        self.take_away(object, op);
+    }
+
+    /// Deletes all capabilities for an object, as far as a table holds the first one.
+    fn take_away(&mut self, object: u64, op: &Op) {
         if let Some(slot) = self.origin(object) {
             let _ = self.os.finish(&Call::Revoke { slot }, op.steps);
             let _ = self.os.delete(slot);

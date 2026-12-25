@@ -84,6 +84,8 @@ pub trait Kernel {
     /// Returns the Threads that wait at an Endpoint or Notification, in their
     /// order.
     fn waiting_at(&mut self, object: u64) -> Vec<u64>;
+    /// Returns the callers of a live Endpoint, in their order.
+    fn callers_of(&mut self, endpoint: u64) -> Vec<u64>;
     /// Returns the bits of a live Notification.
     fn bits(&self, notification: u64) -> u64;
     /// Returns the Thread that a live Reply names.
@@ -142,7 +144,7 @@ pub mod offset {
     pub const PREVIOUS: u64 = 280;
     pub const REGISTERS: u64 = 288;
     pub const TURN: u64 = 480;
-    /// The object where it waits, plus 1.
+    /// The object where it waits, or the Endpoint whose caller it is, plus 1.
     pub const AT: u64 = 488;
     /// Its Reply, plus 1.
     pub const REPLY: u64 = 496;
@@ -161,6 +163,8 @@ pub mod offset {
     pub const FIRST: u64 = 48;
     /// In a Notification: the bits.
     pub const BITS: u64 = 56;
+    /// In a live Endpoint: its first caller, plus 1.
+    pub const CALLERS: u64 = 56;
     /// Where the back link of an entry is, counted from the entry.
     pub const BACK_LINK: u64 = 4096;
 }
@@ -324,20 +328,21 @@ impl Real {
         (receives && names(first) == object + 1).then_some(first)
     }
 
-    /// Follows the ring of Threads that wait at an Endpoint or Notification. "The
-    /// last Thread's `next` is the first one, and the first one's `previous` is the
+    /// Follows the ring of Threads that starts at the word `start` of an Endpoint or
+    /// Notification: `FIRST` for the queue, and `CALLERS`. "The last Thread's `next` is the first one, and the first one's `previous` is the
     /// last."
     fn read_ring(
         &self,
         object: u64,
+        start: u64,
         threads: &BTreeSet<u64>,
         nonsense: &mut Vec<String>,
     ) -> Vec<u64> {
         let mut ring = Vec::new();
-        if self.receiver_of(object, threads).is_some() {
+        if start == offset::FIRST && self.receiver_of(object, threads).is_some() {
             return ring;
         }
-        let mut next = self.ram.read(object + offset::FIRST).checked_sub(1);
+        let mut next = self.ram.read(object + start).checked_sub(1);
         while let Some(thread) = next {
             if !threads.contains(&thread) || ring.contains(&thread) {
                 nonsense.push(format!("the ring of {object:#x} leads to {thread:#x}"));
@@ -380,11 +385,16 @@ impl Real {
                 }
                 // Rule 15.
                 let is_zero = |byte| self.ram.read(object + byte) == 0;
-                if !(0..offset::FIRST).step_by(8).all(is_zero)
-                    || (kind != Kind::Notification && bits != 0)
+                if !(0..offset::FIRST).step_by(8).all(is_zero) || (kind == Kind::Reply && bits != 0)
                 {
                     nonsense.push(format!("the {kind:?} {object:#x} is not zero"));
                 }
+            }
+        }
+        for object in Self::named(tree, Kind::Endpoint) {
+            let ring = self.read_ring(object, offset::CALLERS, &threads, &mut nonsense);
+            if !ring.is_empty() {
+                seen.callers.insert(object, ring);
             }
         }
         let live = [Kind::Endpoint, Kind::Notification].map(|kind| Self::named(tree, kind));
@@ -396,7 +406,7 @@ impl Real {
             _ => None,
         });
         for object in live.into_iter().flatten().chain(dying) {
-            let ring = self.read_ring(object, &threads, &mut nonsense);
+            let ring = self.read_ring(object, offset::FIRST, &threads, &mut nonsense);
             if !ring.is_empty() {
                 seen.waiting.insert(object, ring);
             }
@@ -425,7 +435,8 @@ impl Real {
         };
         let stored = |object: Option<u64>| object.map_or(0, |object| object + 1);
         let [one, two, three, four] = words;
-        let (at, reply) = (stored(state.at()), stored(state.reply()));
+        let at = stored(state.at().or(state.via()));
+        let reply = stored(state.reply());
         let expected = [at, reply, badge, one, two, three, four];
         let mut found = (offset::AT..offset::NOTIFICATION).step_by(8);
         let wrong = expected
@@ -963,9 +974,11 @@ impl Kernel for Real {
                 reply: word(offset::REPLY).checked_sub(1),
             },
             7 => State::AwaitingAnswer {
+                via: at,
                 reply: named(offset::REPLY),
             },
             8 => State::AwaitingFaultAnswer {
+                via: at,
                 reply: named(offset::REPLY),
             },
             9 => State::AwaitingSignal { at },
@@ -999,7 +1012,15 @@ impl Kernel for Real {
     fn waiting_at(&mut self, object: u64) -> Vec<u64> {
         let threads = Self::named(&self.walk(false), Kind::Thread);
         let mut nonsense = Vec::new();
-        let ring = self.read_ring(object, &threads, &mut nonsense);
+        let ring = self.read_ring(object, offset::FIRST, &threads, &mut nonsense);
+        assert_eq!(nonsense, [""; 0]);
+        ring
+    }
+
+    fn callers_of(&mut self, endpoint: u64) -> Vec<u64> {
+        let threads = Self::named(&self.walk(false), Kind::Thread);
+        let mut nonsense = Vec::new();
+        let ring = self.read_ring(endpoint, offset::CALLERS, &threads, &mut nonsense);
         assert_eq!(nonsense, [""; 0]);
         ring
     }
@@ -1132,6 +1153,10 @@ pub enum Bug {
     NotificationStaysUsed,
     /// A receiver whose Notification dies gets an error.
     LostNotificationEndsWait,
+    /// A caller goes on waiting for a Reply that lives on after the Endpoint.
+    CallersOutliveEndpoint,
+    /// A dying Endpoint wakes its callers before those in its queue.
+    CallersWakeFirst,
     /// A device Page is mapped like RAM, with caching.
     DevicePageIsCached,
     /// A narrowed range becomes a sibling of its source.
@@ -1168,7 +1193,7 @@ pub enum Bug {
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 58] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -1209,6 +1234,8 @@ impl Bug {
         Self::SignalLooksLikeMessage,
         Self::NotificationStaysUsed,
         Self::LostNotificationEndsWait,
+        Self::CallersOutliveEndpoint,
+        Self::CallersWakeFirst,
         Self::DevicePageIsCached,
         Self::NarrowIsSibling,
         Self::NarrowIgnoresSource,
@@ -1362,6 +1389,31 @@ impl Pretend {
         }
     }
 
+    /// Repeats the death of an Endpoint wrongly, if this stand-in has a bug there. The
+    /// model has done it right, and `before` is the state from before.
+    fn spoil_callers(&mut self, before: &Model) {
+        let after = self.model.clone();
+        for (address, now) in after.threads() {
+            let Some(then) = before.thread(address) else {
+                continue;
+            };
+            let Some((via, reply)) = then.state.via().zip(then.state.reply()) else {
+                continue;
+            };
+            if self.has(Bug::CallersOutliveEndpoint) {
+                let is_live = after
+                    .caps()
+                    .any(|(_, cap)| cap.kind == Kind::Reply && cap.address == reply);
+                if now.state != then.state && is_live {
+                    self.model.sabotage().restore_thread(address, before);
+                }
+            }
+            if self.has(Bug::CallersWakeFirst) && !before.callers_of(via).is_empty() {
+                self.model.sabotage().put_callers_first(via);
+            }
+        }
+    }
+
     /// Clears the bits that the current Thread would find in `recv` or `reply_recv`, if
     /// a message waits too. Returns the Notification and the bits.
     fn hide_signals(&mut self, registers: &[u64; REGISTERS]) -> Option<(u64, u64)> {
@@ -1478,7 +1530,8 @@ impl Pretend {
                 _ if *left == 0 => return Ok(Progress::Unfinished),
                 _ => *left -= 1,
             }
-            self.model = after;
+            let before = std::mem::replace(&mut self.model, after);
+            self.spoil_callers(&before);
             let table =
                 self.model.emptied().is_some() && matches!(step, Step::Emptied | Step::Finished);
             if table && !self.has(Bug::TablesCostNothing) {
@@ -1571,6 +1624,7 @@ impl Kernel for Pretend {
         let before = self.model.clone();
         self.model.delete(slot);
         self.spoil_messages(&before);
+        self.spoil_callers(&before);
         if self.has(Bug::EndpointsWaitBehindTables) {
             self.model.sabotage().move_endpoint_back();
         }
@@ -1847,6 +1901,10 @@ impl Kernel for Pretend {
 
     fn waiting_at(&mut self, object: u64) -> Vec<u64> {
         self.model.waiting_at(object).to_vec()
+    }
+
+    fn callers_of(&mut self, endpoint: u64) -> Vec<u64> {
+        self.model.callers_of(endpoint).to_vec()
     }
 
     fn bits(&self, notification: u64) -> u64 {

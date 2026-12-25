@@ -7,7 +7,7 @@
 //! | Bytes of a Thread | Hold |
 //! |---|---|
 //! | 272, 280 | The next and the previous Thread, also in the queues here |
-//! | 488 | The Endpoint or Notification where it waits |
+//! | 488 | The Endpoint or Notification where it waits, or the Endpoint through which the message came whose answer it awaits |
 //! | 496 | The Reply whose answer it awaits, or with which it waits to receive |
 //! | 504 | The badge of its message |
 //! | 512 to 543 | The four words of the message about its fault |
@@ -17,10 +17,15 @@
 //! |---|---|---|---|
 //! | 0 to 47 | Zero while it lives | Zero while it lives | Zero |
 //! | 48 | The first waiting Thread | The first waiting Thread, or its receiver | Its Thread |
-//! | 56 | Zero while it lives | The bits while it lives | Zero |
+//! | 56 | The first caller while it lives | The bits while it lives | Zero |
 //!
 //! Addresses are stored plus 1, and 0 means none. The rules 16 to 18 of the
 //! invariants say how all of this fits together.
+//!
+//! The **callers** of an Endpoint are the Threads that wait for the answer to a message
+//! that came through it, also about a fault. They are in a second ring, so that they
+//! can be woken when the Endpoint dies. When it starts to die, they move to the end of
+//! its queue, because the header of a dying object needs byte 56.
 //!
 //! The **receiver** of a Notification is a Thread that waits for a message and has
 //! named the Notification too, so that a signal also ends its wait. It is in the
@@ -40,7 +45,7 @@ use crate::thread::{
     store_register, store_state,
 };
 
-/// Where in a Thread the object is at which it waits.
+/// Where in a Thread the object is at which it waits, or whose caller it is.
 const PLACE: u64 = 488;
 /// Where its Reply is.
 const REPLY: u64 = 496;
@@ -58,13 +63,16 @@ const NOTIFICATION: u64 = 544;
 pub(crate) const WAITING: u64 = 48;
 /// Where a Notification has its bits.
 const BITS: u64 = 56;
+/// Where a live Endpoint remembers its first caller.
+const CALLERS: u64 = 56;
 
 /// What a Thread waits for, and what the kernel keeps for it until then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Wait {
     /// What the Thread does. [`State::Stopped`] if it does not wait.
     pub state: State,
-    /// The Endpoint or Notification in whose queue it is.
+    /// The Endpoint or Notification in whose queue it is, or the Endpoint whose caller
+    /// it is.
     pub place: Option<PhysAddr>,
     /// The Reply whose answer it awaits, or with which it waits to receive.
     pub reply: Option<PhysAddr>,
@@ -189,16 +197,45 @@ pub(crate) fn store_bits(mem: &mut Window, notification: PhysAddr, bits: u64) {
     mem.write_word(notification.plus(BITS), bits);
 }
 
-/// Adds a Thread at the end of the queue of an Endpoint or Notification. It must
-/// not be in any queue.
+/// Returns the first caller of a live Endpoint. The others are in the same ring.
+pub(crate) fn load_callers(mem: &Window, endpoint: PhysAddr) -> Option<PhysAddr> {
+    load_first(mem, endpoint.plus(CALLERS))
+}
+
+/// Returns the word that names the first Thread of the ring where a Thread in this
+/// state is, at this Endpoint or Notification. Only the callers of a live Endpoint
+/// have a ring of their own.
+fn ring_of(mem: &Window, object: PhysAddr, state: State) -> PhysAddr {
+    let is_caller = matches!(state, State::AwaitingAnswer | State::AwaitingFaultAnswer);
+    // The first byte is the kind of capability in a slot. The header of a dying object
+    // is not empty.
+    let is_live = mem.read_byte(object) == 0;
+    if is_caller && is_live {
+        object.plus(CALLERS)
+    } else {
+        object.plus(WAITING)
+    }
+}
+
+/// Returns the first Thread of a ring. `ring` is the word that names it.
+fn load_first(mem: &Window, ring: PhysAddr) -> Option<PhysAddr> {
+    decode_address(mem.read_word(ring), SizeBits::THREAD)
+}
+
+/// Changes what [`load_first`] returns, and nothing else.
+fn store_first(mem: &mut Window, ring: PhysAddr, thread: Option<PhysAddr>) {
+    mem.write_word(ring, encode_address(thread));
+}
+
+/// Adds a Thread at the end of a queue or list of callers. It must not be in any.
 ///
-/// The queue is a ring: the last Thread's `next` is the first one, and the first
+/// Each is a ring: the last Thread's `next` is the first one, and the first
 /// one's `previous` is the last. So the object needs only one word for both ends.
-fn join_ring(mem: &mut Window, object: PhysAddr, thread: PhysAddr) {
-    let Some(first) = load_waiting(mem, object) else {
+fn join_ring(mem: &mut Window, ring: PhysAddr, thread: PhysAddr) {
+    let Some(first) = load_first(mem, ring) else {
         store_link(mem, thread, NEXT, Some(thread));
         store_link(mem, thread, PREVIOUS, Some(thread));
-        store_waiting(mem, object, Some(thread));
+        store_first(mem, ring, Some(thread));
         return;
     };
     let last = ring_link(mem, first, PREVIOUS);
@@ -208,25 +245,44 @@ fn join_ring(mem: &mut Window, object: PhysAddr, thread: PhysAddr) {
     store_link(mem, first, PREVIOUS, Some(thread));
 }
 
-/// Takes a Thread out of the queue of the Endpoint or Notification where it is, and
-/// clears its links. The others keep their order.
-fn leave_ring(mem: &mut Window, object: PhysAddr, thread: PhysAddr) {
+/// Puts the callers of an Endpoint, which is about to die, at the end of its queue.
+/// Its last word is free then. This takes the same time for any number of Threads.
+pub(crate) fn move_callers(mem: &mut Window, endpoint: PhysAddr) {
+    let Some(caller) = load_callers(mem, endpoint) else {
+        return;
+    };
+    if let Some(first) = load_waiting(mem, endpoint) {
+        let last = ring_link(mem, first, PREVIOUS);
+        let last_caller = ring_link(mem, caller, PREVIOUS);
+        store_link(mem, last, NEXT, Some(caller));
+        store_link(mem, caller, PREVIOUS, Some(last));
+        store_link(mem, last_caller, NEXT, Some(first));
+        store_link(mem, first, PREVIOUS, Some(last_caller));
+    } else {
+        store_waiting(mem, endpoint, Some(caller));
+    }
+    store_first(mem, endpoint.plus(CALLERS), None);
+}
+
+/// Takes a Thread out of the queue or list of callers where it is, and clears its
+/// links. The others keep their order.
+fn leave_ring(mem: &mut Window, ring: PhysAddr, thread: PhysAddr) {
     let next = ring_link(mem, thread, NEXT);
     let previous = ring_link(mem, thread, PREVIOUS);
     if next == thread {
-        store_waiting(mem, object, None);
+        store_first(mem, ring, None);
     } else {
         store_link(mem, previous, NEXT, Some(next));
         store_link(mem, next, PREVIOUS, Some(previous));
-        if load_waiting(mem, object) == Some(thread) {
-            store_waiting(mem, object, Some(next));
+        if load_first(mem, ring) == Some(thread) {
+            store_first(mem, ring, Some(next));
         }
     }
     store_link(mem, thread, NEXT, None);
     store_link(mem, thread, PREVIOUS, None);
 }
 
-/// Reads one link of a Thread that is in the queue of an Endpoint or Notification.
+/// Reads one link of a Thread that is in a queue of this kind or a list of callers.
 /// Stops the kernel if there is none, because a ring has no end.
 fn ring_link(mem: &Window, thread: PhysAddr, link: u64) -> PhysAddr {
     let to = load_link(mem, thread, link);
@@ -252,7 +308,8 @@ pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: Phys
         store_waiting(mem, notification, Some(thread));
     }
     if let Some(place) = wait.place {
-        join_ring(mem, place, thread);
+        let ring = ring_of(mem, place, wait.state);
+        join_ring(mem, ring, thread);
     }
 }
 
@@ -262,7 +319,8 @@ pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: Phys
 pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
     let wait = load_wait(mem, thread);
     if let Some(place) = wait.place {
-        leave_ring(mem, place, thread);
+        let ring = ring_of(mem, place, wait.state);
+        leave_ring(mem, ring, thread);
     }
     if let Some(reply) = wait.reply {
         store_waiting(mem, reply, None);
@@ -669,6 +727,9 @@ impl Core {
     /// # Errors
     /// `NoReply` if the sender made a `call` and there is no Reply. That is the
     /// result of its call. It does not wait any more.
+    ///
+    /// The Endpoint, which `wait` names, is live. So a sender that waits for the answer
+    /// becomes one of its callers.
     fn pass(
         &mut self,
         sender: PhysAddr,
@@ -694,6 +755,7 @@ impl Core {
             };
             let wait = Wait {
                 state,
+                place: wait.place,
                 reply,
                 ..Wait::NONE
             };
@@ -2462,7 +2524,12 @@ mod tests {
     /// Checks that the queue of [`OBJECT`] holds exactly `expected`, in this order and
     /// as a ring.
     fn check_ring(mem: &Window, expected: &[PhysAddr]) {
-        assert_eq!(load_waiting(mem, OBJECT), expected.first().copied());
+        check_ring_at(mem, OBJECT.plus(WAITING), expected);
+    }
+
+    /// The same for the ring whose first Thread this word names.
+    fn check_ring_at(mem: &Window, ring: PhysAddr, expected: &[PhysAddr]) {
+        assert_eq!(load_first(mem, ring), expected.first().copied());
         let mut previous = expected.last().copied();
         for (position, thread) in expected.iter().enumerate() {
             let next = expected.get(position + 1).or(expected.first()).copied();
@@ -2479,18 +2546,46 @@ mod tests {
         for (first, second) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)] {
             with_clear_ram(|mut mem| {
                 for (number, thread) in THREE.into_iter().enumerate() {
-                    join_ring(&mut mem, OBJECT, thread);
+                    join_ring(&mut mem, OBJECT.plus(WAITING), thread);
                     check_ring(&mem, &THREE[..=number]);
                 }
                 let mut left = THREE.to_vec();
                 for position in [first, second, 0] {
                     let gone = left.remove(position);
-                    leave_ring(&mut mem, OBJECT, gone);
+                    leave_ring(&mut mem, OBJECT.plus(WAITING), gone);
                     check_ring(&mem, &left);
                     assert_eq!(load_link(&mem, gone, NEXT), None);
                     assert_eq!(load_link(&mem, gone, PREVIOUS), None);
                 }
             });
+        }
+    }
+
+    /// Callers move to the end of a queue, for every way to divide three Threads. Then
+    /// each of them can leave the one ring.
+    #[test]
+    fn callers_move_to_the_end_of_the_queue() {
+        for in_queue in 0..=THREE.len() {
+            for leaves in 0..THREE.len() {
+                with_clear_ram(|mut mem| {
+                    let (queue, callers) = THREE.split_at(in_queue);
+                    for thread in callers {
+                        join_ring(&mut mem, OBJECT.plus(CALLERS), *thread);
+                    }
+                    for thread in queue {
+                        join_ring(&mut mem, OBJECT.plus(WAITING), *thread);
+                    }
+                    check_ring(&mem, queue);
+                    check_ring_at(&mem, OBJECT.plus(CALLERS), callers);
+                    move_callers(&mut mem, OBJECT);
+                    assert_eq!(load_callers(&mem, OBJECT), None);
+                    check_ring(&mem, &THREE);
+                    let mut left = THREE.to_vec();
+                    let gone = left.remove(leaves);
+                    leave_ring(&mut mem, OBJECT.plus(WAITING), gone);
+                    check_ring(&mem, &left);
+                });
+            }
         }
     }
 
@@ -2505,8 +2600,8 @@ mod tests {
             (State::Faulting, place, None, 43, [14, 0, u64::MAX, 15]),
             (State::Receiving, place, None, 0, [0; 4]),
             (State::Receiving, place, reply, 0, [0; 4]),
-            (State::AwaitingAnswer, None, reply, 0, [0; 4]),
-            (State::AwaitingFaultAnswer, None, reply, 0, [0; 4]),
+            (State::AwaitingAnswer, place, reply, 0, [0; 4]),
+            (State::AwaitingFaultAnswer, place, reply, 0, [0; 4]),
             (State::AwaitingSignal, place, None, 0, [0; 4]),
         ]
         .map(|(state, place, reply, badge, words)| Wait {
@@ -2537,6 +2632,7 @@ mod tests {
         for object in [OBJECT, ITS_REPLY, ITS_NOTIFICATION] {
             assert_eq!(load_waiting(mem, object), None);
         }
+        assert_eq!(load_callers(mem, OBJECT), None);
     }
 
     /// Ending any wait leaves no link in either direction, and the Thread Stopped.
@@ -2557,7 +2653,16 @@ mod tests {
                     start_wait(&mut mem, &mut threads, thread, wait);
                     assert_eq!(load_wait(&mem, thread), wait);
                     let named = |by: Option<PhysAddr>| by.and(Some(thread));
-                    assert_eq!(load_waiting(&mem, OBJECT), named(wait.place));
+                    // The callers of a live Endpoint have a ring of their own.
+                    let awaits = [State::AwaitingAnswer, State::AwaitingFaultAnswer];
+                    let is_caller = awaits.contains(&wait.state);
+                    let (caller, waiting) = if is_caller {
+                        (wait.place, None)
+                    } else {
+                        (None, wait.place)
+                    };
+                    assert_eq!(load_waiting(&mem, OBJECT), named(waiting));
+                    assert_eq!(load_callers(&mem, OBJECT), named(caller));
                     assert_eq!(load_waiting(&mem, ITS_REPLY), named(wait.reply));
                     let receiver = load_waiting(&mem, ITS_NOTIFICATION);
                     assert_eq!(receiver, named(wait.notification));
@@ -2640,9 +2745,8 @@ mod tests {
                     ..wait
                 };
                 assert_eq!(load_wait(&mem, thread), expected);
-                if wait.place.is_some() {
-                    check_ring(&mem, &[thread]);
-                }
+                let ring = ring_of(&mem, OBJECT, wait.state);
+                check_ring_at(&mem, ring, &[thread]);
                 if wait.reply.is_some() {
                     assert_eq!(load_waiting(&mem, ITS_REPLY), Some(thread));
                 }

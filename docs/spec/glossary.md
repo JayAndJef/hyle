@@ -30,7 +30,7 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Live object** | An object that at least one capability names | |
 | **Container** | An object with slots inside: a CapTable or a Thread | |
 | **Dying container** | A container that no capability names, whose slots the kernel is still emptying. Its RAM is not free yet | Zombie |
-| **Dying object** | A dying container, or an Endpoint or Notification that no capability names and that still has Threads in its queue | |
+| **Dying object** | A dying container, or an Endpoint or Notification that no capability names and where Threads still wait, also for the answer to a message that came through the Endpoint | |
 | **Message, label, word** | A label and four words are the numbers that one Thread passes to another | |
 | **Signal** | A bit that is set in a Notification | |
 | **Program** | One AddressSpace with its Thread, started by the root program | Process, in other systems |

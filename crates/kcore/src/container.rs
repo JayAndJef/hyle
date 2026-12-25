@@ -6,7 +6,9 @@
 //! container that dies on the way gets its own place, so there is no recursion.
 //!
 //! An Endpoint or Notification with Threads in its queue dies in the same way, and
-//! each step ends the wait of one Thread. All other objects are finished at once.
+//! each step ends the wait of one Thread. The same goes for an Endpoint if a Thread
+//! waits for the answer to a message that came through it. All other objects are
+//! finished at once.
 //!
 //! A PageTable or AddressSpace is finished at once. That unmaps what is mapped
 //! directly in it, at most 512 short steps. The functions here report it, so that
@@ -154,8 +156,9 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) ->
 }
 
 /// Returns the object that `cap` names and its kind, if emptying it can take many
-/// steps: a container, or an Endpoint or Notification with a Thread in its queue.
-/// The receiver of a Notification is not in its queue.
+/// steps: a container, or an Endpoint or Notification where a Thread waits. The callers
+/// of an Endpoint count, but not the receiver of a Notification, which is in no queue
+/// there.
 fn dies_slowly(mem: &Window, cap: Cap) -> Option<(PhysAddr, Container)> {
     let (object, container) = match cap {
         Cap::Endpoint { object, .. } => (object, Container::Endpoint),
@@ -163,8 +166,10 @@ fn dies_slowly(mem: &Window, cap: Cap) -> Option<(PhysAddr, Container)> {
         Cap::Notification { object, .. } => (object, Container::Notification),
         _ => return cap.container(),
     };
-    message::load_waiting(mem, object)?;
-    Some((object, container))
+    let has_callers =
+        container == Container::Endpoint && message::load_callers(mem, object).is_some();
+    let is_waited_for = has_callers || message::load_waiting(mem, object).is_some();
+    is_waited_for.then_some((object, container))
 }
 
 /// Removes the mapping of `cap`, which is in `slot`, if it has one.
@@ -267,6 +272,9 @@ fn start_dying(
     container: Container,
 ) {
     let header = SlotAddr::in_container(object, 0);
+    if container == Container::Endpoint {
+        message::move_callers(mem, object);
+    }
     let position = match container {
         Container::CapTable(_) | Container::Thread(_) => 1,
         // The first waiting Thread stays where it is, because this is the word that
@@ -277,7 +285,8 @@ fn start_dying(
     };
     let header_was_zero = match container {
         Container::CapTable(_) | Container::Thread(_) => mem.is_zero(object, SlotAddr::SIZE),
-        // A Notification where a Thread waits has no bits set.
+        // A Notification where a Thread waits has no bits set, and the callers of the
+        // Endpoint have left the same word.
         Container::Endpoint | Container::Notification => {
             mem.is_zero(object, message::WAITING) && message::load_bits(mem, object) == 0
         }

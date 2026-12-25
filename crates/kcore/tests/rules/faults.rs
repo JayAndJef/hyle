@@ -52,7 +52,10 @@ fn a_fault_arrives_as_a_message() {
                 succeeds(os, server, recv(ENDPOINT, REPLIES[0]));
             }
             assert_eq!(message(os, server), about(42, PAGE_FAULT));
-            let awaiting = State::AwaitingFaultAnswer { reply: object };
+            let awaiting = State::AwaitingFaultAnswer {
+                via: endpoint,
+                reply: object,
+            };
             assert_eq!(state(os, client), awaiting);
             assert_eq!(os.user_of(object), Some(client));
             succeeds(os, server, reply(REPLIES[0], 0));
@@ -165,7 +168,7 @@ fn a_handler_needs_only_the_write_right() {
     });
 }
 
-/// "The same happens […] if the handler receives without a Reply." The handler has the
+/// "It is also Stopped […] if the handler receives without a Reply." The handler has the
 /// message, so somebody was told.
 #[test]
 fn a_handler_without_a_reply_stops_the_thread() {
@@ -187,7 +190,8 @@ fn a_handler_without_a_reply_stops_the_thread() {
     });
 }
 
-/// "The same happens if the Endpoint or the Reply dies". No register changes.
+/// "It is also Stopped if the Endpoint or the Reply dies before the answer". No register
+/// changes.
 #[test]
 fn a_fault_nobody_can_answer_stops_the_thread() {
     check_messages(|os| {

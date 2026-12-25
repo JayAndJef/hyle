@@ -665,7 +665,8 @@ fn check_dying_list(core: &Core, expected: u64) -> Result<(), Violation> {
 struct Threads {
     /// Those that are Ready.
     ready: u64,
-    /// Those that wait at an Endpoint or Notification.
+    /// Those that wait at an Endpoint or Notification, or for the answer to a message
+    /// that came through an Endpoint.
     waiting: u64,
     /// Those that name a Reply.
     connected: u64,
@@ -793,10 +794,17 @@ const fn is_sender(state: State) -> bool {
     matches!(state, State::Sending | State::Calling | State::Faulting)
 }
 
+/// Reports whether a Thread in this state waits for an answer.
+const fn is_caller(state: State) -> bool {
+    matches!(state, State::AwaitingAnswer | State::AwaitingFaultAnswer)
+}
+
 /// Reports whether a Thread in this state is in the queue of an Endpoint or
-/// Notification.
+/// Notification, or in the list of callers of an Endpoint.
 const fn is_at_object(state: State) -> bool {
-    is_sender(state) || matches!(state, State::Receiving | State::AwaitingSignal)
+    is_sender(state)
+        || is_caller(state)
+        || matches!(state, State::Receiving | State::AwaitingSignal)
 }
 
 /// Checks that the queues hold the `expected` Ready Threads, each once and in the
@@ -855,8 +863,10 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
         let cap = core.cap(at.slot);
         match cap {
             Cap::Endpoint { object, .. } if is_first_for_object(core, at, cap) => {
-                ensure_unused(core, object, true)?;
-                waiting = check_ring(core, object, false, waiting, expected.waiting)?;
+                ensure_unused(core, object, false)?;
+                for ring in [Ring::Endpoint, Ring::Callers] {
+                    waiting = check_ring(core, object, ring, waiting, expected.waiting)?;
+                }
             }
             Cap::Notification { object, .. } if is_first_for_object(core, at, cap) => {
                 ensure_unused(core, object, false)?;
@@ -868,7 +878,8 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
                     ensure(names == encode_address(Some(object)), 18, place)?;
                     receivers = receivers.saturating_add(1);
                 } else {
-                    waiting = check_ring(core, object, true, waiting, expected.waiting)?;
+                    let ring = Ring::Notification;
+                    waiting = check_ring(core, object, ring, waiting, expected.waiting)?;
                 }
             }
             Cap::Dying { container, .. }
@@ -879,7 +890,12 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
                 // A Notification with a receiver is finished at once.
                 let has_receiver = is_notification && receiver_names(core, object).is_some();
                 ensure(!has_receiver, 18, at.slot)?;
-                waiting = check_ring(core, object, is_notification, waiting, expected.waiting)?;
+                let ring = if is_notification {
+                    Ring::Notification
+                } else {
+                    Ring::DyingEndpoint
+                };
+                waiting = check_ring(core, object, ring, waiting, expected.waiting)?;
             }
             Cap::Reply { object } if is_first_for_object(core, at, cap) => {
                 ensure_unused(core, object, true)?;
@@ -912,26 +928,51 @@ fn receiver_names(core: &Core, notification: PhysAddr) -> Option<u64> {
 }
 
 /// Checks that the bytes that a live Endpoint, Notification or Reply does not use
-/// are zero (rule 15). Only a Notification uses the last word, for its bits.
+/// are zero (rule 15). Only a Reply does not use the last word: a Notification has its
+/// bits there, and an Endpoint its list of callers.
 fn ensure_unused(core: &Core, object: PhysAddr, also_last_word: bool) -> Result<(), Violation> {
     let place = SlotAddr::new(object);
     ensure(core.mem().is_zero(object, 48), 15, place)?;
-    let is_last_zero = message::load_bits(core.mem(), object) == 0;
+    let is_last_zero = last_word(core, object) == 0;
     ensure(is_last_zero || !also_last_word, 15, place)
 }
 
-/// Checks the queue of an Endpoint or Notification, live or dying (rule 17).
-/// `found` Threads were in such queues before, and the result includes those of
+/// Reads the last word of an Endpoint, Notification or Reply, as it is stored.
+fn last_word(core: &Core, object: PhysAddr) -> u64 {
+    message::load_bits(core.mem(), object)
+}
+
+/// The rings of Threads that rule 17 is about. They differ in who can be there.
+#[derive(Clone, Copy)]
+enum Ring {
+    /// The queue of a live Endpoint: only senders or only receivers.
+    Endpoint,
+    /// The list of callers of a live Endpoint: Threads that wait for an answer.
+    Callers,
+    /// The queue of a dying Endpoint: as [`Ring::Endpoint`], and then the callers.
+    DyingEndpoint,
+    /// The queue of a Notification, live or dying.
+    Notification,
+}
+
+/// Checks a queue or list of callers of an Endpoint or Notification (rule 17).
+/// `found` Threads were in such rings before, and the result includes those of
 /// this one. No more than `expected` can be.
 fn check_ring(
     core: &Core,
     object: PhysAddr,
-    is_notification: bool,
+    ring: Ring,
     mut found: u64,
     expected: u64,
 ) -> Result<u64, Violation> {
     let place = SlotAddr::new(object);
-    let Some(first) = linked(message::load_raw_waiting(core.mem(), object)) else {
+    let start = match ring {
+        Ring::Callers => last_word(core, object),
+        Ring::Endpoint | Ring::DyingEndpoint | Ring::Notification => {
+            message::load_raw_waiting(core.mem(), object)
+        }
+    };
+    let Some(first) = linked(start) else {
         return Ok(found);
     };
     let mut previous: Option<PhysAddr> = None;
@@ -946,11 +987,8 @@ fn check_ring(
         let header = SlotAddr::in_container(thread, 0);
         let names = message::load_raw_wait(core.mem(), thread).place;
         ensure(names == encode_address(Some(object)), 17, header)?;
-        ensure(
-            fits_in_ring(core, is_notification, first, thread),
-            17,
-            header,
-        )?;
+        let fits = fits_in_ring(core, ring, first, previous, thread);
+        ensure(fits, 17, header)?;
         let links = thread::load_raw_place(core.mem(), thread);
         if previous.is_some() {
             ensure(links.previous == encode_address(previous), 17, header)?;
@@ -968,16 +1006,31 @@ fn check_ring(
     Ok(found)
 }
 
-/// Reports whether a Thread waits for what the object is there for: a signal at a
-/// Notification, and at an Endpoint the same as the first Thread there, either to
-/// send or to receive.
-fn fits_in_ring(core: &Core, is_notification: bool, first: PhysAddr, thread: PhysAddr) -> bool {
+/// Reports whether a Thread waits for what the ring is there for: a signal at a
+/// Notification, an answer in a list of callers, and in the queue of an Endpoint the
+/// same as the `first` Thread there, either to send or to receive. `previous` is the
+/// Thread before it, unless it is the first one.
+fn fits_in_ring(
+    core: &Core,
+    ring: Ring,
+    first: PhysAddr,
+    previous: Option<PhysAddr>,
+    thread: PhysAddr,
+) -> bool {
     let state = thread::load_state(core.mem(), thread);
-    if is_notification {
-        return state == State::AwaitingSignal;
-    }
     let first = thread::load_state(core.mem(), first);
-    state != State::AwaitingSignal && is_sender(state) == is_sender(first)
+    let is_like_first = state != State::AwaitingSignal && is_sender(state) == is_sender(first);
+    let is_behind_caller = match previous {
+        Some(previous) => is_caller(thread::load_state(core.mem(), previous)),
+        None => false,
+    };
+    match ring {
+        Ring::Notification => state == State::AwaitingSignal,
+        Ring::Callers => is_caller(state),
+        Ring::Endpoint => !is_caller(state) && is_like_first,
+        // Behind the first caller, there are only callers.
+        Ring::DyingEndpoint => is_caller(state) || (!is_behind_caller && is_like_first),
+    }
 }
 
 /// Checks that the Thread that a Reply names, if any, is live and names it back
@@ -2132,10 +2185,11 @@ mod tests {
     const BADGE: u64 = 504;
     const WORDS: u64 = 512;
     const RECEIVES_FROM: u64 = 544;
-    /// Where an Endpoint, Notification or Reply names a Thread, and where a
-    /// Notification has its bits.
+    /// Where an Endpoint, Notification or Reply names a Thread, where a Notification
+    /// has its bits, and where an Endpoint names its first caller.
     const WAITING: u64 = 48;
     const BITS: u64 = 56;
+    const CALLERS: u64 = 56;
 
     /// A program with these Threads and objects. The first program's Thread is
     /// current, and two other Threads are Ready.
@@ -2144,7 +2198,7 @@ mod tests {
     /// |---|---|
     /// | 10, 11 | Threads that wait in `send` at the Endpoint in slot 20 |
     /// | 12 | One that waits to receive at the Endpoint in slot 21, with the Reply in slot 24 |
-    /// | 13 | One that waits for the answer of the Reply in slot 25 |
+    /// | 13 | One that waits for the answer of the Reply in slot 25, and has called through the Endpoint in slot 20 |
     /// | 14 | One that waits for a signal of the Notification in slot 22 |
     /// | 15 | One that caused a fault, at the Endpoint in slot 20 |
     /// | 23, 26 | A Notification and a Reply that nobody uses |
@@ -2230,6 +2284,38 @@ mod tests {
         });
     }
 
+    /// The same as [`with_waiting`], and these besides:
+    ///
+    /// | Slot | Holds |
+    /// |---|---|
+    /// | 16 | A Thread that waits for the answer of the Reply in slot 27 |
+    /// | 17 | One that waits for the answer to its fault, of the Reply in slot 28 |
+    ///
+    /// So the Endpoint in slot 20 has three callers, in the slots 13, 16 and 17.
+    fn with_callers(test: impl FnOnce(Program)) {
+        with_waiting(|mut program| {
+            program.retype(ObjectType::Reply, 2, 27);
+            for (index, state) in [
+                (16, State::AwaitingAnswer),
+                (17, State::AwaitingFaultAnswer),
+            ] {
+                let caller = program.make_thread(index, 50);
+                run(&mut program, index);
+                let wait = Wait {
+                    state,
+                    place: Some(program.object(20)),
+                    reply: Some(program.object(index + 11)),
+                    ..Wait::NONE
+                };
+                let (mem, watched) = program.core.parts();
+                start_wait(mem, &mut watched.threads, caller, wait);
+                assert_eq!(program.core.schedule(), Some(program.object(2)));
+            }
+            assert_eq!(program.broken_rule(), None);
+            test(program);
+        });
+    }
+
     fn link(to: PhysAddr) -> u64 {
         encode_address(Some(to))
     }
@@ -2244,8 +2330,8 @@ mod tests {
                     breaks(&mut program, object.plus(offset), 1, 15);
                 }
             }
-            // Only a Notification uses the last word.
-            for index in [20, 21, 24, 26] {
+            // Only a Reply does not use the last word.
+            for index in [24, 25, 26] {
                 let last = program.object(index).plus(BITS);
                 breaks(&mut program, last, 1, 15);
             }
@@ -2263,7 +2349,7 @@ mod tests {
             let endpoint = link(program.object(20));
             for (thread, field, value) in [
                 (sender, PLACE, 0),
-                (caller, PLACE, endpoint),
+                (caller, PLACE, 0),
                 (runs, PLACE, endpoint),
                 (receiver, BADGE, 1),
                 (caller, BADGE, 1),
@@ -2328,6 +2414,83 @@ mod tests {
             }
             // Which Thread is the first one says only who is next.
             changes_nothing(&mut program, senders.plus(WAITING), link(second));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_17_a_caller_is_not_where_it_says() {
+        with_callers(|mut program| {
+            let [sender, receiver, waiter, runs] =
+                [10, 12, 14, 2].map(|index| program.object(index));
+            let [first, second, last] = [13, 16, 17].map(|index| program.object(index));
+            let [called, other, signals, reply] =
+                [20, 21, 22, 25].map(|index| program.object(index));
+            let (next, previous) = (272, 280);
+            for (at, value) in [
+                // Callers that name another object.
+                (first.plus(PLACE), link(other)),
+                (second.plus(PLACE), link(signals)),
+                (last.plus(PLACE), link(reply)),
+                (last.plus(PLACE), 0),
+                // Endpoints whose list starts nowhere, or at the wrong Thread.
+                (called.plus(CALLERS), 0),
+                (called.plus(CALLERS), link(sender)),
+                (called.plus(CALLERS), link(receiver)),
+                (called.plus(CALLERS), link(waiter)),
+                (called.plus(CALLERS), link(runs)),
+                (called.plus(CALLERS), link(first.plus(64))),
+                (called.plus(CALLERS), 1),
+                (called.plus(CALLERS), u64::MAX),
+                (other.plus(CALLERS), link(first)),
+                (other.plus(CALLERS), link(receiver)),
+                // Callers in the queue of a live Endpoint.
+                (called.plus(WAITING), link(first)),
+                (other.plus(WAITING), link(first)),
+                // Lists that are open, too short, or run in a smaller circle.
+                (first.plus(next), 0),
+                (first.plus(next), link(first)),
+                (first.plus(next), link(last)),
+                (last.plus(next), link(second)),
+                (last.plus(next), link(sender)),
+                (first.plus(previous), 0),
+                (first.plus(previous), link(second)),
+                (second.plus(previous), 0),
+                (second.plus(previous), link(last)),
+            ] {
+                breaks(&mut program, at, value, 17);
+            }
+            // Which one is the first says only who is woken next.
+            changes_nothing(&mut program, called.plus(CALLERS), link(second));
+        });
+    }
+
+    /// "In a dying Endpoint, the callers are at the end of the queue instead, behind all
+    /// others."
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_17_callers_are_the_last_ones_at_a_dying_endpoint() {
+        with_callers(|mut program| {
+            let [sender, first, second, last] = [11, 13, 16, 17].map(|index| program.object(index));
+            let endpoint = program.object(20);
+            let faulting = program.core.thread_slot(program.slot(15), 3).unwrap();
+            program.core.delete(faulting);
+            program.core.delete(program.slot(20));
+            assert_eq!(program.core.oldest_dying(), Some(SlotAddr::new(endpoint)));
+            assert_eq!(program.broken_rule(), None);
+            // Then a sender is behind a caller.
+            for start in [sender, first, second, last] {
+                breaks(&mut program, endpoint.plus(WAITING), link(start), 17);
+            }
+            breaks(&mut program, endpoint.plus(WAITING), 0, 17);
+            breaks(&mut program, second.plus(PLACE), 0, 17);
+            breaks(&mut program, second.plus(272), link(first), 17);
+            // Once all others are gone, any caller can be the first one.
+            for _ in 0..3 {
+                assert_eq!(program.core.sweep(&mut steps(1)), Progress::Unfinished);
+                assert_eq!(program.broken_rule(), None);
+            }
+            changes_nothing(&mut program, endpoint.plus(WAITING), link(second));
         });
     }
 

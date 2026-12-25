@@ -42,15 +42,6 @@ impl Waits {
         matches!(self, Self::ToReportAFault | Self::ForTheAnswerToAFault)
     }
 
-    /// Returns the slot of the Endpoint or Notification where the Thread waits.
-    fn object(self) -> Option<u64> {
-        match self {
-            Self::ForASignal => Some(BELL),
-            Self::ForAnAnswer | Self::ForTheAnswerToAFault => None,
-            _ => Some(ENDPOINT),
-        }
-    }
-
     /// Returns the result of the call if the wait ends early.
     fn error(self) -> Error {
         match self {
@@ -120,31 +111,33 @@ fn only_the_result_changed(
     assert_eq!(os.thread(thread).registers, expected);
 }
 
-/// Row 1: "The Endpoint or Notification dies". A call returns `Cancelled`, and after a
-/// fault the Thread is Stopped. A Thread that waits for an answer does not notice.
+/// Row 1: "The Endpoint or Notification dies while the Thread is in its queue". A call
+/// returns `Cancelled`, and after a fault the Thread is Stopped. Row 2: "The Thread waits
+/// for an answer, and the Reply dies, or the Endpoint through which the message came".
+/// Then a call returns `NoReply`. All Replies live on here, and are free.
 #[test]
 fn the_endpoint_or_notification_dies() {
     check_messages(|os| {
         for_all(os, |os, way, [_, client, _]| {
             let before = os.thread(client);
+            let replies = objects(os, REPLIES);
             destroy(os, ENDPOINT);
             destroy(os, BELL);
             sweep_all(os);
-            if way.object().is_none() {
-                assert_eq!(os.thread(client), before, "{way:?}");
-            } else if way.is_after_a_fault() {
+            assert_eq!(replies.map(|reply| os.user_of(reply)), [None; 2]);
+            if way.is_after_a_fault() {
                 assert_eq!(state(os, client), State::Stopped, "{way:?}");
                 only_the_result_changed(os, client, before.registers, None);
             } else {
                 assert_eq!(state(os, client), State::Ready, "{way:?}");
-                let error = Some(Error::Cancelled);
+                let error = Some(way.error());
                 only_the_result_changed(os, client, before.registers, error);
             }
         });
     });
 }
 
-/// Row 2: "The Reply dies while the Thread waits for its answer". A call returns
+/// Row 2: "The Thread waits for an answer, and the Reply dies […]". A call returns
 /// `NoReply`, and after a fault the Thread is Stopped. Nobody else is affected, apart
 /// from a receiver that loses its Reply.
 #[test]
@@ -204,6 +197,7 @@ fn another_thread_stops_it() {
             for object in [endpoint, bell] {
                 assert_eq!(os.waiting_at(object), []);
             }
+            assert_eq!(os.callers_of(endpoint), []);
             for reply in [one, two] {
                 assert_eq!(os.user_of(reply), None);
             }
@@ -226,6 +220,7 @@ fn another_thread_destroys_it() {
             for object in [endpoint, bell] {
                 assert_eq!(os.waiting_at(object), []);
             }
+            assert_eq!(os.callers_of(endpoint), []);
             for reply in [one, two] {
                 assert_eq!(os.user_of(reply), None);
             }

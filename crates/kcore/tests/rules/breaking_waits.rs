@@ -15,7 +15,7 @@ use super::threads::started;
 use super::{make, object_in};
 use crate::common::kernel::offset;
 use crate::common::model::{Kind, SLOT, State};
-use crate::common::{Os, Request, at, on_core, own};
+use crate::common::{Os, Request, at, of_thread, on_core, own};
 
 /// A Thread in each state in which it waits, and one that is Ready:
 ///
@@ -24,7 +24,7 @@ use crate::common::{Os, Request, at, on_core, own};
 /// | The Endpoint in slot 20 | One in `send`, one in `call`, one after a fault |
 /// | The Endpoint in slot 30 | One in `recv` with the Reply in slot 31, one without |
 /// | The Notification in slot 24 | Two in `wait` |
-/// | The Replies in the slots 22 and 23 | One after `call`, one after a fault |
+/// | The Replies in the slots 22 and 23 | One after `call`, one after a fault. Both are callers of the Endpoint in slot 20 |
 struct Waiting {
     sends: u64,
     calls: u64,
@@ -45,12 +45,6 @@ impl Waiting {
     fn threads(&self) -> [u64; 9] {
         let ([a, b], [c, d], [e, f]) = (self.receives, self.signals, self.answers);
         [self.sends, self.calls, self.faulted, a, b, c, d, e, f]
-    }
-
-    /// Those that are in a ring.
-    fn in_rings(&self) -> [u64; 7] {
-        let ([a, b], [c, d]) = (self.receives, self.signals);
-        [self.sends, self.calls, self.faulted, a, b, c, d]
     }
 }
 
@@ -152,13 +146,11 @@ fn a_wrong_object_breaks_rule_17() {
         let [one, two] = all.endpoints;
         let objects = [one, two, all.bell, all.replies[0], all.ready, gone];
         let objects = objects.map(|object| object + 1);
-        for thread in all.in_rings() {
+        for thread in all.threads() {
             wrong(os, thread + offset::AT, &[0], &[17]);
             wrong(os, thread + offset::AT, &objects, &[17]);
         }
-        for thread in all.answers.into_iter().chain([all.ready]) {
-            wrong(os, thread + offset::AT, &objects, &[17]);
-        }
+        wrong(os, all.ready + offset::AT, &objects, &[17]);
     });
 }
 
@@ -169,8 +161,16 @@ fn a_wrong_object_breaks_rule_17() {
 fn a_wrong_link_in_a_ring_breaks_rule_17() {
     on_core(|os| {
         let all = everybody_waits(os);
-        let strangers = [all.ready + 1, all.answers[0] + 1, 0];
-        for thread in all.in_rings() {
+        let stopped = started(os, 41, 5);
+        assert_eq!(os.stop(41), Ok(()));
+        for thread in all.threads() {
+            // The senders and the callers of one Endpoint are in two rings.
+            let stranger = if all.answers.contains(&thread) {
+                all.sends
+            } else {
+                all.answers[0]
+            };
+            let strangers = [all.ready + 1, stranger + 1, 0];
             for link in [offset::NEXT, offset::PREVIOUS] {
                 wrong(os, thread + link, &strangers, &[16, 17]);
                 // Itself, which is right only if nobody else is in the ring.
@@ -184,11 +184,9 @@ fn a_wrong_link_in_a_ring_breaks_rule_17() {
                 wrong(os, thread + link, &[other + 1], &[16, 17]);
             }
         }
-        // "A Thread in no queue has no links."
-        for thread in all.answers {
-            for link in [offset::NEXT, offset::PREVIOUS] {
-                wrong(os, thread + link, &[thread + 1, all.sends + 1], &[16, 17]);
-            }
+        // "A Thread in no queue and in no list of callers has no links."
+        for link in [offset::NEXT, offset::PREVIOUS] {
+            wrong(os, stopped + link, &[stopped + 1, all.sends + 1], &[16]);
         }
     });
 }
@@ -224,6 +222,64 @@ fn a_wrong_first_thread_breaks_rule_17() {
         }
         // A ring has no beginning of its own, so this is only another order.
         is_fine(os, first(one), all.calls + 1);
+    });
+}
+
+/// "One that waits for an answer is in the list of callers of one Endpoint, exactly once:
+/// the one through which its message came." The first caller is in the last word of the
+/// Endpoint.
+#[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
+fn a_wrong_first_caller_breaks_rule_17() {
+    on_core(|os| {
+        let all = everybody_waits(os);
+        make(os, Kind::Endpoint, 1, 40);
+        let quiet = object_in(os, 40);
+        let [one, two] = all.endpoints;
+        let [answers, other] = all.answers;
+        let first = |object| object + offset::CALLERS;
+        assert_eq!(os.callers_of(one), all.answers);
+        let strangers = [all.ready, all.sends, all.receives[0], all.signals[0]];
+        let strangers = strangers.map(|thread| thread + 1);
+        wrong(os, first(one), &[0, 1, u64::MAX, answers + 65], &[17]);
+        for object in [one, two, quiet] {
+            wrong(os, first(object), &strangers, &[17]);
+        }
+        for object in [two, quiet] {
+            wrong(os, first(object), &[answers + 1, other + 1], &[17]);
+        }
+        // Only another order.
+        is_fine(os, first(one), other + 1);
+    });
+}
+
+/// "In a dying Endpoint, the callers are at the end of the queue instead, behind all
+/// others."
+#[test]
+#[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
+fn a_caller_before_a_sender_at_a_dying_endpoint_breaks_rule_17() {
+    on_core(|os| {
+        let all = everybody_waits(os);
+        for slot in [12, 15] {
+            assert_eq!(os.delete(of_thread(slot, 3)), Ok(()));
+        }
+        super::scene::destroy(os, ENDPOINT);
+        let [endpoint, _] = all.endpoints;
+        let queue = [all.sends, all.calls, all.faulted];
+        let expected = [&queue[..], &all.answers].concat();
+        assert_eq!(os.dying(), [endpoint]);
+        assert_eq!(os.waiting_at(endpoint), expected);
+        let others = expected[1..].iter().map(|thread| thread + 1);
+        let others: Vec<u64> = others.collect();
+        wrong(os, endpoint + offset::FIRST, &others, &[17]);
+        for thread in all.answers {
+            wrong(os, thread + offset::AT, &[0, all.bell + 1], &[17]);
+            wrong(os, thread + offset::NEXT, &[0, thread + 1], &[16, 17]);
+        }
+        // Without the others, either caller can be the first one.
+        let _ = os.sweep(3);
+        assert_eq!(os.waiting_at(endpoint), all.answers);
+        is_fine(os, endpoint + offset::FIRST, all.answers[1] + 1);
     });
 }
 
@@ -409,7 +465,7 @@ fn a_small_object_that_is_not_zero_breaks_rule_15() {
                 breaks(os, object + byte, 1, &[15]);
             }
         }
-        for object in [endpoint, receivers, quiet, all.replies[0], all.unused_reply] {
+        for object in all.replies.into_iter().chain([all.unused_reply]) {
             breaks(os, object + offset::BITS, 1, &[15]);
         }
     });
