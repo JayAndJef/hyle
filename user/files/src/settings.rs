@@ -1,0 +1,102 @@
+//! What `init` can choose when it starts the server.
+
+use protocol::files::DEFAULT_LIMIT;
+
+/// How many Pages the folders take that always exist: the top of the tree, `/bin` and `/home`.
+const FIRST_FOLDERS: u64 = 3;
+
+/// The settings of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// How many Pages there are for files.
+    pub limit: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_LIMIT,
+        }
+    }
+}
+
+/// Why a word is no setting. The server then goes on without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mistake {
+    /// There is no setting with this name.
+    Unknown,
+    /// The value makes no sense: it is no number, or too small for the folders that always
+    /// exist.
+    WrongValue,
+}
+
+impl Settings {
+    /// Reads words such as `limit=16384`. Passes each one that it ignores to `report`. If a
+    /// setting comes twice, the last one counts.
+    ///
+    /// # Examples
+    /// ```
+    /// use files::{Mistake, Settings};
+    ///
+    /// let mut mistakes = Vec::new();
+    /// let words = ["limit=16384", "limit=many", "colour=red"];
+    /// let settings = Settings::read(words, |word, mistake| mistakes.push((word, mistake)));
+    /// assert_eq!(settings.limit, 16_384);
+    /// assert_eq!(
+    ///     mistakes,
+    ///     [("limit=many", Mistake::WrongValue), ("colour=red", Mistake::Unknown)],
+    /// );
+    /// ```
+    pub fn read<'a>(
+        words: impl IntoIterator<Item = &'a str>,
+        mut report: impl FnMut(&'a str, Mistake),
+    ) -> Self {
+        let mut settings = Self::default();
+        for word in words {
+            match word.split_once('=') {
+                Some(("limit", value)) => match number(value) {
+                    Some(limit) if limit >= FIRST_FOLDERS => settings.limit = limit,
+                    _ => report(word, Mistake::WrongValue),
+                },
+                _ => report(word, Mistake::Unknown),
+            }
+        }
+        settings
+    }
+}
+
+/// Reads a number that consists only of digits.
+fn number(text: &str) -> Option<u64> {
+    let is_plain = text.bytes().all(|byte| byte.is_ascii_digit());
+    is_plain.then(|| text.parse().ok()).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec::Vec;
+
+    use super::*;
+
+    #[test]
+    fn a_wrong_value_changes_nothing() {
+        for value in ["", "-1", "+9", "9 ", "0x10", "2", "18446744073709551616"] {
+            let word = std::format!("limit={value}");
+            let mut mistakes = Vec::new();
+            let settings = Settings::read([&*word], |_, mistake| mistakes.push(mistake));
+            assert_eq!(settings, Settings::default(), "{word}");
+            assert_eq!(mistakes, [Mistake::WrongValue], "{word}");
+        }
+    }
+
+    #[test]
+    fn every_other_word_is_unknown() {
+        for word in ["", "limit", "=", "Limit=9", " limit=9"] {
+            let mut mistakes = Vec::new();
+            let settings = Settings::read([word], |_, mistake| mistakes.push(mistake));
+            assert_eq!(settings, Settings::default(), "{word}");
+            assert_eq!(mistakes, [Mistake::Unknown], "{word}");
+        }
+        let settings = Settings::read(["limit=3", "limit=9"], |word, _| panic!("{word}"));
+        assert_eq!(settings.limit, 9);
+    }
+}
