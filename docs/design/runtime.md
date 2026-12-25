@@ -47,7 +47,7 @@ A server implements the trait `Server` and knows nothing about the kernel:
 
 Only `request` must be written. The others do nothing by default, and `fault` stops the Thread.
 
-`request` gets a `Call`. With it, the server learns who asks, keeps the request, or takes the capability that came with it. In all functions but `given_up`, the server can also answer requests that it has kept before, signal its clients, and delete capabilities. `answer` returns whether the client got the answer. A server that gives something away, such as the bytes of a stream, keeps it if not.
+`request` gets a `Call`. With it, the server learns who asks, keeps the request, or takes the capability that came with it. In all functions but `given_up`, the server can also answer requests that it has kept before, signal its clients, and delete capabilities. `answer` returns whether the client got the answer. A server that gives something away, such as the bytes of a stream, keeps it if not. `answer_now` does the same for the request that the server handles at the moment, without keeping it before.
 
 **Two protocols on one Endpoint** are one type, `Either<A, B>`. The loop decodes the first one, and tries the second if the first does not know the operation.
 

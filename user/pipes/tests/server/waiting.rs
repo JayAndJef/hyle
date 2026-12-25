@@ -1,6 +1,8 @@
 //! Who waits, for how long, and in which order the answers come.
 
+use pipes::REPLIES;
 use protocol::Error;
+use protocol::programs::MAX_OBJECTS;
 use runtime::stand_in::StandIn;
 
 use crate::common::*;
@@ -313,4 +315,11 @@ fn a_request_without_a_caller_does_no_harm() {
     }
     writer.put(pipe.writing, b"def");
     assert_eq!(reader.get(pipe.reading, 10), b"def");
+}
+
+#[test]
+fn the_root_program_lets_the_server_have_all_its_objects() {
+    // Its Notification is one more. No stand-in would notice this, only the real root program.
+    let objects = u64::try_from(REPLIES).unwrap() + 1;
+    assert!(objects <= MAX_OBJECTS, "{objects}");
 }

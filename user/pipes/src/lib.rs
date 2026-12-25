@@ -50,9 +50,10 @@ use table::Pipes;
 /// the end of more, and does not let it share more buffers.
 pub const MAX_CLIENTS: usize = 128;
 
-/// How many Replies the server needs: one for each program that can wait, one for the request
-/// that it handles, which it also keeps, and one that stays free.
-pub const REPLIES: usize = MAX_WAITING + 2;
+/// How many Replies the server needs: one for each program that can wait, and one for the request
+/// that it handles. Together with its Notification, these are all the objects that a program can
+/// have, so it keeps only requests that really have to wait.
+pub const REPLIES: usize = MAX_WAITING + 1;
 
 /// How many bytes in a row must be free before the server keeps something for a client. All that
 /// one request adds to the lists of users needs far less.
@@ -105,7 +106,7 @@ impl<C: RootCalls> PipeServer<C> {
     pub fn new(root: Root<C>, notification: SlotName) -> Result<Self, Failure> {
         let mut waiting = VecDeque::new();
         waiting
-            .try_reserve_exact(MAX_WAITING + 1)
+            .try_reserve_exact(MAX_WAITING)
             .map_err(|_| Failure::Error(Error::OutOfMemory))?;
         Ok(Self {
             clients: Clients::new(root, notification)?,
@@ -162,7 +163,11 @@ impl<C: RootCalls> PipeServer<C> {
             }
         };
         let most = self.check(client, (stream, direction), count)?;
-        if self.pipes.must_wait(stream) && self.waiting.len() >= MAX_WAITING {
+        if !self.pipes.must_wait(stream) {
+            self.move_bytes(client, stream, most, |answer| call.answer_now(answer));
+            return Ok(Outcome::NoAnswer);
+        }
+        if self.waiting.len() >= MAX_WAITING {
             return Err(Error::LimitReached);
         }
         self.waiting.push_back(Waiting {
@@ -295,6 +300,34 @@ impl<C: RootCalls> PipeServer<C> {
         }
     }
 
+    /// Carries out a `read` or `write` that need not wait. `send` answers, and returns whether the
+    /// program has got the answer. If not, nothing has happened.
+    fn move_bytes(
+        &mut self,
+        program: ProgramNumber,
+        stream: u64,
+        most: usize,
+        send: impl FnOnce(Result<Answer, Error>) -> bool,
+    ) {
+        // `check` has found the buffer, and it stays as long as the program.
+        let buffer = self.clients.buffer(program);
+        let result = buffer.and_then(|buffer| self.pipes.copy(stream, buffer, most));
+        let is_read = self.pipes.direction(stream) == Ok(Direction::Read);
+        let answer = result.map(|count| {
+            let count = in_64_bits(count);
+            Either::Second(if is_read {
+                streams::Answer::Read { count }
+            } else {
+                streams::Answer::Write { count }
+            })
+        });
+        if send(answer)
+            && let Ok(count) = result
+        {
+            self.pipes.finish(stream, count);
+        }
+    }
+
     /// Answers all requests in the list that need not wait any more, the oldest one first. What
     /// one program has read or written can let another one go on, so it starts again after each.
     ///
@@ -314,24 +347,7 @@ impl<C: RootCalls> PipeServer<C> {
                 most,
                 kept,
             } = one;
-            // `check` has found the buffer, and it stays as long as the program.
-            let buffer = self.clients.buffer(program);
-            let result = buffer.and_then(|buffer| self.pipes.copy(stream, buffer, most));
-            let is_read = self.pipes.direction(stream) == Ok(Direction::Read);
-            let answer = result.map(|count| {
-                let count = in_64_bits(count);
-                Either::Second(if is_read {
-                    streams::Answer::Read { count }
-                } else {
-                    streams::Answer::Write { count }
-                })
-            });
-            // If nobody has got the answer, nothing has happened.
-            if context.answer(kept, answer)
-                && let Ok(count) = result
-            {
-                self.pipes.finish(stream, count);
-            }
+            self.move_bytes(program, stream, most, |answer| context.answer(kept, answer));
         }
     }
 

@@ -44,15 +44,19 @@ pub enum Odd {
     /// Keeps the request, answers with 6 while it still handles it, and says that it is
     /// kept.
     KeepAndFinish,
+    /// Answers with 7 while it still handles the request, and notes in `arrived` whether somebody
+    /// has got that.
+    AnswerNow,
 }
 
 impl Odd {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::NoAnswer,
         Self::OnlySaysKept,
         Self::KeepAndAnswer,
         Self::KeepAndRefuse,
         Self::KeepAndFinish,
+        Self::AnswerNow,
     ];
 }
 
@@ -155,6 +159,8 @@ pub struct Tester {
     pub faults: Vec<Fault>,
     /// What it decides after a fault.
     pub after_fault: AfterFault,
+    /// Whether somebody has got its answers to [`Odd::AnswerNow`].
+    pub arrived: Vec<bool>,
 }
 
 impl Tester {
@@ -167,6 +173,7 @@ impl Tester {
             listeners: Vec::new(),
             faults: Vec::new(),
             after_fault: AfterFault::Stop,
+            arrived: Vec::new(),
         }
     }
 }
@@ -221,6 +228,10 @@ impl Server for Tester {
                 let kept = call.keep()?;
                 call.answer(kept, Ok(Answer::Number(6)));
                 return Ok(Outcome::Kept);
+            }
+            Request::Odd(Odd::AnswerNow) => {
+                self.arrived.push(call.answer_now(Ok(Answer::Number(7))));
+                return Ok(Outcome::NoAnswer);
             }
         };
         Ok(Outcome::Answer(answer))

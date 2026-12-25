@@ -63,7 +63,7 @@ The last one happens before the server looks at the request, so it wakes others 
 
 **A program waits no more** if it ends, or if it asks something new. The first request then gets `Gone`, as [for every server](runtime.md#the-loop).
 
-**There are 32 Replies:** one for each of the 30 programs that can wait, one for the request that the server handles, and one that [stays free](../spec/protocol.md#rules-that-keep-servers-running). A request that need not wait works also while 30 others wait.
+**There are 31 Replies:** one for each of the 30 programs that can wait, and one that [stays free](../spec/protocol.md#rules-that-keep-servers-running) for the next request. With the Notification of the server, these are the [32 objects](../spec/process-server.md#make) that a program can have. A request that need not wait gets its answer at once and is never kept, so it works also while 30 others wait.
 
 ## When a pipe ends
 
