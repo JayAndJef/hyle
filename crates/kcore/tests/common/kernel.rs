@@ -217,9 +217,16 @@ impl Real {
             // Links are stored plus 1.
             link => By::Slot(link - 1),
         };
-        // "Mapped without caching": all the bits for device memory, or none of them.
-        let device = raw & format.device == format.device;
-        let bits = raw & !ADDRESS & if device { !format.device } else { u64::MAX };
+        // "RAM is cached, and device memory is either not cached or marked for Combine":
+        // all the bits of one of the two ways for device memory, or none of them.
+        let ways = format.device | format.combine;
+        let (device, combine) = match raw & ways {
+            way if way == format.device => (true, false),
+            way if way == format.combine => (true, true),
+            0 => (false, false),
+            way => return Err(format!("entry {at:#x} has the caching bits {way:#x}")),
+        };
+        let bits = raw & !ADDRESS & !ways;
         let page = format.pages.iter().position(|page| *page == bits);
         // On x86-64, a Page with every access has the same bits as a table. What the
         // capability names tells them apart.
@@ -243,6 +250,7 @@ impl Real {
             leads_to,
             access,
             device,
+            combine,
             by,
         }))
     }
@@ -702,7 +710,8 @@ impl Kernel for Real {
                 space,
                 address,
                 access,
-            } => core.map_page(page, space, ProgramAddr::new(address)?, access),
+                combine,
+            } => core.map_page(page, space, ProgramAddr::new(address)?, access, combine),
             Deed::MapTable {
                 table,
                 space,

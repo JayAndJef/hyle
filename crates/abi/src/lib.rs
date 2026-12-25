@@ -90,6 +90,10 @@ pub mod object {
     pub const ADDRESS_SPACE: u64 = 8;
 }
 
+/// A bit of the `access` argument of `map_page`, beside the three in [`rights`]. The
+/// processor may collect writes to this Page. Only for device memory.
+pub const COMBINE: u64 = 8;
+
 /// The bits of the `rights` argument of `copy` and of the `access` argument of
 /// `map_page`.
 pub mod rights {

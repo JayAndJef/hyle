@@ -153,6 +153,7 @@ fn empty_full_table(delete: bool) {
                 space: own(9),
                 address: base + index * 4096,
                 access: READ,
+                combine: false,
             });
             assert_eq!(mapped, Ok(()));
             taken += 1;

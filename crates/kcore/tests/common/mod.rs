@@ -117,6 +117,8 @@ pub enum Deed<S> {
         space: S,
         address: u64,
         access: Rights,
+        /// Bit 3 of `access`.
+        combine: bool,
     },
     MapTable {
         table: S,
@@ -169,11 +171,13 @@ impl<S: Copy> Deed<S> {
                 space,
                 address,
                 access,
+                combine,
             } => Deed::MapPage {
                 page: find(page)?,
                 space: find(space)?,
                 address,
                 access,
+                combine,
             },
             Self::MapTable {
                 table,
@@ -1542,6 +1546,24 @@ impl Os {
             space: own(space),
             address,
             access,
+            combine: false,
+        })
+    }
+
+    /// `map_page` with the bit for Combine.
+    pub fn map_combining(
+        &mut self,
+        page: u64,
+        space: u64,
+        address: u64,
+        access: Rights,
+    ) -> Result<(), Error> {
+        self.act(&Deed::MapPage {
+            page: own(page),
+            space: own(space),
+            address,
+            access,
+            combine: true,
         })
     }
 

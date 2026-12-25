@@ -209,7 +209,8 @@ impl TableFormat {
 
     /// Returns the entry that maps the Page at `page` with this access. Reading
     /// is always allowed, because the processor has no Pages without it. `device`
-    /// says whether this is device memory.
+    /// says whether this is device memory. [`TableFormat::combining_entry`] is the
+    /// other way to map that.
     pub(crate) const fn page_entry(&self, page: PhysAddr, access: Rights, device: bool) -> u64 {
         let [read, write, execute, both] = self.pages;
         let bits = match (access.write, access.extra) {
@@ -220,6 +221,12 @@ impl TableFormat {
         };
         let caching = if device { self.device } else { 0 };
         page.raw() | bits | caching
+    }
+
+    /// Returns the entry that maps the Page of device memory at `page`, so that the
+    /// processor may collect writes.
+    pub(crate) const fn combining_entry(&self, page: PhysAddr, access: Rights) -> u64 {
+        self.page_entry(page, access, false) | self.combine
     }
 
     /// Reports whether two entries are equal, apart from the bits that the
@@ -368,6 +375,8 @@ mod tests {
         assert_eq!(target(entry(true, false)), page);
         let device = MACHINE.tables.page_entry(page, Rights::ALL, true);
         assert_eq!(device, 0x5000 | both | MACHINE.tables.device);
+        let combining = MACHINE.tables.combining_entry(page, Rights::ALL);
+        assert_eq!(combining, 0x5000 | both | MACHINE.tables.combine);
     }
 
     #[test]

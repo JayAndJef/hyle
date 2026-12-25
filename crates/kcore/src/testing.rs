@@ -246,7 +246,7 @@ impl Program {
     ) -> Result<(), Error> {
         let space = self.slot(3);
         let address = ProgramAddr::new(address)?;
-        self.core.map_page(page, space, address, access)
+        self.core.map_page(page, space, address, access, false)
     }
 
     /// Makes a Thread in slot `index` that can be started, with this priority.
