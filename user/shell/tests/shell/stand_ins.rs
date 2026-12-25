@@ -1,39 +1,50 @@
-//! What the shell talks to: small stand-ins for the file server and a terminal, and programs
-//! that somebody could have started.
+//! What the shell talks to: small stand-ins for the file server and a terminal, the real server
+//! for pipes, and the [tools](crate::tools) that it starts.
 //!
 //! The rules about who uses which stream are the real ones, from the runtime.
+//!
+//! **Everything stays until all tests are over,** because a [`Door`] knows the world that knows
+//! it. This costs little: the memory of the programs stays anyway.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use abi::SlotName;
+use pipes::{PipeServer, REPLIES};
 use protocol::files::{
     self, Entry, EntryKind, How, IS_A_FOLDER, NOT_A_FOLDER, Rights, check_name, check_path,
 };
 use protocol::keyboard::{Key, KeyCode};
-use protocol::memory::Pages;
+use protocol::memory::{PROGRAM_PAGES, Pages};
 use protocol::programs::{self, Permission};
 use protocol::start_page::{self, StartPage, Streams};
 use protocol::terminal::{self, Stop, Way};
-use protocol::{Argument, Error, Failure, Name, ProgramNumber, streams};
+use protocol::{
+    Argument, Error, Failure, Message, Name, ProgramNumber, TypedRequest, pipes as pipe_protocol,
+    streams,
+};
 use runtime::clients::Clients;
 use runtime::command::Command;
 use runtime::either::Either;
 use runtime::files::Files;
+use runtime::kernel::Received;
 use runtime::root::{Root, RootCalls};
 use runtime::server::{Call, Outcome, Server};
 use runtime::stand_in::root::RootStandIn;
-use runtime::stand_in::{Client, Network, Node, StandIn};
+use runtime::stand_in::{Client, Network, Node, Reachable, StandIn};
 use runtime::users::Users;
 use shell::{Shell, Signals};
 
+use crate::tools::{Step, Tool};
 use crate::view::Screen;
 
 /// The numbers of the programs that nobody has to start.
 const FILES: u64 = 7;
 const TERMINAL: u64 = 8;
+const PIPES: u64 = 9;
+/// The server for pipes that starts when the first one has ended.
+const NEW_PIPES: u64 = 10;
 pub const SHELL: u64 = 12;
 
 /// The name of the terminal.
@@ -330,9 +341,10 @@ impl<C: RootCalls> FileServer<C> {
                 if matches!(file.how, How::Write { append: true, .. }) {
                     file.position = contents.len();
                 }
-                contents.truncate(file.position);
-                contents.extend(&bytes);
-                file.position = contents.len();
+                let end = file.position + bytes.len();
+                contents.resize(contents.len().max(end), 0);
+                contents[file.position..end].copy_from_slice(&bytes);
+                file.position = end;
                 Answer::Write { count }
             }
             Request::Close { stream } => {
@@ -530,18 +542,105 @@ impl<C: RootCalls> Server for TerminalServer<C> {
 /// The servers use the root program without any detour.
 type Direct<'a> = Client<'a, RootStandIn>;
 
+/// The server for pipes.
+pub type Pipes<'a> = PipeServer<Direct<'a>>;
+
+/// The way to a server. Whenever the shell goes through it, the tools can run for a moment, as
+/// they do in locOS while the shell waits for an answer.
+struct Door {
+    server: &'static dyn Reachable,
+    world: OnceCell<&'static World<'static, 'static>>,
+    /// What the server for pipes refuses to the shell. The other two do that themselves.
+    refusal: RefCell<Refusal>,
+    /// After how many requests of the shell the server ends. With `true`, a new one takes its
+    /// place at once, as `init` does it.
+    end: Cell<Option<(usize, bool)>>,
+}
+
+impl Door {
+    fn new(server: &'static dyn Reachable) -> &'static Self {
+        Box::leak(Box::new(Self {
+            server,
+            world: OnceCell::new(),
+            refusal: RefCell::default(),
+            end: Cell::new(None),
+        }))
+    }
+}
+
+impl Reachable for Door {
+    fn call(
+        &self,
+        client: ProgramNumber,
+        request: Message,
+        target: Option<SlotName>,
+    ) -> Result<Received, abi::Error> {
+        if client.get() == SHELL {
+            if let Some(world) = self.world.get() {
+                world.run_meanwhile();
+                if let Some((count, has_new)) = self.end.get() {
+                    self.end
+                        .set(count.checked_sub(1).map(|count| (count, has_new)));
+                    if count == 0 {
+                        world.end_pipes(has_new);
+                        // As the kernel answers when the Endpoint is gone.
+                        return Err(abi::Error::EmptySlot);
+                    }
+                }
+            }
+            type PipesRequest = Either<pipe_protocol::Request, streams::Request>;
+            let decoded = PipesRequest::decode(&request);
+            if let Err(error) = decoded.map_or(Ok(()), |one| self.refusal.borrow_mut().check(&one))
+            {
+                let Message { label, words, .. } = error.encode();
+                return Ok(Received {
+                    badge: 0,
+                    label,
+                    words,
+                    has_capability: false,
+                    is_signal: false,
+                });
+            }
+        }
+        self.server.call(client, request, target)
+    }
+
+    fn tell_of_ends(&self) {
+        self.server.tell_of_ends();
+    }
+}
+
+/// Which tool goes on when several can.
+#[derive(Clone, Debug)]
+pub enum Schedule {
+    /// The first one in this list that can. A number is the place in the pipeline, from 0 on.
+    /// Those that are not in it come last. The shell hears at once if one has ended.
+    Order(Vec<usize>),
+    /// Any, by a row of random numbers. The tools also run while the shell starts others, and
+    /// several can end before the shell hears of it.
+    Random(u64),
+}
+
 /// Everything around the shell.
 pub struct World<'w, 'a> {
     pub root: &'a StandIn<RootStandIn>,
     pub files: &'a StandIn<FileServer<Direct<'a>>>,
     pub terminal: &'a StandIn<TerminalServer<Direct<'a>>>,
+    /// The server for pipes, and how many there have been before it.
+    pub pipes: Cell<(usize, &'a StandIn<Pipes<'a>, REPLIES>)>,
     network: &'w Network<'a>,
+    pipes_door: &'a Door,
     /// What somebody types, in pieces. Each piece comes when the shell waits for keys.
     typed: RefCell<VecDeque<Vec<Key>>>,
     /// All programs that have run, with their words.
     pub ran: RefCell<Vec<Ran>>,
-    /// For how many requests to begin a program there is an entry in `ran`.
-    begun: Cell<usize>,
+    /// The tools that run.
+    tools: RefCell<Vec<Tool<'w, 'a>>>,
+    pub schedule: RefCell<Schedule>,
+    /// After how many steps of tools somebody presses this key.
+    pub presses: Cell<Option<(usize, Stop)>>,
+    /// How many requests to the root program have been looked at.
+    seen: Cell<usize>,
 }
 
 /// A program that has run.
@@ -563,8 +662,8 @@ pub struct Waiter<'w, 'a>(&'w World<'w, 'a>);
 impl Signals for Waiter<'_, '_> {
     fn wait(&mut self) -> Result<(), Failure> {
         let world = self.0;
-        if let Some(program) = world.next_program() {
-            world.run(program);
+        if world.has_tools() {
+            world.run_until_a_signal();
             return Ok(());
         }
         // Nobody runs, so the shell waits for keys. If nobody types any more, the test is over.
@@ -574,7 +673,32 @@ impl Signals for Waiter<'_, '_> {
     }
 }
 
-impl World<'_, '_> {
+impl World<'static, 'static> {
+    /// Ends the server for pipes.
+    fn end_pipes(&'static self, has_new: bool) {
+        self.network.end(PIPES);
+        let (count, _) = self.pipes.get();
+        let server = start_pipes(self.root, NEW_PIPES);
+        self.pipes.set((count + 1, server));
+        if has_new {
+            let door = Door::new(server);
+            assert!(door.world.set(self).is_ok());
+            self.network.add(NEW_PIPES, name("pipes"), door).unwrap();
+        }
+    }
+}
+
+/// Starts a server for pipes. Nobody can find it yet.
+fn start_pipes(
+    root: &'static StandIn<RootStandIn>,
+    number: u64,
+) -> &'static StandIn<Pipes<'static>, REPLIES> {
+    let calls = Root::with_calls(root.client(number));
+    let server = PipeServer::new(calls, root.notification()).unwrap();
+    keep(StandIn::with_replies(server))
+}
+
+impl<'w, 'a> World<'w, 'a> {
     /// Lets somebody type this when the shell waits for the next time.
     pub fn types(&self, keys: impl IntoIterator<Item = Key>) {
         self.typed
@@ -599,27 +723,62 @@ impl World<'_, '_> {
         Some(String::from_utf8(bytes).unwrap())
     }
 
-    /// Returns the program that has begun and that nobody has run yet, with the address of its
-    /// start page.
-    fn next_program(&self) -> Option<(ProgramNumber, u64)> {
-        let server = self.root.server();
-        let begun: Vec<_> = server
-            .requests()
+    /// Refuses a request of the shell to the server for pipes.
+    pub fn refuse_pipes(&self, refusal: Refusal) {
+        *self.pipes_door.refusal.borrow_mut() = refusal;
+    }
+
+    /// Returns whether [`refuse_pipes`](Self::refuse_pipes) has happened.
+    pub fn has_refused_pipes(&self) -> bool {
+        self.pipes_door.refusal.borrow().is_over()
+    }
+
+    /// Lets the server for pipes end after so many requests of the shell, and perhaps a new one
+    /// start.
+    pub fn end_pipes_after(&self, count: usize, has_new: bool) {
+        self.pipes_door.end.set(Some((count, has_new)));
+    }
+
+    /// Returns whether [`end_pipes_after`](Self::end_pipes_after) has happened.
+    pub fn have_pipes_ended(&self) -> bool {
+        self.pipes_door.end.get().is_none()
+    }
+
+    /// Looks at what the shell has asked the root program since the last time: lets new programs
+    /// begin, and forgets those that were stopped. Returns whether a tool runs.
+    fn has_tools(&self) -> bool {
+        let requests = self.root.server().requests()[self.seen.get()..].to_vec();
+        self.seen.set(self.seen.get() + requests.len());
+        let stopped: Vec<u64> = requests
             .iter()
-            .filter_map(|(_, request)| match request {
-                Either::Second(programs::Request::Begin {
-                    program, argument, ..
-                }) => Some((number(*program), *argument)),
+            .filter_map(|(client, request)| match request {
+                Either::Second(programs::Request::Stop { program }) if client.get() == SHELL => {
+                    Some(*program)
+                }
                 _ => None,
             })
             .collect();
-        let next = *begun[self.begun.get()..].last()?;
-        self.begun.set(begun.len());
-        Some(next)
+        for (_, request) in requests {
+            if let Either::Second(programs::Request::Begin {
+                program, argument, ..
+            }) = request
+                // Otherwise it has not even begun, or was stopped before its first step.
+                && !stopped.contains(&program)
+            {
+                self.begin(number(program), argument);
+            }
+        }
+        for program in stopped {
+            let mut tools = self.tools.borrow_mut();
+            tools.retain(|tool| tool.number() != program);
+            drop(tools);
+            self.tell_of_end(program);
+        }
+        !self.tools.borrow().is_empty()
     }
 
-    /// Reads the start page of a program, and does what its name says.
-    fn run(&self, (number, address): (ProgramNumber, u64)) {
+    /// Reads the start page of a program, and lets it run.
+    fn begin(&self, number: ProgramNumber, address: u64) {
         let mut bytes = Vec::new();
         let mut at = address;
         while let Some((page, _)) = self.root.server().page(number, at) {
@@ -629,106 +788,162 @@ impl World<'_, '_> {
         let used = StartPage::used_size(bytes.first_chunk().unwrap()).unwrap();
         let page = StartPage::read(&bytes[..used]).unwrap();
         let words: Vec<String> = page.words().map(String::from).collect();
-        let services = self.root.server().names(number).to_vec();
         let mut ran = Ran {
             words: words.clone(),
             streams: page.streams(),
-            services,
+            services: self.root.server().names(number).to_vec(),
             folder: String::new(),
         };
         let command = Command::new(self.network.root(number.get()), page.streams());
-        let name = words[0].rsplit('/').next().unwrap();
-        if name != "quiet" {
-            let files = Files::new(command.link(self::name("files")).unwrap());
+        // `quiet` asks nobody for anything.
+        if !words[0].ends_with("quiet") {
+            let files = Files::new(command.link(name("files")).unwrap());
             // One of the requests can be refused in a test. A real program would complain.
             ran.folder = files.folder().unwrap_or_default();
         }
         self.ran.borrow_mut().push(ran);
-        let code = match name {
-            // Prints files.
-            "cat" if words.len() > 1 => {
-                let files = Files::new(command.link(self::name("files")).unwrap());
-                let mut code = 0;
-                for path in &words[1..] {
-                    match files.read_all(path) {
-                        Ok(contents) => command.stdout().add(&contents),
-                        Err(_) => {
-                            let _ = writeln!(command.stderr(), "cat: {path}: not found");
-                            code = 1;
-                        }
-                    }
+        let mut tools = self.tools.borrow_mut();
+        let place = tools.last().map_or(0, |last| last.place + 1);
+        tools.push(Tool::new(number.get(), place, command, words));
+    }
+
+    /// Lets one tool do one step. Returns whether one has ended, or `None` if all of them wait.
+    fn step(&self) -> Option<bool> {
+        let mut tools = std::mem::take(&mut *self.tools.borrow_mut());
+        let mut order: Vec<usize> = (0..tools.len()).collect();
+        match &mut *self.schedule.borrow_mut() {
+            Schedule::Order(places) => order.sort_by_key(|index| {
+                let place = tools[*index].place;
+                places
+                    .iter()
+                    .position(|one| *one == place)
+                    .unwrap_or(place + 100)
+            }),
+            Schedule::Random(state) => {
+                for index in (1..order.len()).rev() {
+                    order.swap(index, random(state, index + 1));
                 }
-                code
             }
-            // Copies `stdin`.
-            "cat" => {
-                let mut out = command.stdout();
-                let mut part = [0; 100];
-                while let Some(Ok(count @ 1..)) = command.stdin().map(|one| one.read(&mut part)) {
-                    out.add(&part[..count]);
+        }
+        // Those that sleep end only when all others wait.
+        order.sort_by_key(|index| tools[*index].sleeps());
+        let mut result = None;
+        for index in order {
+            match tools[index].step(self) {
+                Step::Waits => continue,
+                Step::Moved => result = Some(false),
+                Step::Ended(code) => {
+                    self.end(number(tools.remove(index).number()), code);
+                    result = Some(true);
                 }
-                drop(out);
-                0
             }
-            // Prints its arguments.
-            "print" => {
-                let _ = writeln!(command.stdout(), "{}", words[1..].join("|"));
-                let _ = writeln!(command.stderr(), "to stderr");
-                0
+            break;
+        }
+        *self.tools.borrow_mut() = tools;
+        if let Some((steps, stop)) = self.presses.get() {
+            self.presses
+                .set(steps.checked_sub(1).map(|steps| (steps, stop)));
+            if steps == 0 {
+                self.terminal.server().stop = Some(stop);
             }
-            // Ends with this number.
-            "code" => words[1].parse().unwrap(),
-            // Hangs until somebody presses a key.
-            "hang" => {
-                self.terminal.server().stop = Some(if words.len() == 1 {
-                    Stop::CtrlC
-                } else {
-                    Stop::CtrlBackslash
-                });
+        }
+        result
+    }
+
+    /// Lets the tools run until the shell gets a signal: one has ended, or somebody has pressed
+    /// Ctrl+C or Ctrl+\.
+    fn run_until_a_signal(&self) {
+        loop {
+            let result = self.step();
+            if self.terminal.server().stop.is_some() {
                 return;
             }
-            // Somebody presses Ctrl+C, but the program is faster.
-            "race" => {
-                self.terminal.server().stop = Some(Stop::CtrlC);
-                self.end(number, 7);
-                return;
+            match result {
+                Some(true) => {
+                    self.run_meanwhile();
+                    return;
+                }
+                Some(false) => {}
+                None => {
+                    let waiting = self.tools.borrow();
+                    let waiting: Vec<_> = waiting.iter().map(Tool::name).collect();
+                    panic!("these wait for ever: {waiting:?}");
+                }
             }
-            _ => 0,
+        }
+    }
+
+    /// Lets the tools do some steps, or none.
+    fn run_meanwhile(&self) {
+        let steps = match &mut *self.schedule.borrow_mut() {
+            Schedule::Order(_) => return,
+            Schedule::Random(state) => random(state, 4),
         };
-        self.end(number, code);
+        for _ in 0..steps {
+            if self.has_tools() {
+                self.step();
+            }
+        }
     }
 
     /// Ends a program, and lets everybody hear of it.
     fn end(&self, program: ProgramNumber, code: u64) {
         let client = self.root.client(program.get());
-        let created = self.root.server().created();
         client.begin(programs::Request::Exit { code });
-        // Once more if a test has let this request fail.
-        if self.root.server().created() == created {
-            client.begin(programs::Request::Exit { code });
-        }
-        self.network.end(program.get());
+        // Once more, because a test can have let this request fail. Otherwise nothing happens.
+        client.begin(programs::Request::Exit { code });
+        self.tell_of_end(program.get());
+    }
+
+    /// Lets the servers hear that a program has ended.
+    fn tell_of_end(&self, program: u64) {
+        let (_, pipes) = self.pipes.get();
+        pipes.client(program).end();
+        self.network.end(program);
     }
 
     /// Checks that nothing is left of the programs that the shell has started, apart from what
     /// they have done to files. To be called while the shell runs no program.
     pub fn check_nothing_is_left(&self) {
+        // The servers hear of a program that was stopped, too.
+        assert!(!self.has_tools(), "a tool is left");
         assert_eq!(self.root.server().created(), 0, "a program is left");
         let watched = self.root.server().watched(number(SHELL));
         assert_eq!(watched, [], "the shell still watches a program");
-        for program in 1_000..1_020 {
+        for program in 1_000..1_400 {
             let program = number(program);
             let files = self.files.server().users.has_waiting(program);
             let terminal = self.terminal.server().users.has_waiting(program);
             assert_eq!((files, terminal), (false, false), "admissions are left");
         }
-        // The servers hear of a program that was stopped, too.
-        for program in 1_000..1_020 {
-            self.network.end(program);
-        }
         let server = self.files.server();
         assert_eq!(server.open_files(), [""; 0], "a stream is left");
+        drop(server);
+        self.check_no_pipe_is_left();
     }
+
+    /// Checks that the server for pipes has no pipe. An admission counts as a user, so there is
+    /// none of those either.
+    fn check_no_pipe_is_left(&self) {
+        for server in [PIPES, NEW_PIPES] {
+            let server = Root::with_calls(self.root.client(server));
+            // The memory of a pipe counts, and so does a buffer.
+            let used = server.usage().map(|usage| usage.used);
+            assert!(
+                matches!(used, Ok(PROGRAM_PAGES) | Err(Failure::Error(Error::Gone))),
+                "a pipe is left: {used:?}"
+            );
+        }
+    }
+}
+
+/// Returns a random number below `end`.
+fn random(state: &mut u64, end: usize) -> usize {
+    // A random number generator of the kind xorshift.
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 32) as usize % end
 }
 
 /// Makes the smallest file that can be a program: one Page of code.
@@ -755,7 +970,7 @@ pub fn program() -> Vec<u8> {
 /// Runs a test with a shell that controls a terminal with 40 columns and 10 rows. The files are
 /// those of the example on the page, and some programs in `/bin`.
 pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
-    let root = StandIn::root();
+    let root = keep(StandIn::root());
     let notifications = [root.notification(), root.notification()];
     let clients = |number, notification| {
         Clients::new(Root::with_calls(root.client(number)), notification).unwrap()
@@ -766,7 +981,8 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         tree.insert(folder.into(), None);
     }
     for name in [
-        "cat", "print", "code", "hang", "race", "quiet", "ps", "free", "reboot", "test",
+        "cat", "print", "code", "hang", "race", "quiet", "ps", "free", "reboot", "test", "echo",
+        "lines", "take", "many", "flood", "sleep",
     ] {
         tree.insert(format!("bin/{name}"), Some(program()));
     }
@@ -777,7 +993,7 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
     ] {
         tree.insert(path.into(), Some(text.into()));
     }
-    let files = StandIn::new(FileServer {
+    let files = keep(StandIn::new(FileServer {
         clients: clients(FILES, notifications[0]),
         users: Users::new(),
         folders: BTreeMap::from([(number(SHELL), "home".into())]),
@@ -786,11 +1002,11 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         last_stream: 0,
         refusal: Refusal::default(),
         opened: Vec::new(),
-    });
+    }));
     let mut users = Users::new();
     users.add(number(SHELL), terminal::INPUT).unwrap();
     users.add(number(SHELL), terminal::OUTPUT).unwrap();
-    let terminal = StandIn::new(TerminalServer {
+    let terminal = keep(StandIn::new(TerminalServer {
         clients: clients(TERMINAL, notifications[1]),
         users,
         screen: Screen::new(40, 10),
@@ -800,22 +1016,36 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         stop: None,
         lines: VecDeque::new(),
         refusal: Refusal::default(),
-    });
+    }));
+    let pipes = start_pipes(root, PIPES);
 
-    let network = Network::new(&root);
-    network.add(FILES, name("files"), &files).unwrap();
-    network
-        .add(TERMINAL, name(TERMINAL_NAME), &terminal)
-        .unwrap();
-    let world = World {
-        root: &root,
-        files: &files,
-        terminal: &terminal,
-        network: &network,
+    let network = keep(Network::new(root));
+    let doors = [Door::new(files), Door::new(terminal), Door::new(pipes)];
+    let services = [
+        (FILES, "files"),
+        (TERMINAL, TERMINAL_NAME),
+        (PIPES, "pipes"),
+    ];
+    for (door, (number, service)) in doors.into_iter().zip(services) {
+        network.add(number, name(service), door).unwrap();
+    }
+    let world = keep(World {
+        root,
+        files,
+        terminal,
+        pipes: Cell::new((0, pipes)),
+        network,
+        pipes_door: doors[2],
         typed: RefCell::default(),
         ran: RefCell::default(),
-        begun: Cell::new(0),
-    };
+        tools: RefCell::default(),
+        schedule: RefCell::new(Schedule::Order(Vec::new())),
+        presses: Cell::new(None),
+        seen: Cell::new(0),
+    });
+    for door in doors {
+        assert!(door.world.set(world).is_ok());
+    }
     let stream = |number| {
         Some(start_page::Stream {
             service: name(TERMINAL_NAME),
@@ -827,7 +1057,7 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         stdout: stream(terminal::OUTPUT),
         stderr: stream(terminal::OUTPUT),
     };
-    let command = Command::new(network.root(SHELL), streams);
+    let command = keep(Command::new(network.root(SHELL), streams));
     // Each stand-in has its own Notifications, but the shell shows one to both.
     let mut notification = root.notification();
     let mut other = terminal.notification();
@@ -838,6 +1068,11 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
             other = terminal.notification();
         }
     }
-    let mut shell = Shell::new(&command, notification, Waiter(&world)).unwrap();
-    test(&world, &mut shell);
+    let mut shell = Shell::new(command, notification, Waiter(world)).unwrap();
+    test(world, &mut shell);
+}
+
+/// Keeps something until all tests are over.
+fn keep<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
 }

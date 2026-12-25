@@ -13,6 +13,8 @@ This page says how the programs behind a terminal work together, and why there a
                                                  └───────────────────┘
 ```
 
+For a line with `|`, the shell and its tools are clients of [`pipes`](pipes.md#how-the-shell-uses-it) too.
+
 An arrow points from a client to its server. Requests go only that way, and a client has a lower [priority](../spec/init.md#what-it-starts) than its server. So no two programs can ever wait for each other.
 
 **News goes the other way as a signal.** A server never sends text or keys to a client by itself. It signals, and the client asks. So a client that hangs or has crashed holds up nobody.
@@ -68,7 +70,7 @@ Only `keyboard` and `screen` touch a device. The largest part, the terminal with
 The terminal knows the key, but not what runs. The shell knows what runs, but does not read the keys meanwhile. So each does its part:
 
 1. The terminal shows `^C`, forgets the unfinished line, and signals the shell. This is `next_stop`, and not a key.
-2. The shell waits for this signal and for the end of the program with one Notification. It ends the program with `stop`.
+2. The shell waits for this signal and for the end of the program with one Notification. It ends the program with `stop`. In a pipeline, it stops all programs that still run, the last one first. Otherwise a program could read the end of its pipe and still print something.
 3. The shell asks for keys again. With that, the terminal forgets a Ctrl+C that came too late, so it cannot hit the next command.
 
 A program with a higher priority than the shell could hold this up. The tools have priority 20 and the shell 40, so `spin` cannot.
@@ -79,7 +81,7 @@ The shell passes on only what it has, and before the tool runs:
 
 | What | How |
 |---|---|
-| Its streams | [`admit`](../spec/streams.md#admitting-a-program) at the terminal or at `files` |
+| Its streams | [`admit`](../spec/streams.md#admitting-a-program) at the terminal, at `files` or at `pipes` |
 | Files | [`admit_to`](../spec/files.md#admit_to) with a top folder, a current folder and rights |
 | Services | [`allow`](../spec/process-server.md#allow) for each name |
 

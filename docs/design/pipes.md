@@ -99,6 +99,24 @@ For `make`, `admit` and the last row, the server first makes sure that its heap 
 
 **128 programs** can have something here at once, because the root program tells a server of the end of [no more than that](../spec/process-server.md#watch).
 
+## How the shell uses it
+
+The code is in `user/shell/src/pipeline.rs`. For a line such as `a | b | c`, the shell takes these steps:
+
+1. It replaces `~`, `$?` and `*` in the words of all commands. If a `*` has become a name that [the shell refuses](../spec/shell.md#what-is-refused), nothing runs.
+2. It makes all pipes, here two. If it cannot get all of them, it closes those that it has, and nothing runs. The result is 126.
+3. For each command from left to right, it opens the files of the redirections, admits the program to its streams, and starts it. **Then it closes its own ends of the pipes that this command needed,** also if the command could not be started.
+4. It waits until a program ends, and calls `take_back` for this one at once. It repeats this until all have ended.
+
+**Without the closing in step 3, a reader would never see the end,** because the shell would still count as a writer. Without `take_back` in step 4, the same happens with a program that ends before it has used its pipe: its admission stays, and counts as a user.
+
+| What goes wrong | What happens |
+|---|---|
+| A command cannot be started | It counts as one that has ended. The one behind it reads the end, and the one before it gets `NoReader` |
+| The shell cannot hear when a program ends | It stops this program. The others go on |
+| `pipes` ends | Reads and writes of the programs fail, so they end. The shell goes on unless [`init`](../spec/init.md) stops it |
+| `pipes` ends while the shell makes the pipes, and there is a new one | The numbers begin at 1 again. The shell notices that it has got a number twice, and nothing runs |
+
 ## Example
 
 Program 31 writes to stream 2, and program 32 reads from stream 1. The pipe is full: it has 65,536 bytes. The shell has closed its ends.
@@ -119,3 +137,5 @@ Program 31 writes to stream 2, and program 32 reads from stream 1. The pipe is f
 Single tests cover each rule and each error of the pages, and each of the five ways in which the last user can go.
 
 A random test compares the server with a model, a simple program that follows the pages. Up to 34 programs make pipes, admit others, read, write, close, take back and end, also while others wait. After each step, the model says who must have an answer by now, and which bytes. Everybody else must still wait, and the server must use exactly as many Pages as the model says.
+
+**The tests of the shell** use this server too, with small tools that take one step at a time. They let the programs of a pipeline end in every order, refuse each single request, and end the server at every moment. After each line, no pipe, stream, admission or program may be left. Random lines must print the same as in a real bash.

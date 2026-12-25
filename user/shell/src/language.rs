@@ -1,4 +1,4 @@
-//! The language: takes a line apart into commands, or refuses it.
+//! The language: takes a line apart into pipelines of commands, or refuses it.
 //!
 //! **Every line that is accepted does the same in bash.** Whatever else has a meaning in bash is
 //! refused. If in doubt, refuse: a message is better than a surprise.
@@ -11,10 +11,14 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::str::Chars;
 
-use crate::names::{KEYWORDS, belongs_to_bash};
+use crate::names::{KEYWORDS, belongs_to_bash, runs_only_alone};
 
 /// The most bytes in a line.
 pub const MAX_LINE: usize = 4_096;
+
+/// The most commands in a pipeline. So all four shells together have no more programs than can
+/// wait at the server for pipes.
+pub const MAX_COMMANDS: usize = 7;
 
 /// A part of a word.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,15 +67,24 @@ impl Word {
     }
 }
 
+/// A stream to which a program prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// `stdout`.
+    Stdout,
+    /// `stderr`.
+    Stderr,
+}
+
 /// What a redirection does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedirectionKind {
     /// `<`: `stdin` comes from the file.
     Read,
-    /// `>`: `stdout` goes into the file, which is made or emptied.
-    Replace,
-    /// `>>`: `stdout` goes to the end of the file.
-    Append,
+    /// `>` or `2>`: the stream goes into the file, which is made or emptied.
+    Replace(Output),
+    /// `>>` or `2>>`: the stream goes to the end of the file.
+    Append(Output),
 }
 
 /// A redirection.
@@ -86,12 +99,42 @@ pub struct Redirection {
 /// A command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Command {
-    /// Whether `&&` stands before it, so that it runs only if the last result is 0.
-    pub needs_success: bool,
     /// Its words, at least one.
     pub words: Vec<Word>,
     /// Its redirections, from left to right.
     pub redirections: Vec<Redirection>,
+}
+
+/// When a pipeline runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// In any case: it is the first one, or a `;` stands before it.
+    Always,
+    /// Only if the last result is 0, because `&&` stands before it.
+    Success,
+    /// Only if the last result is not 0, because `||` stands before it.
+    Failure,
+}
+
+impl Condition {
+    /// Returns whether the pipeline runs after this result.
+    #[must_use]
+    pub const fn fits(self, last_result: u8) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Success => last_result == 0,
+            Self::Failure => last_result != 0,
+        }
+    }
+}
+
+/// Commands with `|` between them, which run at the same time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pipeline {
+    /// When it runs.
+    pub condition: Condition,
+    /// Its commands, from 1 to [`MAX_COMMANDS`].
+    pub commands: Vec<Command>,
 }
 
 /// Why a line was refused. Each message says what this shell does not have.
@@ -102,8 +145,12 @@ pub enum Refusal {
     /// It has a control character other than Tab. Bash removes some of them, such as the
     /// character 1 in `"`, and the end of a line would begin a new one.
     WrongCharacter,
-    /// `|` or `||`.
-    Pipe,
+    /// `|&`.
+    PipeForBoth,
+    /// A pipeline has more than [`MAX_COMMANDS`] commands.
+    TooManyCommands,
+    /// A command in a pipeline is built into the shell, and is not `echo`.
+    OnlyAlone(String),
     /// `&`.
     Background,
     /// `(`, `)`, `{` or `}`.
@@ -116,11 +163,11 @@ pub enum Refusal {
     Exclamation,
     /// `?`, `[` or `]`.
     Pattern(char),
-    /// `2>`, `>&`, `&>`, `<<`, `<>`, `>|` and the like.
+    /// `1>`, `2<`, `>&`, `&>`, `<<`, `<>`, `>|` and the like.
     OtherRedirection,
     /// A `*` in the name of a redirection.
     StarInRedirection,
-    /// There is no name behind `<`, `>` or `>>`.
+    /// There is no name behind a redirection.
     NoName,
     /// There are redirections, but no command.
     OnlyRedirections,
@@ -140,8 +187,8 @@ pub enum Refusal {
     OpenQuote(char),
     /// `\` is the last character.
     LastBackslash,
-    /// `&&` is the last thing in the line.
-    LastAnd,
+    /// This is the last thing in the line: `&&`, `||` or `|`.
+    LastOperator(&'static str),
     /// There is no command where one must be.
     NoCommand,
 }
@@ -151,7 +198,16 @@ impl fmt::Display for Refusal {
         let text = match self {
             Self::TooLong => "the line is too long",
             Self::WrongCharacter => "control characters are not supported",
-            Self::Pipe => "pipes and || are not supported",
+            Self::PipeForBoth => "|& is not supported",
+            Self::TooManyCommands => {
+                return write!(f, "a pipeline can have at most {MAX_COMMANDS} commands");
+            }
+            Self::OnlyAlone(name) => {
+                return write!(
+                    f,
+                    "{name} is built into the shell, and cannot be in a pipeline"
+                );
+            }
             Self::Background => "programs in the background are not supported",
             Self::Group(character) => {
                 return write!(
@@ -168,7 +224,9 @@ impl fmt::Display for Refusal {
                     "of the patterns, only * is supported. Write \\{character} for the character"
                 );
             }
-            Self::OtherRedirection => "of the redirections, only <, > and >> are supported",
+            Self::OtherRedirection => {
+                "of the redirections, only <, >, >>, 2> and 2>> are supported"
+            }
             Self::StarInRedirection => "a redirection cannot have a * in its name",
             Self::NoName => "a redirection needs the name of a file",
             Self::OnlyRedirections => "a redirection needs a command",
@@ -193,31 +251,37 @@ impl fmt::Display for Refusal {
             Self::Option(name) => return write!(f, "{name} has no options here"),
             Self::OpenQuote(quote) => return write!(f, "there is no second {quote}"),
             Self::LastBackslash => "there is nothing after the \\ at the end",
-            Self::LastAnd => "there is no command after the && at the end",
+            Self::LastOperator(operator) => {
+                return write!(f, "there is no command after the {operator} at the end");
+            }
             Self::NoCommand => "a command is missing",
         };
         f.write_str(text)
     }
 }
 
-/// Takes a line apart. An empty line and a comment have no commands.
+/// Takes a line apart. An empty line and a comment have no pipelines.
 ///
 /// # Errors
 /// Says what in the line this shell does not have. Nothing of the line may run then.
 ///
 /// # Examples
 /// ```
-/// use shell::language::{Piece, Refusal, parse};
+/// use shell::language::{Condition, Piece, Refusal, parse};
 ///
-/// let commands = parse(r#"echo 'a b' > "c" && ls *.txt"#).unwrap();
-/// assert_eq!(commands[0].words[1].text(), Some("a b"));
-/// assert_eq!(commands[0].redirections[0].name.text(), Some("c"));
-/// assert!(commands[1].needs_success);
-/// assert_eq!(commands[1].words[1].pieces, [Piece::Star, Piece::Text(".txt".into())]);
+/// let pipelines = parse(r#"echo 'a b' > "c" && ls *.txt | wc"#).unwrap();
+/// let [echo] = pipelines[0].commands.as_slice() else { panic!() };
+/// assert_eq!(echo.words[1].text(), Some("a b"));
+/// assert_eq!(echo.redirections[0].name.text(), Some("c"));
 ///
-/// assert_eq!(parse("echo hi | cat"), Err(Refusal::Pipe));
+/// assert_eq!(pipelines[1].condition, Condition::Success);
+/// let [ls, wc] = pipelines[1].commands.as_slice() else { panic!() };
+/// assert_eq!(ls.words[1].pieces, [Piece::Star, Piece::Text(".txt".into())]);
+/// assert_eq!(wc.words[0].text(), Some("wc"));
+///
+/// assert_eq!(parse("echo hi |"), Err(Refusal::LastOperator("|")));
 /// ```
-pub fn parse(line: &str) -> Result<Vec<Command>, Refusal> {
+pub fn parse(line: &str) -> Result<Vec<Pipeline>, Refusal> {
     if line.len() > MAX_LINE {
         return Err(Refusal::TooLong);
     }
@@ -260,7 +324,7 @@ pub fn word_at_end(line: &str) -> Option<WordAtEnd> {
     }
     let can_follow = matches!(
         result,
-        Ok(_) | Err(Refusal::LastAnd | Refusal::NoName | Refusal::OnlyRedirections)
+        Ok(_) | Err(Refusal::LastOperator(_) | Refusal::NoName | Refusal::OnlyRedirections)
     );
     let is_at_end = parser.rest.as_str().is_empty() && !parser.has_comment;
     (can_follow && is_at_end).then(|| WordAtEnd {
@@ -279,6 +343,10 @@ enum Separator {
     Semicolon,
     /// `&&`.
     And,
+    /// `||`.
+    Or,
+    /// `|`.
+    Pipe,
 }
 
 /// A word, and what of it stands there without quotes.
@@ -289,6 +357,9 @@ struct Written {
     bare: String,
     /// Whether that is the whole word.
     is_bare: bool,
+    /// Whether it has only digits, and a `<` or `>` follows directly. Then it is the number of a
+    /// stream in bash.
+    is_stream: bool,
 }
 
 impl Written {
@@ -350,6 +421,27 @@ fn check_options(words: &[Word]) -> Result<(), Refusal> {
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Checks what holds for a pipeline as a whole. A `*` can become the name of a command that is
+/// built in, so this is checked again when the pipeline runs.
+///
+/// # Errors
+/// - [`Refusal::TooManyCommands`].
+/// - [`Refusal::OnlyAlone`] if there are several commands, and one can only run alone.
+fn check_pipeline(commands: &[Command]) -> Result<(), Refusal> {
+    if commands.len() > MAX_COMMANDS {
+        return Err(Refusal::TooManyCommands);
+    }
+    if commands.len() > 1 {
+        let mut names = commands
+            .iter()
+            .filter_map(|command| command.words.first()?.text());
+        if let Some(name) = names.find(|name| runs_only_alone(name)) {
+            return Err(Refusal::OnlyAlone(name.into()));
+        }
     }
     Ok(())
 }
@@ -421,25 +513,49 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Reads all commands.
-    fn line(&mut self) -> Result<Vec<Command>, Refusal> {
+    /// Reads all pipelines.
+    fn line(&mut self) -> Result<Vec<Pipeline>, Refusal> {
+        let mut pipelines = Vec::new();
+        // The pipeline that is not finished yet.
+        let mut condition = Condition::Always;
         let mut commands = Vec::new();
         let mut before = Separator::Semicolon;
         loop {
             self.expects_command = true;
             let command = self.command()?;
             let after = self.separator();
-            match command {
-                Some(command) => commands.push(Command {
-                    needs_success: before == Separator::And,
-                    ..command
-                }),
-                None if after != Separator::End => return Err(Refusal::NoCommand),
-                None if before == Separator::And => return Err(Refusal::LastAnd),
-                None => {}
+            match (command, after, before) {
+                (Some(command), ..) => commands.push(command),
+                (None, Separator::End, Separator::Semicolon | Separator::End) => {
+                    return Ok(pipelines);
+                }
+                (None, Separator::End, Separator::And) => {
+                    return Err(Refusal::LastOperator("&&"));
+                }
+                (None, Separator::End, Separator::Or) => {
+                    return Err(Refusal::LastOperator("||"));
+                }
+                (None, Separator::End, Separator::Pipe) => {
+                    return Err(Refusal::LastOperator("|"));
+                }
+                (None, ..) => return Err(Refusal::NoCommand),
+            }
+            let next = match after {
+                Separator::Pipe => None,
+                Separator::End | Separator::Semicolon => Some(Condition::Always),
+                Separator::And => Some(Condition::Success),
+                Separator::Or => Some(Condition::Failure),
+            };
+            if let Some(next) = next {
+                check_pipeline(&commands)?;
+                pipelines.push(Pipeline {
+                    condition,
+                    commands: core::mem::take(&mut commands),
+                });
+                condition = next;
             }
             if after == Separator::End {
-                return Ok(commands);
+                return Ok(pipelines);
             }
             before = after;
         }
@@ -447,10 +563,15 @@ impl<'a> Parser<'a> {
 
     /// Reads what [`command`](Self::command) has stopped at.
     fn separator(&mut self) -> Separator {
-        match self.next() {
-            None => Separator::End,
-            Some(';') => Separator::Semicolon,
-            Some(_) => {
+        match (self.next(), self.peek()) {
+            (None, _) => Separator::End,
+            (Some(';'), _) => Separator::Semicolon,
+            (Some('|'), Some('|')) => {
+                self.next();
+                Separator::Or
+            }
+            (Some('|'), _) => Separator::Pipe,
+            (Some(_), _) => {
                 // `command` stops at a `&` only if there are two.
                 self.next();
                 Separator::And
@@ -458,7 +579,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Reads one command up to a `;`, a `&&` or the end. Returns `None` if there is nothing.
+    /// Reads one command up to a `;`, `&&`, `||`, `|` or the end. Returns `None` if there is
+    /// nothing.
     fn command(&mut self) -> Result<Option<Command>, Refusal> {
         let mut command = Command::default();
         loop {
@@ -470,16 +592,21 @@ impl<'a> Parser<'a> {
                     Some('>') => return Err(Refusal::OtherRedirection),
                     _ => return Err(Refusal::Background),
                 },
-                Some('|') => return Err(Refusal::Pipe),
+                Some('|') => match self.peek_second() {
+                    Some('&') => return Err(Refusal::PipeForBoth),
+                    _ => break,
+                },
                 Some(bracket @ ('(' | ')')) => return Err(Refusal::Group(bracket)),
-                Some('<' | '>') => {
-                    self.expects_command = false;
-                    let redirection = self.redirection()?;
-                    command.redirections.push(redirection);
-                    self.expects_command = command.words.is_empty();
-                }
+                Some('<' | '>') => self.redirection(Output::Stdout, &mut command)?,
                 Some(_) => {
                     let word = self.word()?;
+                    if word.is_stream {
+                        if word.bare != "2" || self.peek() != Some('>') {
+                            return Err(Refusal::OtherRedirection);
+                        }
+                        self.redirection(Output::Stderr, &mut command)?;
+                        continue;
+                    }
                     if command.words.is_empty() {
                         word.check_first()?;
                     }
@@ -496,8 +623,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Reads `<`, `>` or `>>`, and the name behind it.
-    fn redirection(&mut self) -> Result<Redirection, Refusal> {
+    /// Reads `<`, `>` or `>>`, and the name behind it, and adds this to a command. `output` is
+    /// the stream for the last two.
+    fn redirection(&mut self, output: Output, command: &mut Command) -> Result<(), Refusal> {
+        self.expects_command = false;
         let kind = match (self.next(), self.peek()) {
             (Some('<'), Some('<' | '>' | '&')) | (_, Some('&' | '|')) => {
                 return Err(Refusal::OtherRedirection);
@@ -508,9 +637,9 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(), Some('&' | '|')) {
                     return Err(Refusal::OtherRedirection);
                 }
-                RedirectionKind::Append
+                RedirectionKind::Append(output)
             }
-            _ => RedirectionKind::Replace,
+            _ => RedirectionKind::Replace(output),
         };
         self.skip();
         match self.peek() {
@@ -518,11 +647,18 @@ impl<'a> Parser<'a> {
             Some(bracket @ ('(' | ')')) => return Err(Refusal::Group(bracket)),
             Some(_) => {}
         }
-        let name = self.word()?.word;
-        if name.has_star() {
+        let name = self.word()?;
+        if name.is_stream {
+            // Here, bash does not even accept a 2.
+            return Err(Refusal::OtherRedirection);
+        }
+        if name.word.has_star() {
             return Err(Refusal::StarInRedirection);
         }
-        Ok(Redirection { kind, name })
+        let name = name.word;
+        command.redirections.push(Redirection { kind, name });
+        self.expects_command = command.words.is_empty();
+        Ok(())
     }
 
     /// Reads a word. There is one, because the next character is no space and nothing that ends
@@ -564,11 +700,7 @@ impl<'a> Parser<'a> {
                 bare.push(next);
             }
         }
-        // `2>` is another redirection, and not the word `2`.
         let is_number = is_bare && bare.bytes().all(|byte| byte.is_ascii_digit());
-        if is_number && matches!(self.peek(), Some('<' | '>')) {
-            return Err(Refusal::OtherRedirection);
-        }
         if self.is_unfinished && self.peek().is_none() {
             self.last = Some(WordAtEnd {
                 start,
@@ -580,6 +712,7 @@ impl<'a> Parser<'a> {
             word,
             bare,
             is_bare,
+            is_stream: is_number && matches!(self.peek(), Some('<' | '>')),
         })
     }
 
