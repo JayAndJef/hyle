@@ -1,0 +1,173 @@
+//! What the printed characters and escape codes do. The library `vte` takes them apart.
+//!
+//! How `vte` 0.15.0 differs from `docs/spec/terminal.md`, and what makes up for it:
+//!
+//! | `vte` | Here |
+//! |---|---|
+//! | Calls `execute` for a byte from 128 to 159 that is no UTF-8, but also for the character with this number | [`print_bytes`] passes single bytes. Then these characters go to `print`, and only wrong bytes to `execute` |
+//! | Loses characters if the end of a character that was split comes together with others | The same |
+//! | Calls `print` for the character 127 | [`Grid::put`] ignores it |
+//! | Notes numbers above 65,535 as 65,535 | No row or column is so high |
+//! | Reports more than 32 numbers with `ignore` | The code is ignored |
+
+use core::slice;
+
+use protocol::screen::Cell;
+use vte::{Params, Parser, Perform};
+
+use super::Grid;
+
+/// Prints bytes. A character or a code can go on with the next call.
+pub(crate) fn print_bytes(parser: &mut Parser, grid: &mut Grid, bytes: &[u8]) {
+    for byte in bytes {
+        // One at a time, for the reasons above.
+        parser.advance(grid, slice::from_ref(byte));
+    }
+}
+
+impl Perform for Grid {
+    fn print(&mut self, character: char) {
+        self.put(character);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            8 => {
+                self.cursor.is_behind = false;
+                self.cursor.column = self.cursor.column.saturating_sub(1);
+            }
+            9 => self.tab(),
+            10 => self.end_row(),
+            13 => self.move_to(self.cursor.row, 0),
+            // Not the characters with these numbers, but bytes that are no UTF-8.
+            0x80..=0x9f => self.print(char::REPLACEMENT_CHARACTER),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        // Numbers with `:` between them belong together. No code that matters here has them.
+        if ignore || params.iter().any(|numbers| numbers.len() != 1) {
+            return;
+        }
+        let mut numbers = params.iter().flatten().copied();
+        match (intermediates, action) {
+            ([], 'm') => self.change_look(numbers),
+            ([], _) => {
+                let first = numbers.next().unwrap_or(0);
+                self.carry_out(action, first, numbers.next().unwrap_or(0));
+            }
+            ([b'?'], 'h' | 'l') => {
+                for number in numbers {
+                    self.switch(number, action == 'h');
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Grid {
+    /// Moves the cursor or clears cells. A number that is missing is 0, which means 1 for all
+    /// codes that move.
+    fn carry_out(&mut self, action: char, first: u16, second: u16) {
+        let count = usize::from(first.max(1));
+        let place = count - 1;
+        let (row, column) = (self.cursor.row, self.cursor.column);
+        match action {
+            'A' => self.move_to(row.saturating_sub(count), column),
+            'B' => self.move_to(row + count, column),
+            'C' => self.move_to(row, column + count),
+            'D' => self.move_to(row, column.saturating_sub(count)),
+            'G' => self.move_to(row, place),
+            'd' => self.move_to(place, column),
+            'H' | 'f' => self.move_to(place, usize::from(second.max(1)) - 1),
+            'J' => self.clear_screen(first),
+            'K' => self.clear_row(first),
+            _ => {}
+        }
+    }
+
+    /// Carries out the code `J`.
+    fn clear_screen(&mut self, which: u16) {
+        let row = self.cursor.row;
+        let rows = match which {
+            0 => row + 1..self.rows,
+            1 => 0..row,
+            2 | 3 => 0..self.rows,
+            _ => return,
+        };
+        for row in rows {
+            self.clear(row, 0..self.columns);
+        }
+        match which {
+            // The rest of the row with the cursor.
+            0 | 1 => self.clear_row(which),
+            3 => self.forget_history(),
+            _ => {}
+        }
+    }
+
+    /// Carries out the code `K`.
+    fn clear_row(&mut self, which: u16) {
+        let column = self.cursor.column;
+        let columns = match which {
+            0 => column..self.columns,
+            1 => 0..column + 1,
+            2 => 0..self.columns,
+            _ => return,
+        };
+        self.clear(self.cursor.row, columns);
+    }
+
+    /// Carries out the code `m`. As on other systems, a number without a meaning here does not
+    /// keep the others from working.
+    fn change_look(&mut self, mut numbers: impl Iterator<Item = u16>) {
+        let from = |number: u16, first| u8::try_from(number - first).unwrap_or(0);
+        while let Some(number) = numbers.next() {
+            let look = &mut self.look;
+            match number {
+                0 => *look = Cell::default(),
+                1 => look.bold = true,
+                4 => look.underlined = true,
+                7 => look.exchanged = true,
+                22 => look.bold = false,
+                24 => look.underlined = false,
+                27 => look.exchanged = false,
+                30..=37 => look.colour = from(number, 30),
+                38 => look.colour = one_of_256(&mut numbers).unwrap_or(look.colour),
+                39 => look.colour = Cell::COLOUR,
+                40..=47 => look.behind = from(number, 40),
+                48 => look.behind = one_of_256(&mut numbers).unwrap_or(look.behind),
+                49 => look.behind = Cell::BEHIND,
+                // The brighter ones start with 8.
+                90..=97 => look.colour = from(number, 82),
+                100..=107 => look.behind = from(number, 92),
+                _ => {}
+            }
+        }
+    }
+
+    /// Carries out the codes `?h` and `?l`.
+    fn switch(&mut self, number: u16, is_on: bool) {
+        match (number, is_on) {
+            (25, _) => self.is_cursor_shown = is_on,
+            (1049, true) => self.enter_second(),
+            (1049, false) => self.leave_second(),
+            _ => {}
+        }
+    }
+}
+
+/// Reads what follows 38 or 48. Returns `None` for a colour that the screen does not have.
+fn one_of_256(numbers: &mut impl Iterator<Item = u16>) -> Option<u8> {
+    match numbers.next()? {
+        5 => u8::try_from(numbers.next()?).ok(),
+        2 => {
+            // Red, green and blue. Otherwise they would count as codes of their own.
+            numbers.nth(2);
+            None
+        }
+        _ => None,
+    }
+}
