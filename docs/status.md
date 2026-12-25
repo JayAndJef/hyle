@@ -41,7 +41,9 @@ A second image boots the kernel with a program that tests the kernel alone.
 - A shell that ends at once without a crash is started again without limit.
 - The keyboard must be PS/2, with the US layout. USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
-- A program that is told to clear the screen thousands of times in one request keeps its terminal busy for about a tenth of a second, as measured on the host.
+- One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
+- One program can use up all of the room for files. The file server also never gives back the memory for names and admissions, so it can serve fewer programs after somebody has used much of it.
+- `sleep` begins again if the clock server crashes meanwhile.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 
 ## What the checks do not cover
@@ -60,7 +62,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried is the real one,** with 24 programs. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
-- **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `init` in QEMU.
+- **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **The test of the root program has 160 MiB of RAM,** and the one that presses keys has 512 MiB, always with BIOS, and with hardware virtualisation if the computer allows it. The real system was tried by hand with 96 MiB to 4 GiB, with UEFI, and without virtualisation. It was never tried with 4,096 programs at once.
 - **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.

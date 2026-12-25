@@ -309,4 +309,4 @@ The root program uses [the loop of the runtime](runtime.md#many-replies) for man
 - **The process server** has a model and random sequences of its own. The real memory server does the work on `Fake`. The model takes over what it says about RAM, and checks everything else.
 - **Families** of random shape end in random order, while requests come between the steps. After each step, all links must fit together. At the end, nothing may be left.
 - **The specification,** sentence by sentence, in single tests. One tries every order in which the owner and the borrower of a Page use it, give it back, and end.
-- **In QEMU,** `init` is a test program.
+- **In QEMU,** `user/system-test` takes the place of `init`.

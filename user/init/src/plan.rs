@@ -111,14 +111,18 @@ impl Program {
         }
     }
 
-    /// Returns how much memory it gets. A server that has a buffer for each client needs 16
-    /// Pages for each of them. A shell needs most of its share for the tools.
+    /// Returns how much memory it gets, on a screen with `width` pixels in a row. A server that
+    /// has a buffer for each client needs 16 Pages for each of them. A shell needs most of its
+    /// share for the tools.
+    ///
+    /// A terminal keeps 1,000 old lines and two screens, with up to 16 bytes for each character.
+    /// The smallest characters are 8 pixels wide, so that is 0.6 Pages for each pixel of a row.
     #[must_use]
-    pub const fn share(self) -> Share {
+    pub const fn share(self, width: u32) -> Share {
         match self {
             Self::Log | Self::Clock | Self::Keyboard | Self::Power => Share::Pages(500),
             Self::Screen => Share::Pages(1_500),
-            Self::Terminal(_) => Share::Pages(2_000),
+            Self::Terminal(_) => Share::Pages(1_600 + width as u64 * 3 / 5),
             Self::Files => Share::Sixths(2),
             Self::Shell(_) => Share::Sixths(1),
         }
@@ -220,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_shares_are_a_whole() {
-        let sixths = Program::ALL.map(|program| match program.share() {
+        let sixths = Program::ALL.map(|program| match program.share(1_280) {
             Share::Pages(_) => 0,
             Share::Sixths(sixths) => sixths,
         });

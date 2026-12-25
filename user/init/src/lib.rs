@@ -60,7 +60,13 @@ const OWN_PAGES: u64 = 1_000;
 
 /// How many Pages of its limit the file server needs for itself and for the buffers of its
 /// clients. The others are for files.
+///
+/// It also needs PageTables and lists for the bytes of files, which take about 1 Page for every
+/// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
 const FILES_OWN_PAGES: u64 = 2_500;
+
+/// How few Pages for files the file server accepts.
+const LEAST_FILES: u64 = 3;
 
 /// How many Pages of memory a program gets at least, whatever its share is.
 const LEAST_PAGES: u64 = 200;
@@ -161,14 +167,15 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         root.listen(notification)?;
         let usage = root.usage()?;
         let free = usage.limit.get().saturating_sub(usage.used);
+        let screen = root.screen()?;
+        let width = screen.map_or(0, |screen| screen.width);
         let taken: u64 = Program::ALL
-            .map(|program| match program.share() {
+            .map(|program| match program.share(width) {
                 Share::Pages(pages) => pages,
                 Share::Sixths(_) => 0,
             })
             .iter()
             .sum();
-        let screen = root.screen()?;
         let mut init = Self {
             root,
             system,
@@ -371,7 +378,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let file = self.archive.file(program.file()).ok_or(Problem::NoFile)?;
         let mut services = Vec::new();
         program.services(|name, permission| services.push((name, permission)));
-        let pages = match program.share() {
+        let width = self.screen.map_or(0, |screen| screen.width);
+        let pages = match program.share(width) {
             Share::Pages(pages) => pages,
             Share::Sixths(sixths) => (self.shared_pages / 6).saturating_mul(sixths),
         };
@@ -430,7 +438,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             Program::Log | Program::Clock | Program::Power => return Ok(None),
             Program::Keyboard => None,
             Program::Files => {
-                let limit = pages.saturating_sub(FILES_OWN_PAGES).max(1);
+                let own = FILES_OWN_PAGES.saturating_add(pages / 64);
+                let limit = pages.saturating_sub(own).max(LEAST_FILES);
                 Some(format!("limit={limit}"))
             }
             Program::Screen => {
