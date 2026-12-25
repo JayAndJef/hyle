@@ -1,0 +1,207 @@
+//! `ps`, `free`, `date`, `sleep`, `clear`, `reboot`, `crash` and `spin`.
+
+use protocol::Error;
+use protocol::memory::Limit;
+use protocol::programs::{Priority, StartAddress};
+use protocol::start_page::Streams;
+use runtime::root::Root;
+
+use crate::others_on_paper::{ERRORS, OUTPUT};
+use crate::world::{TIME, World, name, ran, stream_at};
+
+#[test]
+fn ps_lists_all_programs() {
+    let world = World::new();
+    let init = Root::with_calls(world.root.client(1));
+    let create = |text| {
+        let limit = Limit::new(100).unwrap();
+        let program = init
+            .create(limit, Priority::new(5).unwrap(), false)
+            .unwrap();
+        init.set_name(program, name(text)).unwrap();
+        program
+    };
+    let (_, running, ended) = (create("new-one"), create("a-long-name"), create("ended"));
+    let start = StartAddress::new(0x40_0000).unwrap();
+    init.begin(running, start, 0).unwrap();
+    init.begin(ended, start, 0).unwrap();
+    init.stop(ended).unwrap();
+    // 1 is `init`, 2 to 5 are the servers, and 100 is `ps`. How much `init` has depends on the
+    // buffers of the servers.
+    let ran = world.run("ps");
+    let pages = init.next_program(0).unwrap().unwrap().pages;
+    let table = format!(
+        "\
+NUMBER  CREATOR  STATE     KIB  NAME
+     1        0  running  {:>4}  init
+     2        1  running   384  -
+     3        1  running   320  -
+     4        1  running   320  -
+     5        1  running   320  -
+   100        1  running   320  -
+  1000        1  new       320  new-one
+  1001        1  running   320  a-long-name
+  1002        1  ended     320  ended
+",
+        pages * 4
+    );
+    assert_eq!(ran.out, table);
+    assert_eq!((ran.result, ran.errors.as_str()), (0, ""));
+}
+
+#[test]
+fn free_says_how_much_ram_there_is() {
+    let world = World::new();
+    let init = Root::with_calls(world.root.client(1));
+    let ran = world.run("free");
+    let overview = init.overview().unwrap();
+    let lines: Vec<Vec<&str>> = ran
+        .out
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(lines[0], ["total", "used", "free"]);
+    let numbers: Vec<u64> = lines[1][1..]
+        .iter()
+        .map(|number| number.parse().unwrap())
+        .collect();
+    assert_eq!((lines[1][0], lines.len()), ("RAM:", 2));
+    assert_eq!(numbers[0], overview.pages * 4);
+    assert_eq!(numbers[1] + numbers[2], numbers[0]);
+    // The columns are straight.
+    let ends = |line: &str, word: &str| line.find(word).unwrap() + word.len();
+    let (head, row) = ran.out.split_once('\n').unwrap();
+    assert_eq!(ends(head, "total"), ends(row, lines[1][1]));
+    assert_eq!(head.len(), row.trim_end().len());
+}
+
+#[test]
+fn an_error_of_the_root_program_is_no_empty_table() {
+    let world = World::new();
+    let streams = || Streams {
+        stdin: None,
+        stdout: stream_at("terminal/1", OUTPUT),
+        stderr: stream_at("terminal/1", ERRORS),
+    };
+    // `ps` has asked for the first program and its name when the second one fails.
+    for (tool, after, what) in [
+        ("ps", 0, "the list of programs"),
+        ("ps", 2, "the list of programs"),
+        ("free", 0, "the RAM"),
+    ] {
+        world.root.server().refuse_after(after, Error::NotAllowed);
+        let ran = world.run_with_streams(&[tool], streams());
+        let message = format!("{tool}: {what}: not allowed\n");
+        assert_eq!(ran, self::ran(1, "", &message));
+    }
+}
+
+#[test]
+fn date_prints_the_time_of_the_clock() {
+    let world = World::new();
+    assert_eq!(TIME, 1_782_604_800);
+    assert_eq!(
+        world.run("date"),
+        ran(0, "Sun Jun 28 00:01:01 UTC 2026\n", "")
+    );
+    world.end(4);
+    world.fails("date", "date: the clock: not found");
+    world.fails("sleep 1", "sleep: the clock: not found");
+}
+
+#[test]
+fn sleep_waits_for_all_numbers_together() {
+    let world = World::new();
+    for line in [
+        "sleep 1",
+        "sleep 0.5",
+        "sleep .0001",
+        "sleep 0",
+        "sleep 1 0.25 2",
+        "sleep -- 3",
+    ] {
+        world.quietly(line);
+    }
+    assert_eq!(world.pauses(), [1_000, 500, 1, 3_250, 3_000]);
+    // 50 days are more than one request can say.
+    world.quietly("sleep 4320000");
+    assert_eq!(
+        world.pauses()[5..],
+        [
+            u32::MAX,
+            4_320_000_000_u64.wrapping_sub(u64::from(u32::MAX)) as u32
+        ]
+    );
+}
+
+#[test]
+fn sleep_waits_only_if_all_numbers_are_right() {
+    let world = World::new();
+    for (line, message) in [
+        ("sleep", "it needs a number of seconds"),
+        ("sleep x", "x: no number of seconds"),
+        ("sleep 1 2s", "2s: no number of seconds"),
+        ("sleep ''", ": no number of seconds"),
+        ("sleep -1", "-1: there is no such option"),
+        ("sleep 1 -x", "-x: there is no such option"),
+    ] {
+        world.fails(line, &format!("sleep: {message}"));
+    }
+    assert!(world.pauses().is_empty());
+    world.refuse_time(Error::LimitReached);
+    world.fails(
+        "sleep 1",
+        "sleep: the clock: too many programs or files are in use",
+    );
+}
+
+#[test]
+fn clear_moves_the_cursor_and_forgets_all_lines() {
+    let world = World::new();
+    assert_eq!(world.run("clear"), ran(0, "\x1b[H\x1b[2J\x1b[3J", ""));
+}
+
+#[test]
+fn reboot_asks_the_power_server() {
+    let world = World::new();
+    // On paper, the computer goes on.
+    world.fails(
+        "reboot",
+        "reboot: this computer cannot be restarted by a program",
+    );
+    assert_eq!(world.restarts(), 1);
+}
+
+#[test]
+fn a_tool_without_arguments_does_nothing_if_there_is_one() {
+    let world = World::new();
+    for tool in ["ps", "free", "date", "clear", "reboot", "crash", "spin"] {
+        world.fails(
+            &format!("{tool} x"),
+            &format!("{tool}: x: this tool has no arguments"),
+        );
+        world.fails(
+            &format!("{tool} -x"),
+            &format!("{tool}: -x: there is no such option"),
+        );
+        world.fails(
+            &format!("{tool} --help"),
+            &format!("{tool}: --help: there is no such option"),
+        );
+        world.fails(
+            &format!("{tool} -- -x"),
+            &format!("{tool}: -x: this tool has no arguments"),
+        );
+    }
+    assert_eq!(world.restarts(), 0);
+}
+
+/// The memory on paper stays readable after it was given back. So this shows only that the
+/// tool gets that far.
+#[test]
+fn crash_reads_memory_that_it_has_given_back() {
+    let world = World::new();
+    world.fails("crash", "crash: it could read memory that it does not have");
+    let requests = world.root.server().requests().len();
+    assert!(requests > 0);
+}
