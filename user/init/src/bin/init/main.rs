@@ -3,7 +3,7 @@
 //! First it starts the log server, because nobody can print without it. Then it prints one line
 //! for each point that it has checked. If all is well, it prints how many such lines there
 //! were, and ends with 0. A failed check panics, which prints a line with `ERROR` and ends it
-//! with 101. If the log server does not start, only the code [`NO_LOG`] says so.
+//! with 357. If the log server does not start, only the code [`NO_LOG`] says so.
 //!
 //! What programs print, no program can check. `xtask` does that with the text of the serial
 //! port, and compares the number of lines.

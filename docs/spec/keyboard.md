@@ -38,7 +38,7 @@ A key is one number of 64 bits:
 
 F1 to F12 are `0x11_0011` to `0x11_001c`. No key has the number 0. The server ignores all other keys, and Shift, Ctrl, Alt and Caps Lock alone. The keys of the number block give what is printed on them, as if Num Lock were always on.
 
-A key that is held down comes again and again. The keyboard does that by itself.
+A key that is held down comes again and again. The keyboard does that by itself. Caps Lock changes only once until it is let go.
 
 ## Operations
 
