@@ -22,7 +22,12 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/root` | The root program, the first one that the kernel starts. It holds [the memory server and the process server](design/root.md) |
 | `user/example` | A small server with a client and tests, to copy. [Write your first server](guide/first-server.md) explains how |
 | `user/log` | [The log server](spec/log-server.md), which writes the text of all programs to the serial port |
-| `user/init` | The first program that the root program starts, and its helper. For now, both are a test of the whole system |
+| `user/init` | [The first program](spec/init.md), which starts all others |
+| `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting](spec/power.md) |
+| `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
+| `user/files` | [The file server](spec/files.md) |
+| `user/shell`, `user/tools` | [The shell](spec/shell.md) and [the programs in `/bin`](spec/tools.md) |
+| `user/system-test` | A test of the whole system: a first program that takes the place of `init`, and its helper |
 | `user/ktest` | The program that tests the kernel in QEMU |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
 | `legacy` | The previous kernel, where drivers and memory management ran inside the kernel. It still builds and is kept for reference |
@@ -36,10 +41,12 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask check` | Runs the quick checks |
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
-| `cargo xtask qemu --os` | Boots the whole system in QEMU |
+| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal |
+| `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
+| `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask docs` | Builds this site into `target/site` |
 | `cargo xtask trust` | Lists what the checks accept without proof: assumptions, skipped tests and silenced warnings |
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`init`](api-init/init/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`files`](api/files/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).

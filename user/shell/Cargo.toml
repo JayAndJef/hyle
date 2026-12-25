@@ -1,0 +1,31 @@
+[package]
+name = "shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "shell"
+path = "src/bin/shell.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["heap"] }
+
+[dev-dependencies]
+files = { path = "../files" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+terminal = { path = "../terminal" }
+
+[lints]
+workspace = true

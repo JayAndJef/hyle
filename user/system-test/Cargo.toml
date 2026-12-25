@@ -1,0 +1,40 @@
+[package]
+name = "system-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+# What the test and its `helper` share. Neither can run on another system, so there are no tests
+# for `cargo test`.
+[lib]
+name = "orders"
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "system-test"
+path = "src/bin/system_test/main.rs"
+test = false
+
+[[bin]]
+name = "helper"
+path = "src/bin/helper/main.rs"
+test = false
+
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+archive = { path = "../../crates/archive" }
+example = { path = "../example" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["program", "panic-handler", "heap"] }
+
+[lints]
+workspace = true

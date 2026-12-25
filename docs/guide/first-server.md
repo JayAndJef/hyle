@@ -4,7 +4,7 @@ This page leads from an empty folder to a tested server with a client. The serve
 
 You need to know what an [Endpoint, a Reply and a Notification](../spec/messages.md) are, and to have read [the protocol for servers](../spec/protocol.md).
 
-**Not done:** nothing starts your server by itself. `init` is still a test, so step 6 starts the server from there.
+**Not done:** nothing starts your server by itself. Step 6 starts it from `user/system-test`, the test of the root program. To make it a part of locOS, add it to the table in `user/init/src/plan.rs`.
 
 **What we copy from:** `user/example` is a complete server with a client, a buffer and tests. This page builds a smaller one in the same form. If something is missing here, look there.
 
@@ -428,11 +428,11 @@ RUSTFLAGS="-C relocation-model=static" cargo build -p counter --features program
 
 The target has the name of Linux, but [nothing of Linux gets in](../design/boot.md).
 
-**To run them,** they must be in [the archive](../spec/archive.md), and `init` has to start them:
+**To run them,** they must be in [the archive](../spec/archive.md), and the first program has to start them. Until `init` knows them, `user/system-test` can take its place:
 
-1. In `xtask/src/run.rs`, add `"-p"`, `"counter"`, `"--features"` and `"counter/program"` to `INIT_PACKAGES`, and make the number in its type higher by 4.
-2. In `xtask/src/qemu.rs`, add `counter-server` and `counter-client` to the names in `files_for_system`.
-3. Add this function to the `impl Init` in `user/init/src/bin/init/services.rs`, and call it in `main` with `init.count();`, next to `init.exchange();`:
+1. In `xtask/src/run.rs`, add `"-p"`, `"counter"`, `"--features"` and `"counter/program"` to `PROGRAM_PACKAGES`, and make the number in its type higher by 4.
+2. In `xtask/src/qemu.rs`, add `("counter-server", "counter-server")` and the same for `counter-client` to `TEST_FILES`, and make the number in its type higher by 2.
+3. Add this function to the `impl Init` in `user/system-test/src/bin/system_test/services.rs`, and call it in `main` with `init.count();`, next to `init.exchange();`:
 
 ```rust,ignore
     /// Runs the counter server with a client.
@@ -465,7 +465,7 @@ At the end, run `cargo fmt` and then `cargo xtask check`. It shows whether anyth
 | A module with its requests and answers | `crates/protocol/src` |
 | A folder with the library, its programs and its tests | `user`, and a line in `Cargo.toml` |
 | Tests for each operation and each error, and for a client that ends | `tests` in that folder |
-| A test in the real system, started by `init` | `user/init` |
+| A test in the real system | `user/system-test`, which takes the place of `init` |
 
 ## Rules that the compiler does not check
 
@@ -483,6 +483,6 @@ At the end, run `cargo fmt` and then `cargo xtask check`. It shows whether anyth
 | A buffer for more than 32 bytes | `user/example/src/capitals.rs` for the protocol, and `Clients::open_buffer` |
 | Two protocols in one server | `Either` in `user/example/src/lib.rs` |
 | A device, behind a trait so that tests can take its place | `user/log`: `src/output.rs`, `src/bin/server.rs` and `tests/server.rs` |
-| Requests that are answered later | `user/init/src/bin/helper/post_server.rs`, and [keeping a request](../design/runtime.md#keeping-a-request) |
+| Requests that are answered later | `user/system-test/src/bin/helper/post_server.rs`, and [keeping a request](../design/runtime.md#keeping-a-request) |
 | `Vec` and `String` | The feature `heap` of the runtime |
 | What the stand-ins can do | [Testing a server](../design/runtime.md#testing-a-server) |

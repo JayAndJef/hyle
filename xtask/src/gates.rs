@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use crate::run::{INIT_PACKAGES, KERNEL_TARGET, PROGRAM_TARGET, command, logged, read_log};
-use crate::{Result, docs, prose, qemu, trust};
+use crate::run::{KERNEL_TARGET, PROGRAM_PACKAGES, PROGRAM_TARGET, command, logged, read_log};
+use crate::{Result, docs, prose, qemu, system, trust};
 
 /// The nightly compiler Miri needs. The crates themselves build with stable Rust.
 const MIRI_TOOLCHAIN: &str = "+nightly-2026-12-01";
@@ -40,8 +40,15 @@ struct Gate {
     run: fn() -> Result<String>,
 }
 
+/// Uses the whole system through its keyboard and its screen, in both builds.
+fn test_system() -> Result<String> {
+    let builds = [qemu::Build::Debug, qemu::Build::Release];
+    let results: Result<Vec<_>> = builds.into_iter().map(system::test).collect();
+    results.map(|results| results.join("; "))
+}
+
 /// Every gate.
-const GATES: [Gate; 13] = [
+const GATES: [Gate; 14] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -96,6 +103,11 @@ const GATES: [Gate; 13] = [
         name: "qemu",
         stage: Stage::Last,
         run: qemu::boot_all,
+    },
+    Gate {
+        name: "system",
+        stage: Stage::Last,
+        run: test_system,
     },
     Gate {
         name: "sequences",
@@ -188,7 +200,7 @@ fn clippy() -> Result<String> {
         "--exclude",
         "ktest",
         "--exclude",
-        "init",
+        "system-test",
         "--all-targets",
     ];
     cargo("clippy", &[&args[..], &["--", "-D", "warnings"]].concat())
@@ -207,7 +219,7 @@ fn clippy_kernel() -> Result<String> {
     let args = ["clippy", "--target", PROGRAM_TARGET];
     cargo(
         "clippy-init",
-        &[&args[..], &INIT_PACKAGES, &strict].concat(),
+        &[&args[..], &PROGRAM_PACKAGES, &strict].concat(),
     )?;
     let root = ["-p", "root", "--features", "program"];
     cargo("clippy-root", &[&args[..], &root, &strict].concat())
@@ -224,7 +236,7 @@ fn test() -> Result<String> {
             "--exclude",
             "ktest",
             "--exclude",
-            "init",
+            "system-test",
         ],
     )?;
     let log = read_log("test")?;

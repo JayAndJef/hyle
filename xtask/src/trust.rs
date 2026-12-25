@@ -20,19 +20,22 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 17] = [
+const GUARDED: [&str; 20] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
     "crates/kcore/tests",
     "crates/kcore/proofs",
     "user/example/tests",
-    "user/init",
+    "user/system-test",
     "user/ktest",
     "user/log/tests",
     "user/root/tests",
     "user/runtime/tests",
     "user/clock/tests",
+    "user/init/tests",
+    "user/shell/tests",
+    "user/tools/tests",
     "user/files/tests",
     "user/keyboard/tests",
     "user/power/tests",
@@ -42,16 +45,20 @@ const GUARDED: [&str; 17] = [
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
 /// that end with one of the others may contain it. If there are no others, none may.
-const UNSAFE: [(&str, &[&str]); 11] = [
+const UNSAFE: [(&str, &[&str]); 14] = [
     ("crates", &["mem.rs"]),
     ("user/root", &["window.rs"]),
     (
         "user/runtime",
         &["buffer.rs", "heap.rs", "kernel.rs", "memory.rs", "start.rs"],
     ),
-    ("user/init", &["forbidden.rs", "init/main.rs"]),
+    ("user/system-test", &["forbidden.rs", "system_test/main.rs"]),
     ("user/log", &[]),
     ("user/clock", &[]),
+    // It reads the archive, which the root program has put into its memory.
+    ("user/init", &["bin/init.rs"]),
+    ("user/shell", &[]),
+    ("user/tools", &[]),
     ("user/files", &[]),
     ("user/keyboard", &[]),
     ("user/power", &[]),

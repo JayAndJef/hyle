@@ -4,13 +4,16 @@
 //! Output is short, because agents read it too. A passing gate prints one line.
 //! A failing one prints `ERROR`, the reason and the path of its full log.
 
+mod control;
 mod docs;
 mod gates;
 mod lexer;
+mod picture;
 mod prose;
 mod qemu;
 mod run;
 mod sources;
+mod system;
 mod trust;
 
 use std::process::ExitCode;
@@ -44,7 +47,7 @@ enum Command {
         /// How many times, one after another
         #[arg(default_value_t = 1)]
         times: u32,
-        /// Boot the whole system instead: the root program, which starts `init`
+        /// Boot the test of the root program instead
         #[arg(long)]
         os: bool,
         /// Boot through UEFI instead of BIOS
@@ -62,6 +65,15 @@ enum Command {
         /// Use this computer's own processor. Only this can test AVX-512
         #[arg(long)]
         kvm: bool,
+    },
+    /// Opens locOS in a window. What the log server prints appears in this terminal
+    Run {
+        /// Compile without optimisations and with all debug checks
+        #[arg(long)]
+        debug: bool,
+        /// Boot through UEFI instead of BIOS
+        #[arg(long)]
+        uefi: bool,
     },
 }
 
@@ -94,7 +106,7 @@ fn run(command: &Command) -> Result {
             no_xsave,
             kvm,
         } => {
-            let image = if *os { Image::System } else { Image::KTEST };
+            let image = if *os { Image::SystemTest } else { Image::KTEST };
             let firmware = if *uefi {
                 Firmware::Uefi
             } else {
@@ -112,6 +124,15 @@ fn run(command: &Command) -> Result {
                 _ => Cpu::Max,
             };
             qemu::boot(*times, image, firmware, build, cpu).map(|summary| println!("{summary}"))
+        }
+        Command::Run { debug, uefi } => {
+            let firmware = if *uefi {
+                Firmware::Uefi
+            } else {
+                Firmware::Bios
+            };
+            let build = if *debug { Build::Debug } else { Build::Release };
+            qemu::open_window(firmware, build)
         }
     }
 }

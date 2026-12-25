@@ -1,0 +1,115 @@
+[package]
+name = "tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the programs. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "clear"
+path = "src/bin/clear.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "cp"
+path = "src/bin/cp.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "crash"
+path = "src/bin/crash.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "date"
+path = "src/bin/date.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "free"
+path = "src/bin/free.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "mkdir"
+path = "src/bin/mkdir.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "mv"
+path = "src/bin/mv.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "reboot"
+path = "src/bin/reboot.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "sleep"
+path = "src/bin/sleep.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "spin"
+path = "src/bin/spin.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["heap"] }
+
+[dev-dependencies]
+files = { path = "../files" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+terminal = { path = "../terminal" }
+
+[lints]
+workspace = true

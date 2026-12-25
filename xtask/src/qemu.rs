@@ -4,12 +4,14 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use crate::run::{INIT_PACKAGES, KERNEL_TARGET, PROGRAM_TARGET, command, logged, root, work_dir};
+use crate::run::{
+    KERNEL_TARGET, PROGRAM_PACKAGES, PROGRAM_TARGET, command, logged, root, work_dir,
+};
 
 /// The Limine bootloader, `v10.x-binary` at a fixed commit.
 const LIMINE_URL: &str = "https://github.com/limine-bootloader/limine.git";
@@ -41,7 +43,7 @@ impl Build {
     /// Returns the name of the folder in which cargo puts the results. The files
     /// of our images have it in their names too, so that a boot never uses an
     /// image of the other kind.
-    const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Debug => "debug",
             Self::Release => "release",
@@ -92,9 +94,13 @@ impl Cpu {
 pub enum Image {
     /// A program of `ktest` as the first program, and an archive that `ktest` reads.
     Ktest(&'static str),
-    /// The whole system: the root program, and an archive with `init` and the programs
+    /// The root program, and an archive with a test in the place of `init` and the programs
     /// that it starts.
+    SystemTest,
+    /// The whole system, as people use it.
     System,
+    /// The same with [`PROBE`] in `/bin`, and with a way to make a terminal crash.
+    SystemWithProbe,
 }
 
 impl Image {
@@ -104,8 +110,10 @@ impl Image {
     /// Returns the start of the names of its files, so that no boot uses another image.
     const fn name(self) -> &'static str {
         match self {
-            Self::Ktest(_) => "locos",
-            Self::System => "locos-system",
+            Self::Ktest(_) => "locos-ktest",
+            Self::SystemTest => "locos-system-test",
+            Self::System => "locos",
+            Self::SystemWithProbe => "locos-probe",
         }
     }
 
@@ -113,8 +121,14 @@ impl Image {
     const fn first_program(self) -> (&'static str, &'static str) {
         match self {
             Self::Ktest(program) => (KTEST, program),
-            Self::System => (ROOT, ROOT),
+            Self::SystemTest | Self::System | Self::SystemWithProbe => (ROOT, ROOT),
         }
+    }
+
+    /// Returns whether the kernel gets the feature `testing`. Only with it can the kernel end
+    /// QEMU, and the root program print.
+    const fn tests_kernel(self) -> bool {
+        matches!(self, Self::Ktest(_) | Self::SystemTest)
     }
 
     /// Returns how much RAM the computer gets.
@@ -124,9 +138,10 @@ impl Image {
             // test that wants to interrupt a long call.
             (Self::Ktest(_), Cpu::Host) => "2G",
             (Self::Ktest(_), _) => "512M",
-            // `init` uses all RAM several times. It is a little more than the root program
+            // The test uses all RAM several times. It is a little more than the root program
             // needs, so that this does not take too long.
-            (Self::System, _) => "160M",
+            (Self::SystemTest, _) => "160M",
+            (Self::System | Self::SystemWithProbe, _) => "512M",
         }
     }
 
@@ -141,7 +156,7 @@ impl Image {
                 registers,
                 has_log_server: false,
             },
-            Self::System => Expected {
+            Self::SystemTest | Self::System | Self::SystemWithProbe => Expected {
                 code: None,
                 start: INIT_PASSED,
                 end: INIT_PASSED.to_owned(),
@@ -251,6 +266,9 @@ struct Expected {
     has_log_server: bool,
 }
 
+/// The program that imitates a computer.
+const QEMU: &str = "qemu-system-x86_64";
+
 /// The program that tests the kernel, and its package.
 const KTEST: &str = "ktest";
 
@@ -343,8 +361,9 @@ pub fn boot_all() -> Result<String> {
             boot(1, Image::KTEST, firmware, build, Cpu::Max)
                 .map_err(|reason| format!("{} build, {name}: {reason}", build.name()))?;
         }
-        boot_system(build)
-            .map_err(|reason| format!("{} build, whole system: {reason}", build.name()))?;
+        boot_system(build).map_err(|reason| {
+            format!("{} build, test of the root program: {reason}", build.name())
+        })?;
     }
     let _lock = lock()?;
     let ktest = Image::KTEST;
@@ -400,20 +419,20 @@ pub fn boot_all() -> Result<String> {
     Ok(format!(
         "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
          without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
-         the whole system in both builds"
+         the test of the root program in both builds"
     ))
 }
 
-/// Boots the whole system, and once more on this computer's processor if that has AVX-512.
+/// Boots the test of the root program, and once more on this computer's processor if that has AVX-512.
 fn boot_system(build: Build) -> Result {
-    boot(1, Image::System, Firmware::Bios, build, Cpu::Max)?;
+    boot(1, Image::SystemTest, Firmware::Bios, build, Cpu::Max)?;
     if missing_for_avx_512().is_none() {
         let _lock = lock()?;
-        let iso = build_iso(Image::System, build)?;
+        let iso = build_iso(Image::SystemTest, build)?;
         boot_once(
             &iso,
-            pc(Image::System, Cpu::Host),
-            &Image::System.passes(Some(AVX_512)),
+            pc(Image::SystemTest, Cpu::Host),
+            &Image::SystemTest.passes(Some(AVX_512)),
         )
         .map_err(|reason| format!("with AVX-512: {reason}"))?;
     }
@@ -433,8 +452,7 @@ const fn pc(image: Image, cpu: Cpu) -> Computer {
 /// Returns what this computer lacks to test AVX-512, or `None` if it can. QEMU cannot
 /// imitate these registers, so the processor must have them.
 fn missing_for_avx_512() -> Option<&'static str> {
-    let kvm = File::options().read(true).write(true).open("/dev/kvm");
-    if kvm.is_err() {
+    if !has_kvm() {
         return Some("/dev/kvm cannot be used");
     }
     let processor = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -487,12 +505,119 @@ pub fn boot(
     Ok(format!("boots passed: {times}, {average:.1}s each"))
 }
 
+/// A virtual computer with the whole system that goes on until it is dropped.
+pub struct Machine {
+    /// QEMU.
+    vm: Child,
+    /// Keeps other VMs of ours from running.
+    _lock: File,
+}
+
+impl Machine {
+    /// Builds the whole system with [`PROBE`], and turns on a computer without a window. QEMU
+    /// opens its control socket at `socket`.
+    ///
+    /// # Errors
+    /// Fails if something cannot be built or started, or if another VM of ours is running.
+    pub fn start(build: Build, socket: &Path) -> Result<Self> {
+        let lock = lock()?;
+        let image = Image::SystemWithProbe;
+        let iso = build_iso(image, build)?;
+        let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
+        let mut qemu = memory_limited(QEMU);
+        // An old socket would let nobody in, and an old log would be mistaken for a new one.
+        let _ = fs::remove_file(socket);
+        let _ = fs::remove_file(serial_log()?);
+        qemu.args(["-M", PC])
+            .args(cpu.arguments())
+            .args(["-m", image.ram(cpu)])
+            .args(["-display", "none"])
+            .arg("-qmp")
+            .arg(format!("unix:{},server=on,wait=off", socket.display()))
+            .arg("-serial")
+            .arg(format!("file:{}", serial_log()?.display()))
+            .arg("-cdrom")
+            .arg(&iso);
+        let vm = qemu
+            .spawn()
+            .map_err(|e| format!("cannot start QEMU: {e}"))?;
+        Ok(Self { vm, _lock: lock })
+    }
+
+    /// Returns what the serial port has printed until now.
+    ///
+    /// # Errors
+    /// Fails if there is no folder for logs.
+    pub fn serial(&self) -> Result<String> {
+        serial_log().map(|log| read_serial(&log))
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // Both can fail only if QEMU has already gone.
+        let _ = self.vm.kill();
+        let _ = self.vm.wait();
+    }
+}
+
+/// Returns where the output of the serial port goes.
+fn serial_log() -> Result<PathBuf> {
+    Ok(work_dir()?.join("serial.log"))
+}
+
+/// Builds the whole system and opens it in a window, until somebody closes that. What the log
+/// server prints appears here.
+///
+/// # Errors
+/// Fails if something cannot be built or started, or if another VM of ours is running.
+pub fn open_window(firmware: Firmware, build: Build) -> Result {
+    let _lock = lock()?;
+    let iso = build_iso(Image::System, build)?;
+    let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
+    let mut qemu = memory_limited(QEMU);
+    qemu.args(["-M", PC])
+        .args(cpu.arguments())
+        .args(["-m", Image::System.ram(cpu)])
+        .args(["-name", "locOS"])
+        .args(["-serial", "stdio"])
+        .arg("-cdrom")
+        .arg(&iso);
+    use_firmware(&mut qemu, firmware)?;
+    let status = qemu
+        .status()
+        .map_err(|e| format!("cannot start QEMU: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("QEMU {status}"))
+    }
+}
+
+/// Reports whether this computer lets us use hardware virtualisation.
+fn has_kvm() -> bool {
+    let kvm = File::options().read(true).write(true).open("/dev/kvm");
+    kvm.is_ok()
+}
+
+/// Adds the arguments for QEMU that choose the firmware.
+fn use_firmware(qemu: &mut Command, firmware: Firmware) -> Result {
+    if firmware == Firmware::Uefi {
+        let code = fetch_ovmf()?.join("x64/code.fd");
+        qemu.arg("-drive").arg(format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            code.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Boots the image once. Only [`Cpu::Host`] uses hardware virtualisation.
 fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
-    let serial = work_dir()?.join("serial.log");
+    let serial = serial_log()?;
     // An old log must not be mistaken for output of this boot.
     let _ = fs::remove_file(&serial);
-    let mut qemu = memory_limited("qemu-system-x86_64");
+    let mut qemu = memory_limited(QEMU);
     qemu.args(["-M", computer.machine])
         .args(computer.cpu.arguments())
         .args(["-m", computer.ram])
@@ -504,13 +629,7 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         .arg(format!("file:{}", serial.display()))
         .arg("-cdrom")
         .arg(iso);
-    if computer.firmware == Firmware::Uefi {
-        let code = fetch_ovmf()?.join("x64/code.fd");
-        qemu.arg("-drive").arg(format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            code.display()
-        ));
-    }
+    use_firmware(&mut qemu, computer.firmware)?;
     let mut vm = qemu
         .spawn()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
@@ -706,19 +825,57 @@ fn files_for_ktest() -> Result<Vec<u8>> {
     write_archive(&[("hello", b"Hello, locOS!"), ("numbers", &numbers)])
 }
 
-/// Returns the archive for the whole system. `built` is the folder with the programs.
-fn files_for_system(built: &Path) -> Result<Vec<u8>> {
+/// The files in the archive of the system test: their names there, and those of the programs.
+const TEST_FILES: [(&str, &str); 5] = [
+    // The test takes the place of `init`.
+    ("init", "system-test"),
+    ("helper", "helper"),
+    ("log-server", "log-server"),
+    ("example-server", "example-server"),
+    ("example-client", "example-client"),
+];
+
+/// The programs that `init` starts, and `init` itself.
+const FILES: [(&str, &str); 9] = [
+    ("init", "init"),
+    ("log", "log-server"),
+    ("clock", "clock-server"),
+    ("files", "files-server"),
+    ("power", "power-server"),
+    ("keyboard", "keyboard-server"),
+    ("screen", "screen-server"),
+    ("terminal", "terminal-server"),
+    ("shell", "shell"),
+];
+
+/// The programs that `init` puts into `/bin`.
+const TOOLS: [&str; 15] = [
+    "cat", "clear", "cp", "crash", "date", "echo", "free", "ls", "mkdir", "mv", "ps", "reboot",
+    "rm", "sleep", "spin",
+];
+
+/// A tool that tries what it may not do. Only the test of the whole system has it.
+const PROBE: &str = "probe";
+
+/// Returns the archive for an image with the root program. `built` is the folder with the
+/// programs.
+fn files_for_system(image: Image, built: &Path) -> Result<Vec<u8>> {
+    let mut names: Vec<(String, &str)> = Vec::new();
+    let own = |(name, program): &(&str, &'static str)| ((*name).to_owned(), *program);
+    if image == Image::SystemTest {
+        names.extend(TEST_FILES.iter().map(own));
+    } else {
+        names.extend(FILES.iter().map(own));
+        names.extend(TOOLS.map(|tool| (format!("bin/{tool}"), tool)));
+    }
+    if image == Image::SystemWithProbe {
+        names.push((format!("bin/{PROBE}"), PROBE));
+    }
     let mut files = Vec::new();
-    for name in [
-        "init",
-        "helper",
-        "log-server",
-        "example-server",
-        "example-client",
-    ] {
-        let path = built.join(name);
+    for (name, program) in &names {
+        let path = built.join(program);
         let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        files.push((name, file));
+        files.push((name.as_str(), file));
     }
     let files: Vec<(&str, &[u8])> = files
         .iter()
@@ -739,14 +896,13 @@ fn write_archive(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
 fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     let limine = fetch_limine()?;
     let mut kernel = command("cargo", &["build", "-p", "kernel"]);
-    kernel
-        .args(["--target", KERNEL_TARGET])
-        // The kernel ends QEMU and prints for programs only with this.
-        .args(["--features", "testing"])
-        .env(
-            "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
-            "-C relocation-model=static",
-        );
+    kernel.args(["--target", KERNEL_TARGET]).env(
+        "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+        "-C relocation-model=static",
+    );
+    if image.tests_kernel() {
+        kernel.args(["--features", "testing"]);
+    }
     let build_programs = |packages: &[&str]| {
         let mut compile = command("cargo", &["build"]);
         compile
@@ -762,11 +918,14 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     let first = match image {
         Image::Ktest(_) => build_programs(&["-p", package]),
         // Without the feature, there is only the library.
-        Image::System => build_programs(&["-p", package, "--features", "program"]),
+        _ => build_programs(&["-p", package, "--features", "program"]),
     };
     let mut compile = vec![("kernel-build", kernel), ("first-program-build", first)];
-    if image == Image::System {
-        let mut others = build_programs(&INIT_PACKAGES);
+    if !matches!(image, Image::Ktest(_)) {
+        let mut others = build_programs(&PROGRAM_PACKAGES);
+        if image == Image::SystemWithProbe {
+            others.args(["--features", "terminal/testing"]);
+        }
         // The archive lies in RAM, and names of functions would make up most of it.
         others
             .env("CARGO_PROFILE_DEV_STRIP", "symbols")
@@ -797,7 +956,7 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     let archive = disc.join("boot/programs.archive");
     let files = match image {
         Image::Ktest(_) => files_for_ktest()?,
-        Image::System => files_for_system(&programs)?,
+        _ => files_for_system(image, &programs)?,
     };
     fs::write(&archive, files).map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
     copy(

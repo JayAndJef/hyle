@@ -42,9 +42,11 @@
 - [Devices](design/devices.md)
 - [The root program](design/root.md)
 - [The runtime](design/runtime.md)
+- [From a key to the screen](design/terminal.md)
 
 # Guide
 
+- [Write your first tool](guide/first-tool.md)
 - [Write your first server](guide/first-server.md)
 
 # Working on locOS

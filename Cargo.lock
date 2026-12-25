@@ -211,9 +211,11 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "archive",
- "example",
+ "files",
+ "proptest",
  "protocol",
  "runtime",
+ "terminal",
 ]
 
 [[package]]
@@ -437,6 +439,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shell"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "files",
+ "proptest",
+ "protocol",
+ "runtime",
+ "terminal",
+]
+
+[[package]]
 name = "spleen-font"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -460,6 +474,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-test"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "archive",
+ "example",
+ "protocol",
+ "runtime",
+]
+
+[[package]]
 name = "terminal"
 version = "0.1.0"
 dependencies = [
@@ -468,6 +493,18 @@ dependencies = [
  "protocol",
  "runtime",
  "vte",
+]
+
+[[package]]
+name = "tools"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "files",
+ "proptest",
+ "protocol",
+ "runtime",
+ "terminal",
 ]
 
 [[package]]
@@ -519,4 +556,5 @@ version = "0.1.0"
 dependencies = [
  "archive",
  "clap",
+ "spleen-font",
 ]

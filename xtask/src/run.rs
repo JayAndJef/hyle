@@ -14,12 +14,13 @@ pub const KERNEL_TARGET: &str = "x86_64-unknown-none";
 /// and nothing of Linux.
 pub const PROGRAM_TARGET: &str = "x86_64-unknown-linux-gnu";
 
-/// The arguments for cargo that name `init`, its helper, all servers, and the client of the
-/// example server. They cannot be built in one call with `ktest` or `root`: each of those has a
-/// panic handler of its own, and cargo would give all of them that of the runtime.
-pub const INIT_PACKAGES: [&str; 20] = [
+/// The arguments for cargo that name all programs which the root program can start: the test of
+/// the system with its helper, all servers, and the client of the example server. They cannot be
+/// built in one call with `ktest` or `root`: each of those has a panic handler of its own, and
+/// cargo would give all of them that of the runtime.
+pub const PROGRAM_PACKAGES: [&str; 26] = [
     "-p",
-    "init",
+    "system-test",
     "-p",
     "example",
     "-p",
@@ -36,8 +37,14 @@ pub const INIT_PACKAGES: [&str; 20] = [
     "screen",
     "-p",
     "terminal",
+    "-p",
+    "init",
+    "-p",
+    "shell",
+    "-p",
+    "tools",
     "--features",
-    "example/program,log/program,clock/program,files/program,keyboard/program,power/program,screen/program,terminal/program",
+    "init/program,shell/program,tools/program,example/program,log/program,clock/program,files/program,keyboard/program,power/program,screen/program,terminal/program",
 ];
 
 /// Returns the top folder of the repository.
