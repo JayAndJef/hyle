@@ -21,7 +21,7 @@ The tree starts at `/`. At the start, it has two folders:
 
 The server follows a path from name to name, and every folder on the way must exist, also before `..`. So `a/../b` is `b` only if there is a folder `a`.
 
-**A path must stay reachable.** Written from the top of the tree and without `.` and `..`, it can have 4,096 bytes.
+**A path must stay reachable.** Written from the top of the tree and without `.` and `..`, it can have 4,096 bytes, with the `/` at its start.
 
 **What a file has:** its bytes, a number that no other file or folder has at the same time, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a number and a time too: when something was last added to it, removed or renamed.
 
@@ -94,6 +94,8 @@ Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that 
 3. The caller sees nothing: `NotAllowed`.
 4. A folder on the way does not exist: `NotFound`. It is a file: `NotAFolder`. The first of these on the way counts.
 5. The whole path is too long: `PathTooLong`.
+
+Every operation for which the server has to remember something can also fail with `Full`, if its memory is nearly used up. Then nothing has changed.
 
 **To change something** in this page means: to make, remove or rename, or to open for writing. If the caller may only read, or the place is `/bin` or in it and the caller is not `init`, that is `NotAllowed`.
 
@@ -172,7 +174,7 @@ Errors, in order:
 
 1. Word 2 is not 1 or 2: `InvalidArgument` with 2.
 2. The path. It does not exist: `NotFound`.
-3. It is of the other kind: `IsAFolder` or `NotAFolder`.
+3. It is of the other kind: `IsAFolder` or `NotAFolder`. A path with `/` at its end never names a file: `NotAFolder`.
 4. It is the top folder of the caller, or `/home`, or the caller may not change something here: `NotAllowed`.
 5. The folder is not empty: `NotEmpty`.
 
@@ -190,12 +192,15 @@ The new path names the file or folder itself, and not a folder into which it goe
 Errors, in order:
 
 1. Both paths, first the old one.
-2. The old one does not exist: `NotFound`.
+2. The old one does not exist: `NotFound`. It is a file, and the old path ends with `/`: `NotAFolder`.
 3. It is the top folder of the caller, or `/home`, or the caller may not change something at one of the two places: `NotAllowed`.
 4. Both name the same file or folder: no error, and nothing changes.
 5. The new path lies in the folder that is to be renamed: `InvalidArgument` with 2.
 6. The new path names a folder and the old one a file: `IsAFolder`. The other way round, or the old one is a file and the new path ends with `/`: `NotAFolder`.
 7. The new path names a folder that is not empty: `NotEmpty`.
+8. Something in the folder would get [too long a path](#the-tree): `PathTooLong`. The server looks at everything in the folder for this, but only if its path becomes longer.
+
+The time of both folders changes, and not that of what is renamed. An empty `/home` can be replaced.
 
 ## look_up
 
@@ -230,7 +235,7 @@ Both paths are as the caller sees them. A second `admit_to` for the same program
 
 Errors, in order:
 
-1. The program is 0 or above 2^48 − 1, or is the caller: `InvalidArgument` with 1. Word 4 is not 1 or 3: 4. These two count before the paths.
+1. The program is 0 or above 2^48 − 1: `InvalidArgument` with 1. Word 4 is not 1 or 3: 4. The program is the caller: 1. All of these count before the paths.
 2. Both paths, first the one of the top folder. One does not exist: `NotFound`. One is a file: `NotAFolder`.
 3. The current folder does not lie in the top folder, and is not the same: `InvalidArgument` with 3.
 4. Word 4 is 3, and the caller may only read: `NotAllowed`.
@@ -263,7 +268,7 @@ Error: the caller has no buffer, or sees nothing: `NotAllowed`.
 | Request | 0 | 0 | 0 | 0 |
 | Answer | How many Pages the server has for files | How many of them are free | 0 | 0 |
 
-A file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1. A file that is removed counts as long as a stream leads to it. It has no errors.
+A file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1, also `/`. A file that is removed counts as long as a stream leads to it. It has no errors.
 
 ## Reading and writing
 
