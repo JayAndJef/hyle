@@ -1,0 +1,75 @@
+# Design: from a key to the screen
+
+This page says how the programs behind a terminal work together, and why there are so many. The pages in the [specification](../spec/terminal.md) say what each one promises, and the reference of each crate says how it is built.
+
+**Not done:** nobody has tried this on a real computer yet. Whether drawing is fast enough there is unknown, because QEMU ignores how a Page is cached.
+
+## Who asks whom
+
+```text
+ keyboard ◄── screen ◄── terminal/1 … terminal/4 ◄── shell ──► files ──► clock
+                                 ▲                     │ starts      ▲
+                                 └──────────── tools ◄─┘             │
+                                                 └───────────────────┘
+```
+
+An arrow points from a client to its server. Requests go only that way, and a client has a lower [priority](../spec/init.md#what-it-starts) than its server. So no two programs can ever wait for each other.
+
+**News goes the other way as a signal.** A server never sends text or keys to a client by itself. It signals, and the client asks. So a client that hangs or has crashed holds up nobody.
+
+## The way of one key
+
+Somebody types `l` while the shell of terminal 1 waits for a command.
+
+| Step | Who | What happens |
+|---|---|---|
+| 1 | Kernel | Interrupt 1 comes. It signals `keyboard` |
+| 2 | `keyboard` | Reads the byte from its port, makes the key `l` of it, and signals `screen` |
+| 3 | `screen` | Asks for the key with `next_key`. It is not Alt with a number, so it belongs to the visible terminal. `screen` signals `terminal/1` |
+| 4 | `terminal/1` | Asks for the key. The shell reads by keys, so the terminal shows nothing and signals the shell |
+| 5 | `shell` | Asks for the key, puts `l` into its line, and prints it with `write` |
+| 6 | `terminal/1` | Changes one cell of its grid, and sends it to `screen` with `draw` |
+| 7 | `screen` | Draws 288 pixels |
+
+These are seven steps, but only one small message each. Nobody can type so fast that it matters. For printed text it does, and there only steps 6 and 7 happen, for many characters at once.
+
+**When a tool reads,** the terminal handles the key itself: it shows it, lets the person correct the line, and answers the waiting `read` after Enter. So `cat` needs no code for Backspace.
+
+## Why so many programs
+
+| Program | Has alone | If it crashes |
+|---|---|---|
+| `keyboard` | The ports of the keyboard | `init` starts it again, and everything that depends on it |
+| `screen` | The pixels, and which terminal is visible | All terminals and shells start again |
+| `terminal`, four times | The text of one terminal | Its shell starts again. The other three notice nothing |
+| `shell`, four times | One line, and the programs that it has started | A new one takes its place, and the text stays |
+
+Only `keyboard` and `screen` touch a device. The largest part, the terminal with its escape codes, takes text from every program, and it can do no harm beyond its own text.
+
+## Ctrl+C
+
+The terminal knows the key, but not what runs. The shell knows what runs, but does not read the keys meanwhile. So each does its part:
+
+1. The terminal shows `^C`, forgets the unfinished line, and signals the shell. This is `next_stop`, and not a key.
+2. The shell waits for this signal and for the end of the program with one Notification. It ends the program with `stop`.
+3. The shell asks for keys again. With that, the terminal forgets a Ctrl+C that came too late, so it cannot hit the next command.
+
+A program with a higher priority than the shell could hold this up. The tools have priority 20 and the shell 40, so `spin` cannot.
+
+## What a tool may do
+
+The shell passes on only what it has, and before the tool runs:
+
+| What | How |
+|---|---|
+| Its streams | [`admit`](../spec/streams.md#admitting-a-program) at the terminal or at `files` |
+| Files | [`admit_to`](../spec/files.md#admit_to) with a top folder, a current folder and rights |
+| Services | [`allow`](../spec/process-server.md#allow) for each name |
+
+**A server never asks who has started a program.** Without `admit_to`, a tool sees no files at all, and it can let others in only to what it sees itself. So a tool that is locked into a folder cannot get out by starting another program.
+
+## How it is tested
+
+Each server is a `struct` that makes no system call. So its tests run on any system, with the [stand-ins](runtime.md) for the root program and for devices. For `files`, `terminal` and the root program, one agent wrote the code and another one the tests, both only from the page.
+
+`cargo xtask gate system` then uses all of it together. It presses keys in QEMU, takes pictures of the screen, and turns them back into text with the shapes of the font. locOS does not know that it is a test.
