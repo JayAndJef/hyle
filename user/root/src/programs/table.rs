@@ -9,14 +9,16 @@
 //! | A server | The connections of its clients |
 //! | A program | Everybody who watches it |
 //!
+//! One more list leads to all programs that may use device memory. Only `init` can add one.
+//!
 //! Three short lists hold one number for each place or service: the numbers of all programs,
 //! the services, and the programs that wait for a service. The last two are in the order of
 //! the names, so a name is found in at most 14 steps.
 
-use protocol::memory::Limit;
+use protocol::memory::{DeviceRange, Limit};
 use protocol::programs::{
-    Ending, Interrupt, MAX_CONNECTIONS, MAX_INTERRUPTS, MAX_NAMES, MAX_OBJECTS, MAX_SERVICES,
-    MAX_WATCHED, Permission, Priority,
+    Ending, Interrupt, MAX_CONNECTIONS, MAX_DEVICE_GRANTS, MAX_INTERRUPTS, MAX_NAMES, MAX_OBJECTS,
+    MAX_SERVICES, MAX_WATCHED, Permission, Priority,
 };
 use protocol::{Error, Name, ProgramNumber};
 
@@ -186,6 +188,14 @@ pub struct Program {
     pub(super) has_ports: bool,
     /// The interrupts that it has got, in this order.
     pub(super) interrupts: [Option<Interrupt>; length(MAX_INTERRUPTS)],
+    /// Its name for people, if it has one.
+    pub(super) name: Option<Name>,
+    /// Whether it may look at other programs.
+    pub(super) may_inspect: bool,
+    /// The device memory that it may use, in the order in which `init` has permitted it.
+    pub(super) grants: [Option<DeviceRange>; length(MAX_DEVICE_GRANTS)],
+    /// Its neighbours in the list of all programs with such a permission.
+    grantees: Links,
     /// How many objects it has from `make`.
     pub(super) objects: usize,
 
@@ -231,6 +241,10 @@ impl Program {
         has_endpoint: false,
         has_ports: false,
         interrupts: [None; _],
+        name: None,
+        may_inspect: false,
+        grants: [None; _],
+        grantees: Links::NONE,
         objects: 0,
         listens: false,
         watched: [Watched::FREE; _],
@@ -344,8 +358,8 @@ impl Program {
         self.objects < length(MAX_OBJECTS)
     }
 
-    /// Returns the place of this program, if it is connected to it.
-    fn is_connected_to(&self, server: Place) -> bool {
+    /// Returns whether it is connected to the server at this place.
+    pub(super) fn is_connected_to(&self, server: Place) -> bool {
         let mut servers = self.servers.iter();
         servers.any(|entry| entry.server == Some(server))
     }
@@ -357,7 +371,7 @@ impl Program {
 }
 
 /// The notes about all programs, as a list by [`Program::siblings`]. Its items are places,
-/// like those of the next two.
+/// like those of the next three.
 struct Siblings<'t>(&'t mut [Program]);
 
 /// The same by [`Program::queue`].
@@ -365,6 +379,9 @@ pub(super) struct Queue<'t>(&'t mut [Program]);
 
 /// The same by [`Program::announcing`].
 pub(super) struct Announcing<'t>(&'t mut [Program]);
+
+/// The same by [`Program::grantees`].
+struct Grantees<'t>(&'t mut [Program]);
 
 /// The same by [`Connected::links`]. Its items are the connections of all programs, counted
 /// in a row.
@@ -408,6 +425,12 @@ impl Linked for Queue<'_> {
 impl Linked for Announcing<'_> {
     fn links(&mut self, item: u32) -> Option<&mut Links> {
         at(self.0, item).map(|program| &mut program.announcing)
+    }
+}
+
+impl Linked for Grantees<'_> {
+    fn links(&mut self, item: u32) -> Option<&mut Links> {
+        at(self.0, item).map(|program| &mut program.grantees)
     }
 }
 
@@ -468,6 +491,11 @@ impl<'a> Sorted<'a> {
             self.length = self.length.saturating_sub(1);
         }
     }
+}
+
+/// Returns whether two ranges of device memory have a Page in common.
+fn overlap(one: DeviceRange, other: DeviceRange) -> bool {
+    one.address().get() < other.end() && other.address().get() < one.end()
 }
 
 /// How many entries each part of [`Storage`] must have.
@@ -540,6 +568,8 @@ pub(super) struct Table<'a> {
     /// The places of all programs that wait for a service, by its name. Those with the same
     /// one are in the order in which they came.
     waiting: Sorted<'a>,
+    /// The programs that may use device memory.
+    grantees: Chain,
 }
 
 /// What the order of names is made from.
@@ -591,6 +621,7 @@ impl<'a> Table<'a> {
             free,
             services: Sorted::new(services),
             waiting: Sorted::new(waiting),
+            grantees: Chain::EMPTY,
         })
     }
 
@@ -718,6 +749,21 @@ impl<'a> Table<'a> {
         // The number of a free place is 0.
         let number = ProgramNumber::new(number)?.get();
         Place::new(self.numbers.iter().position(|found| *found == number)?)
+    }
+
+    /// Returns where the program with the lowest number above this one is, in any state.
+    pub(super) fn next_after(&self, number: u64) -> Option<Place> {
+        // The number of a free place is 0, so it is never above.
+        let numbers = self.numbers.iter().enumerate();
+        let above = numbers.filter(|(_, found)| **found > number);
+        let (index, _) = above.min_by_key(|(_, found)| **found)?;
+        Place::new(index)
+    }
+
+    /// Returns how many programs there are, in all states, and how many there can be.
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let used = self.numbers.iter().filter(|number| **number != 0);
+        (used.count(), self.numbers.len())
     }
 
     /// Returns where the program with this number is, if it runs.
@@ -855,6 +901,45 @@ impl<'a> Table<'a> {
             program.kept = None;
         }
         true
+    }
+
+    /// Permits a program to use device memory. This looks at each program that may already use
+    /// some.
+    ///
+    /// # Errors
+    /// - [`Error::AlreadyExists`] if a program may use a part of it already.
+    /// - [`Error::LimitReached`] if this one has 8 ranges.
+    pub(super) fn add_grant(&mut self, place: Place, range: DeviceRange) -> Result<(), Error> {
+        let mut next = self.grantees.first().and_then(Place::from_number);
+        while let Some(program) = next.and_then(|place| self.get(place)) {
+            let mut grants = program.grants.iter().flatten();
+            if grants.any(|grant| overlap(*grant, range)) {
+                return Err(Error::AlreadyExists);
+            }
+            next = program.grantees.next().and_then(Place::from_number);
+        }
+        let grants = &mut self.caller_mut(place)?.grants;
+        let index = grants.iter().position(Option::is_none);
+        let index = index.ok_or(Error::LimitReached)?;
+        *grants.get_mut(index).ok_or(Error::LimitReached)? = Some(range);
+        if index == 0 {
+            self.grantees
+                .push(&mut Grantees(self.programs), place.number());
+        }
+        Ok(())
+    }
+
+    /// Ends what [`add_grant`](Self::add_grant) has permitted a program. None of that memory is
+    /// mapped any more.
+    pub(super) fn remove_grants(&mut self, place: Place) {
+        let Some(program) = self.get_mut(place) else {
+            return;
+        };
+        let grants = core::mem::take(&mut program.grants);
+        if grants.iter().any(Option::is_some) {
+            self.grantees
+                .remove(&mut Grantees(self.programs), place.number());
+        }
     }
 
     /// Notes that a client is connected to a server, in an entry of its list that is free.
@@ -1063,6 +1148,27 @@ impl Table<'_> {
         let all = self.iter().flat_map(|(_, program)| program.watched);
         assert_eq!(watches, all.filter(|entry| entry.number.is_some()).count());
 
+        let links = |item: u32| Some(self.programs.get(usize::try_from(item).ok()?)?.grantees);
+        let items = self.grantees.items(links).into_iter();
+        let grantees: BTreeSet<Place> = items.filter_map(Place::from_number).collect();
+        let mut grants = Vec::new();
+        for (place, program) in self.iter() {
+            let own = program.grants.iter().flatten();
+            assert_eq!(own.clone().count() > 0, grantees.contains(&place));
+            let may_have = match program.state {
+                State::Free | State::Ended | State::Ending(Phase::Watchers) => false,
+                State::New | State::Running | State::Ending(_) => true,
+            };
+            for grant in own {
+                assert!(may_have, "{place:?} is gone, but may use {grant:?}");
+                assert!(
+                    !grants.iter().any(|other| overlap(*other, *grant)),
+                    "two programs may use a part of {grant:?}"
+                );
+                grants.push(*grant);
+            }
+        }
+
         let names = self.services.as_slice().iter();
         let names: Vec<_> = names
             .map(|item| service_name(self.programs, *item))
@@ -1096,5 +1202,11 @@ impl Others for Table<'_> {
         let is_client = other.is_connected_to(caller);
         let is_child = other.creator == Some(caller);
         (is_server || is_client || is_child).then_some(place)
+    }
+
+    fn may_use(&self, caller: Place, range: DeviceRange) -> bool {
+        let grants = self.get(caller).map(|program| program.grants);
+        let mut grants = grants.iter().flatten().flatten();
+        grants.any(|grant| grant.address() <= range.address() && range.end() <= grant.end())
     }
 }

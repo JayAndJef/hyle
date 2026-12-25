@@ -2,12 +2,12 @@
 
 extern crate std;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use protocol::memory::{MAX_BORROWED, MAX_RANGES};
+use protocol::memory::{MAX_BORROWED, MAX_DEVICE_RANGES, MAX_RANGES};
 
 use super::index::FrameNote;
 use super::*;
@@ -43,6 +43,8 @@ impl Memory<'_> {
     /// - `used` is the sum of what counts, and all limits hold.
     /// - A program can use only Pages of its own and those of shares that exist, with the
     ///   access of the range.
+    /// - The Pages of devices that are mapped are exactly those of the ranges, and each one is
+    ///   mapped once. No Untyped of device memory is split for nothing.
     ///
     /// # Panics
     /// If something is wrong.
@@ -63,7 +65,33 @@ impl Memory<'_> {
             assert!(used_places.contains(&place), "{place:?} has left something");
         }
         self.check_blocks(fake, &owners);
+        self.check_devices(fake);
         self.frames.check();
+    }
+
+    /// Checks which device memory is mapped.
+    fn check_devices(&self, fake: &Fake) {
+        let mut expected = Vec::new();
+        for place in (0..self.programs.len()).filter_map(Place::new) {
+            let ranges = self.program(place).map(|p| p.ranges.as_slice());
+            for range in ranges.unwrap_or_default() {
+                let Source::Device { first, access } = range.source else {
+                    continue;
+                };
+                assert_eq!(range.access, Access::ReadWrite);
+                let first = self.devices.number_of(first).unwrap_or(u64::MAX);
+                expected.extend((0..range.span.count).map(|page| {
+                    let address = (range.span.first + page) * PAGE_SIZE;
+                    (place, address, (first + page) * PAGE_SIZE, access)
+                }));
+            }
+        }
+        let found: Vec<_> = fake.device_mappings().collect();
+        assert_eq!(found, expected, "Pages of devices");
+        let pages = expected.iter().map(|(_, _, device, _)| device / PAGE_SIZE);
+        let different: BTreeSet<u64> = pages.collect();
+        assert_eq!(different.len(), expected.len(), "a Page is mapped twice");
+        assert_eq!(self.devices.check(fake), different, "the notes on pieces");
     }
 
     /// Writes down all notes, so that a test can see whether something has changed.
@@ -81,7 +109,7 @@ impl Memory<'_> {
                 format!("{numbers:?} {ranges:?} {shares:?} {borrowed:?} {tree:?}")
             })
             .collect();
-        let rest = (&self.frames, self.next_share);
+        let rest = (&self.frames, self.next_share, &self.devices);
         format!("{programs:?} {rest:?}")
     }
 
@@ -116,25 +144,33 @@ impl Memory<'_> {
         for pair in ranges.windows(2) {
             if let [before, after] = pair {
                 let is_apart = before.span.end() < after.span.first;
-                let is_other = before.access != after.access
-                    || before.borrowed.is_some()
-                    || after.borrowed.is_some();
+                let is_other = before.access != after.access || !before.is_own() || !after.is_own();
                 let is_in_order = before.span.end() <= after.span.first;
                 assert!(is_in_order && (is_apart || is_other), "{pair:?}");
             }
         }
-        let borrowed: Vec<_> = ranges.iter().filter_map(|range| range.borrowed).collect();
+        let borrowed: Vec<_> = ranges.iter().filter_map(ProgramRange::borrowed).collect();
         let known = program.borrowed.iter().flatten().count();
         assert_eq!(borrowed.len(), known, "borrowed ranges of {place:?}");
         assert!(ranges.len() as u64 <= MAX_RANGES, "too many ranges");
         assert!(known as u64 <= MAX_BORROWED, "too many borrowed ranges");
+        let of_devices = ranges.iter().filter(|range| range.is_device()).count();
+        assert!(
+            of_devices as u64 <= MAX_DEVICE_RANGES,
+            "too many of devices"
+        );
 
         // Only the module for programs knows whether `given` is right.
         let mut used = CORE_PAGES + program.given;
         for range in ranges {
-            let Some(number) = range.borrowed else {
-                self.check_pages(place, range.span);
-                continue;
+            let number = match range.source {
+                Source::Own => {
+                    self.check_pages(place, range.span);
+                    continue;
+                }
+                // Only its PageTables count.
+                Source::Device { .. } => continue,
+                Source::Borrowed(number) => number,
             };
             used += room_pages(range.span.count);
             self.check_borrow(place, program, *range, number, owners);
@@ -228,7 +264,7 @@ impl Memory<'_> {
             for page in share.span.first..share.span.end() {
                 let range = program.ranges.find(page);
                 let is_right = range.is_some_and(|range| {
-                    range.borrowed.is_none() && allows(range.access, share.access.into())
+                    range.is_own() && allows(range.access, share.access.into())
                 });
                 assert!(is_right, "{place:?} shares Page {page:#x} of {range:?}");
             }
@@ -271,7 +307,7 @@ impl Memory<'_> {
             }
         }
         for range in program.ranges.as_slice() {
-            let borrow = range.borrowed.and_then(|number| program.borrow(number));
+            let borrow = range.borrowed().and_then(|number| program.borrow(number));
             let Some((borrow, number)) = borrow.and_then(|b| Some((b, b.share?))) else {
                 continue;
             };
@@ -316,8 +352,11 @@ impl Memory<'_> {
                 area.is_some(),
                 "{frame:?} is for Page {page:#x} in no range"
             );
+            if let Some(Area::Range(range)) = area {
+                assert!(!range.is_device(), "{frame:?} is for a Page of a device");
+            }
             if let Some(Area::Range(range)) = area
-                && let Some(number) = range.borrowed
+                && let Some(number) = range.borrowed()
             {
                 let share = program.borrow(number).and_then(|borrow| borrow.share);
                 assert!(share.is_none(), "a new Page although the share exists");

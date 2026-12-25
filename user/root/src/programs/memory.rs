@@ -4,7 +4,7 @@
 //! module run without the real memory server.
 
 use protocol::Error;
-use protocol::memory::{Access, Answer, Limit, Request};
+use protocol::memory::{Access, Answer, DeviceRange, Limit, Request};
 
 pub use crate::memory::{Fill, ObjectFrames, Others, Outcome};
 
@@ -15,6 +15,14 @@ use crate::memory::Memory;
 pub trait MemoryServer {
     /// Returns how many Pages of RAM belong to nobody.
     fn free_pages(&self) -> u64;
+
+    /// Returns how many Pages count for the program at a place, as `usage` says. It is 0 if
+    /// nothing is left of its memory.
+    fn used_pages(&self, place: Place) -> u64;
+
+    /// Returns whether all of this is device memory that the kernel has given to the root
+    /// program.
+    fn has_device_memory(&self, range: DeviceRange) -> bool;
 
     /// Makes the memory of a new program: AddressSpace, stack and CapTable, and chooses the
     /// frames for its Thread and objects. Its whole limit counts for `creator`. Only `init`
@@ -103,6 +111,14 @@ pub trait MemoryServer {
 impl MemoryServer for Memory<'_> {
     fn free_pages(&self) -> u64 {
         self.free_pages()
+    }
+
+    fn used_pages(&self, place: Place) -> u64 {
+        self.used_pages(place)
+    }
+
+    fn has_device_memory(&self, range: DeviceRange) -> bool {
+        self.has_device_memory(range)
     }
 
     fn create(

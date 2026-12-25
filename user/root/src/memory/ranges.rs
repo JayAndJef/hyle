@@ -1,8 +1,11 @@
 //! The ranges of one program.
 
-use protocol::memory::{Access, CHOICE_START, MAP_END, MAX_RANGES, PAGE_SIZE, Range};
+use protocol::memory::{
+    Access, CHOICE_START, DeviceAccess, DeviceRange, MAP_END, MAX_RANGES, PAGE_SIZE, Range,
+};
 
 use super::list::List;
+use crate::machine::DevicePage;
 
 /// Pages in a row, by their numbers: the address divided by 4,096.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,11 @@ impl Span {
 
     /// Returns the Pages of a range in a request.
     pub(crate) fn of(range: Range) -> Self {
+        Self::between(range.address().get(), range.end())
+    }
+
+    /// Returns the Pages of device memory, by their physical addresses.
+    pub(crate) fn of_device(range: DeviceRange) -> Self {
         Self::between(range.address().get(), range.end())
     }
 
@@ -50,6 +58,23 @@ pub(crate) const fn allows(access: Access, wanted: Access) -> bool {
     wanted.bits() & !access.bits() == 0
 }
 
+/// Whose Pages the ones of a range are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// They belong to the program itself.
+    Own,
+    /// Another program shares them. This is the number of the range among those that are
+    /// borrowed, from 0 to 31.
+    Borrowed(u8),
+    /// They belong to a device.
+    Device {
+        /// The first one. The others follow it, also in the next piece.
+        first: DevicePage,
+        /// How they are mapped.
+        access: DeviceAccess,
+    },
+}
+
 /// One range of a program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProgramRange {
@@ -57,15 +82,38 @@ pub(crate) struct ProgramRange {
     pub(crate) span: Span,
     /// What the program may do with them.
     pub(crate) access: Access,
-    /// If another program shares it, its number among those that are borrowed, from 0 to 31.
-    pub(crate) borrowed: Option<u8>,
+    /// Where the Pages come from.
+    pub(crate) source: Source,
 }
 
+// The page about the design counts on this.
+const _: () = assert!(size_of::<ProgramRange>() == 24);
+
 impl ProgramRange {
+    /// Returns whether its Pages belong to the program itself.
+    pub(crate) fn is_own(&self) -> bool {
+        self.source == Source::Own
+    }
+
+    /// If another program shares it, returns its number among those that are borrowed.
+    pub(crate) const fn borrowed(&self) -> Option<u8> {
+        match self.source {
+            Source::Borrowed(number) => Some(number),
+            Source::Own | Source::Device { .. } => None,
+        }
+    }
+
+    /// Returns whether its Pages belong to a device.
+    pub(crate) const fn is_device(&self) -> bool {
+        matches!(self.source, Source::Device { .. })
+    }
+
     /// Returns whether both are one range, because `next` starts where this one ends.
     fn joins(&self, next: &Self) -> bool {
-        let both_own = self.borrowed.is_none() && next.borrowed.is_none();
-        both_own && self.access == next.access && self.span.end() == next.span.first
+        self.is_own()
+            && next.is_own()
+            && self.access == next.access
+            && self.span.end() == next.span.first
     }
 }
 
@@ -82,7 +130,7 @@ impl Ranges {
     pub(crate) const EMPTY: Self = Self(List::new(ProgramRange {
         span: Span { first: 0, count: 0 },
         access: Access::Read,
-        borrowed: None,
+        source: Source::Own,
     }));
 
     /// Returns all of them.
@@ -134,6 +182,11 @@ impl Ranges {
         (index, joins_before, joins_after)
     }
 
+    /// Returns whether there is no room for another range that is joined with none.
+    pub(crate) fn is_full(&self) -> bool {
+        self.0.is_full()
+    }
+
     /// Returns whether there is room for a new range. One that is joined with a neighbour
     /// needs none.
     pub(crate) fn has_room(&self, new: &ProgramRange) -> bool {
@@ -167,7 +220,7 @@ impl Ranges {
     pub(crate) fn cannot_split(&self, span: Span) -> bool {
         let splits = self.find(span.first).is_some_and(|range| {
             let is_inside = range.span.first < span.first && span.end() < range.span.end();
-            range.borrowed.is_none() && is_inside
+            range.is_own() && is_inside
         });
         splits && self.0.is_full()
     }
@@ -203,7 +256,7 @@ mod tests {
         ProgramRange {
             span: Span { first, count },
             access: Access::Read,
-            borrowed: None,
+            source: Source::Own,
         }
     }
 

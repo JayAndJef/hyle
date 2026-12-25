@@ -3,7 +3,7 @@
 //! An action cannot fail. The library makes sure of everything that the kernel would
 //! check, so a refusal is a mistake in the root program, which must then stop.
 
-use protocol::memory::{Access, PROGRAM_PAGES};
+use protocol::memory::{Access, DeviceAccess, PROGRAM_PAGES};
 
 /// The most programs that there can be at once. A computer with less RAM has room for fewer,
 /// as [`places_for`] says.
@@ -100,7 +100,26 @@ pub enum Contents {
     CopyOf(Frame),
 }
 
-/// The actions about RAM and mappings.
+/// An Untyped of device memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeviceNode {
+    /// The one with this index in the boot information.
+    Boot(u8),
+    /// The half of another one, with this number from 0 to 253. The two halves of one Untyped
+    /// have an even number and the next one, and the lower half has the even number.
+    Half(u8),
+}
+
+/// The slot for a Page of device memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DevicePage {
+    /// Which of the pieces of 1 MiB it is in, from 0 to 62.
+    pub piece: u8,
+    /// Which Page of the piece it is, from 0 to 255.
+    pub index: u8,
+}
+
+/// The actions about RAM, device memory and mappings.
 pub trait Machine {
     /// Splits a free chunk into blocks.
     fn split(&mut self, chunk: Chunk, parts: Parts);
@@ -141,4 +160,22 @@ pub trait Machine {
     /// Maps a Page of another program. It stays until the Page, or the block with the room
     /// for its capability, is cleared.
     fn map_borrowed(&mut self, page: Frame, to: Borrowed, address: u64, access: Access);
+
+    /// Splits an Untyped of device memory from which nothing is made into two halves of
+    /// `size` bits: `Half(lower)`, and the one after it.
+    fn split_device(&mut self, node: DeviceNode, size: u32, lower: u8);
+
+    /// Takes back what was made from an Untyped of device memory: its Pages, which are mapped
+    /// nowhere, or its two halves, from which nothing is made.
+    fn clear_device(&mut self, node: DeviceNode);
+
+    /// Turns a whole Untyped of device memory into `count` Pages. They get the slots from
+    /// `first` on, which all belong to the same piece.
+    fn make_device_pages(&mut self, node: DeviceNode, first: DevicePage, count: u16);
+
+    /// Maps a Page of device memory for reading and writing.
+    fn map_device(&mut self, page: DevicePage, place: Place, address: u64, access: DeviceAccess);
+
+    /// Removes the mapping of a Page of device memory. The Page stays.
+    fn unmap_device(&mut self, page: DevicePage);
 }
