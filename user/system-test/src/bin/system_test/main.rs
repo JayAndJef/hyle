@@ -24,6 +24,7 @@
 extern crate alloc;
 
 mod crashes;
+mod devices;
 mod families;
 mod interrupts;
 mod log;
@@ -111,7 +112,7 @@ fn main(archive_size: u64) -> u64 {
     let Some(log) = init.start_log() else {
         return NO_LOG;
     };
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((2, 2)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 3)));
     passed!(
         "archive with {} files, protocols 1 and 2",
         archive.files().count()
@@ -136,6 +137,8 @@ fn main(archive_size: u64) -> u64 {
     };
     init.give_ports();
     init.give_interrupts();
+    init.lend_to_devices();
+    init.find_pci();
     init.give_away();
     init.end_family();
     init.ask_about_strangers();

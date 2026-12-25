@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod clients;
+mod devices;
 mod families;
 mod forbidden;
 mod interrupts;
@@ -83,6 +84,8 @@ fn main(argument: u64) -> u64 {
         Order::UsePorts => printing::use_ports(),
         Order::HearTimer => helper.hear_timer(),
         Order::BindNothing => helper.bind_nothing(),
+        Order::UseDevicePages => helper.use_device_pages(),
+        Order::ReadPci(address) => helper.read_pci(address),
         Order::UseAvx512 => forbidden::use_avx512(),
     }
     0
