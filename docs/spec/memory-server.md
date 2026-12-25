@@ -34,7 +34,7 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 - each Page of its ranges, also if it has not been used yet, and also if others share it
 - 2 for each PageTable that its ranges need, because a PageTable has 8 KiB
-- 2 for every 127 Pages, or a part of 127, of each range that *another* program shares with it, and of each range of [device memory](#map_device). The root program needs that for its slots. The Pages themselves do not count
+- 2 for every 127 Pages, or a part of 127, of each range that *another* program shares with it. The root program needs that for its slots. The Pages themselves do not count
 - the limits of the programs that it has created, and 80 for each of these that has ended without anybody asking for its result, as [the process server](process-server.md#what-a-program-gives-to-others) says
 - 80 for the program itself, whether or not it can use AVX-512: 64 for the stack, 6 for its PageTables, 4 for the CapTable, 2 for the AddressSpace, 1 for the Thread, 1 for the objects of [`offer`](process-server.md#offer) and [`make`](process-server.md#make), and 2 for slots of the root program
 
@@ -147,7 +147,7 @@ After `unmap`, the caller can map the share again, as long as it exists.
 
 Makes a range out of [device memory](devices.md#device-memory) that `init` has [permitted](process-server.md#give_memory) this program to use. The program can read and write there, and execute nothing. `kind` is 0 for the registers of a device, or 1 for the memory of a screen, where the processor [collects writes](address-spaces.md#access).
 
-The Pages are there at once, and not only at the first use. The root program never reads, writes or clears them, so the program finds what the device has there. They cannot be shared, or copied with `fill`. `unmap` for a part of the range ends all of it. After that, the program can map them again.
+The Pages are there at once, and not only at the first use. The root program never reads, writes or clears them, so the program finds what the device has there. They do not count towards the limit, apart from the PageTables that they need. They cannot be shared, or copied with `fill`. `unmap` for a part of the range ends all of it. After that, the program can map them again.
 
 Errors, in order:
 
@@ -157,8 +157,8 @@ Errors, in order:
 4. Not all of these Pages lie in one range that the program may use: `NotAllowed`.
 5. The program has mapped one of the Pages already, or something in the target range is in use: `AlreadyExists`.
 6. The program would have more than its limit, more than 128 ranges, or more than 64 of device memory: `LimitReached`.
-7. All programs together would have more than 16,384 such Pages, or the root program has no slots left for them: `LimitReached`.
-8. There is not enough free RAM for PageTables and slots: `OutOfMemory`.
+7. The root program cannot keep the pieces for it: `LimitReached`. It divides device memory into pieces of 1 MiB, which start at multiples of 1 MiB, and can keep 63 for all programs together. A range needs every piece in which one of its Pages lies, and several ranges can lie in the same piece. If the pieces lie far apart, there can be fewer.
+8. There is not enough free RAM for PageTables: `OutOfMemory`.
 
 If it fails, nothing has changed.
 
