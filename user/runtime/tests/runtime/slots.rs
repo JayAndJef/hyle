@@ -7,11 +7,11 @@ use proptest::prelude::*;
 use runtime::slots::FreeSlots;
 
 #[test]
-fn every_slot_from_7_to_246_comes_once() {
+fn every_slot_from_7_to_242_comes_once() {
     let mut slots = FreeSlots::new();
-    assert_eq!(slots.count(), 240);
+    assert_eq!(slots.count(), 236);
     let all: Vec<_> = std::iter::from_fn(|| slots.take()).collect();
-    assert!(all.into_iter().eq((7..=246).map(SlotName::own)));
+    assert!(all.into_iter().eq((7..=242).map(SlotName::own)));
     assert_eq!((slots.count(), slots.take()), (0, None));
 }
 
@@ -29,7 +29,7 @@ fn a_slot_with_a_purpose_never_comes() {
         SlotName::own(4),
         SlotName::own(5),
         SlotName::own(6),
-        SlotName::own(247),
+        SlotName::own(243),
         SlotName::own(254),
         SlotName::own(255),
         SlotName::own(256),
@@ -38,9 +38,9 @@ fn a_slot_with_a_purpose_never_comes() {
         slots.give_back(slot);
         assert_eq!(slots.take(), None, "{slot:?}");
     }
-    slots.give_back(SlotName::own(246));
-    slots.give_back(SlotName::own(246));
-    assert_eq!(slots.take(), Some(SlotName::own(246)));
+    slots.give_back(SlotName::own(242));
+    slots.give_back(SlotName::own(242));
+    assert_eq!(slots.take(), Some(SlotName::own(242)));
     assert_eq!(slots.take(), None);
 }
 
@@ -49,7 +49,7 @@ proptest! {
     #[test]
     fn it_behaves_like_a_set(steps in prop::collection::vec(prop::option::of(0_usize..300), 0..600)) {
         let mut slots = FreeSlots::new();
-        let mut free: BTreeSet<u32> = (7..=246).collect();
+        let mut free: BTreeSet<u32> = (7..=242).collect();
         let mut taken = Vec::new();
         for step in steps {
             match step {

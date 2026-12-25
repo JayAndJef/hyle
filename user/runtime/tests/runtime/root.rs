@@ -306,7 +306,7 @@ fn objects_and_services_go_into_free_slots() {
     // A failure uses up no slot.
     let again = server.offer(name("echo"), &mut slots);
     assert_eq!(again, Err(failure(Error::AlreadyExists)));
-    assert_eq!(slots.count(), 237);
+    assert_eq!(slots.count(), 233);
 
     let mut slots = FreeSlots::new();
     let missing = client.connect(name("other"), &mut slots);

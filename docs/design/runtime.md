@@ -13,7 +13,7 @@
 | `kernel` | Makes the system calls | In QEMU |
 | `client` | Sends a typed request, and returns a typed answer or a failure. Opens the buffer of a server | On the host and in QEMU |
 | `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
-| `slots` | Knows which of the slots 7 to 246 are empty | On the host |
+| `slots` | Knows which of the slots 7 to 242 are empty | On the host |
 | `links` | Keeps [one connection for each server](#one-link-for-each-server) that a program talks to | On the host |
 | `command` | Holds [the streams of a program](#words-and-streams), and has the macros for printing | On the host |
 | `streams` | Reads, writes and passes on [streams](../spec/streams.md), for a client | On the host |
@@ -155,7 +155,7 @@ Some slots never come from `FreeSlots`, because more than one part of a program 
 | 1 | The root program |
 | 2 | [The ports](../spec/process-server.md#give_ports) |
 | 3 to 6 | [The interrupts](../spec/process-server.md#give_interrupt), in the order in which `init` has given them |
-| 247 to 254 | The servers in `Links` |
+| 243 to 254 | The servers in `Links` |
 | 255 | The log server |
 
 ## One link for each server
