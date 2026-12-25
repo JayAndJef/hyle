@@ -416,6 +416,15 @@ pub fn port_out(ports: SlotName, port: u64, size: u64, value: u64) -> Result<(),
     call(number::PORT_OUT, [ports.raw(), port, size, value, 0])
 }
 
+/// Reads the counter of the processor. [`clock_rate`](crate::root::Root::clock_rate) says how
+/// fast it runs. This is no system call.
+#[must_use]
+pub fn read_counter() -> u64 {
+    // SAFETY: every processor with 64 bits has this instruction, and it only reads a counter.
+    // The kernel allows it for programs.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// Makes a system call that returns up to two numbers, in `rdi` and `rsi`.
 ///
 /// # Errors

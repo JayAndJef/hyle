@@ -231,6 +231,7 @@ A `Printer` collects up to 32 characters for one request. It sends them earlier 
 | `find_or_add` for a new client | If no place is free: `LimitReached`. Then it calls `watch`. If the client has ended, that fails, and the answer is `Gone`. Only then does it keep something |
 | `open_buffer` | It does the same, then maps Pages and shares them with this client. Asking again returns the same number |
 | `buffer` | It returns the buffer of this client, or `NotAllowed` if there is none |
+| `forget` | It frees the place of a client that still runs, and does not want to hear of its end any more. A client with a buffer keeps its place |
 | `forget_ended`, after each signal | It asks `next_gone` until nobody is left. For each one, it hands out what was kept, and unmaps the buffer |
 
 Every client gets new Pages, which are full of zeros. So no client sees what another one has written.

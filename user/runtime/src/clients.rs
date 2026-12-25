@@ -126,6 +126,25 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
         self.places.iter().flatten().map(|entry| &entry.kept)
     }
 
+    /// Returns every client, and what the server keeps for it.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (ProgramNumber, &mut T)> {
+        let entries = self.places.iter_mut().flatten();
+        entries.map(|entry| (entry.number, &mut entry.kept))
+    }
+
+    /// Forgets a client that still runs, and returns what the server has kept for it. So its
+    /// place is free for another one. A server that keeps something only for a while needs this.
+    ///
+    /// If the client has a buffer, it stays a client, and this returns `None`: the client would
+    /// not expect to lose the buffer.
+    pub fn forget(&mut self, client: ProgramNumber) -> Option<T> {
+        self.entry(client).filter(|entry| entry.buffer.is_none())?;
+        let entry = self.remove(client)?;
+        // It can have ended a moment ago. Then `next_gone` names it, and nobody knows it.
+        let _ = self.root.unwatch(client);
+        Some(entry.kept)
+    }
+
     /// Returns who has created a client, or `None` for `init`.
     ///
     /// # Errors
