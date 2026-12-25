@@ -12,7 +12,7 @@ use protocol::screen;
 use protocol::terminal::Size;
 
 use crate::model::Model;
-use crate::world::{Printer, ctrl, key, keys, special};
+use crate::world::{Printer, VERSION, ctrl, key, keys, special};
 
 /// What somebody does.
 #[derive(Clone, Debug)]
@@ -120,7 +120,12 @@ fn compare(
     [part, whole]: &[Printer; 2],
 ) -> Result<(), TestCaseError> {
     let [columns, rows] = [size.columns, size.rows].map(|count| usize::try_from(count).unwrap());
-    let mut session = Session::new(Text::new(text).unwrap(), Some("a".into()), true, size);
+    let mut session = Session::new(
+        Text::new(text).unwrap(),
+        Some("a".into()),
+        Some(VERSION),
+        size,
+    );
     let mut model = Model::new(text, columns, rows);
     let mut out = String::new();
     let mut view = View::begin(size, &mut out);
@@ -152,7 +157,7 @@ fn compare(
             Step::Save => {
                 let order = session.key(ctrl('S'));
                 prop_assert!(matches!(order, Some(Order::Save(_))));
-                prop_assert_eq!(session.saved(Saved::Done), None);
+                prop_assert_eq!(session.saved(Saved::Done(VERSION)), None);
                 model.save();
             }
         }
@@ -323,14 +328,19 @@ fn no_character_reaches_the_terminal_that_it_would_not_show() {
         columns: 80,
         rows: 200,
     };
-    let mut session = Session::new(Text::new(&all).unwrap(), Some(all), true, size);
+    let mut session = Session::new(Text::new(&all).unwrap(), Some(all), Some(VERSION), size);
     let mut out = String::new();
     let mut view = View::begin(size, &mut out);
     for pressed in keys("<right>^f\t\u{85}\u{9b}\n\n\u{7f}<esc>^q<esc>^s") {
         session.key(pressed);
         view.show(&session.picture(), &mut out);
     }
-    for saved in [Saved::Exists, Saved::NewExists, Saved::Done] {
+    for saved in [
+        Saved::Exists,
+        Saved::Changed,
+        Saved::NewExists,
+        Saved::Done(VERSION),
+    ] {
         session.saved(saved);
         view.show(&session.picture(), &mut out);
     }

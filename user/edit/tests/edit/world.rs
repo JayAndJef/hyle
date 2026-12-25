@@ -8,14 +8,14 @@ use std::rc::Rc;
 use abi::SlotName;
 use edit::edit;
 use files::FileServer;
-use protocol::files::{Create, How, Rights};
+use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::keyboard::{Key, KeyCode, Special};
 use protocol::screen;
 use protocol::start_page::{self, Streams};
 use protocol::terminal::{INPUT, OUTPUT, Size};
 use protocol::{Error, Message, Name, ProgramNumber};
 use runtime::command::Command;
-use runtime::files::Files;
+use runtime::files::{Files, Found};
 use runtime::kernel::Received;
 use runtime::links::{Link, Links};
 use runtime::root::Root;
@@ -43,6 +43,14 @@ fn keep<T>(value: T) -> &'static T {
 pub fn name(text: &str) -> Name {
     Name::new(text).unwrap()
 }
+
+/// A file that somebody has opened, for tests without a server.
+pub const VERSION: Found = Found {
+    kind: EntryKind::File,
+    size: 5,
+    time: 1_000,
+    number: NonZeroU64::MIN,
+};
 
 /// A key with a character.
 pub const fn key(character: char) -> Key {

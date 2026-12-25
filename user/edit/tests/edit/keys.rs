@@ -142,7 +142,7 @@ fn cutting_the_last_line_and_putting_it_in() {
 #[test]
 fn the_last_row() {
     let world = World::new(100, 3);
-    let keys = "^S save  ^Q end  ^F search  ^Z undo  ^Y redo  ^K cut  ^U put in";
+    let keys = "^S save  ^Q end  ^F search  ^Z undo  ^Y redo  ^K cut  ^U put in  ^N save as";
     let row = |start: &str| {
         let expected = format!("{start}  {keys}");
         move |world: &World| assert_eq!(world.last_row(), expected)
@@ -170,7 +170,11 @@ fn the_last_row() {
     world.edit(
         &long,
         &[
-            ("<up>", &row("../folder/folder/folder/folder/name")),
+            // The name keeps a quarter of the row, and the last keys are missing.
+            (
+                "<up>",
+                &says("..lder/folder/folder/name  ^S save  ^Q end  ^F search  ^Z undo  ^Y redo  ^K cut  ^U put in  ^N save"),
+            ),
             ("x", &says("..lder/folder/folder/name (changed)  ^S")),
             ("^qt", &nothing),
         ],

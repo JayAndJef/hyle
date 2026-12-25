@@ -137,17 +137,19 @@ impl<C: RootCalls> Program<'_, C> {
     /// Reads the file, if there is a path.
     fn open(&mut self, path: Option<&str>) -> Result<Session, String> {
         let Some(path) = path else {
-            return Ok(Session::new(Text::default(), None, false, self.size));
+            return Ok(Session::new(Text::default(), None, None, self.size));
         };
         let reached = reach(self.files, path);
         let text = reached
             .map_err(reason)
             .and_then(|reached| Ok((load(self.files, &reached)?, reached)));
-        let (text, reached) = text.map_err(|reason| format!("{path}: {reason}"))?;
+        let (loaded, reached) = text.map_err(|reason| format!("{path}: {reason}"))?;
         self.path = Some((path.into(), reached));
-        let exists = text.is_some();
-        let text = text.unwrap_or_default();
-        Ok(Session::new(text, Some(path.into()), exists, self.size))
+        let (text, known) = match loaded {
+            Some((text, found)) => (text, Some(found)),
+            None => (Text::default(), None),
+        };
+        Ok(Session::new(text, Some(path.into()), known, self.size))
     }
 
     /// Reads keys and shows the text until somebody ends the editor.

@@ -1,7 +1,9 @@
 //! Opening and saving, with the real file server.
 
 use protocol::Error;
-use protocol::files::{DISK_FAILED, EntryKind, FULL, MAX_FROM_TOP, OPEN, REMOVE, RENAME, TOO_FAR};
+use protocol::files::{
+    DISK_FAILED, EntryKind, FULL, LOOK_UP, MAX_FROM_TOP, OPEN, REMOVE, RENAME, TOO_FAR,
+};
 use protocol::streams::{CLOSE, WRITE};
 
 use crate::world::{FILES, STREAMS, Step, World};
@@ -28,9 +30,11 @@ fn saving_goes_through_a_new_file() {
                     u64::from(protocol) << 16 | u64::from(operation)
                 };
                 let requests = [
+                    label(FILES, LOOK_UP),
                     label(FILES, OPEN),
                     label(STREAMS, WRITE),
                     label(STREAMS, CLOSE),
+                    label(FILES, LOOK_UP),
                     label(FILES, RENAME),
                 ];
                 assert_eq!(*world.files.labels.borrow(), requests);
@@ -261,7 +265,7 @@ fn what_cannot_be_opened_stays_as_it_is() {
         assert_eq!(world.read("right").unwrap(), format!("x{text}"));
     }
     // The server refuses to open or to read.
-    for after in 0..2 {
+    for after in 0..3 {
         world.files.refuse(after + 1, 1, DISK_FAILED);
         assert_eq!(
             fails(&world, "right"),
@@ -292,8 +296,8 @@ fn without_rights_the_text_stays() {
 #[test]
 fn a_failure_at_any_request_leaves_the_old_file() {
     let text = "a line\n".repeat(30_000);
-    // Opening, writing four times, closing and giving the new name.
-    let requests = 1 + 4 + 1 + 1;
+    // Looking, opening, writing four times, closing, looking and giving the new name.
+    let requests = 1 + 1 + 4 + 1 + 1 + 1;
     for error in [DISK_FAILED, FULL, Error::Gone, Error::LimitReached, TOO_FAR] {
         for after in 0..requests {
             for count in [1, usize::MAX] {
@@ -305,9 +309,9 @@ fn a_failure_at_any_request_leaves_the_old_file() {
                     assert_eq!(world.read("a").unwrap(), text);
                     assert_eq!(world.rows()[0], "xa line");
                     // Only if nothing works any more, a part of the new file is left.
-                    let is_left = count > 1 && after > 0;
+                    let is_left = count > 1 && after > 1;
                     assert_eq!(world.names().contains(&"a.new".into()), is_left);
-                    if count == 1 && after > 0 {
+                    if count == 1 && after > 1 {
                         assert_eq!(world.files.count(FILES, REMOVE), 1);
                     }
                 };
@@ -325,7 +329,7 @@ fn a_failure_at_any_request_leaves_the_old_file() {
                     }),
                     ("y", &nothing),
                 ];
-                let is_left = count > 1 && after > 0;
+                let is_left = count > 1 && after > 1;
                 world.edit("a", &steps[..if is_left { 5 } else { 4 }]);
                 assert_eq!(world.read("a").unwrap(), format!("x{text}"));
                 assert_eq!(world.names(), ["a"]);
@@ -343,6 +347,87 @@ fn a_failure_at_any_request_leaves_the_old_file() {
                 assert_eq!(world.last_row(), "Saved: a");
                 assert!(!world.files.stop_refusing());
             }),
+            ("^q", &nothing),
+        ],
+    );
+}
+
+#[test]
+fn a_file_that_somebody_else_has_changed() {
+    let world = World::new(60, 4);
+    let theirs = |text: &'static str| move |world: &World| world.write("a", text);
+    world.write("a", "old");
+    world.edit(
+        "a",
+        &[
+            ("x", &theirs("theirs")),
+            ("^s", &says("Replace a, which has changed? y/n")),
+            ("n", &|world: &World| {
+                assert_eq!(world.last_row(), "Not saved");
+                assert_eq!(world.read("a").unwrap(), "theirs");
+            }),
+            // The question comes again, also at the end.
+            ("^qs", &says("Replace a, which has changed? y/n")),
+            ("<esc>^s", &says("Replace a, which has changed? y/n")),
+            ("y", &says("Saved: a")),
+            // The file is known again, until somebody else saves with another editor.
+            ("y^s", &says("Saved: a")),
+            ("z", &|world: &World| {
+                world.write("other", "new");
+                world.files().rename("other", "a").unwrap();
+            }),
+            ("^s", &says("Replace a, which has changed? y/n")),
+            ("n", &|world: &World| {
+                world.files().remove("a", EntryKind::File).unwrap();
+            }),
+            // Nothing gets lost here.
+            ("^s", &says("Saved: a")),
+            ("^q", &nothing),
+        ],
+    );
+    assert_eq!(world.read("a").unwrap(), "xyzold");
+    assert_eq!(world.names(), ["a"]);
+}
+
+#[test]
+fn another_name() {
+    let world = World::new(60, 4);
+    world.write("a", "old");
+    world.write("c", "other");
+    world.edit(
+        "none/a",
+        &[
+            ("text^s", &says("Not saved: its folder does not exist")),
+            // The old name is there already, and can be changed.
+            ("^n", &says("Name of the file: none/a")),
+            ("<esc>", &says("Not saved")),
+            (
+                "^n<back><back><back><back><back><back>b\n",
+                &says("Saved: b"),
+            ),
+            ("!^s", &says("Saved: b")),
+            // The same name again is the same file.
+            ("^n\n", &says("Saved: b")),
+            ("^n<back>c\n", &says("Replace c, which exists? y/n")),
+            ("n", &says("Not saved")),
+            // Then the old name stays.
+            ("?^s", &says("Saved: b")),
+            ("^n<back>c\ny", &says("Saved: c")),
+            // The old one is another file from now on.
+            ("^n<back>b\n", &says("Replace b, which exists? y/n")),
+            ("n^q", &nothing),
+        ],
+    );
+    assert_eq!(world.read("b").unwrap(), "text!?");
+    assert_eq!(world.read("c").unwrap(), "text!?");
+    assert_eq!(world.read("a").unwrap(), "old");
+
+    // With such a path, the program has changed its folder.
+    let long = "./".repeat(520) + "a";
+    world.edit(
+        &long,
+        &[
+            ("^n", &says("The path is too long for another name")),
             ("^q", &nothing),
         ],
     );

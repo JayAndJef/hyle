@@ -3,11 +3,12 @@
 //! # Saving
 //! | Step | Request | If it fails |
 //! |---|---|---|
-//! | 1 | `look_up(NAME)`, only for a file that was not opened or saved here | Nothing has happened |
+//! | 1 | `look_up(NAME)`: is it the file that was opened or saved here? Not after a question | Nothing has happened |
 //! | 2 | `open(NAME.new)`, which must make it. After a question, it may also be there already | The same |
 //! | 3 | `write`, 64 KiB at a time | `NAME.new` is removed |
 //! | 4 | `close` | The same |
-//! | 5 | `rename(NAME.new, NAME)` | The same |
+//! | 5 | `look_up(NAME.new)`, to know the file again next time | The same |
+//! | 6 | `rename(NAME.new, NAME)`, which changes neither number, size nor time | The same |
 //!
 //! So the old file is there until the last step replaces it. If removing `NAME.new` fails too, as
 //! on a disk that does not work, it stays, and the next try asks about it.
@@ -22,7 +23,7 @@ use protocol::files::{
     PATH_TOO_LONG,
 };
 use protocol::{Error, Failure};
-use runtime::files::Files;
+use runtime::files::{Files, Found};
 use runtime::root::RootCalls;
 use runtime::streams::Stream;
 
@@ -89,11 +90,22 @@ pub fn reach<C: RootCalls>(files: Files<'_, C>, path: &str) -> Result<String, Fa
     Ok(rest.into())
 }
 
-/// Reads a file. Returns `None` if there is none.
+/// Reads a file, and says which one it was. Returns `None` if there is none.
 ///
 /// # Errors
 /// In words, why it cannot be opened. Nothing has happened to it.
-pub fn load<C: RootCalls>(files: Files<'_, C>, path: &str) -> Result<Option<Text>, &'static str> {
+pub fn load<C: RootCalls>(
+    files: Files<'_, C>,
+    path: &str,
+) -> Result<Option<(Text, Found)>, &'static str> {
+    // Before the text is read. If somebody changes the file in between, `edit` asks once too
+    // often, and not once too seldom.
+    let found = match files.look_up(path) {
+        Ok(found) if found.kind == EntryKind::File => found,
+        Ok(_) => return Err(reason(IS_A_FOLDER.into())),
+        Err(Failure::Error(Error::NotFound)) => return Ok(None),
+        Err(failure) => return Err(reason(failure)),
+    };
     let opened = match files.open(path, How::Read) {
         Ok(opened) => opened,
         Err(Failure::Error(Error::NotFound)) => return Ok(None),
@@ -102,7 +114,7 @@ pub fn load<C: RootCalls>(files: Files<'_, C>, path: &str) -> Result<Option<Text
     let text = read(opened.stream, opened.size);
     // The text is there already, and the stream ends with the program at the latest.
     let _ = opened.stream.close();
-    text.map(Some)
+    text.map(|text| Some((text, found)))
 }
 
 /// Reads all of a stream. The server says how much there should be, but only what arrives counts.
@@ -161,7 +173,11 @@ fn try_to_save<C: RootCalls>(
     }
     if !save.may_replace {
         match files.look_up(path) {
-            Ok(found) if found.kind == EntryKind::File => return Err(Saved::Exists),
+            Ok(found) if found.kind == EntryKind::File => match save.known {
+                Some(known) if known == found => {}
+                Some(_) => return Err(Saved::Changed),
+                None => return Err(Saved::Exists),
+            },
             Ok(_) => return Err(Saved::Failed(reason(IS_A_FOLDER.into()))),
             Err(Failure::Error(Error::NotFound)) => {}
             Err(failure) => return Err(Saved::Failed(reason(failure))),
@@ -198,9 +214,13 @@ fn try_to_save<C: RootCalls>(
     let written = write(stream, text, &mut part);
     // Also after an error, because a program can have only 32 streams.
     let closed = stream.close();
-    let result = written.and(closed).and_then(|()| files.rename(&new, path));
+    let result = written.and(closed).and_then(|()| {
+        let found = files.look_up(&new)?;
+        files.rename(&new, path)?;
+        Ok(found)
+    });
     match result {
-        Ok(()) => Ok(Saved::Done),
+        Ok(found) => Ok(Saved::Done(found)),
         Err(failure) => {
             // If this fails too, the next try asks about it.
             let _ = files.remove(&new, EntryKind::File);

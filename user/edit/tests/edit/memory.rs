@@ -12,7 +12,7 @@ use edit::view::View;
 use proptest::prelude::*;
 use protocol::terminal::Size;
 
-use crate::world::{ctrl, keys};
+use crate::world::{VERSION, ctrl, keys};
 
 /// Memory that a test can limit. Each test runs in a Thread of its own.
 struct Limited;
@@ -107,7 +107,7 @@ fn a_key_is_quick_in_every_text() {
         "\t".repeat(MAX_SIZE - 100),
     ];
     for text in texts {
-        let mut session = Session::new(Text::new(&text).unwrap(), None, true, SIZE);
+        let mut session = Session::new(Text::new(&text).unwrap(), None, Some(VERSION), SIZE);
         let mut view = View::begin(SIZE, &mut String::new());
         press(&mut session, &mut view, "<^end>");
         let pressed = "ab c<back><left><del>x<up><down><home><end><pageup><pagedown>\n^z^y^z";
@@ -127,7 +127,7 @@ fn a_key_is_quick_in_every_text() {
 #[test]
 fn a_line_of_16_mib_can_be_cut_and_put_in_again() {
     let text = "0123456789abcde ".repeat(MAX_SIZE / 16 - 1);
-    let mut session = Session::new(Text::new(&text).unwrap(), None, true, SIZE);
+    let mut session = Session::new(Text::new(&text).unwrap(), None, Some(VERSION), SIZE);
     // The text itself is there already.
     with_limit((64 << 20) - text.len() - (4 << 20), || {
         let mut view = View::begin(SIZE, &mut String::new());
@@ -156,7 +156,7 @@ fn a_line_of_16_mib_can_be_cut_and_put_in_again() {
 #[test]
 fn without_enough_memory_the_text_stays() {
     let text = "a line\n".repeat(1_000_000) + &"x".repeat(5_000_000);
-    let mut session = Session::new(Text::new(&text).unwrap(), None, true, SIZE);
+    let mut session = Session::new(Text::new(&text).unwrap(), None, Some(VERSION), SIZE);
     let mut view = View::begin(SIZE, &mut String::new());
     press(&mut session, &mut view, "^k<^end>");
     with_limit(4 << 20, || {
@@ -191,7 +191,7 @@ fn a_key_that_fails_works_later() {
     let text = format!("x\n{}\n{}\nend", "ab".repeat(20_000), "c".repeat(30_000));
     for (before, tried, behind, needs_memory) in cases {
         let start = || {
-            let mut session = Session::new(Text::new(&text).unwrap(), None, true, SIZE);
+            let mut session = Session::new(Text::new(&text).unwrap(), None, Some(VERSION), SIZE);
             for key in keys(before) {
                 session.key(key);
             }
@@ -243,7 +243,7 @@ proptest! {
         ),
     ) {
         let text = format!("{}\nb\n{}", "a".repeat(9_000), "c".repeat(3_000));
-        let new = || Session::new(Text::new(&text).unwrap(), Some("a".into()), true, SIZE);
+        let new = || Session::new(Text::new(&text).unwrap(), Some("a".into()), Some(VERSION), SIZE);
         let mut session = new();
         // It has all memory that it wants.
         let mut other = new();
@@ -262,11 +262,11 @@ proptest! {
                 drop(picture);
                 rest -= USED.get() - before;
                 if order.is_some() {
-                    session.saved(Saved::Done);
+                    session.saved(Saved::Done(VERSION));
                     saved = all_of(&session);
                     // The next letter is a change of its own then.
                     other.key(key);
-                    other.saved(Saved::Done);
+                    other.saved(Saved::Done(VERSION));
                 } else if !last.starts_with("There is not enough memory") {
                     other.key(key);
                     states.push(all_of(&other));

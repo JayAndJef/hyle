@@ -4,8 +4,9 @@
 //! program carries it out, and tells the result with [`Session::saved`].
 //!
 //! ```text
-//!          Ctrl+S                               a file with this name is there
+//!          Ctrl+S                               a file that nobody here knows is there
 //! Text ────────────> Name (if there is none) ──> Order::Save ──> Question::Replace
+//!   ├── Ctrl+N ────> Name                                   ├──> Question::Changed
 //!   │                                                       └──> Question::Leftover
 //!   ├── Ctrl+F ────> Search                             `NAME.new` is there
 //!   └── Ctrl+Q ────> Question::End, or Order::End if nothing has changed
@@ -27,6 +28,7 @@ use core::ops::Range;
 use protocol::files::MAX_PATH;
 use protocol::keyboard::{Key, KeyCode, Special};
 use protocol::terminal::Size;
+use runtime::files::Found as Version;
 
 use crate::editor::{Editor, Move, Refusal};
 use crate::shape::{Cell, add_cells};
@@ -39,7 +41,7 @@ pub const NEW: &str = ".new";
 const MAX_INPUT: usize = MAX_PATH - NEW.len();
 
 /// The keys, for the last row.
-const KEYS: &str = "^S save  ^Q end  ^F search  ^Z undo  ^Y redo  ^K cut  ^U put in";
+const KEYS: &str = "^S save  ^Q end  ^F search  ^Z undo  ^Y redo  ^K cut  ^U put in  ^N save as";
 
 /// With fewer columns, there is no room for `<` and `>` next to the cursor.
 const MIN_FOR_MARKS: usize = 4;
@@ -58,7 +60,9 @@ pub enum Order {
 pub struct Save {
     /// The path of the file.
     pub path: String,
-    /// Whether the file may be replaced if it exists.
+    /// The file as it was when it was opened or saved here, if it was. It may be replaced.
+    pub known: Option<Version>,
+    /// Whether any other file may be replaced too.
     pub may_replace: bool,
     /// Whether the file with [`NEW`] may be replaced if it exists.
     pub may_replace_new: bool,
@@ -67,10 +71,12 @@ pub struct Save {
 /// What has come of an [`Order::Save`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Saved {
-    /// The file has the text.
-    Done,
+    /// The file has the text, and is this one now.
+    Done(Version),
     /// There is a file with this name, which the editor does not know.
     Exists,
+    /// The file is not the one any more that was opened or saved here.
+    Changed,
     /// There is a file with [`NEW`] at the end of its name.
     NewExists,
     /// Something has failed. This says what.
@@ -84,6 +90,8 @@ enum Question {
     End,
     /// Whether to replace a file that the editor has not opened.
     Replace,
+    /// Whether to replace a file that somebody else has changed.
+    Changed,
     /// Whether to replace what was left by an earlier try.
     Leftover,
 }
@@ -123,8 +131,8 @@ pub struct Session {
     mode: Mode,
     /// The path of the file, if it has one.
     name: Option<String>,
-    /// Whether the file with this name is the one that was opened or saved here.
-    is_known: bool,
+    /// The file with this name, as it was when it was opened or saved here.
+    known: Option<Version>,
     /// What is being saved, until the program has told the result.
     saving: Option<Save>,
     /// Whether the editor ends after saving.
@@ -151,16 +159,16 @@ pub struct Picture {
 }
 
 impl Session {
-    /// Begins with a text. `name` is the path of its file, and `exists` says whether there is one
-    /// already.
+    /// Begins with a text. `name` is the path of its file, and `known` is what it was when the text
+    /// was read, if there is one already.
     #[must_use]
-    pub fn new(text: Text, name: Option<String>, exists: bool, size: Size) -> Self {
+    pub fn new(text: Text, name: Option<String>, known: Option<Version>, size: Size) -> Self {
         let number = |number: u64| usize::try_from(number).unwrap_or(usize::MAX).max(1);
         Self {
             editor: Editor::new(text),
             mode: Mode::Text,
             name,
-            is_known: exists,
+            known,
             saving: None,
             ends_then: false,
             message: None,
@@ -221,6 +229,11 @@ impl Session {
             's' => {
                 self.ends_then = false;
                 return self.save();
+            }
+            'n' => {
+                self.ends_then = false;
+                self.ask_for_name();
+                return None;
             }
             'q' if !self.editor.is_changed() => return Some(Order::End),
             'q' => {
@@ -315,7 +328,7 @@ impl Session {
         match &self.name {
             Some(name) => {
                 let path = name.clone();
-                self.order(path, self.is_known)
+                self.order(path)
             }
             None => {
                 self.mode = Mode::Name(String::new());
@@ -324,11 +337,25 @@ impl Session {
         }
     }
 
+    /// Asks for another name, beginning with the old one.
+    fn ask_for_name(&mut self) {
+        let name = self.name.clone().unwrap_or_default();
+        // Only with such a path, the program is not in its first folder any more. Another name
+        // would lead to a place that nobody expects.
+        if name.len() > MAX_INPUT {
+            self.message = Some("The path is too long for another name".into());
+        } else {
+            self.mode = Mode::Name(name);
+        }
+    }
+
     /// Lets the program store the text.
-    fn order(&mut self, path: String, may_replace: bool) -> Option<Order> {
+    fn order(&mut self, path: String) -> Option<Order> {
+        let is_same = self.name.as_ref() == Some(&path);
         let save = Save {
+            known: self.known.filter(|_| is_same),
             path,
-            may_replace,
+            may_replace: false,
             may_replace_new: false,
         };
         self.saving = Some(save.clone());
@@ -338,15 +365,16 @@ impl Session {
     /// Takes the result of an [`Order::Save`]. Returns what to do next.
     pub fn saved(&mut self, saved: Saved) -> Option<Order> {
         match saved {
-            Saved::Done => {
+            Saved::Done(version) => {
                 let save = self.saving.take()?;
                 self.message = Some(format!("Saved: {}", visible(&save.path)));
                 self.name = Some(save.path);
-                self.is_known = true;
+                self.known = Some(version);
                 self.editor.save();
                 return self.ends_then.then_some(Order::End);
             }
             Saved::Exists => self.mode = Mode::Question(Question::Replace),
+            Saved::Changed => self.mode = Mode::Question(Question::Changed),
             Saved::NewExists => self.mode = Mode::Question(Question::Leftover),
             Saved::Failed(reason) => {
                 self.saving = None;
@@ -362,7 +390,7 @@ impl Session {
             // A file cannot have a Tab in its name here, because nobody could see it.
             Input::Tab | Input::Nothing => {}
             Input::Enter if name.is_empty() => {}
-            Input::Enter => return self.order(name, false),
+            Input::Enter => return self.order(name),
             Input::Escape => {
                 self.message = Some("Not saved".into());
                 return None;
@@ -434,17 +462,17 @@ impl Session {
             }
             (Question::End, 't', false) => return Some(Order::End),
             (Question::End, 'g' | '\x1b', false) | (Question::End, 'c', true) => {}
-            (Question::Replace | Question::Leftover, 'y', false) => {
+            (Question::Replace | Question::Changed | Question::Leftover, 'y', false) => {
                 if let Some(save) = &mut self.saving {
                     match question {
-                        Question::Replace => save.may_replace = true,
-                        _ => save.may_replace_new = true,
+                        Question::Leftover => save.may_replace_new = true,
+                        _ => save.may_replace = true,
                     }
                     return Some(Order::Save(save.clone()));
                 }
             }
-            (Question::Replace | Question::Leftover, 'n' | '\x1b', false)
-            | (Question::Replace | Question::Leftover, 'c', true) => {
+            (Question::Replace | Question::Changed | Question::Leftover, 'n' | '\x1b', false)
+            | (Question::Replace | Question::Changed | Question::Leftover, 'c', true) => {
                 self.saving = None;
                 self.message = Some("Not saved".into());
             }
@@ -634,8 +662,9 @@ impl Session {
             Mode::Question(Question::End) => {
                 question("Changed. s: save t: throw away g: go on ".into())
             }
-            Mode::Question(Question::Replace) => question(self.ask_about("")),
-            Mode::Question(Question::Leftover) => question(self.ask_about(NEW)),
+            Mode::Question(Question::Replace) => question(self.ask_about("", "exists")),
+            Mode::Question(Question::Changed) => question(self.ask_about("", "has changed")),
+            Mode::Question(Question::Leftover) => question(self.ask_about(NEW, "exists")),
             Mode::Text => match &self.message {
                 Some(message) => (message.clone(), None),
                 None if self.rows == 1 => return None,
@@ -651,10 +680,11 @@ impl Session {
     }
 
     /// Asks whether to replace the file that is being saved, or the one with `end` behind its
-    /// name.
-    fn ask_about(&self, end: &str) -> String {
+    /// name. `why` says what is wrong with it.
+    fn ask_about(&self, end: &str, why: &str) -> String {
         let path = self.saving.as_ref().map_or("", |save| save.path.as_str());
-        let (before, behind) = ("Replace ", ", which exists? y/n ");
+        let before = "Replace ";
+        let behind = format!(", which {why}? y/n ");
         let room = self.columns.saturating_sub(before.len() + behind.len() + 1);
         let name = shorten(&format!("{}{end}", visible(path)), room);
         format!("{before}{name}{behind}")
