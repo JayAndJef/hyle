@@ -215,6 +215,7 @@ dependencies = [
  "proptest",
  "protocol",
  "runtime",
+ "settings",
  "terminal",
 ]
 

@@ -1,9 +1,13 @@
 //! Tests of `init` from the outside, with the root program on paper and the real file server.
-//! The other servers only write down what they are asked.
+//! The other servers only write down what they are asked. The file server keeps all files in
+//! RAM here, also if `init` tells it to use the disk.
 //!
 //! A new program does nothing until `init` settles for its priority. So these tests notice if
 //! `init` asks a server that may not be ready yet.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
+
+mod disk;
+mod settings;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,18 +15,21 @@ use std::rc::Rc;
 
 use archive::Archive;
 use files::FileServer;
-use init::plan::Program;
+use init::plan::{Program, built_in};
 use init::{Init, System};
 use proptest::prelude::*;
-use protocol::files::EntryKind;
-use protocol::programs::{self, Colour, PortRange, Priority, ProgramState, Screen};
+use protocol::files::{self as files_service, Create, EntryKind, How};
+use protocol::programs::{self, Colour, PciArea, PortRange, Priority, ProgramState, Screen};
 use protocol::start_page::StartPage;
 use protocol::terminal::TerminalNumber;
-use protocol::{Error, Failure, Name, ProgramNumber, log, screen, terminal};
+use protocol::{
+    Argument, Error, Failure, Name, ProgramNumber, TypedRequest, clock, disk as disk_service, log,
+    pci, screen, terminal,
+};
 use runtime::either::Either;
 use runtime::files::Files;
-use runtime::links::Links;
-use runtime::server::{Call, Outcome, Server};
+use runtime::links::{Links, MAX_LINKS};
+use runtime::server::{Call, Context, Outcome, Server};
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, Reachable, StandIn};
 use runtime::start::PANICKED;
@@ -48,7 +55,56 @@ struct Notes {
     controls: BTreeMap<u64, ProgramNumber>,
     /// Programs that panic as soon as they run, by name, and how often.
     broken: BTreeMap<String, u32>,
+    /// The devices that `pci` finds.
+    devices: Vec<pci::Device>,
+    /// What `init` has asked `pci`, apart from questions.
+    orders: Vec<pci::Request>,
+    /// Who has the disk.
+    driver: Option<ProgramNumber>,
+    /// The code with which a driver ends that only resets the disk.
+    reset: u64,
+    /// The time zone of the present clock server.
+    zone: Option<i16>,
+    /// The file with the settings of the user, for each new file server.
+    settings: Option<Vec<u8>>,
+    /// How often the driver of the disk ends while `files` looks for its file system.
+    ends_early: u32,
+    /// How many of the next file servers never offer their service.
+    silent: u32,
+    /// What `init` finds at `/home`. The file server in RAM always has a folder there, but a disk
+    /// need not have one.
+    home: Home,
+    /// Whether the file server may run without a driver of the disk.
+    may_lack_disk: bool,
 }
+
+/// What is at `/home`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Home {
+    #[default]
+    Folder,
+    /// Nothing, but there can be a folder.
+    Nothing,
+    /// Nothing, and the disk is full.
+    Full,
+    File,
+}
+
+/// The disk in the place 00:03.0, as in the example on the page.
+const DISK: pci::Device = pci::Device {
+    place: pci::Place(0x18),
+    maker: 0x1af4,
+    model: 0x1042,
+    class: 0x01_0000,
+};
+
+/// A bridge to the processor.
+const BRIDGE: pci::Device = pci::Device {
+    place: pci::Place(0),
+    maker: 0x8086,
+    model: 0x29c0,
+    class: 0x06_0000,
+};
 
 type Shared = Rc<RefCell<Notes>>;
 
@@ -123,6 +179,161 @@ impl Server for TerminalOnPaper {
     }
 }
 
+/// The clock server.
+struct ClockOnPaper(Shared);
+
+impl Server for ClockOnPaper {
+    type Request = clock::Request;
+
+    fn request(
+        &mut self,
+        request: clock::Request,
+        call: &mut Call<'_, clock::Request>,
+    ) -> Result<Outcome<clock::Answer>, Error> {
+        match request {
+            clock::Request::SetZone(zone) if call.client() == ProgramNumber::INIT => {
+                self.0.borrow_mut().zone = Some(zone.minutes());
+                Ok(Outcome::Answer(clock::Answer::SetZone))
+            }
+            _ => Err(Error::NotAllowed),
+        }
+    }
+}
+
+/// The server that knows the devices.
+struct PciOnPaper(Shared);
+
+impl Server for PciOnPaper {
+    type Request = pci::Request;
+
+    fn request(
+        &mut self,
+        request: pci::Request,
+        call: &mut Call<'_, pci::Request>,
+    ) -> Result<Outcome<pci::Answer>, Error> {
+        assert_eq!(call.client(), ProgramNumber::INIT);
+        let mut notes = self.0.borrow_mut();
+        let answer = match request {
+            pci::Request::NextDevice { from } => {
+                let mut devices = notes.devices.iter();
+                let device = devices.find(|device| device.place >= from);
+                pci::Answer::NextDevice(device.copied())
+            }
+            pci::Request::Area { place, number } => {
+                assert_eq!(place, DISK.place);
+                assert_eq!(notes.driver, None, "a driver uses the device");
+                // Areas 0 and 2 lie in one Page, and area 4 ends in the middle of one.
+                let (address, size) = match number {
+                    0 => (0xfebd_1080, 0x80),
+                    2 => (0xfebd_1000, 0x80),
+                    4 => (0xc000_0000, 0x3001),
+                    _ => (0, 0),
+                };
+                pci::Answer::Area { address, size }
+            }
+            pci::Request::HandOver { place, program } => {
+                assert_eq!(place, DISK.place);
+                if notes.driver.is_some() {
+                    return Err(Error::AlreadyExists);
+                }
+                notes.driver = Some(program);
+                notes.orders.push(request);
+                pci::Answer::HandOver
+            }
+            pci::Request::TakeBack { place } => {
+                assert_eq!(place, DISK.place);
+                notes.driver = None;
+                notes.orders.push(request);
+                pci::Answer::TakeBack
+            }
+            _ => return Err(Error::InvalidArgument(Argument::Word1)),
+        };
+        Ok(Outcome::Answer(answer))
+    }
+}
+
+/// The driver of the disk.
+struct DiskOnPaper;
+
+impl Server for DiskOnPaper {
+    type Request = disk_service::Request;
+
+    fn request(
+        &mut self,
+        request: disk_service::Request,
+        _call: &mut Call<'_, disk_service::Request>,
+    ) -> Result<Outcome<disk_service::Answer>, Error> {
+        match request {
+            disk_service::Request::Describe => {
+                Ok(Outcome::Answer(disk_service::Answer::Describe {
+                    version: disk_service::VERSION,
+                }))
+            }
+            _ => Err(Error::NotAllowed),
+        }
+    }
+}
+
+/// The real file server. It also checks that `init` asks for nothing while the driver of the disk
+/// is missing, because the two could wait for each other then.
+struct CheckedFiles(
+    FileServer<Fixed<fn() -> u64>, Node<'static, 'static>>,
+    World,
+);
+
+impl Server for CheckedFiles {
+    type Request = <FileServer<Fixed<fn() -> u64>, Node<'static, 'static>> as Server>::Request;
+
+    fn request(
+        &mut self,
+        request: Self::Request,
+        call: &mut Call<'_, Self::Request>,
+    ) -> Result<Outcome<<Self::Request as TypedRequest>::Answer>, Error> {
+        if call.client() == ProgramNumber::INIT {
+            if !self.1.notes.borrow().may_lack_disk {
+                assert!(self.1.running().contains_key("disk"), "{request:?}");
+            }
+            // `init` uses these two for `/home` alone.
+            let home = self.1.notes.borrow().home;
+            match (request, home) {
+                (Either::First(files_service::Request::LookUp { .. }), Home::File) => {
+                    return Ok(Outcome::Answer(Either::First(
+                        files_service::Answer::LookUp {
+                            kind: EntryKind::File,
+                            size: 9,
+                            time: 0,
+                            number: 7.try_into().unwrap(),
+                        },
+                    )));
+                }
+                (
+                    Either::First(files_service::Request::LookUp { .. }),
+                    Home::Nothing | Home::Full,
+                ) => return Err(Error::NotFound),
+                (Either::First(files_service::Request::MakeFolder { .. }), Home::Nothing) => {
+                    self.1.notes.borrow_mut().home = Home::Folder;
+                    return Ok(Outcome::Answer(Either::First(
+                        files_service::Answer::MakeFolder,
+                    )));
+                }
+                (Either::First(files_service::Request::MakeFolder { .. }), Home::Full) => {
+                    return Err(files_service::FULL);
+                }
+                _ => {}
+            }
+        }
+        self.0.request(request, call)
+    }
+
+    fn signal(&mut self, bits: u64, context: &mut Context<'_, Self::Request>) {
+        self.0.signal(bits, context);
+    }
+
+    fn given_up(&mut self, client: ProgramNumber) {
+        self.0.given_up(client);
+    }
+}
+
 /// The computer. Everything in it exists until the tests end.
 #[derive(Clone)]
 struct World {
@@ -141,10 +352,15 @@ impl World {
         root.server().set_screen(screen);
         let limit = protocol::memory::Limit::new(LIMIT).unwrap();
         root.server().set_limit(ProgramNumber::INIT, limit);
+        root.server().set_pci_area(Some(area()));
+        let notes = Notes {
+            devices: vec![BRIDGE, DISK],
+            ..Notes::default()
+        };
         Self {
             root,
             network: Box::leak(Box::new(Network::new(root))),
-            notes: Rc::default(),
+            notes: Rc::new(RefCell::new(notes)),
             time: Rc::default(),
             awake: Rc::default(),
         }
@@ -220,17 +436,42 @@ impl World {
             return self.end(name, PANICKED);
         }
         let notes = self.notes.clone();
+        if name == "disk" && self.words("disk").0.contains(&"reset=yes".to_owned()) {
+            let code = notes.borrow().reset;
+            return self.end(name, code);
+        }
         let server: Box<dyn Reachable> = match name {
             "log" => Box::new(StandIn::new(LogOnPaper(notes))),
+            "clock" => {
+                notes.borrow_mut().zone = None;
+                Box::new(StandIn::new(ClockOnPaper(notes)))
+            }
+            "pci" => {
+                notes.borrow_mut().driver = None;
+                Box::new(StandIn::new(PciOnPaper(notes)))
+            }
+            "disk" => Box::new(StandIn::new(DiskOnPaper)),
             "screen" => {
                 notes.borrow_mut().given.clear();
                 Box::new(StandIn::new(ScreenOnPaper(notes)))
             }
             "files" => {
+                {
+                    let mut notes = notes.borrow_mut();
+                    if notes.silent > 0 {
+                        notes.silent -= 1;
+                        return;
+                    }
+                    if notes.ends_early > 0 {
+                        notes.ends_early -= 1;
+                        drop(notes);
+                        self.end("disk", PANICKED);
+                    }
+                }
                 let root = self.network.root(number.get());
-                let clock = || 0;
+                let clock: fn() -> u64 = || 0;
                 let server = FileServer::new(root, self.root.notification(), Fixed(clock), 1_000);
-                Box::new(StandIn::new(server.unwrap()))
+                Box::new(StandIn::new(CheckedFiles(server.unwrap(), self.clone())))
             }
             _ if name.starts_with("terminal/") => {
                 Box::new(StandIn::new(TerminalOnPaper(notes, number.get())))
@@ -240,6 +481,40 @@ impl World {
         let service = Name::new(name).unwrap();
         let server: &'static dyn Reachable = Box::leak(server);
         self.network.add(number.get(), service, server).unwrap();
+        if name == "files" {
+            let may_lack = std::mem::replace(&mut self.notes.borrow_mut().may_lack_disk, true);
+            self.fill_disk();
+            self.notes.borrow_mut().may_lack_disk = may_lack;
+        }
+    }
+
+    /// Puts into a new file server what is on its disk. It does so as `init`, because nobody else
+    /// may.
+    fn fill_disk(&self) {
+        let settings = self.notes.borrow().settings.clone();
+        let mut links = Links::new(self.network.root(INIT));
+        // `init` has links of its own, in the first slots. These must be in others.
+        for unused in 1..MAX_LINKS {
+            let name = format!("unused/{unused}");
+            links.get(Name::new(&name).unwrap()).unwrap();
+        }
+        let files = Files::new(links.get(Name::new("files").unwrap()).unwrap());
+        let write = |path: &str, contents: &[u8]| {
+            let how = How::Write {
+                also_read: false,
+                append: false,
+                create: Create::MustBeNew,
+                empty: false,
+            };
+            let stream = files.open(path, how).unwrap().stream;
+            stream.write(contents).unwrap();
+            stream.close().unwrap();
+        };
+        if let Some(settings) = settings {
+            write("/home/settings.conf", &settings);
+        }
+        // `init` maps the same buffer.
+        links.reset(Name::new("files").unwrap());
     }
 
     /// Everything that must be true whenever `init` has nothing to do.
@@ -268,6 +543,11 @@ impl World {
     }
 }
 
+/// Where the settings of the devices are.
+fn area() -> PciArea {
+    PciArea::from_words([0xb000_0000, 0, 256]).unwrap()
+}
+
 /// A clock that stands still.
 struct Fixed<F>(F);
 
@@ -294,7 +574,7 @@ impl System for World {
         awake.retain(|number| running.values().any(|other| other == number));
         for program in Program::ALL {
             let name = program.name().unwrap();
-            if program.priority() >= priority
+            if priority_of(program) >= priority
                 && let Some(number) = running.get(name.as_str())
                 && awake.insert(*number)
             {
@@ -303,6 +583,18 @@ impl System for World {
         }
         *self.awake.borrow_mut() = awake;
     }
+
+    fn pause(&mut self, milliseconds: u64, priority: u64) {
+        self.time.set(self.time.get() + milliseconds);
+        self.settle(priority);
+    }
+}
+
+/// The priority that is built in.
+fn priority_of(program: Program) -> u64 {
+    let table = built_in(1_280);
+    let entry = table.iter().find(|entry| entry.name == program.file());
+    entry.unwrap().priority
 }
 
 /// The smallest program: one segment with one byte.
@@ -329,16 +621,23 @@ fn elf() -> Vec<u8> {
 
 /// An archive with all programs but `missing`, at a multiple of 4,096.
 fn archive(missing: &str) -> Archive<'static> {
+    archive_with(missing, None)
+}
+
+/// Does the same, with a file `system.conf`.
+fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
     let program = elf();
     let mut files: Vec<(String, &[u8])> = Vec::new();
     for name in [
-        "log", "clock", "files", "power", "keyboard", "screen", "terminal", "shell",
+        "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
+        "shell",
     ] {
         if name != missing {
             files.push((name.to_owned(), &program));
         }
     }
     files.extend(TOOLS.map(|(name, contents)| (format!("bin/{name}"), contents)));
+    files.extend(system.map(|text| ("system.conf".to_owned(), text.as_bytes())));
     let files: Vec<_> = files.iter().map(|(name, file)| (&**name, *file)).collect();
     let size = archive::size(&files).unwrap();
     let room = Box::leak(vec![0; size + PAGE].into_boxed_slice());
@@ -362,20 +661,31 @@ fn screen() -> Screen {
     }
 }
 
+type InitOnPaper = Init<'static, World, Node<'static, 'static>>;
+
 /// `init` after the start, in a computer with a screen.
-fn started() -> (World, Init<'static, World, Node<'static, 'static>>) {
+fn started() -> (World, InitOnPaper) {
+    started_with(|_| {})
+}
+
+/// Does the same after a change of the computer.
+fn started_with(change: impl FnOnce(&mut Notes)) -> (World, InitOnPaper) {
     let world = World::new(Some(screen()));
+    change(&mut world.notes.borrow_mut());
     let mut init = world.init(archive(""));
     init.step();
     world.check(&init);
     (world, init)
 }
 
-const ALL: [&str; 14] = [
+const ALL: [&str; 17] = [
     "clock",
+    "disk",
     "files",
     "keyboard",
     "log",
+    "pci",
+    "pipes",
     "power",
     "screen",
     "shell/1",
@@ -410,7 +720,10 @@ fn everything_starts_in_the_order_of_the_page() {
     let order = [
         "log",
         "clock",
+        "pci",
+        "disk",
         "files",
+        "pipes",
         "power",
         "keyboard",
         "screen",
@@ -428,7 +741,9 @@ fn everything_starts_in_the_order_of_the_page() {
         programs::Request::Create { priority, .. } => Some(*priority),
         _ => None,
     });
-    let expected = [58, 55, 52, 53, 56, 54, 50, 50, 50, 50, 40, 40, 40, 40];
+    let expected = [
+        58, 55, 57, 54, 52, 51, 53, 56, 54, 50, 50, 50, 50, 40, 40, 40, 40,
+    ];
     assert!(priorities.eq(expected.map(|number| Priority::new(number).unwrap())));
     assert_eq!(world.notes.borrow().log, "");
 }
@@ -455,6 +770,7 @@ fn each_device_goes_to_its_driver() {
             .collect();
         let expected: &[u64] = match name {
             "clock" => &[8],
+            "disk" => &[128],
             "keyboard" => &[1],
             _ => &[],
         };
@@ -464,11 +780,16 @@ fn each_device_goes_to_its_driver() {
             .map(|one| (one.address().get(), one.pages()))
             .collect();
         let expected: &[(u64, u64)] = match name {
+            "pci" => &[(0xb000_0000, 65_536)],
+            // Two areas in one Page, and one that is not a multiple of a Page.
+            "disk" => &[(0xc000_0000, 4), (0xfebd_1000, 1)],
             "screen" => &[(0x8000_0000, 1000)],
             _ => &[],
         };
         assert_eq!(devices, expected, "{name}");
+        assert_eq!(root.has_device(number), name == "disk", "{name}");
     }
+    assert_eq!(world.notes.borrow().driver, Some(running["disk"]));
 }
 
 #[test]
@@ -480,7 +801,15 @@ fn each_program_knows_what_it_is_for() {
     assert_eq!(words("screen")[1], format!("screen={a},{b},{c},{d}"));
     assert_eq!(words("terminal/3"), ["terminal", "number=3"]);
     assert!(words("files")[1].starts_with("limit="));
-    assert_eq!(world.words("shell/2"), (vec!["shell".to_owned()], true));
+    assert_eq!(words("files")[2], "disk=yes");
+    assert_eq!(words("pci"), ["pci", "area=2952790016,0,256"]);
+    assert_eq!(words("disk"), ["disk", "interrupt=128"]);
+    // Without a file with settings, all of these are built in.
+    assert_eq!(words("keyboard"), ["keyboard", "layout=us"]);
+    assert_eq!(words("screen")[2..], ["colours=dark"]);
+    let shell = vec!["shell".to_owned(), "prompt={folder}$ ".to_owned()];
+    assert_eq!(world.words("shell/2"), (shell, true));
+    assert_eq!(world.notes.borrow().zone, Some(0));
 }
 
 #[test]
@@ -517,7 +846,8 @@ fn each_ending_takes_those_along_who_depend_on_it() {
         world.check(&init);
         let mut expected = vec![name];
         match name {
-            "files" => expected.extend(shells),
+            "files" | "pipes" => expected.extend(shells),
+            "pci" => expected.push("disk"),
             "keyboard" => {
                 expected.push("screen");
                 expected.extend(terminals);
@@ -572,14 +902,14 @@ fn five_crashes_within_a_minute_are_the_end() {
         assert_eq!(world.running().contains_key("terminal/2"), crash < 5);
         assert_eq!(world.running().contains_key("shell/2"), crash < 5);
     }
-    assert_eq!(world.running().len(), 12);
+    assert_eq!(world.running().len(), 15);
     let end = "init: ERROR terminal/2 crashes too often, and is not started again\n";
     assert!(world.notes.borrow().log.contains(end));
 
     // The others are still looked after.
     world.end("shell/1", PANICKED);
     init.step();
-    assert_eq!(world.running().len(), 12);
+    assert_eq!(world.running().len(), 15);
 }
 
 #[test]
@@ -597,7 +927,7 @@ fn slow_crashes_and_a_shell_that_wants_to_end_do_not_count() {
         world.end("clock", PANICKED);
         init.step();
         world.check(&init);
-        assert_eq!(world.running().len(), 14);
+        assert_eq!(world.running().len(), 17);
     }
 }
 
@@ -605,11 +935,11 @@ fn slow_crashes_and_a_shell_that_wants_to_end_do_not_count() {
 fn a_program_that_crashes_at_once_does_not_keep_init_busy() {
     for name in ALL {
         let world = World::new(Some(screen()));
-        world
-            .notes
-            .borrow_mut()
-            .broken
-            .insert(name.to_owned(), u32::MAX);
+        {
+            let mut notes = world.notes.borrow_mut();
+            notes.broken.insert(name.to_owned(), u32::MAX);
+            notes.may_lack_disk = ["disk", "pci"].contains(&name);
+        }
         let mut init = world.init(archive(""));
         for _ in 0..10 {
             init.step();
@@ -619,6 +949,8 @@ fn a_program_that_crashes_at_once_does_not_keep_init_busy() {
         world.check(&init);
         let missing: &[&str] = match name {
             "files" => &["files", "shell/1", "shell/2", "shell/3", "shell/4"],
+            "pipes" => &["pipes", "shell/1", "shell/2", "shell/3", "shell/4"],
+            "pci" => &["disk", "pci"],
             "keyboard" | "screen" => &[
                 "screen",
                 "shell/1",
@@ -669,7 +1001,7 @@ fn without_a_screen_there_are_no_terminals() {
         world
             .running()
             .keys()
-            .eq(["clock", "files", "log", "power"])
+            .eq(["clock", "disk", "files", "log", "pci", "pipes", "power"])
     );
     let line = "init: there is no screen, so there are no terminals\n";
     assert_eq!(world.notes.borrow().log, line);
@@ -681,7 +1013,7 @@ fn a_missing_file_is_in_the_log() {
     let mut init = world.init(archive("power"));
     init.step();
     world.check(&init);
-    assert_eq!(world.running().len(), 13);
+    assert_eq!(world.running().len(), 16);
     let log = &world.notes.borrow().log;
     assert!(log.contains("init: ERROR cannot start power: its file is missing\n"));
     assert!(log.contains("power crashes too often"));
@@ -706,7 +1038,7 @@ fn nothing_is_left_of_a_program_that_cannot_be_prepared() {
         }
         world.check(&init);
         assert!(world.running().keys().eq(ALL.iter()), "{refused}");
-        assert_eq!(world.root.server().created(), 14, "{refused}");
+        assert_eq!(world.root.server().created(), 17, "{refused}");
     }
 }
 
@@ -730,7 +1062,7 @@ proptest! {
             init.step();
             world.check(&init);
             prop_assert!(world.running().keys().eq(ALL.iter()));
-            prop_assert_eq!(world.root.server().created(), 14);
+            prop_assert_eq!(world.root.server().created(), 17);
         }
     }
 }

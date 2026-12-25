@@ -855,6 +855,9 @@ const TOOLS: [&str; 22] = [
     "mkdir", "mv", "ps", "reboot", "rm", "sleep", "sort", "spin", "tail", "wc",
 ];
 
+/// The file with the settings of the system, which goes into the archive.
+const SETTINGS: &str = "user/init/system.conf";
+
 /// A tool that tries what it may not do. Only the test of the whole system has it.
 const PROBE: &str = "probe";
 
@@ -877,6 +880,11 @@ fn files_for_system(image: Image, built: &Path) -> Result<Vec<u8>> {
         let path = built.join(program);
         let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         files.push((name.as_str(), file));
+    }
+    if image != Image::SystemTest {
+        let path = root().join(SETTINGS);
+        let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        files.push(("system.conf", file));
     }
     let files: Vec<(&str, &[u8])> = files
         .iter()
