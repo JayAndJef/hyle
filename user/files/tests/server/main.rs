@@ -14,6 +14,8 @@
 //! | `streams` | The protocol for streams, `move_to` and `space` |
 //! | `programs` | Buffers, places for programs, and programs that end |
 //! | `clients` | The functions of `runtime::files` and `runtime::streams`, against the server |
+//! | `random` | Long random sequences, compared with the simple program in `model` |
+//! | `junk` | Random bytes |
 //!
 //! The requests are written with the numbers of the pages, and not with the types of the crate
 //! `protocol`. So a mistake in those types would show too.
@@ -25,8 +27,11 @@ mod clients;
 mod common;
 mod examples;
 mod folders;
+mod junk;
+mod model;
 mod open;
 mod paths;
 mod programs;
+mod random;
 mod streams;
 mod views;
