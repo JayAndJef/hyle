@@ -177,7 +177,7 @@ For the archive, step 3 also copies the contents. The root program maps the new 
 5. Copy its segments with `fill`, from the archive in its own memory. The last Page of a segment also has what follows in the file, so the root program writes zeros there. Then add empty Pages for the rest of the segment.
 6. Start it, and serve.
 
-Any mistake up to here, such as an archive without `init`, is printed, and the root program stops.
+Any mistake up to here, such as an archive without `init`, is printed, and the root program stops. Like the runtime, it refuses a file with more than 64 entries in its segment table, because the time for checking a file grows with the square of that number.
 
 **Text** goes to the serial port directly, through the capability for the ports. So it also works in a kernel without the calls for tests. The root program waits a limited time for the port, and what it has not taken by then is lost.
 
