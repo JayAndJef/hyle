@@ -162,11 +162,12 @@ fn make_folder_makes_an_empty_folder() {
 #[test]
 fn errors_of_make_folder_come_in_the_order_of_the_page() {
     let root = StandIn::root();
-    let world = World::new(&root, 4);
+    let world = World::new(&root, 5);
     let init = world.init();
     init.fill("/bin/a", b"");
-    while init.free(4) > 0 {
-        init.make_folder("/bin/b").unwrap();
+    let mut names = (0..).map(|number| format!("/{number}"));
+    while init.free(5) > 0 {
+        init.make_folder(&names.next().unwrap()).unwrap();
     }
     let program = world.child(20, &init, ("/", "/"), READ_WRITE);
     for path in [
@@ -183,7 +184,7 @@ fn errors_of_make_folder_come_in_the_order_of_the_page() {
     assert_eq!(program.make_folder("/bin/new"), Err(Error::NotAllowed));
     assert_eq!(program.make_folder("/home/new"), Err(FULL));
     assert_eq!(program.look_up("/home/new"), Err(Error::NotFound));
-    init.remove("/bin/a", FILE).unwrap();
+    init.remove("/0", FOLDER_KIND).unwrap();
     assert_eq!(program.make_folder("/home/new"), Ok(()));
 }
 
@@ -204,7 +205,7 @@ fn remove_takes_files_and_empty_folders_away() {
     assert_eq!(init.remove("/a/b/", FOLDER_KIND), Ok(()));
     assert_eq!(init.remove("/a/.", FOLDER_KIND), Ok(()));
     assert_eq!(init.time_of("/"), 2_000);
-    assert_eq!(init.free(100), before);
+    init.expect_free(100, before);
 }
 
 #[test]
@@ -260,7 +261,7 @@ fn rename_moves_a_file() {
     assert_eq!(init.rename("/b/y", "/b/z"), Ok(()));
     let times = ["/a", "/b", "/"].map(|path| init.time_of(path));
     assert_eq!(times, [2_000, 3_000, START]);
-    assert_eq!(init.free(100), free);
+    init.expect_free(100, free);
 }
 
 #[test]
@@ -293,12 +294,12 @@ fn rename_replaces_what_is_there() {
     let start = init.free(100);
     init.fill("/a", b"new");
     init.fill("/b", &[b'o'; 5_000]);
-    assert_eq!(init.free(100), start - 2 - 3);
+    init.expect_free(100, start - 2 - 3);
     assert_eq!(init.rename("/a", "/b"), Ok(()));
     assert_eq!(init.contents("/b"), b"new");
     assert_eq!(init.look_up("/a"), Err(Error::NotFound));
     // The old one does not count any more.
-    assert_eq!(init.free(100), start - 2);
+    init.expect_free(100, start - 2);
 
     init.make_folder("/c").unwrap();
     init.make_folder("/d").unwrap();
@@ -306,7 +307,7 @@ fn rename_replaces_what_is_there() {
     assert_eq!(init.rename("/c", "/d"), Ok(()));
     assert_eq!(init.names("/d").unwrap(), ["x"]);
     assert_eq!(init.look_up("/c"), Err(Error::NotFound));
-    assert_eq!(init.free(100), start - 4);
+    init.expect_free(100, start - 4);
 }
 
 #[test]
@@ -401,13 +402,13 @@ fn rename_and_remove_work_without_room() {
             init.fill(name, b"");
         }
     }
-    assert_eq!(init.free(6), 0);
+    init.expect_free(6, 0);
     assert_eq!(init.rename("/a", "/new"), Ok(()));
-    assert_eq!(init.free(6), 0);
+    init.expect_free(6, 0);
     assert_eq!(init.rename("/new", "/b"), Ok(()));
-    assert_eq!(init.free(6), 1);
+    init.expect_free(6, 1);
     assert_eq!(init.remove("/b", FILE), Ok(()));
-    assert_eq!(init.free(6), 2);
+    init.expect_free(6, 2);
 }
 
 #[test]

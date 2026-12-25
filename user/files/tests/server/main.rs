@@ -20,6 +20,9 @@
 //! The requests are written with the numbers of the pages, and not with the types of the crate
 //! `protocol`. So a mistake in those types would show too.
 //!
+//! `tests/on_disk` runs all of it once more, with a disk. The module `place` makes the
+//! difference.
+//!
 //! **Where the pages leave an answer open,** the tests accept all that they allow. A comment
 //! with the words "The page leaves open" marks each such place.
 
@@ -31,6 +34,7 @@ mod junk;
 mod model;
 mod open;
 mod paths;
+mod place;
 mod programs;
 mod random;
 mod streams;

@@ -17,5 +17,16 @@ const RESERVE: usize = 1 << 18;
 /// # Errors
 /// [`FULL`].
 pub(crate) fn check() -> Result<(), Error> {
-    has_memory(RESERVE).then_some(()).ok_or(FULL)
+    check_for(0)
+}
+
+/// Does the same before something that needs up to `bytes` more. RedoxFS cannot report either
+/// that there is no memory.
+///
+/// # Errors
+/// [`FULL`].
+pub(crate) fn check_for(bytes: usize) -> Result<(), Error> {
+    has_memory(bytes.saturating_add(RESERVE))
+        .then_some(())
+        .ok_or(FULL)
 }

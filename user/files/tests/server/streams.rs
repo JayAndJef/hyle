@@ -5,6 +5,7 @@ use protocol::files::{FULL, TOO_FAR};
 use runtime::stand_in::StandIn;
 
 use crate::common::*;
+use crate::place::ON_DISK;
 
 const BOTH: u64 = FOR_READING | FOR_WRITING;
 
@@ -254,6 +255,10 @@ fn errors_of_move_to_come_in_the_order_of_the_page() {
 
 #[test]
 fn a_file_grows_until_no_page_is_free() {
+    if ON_DISK {
+        // This counts Pages in RAM. `failures` has a test for a full disk.
+        return;
+    }
     let root = StandIn::root();
     let world = World::new(&root, 10);
     let init = world.init();
@@ -262,7 +267,7 @@ fn a_file_grows_until_no_page_is_free() {
     let bytes = vec![b'x'; 10 * 4_096];
     // It takes the part for which there is room.
     assert_eq!(init.write_all(stream, &bytes), Err((room, FULL)));
-    assert_eq!(init.free(10), 0);
+    init.expect_free(10, 0);
     assert_eq!(init.contents("/a").len() as u64, room);
     assert_eq!(init.write(stream, b"x"), Err(FULL));
     // Bytes that exist can still be replaced.
@@ -282,6 +287,10 @@ fn a_file_grows_until_no_page_is_free() {
 
 #[test]
 fn a_gap_for_which_there_is_no_room_changes_nothing() {
+    if ON_DISK {
+        // This counts Pages in RAM. `failures` has a test for a full disk.
+        return;
+    }
     let root = StandIn::root();
     let world = World::new(&root, 10);
     let init = world.init();
@@ -293,18 +302,22 @@ fn a_gap_for_which_there_is_no_room_changes_nothing() {
     for position in [room, room + 1, room + PAGE] {
         init.move_to(stream, position).unwrap();
         assert_eq!(init.write(stream, b"xyz"), Err(FULL));
-        assert_eq!(init.free(10), free);
+        init.expect_free(10, free);
         assert_eq!(init.contents("/a"), b"abc");
     }
     // Only a part fits behind the gap.
     init.move_to(stream, room - 2).unwrap();
     assert_eq!(init.write_all(stream, b"xyz"), Err((2, FULL)));
     assert_eq!(init.contents("/a").len() as u64, room);
-    assert_eq!(init.free(10), 0);
+    init.expect_free(10, 0);
 }
 
 #[test]
 fn space_counts_as_the_page_says() {
+    if ON_DISK {
+        // This counts Pages in RAM. `failures` has a test for a full disk.
+        return;
+    }
     let root = StandIn::root();
     let world = World::new(&root, 100);
     let init = world.init();
@@ -312,9 +325,9 @@ fn space_counts_as_the_page_says() {
     let start = init.free(100);
     assert!([97, 98].contains(&start));
     init.make_folder("/a").unwrap();
-    assert_eq!(init.free(100), start - 1);
+    init.expect_free(100, start - 1);
     let (stream, _) = init.open("/a/x", FOR_WRITING | MAKE).unwrap();
-    assert_eq!(init.free(100), start - 2);
+    init.expect_free(100, start - 2);
     for (size, pages) in [
         (1, 1),
         (4_095, 1),
@@ -325,27 +338,27 @@ fn space_counts_as_the_page_says() {
     ] {
         init.move_to(stream, size - 1).unwrap();
         init.write_all(stream, b"x").unwrap();
-        assert_eq!(init.free(100), start - 2 - pages, "{size}");
+        init.expect_free(100, start - 2 - pages);
     }
     let used = 5;
     init.rename("/a/x", "/y").unwrap();
     init.remove("/a", FOLDER_KIND).unwrap();
-    assert_eq!(init.free(100), start - used + 1);
+    init.expect_free(100, start - used + 1);
     // An open file counts until the last stream has gone.
     init.let_in(stream, 20).unwrap();
     init.remove("/y", FILE).unwrap();
-    assert_eq!(init.free(100), start - used + 1);
+    init.expect_free(100, start - used + 1);
     init.close(stream).unwrap();
-    assert_eq!(init.free(100), start - used + 1);
+    init.expect_free(100, start - used + 1);
     init.take_back(20).unwrap();
-    assert_eq!(init.free(100), start);
+    init.expect_free(100, start);
     // It is not the stream that counts, but the file.
     init.fill("/z", b"");
     let (stream, _) = init.open("/z", FOR_READING).unwrap();
     init.open("/z", FOR_READING).unwrap();
-    assert_eq!(init.free(100), start - 1);
+    init.expect_free(100, start - 1);
     init.close(stream).unwrap();
-    assert_eq!(init.free(100), start - 1);
+    init.expect_free(100, start - 1);
 }
 
 #[test]
@@ -355,7 +368,7 @@ fn a_file_without_contents_frees_its_pages() {
     let init = world.init();
     let start = init.free(100);
     init.fill("/a", &[b'x'; 10_000]);
-    assert_eq!(init.free(100), start - 4);
+    init.expect_free(100, start - 4);
     let (_, size) = init.open("/a", FOR_WRITING | EMPTY).unwrap();
     assert_eq!((size, init.free(100)), (0, start - 1));
 }
@@ -493,7 +506,7 @@ fn without_room_an_admission_is_forgotten() {
     for stream in &own[1..] {
         program.close(*stream).unwrap();
     }
-    assert_eq!(init.free(100), free + 2);
+    init.expect_free(100, free + 2);
 }
 
 #[test]
@@ -510,14 +523,14 @@ fn an_admission_keeps_a_stream_until_it_ends() {
         creator.let_in(stream, program).unwrap();
         creator.close(stream).unwrap();
         init.remove("/a", FILE).unwrap();
-        assert_eq!(init.free(100), start - 1);
+        init.expect_free(100, start - 1);
         match way {
             0 => creator.take_back(program).unwrap(),
             // Program 31 has another creator.
             1 => assert!(!world.new_program(program, 1).uses(stream)),
             _ => world.end(20),
         }
-        assert_eq!(init.free(100), start);
+        init.expect_free(100, start);
     }
 }
 

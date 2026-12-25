@@ -414,16 +414,21 @@ fn errors_count_in_the_order_of_the_page() {
     assert_eq!(read(stream, 0), Err(wrong(Argument::Word2)));
     assert_eq!(read(stream, 65_537), Err(wrong(Argument::Word2)));
 
+    init.make_folder("/other").unwrap();
     for (old, new, error) in [
         ("/x", "/y/z", Error::NotFound),
         ("/home", "/x", Error::NotAllowed),
         ("/", "/x", Error::NotAllowed),
         ("/bin", "/bin/x/y", Error::NotFound),
         ("/bin", "/bin/x", wrong(Argument::Word2)),
-        ("/home/file", "/bin", IS_A_FOLDER),
-        ("/bin", "/home/file", NOT_A_FOLDER),
+        ("/home/file", "/bin", Error::NotAllowed),
+        ("/bin", "/home/file", Error::NotAllowed),
+        ("/bin", "/x/y", Error::NotFound),
+        ("/home/file", "/other", IS_A_FOLDER),
+        ("/other", "/home/file", NOT_A_FOLDER),
         ("/home/file", "/home/x/", NOT_A_FOLDER),
-        ("/bin", "/home", NOT_EMPTY),
+        ("/other", "/home", NOT_EMPTY),
+        ("/bin", "/home", Error::NotAllowed),
     ] {
         assert_eq!(init.rename(old, new), Err(error), "{old} {new}");
     }
@@ -509,7 +514,7 @@ fn nothing_gets_into_the_programs_by_renaming() {
         assert_eq!(result, Err(Error::NotAllowed), "{old} {new}");
     }
     assert_eq!(program.open("/bin/ls", 2), Err(Error::NotAllowed));
-    assert_eq!(init.rename("/home/a", "/bin/ls"), Ok(()));
+    assert_eq!(init.rename("/home/a", "/bin/ls"), Err(Error::NotAllowed));
 
     // A missing folder counts before a file.
     let file = init.let_into(21, "/bin/ls", "/x", Rights::Read);

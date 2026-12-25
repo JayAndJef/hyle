@@ -402,3 +402,33 @@ Whatever the shell accepts does the same in bash. Everything else that has a mea
 `log`, `clock` and `power` keep nothing that a client needs later. If one ends, `init` starts it again, and clients connect again by themselves. `files` and the terminals keep streams, which the new server cannot know. If one of them ends, `init` also stops the shells that used it, and with them their tools. The other way would be that each client opens everything again. Then every tool would need code for a case that it can hardly test.
 
 *Added in M9.*
+
+## 72. The file system on the disk is RedoxFS 0.9.0
+
+A file system that survives power cuts takes years to write and to test. RedoxFS comes from the system Redox, is written in Rust, needs no `std`, and never overwrites a block that is in use. So `user/files` uses the library `redoxfs` directly, as [entry 68](#68-a-few-libraries-from-others-only-without-adapters) asks. [The design page](../design/disk-files.md) explains how a change gets to the disk.
+
+- **Exactly 0.9.0, without its default features.** 0.9.1 does not compile without `std`.
+- **The licence is MIT.** So is that of most crates which it brings along, or they offer MIT as a choice. The exception is `subtle`, with BSD-3-Clause.
+- **It brings along 22 crates that were not here before.** `redox_syscall` has its error codes, and `user/files` names this one too. `seahash` makes its checksums, `lz4_flex` packs contents, and `uuid` and `endian-num` are for its headers. The others are for encryption, which cannot be switched off: `aes`, `xts-mode`, `argon2`, `base64ct`, `blake2` and what these need. The server refuses an encrypted disk, so they never run.
+- **It needs up to 182 KiB of stack** in a build without optimization, of the 256 KiB that a program has.
+
+The library was made for a computer on which nothing fails. **We work around these mistakes.** For each row, a test fails if the server does not do it:
+
+| RedoxFS 0.9.0 | What the server does |
+|---|---|
+| Never flushes | Flushes before and after each header |
+| Goes on after a failed write as if nothing of it could be stored | First writes the old state again as the newest one |
+| Leaves old bytes behind the end of a shortened file, which come back when it grows | Writes zeros there, and frees records that lie behind the end |
+| Never frees the last part of a removed or shortened file, if it is smaller than 128 KiB | Makes the file longer first, in the same change |
+| Cannot remove anything on a full disk | Keeps blocks back |
+| Damages its list of removed files that are still open, beyond 1,020 | Refuses to remove more |
+| Writes sometimes after a request that only reads | Ends such a request so that nothing is written |
+| Does not set the times of folders | Sets them |
+
+In some functions, the library also takes a failed read for a missing name. We have found no harm in it, but the server writes nothing in such a change, to be sure.
+
+Two mistakes remain. A disk that somebody has damaged on purpose, with right checksums, can still make the library panic, and that ends the server. And if more than 16 names in one folder have the same checksum of 32 bits, the library can lose one. The server notices that for the name that it adds, but not for the others.
+
+The other way would be a file system of our own. It could be smaller, and would not copy its list of free blocks for each request. But nobody else would test it, and Linux could not read the disk.
+
+*Added in M10.*

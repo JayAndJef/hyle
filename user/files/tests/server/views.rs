@@ -38,7 +38,7 @@ fn without_an_admission_a_program_sees_nothing() {
     }
     assert_eq!(blind.folder(), Err(Error::NotAllowed));
     // `space` has no errors.
-    assert_eq!(blind.free(100), init.free(100));
+    blind.expect_free(100, init.free(100));
 
     // It can still use streams.
     init.fill("/home/a", b"text");
@@ -196,7 +196,7 @@ fn who_may_only_read_changes_nothing() {
 
     assert_eq!(init.contents("/home/work/x"), b"in work");
     assert_eq!(init.names("/home/work").unwrap(), ["a", "empty", "x"]);
-    assert_eq!(init.free(100), free);
+    init.expect_free(100, free);
 }
 
 #[test]
@@ -259,7 +259,12 @@ fn only_init_can_change_bin() {
     // The place still belongs to `init`.
     assert_eq!(program.make_folder("/bin"), Err(Error::NotAllowed));
     assert_eq!(program.rename("/bin2", "/bin"), Err(Error::NotAllowed));
-    assert_eq!(init.rename("/bin2", "/bin"), Ok(()));
+    // Nothing can move there in one step, also not for `init`.
+    assert_eq!(init.rename("/bin2", "/bin"), Err(Error::NotAllowed));
+    assert_eq!(init.make_folder("/bin"), Ok(()));
+    assert_eq!(init.make_folder("/bin/bin"), Ok(()));
+    assert_eq!(init.rename("/bin", "/bin3"), Err(Error::NotAllowed));
+    assert_eq!(init.rename("/bin/bin", "/home/bin"), Err(Error::NotAllowed));
     assert_eq!(
         program.remove("/bin/bin", FOLDER_KIND),
         Err(Error::NotAllowed)

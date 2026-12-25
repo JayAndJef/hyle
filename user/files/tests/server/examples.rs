@@ -93,5 +93,5 @@ fn the_example_of_the_page_about_streams_works() {
 
     // The stream has ended with program 31. Otherwise the file would still count.
     assert_eq!(shell.remove("a.txt", FILE), Ok(()));
-    assert_eq!(shell.free(100), before);
+    shell.expect_free(100, before);
 }

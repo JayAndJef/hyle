@@ -7,8 +7,15 @@
 //! | `src/place.rs` | What a program sees, and where its paths lead |
 //! | `src/opened.rs` | The streams, with their positions |
 //! | `src/store.rs` | The trait `Store`: what the server needs from the part that keeps the files |
-//! | `src/ram.rs` | The only `Store` so far, which keeps all files in RAM |
+//! | `src/joined.rs` | The `Store` that the server uses: `/bin` in RAM, and all others on the disk if there is one |
+//! | `src/ram.rs` | A `Store` in RAM |
 //! | `src/bytes.rs` | The bytes of one file in RAM |
+//! | `src/redox.rs` | A `Store` on a disk with RedoxFS |
+//! | `src/cached.rs` | The disk as RedoxFS sees it: with a cache, and with a flush at the right moments |
+//! | `src/cache.rs` | Copies of blocks |
+//! | `src/bin/redox_disk.rs` | The trait `Disk` of RedoxFS, which passes each call to `src/cached.rs` |
+//! | `src/blocks.rs` | The trait `Blocks`: what the server needs from a disk |
+//! | `src/service.rs` | The disk behind the server `disk` |
 //! | `src/memory.rs` | Making sure that memory is left before the server keeps something |
 //! | `src/settings.rs` | What `init` can choose |
 //! | `src/bin/server.rs` | The program around the server, with the real clock |
@@ -18,16 +25,18 @@
 //! # Two halves
 //!
 //! ```text
-//! request ── lib.rs ── place.rs ── Store ── ram.rs ── bytes.rs
-//!              │                     │
+//! request ── lib.rs ── place.rs ── Store ── joined.rs ─┬─ ram.rs ── bytes.rs
+//!              │                     │                   └─ redox.rs ── cached.rs ── Blocks
 //!              └────── opened.rs ────┘
 //! ```
 //!
 //! **Left of `Store`** are programs, rights and paths. **Right of it** are only numbers and
-//! names, as in "find `a.txt` in folder 7" or "read file 9 from byte 100 on". So a disk can
-//! replace `ram.rs` later, and nothing else changes. Each request calls at most one function of
-//! `Store` that changes the tree, so that one can be a transaction on the disk. When a stream
-//! ends, its file is released too, and then a file without a name goes.
+//! names, as in "find `a.txt` in folder 7" or "read file 9 from byte 100 on". So the server
+//! treats files in RAM and on a disk alike. Each request calls at most one function of `Store`
+//! that changes the tree, and that is one transaction on the disk. When a stream ends, its file
+//! is released too, and then a file without a name goes.
+//!
+//! `docs/design/disk-files.md` explains how a change gets to the disk.
 //!
 //! # Following a path
 //!
@@ -67,17 +76,28 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod blocks;
 mod bytes;
+mod cache;
+mod cached;
+mod joined;
 mod memory;
 mod opened;
 mod place;
 mod ram;
+mod redox;
+mod service;
 mod settings;
 mod store;
 #[cfg(test)]
 mod tests;
 
+pub use blocks::{BLOCK, Blocks, Broken, DiskSize, MOST};
+pub use cached::{CachedDisk, RedoxDisk};
+pub use redox::{CACHE, DiskFiles, WhyNot};
+pub use service::DiskService;
 pub use settings::{Mistake, Settings};
+pub use store::NoDisk;
 
 use alloc::string::String;
 use alloc::vec;
@@ -98,6 +118,7 @@ use runtime::root::{Root, RootCalls};
 use runtime::server::{AnswerTo, Call, Context, Outcome, Server};
 use runtime::users::Users;
 
+use joined::Joined;
 use opened::Opened;
 use place::{HOME, PROGRAMS, Place, View, follow, is_in};
 use ram::Ram;
@@ -122,15 +143,16 @@ struct Client {
     view: Option<View>,
 }
 
-/// The server. `K` is the clock, and `C` the kernel, or their stand-ins in a test.
+/// The server. `K` is the clock, `C` the kernel, and `S` the files on the
+/// disk, or their stand-ins in a test.
 #[derive(Debug)]
-pub struct FileServer<K, C = SystemCalls> {
+pub struct FileServer<K, C = SystemCalls, S: Store = NoDisk> {
     /// The programs that have a buffer or a stream.
     clients: Clients<Client, MAX_CLIENTS, C>,
     /// Who uses which stream, and which admissions wait.
     users: Users<View>,
     /// The files, and the streams that lead to them.
-    opened: Opened<Ram>,
+    opened: Opened<Joined<S>>,
     /// Says when something changes.
     clock: K,
     /// A copy of a part of a buffer, as large as a whole one.
@@ -138,24 +160,54 @@ pub struct FileServer<K, C = SystemCalls> {
 }
 
 impl<K: Clock, C: RootCalls> FileServer<K, C> {
-    /// Starts with `/bin` and `/home`. `limit` is how many Pages there are for files. The root
-    /// program signals `notification` when a client ends.
+    /// Starts with `/bin` and `/home` in RAM. `limit` is how many Pages there are for files. The
+    /// root program signals `notification` when a client ends.
     ///
     /// # Errors
     /// As for [`Root::listen`].
     pub fn new(
         root: Root<C>,
         notification: SlotName,
+        clock: K,
+        limit: u64,
+    ) -> Result<Self, Failure> {
+        Self::with_disk(root, notification, clock, limit, None)
+    }
+}
+
+impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
+    /// Does the same, but keeps everything outside of `/bin` on this disk, if there is one. If
+    /// the disk has no `/home`, it makes that folder. Then `limit` counts only for `/bin`.
+    ///
+    /// Without room for `/home`, or on a disk that can only be read, the server starts without
+    /// this folder.
+    ///
+    /// # Errors
+    /// As for [`Root::listen`].
+    pub fn with_disk(
+        root: Root<C>,
+        notification: SlotName,
         mut clock: K,
         limit: u64,
+        disk: Option<S>,
     ) -> Result<Self, Failure> {
         let clients = Clients::new(root, notification)?;
         let time = clock.seconds();
-        let mut store = Ram::new(limit, time);
-        let top = store.top()?.number;
-        for path in [PROGRAMS, HOME] {
-            // They count, but exist also if `limit` leaves no room for them.
-            store.add(top, path.trim_start_matches('/'), EntryKind::Folder, time)?;
+        let has_disk = disk.is_some();
+        // The top folder counts where it is. With a disk, that in RAM is only for `/bin`.
+        let hidden = u64::from(has_disk);
+        let mut ram = Ram::new(limit.saturating_add(hidden), time);
+        // Both count, but exist also if `limit` leaves no room for them.
+        ram.add(ram::TOP, name_at_top(PROGRAMS), EntryKind::Folder, time)?;
+        if !has_disk {
+            ram.add(ram::TOP, name_at_top(HOME), EntryKind::Folder, time)?;
+        }
+        let mut store = Joined::new(ram, disk);
+        if has_disk && store.is_writable() {
+            let top = store.top()?.number;
+            if store.find(top, name_at_top(HOME)) == Ok(None) {
+                let _ = store.make(top, name_at_top(HOME), EntryKind::Folder, time);
+            }
         }
         let size = usize::try_from(PAGES.get()).unwrap_or(0);
         Ok(Self {
@@ -166,6 +218,11 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
             copy: vec![0; size.saturating_mul(PAGE)],
         })
     }
+}
+
+/// Returns the name of a folder at the top of the tree.
+fn name_at_top(path: &str) -> &str {
+    path.trim_start_matches('/')
 }
 
 /// Returns what a program sees.
@@ -183,7 +240,7 @@ fn view_of<C: RootCalls>(
     client.view.as_mut().ok_or(Error::NotAllowed)
 }
 
-impl<K: Clock, C: RootCalls> FileServer<K, C> {
+impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
     /// Carries out the admissions that wait for a client.
     fn arrive(&mut self, client: ProgramNumber) -> Result<(), Error> {
         let Self {
@@ -381,10 +438,7 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
         memory::check()?;
         let store = &mut self.opened.store;
         let file = match place.node {
-            Some(file) if empty => {
-                store.clear(file.number, self.clock.seconds())?;
-                store.look(file.number)?
-            }
+            Some(file) if empty => store.clear(file.number, self.clock.seconds())?,
             Some(file) => file,
             None => {
                 let (folder, name) = place.entry()?;
@@ -400,7 +454,9 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
     /// Makes sure that a client may change something at this place.
     fn check_change(&mut self, client: ProgramNumber, place: &Place) -> Result<(), Error> {
         let may_change = view_of(&mut self.clients, client)?.may_change(client, place);
-        may_change.then_some(()).ok_or(Error::NotAllowed)
+        let is_writable = place.is_programs() || self.opened.store.is_writable();
+        let can_change = may_change && is_writable;
+        can_change.then_some(()).ok_or(Error::NotAllowed)
     }
 
     /// Makes sure that a client may remove or rename what is at this place.
@@ -498,6 +554,10 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
         // Without links, only the same path leads to the same file.
         if from.path == to.path {
             return Ok(());
+        }
+        // These can be two different places, and then nothing can go there in one step.
+        if from.is_programs() != to.is_programs() {
+            return Err(Error::NotAllowed);
         }
         if is_in(&to.path, &from.path) {
             return Err(Error::InvalidArgument(Argument::Word2));
@@ -644,7 +704,7 @@ fn in_64_bits(size: usize) -> u64 {
     u64::try_from(size).unwrap_or(u64::MAX)
 }
 
-impl<K: Clock, C: RootCalls> Server for FileServer<K, C> {
+impl<K: Clock, C: RootCalls, S: Store> Server for FileServer<K, C, S> {
     type Request = Either<files::Request, streams::Request>;
 
     fn request(

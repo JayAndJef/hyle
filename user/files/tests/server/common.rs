@@ -10,6 +10,8 @@ use runtime::root::{Mapping, Root};
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Client, StandIn};
 
+use crate::place::{self, Files};
+
 /// The number of the server as a program.
 pub const SERVER: u64 = 7;
 
@@ -69,6 +71,10 @@ pub fn wrong(word: u64) -> Error {
 pub struct TestClock(Rc<Cell<u64>>);
 
 impl TestClock {
+    pub fn new(seconds: u64) -> Self {
+        Self(Rc::new(Cell::new(seconds)))
+    }
+
     /// Sets the time.
     pub fn set(&self, seconds: u64) {
         self.0.set(seconds);
@@ -82,7 +88,7 @@ impl Clock for TestClock {
 }
 
 /// The server in its loop.
-type Server<'a> = StandIn<FileServer<TestClock, Client<'a, RootStandIn>>>;
+type Server<'a> = StandIn<FileServer<TestClock, Client<'a, RootStandIn>, Files>>;
 
 /// The server, the root program and the clock.
 pub struct World<'a> {
@@ -94,9 +100,14 @@ pub struct World<'a> {
 impl<'a> World<'a> {
     /// Starts the server with so many Pages for files.
     pub fn new(root: &'a StandIn<RootStandIn>, limit: u64) -> Self {
-        let clock = TestClock(Rc::new(Cell::new(START)));
+        Self::with(root, limit, place::files(limit))
+    }
+
+    /// Starts the server with these files on a disk, if any.
+    pub fn with(root: &'a StandIn<RootStandIn>, limit: u64, disk: Option<Files>) -> Self {
+        let clock = TestClock::new(START);
         let calls = Root::with_calls(root.client(SERVER));
-        let server = FileServer::new(calls, root.notification(), clock.clone(), limit);
+        let server = FileServer::with_disk(calls, root.notification(), clock.clone(), limit, disk);
         Self {
             root,
             server: StandIn::new(server.unwrap()),
@@ -358,9 +369,20 @@ impl Program<'_, '_> {
     /// Returns how many Pages are free, after a look at the first number.
     pub fn free(&self, limit: u64) -> u64 {
         let [pages, free, rest @ ..] = self.ask(SPACE, &[]).unwrap();
-        assert_eq!((pages, rest), (limit, [0; 2]));
+        assert_eq!((pages, rest), (place::pages(limit), [0; 2]));
         assert!(free <= pages);
         free
+    }
+
+    /// Checks how many Pages are free. On a disk, the page does not say how many blocks something
+    /// needs, so this only checks the first number there.
+    #[track_caller]
+    pub fn expect_free(&self, limit: u64, expected: u64) {
+        let free = self.free(limit);
+        assert!(
+            place::ON_DISK || free == expected,
+            "{free}, and not {expected}"
+        );
     }
 
     /// Returns the next bytes, at most `most`. There can be fewer.

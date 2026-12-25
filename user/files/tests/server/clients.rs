@@ -17,6 +17,7 @@ use runtime::stand_in::{Network, Node, StandIn};
 use runtime::streams::{Stream, Writer};
 
 use crate::common::{SERVER, START, World, wrong};
+use crate::place::ON_DISK;
 
 /// Makes a file and writes into it from the start.
 const MAKE: How = How::Write {
@@ -236,6 +237,10 @@ fn a_position_that_no_file_can_have_is_too_far() {
 
 #[test]
 fn space_and_a_full_server() {
+    if ON_DISK {
+        // This counts Pages in RAM. `failures` has a test for a full disk.
+        return;
+    }
     with_files(10, |files, _| {
         let (pages, start) = files.space().unwrap();
         assert_eq!(pages, 10);
@@ -292,7 +297,9 @@ fn a_program_passes_on_folders_and_streams() {
         assert_eq!(init.remove("/out", EntryKind::File), Ok(()));
         let (_, free) = init.space().unwrap();
         network.end(20);
-        assert_eq!(init.space(), Ok((100, free + 2)));
+        let (_, now) = init.space().unwrap();
+        // The page does not say how many blocks the file had.
+        assert!(if ON_DISK { now > free } else { now == free + 2 });
     });
 }
 

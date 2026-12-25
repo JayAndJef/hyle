@@ -1,5 +1,7 @@
 //! The program around the [file server](files). It needs the permission to offer `files`, and
-//! asks `clock` for the time if it may connect to it.
+//! asks `clock` for the time if it may connect to it. With the setting `disk=yes`, it keeps the
+//! files on the disk behind the service `disk`. If that does not work, it writes the reason to
+//! the log and keeps them in RAM.
 //!
 //! It expects a [start page](protocol::start_page), whose words can hold [`Settings`]. It ends
 //! only if something goes wrong, and writes the reason to the log. Its code is 1 if the root
@@ -7,7 +9,7 @@
 #![no_std]
 #![no_main]
 
-use files::{Clock, FileServer, Mistake, Settings};
+use files::{CACHE, Clock, DiskFiles, DiskService, FileServer, Mistake, Settings};
 use protocol::clock::{self, Answer, Request};
 use protocol::files::SERVICE;
 use protocol::start_page::Words;
@@ -18,6 +20,10 @@ use runtime::links::Link;
 use runtime::root::Root;
 use runtime::server::{Loop, Slots};
 use runtime::slots::FreeSlots;
+
+mod redox_disk;
+
+use redox_disk::ServerDisk;
 
 runtime::command!(main);
 
@@ -46,6 +52,25 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
     1
 }
 
+/// Opens the file system on the disk. Writes to the log what it has found.
+fn open_disk(service: DiskService) -> Option<DiskFiles<ServerDisk<DiskService>>> {
+    match DiskFiles::open(service, CACHE) {
+        Ok(files) if files.can_change() => {
+            runtime::println!("files: all files are on the disk");
+            Some(files)
+        }
+        Ok(files) => {
+            runtime::println!("WARNING files: the disk can only be read");
+            Some(files)
+        }
+        Err(reason) => {
+            runtime::println!("WARNING files: the disk is not used, because {reason}");
+            runtime::println!("WARNING files: all files are in RAM, and will be lost");
+            None
+        }
+    }
+}
+
 /// Makes what the server needs, and receives requests until it fails. Returns the reason.
 fn serve(
     command: &'static Command,
@@ -57,7 +82,13 @@ fn serve(
     let reply = root.make_reply(&mut slots)?;
     let clock = Name::new(clock::SERVICE).ok_or(Error::NotFound)?;
     let clock = ClockService(command.link(clock)?);
-    let mut server = FileServer::new(root, notification, clock, settings.limit)?;
+    let disk = if settings.disk {
+        let slot = slots.take().ok_or(Error::LimitReached)?;
+        open_disk(DiskService::new(root, slot))
+    } else {
+        None
+    };
+    let mut server = FileServer::with_disk(root, notification, clock, settings.limit, disk)?;
 
     // From here on, clients can send requests. So this comes last.
     let name = Name::new(SERVICE).ok_or(Error::NotFound)?;
