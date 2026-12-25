@@ -103,22 +103,28 @@ pub fn logged(log: &str, command: &mut Command) -> Result {
     }
     let text = fs::read(&path).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
+    Err(format!("{} (full log: {})", clue(&text), path.display()))
+}
+
+/// Returns the line of a log that says most about why a program has failed.
+fn clue(text: &str) -> &str {
     // In order of how much each kind of line says about the cause.
-    let clue = [
-        "error",
+    [
         "panicked at",
+        "error",
         "assertion failed",
         "FAILED",
         "Diff in",
     ]
     .iter()
     .find_map(|sign| {
-        text.lines()
+        // The names of tests can contain these words too.
+        { text.lines() }
+            .filter(|line| !line.ends_with("... ok"))
             .find(|line| line.trim_start().starts_with(sign) || line.contains(&format!(" {sign}")))
     })
     .unwrap_or("no error line found")
-    .trim();
-    Err(format!("{clue} (full log: {})", path.display()))
+    .trim()
 }
 
 /// Reads back the log that [`logged`] saved under this name.
@@ -129,4 +135,23 @@ pub fn read_log(log: &str) -> Result<String> {
     let path = work_dir()?.join(format!("{log}.log"));
     let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clue;
+
+    #[test]
+    fn a_test_that_has_passed_is_no_clue() {
+        let log = "test errors_come_in_order ... ok\ntest it_adds ... FAILED\n\
+                   thread 'it_adds' (7) panicked at src/lib.rs:3:5:\n\
+                   error: test failed, to rerun pass `--lib`\n";
+        // This line names the test, and the last one does not.
+        let panic = "thread 'it_adds' (7) panicked at src/lib.rs:3:5:";
+        assert_eq!(clue(log), panic);
+        assert_eq!(
+            clue("test errors_come_in_order ... ok"),
+            "no error line found"
+        );
+    }
 }
