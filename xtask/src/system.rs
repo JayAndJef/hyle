@@ -1,18 +1,19 @@
 //! Tests the whole system as a person uses it: by pressing keys and reading the screen.
 //!
-//! locOS has no special code for this, apart from two things in the image
-//! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, and a way to
-//! make a terminal crash.
+//! locOS has no special code for this, apart from three things in the image
+//! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, and ways to make a
+//! terminal and the driver of the disk crash.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::control::Control;
+use crate::disk;
 use crate::picture::Font;
-use crate::qemu::{Build, Machine};
+use crate::qemu::{Build, Machine, Slot};
 use crate::run::work_dir;
 
 /// How long the system may take to start.
@@ -43,10 +44,10 @@ struct Person {
 }
 
 impl Person {
-    /// Turns on the computer.
-    fn new(build: Build) -> Result<Self> {
+    /// Turns on a computer, with a disk or without one.
+    fn new(build: Build, disk: Option<(&Path, Slot)>) -> Result<Self> {
         let socket = work_dir()?.join("qemu.sock");
-        let machine = Machine::start(build, &socket)?;
+        let machine = Machine::start(build, &socket, disk)?;
         Ok(Self {
             machine,
             control: Control::connect(&socket)?,
@@ -162,13 +163,17 @@ fn check(is_right: bool, what: &str, printed: &[String]) -> Result {
 /// A part of the test, which begins and ends in terminal 1 with an empty line.
 type Part = fn(&mut Person) -> Result;
 
-/// Uses the system once in every way that the plan for M9 names.
+/// What the user writes into a file that must stay on the disk.
+const KEPT: &str = "this stays";
+
+/// Uses the system once in every way that the plans for M9 and M10 name.
 ///
 /// # Errors
 /// Says what was different from what a person expects.
 pub fn test(build: Build) -> Result<String> {
-    let mut person = Person::new(build)?;
-    let parts: [(&str, Part); 9] = [
+    let path = work_dir()?.join("test-disk.img");
+    disk::make(&path, disk::TEST_SIZE, &[])?;
+    let first: [(&str, Part); 12] = [
         ("four terminals", four_terminals),
         ("typing", typing),
         ("files", files),
@@ -177,12 +182,67 @@ pub fn test(build: Build) -> Result<String> {
         ("the crash of a terminal", crash_of_a_terminal),
         ("permissions", permissions),
         ("tools", tools),
+        ("pipelines", pipelines),
+        ("the crash of the disk's driver", crash_of_the_driver),
         ("restart", restart),
+        ("editing", editing),
     ];
+    use_computer(build, Some((&path, Slot::FirstBus)), &first)?;
+    // The computer was turned off without a warning. Now the disk is in another place.
+    let second: [(&str, Part); 1] = [("after the power was cut", after_a_cut)];
+    use_computer(build, Some((&path, Slot::BehindBridge)), &second)?;
+    check_from_outside(&path)?;
+
+    let others = other_disks(build)?;
+    let parts = first.len() + second.len() + others;
+    Ok(format!("{} build, {parts} parts", build.name()))
+}
+
+/// Turns on a computer, goes through parts of the test, and turns it off without a warning.
+fn use_computer(build: Build, disk: Option<(&Path, Slot)>, parts: &[(&str, Part)]) -> Result {
+    let mut person = Person::new(build, disk)?;
     for (name, part) in parts {
         part(&mut person).map_err(|reason| format!("{name}: {reason}"))?;
     }
-    Ok(format!("{} build, {} parts", build.name(), parts.len()))
+    Ok(())
+}
+
+/// Starts the system with no disk, and with disks that are not as they should be. There must be
+/// a shell each time, and the log must say what is wrong. Returns how many there were.
+fn other_disks(build: Build) -> Result<usize> {
+    let path = work_dir()?.join("other-disk.img");
+    let write = |bytes: &[u8]| {
+        fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    };
+    let disk = Some((&*path, Slot::FirstBus));
+    let size = usize::try_from(disk::TEST_SIZE).map_err(|e| e.to_string())?;
+
+    use_computer(build, None, &[("without a disk", without_a_disk)])?;
+
+    write(&vec![0; size])?;
+    use_computer(build, disk, &[("an empty disk", foreign_disk)])?;
+    let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    check(
+        bytes.iter().all(|byte| *byte == 0) && bytes.len() == size,
+        "an empty disk was changed",
+        &[],
+    )?;
+
+    // The headers are right, but what they lead to is gone.
+    disk::make(&path, disk::TEST_SIZE, &[("lost", b"1")])?;
+    let mut bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if let Some(rest) = bytes.get_mut(disk::HEADERS_SIZE..) {
+        rest.fill(0xff);
+    }
+    write(&bytes)?;
+    use_computer(build, disk, &[("a damaged disk", foreign_disk)])?;
+
+    let settings = b"font = huge\ntime-zone = +01:00\n";
+    let filler = disk::noise(size - (2 << 20));
+    let files: [(&str, &[u8]); 2] = [("settings.conf", settings), ("filler", &filler)];
+    disk::make(&path, disk::TEST_SIZE, &files)?;
+    use_computer(build, disk, &[("a full disk", full_disk)])?;
+    Ok(4)
 }
 
 /// The system starts into a shell, and each terminal keeps what is on it.
@@ -411,12 +471,167 @@ fn tools(person: &mut Person) -> Result {
     )
 }
 
-/// `reboot` starts the computer again.
+/// Several programs at once, with more text than all pipes can hold.
+fn pipelines(person: &mut Person) -> Result {
+    // 1,536 lines with 10 bytes, and one with 7.
+    person.expect("echo 012345678 > big; echo needle > one", &[])?;
+    for _ in 0..3 {
+        let line = "cat big big big big big big big big > more; mv more big";
+        person.expect(line, &[])?;
+    }
+    person.expect(
+        "cat big one big big > more; mv more big; wc -c < big",
+        &["15367"],
+    )?;
+    let line = "cat big big big big big big big big big big | cat | wc -l";
+    person.expect(line, &["15370"])?;
+    person.expect("cat big big | grep needle | wc -l", &["2"])?;
+    // `cat` would go on for ever if nobody told it that nobody reads.
+    person.expect(
+        "cat big big big big big big big big | head -n 1",
+        &["012345678"],
+    )?;
+    person.expect("cat none 2> why || cat why", &["cat: none: not found"])?;
+    person.expect("ls | grep zzz; echo $?", &["1"])?;
+    person.type_line("spin | cat | spin")?;
+    person.control.press(&["ret"])?;
+    thread::sleep(Duration::from_millis(500));
+    person.control.press(&["ctrl", "c"])?;
+    person.wait_for("the prompt after Ctrl+C", REACTION, is_waiting)?;
+    person.expect("rm big one why; ls", &["x"])?;
+
+    // No memory is lost by 200 pipelines.
+    // They fit into one row, because nobody can see a space at the end of a row.
+    let line = ["ls | cat | wc -l > n"; 4].join("; ");
+    person.run(&line)?;
+    let before = person.run("free")?;
+    for _ in 0..50 {
+        person.run(&line)?;
+    }
+    let after = person.run("free")?;
+    check(
+        before == after,
+        "after 200 pipelines, less RAM is free",
+        &[before, after].concat(),
+    )?;
+    person.expect("rm n", &[])
+}
+
+/// After a crash of the driver, files work again without a restart, and the shell goes on.
+fn crash_of_the_driver(person: &mut Person) -> Result {
+    person.expect(&format!("echo {KEPT} > kept"), &[])?;
+    let text = "crash the driver of the disk";
+    let printed = person.run(&format!("echo {text} > bad"))?;
+    let has_failed = printed.concat().contains("the disk does not work");
+    check(
+        has_failed,
+        "nobody has said that the disk has failed",
+        &printed,
+    )?;
+    person.expect("cat kept", &[KEPT])?;
+    person.expect("echo more > new; cat new; rm new", &["more"])?;
+    let serial = person.machine.serial()?;
+    let is_logged = serial.contains("init: disk has ") && !serial.contains("cannot be reset");
+    check(
+        is_logged,
+        "the log does not say it, or says more",
+        &[serial],
+    )?;
+    person.run("rm bad").map(drop)
+}
+
+/// `reboot` starts the computer again, and the files are still there.
 fn restart(person: &mut Person) -> Result {
-    person.expect("ls", &["x"])?;
+    person.expect("ls", &["kept  x"])?;
     person.type_line("reboot")?;
     person.control.press(&["ret"])?;
     person.wait_for("the first prompt again", START, |rows| rows == [PROMPT])?;
-    // Files in RAM are gone.
-    person.expect("ls", &[])
+    person.expect("ls", &["kept  x"])?;
+    person.expect("cat kept", &[KEPT])
+}
+
+/// Writes a text with the editor.
+fn editing(person: &mut Person) -> Result {
+    person.type_line("edit text")?;
+    person.control.press(&["ret"])?;
+    person.wait_for("the editor", COMMAND, |rows| {
+        rows.last().is_some_and(|row| row.contains("text")) && !is_waiting(rows)
+    })?;
+    person.control.type_text("one")?;
+    person.control.press(&["ret"])?;
+    person.control.type_text("two")?;
+    person.control.press(&["ret"])?;
+    person.wait_for("two rows of text", COMMAND, |rows| {
+        rows.starts_with(&["one".to_owned(), "two".to_owned()])
+    })?;
+    person.control.press(&["ctrl", "s"])?;
+    person.control.press(&["ctrl", "q"])?;
+    person.wait_for("the prompt after the editor", COMMAND, is_waiting)?;
+    person.expect("cat text", &["one", "two"])
+}
+
+/// What was finished before is there after the power was cut.
+fn after_a_cut(person: &mut Person) -> Result {
+    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    person.expect("ls", &["kept  text  x"])?;
+    person.expect("cat kept text", &[KEPT, "one", "two"])
+}
+
+/// Another program that knows RedoxFS finds the same files.
+fn check_from_outside(path: &Path) -> Result {
+    let files = disk::read(path)?;
+    let texts: Vec<_> = files
+        .iter()
+        .filter(|(name, _)| name != "x")
+        .map(|(name, contents)| (name.as_str(), contents.as_deref()))
+        .collect();
+    let kept = format!("{KEPT}\n");
+    let expected = [
+        ("kept", Some(kept.as_bytes())),
+        ("text", Some(&b"one\ntwo\n"[..])),
+    ];
+    if texts == expected {
+        Ok(())
+    } else {
+        Err(format!("the disk has other files: {texts:?}"))
+    }
+}
+
+/// Files work in RAM, and the log says that they will be lost.
+fn without_a_disk(person: &mut Person) -> Result {
+    in_ram(person, "init: there is no virtio disk")
+}
+
+/// The same with a disk that is not used.
+fn foreign_disk(person: &mut Person) -> Result {
+    in_ram(person, "files: the disk is not used, because ")
+}
+
+/// Checks that files are in RAM, and that the log says why.
+fn in_ram(person: &mut Person, reason: &str) -> Result {
+    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    person.expect("echo a > b; cat b; ls", &["a", "b"])?;
+    let serial = person.machine.serial()?;
+    let is_logged = serial.contains(reason) && serial.contains("will be lost");
+    check(is_logged, "the log does not say why", &[serial])
+}
+
+/// Nothing can be written until something is removed. The settings are on this disk too.
+fn full_disk(person: &mut Person) -> Result {
+    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    let printed = person.run("echo a > b")?;
+    let has_failed = printed.concat().contains("no room");
+    check(has_failed, "a full disk has taken a file", &printed)?;
+    person.expect("rm filler; echo a > b; cat b", &["a"])?;
+
+    let printed = person.run("date")?;
+    let is_date = matches!(&printed[..], [row] if row.contains(" +01:00 20"));
+    check(is_date, "`date` does not know the time zone", &printed)?;
+    let serial = person.machine.serial()?;
+    let line = "init: /home/settings.conf, line 1: wrong value";
+    check(
+        serial.contains(line),
+        "the log does not name the mistake",
+        &[serial],
+    )
 }

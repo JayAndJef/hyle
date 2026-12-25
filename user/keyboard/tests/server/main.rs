@@ -8,6 +8,7 @@
 
 mod chip;
 mod keys;
+mod layouts;
 mod requests;
 
 use std::cell::{RefCell, RefMut};
@@ -15,7 +16,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use abi::SlotName;
-use keyboard::{Chip, KeyboardServer};
+use keyboard::{Chip, KeyboardServer, Layout};
 use protocol::Failure;
 use protocol::keyboard::{Answer, Key, Request};
 use runtime::root::{Root, RootCalls};
@@ -230,10 +231,19 @@ impl Chip for Imitation {
 /// A server that a test can use, with calls of the type `C`.
 type Tested<C> = StandIn<KeyboardServer<Imitation, C>>;
 
-/// Starts the server as a client of the root program.
+/// Starts the server as a client of the root program, with the layout that is built in.
 fn start<'a>(root: &'a StandIn<RootStandIn>, chip: &Imitation) -> Tested<impl RootCalls + use<'a>> {
+    start_with(root, chip, Layout::default())
+}
+
+/// Does the same with any layout.
+fn start_with<'a>(
+    root: &'a StandIn<RootStandIn>,
+    chip: &Imitation,
+    layout: Layout,
+) -> Tested<impl RootCalls + use<'a>> {
     let calls = Root::with_calls(root.client(SERVER));
-    let server = KeyboardServer::new(calls, root.notification(), LISTENER, chip.clone());
+    let server = KeyboardServer::new(calls, root.notification(), LISTENER, chip.clone(), layout);
     StandIn::new(server.unwrap())
 }
 

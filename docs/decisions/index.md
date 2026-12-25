@@ -376,7 +376,7 @@ The argument of `begin` is one number. The words of a command could also be fetc
 
 ## 68. A few libraries from others, only without adapters
 
-Decoding the keyboard, drawing a font and taking escape codes apart are solved problems. So `keyboard` uses `pc-keyboard`, `screen` uses `spleen-font`, and `terminal` uses `vte`. For the disk, `redoxfs` 0.9.0 is planned. All work without `std`, and have a licence that fits to ours.
+Decoding the keyboard, drawing a font and taking escape codes apart are solved problems. So `keyboard` uses `pc-keyboard`, `screen` uses `spleen-font`, and `terminal` uses `vte`. In M10, `files` came to use [`redoxfs`](#72-the-file-system-on-the-disk-is-redoxfs-090). All work without `std`, and have a licence that fits to ours.
 
 - **We call a library directly, or not at all.** If it needed a layer of ours to fit, we would have to understand both.
 - **Of `spleen-font`, only the font files are used.** In 0.2.0, its functions misread the smallest size, and do not find characters that share a shape, such as `A`. So `screen` reads the files itself.
@@ -430,5 +430,43 @@ In some functions, the library also takes a failed read for a missing name. We h
 Two mistakes remain. A disk that somebody has damaged on purpose, with right checksums, can still make the library panic, and that ends the server. And if more than 16 names in one folder have the same checksum of 32 bits, the library can lose one. The server notices that for the name that it adds, but not for the others.
 
 The other way would be a file system of our own. It could be smaller, and would not copy its list of free blocks for each request. But nobody else would test it, and Linux could not read the disk.
+
+*Added in M10.*
+
+## 73. Newer ways to reach a device, where there is a choice
+
+Computers offer old and new ways to do the same: ports or memory for the settings of devices, shared lines or messages for interrupts, an older and a newer form of virtio. We write only the newer one: the [settings area](../spec/pci.md) of PCI Express, message interrupts, and virtio 1. So there is half as much code, and it is the half that real hardware needs in the coming years. The cost is that computers from before about 2006, and very old virtual ones, get no disk. The PS/2 keyboard stays until there is USB.
+
+*Added in M10.*
+
+## 74. The settings of devices belong to a server of their own
+
+The settings of a device decide where its registers lie, and whether it may write to RAM. A driver that could change them could take over other devices. So only `pci` can write there. A driver asks it to switch its device on or off, and can read the settings of its own device. The firmware has given each device its place already, and `pci` changes nothing about that. The cost is one more server that must be trusted.
+
+*Added in M10.*
+
+## 75. RAM for a device stays unused until the device is off
+
+A driver can crash while its disk is still writing into RAM. If another program got these Pages, the disk would overwrite its memory. So `root` keeps them until `init` says that [the device is off](../spec/process-server.md#device_is_off). If that never works, they stay unused until the next start, which wastes RAM but harms nobody.
+
+Until M11, nothing stops a driver that gives its device a wrong address on purpose. So a driver with such RAM must be trusted like the kernel.
+
+*Added in M10.*
+
+## 76. Pipes are a server
+
+With shared memory, two programs can pass on text without a third one. Here, [`pipes`](../spec/pipes.md) keeps the text of all pipes, and speaks the same requests as `files` and the terminals. So a tool does not know what it reads from. Shared memory would save one copy, but both programs would have to trust each other's numbers in it, and each would have to notice the end of the other.
+
+*Added in M10.*
+
+## 77. Settings never keep locOS from starting
+
+There are two files. [`system.conf`](../spec/settings.md) is part of the boot image and says what each server gets. `/home/settings.conf` belongs to the user. Both have lines of the form `name = value`, because everybody can read and correct that without a tool. A line that is wrong is named in the log, and the built-in value counts instead. The other way would be to stop with an error, but then a typing mistake could lock out the user, who needs a running system to correct it.
+
+*Added in M10.*
+
+## 78. locOS does not format a disk by itself
+
+If the disk has no file system that `files` knows, it stays as it is, files are in RAM, and the log says so. A disk with an unknown file system looks the same as an empty one, so formatting could destroy the files of another system. `xtask` makes the disk on the host, with the same library and its feature `std`. That brings along more crates, but none of them is in locOS. The cost is that a new disk needs one more step.
 
 *Added in M10.*

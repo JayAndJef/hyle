@@ -6,7 +6,7 @@ use protocol::{Error, Failure};
 use runtime::command::Command;
 use runtime::root::{Root, RootCalls};
 
-use crate::tool::{FAILURE, Tool};
+use crate::tool::Tool;
 
 /// Moves the cursor to the first place, clears the screen, and forgets the lines for scrolling
 /// back. `clear` on Linux prints the same.
@@ -15,18 +15,14 @@ const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
 /// Clears the terminal.
 pub fn clear<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("clear", command);
-    if tool.is_alone(words) {
-        tool.print(CLEAR)
-    } else {
-        FAILURE
-    }
+    tool.result(tool.is_alone(words) && tool.print(CLEAR))
 }
 
 /// Restarts the computer. If that works, it never returns.
 pub fn reboot<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("reboot", command);
     if !tool.is_alone(words) {
-        return FAILURE;
+        return tool.result(false);
     }
     let power = tool.link(SERVICE);
     match power.and_then(|power| power.ask(&Request::Restart)) {
@@ -37,20 +33,20 @@ pub fn reboot<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item 
         // The server never says that it has worked.
         Ok(_) => tool.report("the power server", Failure::Malformed),
     }
-    FAILURE
+    tool.result(false)
 }
 
 /// Reads memory that it does not have, which ends the program. The shell then says why.
 pub fn crash<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("crash", command);
     if !tool.is_alone(words) {
-        return FAILURE;
+        return tool.result(false);
     }
     match read_after_the_end(command.root()) {
         Ok(()) => tool.complain("it could read memory that it does not have"),
         Err(failure) => tool.report("the memory", failure),
     }
-    FAILURE
+    tool.result(false)
 }
 
 /// Gives a Page back, and reads it all the same.
@@ -65,8 +61,9 @@ fn read_after_the_end<C: RootCalls>(root: &Root<C>) -> Result<(), Failure> {
 
 /// Computes for ever. Somebody has to end it with Ctrl+C.
 pub fn spin<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
-    if !Tool::new("spin", command).is_alone(words) {
-        return FAILURE;
+    let tool = Tool::new("spin", command);
+    if !tool.is_alone(words) {
+        return tool.result(false);
     }
     loop {
         core::hint::spin_loop();

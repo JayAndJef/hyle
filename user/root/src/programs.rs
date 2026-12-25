@@ -560,6 +560,10 @@ impl<'a> Programs<'a> {
             }
             Request::DeviceIsOff { program } => {
                 self.table.needs_init(caller)?;
+                // Its memory is free a little before it has ended.
+                if self.table.is_ending(program) && outside.memory.has_device_pages(program) {
+                    return Err(Error::NotAllowed);
+                }
                 Answer::DeviceIsOff {
                     pages: outside.memory.device_is_off(outside.machine, program)?,
                 }

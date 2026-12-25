@@ -20,12 +20,13 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 20] = [
+const GUARDED: [&str; 25] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
     "crates/kcore/tests",
     "crates/kcore/proofs",
+    "crates/settings/tests",
     "user/example/tests",
     "user/system-test",
     "user/ktest",
@@ -36,7 +37,11 @@ const GUARDED: [&str; 20] = [
     "user/init/tests",
     "user/shell/tests",
     "user/tools/tests",
+    "user/edit/tests",
     "user/files/tests",
+    "user/pipes/tests",
+    "user/pci/tests",
+    "user/disk/tests",
     "user/keyboard/tests",
     "user/power/tests",
     "user/screen/tests",
@@ -45,7 +50,7 @@ const GUARDED: [&str; 20] = [
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
 /// that end with one of the others may contain it. If there are no others, none may.
-const UNSAFE: [(&str, &[&str]); 14] = [
+const UNSAFE: [(&str, &[&str]); 18] = [
     ("crates", &["mem.rs"]),
     ("user/root", &["window.rs"]),
     (
@@ -59,7 +64,14 @@ const UNSAFE: [(&str, &[&str]); 14] = [
     ("user/init", &["bin/init.rs"]),
     ("user/shell", &[]),
     ("user/tools", &[]),
-    ("user/files", &[]),
+    // One of its tests limits the memory, with an allocator of its own.
+    ("user/edit", &["edit/memory.rs"]),
+    // The trait for a disk in the library `redoxfs` demands the word. The functions do nothing
+    // that is unsafe, and only pass calls on.
+    ("user/files", &["bin/redox_disk.rs"]),
+    ("user/pipes", &[]),
+    ("user/pci", &[]),
+    ("user/disk", &[]),
     ("user/keyboard", &[]),
     ("user/power", &[]),
     ("user/screen", &[]),

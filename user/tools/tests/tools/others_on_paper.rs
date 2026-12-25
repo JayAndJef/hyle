@@ -1,6 +1,6 @@
 //! Stand-ins for the console, the clock and the power server.
 
-use std::collections::VecDeque;
+use std::rc::Rc;
 
 use protocol::memory::Pages;
 use protocol::streams::{self, Direction, Kind};
@@ -25,11 +25,11 @@ pub struct Console<C: RootCalls> {
     /// Whether it says that it is a terminal, and how wide.
     pub columns: Option<u64>,
     /// What each `read` returns. After that, it is the end.
-    pub input: VecDeque<Vec<u8>>,
+    pub input: Box<dyn Iterator<Item = Rc<[u8]>>>,
     pub output: Vec<u8>,
     pub errors: Vec<u8>,
-    /// With which error it refuses to print.
-    pub refusal: Option<Error>,
+    /// With which error it refuses to print, and after how many bytes.
+    pub refusal: Option<(Error, usize)>,
 }
 
 impl<C: RootCalls> Server for Console<C> {
@@ -49,14 +49,16 @@ impl<C: RootCalls> Server for Console<C> {
             }
             Either::First(Request::Read { stream, most }) => {
                 assert_eq!(stream, INPUT);
-                let bytes = self.input.pop_front().unwrap_or_default();
+                let bytes = self.input.next().unwrap_or_else(|| [].into());
                 let count = bytes.len() as u64;
                 assert!(count <= most);
                 self.clients.buffer(client)?.write(0, &bytes).unwrap();
                 Answer::Read { count }
             }
             Either::First(Request::Write { stream, count }) => {
-                if let (Some(error), OUTPUT) = (self.refusal, stream) {
+                if let (Some((error, after)), OUTPUT) = (self.refusal, stream)
+                    && self.output.len() >= after
+                {
                     return Err(error);
                 }
                 let count = count.min(AT_ONCE);
@@ -72,7 +74,7 @@ impl<C: RootCalls> Server for Console<C> {
             Either::First(Request::Kind { .. }) => {
                 let kind = match self.columns {
                     Some(_) => Kind::Terminal,
-                    None => Kind::Other { kind: 3, detail: 0 },
+                    None => Kind::Pipe,
                 };
                 let direction = Direction::Both;
                 Answer::Kind { kind, direction }
@@ -98,6 +100,7 @@ impl<C: RootCalls> Server for Console<C> {
 #[derive(Default)]
 pub struct Clock {
     pub now: u64,
+    pub zone: clock::Zone,
     /// For how long programs wanted to sleep.
     pub pauses: Vec<u32>,
     /// With which error it refuses everything.
@@ -119,6 +122,7 @@ impl Server for Clock {
             clock::Request::Now => {
                 clock::Answer::Now(clock::Moment::new(self.now, 999_999_999).unwrap())
             }
+            clock::Request::Zone => clock::Answer::Zone(self.zone),
             clock::Request::Sleep { milliseconds } => {
                 self.pauses.push(milliseconds);
                 clock::Answer::Sleep

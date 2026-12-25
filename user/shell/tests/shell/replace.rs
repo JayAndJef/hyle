@@ -85,8 +85,8 @@ fn paths() -> Paths {
 
 /// Replaces everything in the only command of a line, after a command with the result 42.
 fn replaced(line: &str) -> Vec<String> {
-    let commands = parse(line).unwrap();
-    replace(&commands[0].words, 42, &paths()).unwrap()
+    let pipelines = parse(line).unwrap();
+    replace(&pipelines[0].commands[0].words, 42, &paths()).unwrap()
 }
 
 #[test]
@@ -124,8 +124,11 @@ fn the_rules_on_the_page() {
 
 #[test]
 fn a_star_in_the_name_of_a_file_stays() {
-    let commands = parse("a > '*'$?").unwrap();
-    assert_eq!(replace_name(&commands[0].redirections[0].name, 0), "*0");
+    let pipelines = parse("a > '*'$?").unwrap();
+    assert_eq!(
+        replace_name(&pipelines[0].commands[0].redirections[0].name, 0),
+        "*0"
+    );
 }
 
 #[test]
@@ -135,7 +138,7 @@ fn too_many_names_are_refused() {
     for number in 0..1_000 {
         paths.0.insert(format!("home/{number:0200}"));
     }
-    let words = |line| replace(&parse(line).unwrap()[0].words, 0, &paths);
+    let words = |line| replace(&parse(line).unwrap()[0].commands[0].words, 0, &paths);
     assert_eq!(words("*").unwrap().len(), 1_000);
     assert_eq!(words("* *"), Err(TooLong));
 }
@@ -145,6 +148,6 @@ fn a_pattern_with_many_stars_takes_no_time() {
     let name = "a".repeat(200);
     let paths = Paths(BTreeSet::from(["home/".into(), format!("home/{name}")]));
     let pattern = "*a".repeat(100) + "b";
-    let words = replace(&parse(&pattern).unwrap()[0].words, 0, &paths);
+    let words = replace(&parse(&pattern).unwrap()[0].commands[0].words, 0, &paths);
     assert_eq!(words, Ok(vec![pattern]));
 }

@@ -133,6 +133,7 @@ fn it_reads_its_settings() {
     let expected = Settings {
         screen: Some(EXAMPLE),
         font: Some(FontSize::Middle),
+        ..Settings::default()
     };
     assert_eq!(read(&["screen", &word, "font=24"]), (expected, vec![]));
     assert_eq!(read(&["screen", "font=24", &word]), (expected, vec![]));
@@ -141,6 +142,17 @@ fn it_reads_its_settings() {
     assert_eq!(read(&[]), (Settings::default(), vec![]));
     for (word, size) in [("font=16", FontSize::Small), ("font=32", FontSize::Large)] {
         assert_eq!(read(&["screen", word]).0.font, Some(size));
+    }
+    assert_eq!(read(&["screen"]).0.colours, Colours::Dark);
+    for (word, colours) in [
+        ("colours=light", Colours::Light),
+        ("colours=dark", Colours::Dark),
+    ] {
+        let expected = Settings {
+            colours,
+            ..Settings::default()
+        };
+        assert_eq!(read(&["screen", word]), (expected, vec![]));
     }
 }
 
@@ -152,6 +164,9 @@ fn it_ignores_settings_that_make_no_sense() {
         "font=15",
         "font=12x24",
         "font=-16",
+        "colours=",
+        "colours=Light",
+        "colours=black",
         "screen=",
         "screen=1,2,3",
         "screen=0,0,0,0",
@@ -171,4 +186,17 @@ fn it_ignores_settings_that_make_no_sense() {
     assert_eq!(settings.font, Some(FontSize::Large));
     assert_eq!(ignored, [Ignored::Senseless("font=x")]);
     assert_eq!(ignored[0].to_string(), "the value makes no sense: font=x");
+    let (settings, _) = read(&["screen", "colours=light", "colours=x"]);
+    assert_eq!(settings.colours, Colours::Light);
+}
+
+/// `init` passes on the names and the heights from the file of the user.
+#[test]
+fn it_knows_all_choices_of_the_settings() {
+    let names = settings::Colours::ALL.map(settings::Colours::name);
+    assert_eq!(names, Colours::ALL.map(Colours::name));
+    let heights = settings::Font::ALL.into_iter();
+    let mut heights: Vec<_> = heights.filter_map(settings::Font::height).collect();
+    heights.reverse();
+    assert_eq!(heights, FontSize::ALL.map(FontSize::height));
 }

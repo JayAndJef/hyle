@@ -13,7 +13,7 @@
 | `kernel` | Makes the system calls | In QEMU |
 | `client` | Sends a typed request, and returns a typed answer or a failure. Opens the buffer of a server | On the host and in QEMU |
 | `root` | Has a function for each request to [the root program](root.md), and starts programs from their files | On the host |
-| `slots` | Knows which of the slots 7 to 246 are empty | On the host |
+| `slots` | Knows which of the slots 7 to 242 are empty | On the host |
 | `links` | Keeps [one connection for each server](#one-link-for-each-server) that a program talks to | On the host |
 | `command` | Holds [the streams of a program](#words-and-streams), and has the macros for printing | On the host |
 | `streams` | Reads, writes and passes on [streams](../spec/streams.md), for a client | On the host |
@@ -47,7 +47,7 @@ A server implements the trait `Server` and knows nothing about the kernel:
 
 Only `request` must be written. The others do nothing by default, and `fault` stops the Thread.
 
-`request` gets a `Call`. With it, the server learns who asks, keeps the request, or takes the capability that came with it. In all functions but `given_up`, the server can also answer requests that it has kept before, signal its clients, and delete capabilities. `answer` returns whether the client got the answer. A server that gives something away, such as the bytes of a stream, keeps it if not.
+`request` gets a `Call`. With it, the server learns who asks, keeps the request, or takes the capability that came with it. In all functions but `given_up`, the server can also answer requests that it has kept before, signal its clients, and delete capabilities. `answer` returns whether the client got the answer. A server that gives something away, such as the bytes of a stream, keeps it if not. `answer_now` does the same for the request that the server handles at the moment, without keeping it before.
 
 **Two protocols on one Endpoint** are one type, `Either<A, B>`. The loop decodes the first one, and tries the second if the first does not know the operation.
 
@@ -123,7 +123,7 @@ No call only looks at a slot. The runtime moves the capability to its own slot i
 | `map` | It lets the root program choose the place of the first piece, and asks for the others right behind it. If something is in the way there, it starts again at a higher address |
 | `unmap` | It goes from front to back. Only the first piece can be refused, because a range is split in two only there. So a failure still means that nothing has changed |
 | `fill` | More than 64 Pages take several requests. No request undoes a `fill`, so after a failure the new program must be stopped |
-| `map_device` | More than 256 Pages take several requests. The first piece can be anywhere, and the others must come right behind it. If one fails, those before it are undone |
+| `map_device` | More than 256 Pages take several requests. The first piece can be anywhere, and the others must come right behind it. If one fails, those before it are undone. `unmap_device` gives all of it back |
 | `make_notification`, `make_reply`, `offer`, `connect` | They take an empty slot from `FreeSlots`, and give it back if the request fails |
 
 **`share` is never split.** Each request gives a share of its own with its own number, and a share cannot be ended alone. So more than 256 Pages are an `InvalidArgument`.
@@ -155,7 +155,7 @@ Some slots never come from `FreeSlots`, because more than one part of a program 
 | 1 | The root program |
 | 2 | [The ports](../spec/process-server.md#give_ports) |
 | 3 to 6 | [The interrupts](../spec/process-server.md#give_interrupt), in the order in which `init` has given them |
-| 247 to 254 | The servers in `Links` |
+| 243 to 254 | The servers in `Links` |
 | 255 | The log server |
 
 ## One link for each server

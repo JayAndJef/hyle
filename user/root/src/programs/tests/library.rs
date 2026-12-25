@@ -16,10 +16,12 @@ use std::vec::Vec;
 
 use abi::UntypedBlock;
 use protocol::memory::{Access, DeviceAccess, Limit, PAGE_SIZE};
-use protocol::programs::{Ending, Interrupt, ObjectKind, Permission, PortRange, StartAddress};
+use protocol::programs::{Ending, Interrupt, MAX_DEVICE_PROGRAMS, ObjectKind, Permission};
+use protocol::programs::{PortRange, StartAddress};
 use protocol::{Badge, Error, Message, ProgramNumber};
 
-use super::subject::{Arrived, Computer, Event, Given, Seen, Subject, Thread as SeenThread};
+use super::subject::Thread as SeenThread;
+use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject};
 use crate::fake::{ChunkState, Fake as Ram, Object};
 use crate::frames::ChunkNote;
 use crate::machine::{
@@ -156,6 +158,7 @@ impl<'a> Real<'a> {
             screen: computer.screen,
             clock: computer.clock,
             pages: computer.given,
+            pci: computer.pci,
         });
         let mut ram = Ram::new(chunks_of(computer), archive);
         ram.add_devices(&devices);
@@ -298,6 +301,39 @@ impl Subject for Real<'_> {
     fn read(&self, program: u64, address: u64) -> Option<u64> {
         let place = self.machine.place_of(program)?;
         self.machine.ram.read(place, address)
+    }
+
+    fn ram_at(&self, physical: u64) -> RamUse {
+        let ram = &self.machine.ram;
+        let mut frames = (0..).map(Frame).take(4 * ram.chunks().len());
+        let frame = frames.find(|frame| Ram::address_of(*frame) == physical);
+        let frame = frame.expect("the start of a Page of RAM");
+        let chunk = usize::try_from(frame.0 / 4).unwrap();
+        // An object of 8 KiB is named by its first frame.
+        let block = match ram.chunks()[chunk] {
+            ChunkState::Free => return RamUse::Unmapped,
+            ChunkState::CapTable(_) => return RamUse::Other,
+            ChunkState::Split(Parts::Halves) => Frame(frame.0 & !1),
+            ChunkState::Split(Parts::Quarters) => frame,
+        };
+        match ram.object(block) {
+            None => RamUse::Unmapped,
+            Some(Object::Page) => {
+                let places = self.machine.numbers.iter();
+                let users = places.flat_map(|(place, number)| {
+                    let pages = ram.mapped(Place::new(*place).unwrap());
+                    let here = pages.filter(|(_, found, _)| *found == frame);
+                    here.map(|(address, ..)| (*number, address))
+                });
+                let users: Vec<_> = users.collect();
+                if users.is_empty() {
+                    RamUse::Unmapped
+                } else {
+                    RamUse::Mapped(users)
+                }
+            }
+            Some(_) => RamUse::Other,
+        }
     }
 
     fn set_next_number(&mut self, number: u64) {
@@ -642,6 +678,10 @@ impl Machine for Fake {
 
     fn make_page(&mut self, frame: Frame, contents: Contents) {
         self.ram.make_page(frame, contents);
+    }
+
+    fn device_address(&self, frame: Frame) -> u64 {
+        self.ram.device_address(frame)
     }
 
     fn make_kept_table(&mut self, block: Frame, place: Place) {

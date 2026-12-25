@@ -21,6 +21,7 @@ abi = { path = "../../crates/abi" }
 archive = { path = "../../crates/archive" }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
+settings = { path = "../../crates/settings" }
 
 [dev-dependencies]
 files = { path = "../files" }

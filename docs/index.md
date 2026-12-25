@@ -17,6 +17,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `crates/abi` | Definitions shared by the kernel and programs, such as system call numbers |
 | `crates/archive` | Writing and reading the [archive](spec/archive.md), the file with other programs |
 | `crates/protocol` | What all servers and clients share: [requests, answers and errors](spec/protocol.md) as Rust types |
+| `crates/settings` | Reading the two files with [settings](spec/settings.md) |
 | `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
 | `user/runtime` | The library on which every program is built: its start, the system calls, [the requests to the root program, and the loop of a server](design/runtime.md) |
 | `user/root` | The root program, the first one that the kernel starts. It holds [the memory server and the process server](design/root.md) |
@@ -25,8 +26,10 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/init` | [The first program](spec/init.md), which starts all others |
 | `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting](spec/power.md) |
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
+| `user/pci`, `user/disk` | The servers for [the settings of devices](spec/pci.md) and for [the disk](spec/disk.md) |
 | `user/files` | [The file server](spec/files.md) |
-| `user/shell`, `user/tools` | [The shell](spec/shell.md) and [the programs in `/bin`](spec/tools.md) |
+| `user/pipes` | [The server for pipes](spec/pipes.md) |
+| `user/shell`, `user/tools`, `user/edit` | [The shell](spec/shell.md), [the programs in `/bin`](spec/tools.md) and [the editor](spec/tools.md#edit) |
 | `user/system-test` | A test of the whole system: a first program that takes the place of `init`, and its helper |
 | `user/ktest` | The program that tests the kernel in QEMU |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
@@ -41,7 +44,8 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask check` | Runs the quick checks |
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
-| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal |
+| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
+| `cargo xtask run --new-disk` | The same with a new disk. It asks before it deletes the files on the old one. `--no-disk` runs without one |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
 | `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask docs` | Builds this site into `target/site` |
@@ -49,4 +53,4 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`files`](api/files/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`settings`](api/settings/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`pci`](api/pci/index.html), [`disk`](api/disk/index.html), [`files`](api/files/index.html), [`pipes`](api/pipes/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`edit`](api/edit/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).

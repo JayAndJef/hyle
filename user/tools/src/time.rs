@@ -3,51 +3,63 @@
 use alloc::format;
 
 use protocol::Failure;
-use protocol::clock::{Answer, Request, SERVICE};
+use protocol::clock::{Answer, Request, SERVICE, Zone};
 use runtime::command::Command;
 use runtime::root::RootCalls;
 
 use crate::calendar::Date;
-use crate::tool::{FAILURE, SUCCESS, Tool};
+use crate::tool::Tool;
 
-/// Prints date and time in UTC.
+/// Returns the time zone of the user.
+///
+/// # Errors
+/// If the clock does not tell it.
+pub fn zone<C: RootCalls>(tool: &Tool<'_, C>) -> Result<Zone, Failure> {
+    match tool.link(SERVICE)?.ask(&Request::Zone)? {
+        Answer::Zone(zone) => Ok(zone),
+        _ => Err(Failure::Malformed),
+    }
+}
+
+/// Prints date and time in the time zone of the user.
 pub fn date<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("date", command);
     if !tool.is_alone(words) {
-        return FAILURE;
+        return tool.result(false);
     }
-    let now = match tool
-        .link(SERVICE)
-        .and_then(|clock| clock.ask(&Request::Now))
-    {
-        Ok(Answer::Now(moment)) => Date::new(moment.seconds()),
-        Ok(_) => {
-            tool.report("the clock", Failure::Malformed);
-            return FAILURE;
-        }
+    match now(&tool) {
+        Ok(now) => tool.result(tool.print(&format!("{now}\n"))),
         Err(failure) => {
             tool.report("the clock", failure);
-            return FAILURE;
+            tool.result(false)
         }
-    };
-    tool.print(&format!("{now}\n"))
+    }
+}
+
+/// Returns the date of this moment.
+fn now<C: RootCalls>(tool: &Tool<'_, C>) -> Result<Date, Failure> {
+    let zone = zone(tool)?;
+    match tool.link(SERVICE)?.ask(&Request::Now)? {
+        Answer::Now(moment) => Ok(Date::new(moment.seconds(), zone)),
+        _ => Err(Failure::Malformed),
+    }
 }
 
 /// Waits. As on Linux, several numbers count together.
 pub fn sleep<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("sleep", command);
     let Some(arguments) = tool.read(words, "") else {
-        return FAILURE;
+        return tool.result(false);
     };
     if arguments.values.is_empty() {
         tool.complain("it needs a number of seconds");
-        return FAILURE;
+        return tool.result(false);
     }
     let mut rest = 0_u64;
     for value in arguments.values {
         let Some(pause) = milliseconds(value) else {
             tool.say(value, "no number of seconds");
-            return FAILURE;
+            return tool.result(false);
         };
         rest = rest.saturating_add(pause);
     }
@@ -57,11 +69,11 @@ pub fn sleep<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item =
         let clock = tool.link(SERVICE);
         if let Err(failure) = clock.and_then(|clock| clock.ask(&Request::Sleep { milliseconds })) {
             tool.report("the clock", failure);
-            return FAILURE;
+            return tool.result(false);
         }
         rest = rest.saturating_sub(milliseconds.into());
     }
-    SUCCESS
+    tool.result(true)
 }
 
 /// Reads a number of seconds, such as `0.5`, and returns thousandths. It rounds up, so that

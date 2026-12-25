@@ -12,15 +12,23 @@
 //! | `rename` | [`mv`] |
 //! | `remove` | [`rm`] |
 //! | `folders` | [`mkdir`] |
-//! | `looking` | [`ps`] and [`free`] |
+//! | `looking` | [`ps`], [`free`] and [`df`] |
 //! | `time` | [`date`] and [`sleep`] |
 //! | `computer` | [`clear`], [`reboot`], [`crash`] and [`spin`] |
+//! | `search` | [`grep`] |
+//! | `count` | [`wc`] |
+//! | `ends` | [`head`] and [`tail`] |
+//! | `sorting` | [`sort`] |
+//! | `finding` | [`find`] |
 //!
 //! What they share:
 //!
 //! | Module | Has |
 //! |---|---|
 //! | `tool` | Options, messages, and the check whether all output has arrived |
+//! | `output` | Collecting text before it is printed |
+//! | `input` | Reading files and `stdin` piece by piece |
+//! | `walk` | Going through folders with all that is in them |
 //! | `tree` | Requests to the file server, also with paths that are too long for one |
 //! | `path` | Taking paths apart |
 //! | `calendar` | The date for a number of seconds |
@@ -38,24 +46,37 @@ extern crate alloc;
 mod calendar;
 mod computer;
 mod copy;
+mod count;
+mod ends;
+mod finding;
 mod folders;
+mod input;
 mod list;
 mod looking;
+mod output;
 mod path;
 mod print;
 mod remove;
 mod rename;
+mod search;
+mod sorting;
 mod table;
 mod time;
 mod tool;
 mod tree;
+mod walk;
 
 pub use computer::{clear, crash, reboot, spin};
 pub use copy::cp;
+pub use count::wc;
+pub use ends::{head, tail};
+pub use finding::find;
 pub use folders::mkdir;
 pub use list::ls;
-pub use looking::{free, ps};
+pub use looking::{df, free, ps};
 pub use print::{cat, echo};
 pub use remove::rm;
 pub use rename::mv;
+pub use search::grep;
+pub use sorting::sort;
 pub use time::{date, sleep};

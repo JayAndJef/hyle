@@ -5,6 +5,7 @@
     reason = "a helper that fails must stop the test"
 )]
 
+mod device_pages;
 mod devices;
 mod fake;
 mod frames;

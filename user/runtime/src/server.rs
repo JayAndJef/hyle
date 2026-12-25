@@ -325,6 +325,16 @@ impl<R: TypedRequest> Call<'_, R> {
         Ok(Kept { reply, count })
     }
 
+    /// Answers the request now, and returns whether the client has got it, as
+    /// [`Context::answer`] does. The server then returns [`Outcome::NoAnswer`].
+    ///
+    /// Unlike [`keep`](Self::keep), this needs no other Reply. So it works also while as many
+    /// requests are kept as possible.
+    pub fn answer_now(&mut self, answer: Result<R::Answer, Error>) -> bool {
+        let slot = self.context.replies.free(self.reply);
+        slot.is_some_and(|slot| send(self.context.calls, slot, encode(answer)))
+    }
+
     /// Moves the capability of the request to the slot `to`, and deletes what was there. A
     /// capability that the server does not take is deleted after the request.
     ///

@@ -132,6 +132,10 @@ pub enum Order {
     LosePost,
     /// Offers the post, but never receives anything.
     IgnorePost,
+    /// Uses RAM for a device, which `init` has allowed. It ends without giving back all of it.
+    UseDevicePages,
+    /// Reads the settings of the first PCI device, which lie at this address.
+    ReadPci(u64),
     /// Uses AVX-512, and ends with 0 if the registers hold what was put there.
     UseAvx512,
 }
@@ -179,6 +183,8 @@ impl Order {
             Self::UsePorts => (33, 0),
             Self::HearTimer => (34, 0),
             Self::BindNothing => (35, 0),
+            Self::UseDevicePages => (36, 0),
+            Self::ReadPci(address) => (37, address),
         };
         number | (parameter << PARAMETER)
     }
@@ -223,6 +229,8 @@ impl Order {
             33 => Self::UsePorts,
             34 => Self::HearTimer,
             35 => Self::BindNothing,
+            36 => Self::UseDevicePages,
+            37 => Self::ReadPci(parameter),
             _ => return None,
         })
     }

@@ -41,14 +41,38 @@ required-features = ["program"]
 test = false
 
 [[bin]]
+name = "df"
+path = "src/bin/df.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
 name = "echo"
 path = "src/bin/echo.rs"
 required-features = ["program"]
 test = false
 
 [[bin]]
+name = "find"
+path = "src/bin/find.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
 name = "free"
 path = "src/bin/free.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "grep"
+path = "src/bin/grep.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "head"
+path = "src/bin/head.rs"
 required-features = ["program"]
 test = false
 
@@ -95,8 +119,26 @@ required-features = ["program"]
 test = false
 
 [[bin]]
+name = "sort"
+path = "src/bin/sort.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
 name = "spin"
 path = "src/bin/spin.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "wc"
+path = "src/bin/wc.rs"
 required-features = ["program"]
 test = false
 

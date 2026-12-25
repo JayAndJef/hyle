@@ -77,3 +77,10 @@ pub const BUILT_IN: [&str; 5] = ["cd", "echo", "exit", "help", "pwd"];
 pub fn belongs_to_bash(name: &str) -> bool {
     name.starts_with('%') || ONLY_IN_BASH.contains(&name)
 }
+
+/// Returns whether a command is built into this shell and cannot run in a pipeline. In bash, it
+/// would run in a copy of the shell there. For `echo`, there is also a program.
+#[must_use]
+pub fn runs_only_alone(name: &str) -> bool {
+    name != "echo" && BUILT_IN.contains(&name)
+}

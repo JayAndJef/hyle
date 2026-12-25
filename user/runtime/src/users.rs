@@ -224,8 +224,9 @@ impl<V> Users<V> {
         view
     }
 
-    /// Forgets a program that has ended: its uses, what it has admitted others to, and what
-    /// waits for it.
+    /// Forgets a program that has ended: its uses, and what it has admitted others to. What waits
+    /// for it stays until its creator takes that back or ends, whether or not the server has
+    /// known the program.
     pub fn forget(&mut self, program: ProgramNumber, mut ended: impl FnMut(u64)) {
         let first = (program, *ALL_STREAMS.start());
         let last = (program, *ALL_STREAMS.end());
@@ -234,8 +235,7 @@ impl<V> Users<V> {
             self.uses.remove(&one);
             self.release([one.1], &mut ended);
         }
-        let is_over =
-            |place: &(ProgramNumber, ProgramNumber)| place.0 == program || place.1 == program;
+        let is_over = |(_, from): &(ProgramNumber, ProgramNumber)| *from == program;
         let over: Vec<_> = self.waiting.keys().copied().filter(is_over).collect();
         for place in over {
             if let Some(waiting) = self.waiting.remove(&place) {

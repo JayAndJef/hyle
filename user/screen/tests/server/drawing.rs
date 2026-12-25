@@ -101,6 +101,55 @@ fn every_character_looks_right_on_every_screen() {
     }
 }
 
+/// With `colours=light`, 0 and 7 change places, and so do 8 and 15.
+#[test]
+fn text_can_be_dark() {
+    let root = StandIn::root();
+    let tested = start_with(&root, EXAMPLE, Colours::Light);
+    let (white, grey) = (pixel(&EXAMPLE, 7), pixel(&EXAMPLE, 8));
+    // Empty cells are white from the start, and what is left at the edges stays black.
+    let last = (33 * 24 - 1, 106 * 12 - 1);
+    for (y, x) in [(0, 0), (400, 600), last] {
+        assert_eq!(tested.paper.pixel(x, y), white);
+    }
+    tested.paper.check_borders();
+
+    let buffer = tested.client(1, 14);
+    let bold = Cell {
+        bold: true,
+        ..Cell::new('b')
+    };
+    let exchanged = Cell {
+        exchanged: true,
+        ..Cell::new('c')
+    };
+    let text = [Cell::new('a'), bold, exchanged];
+    assert_eq!(tested.draw(14, &buffer, [0, 0], &text), Ok(Answer::Draw));
+    let found = seen(&tested, 3).into_iter();
+    let found: Vec<_> = found.map(|seen| (seen.colour, seen.behind)).collect();
+    let expected = [(Some(0), white), (Some(grey), white), (Some(white), 0)];
+    assert_eq!(found, expected);
+
+    // All colours, in front and behind.
+    let all: Vec<_> = (0..=255)
+        .map(|colour| Cell {
+            colour,
+            behind: 255 - colour,
+            ..Cell::new('#')
+        })
+        .collect();
+    assert_eq!(tested.draw(14, &buffer, [0, 0], &all), Ok(Answer::Draw));
+    for (index, cell) in (0..).zip(all) {
+        let found = tested.paper.cell(index / 106, index % 106);
+        assert_eq!(found, tested.paper.expected(cell), "{index}");
+    }
+    // Another terminal is empty, so white again.
+    tested.press([alt('2')]);
+    assert_eq!(tested.paper.pixel(0, 0), white);
+    assert_eq!(tested.paper.text(0), "");
+    tested.paper.check_borders();
+}
+
 #[test]
 fn it_has_the_256_colours() {
     // Some that everybody knows.

@@ -31,7 +31,7 @@ A block has 4,096 bytes. The first one has the number 0. If the size of the disk
 | 18 | `0xd_0012` | [`write`](#read-and-write) | Writes blocks from the buffer |
 | 19 | `0xd_0013` | [`flush`](#flush) | Waits until everything written is stored |
 
-**No operation waits for a program,** but all apart from `describe` and `buffer` wait for the disk. The server offers its service at once and gets the disk ready afterwards, so the first request can take longer. If the disk does not answer within 5 seconds, the request fails with `DiskFailed`.
+**No operation waits for a program,** but all apart from `describe` and `buffer` wait for the disk. The server offers its service at once and gets the disk ready afterwards, so the first request can take longer. If the disk does not answer within 5 seconds, the request fails with `DiskFailed`. The time counts from the start of the request and covers everything that it needs, also getting the disk ready.
 
 **After that, the disk can still write into the RAM of the old request.** So the server resets it, and waits until it says that this is done. Only then does it use this RAM again, and gets the disk ready for the next request. If the disk does not finish the reset within 5 seconds either, every later request fails with `DiskFailed`.
 

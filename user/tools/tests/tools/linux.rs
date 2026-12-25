@@ -30,16 +30,22 @@ const FILES: [&str; 12] = [
 ];
 
 /// A new folder, which disappears with this value.
-struct Folder(PathBuf);
+pub struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new() -> Self {
+    /// Has nothing in it.
+    pub fn empty() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("locos-tools-{}-{count}", std::process::id());
         let folder = Self(std::env::temp_dir().join(name));
         // It fails if there is one already. So nothing is lost at the end.
         fs::create_dir(&folder.0).unwrap();
+        folder
+    }
+
+    fn new() -> Self {
+        let folder = Self::empty();
         for path in FILES {
             let whole = folder.0.join(path);
             if path.ends_with('/') {
@@ -56,14 +62,20 @@ impl Folder {
     /// Runs a tool of this computer. Returns its result, its output and whether it has printed
     /// a message.
     fn run(&self, line: &str) -> (u64, String, bool) {
+        let (result, out, has_message) = self.run_line(&Line::read(line));
+        (result, String::from_utf8(out).unwrap(), has_message)
+    }
+
+    /// Does the same, and the output need not be text.
+    pub fn run_line(&self, line: &Line<'_>) -> (u64, Vec<u8>, bool) {
         let Line {
             words,
             input,
             output,
-        } = Line::read(line);
+        } = line;
         for path in words
             .iter()
-            .chain(&input)
+            .chain(input)
             .chain(output.iter().map(|(path, _)| path))
         {
             assert!(stays_inside(path), "{path} leads out of the folder");
@@ -78,15 +90,15 @@ impl Folder {
             let mut options = File::options();
             options
                 .create(true)
-                .append(append)
+                .append(*append)
                 .write(true)
-                .truncate(!append);
+                .truncate(!*append);
             command.stdout(options.open(self.0.join(path)).unwrap());
         }
         let done = command.output().unwrap();
         let result = done.status.code().unwrap();
-        let out = String::from_utf8(done.stdout).unwrap();
-        (result.try_into().unwrap(), out, !done.stderr.is_empty())
+        let has_message = !done.stderr.is_empty();
+        (result.try_into().unwrap(), done.stdout, has_message)
     }
 
     /// Returns the same as `World::tree`.
@@ -135,9 +147,14 @@ fn stays_inside(path: &str) -> bool {
 }
 
 /// Returns whether the tools of this computer are the ones that everybody has on Linux.
-fn has_gnu_tools() -> bool {
-    let version = Command::new("cp").arg("--version").output();
-    let is_gnu = version.is_ok_and(|done| done.stdout.starts_with(b"cp (GNU coreutils)"));
+pub fn has_gnu_tools() -> bool {
+    let is_gnu = |(name, from): (&str, &str)| {
+        let version = Command::new(name).arg("--version").output();
+        let start = format!("{name} (GNU {from})");
+        version.is_ok_and(|done| done.stdout.starts_with(start.as_bytes()))
+    };
+    let tools = [("cp", "coreutils"), ("grep", "grep"), ("find", "findutils")];
+    let is_gnu = tools.into_iter().all(is_gnu);
     if !is_gnu {
         eprintln!("not compared: this computer has no GNU tools");
     }

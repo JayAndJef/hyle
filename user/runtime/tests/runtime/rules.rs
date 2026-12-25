@@ -295,6 +295,21 @@ fn a_client_is_signalled_until_it_takes_the_notification_back() {
     assert_eq!(stand_in.held(wrong), 0);
 }
 
+#[test]
+fn a_server_learns_at_once_whether_its_answer_has_arrived() {
+    // It works also while no other Reply is free.
+    let stand_in = StandIn::<_, 2>::with_replies(Tester::new());
+    let waiting = stand_in.client(1).begin(Request::Wait(10));
+    let client = stand_in.client(2);
+    let now = Request::Odd(Odd::AnswerNow);
+    assert_eq!(client.ask(now), Ok(Answer::Number(7)));
+    // This time, nobody waits for it.
+    client.send(&now);
+    assert_eq!(client.ask(now), Ok(Answer::Number(7)));
+    assert_eq!(stand_in.server().arrived, [true, false, true]);
+    assert_eq!(waiting.result(), None);
+}
+
 /// What the server says about a request, and what it does with it, can disagree.
 #[test]
 fn a_confused_server_still_answers_once_and_loses_no_reply() {
@@ -304,6 +319,7 @@ fn a_confused_server_still_answers_once_and_loses_no_reply() {
         (Odd::KeepAndAnswer, number(5)),
         (Odd::KeepAndRefuse, failure(Error::NotFound)),
         (Odd::KeepAndFinish, number(6)),
+        (Odd::AnswerNow, number(7)),
     ];
     for (odd, expected) in expected {
         for uses_kept in [false, true] {

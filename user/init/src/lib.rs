@@ -5,6 +5,8 @@
 //! |---|---|
 //! | `src/lib.rs` | Starting, stopping and starting again |
 //! | `src/plan.rs` | Which programs there are, and who depends on whom |
+//! | `src/config.rs` | Reading the settings of the system and of the user |
+//! | `src/disk.rs` | Finding the disk, and starting its driver again after a crash |
 //! | `src/crashes.rs` | Counting crashes, to give up at some point |
 //! | `src/bin/init.rs` | The program itself |
 //! | `tests/init.rs` | Its tests, for any system, with real servers |
@@ -18,12 +20,17 @@
 //! its service by then. With `connect_later`, `init` would wait for ever if `screen` crashes
 //! before that. So it waits until all programs with a higher priority have nothing to do, see
 //! [`System::settle`], and then a service that is not there is a failure.
+//!
+//! **Files come first,** because the settings of the user are in one. So everything after
+//! `files` in the list waits until `init` has read them, or until `files` is given up.
 #![no_std]
 #![deny(unsafe_code)]
 
 extern crate alloc;
 
+mod config;
 mod crashes;
+mod disk;
 pub mod plan;
 
 use alloc::collections::VecDeque;
@@ -34,12 +41,12 @@ use core::fmt;
 
 use abi::SlotName;
 use archive::Archive;
-use protocol::files::{Create, How, Rights};
-use protocol::memory::Limit;
-use protocol::programs::{Ending, Interrupt, Priority, Screen};
+use protocol::files::{Create, EntryKind, How, Rights};
+use protocol::memory::{DeviceRange, Limit};
+use protocol::programs::{Ending, Interrupt, PciArea, PortRange, Priority, Screen};
 use protocol::start_page::{Stream, Streams};
 use protocol::terminal::{INPUT, OUTPUT, TerminalNumber};
-use protocol::{Error, Failure, Name, ProgramNumber, screen};
+use protocol::{Error, Failure, Name, ProgramNumber, clock, disk as disk_service, files, screen};
 use runtime::calls::SystemCalls;
 use runtime::files::Files;
 use runtime::links::Links;
@@ -48,8 +55,10 @@ use runtime::root::{Root, RootCalls, Settings, StartError};
 use runtime::start::{PANICKED, WRONG_PAGE};
 use runtime::terminal::Terminal;
 
+use config::{Resources, SYSTEM_FILE, User};
 use crashes::Crashes;
-use plan::{COUNT, Program, Share};
+use disk::Disk;
+use plan::{COUNT, Program};
 
 /// What the start of a name in the archive must be, so that the file goes to `/bin`.
 const TOOLS: &str = "bin/";
@@ -65,11 +74,27 @@ const OWN_PAGES: u64 = 1_000;
 /// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
 const FILES_OWN_PAGES: u64 = 2_500;
 
+/// How many Pages more it needs with a disk: 1,024 for the blocks that it remembers, and about as
+/// many for the work of RedoxFS.
+const DISK_PAGES: u64 = 2_000;
+
 /// How few Pages for files the file server accepts.
 const LEAST_FILES: u64 = 3;
 
 /// How many Pages of memory a program gets at least, whatever its share is.
 const LEAST_PAGES: u64 = 200;
+
+/// Where the shells begin.
+const HOME: &str = "/home";
+
+/// Where they begin if that does not exist.
+const TOP: &str = "/";
+
+/// How often `files` can crash before its first answer. Then it starts without the disk.
+const EARLY_CRASHES: u32 = 2;
+
+/// How many Pages the settings of one bus take.
+const BUS_PAGES: u64 = PciArea::BUS_SIZE / protocol::memory::PAGE_SIZE;
 
 /// The codes of a program that has panicked, and of one with a wrong start page. A shell cannot
 /// end with them when somebody tells it to.
@@ -85,7 +110,26 @@ pub trait System {
 
     /// Waits until no program with this priority or a higher one can go on by itself.
     fn settle(&mut self, priority: u64);
+
+    /// Lets all programs with this priority or a higher one work for so many thousandths of a
+    /// second.
+    fn pause(&mut self, milliseconds: u64, priority: u64);
 }
+
+/// How often `init` looks whether a server offers its service, with [`PAUSE`] in between.
+#[derive(Clone, Copy, Debug)]
+struct Tries(u32);
+
+impl Tries {
+    /// For the driver of the disk: 5 seconds. It offers its service before it does anything else.
+    const DISK: Self = Self(500);
+
+    /// For `files`: 30 seconds. It looks through the disk first, which can also be broken.
+    const FILES: Self = Self(3_000);
+}
+
+/// How many thousandths of a second pass between two tries.
+const PAUSE: u64 = 10;
 
 /// What `init` knows about one of its programs.
 #[derive(Debug, Default)]
@@ -96,6 +140,19 @@ struct State {
     crashes: Crashes,
     /// Whether `init` does not start it any more.
     is_given_up: bool,
+}
+
+/// What `init` knows about the file server.
+#[derive(Debug, Default)]
+struct FilesState {
+    /// Whether it uses the disk.
+    has_disk: bool,
+    /// Whether it has answered a request. Before that, it may still look through the disk.
+    has_answered: bool,
+    /// How often it has crashed in a row without an answer.
+    early_crashes: u32,
+    /// Whether it must do without the disk from now on.
+    stays_in_ram: bool,
 }
 
 /// Why a program does not run.
@@ -147,8 +204,23 @@ pub struct Init<'a, S, C = SystemCalls> {
     links: Links<C>,
     /// What there is to know about each program, in the order of [`Program::ALL`].
     states: [State; COUNT],
-    /// How many Pages all programs with [`Share::Sixths`] get together.
-    shared_pages: u64,
+    /// What each program may use.
+    resources: Resources,
+    /// Where the settings of the PCI devices are.
+    pci_area: Option<PciArea>,
+    /// The disk and its drivers.
+    disk: Disk,
+    /// The file server.
+    files: FilesState,
+    /// The settings of the user, as soon as they are known.
+    user: Option<User>,
+    /// Whether the present clock server knows the time zone.
+    clock_has_zone: bool,
+    /// The folder in which the shells begin.
+    home: &'static str,
+    /// Shells that have ended. If one of them has never asked `files` for anything, an admission
+    /// is left there.
+    left: Vec<ProgramNumber>,
     /// What has happened, until there is a log server to write it down.
     messages: VecDeque<String>,
 }
@@ -157,7 +229,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Starts nothing yet. The root program signals `notification` when a program has ended.
     ///
     /// # Errors
-    /// As for [`Root::listen`], [`Root::usage`] and [`Root::screen`].
+    /// As for [`Root::listen`], [`Root::usage`], [`Root::screen`] and [`Root::pci_area`].
     pub fn new(
         root: Root<C>,
         notification: SlotName,
@@ -168,14 +240,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let usage = root.usage()?;
         let free = usage.limit.get().saturating_sub(usage.used);
         let screen = root.screen()?;
+        let pci_area = root.pci_area()?;
         let width = screen.map_or(0, |screen| screen.width);
-        let taken: u64 = Program::ALL
-            .map(|program| match program.share(width) {
-                Share::Pages(pages) => pages,
-                Share::Sixths(_) => 0,
-            })
-            .iter()
-            .sum();
+        let file = archive.file(SYSTEM_FILE);
+        let (resources, mistakes) = Resources::read(file, width, free.saturating_sub(OWN_PAGES));
         let mut init = Self {
             root,
             system,
@@ -183,14 +251,29 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             screen,
             links: Links::new(root),
             states: Default::default(),
-            shared_pages: free.saturating_sub(taken.saturating_add(OWN_PAGES)),
+            resources,
+            pci_area,
+            disk: Disk::default(),
+            files: FilesState::default(),
+            user: None,
+            clock_has_zone: false,
+            home: TOP,
+            left: Vec::new(),
             messages: VecDeque::new(),
         };
+        init.note_all(&mistakes);
         if screen.is_none() {
             init.note("there is no screen, so there are no terminals");
-            for (program, state) in Program::ALL.into_iter().zip(&mut init.states) {
-                state.is_given_up = !program.works_without_screen();
+            for program in Program::ALL {
+                if !program.works_without_screen() {
+                    init.give_up(program);
+                }
             }
+        }
+        if pci_area.is_none() {
+            init.note("the firmware names no PCI devices, so files are in RAM and will be lost");
+            init.give_up(Program::Pci);
+            init.give_up(Program::Disk);
         }
         Ok(init)
     }
@@ -207,6 +290,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         loop {
             self.look_who_has_ended();
             let has_failed = self.start_all();
+            self.set_zone();
             self.write_messages();
             if !has_failed {
                 return;
@@ -223,13 +307,20 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         self.messages.push_back(format!("init: {text}\n"));
     }
 
+    /// Notes several lines.
+    fn note_all(&mut self, lines: &[String]) {
+        for line in lines {
+            self.note(line);
+        }
+    }
+
     /// Writes to the log what has been noted. Without a log server, it stays noted.
     fn write_messages(&mut self) {
         if self.number(Program::Log).is_none() {
             return;
         }
         // It connects again by itself, but the new server must have offered its service.
-        self.system.settle(Program::Log.priority());
+        self.settle_for(Program::Log);
         let log = Log::with_calls(self.root.calls());
         while let Some(message) = self.messages.front() {
             // If the log server has ended, `next_gone` will name it. The new one gets the rest.
@@ -250,6 +341,38 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     fn state_mut(&mut self, program: Program) -> Option<&mut State> {
         let index = Program::ALL.iter().position(|one| *one == program)?;
         self.states.get_mut(index)
+    }
+
+    /// Does not start a program any more.
+    fn give_up(&mut self, program: Program) {
+        if let Some(state) = self.state_mut(program) {
+            state.is_given_up = true;
+        }
+    }
+
+    /// Returns what a program may use.
+    fn resources(&self, program: Program) -> Option<&settings::Program<'static>> {
+        let mut entries = self.resources.programs.iter();
+        entries.find(|entry| entry.name == program.file())
+    }
+
+    /// Returns the priority of a program.
+    fn priority(&self, program: Program) -> u64 {
+        // Every program has an entry.
+        self.resources(program).map_or(1, |entry| entry.priority)
+    }
+
+    /// Waits until this program has nothing to do, and all with a higher priority.
+    fn settle_for(&mut self, program: Program) {
+        let priority = self.priority(program);
+        self.system.settle(priority);
+    }
+
+    /// Returns whether a program must end with another one. `files` cannot go on if the driver
+    /// ends while it looks for its file system, because it looks only once.
+    fn needs(&self, program: Program, other: Program) -> bool {
+        let is_looking = self.files.has_disk && !self.files.has_answered;
+        program.needs(other) || (program == Program::Files && other == Program::Disk && is_looking)
     }
 
     /// Asks the root program who has ended, notes why, and stops all that depends on it.
@@ -280,12 +403,25 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if let Some(name) = program.name() {
             self.links.reset(name);
         }
-        // A shell that has ended before its first request leaves an admission behind.
-        if matches!(program, Program::Shell(_))
-            && self.number(Program::Files).is_some()
+        match program {
+            Program::Clock => self.clock_has_zone = false,
+            // A new server knows none of them.
+            Program::Files => self.left.clear(),
+            Program::Shell(_) => self.left.push(number),
+            _ => {}
+        }
+    }
+
+    /// Takes back what shells have left at `files`. `init` asks `files` only when the driver of
+    /// the disk runs or is given up. So the two never wait for each other.
+    fn take_back_admissions(&mut self) {
+        let left = core::mem::take(&mut self.left);
+        if self.number(Program::Files).is_some()
             && let Ok(link) = self.link(Program::Files)
         {
-            let _ = link.take_back(number);
+            for number in left {
+                let _ = link.take_back(number);
+            }
         }
     }
 
@@ -294,7 +430,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         // Nobody depends on a later one, so one round finds also those who depend on others.
         let mut gone = Vec::from([ended]);
         for program in Program::ALL {
-            if gone.iter().any(|other| program.needs(*other)) {
+            if gone.iter().any(|other| self.needs(program, *other)) {
                 gone.push(program);
             }
         }
@@ -320,6 +456,13 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
 
     /// Counts a crash, and gives up a program that crashes too often.
     fn count_crash(&mut self, program: Program) {
+        if program == Program::Files && self.files.has_disk && !self.files.has_answered {
+            self.files.early_crashes = self.files.early_crashes.saturating_add(1);
+            if self.files.early_crashes == EARLY_CRASHES {
+                self.files.stays_in_ram = true;
+                self.note("ERROR the disk makes files crash, so files are in RAM and will be lost");
+            }
+        }
         let now = self.system.milliseconds();
         let Some(state) = self.state_mut(program) else {
             return;
@@ -338,73 +481,85 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         // Those after which `init` has started nobody yet need not be waited for.
         let mut last_priority = None;
         for program in Program::ALL {
+            if program.waits_for_settings() && self.user.is_none() {
+                // `files` is given up, or it would have run by now.
+                self.user = Some(User::default());
+            }
+            if matches!(program, Program::Shell(_)) {
+                self.take_back_admissions();
+            }
             let is_wanted = self
                 .state(program)
                 .is_some_and(|state| state.number.is_none() && !state.is_given_up);
-            let mut others = Program::ALL.into_iter();
-            if !is_wanted
-                || others.any(|other| program.needs(other) && self.number(other).is_none())
-            {
+            if !is_wanted || self.lacks_a_server(program) {
                 continue;
             }
             // Before `init` asks the servers of this program.
             if matches!(program, Program::Terminal(_) | Program::Shell(_)) {
-                let priority = program.priority().saturating_add(1);
+                let priority = self.priority(program).saturating_add(1);
                 if last_priority != Some(priority) {
                     self.system.settle(priority);
                     last_priority = Some(priority);
                 }
             }
-            if let Err(problem) = self.start(program) {
+            let result = match program {
+                Program::Disk => self.start_disk(),
+                _ => self.start(program),
+            };
+            if let Err(problem) = result {
                 let name = name_of(program);
                 self.note(&format!("ERROR cannot start {name}: {problem}"));
                 // If one of its servers has ended, that is the reason, and no crash of this one.
                 self.look_who_has_ended();
-                let mut others = Program::ALL.into_iter();
-                if !others.any(|other| program.needs(other) && self.number(other).is_none()) {
+                if !self.lacks_a_server(program) {
                     self.count_crash(program);
                 }
                 return true;
             }
-            if program == Program::Files {
-                self.fill_folder();
+            let is_ready = match program {
+                // `start_disk` has waited for it. `files` can also do without.
+                Program::Disk => self.is_still_there(program) || self.is_given_up(program),
+                Program::Files => self.prepare_files(),
+                _ => true,
+            };
+            if !is_ready {
+                return true;
             }
         }
         false
     }
 
+    /// Returns whether a program cannot start, because one that it needs does not run. If `pipes`
+    /// is given up, a shell can do without.
+    fn lacks_a_server(&self, program: Program) -> bool {
+        let mut others = Program::ALL.into_iter();
+        others.any(|other| {
+            let goes_without = other == Program::Pipes && self.is_given_up(other);
+            program.needs(other) && self.number(other).is_none() && !goes_without
+        })
+    }
+
+    /// Looks who has ended, and returns whether this program still runs.
+    fn is_still_there(&mut self, program: Program) -> bool {
+        self.look_who_has_ended();
+        self.number(program).is_some()
+    }
+
+    /// Returns whether `init` does not start this program any more.
+    fn is_given_up(&self, program: Program) -> bool {
+        self.state(program).is_some_and(|state| state.is_given_up)
+    }
+
     /// Starts one program. After an error, nothing is left of it.
     fn start(&mut self, program: Program) -> Result<(), Problem> {
-        let file = self.archive.file(program.file()).ok_or(Problem::NoFile)?;
-        let mut services = Vec::new();
-        program.services(|name, permission| services.push((name, permission)));
-        let width = self.screen.map_or(0, |screen| screen.width);
-        let pages = match program.share(width) {
-            Share::Pages(pages) => pages,
-            Share::Sixths(sixths) => (self.shared_pages / 6).saturating_mul(sixths),
-        };
-        let pages = pages.max(LEAST_PAGES);
-        let settings = Settings {
-            limit: Limit::new(pages).ok_or(Failure::Malformed)?,
-            priority: Priority::new(program.priority()).ok_or(Failure::Malformed)?,
-            avx512: false,
-            services: &services,
-        };
-        let loaded = self.root.load(file, &settings)?;
-        let number = loaded.program;
-        let result = self.prepare(program, number, pages).and_then(|words| {
-            let argument = match words {
-                Some((streams, words)) => {
-                    let words = words.iter().map(String::as_str);
-                    self.root.give_words(&loaded, &streams, words)?
-                }
-                None => 0,
-            };
-            self.root.begin(number, loaded.start, argument)?;
-            // Only a program that runs can be watched. If it has ended already, this fails.
-            self.root.watch(number)
-        });
-        if let Err(failure) = result {
+        if program == Program::Files {
+            self.files.has_disk = !self.files.stays_in_ram && self.number(Program::Disk).is_some();
+            self.files.has_answered = false;
+        }
+        let settings = self.settings(program)?;
+        let number = self.launch(program, &settings)?;
+        // Only a program that runs can be watched. If it has ended already, this fails.
+        if let Err(failure) = self.root.watch(number) {
             self.stop(number);
             self.forget(program, number);
             return Err(failure.into());
@@ -415,38 +570,110 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         Ok(())
     }
 
+    /// Lets a new program begin, with these settings on its start page. After an error, nothing
+    /// is left of it.
+    fn launch(&mut self, program: Program, settings: &[String]) -> Result<ProgramNumber, Problem> {
+        let file = self.archive.file(program.file()).ok_or(Problem::NoFile)?;
+        let mut services = Vec::new();
+        program.services(|name, permission| services.push((name, permission)));
+        let pages = self.pages(program);
+        let loaded = self.root.load(
+            file,
+            &Settings {
+                limit: Limit::new(pages).ok_or(Failure::Malformed)?,
+                priority: Priority::new(self.priority(program)).ok_or(Failure::Malformed)?,
+                avx512: false,
+                services: &services,
+            },
+        )?;
+        let number = loaded.program;
+        let result = self.prepare(program, number).and_then(|streams| {
+            let words = settings.iter().map(String::as_str);
+            let words = [program.file()].into_iter().chain(words);
+            let argument = self.root.give_words(&loaded, &streams, words)?;
+            self.root.begin(number, loaded.start, argument)
+        });
+        if let Err(failure) = result {
+            self.stop(number);
+            self.forget(program, number);
+            return Err(failure.into());
+        }
+        Ok(number)
+    }
+
+    /// Returns how many Pages a program gets.
+    fn pages(&self, program: Program) -> u64 {
+        let entry = self.resources(program);
+        let pages = entry.map_or(0, |entry| self.resources.pages(entry));
+        pages.max(LEAST_PAGES)
+    }
+
+    /// Returns the settings on the start page of a program.
+    fn settings(&self, program: Program) -> Result<Vec<String>, Failure> {
+        let user = |choose: fn(&User) -> &Vec<String>| {
+            let words = self.user.as_ref().map(choose);
+            words.cloned().unwrap_or_default()
+        };
+        Ok(match program {
+            Program::Log | Program::Clock | Program::Pipes | Program::Power => Vec::new(),
+            Program::Pci => {
+                let [address, first, count, _] = self.pci_area.ok_or(Error::NotFound)?.words();
+                Vec::from([format!("area={address},{first},{count}")])
+            }
+            Program::Disk => {
+                let interrupts = self.resources(program).map(|entry| entry.interrupts);
+                let first = interrupts.and_then(|all| all.numbers().next());
+                let first = first.map(|number| format!("interrupt={number}"));
+                first.into_iter().collect()
+            }
+            Program::Files => {
+                let pages = self.pages(program);
+                let for_disk = if self.files.has_disk { DISK_PAGES } else { 0 };
+                let own = FILES_OWN_PAGES + for_disk + pages / 64;
+                let limit = pages.saturating_sub(own).max(LEAST_FILES);
+                let disk = if self.files.has_disk { "yes" } else { "no" };
+                Vec::from([format!("limit={limit}"), format!("disk={disk}")])
+            }
+            Program::Keyboard => user(|user| &user.keyboard),
+            Program::Screen => {
+                let [a, b, c, d] = self.screen.ok_or(Error::NotFound)?.words();
+                let mut words = Vec::from([format!("screen={a},{b},{c},{d}")]);
+                words.extend(user(|user| &user.screen));
+                words
+            }
+            Program::Terminal(terminal) => Vec::from([format!("number={}", terminal.get())]),
+            Program::Shell(_) => user(|user| &user.shell),
+        })
+    }
+
     /// Gives a new program its name, its device and everything that servers must know about it.
-    /// Returns what goes into its start page, if it has one.
-    fn prepare(
-        &mut self,
-        program: Program,
-        number: ProgramNumber,
-        pages: u64,
-    ) -> Result<Option<(Streams, Vec<String>)>, Failure> {
-        let root = &self.root;
+    /// Returns its streams.
+    fn prepare(&mut self, program: Program, number: ProgramNumber) -> Result<Streams, Failure> {
+        let root = self.root;
         if let Some(name) = program.name() {
             root.set_name(number, name)?;
         }
-        if let Some(ports) = program.ports() {
-            root.give_ports(number, ports)?;
-        }
-        if let Some(interrupt) = program.interrupt().and_then(Interrupt::new) {
-            root.give_interrupt(number, interrupt)?;
-        }
-        let first = String::from(program.file());
-        let setting = match program {
-            Program::Log | Program::Clock | Program::Power => return Ok(None),
-            Program::Keyboard => None,
-            Program::Files => {
-                let own = FILES_OWN_PAGES.saturating_add(pages / 64);
-                let limit = pages.saturating_sub(own).max(LEAST_FILES);
-                Some(format!("limit={limit}"))
+        if let Some(entry) = self.resources(program) {
+            if let Some(ports) = entry.ports {
+                let range = PortRange::new(ports.first(), ports.count());
+                root.give_ports(number, range.ok_or(Failure::Malformed)?)?;
             }
+            for interrupt in entry.interrupts.numbers() {
+                let interrupt = Interrupt::new(interrupt).ok_or(Failure::Malformed)?;
+                root.give_interrupt(number, interrupt)?;
+            }
+        }
+        match program {
+            Program::Pci => {
+                let area = self.pci_area.ok_or(Error::NotFound)?;
+                let pages = u64::from(area.bus_count).saturating_mul(BUS_PAGES);
+                let range = DeviceRange::new(area.address, pages);
+                root.give_memory(number, range.ok_or(Failure::Malformed)?)?;
+            }
+            Program::Disk => self.hand_over_disk(number)?,
             Program::Screen => {
-                let screen = self.screen.ok_or(Error::NotFound)?;
-                root.give_memory(number, screen.memory().ok_or(Error::NotFound)?)?;
-                let [a, b, c, d] = screen.words();
-                Some(format!("screen={a},{b},{c},{d}"))
+                let memory = self.screen.and_then(|screen| screen.memory());
+                root.give_memory(number, memory.ok_or(Error::NotFound)?)?;
             }
             Program::Terminal(terminal) => {
                 let request = screen::Request::Give {
@@ -454,15 +681,11 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                     program: number,
                 };
                 self.link(Program::Screen)?.ask(&request)?;
-                Some(format!("number={}", terminal.get()))
             }
-            Program::Shell(terminal) => {
-                let streams = self.prepare_shell(terminal, number)?;
-                return Ok(Some((streams, Vec::from([first]))));
-            }
-        };
-        let words = [Some(first), setting].into_iter().flatten().collect();
-        Ok(Some((Streams::default(), words)))
+            Program::Shell(terminal) => return self.prepare_shell(terminal, number),
+            _ => {}
+        }
+        Ok(Streams::default())
     }
 
     /// Lets a shell control its terminal, see all files and look at other programs.
@@ -475,7 +698,13 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let server = Program::Terminal(terminal);
         Terminal::new(self.link(server)?).control(number)?;
         let files = Files::new(self.link(Program::Files)?);
-        files.let_into(number, "/", "/home", Rights::ReadWrite)?;
+        let result = files.let_into(number, TOP, self.home, Rights::ReadWrite);
+        // The folder can have gone since, or the disk does not work any more.
+        if self.home != TOP && matches!(result, Err(Failure::Error(_))) {
+            files.let_into(number, TOP, TOP, Rights::ReadWrite)?;
+        } else {
+            result?;
+        }
         let service = server.name().ok_or(Failure::Malformed)?;
         let stream = |number: u64| {
             Some(Stream {
@@ -490,9 +719,106 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         })
     }
 
+    /// Waits for `files`, fills `/bin`, and reads the settings of the user. Returns whether
+    /// `files` still runs.
+    fn prepare_files(&mut self) -> bool {
+        if !self.wait_for(Program::Files, Tries::FILES) {
+            if let Some(number) = self.number(Program::Files) {
+                self.stop(number);
+                self.note("ERROR files does not answer, and was stopped");
+                self.count_crash(Program::Files);
+                self.forget(Program::Files, number);
+            }
+            return false;
+        }
+        // If the driver has ended while `files` was looking, `files` must look again.
+        if !self.is_still_there(Program::Files) {
+            return false;
+        }
+        self.files.has_answered = true;
+        self.files.early_crashes = 0;
+        self.fill_folder();
+        self.home = if self.has_home() { HOME } else { TOP };
+        if self.user.is_none()
+            && let Ok(link) = self.link(Program::Files)
+        {
+            let (user, mistakes) = User::read(Files::new(link));
+            // If `files` has ended meanwhile, the next one may be able to read them.
+            if self.is_still_there(Program::Files) {
+                self.user = Some(user);
+                self.note_all(&mistakes);
+            }
+        }
+        self.is_still_there(Program::Files)
+    }
+
+    /// Waits until a server offers its service. Returns `false` if it ends before that, or takes
+    /// too long.
+    fn wait_for(&mut self, program: Program, tries: Tries) -> bool {
+        let priority = self.priority(program);
+        self.system.settle(priority);
+        for _ in 0..tries.0 {
+            // This comes first. If the driver of the disk has ended, nobody may ask `files`.
+            if !self.is_still_there(program) {
+                return false;
+            }
+            if self.answers(program) {
+                return true;
+            }
+            self.system.pause(PAUSE, priority);
+        }
+        false
+    }
+
+    /// Returns whether `disk` or `files` answers.
+    fn answers(&self, program: Program) -> bool {
+        let Ok(link) = self.link(program) else {
+            return false;
+        };
+        match program {
+            Program::Disk => link.ask(&disk_service::Request::Describe).is_ok(),
+            _ => link.ask(&files::Request::Describe).is_ok(),
+        }
+    }
+
+    /// Returns whether there is a folder for the user, and makes one if there is not.
+    fn has_home(&self) -> bool {
+        let Ok(link) = self.link(Program::Files) else {
+            return false;
+        };
+        let files = Files::new(link);
+        match files.look_up(HOME) {
+            Ok(found) => found.kind == EntryKind::Folder,
+            Err(_) => files.make_folder(HOME).is_ok(),
+        }
+    }
+
+    /// Tells the clock server the time zone of the user, if it does not know it yet.
+    fn set_zone(&mut self) {
+        let Some(zone) = self.user.as_ref().map(|user| user.zone) else {
+            return;
+        };
+        if self.clock_has_zone || self.number(Program::Clock).is_none() {
+            return;
+        }
+        self.settle_for(Program::Clock);
+        let request = clock::Request::SetZone(zone);
+        let result = self
+            .link(Program::Clock)
+            .and_then(|link| link.ask(&request));
+        // If the server has ended, `next_gone` will name it, and the next one is told.
+        self.clock_has_zone = true;
+        if let Err(failure) = result
+            && !matches!(failure, Failure::Error(Error::Gone | Error::NotFound))
+        {
+            self.note(&format!(
+                "ERROR clock does not take the time zone: {failure:?}"
+            ));
+        }
+    }
+
     /// Puts the tools into `/bin`. If one does not fit, the others can still work.
     fn fill_folder(&mut self) {
-        self.system.settle(Program::Files.priority());
         for (name, contents) in self.archive.files() {
             if let Some(tool) = name.strip_prefix(TOOLS)
                 && let Err(failure) = self.add_tool(tool, contents)

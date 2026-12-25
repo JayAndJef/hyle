@@ -18,7 +18,8 @@ use protocol::{Badge, Message, Name, TypedRequest};
 use super::model::{Model, Rest};
 use super::subject::{Arrived, Computer, Subject};
 use super::{EXIT, LISTEN, World, allow, begin, computer, connect, connect_later, create};
-use super::{allow_inspect, library, number, offer, set_name, stop, unwatch, wait, watch};
+use super::{allow_device_pages, allow_inspect, device_is_off, library, number, offer, set_name};
+use super::{stop, unwatch, wait, watch};
 use protocol::programs::ObjectKind;
 
 /// One step: what happens, and random numbers that choose the details.
@@ -66,13 +67,28 @@ enum What {
     MapDevice,
     /// `unmap` for a part of a device range.
     UnmapDevice,
+    /// `allow_device_pages`, once or twice.
+    AllowDevicePages,
+    /// `device_pages`, for a program with the permission. Sometimes it also tries to copy them.
+    DevicePages,
+    /// `device_pages` and `unmap`, up to 70 times.
+    ManyDevicePages,
+    /// `unmap` for a part of a range of RAM for a device.
+    UnmapDevicePages,
+    /// `stop` for a program with RAM for a device. Half of them create another one first, and
+    /// sometimes `init` says after each step that the device is off.
+    StopDriver,
+    /// Up to 17 programs that may have RAM for a device, and end at once.
+    ManyDrivers,
+    /// `device_is_off`, once or twice.
+    DeviceIsOff,
     /// Twice `set_name`, and `name_of`.
     SetName,
     AllowInspect,
     /// `next_program`, `name_of` and `memory`.
     Look,
     Creator,
-    /// `screen` and `clock_rate`.
+    /// `screen`, `clock_rate` and `pci_area`.
     Hardware,
     Share,
     Map,
@@ -105,6 +121,8 @@ pub(super) fn steps(
         1 => Just(What::Usage),
         4 => Just(What::MapDevice),
         2 => Just(What::UnmapDevice),
+        4 => Just(What::DevicePages),
+        2 => Just(What::UnmapDevicePages),
     ];
     let what = prop_oneof![
         8 => Just(What::Spawn),
@@ -137,6 +155,13 @@ pub(super) fn steps(
         4 => Just(What::GiveMemory),
         8 => Just(What::MapDevice),
         2 => Just(What::UnmapDevice),
+        2 => Just(What::AllowDevicePages),
+        8 => Just(What::DevicePages),
+        1 => Just(What::ManyDevicePages),
+        3 => Just(What::UnmapDevicePages),
+        3 => Just(What::StopDriver),
+        1 => Just(What::ManyDrivers),
+        6 => Just(What::DeviceIsOff),
         2 => Just(What::SetName),
         2 => Just(What::AllowInspect),
         6 => Just(What::Look),
@@ -374,6 +399,23 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Picks a program with the permission for RAM for a device: one that runs, or one that does
+    /// not.
+    fn driver(&self, dice: u8, is_running: bool) -> Option<u64> {
+        let running = self.model.running();
+        let mut drivers: Vec<u64> = self.model.drivers.keys().copied().collect();
+        drivers.retain(|driver| running.contains(driver) == is_running);
+        one_of(&drivers, dice)
+    }
+
+    /// Asks for RAM for a device. Returns its address.
+    fn device_pages(&mut self, who: u64, pages: u64, address: u64) -> Option<u64> {
+        self.words(who, 0x1_0016, [pages, address, 0, 0]);
+        let address = self.result(who)?;
+        self.ranges.push((who, address, 3));
+        Some(address)
+    }
+
     /// Whether the last request of `who` has succeeded. Returns word 1 of the answer.
     fn result(&self, who: u64) -> Option<u64> {
         let (message, _) = self.world.last.get(&who)?;
@@ -403,7 +445,7 @@ impl<'a> Run<'a> {
         if !step.who.is_multiple_of(4) {
             running.retain(|who| match step.what {
                 What::Spawn | What::Create => self.model.left(*who) >= 80,
-                What::Fill | What::GivePorts | What::GiveInterrupts => {
+                What::Fill | What::GivePorts | What::GiveInterrupts | What::AllowDevicePages => {
                     self.new_children(*who).next().is_some()
                 }
                 What::Allow | What::Begin | What::Stop | What::Wait | What::WaitAny => {
@@ -697,12 +739,18 @@ impl<'a> Run<'a> {
                     self.ask(1, &allow_inspect(created));
                 }
                 self.ask(1, &set_name(created, NAMES[usize::from(fourth % 5)]));
+                if !second.is_multiple_of(4) {
+                    self.ask(1, &allow_device_pages(created));
+                }
                 let what = PERMISSIONS[usize::from(fourth / 5 % 3)];
                 self.ask(
                     1,
                     &allow(created, what, NAMES[usize::from(fourth / 16 % 5)]),
                 );
                 self.ask(1, &begin(created));
+                if !third.is_multiple_of(4) {
+                    self.device_pages(created, 1 + u64::from(third % 4), 0);
+                }
             }
             What::GiveMemory => {
                 // Others than `init` cannot do it.
@@ -728,6 +776,108 @@ impl<'a> Run<'a> {
                 self.words(who, 0x1_0011, [address, 1, 0, 0]);
                 if third.is_multiple_of(2) {
                     self.map_device_at(who, physical, pages, 0);
+                }
+            }
+            What::AllowDevicePages => {
+                // Others than `init` cannot do it.
+                let who = if first.is_multiple_of(4) { who } else { 1 };
+                let child = self.child_of(who, second, Some(false));
+                for _ in 0..=third % 2 {
+                    self.ask(who, &allow_device_pages(child));
+                }
+            }
+            What::DevicePages => {
+                let driver = self.driver(first / 8, true);
+                let who = driver.filter(|_| !first.is_multiple_of(8)).unwrap_or(who);
+                let pages = match second % 32 {
+                    0 => 0,
+                    1 => 5,
+                    dice => 1 + u64::from(dice % 4),
+                };
+                let address = match third % 8 {
+                    1 | 2 => near(fourth),
+                    3 => self.range_of(who, fourth, second),
+                    _ => 0,
+                };
+                let address = self.device_pages(who, pages, address);
+                if let Some(address) = address
+                    && fourth.is_multiple_of(4)
+                {
+                    // A new program cannot get a copy of them.
+                    self.ask(who, &create(90, 0));
+                    let created = self.model.next - 1;
+                    self.words(who, 0x2_0011, [created, near(fourth), address, 1 << 32 | 1]);
+                }
+            }
+            What::ManyDevicePages => {
+                let Some(who) = self.driver(first, true) else {
+                    return;
+                };
+                for _ in 0..70 {
+                    let Some(address) = self.device_pages(who, 1 + u64::from(second % 2), 0) else {
+                        break;
+                    };
+                    self.words(who, 0x1_0011, [address, 1, 0, 0]);
+                }
+            }
+            What::UnmapDevicePages => {
+                let Some(who) = self.driver(first, true) else {
+                    return;
+                };
+                let ranges = self.model.drivers[&who].iter();
+                let ranges: Vec<_> = ranges.filter(|lent| lent.is_mapped).collect();
+                let index = usize::from(second).checked_rem(ranges.len());
+                let Some(lent) = index.map(|index| *ranges[index]) else {
+                    return;
+                };
+                let page = u64::from(third) % lent.pages;
+                let address = lent.address + page * PAGE_SIZE;
+                self.words(who, 0x1_0011, [address, 1, 0, 0]);
+                if fourth.is_multiple_of(2) {
+                    // Its device can still use the old Pages, so these are others.
+                    self.device_pages(who, lent.pages, lent.address);
+                }
+            }
+            What::StopDriver => {
+                let Some(driver) = self.driver(first, true) else {
+                    return;
+                };
+                if second.is_multiple_of(2) {
+                    self.ask(driver, &create(80, 0));
+                }
+                self.ask(1, &stop(driver));
+                if third.is_multiple_of(4) {
+                    self.ask(1, &device_is_off(driver));
+                    while self.model.drivers.contains_key(&driver) && self.next_step() {
+                        self.ask(1, &device_is_off(driver));
+                    }
+                }
+            }
+            What::ManyDrivers => {
+                for _ in 0..17 {
+                    let before = self.model.next;
+                    self.ask(1, &create(80, 0));
+                    if self.model.next == before {
+                        break;
+                    }
+                    self.ask(1, &allow_device_pages(before));
+                    self.ask(1, &stop(before));
+                    self.settle();
+                    self.ask(1, &wait(before));
+                }
+            }
+            What::DeviceIsOff => {
+                let driver = match first % 8 {
+                    0 => None,
+                    // Much too early.
+                    1 => self.driver(second, true),
+                    _ => self.driver(second, false),
+                };
+                let program = driver.unwrap_or_else(|| self.any_program(second));
+                // Others than `init` cannot do it.
+                let who = if third.is_multiple_of(8) { who } else { 1 };
+                for _ in 0..=fourth % 2 {
+                    self.ask(who, &device_is_off(program));
                 }
             }
             What::SetName => {
@@ -767,10 +917,24 @@ impl<'a> Run<'a> {
                 let client = one_of(&clients, first / 4).filter(|_| !first.is_multiple_of(4));
                 let client = client.unwrap_or_else(|| self.any_program(second));
                 self.words(who, 0x2_002a, [client, 0, 0, 0]);
+                // A client that `init` has not created itself. By chance, this is rare.
+                let running = self.model.running();
+                let below = running.iter().filter_map(|client| {
+                    let own = &self.model.programs[client];
+                    let mut servers = own.servers.iter();
+                    let server = servers.find(|server| running.contains(server))?;
+                    (own.creator > 1).then_some((*server, *client))
+                });
+                let below: Vec<_> = below.collect();
+                if let Some(index) = usize::from(third).checked_rem(below.len()) {
+                    let (server, client) = below[index];
+                    self.words(server, 0x2_002a, [client, 0, 0, 0]);
+                }
             }
             What::Hardware => {
                 self.words(who, 0x2_0022, [0; 4]);
                 self.words(who, 0x2_0029, [0; 4]);
+                self.words(who, 0x2_002b, [0; 4]);
             }
             What::Step => {
                 for _ in 0..=first % 4 {
@@ -855,7 +1019,7 @@ impl<'a> Run<'a> {
             What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
-                let label = protocol << 16 | u64::from(second % 46);
+                let label = protocol << 16 | u64::from(second % 47);
                 let words = [first, second, third, fourth].map(|dice| match dice % 4 {
                     0 | 1 => 0,
                     2 => u64::from(dice / 16),
@@ -959,6 +1123,7 @@ impl<'a> Run<'a> {
     fn compare(&self) {
         assert_eq!(self.world.open, self.model.waiting());
         assert_eq!(self.world.subject.init_ending(), self.model.init_ending);
+        self.model.check_lent(&*self.world.subject);
     }
 
     /// Ends all programs, and does all steps that are left. Then nothing may be left of any.
@@ -983,6 +1148,11 @@ impl<'a> Run<'a> {
             assert_eq!(self.result(1), None);
             self.words(1, 0x1_0014, [0; 4]);
             assert_eq!(self.model.running(), [1]);
+            // Every device is off now, also those of programs with a result long ago.
+            for driver in self.model.drivers.keys().copied().collect::<Vec<_>>() {
+                self.ask(1, &device_is_off(driver));
+                assert!(self.result(1).is_some());
+            }
             self.ask(1, &EXIT);
         }
         self.settle();
@@ -992,7 +1162,10 @@ impl<'a> Run<'a> {
         assert_eq!(seen.device_pieces, 0, "a piece is lost");
         self.world.is_checked = true;
         self.world.check(true);
-        assert_eq!(seen.free, self.world.computer.pages, "RAM is lost");
+        // If `init` ends too early, nobody says any more that a device is off.
+        let (least, most) = self.model.withheld();
+        let missing = self.world.computer.pages - seen.free;
+        assert!((least..=most).contains(&missing), "RAM is lost: {missing}");
         // Whoever still asks gets `Gone`.
         self.ask(1, &EXIT);
         self.ask(self.model.next, &Request::NextGone);

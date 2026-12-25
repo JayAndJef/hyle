@@ -21,9 +21,9 @@ const FIRST_LINK: SlotName = {
     first
 };
 
-/// Hands out the empty slots of a program, from 7 to 246. Slot 1 is that of the root program,
+/// Hands out the empty slots of a program, from 7 to 242. Slot 1 is that of the root program,
 /// slot 2 is kept for [I/O ports](protocol::programs::PORTS_SLOT), slots 3 to 6 for
-/// [interrupts](INTERRUPT_SLOTS), slots 247 to 254 for [links](LINK_SLOTS), and slot 255 for
+/// [interrupts](INTERRUPT_SLOTS), slots 243 to 254 for [links](LINK_SLOTS), and slot 255 for
 /// [the log](crate::log::LOG_SLOT).
 ///
 /// It only counts. If a program makes a second one, or uses slots without asking, two

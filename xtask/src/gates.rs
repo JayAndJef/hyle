@@ -384,8 +384,8 @@ fn arm() -> Result<String> {
     cargo(
         "arm",
         &[
-            "check", "-p", "abi", "-p", "archive", "-p", "kcore", "-p", "protocol", "--target",
-            target,
+            "check", "-p", "abi", "-p", "archive", "-p", "kcore", "-p", "protocol", "-p",
+            "settings", "--target", target,
         ],
     )
 }

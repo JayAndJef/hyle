@@ -7,11 +7,12 @@ use protocol::files::{EntryKind, NOT_A_FOLDER, Rights, SERVICE};
 use protocol::memory::{Limit, PAGE_SIZE};
 use protocol::programs::{Permission, Priority};
 use protocol::start_page::Streams;
-use protocol::{Error, Failure, Name, ProgramNumber, clock, power};
+use protocol::{Error, Failure, Name, ProgramNumber, clock, pipes, power};
 use runtime::root::{Loaded, RootCalls, Settings, StartError};
 
 use crate::PROGRAMS;
-use crate::running::{Problem, Shell, Signals};
+use crate::ending::Problem;
+use crate::running::{Shell, Signals};
 
 /// The most Pages that a program gets.
 const MAX_PAGES: u64 = 16_384;
@@ -35,6 +36,42 @@ const EXTRAS: [(&str, Extra); 3] = [
     ("/bin/reboot", Extra::Power),
 ];
 
+/// How much memory each program of a pipeline gets.
+///
+/// All of them together get half of what the shell has left, in equal parts. The shell reads the
+/// file of a program into its own memory first, and may need more for that than before. So this
+/// counts again for each one, with what is left then.
+#[derive(Clone, Copy, Debug)]
+pub struct Share {
+    /// How many commands the pipeline has.
+    commands: u64,
+    /// How many programs have got their part.
+    given: u64,
+    /// The most Pages for the next one. None gets more than one before it.
+    most: u64,
+}
+
+impl Share {
+    /// Nobody has got anything yet.
+    pub fn new(commands: usize) -> Self {
+        Self {
+            commands: u64::try_from(commands).unwrap_or(u64::MAX),
+            given: 0,
+            most: MAX_PAGES,
+        }
+    }
+
+    /// Returns how many Pages the next program gets, if the shell has `left`.
+    fn next(&mut self, left: u64) -> u64 {
+        // Of 2 parts for each command, one is for the program and one stays with the shell.
+        // Those before have taken theirs.
+        let parts = self.commands.saturating_mul(2).saturating_sub(self.given);
+        self.most = self.most.min(left.checked_div(parts).unwrap_or(0));
+        self.given = self.given.saturating_add(1);
+        self.most
+    }
+}
+
 /// A file that can be tried as a program.
 struct Found {
     /// Its path.
@@ -55,9 +92,10 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         name: &str,
         words: &[String],
         streams: &Streams,
+        share: &mut Share,
     ) -> Result<ProgramNumber, Problem> {
         let found = self.find(name)?;
-        let loaded = self.load(&found)?;
+        let loaded = self.load(&found, share)?;
         let program = loaded.program;
         self.finish(&loaded, &found, words, streams)
             .inspect_err(|_| {
@@ -123,7 +161,7 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
     }
 
     /// Makes a new program from its file, with the services that it may use.
-    fn load(&self, found: &Found) -> Result<Loaded, Problem> {
+    fn load(&self, found: &Found, share: &mut Share) -> Result<Loaded, Problem> {
         let memory = |failure| Problem::Failed("cannot be started", failure);
         let left = || -> Result<u64, Failure> {
             let usage = self.command.root().usage()?;
@@ -140,12 +178,13 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         let file = self.files.read_all(&found.path);
         let file = file.map_err(|failure| Problem::Failed("cannot be read", failure))?;
 
-        let pages = MAX_PAGES.min(left().map_err(memory)? / 2);
+        let pages = share.next(left().map_err(memory)?);
         let too_little = || memory(Error::OutOfMemory.into());
         let name = |name| Name::new(name).ok_or_else(too_little);
         let mut services = [
             (name(SERVICE)?, Permission::Connect),
             (name(clock::SERVICE)?, Permission::Connect),
+            (name(pipes::SERVICE)?, Permission::Connect),
             (self.terminal_name, Permission::Connect),
             (name(power::SERVICE)?, Permission::Connect),
         ];

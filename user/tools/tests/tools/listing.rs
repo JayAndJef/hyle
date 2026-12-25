@@ -50,6 +50,19 @@ fn the_long_form_has_kind_size_and_time() {
 }
 
 #[test]
+fn the_time_is_that_of_the_user() {
+    let world = World::with(&["a"]);
+    let row = |time: &str| ran(0, &format!("- 1 {time} a\n"), "");
+    world.set_zone(330);
+    assert_eq!(world.run("ls -l a"), row("2026-06-28 05:30"));
+    world.set_zone(-60);
+    assert_eq!(world.run("ls -l a"), row("2026-06-27 23:00"));
+    // Without a clock, it is UTC.
+    world.refuse_time(Error::NotAllowed);
+    assert_eq!(world.run("ls -l a"), row("2026-06-28 00:00"));
+}
+
+#[test]
 fn a_terminal_gets_columns_and_colours() {
     let world = World::with(&["a", "b", "long-name", "d/", ".h"]);
     let folder = |name: &str| format!("\x1b[1;34m{name}\x1b[0m");

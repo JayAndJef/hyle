@@ -5,8 +5,8 @@
 
 use protocol::common::DESCRIBE;
 use protocol::memory::{
-    ARCHIVE_START, CHOICE_START, MAP, MAP_DEVICE, MAP_END, MAP_SHARED, MAP_START, PAGE_SIZE, SHARE,
-    STACK_END, STACK_START, UNMAP, USAGE,
+    ARCHIVE_START, CHOICE_START, DEVICE_PAGES, MAP, MAP_DEVICE, MAP_END, MAP_SHARED, MAP_START,
+    PAGE_SIZE, SHARE, STACK_END, STACK_START, UNMAP, USAGE,
 };
 use protocol::{Argument, Error};
 use root::fake::{ChunkState, Fake, Object};
@@ -403,11 +403,11 @@ fn neighbours_with_another_access_are_two_ranges() {
 // The operations.
 
 #[test]
-fn describe_says_protocol_1_version_2() {
+fn describe_says_protocol_1_version_3() {
     alone(PLENTY, |world| {
-        assert_eq!(world.ask(7, DESCRIBE, [0; 4]), Ok([1, 2, 0, 0]));
+        assert_eq!(world.ask(7, DESCRIBE, [0; 4]), Ok([1, 3, 0, 0]));
         assert_eq!(world.ask(7, 1, [0; 4]), Err(Error::UnknownOperation));
-        for operation in [2, 15, 22] {
+        for operation in [2, 15, 23] {
             assert_eq!(
                 world.ask(7, operation, [0; 4]),
                 Err(Error::UnknownOperation)
@@ -430,6 +430,8 @@ fn words_that_are_not_used_must_be_0() {
             (USAGE, 0),
             (USAGE, 3),
             (MAP_DEVICE, 3),
+            (DEVICE_PAGES, 2),
+            (DEVICE_PAGES, 3),
         ] {
             let mut words = [0; 4];
             words[unused] = 1;
@@ -1250,20 +1252,22 @@ fn notes_are_small() {
 
 #[test]
 fn storage_of_a_wrong_size_is_refused() {
+    use protocol::programs::MAX_DEVICE_PROGRAMS;
     use root::frames::ChunkNote;
-    use root::memory::{FrameNote, Memory, Program, Sizes, Storage};
+    use root::memory::{DriverNote, FrameNote, Memory, Program, Sizes, Storage};
     let sizes = Sizes::new(40).unwrap();
     assert_eq!((sizes.frames, sizes.programs), (160, 2));
-    for wrong in 0..4 {
+    for wrong in 0..5 {
         let less = |part: usize, size: usize| if part == wrong { size - 1 } else { size };
         let memory = Memory::new(Storage {
             chunks: &mut vec![ChunkNote::EMPTY; less(0, sizes.chunks)],
             frames: &mut vec![FrameNote::EMPTY; less(1, sizes.frames)],
             // There can be fewer than usual, but not none.
             programs: &mut vec![Program::EMPTY; if wrong == 2 { 0 } else { 1 }],
+            drivers: &mut vec![DriverNote::EMPTY; less(3, MAX_DEVICE_PROGRAMS)],
         })
         .is_some();
-        assert_eq!(memory, wrong == 3);
+        assert_eq!(memory, wrong == 4);
     }
     assert_eq!(Sizes::new(1 << 30), None);
 }

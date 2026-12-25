@@ -112,6 +112,14 @@ The caller's own device may read and write RAM from now on, and sends its interr
 
 Error: the device has no table for messages: `NoMessages`. Then it stays switched off.
 
+## Settings
+
+The server expects a [start page](start-page.md#settings-for-servers) with this setting:
+
+| Name | Means | Built in |
+|---|---|---|
+| `area` | The three words from [`pci_area`](process-server.md#pci_area): the address, the first bus and how many there are, as decimal numbers with commas between them. An example is `area=2952790016,0,256` | No area, so no devices |
+
 ## Example
 
 `init`, program 1, starts the driver for a disk.

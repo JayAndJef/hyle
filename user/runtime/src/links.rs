@@ -16,13 +16,13 @@ use crate::client::Connection;
 use crate::root::{Mapping, Root, RootCalls};
 
 /// How many servers a program can talk to through [`Links`].
-pub const MAX_LINKS: usize = 8;
+pub const MAX_LINKS: usize = 12;
 
 /// The slots for their capabilities, directly before that of the log server.
 /// [`FreeSlots`](crate::slots::FreeSlots) never hands them out.
 pub const LINK_SLOTS: [SlotName; MAX_LINKS] = {
-    // One after the other. The last slot is far above 8, so none of these overflows.
-    let first = LAST_SLOT.raw() - 8;
+    // One after the other. The last slot is far above 12, so none of these overflows.
+    let first = LAST_SLOT.raw() - 12;
     [
         SlotName::from_raw(first),
         SlotName::from_raw(first + 1),
@@ -32,6 +32,10 @@ pub const LINK_SLOTS: [SlotName; MAX_LINKS] = {
         SlotName::from_raw(first + 5),
         SlotName::from_raw(first + 6),
         SlotName::from_raw(first + 7),
+        SlotName::from_raw(first + 8),
+        SlotName::from_raw(first + 9),
+        SlotName::from_raw(first + 10),
+        SlotName::from_raw(first + 11),
     ]
 };
 

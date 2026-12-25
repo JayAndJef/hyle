@@ -37,7 +37,8 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 
 | What is missing | What `init` does |
 |---|---|
-| The area with the settings, or a virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
+| The area with the settings | It starts neither `pci` nor `disk`, tells `files` to use RAM, and writes that to the log |
+| A virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
 | An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM |
 
 **`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
@@ -52,7 +53,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 | `pci` | `disk`, because nobody can switch it off otherwise |
 | `disk` | Nobody. `files` [connects again](files.md#where-files-are-kept) at its next request |
 | `files` | All shells. The files on the disk stay, and those in RAM are gone. `/bin` is filled again |
-| `pipes` | All shells |
+| `pipes` | All shells. If it is left stopped, see below, they start again without it |
 | `keyboard` | `screen`, all terminals, all shells |
 | `screen` | All terminals and shells |
 | A terminal | Its shell |
@@ -69,9 +70,9 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.
 
-**If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. If `disk` is left stopped, `files` goes on with `/bin` alone.
+**If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. There are two exceptions, so that a shell stays as long as possible. If `disk` is left stopped, `files` goes on with `/bin` alone. If `pipes` is left stopped, the shells go on, and only lines with `|` fail.
 
-**A damaged file system can make `files` crash.** If it crashes twice before it has answered its first request, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is always a shell. It does the same if `files` must be started again while `disk` is left stopped.
+**A damaged file system can make `files` crash.** `files` looks through the disk before it offers its service, so `init` waits for it, for 30 seconds at most. After that, it stops `files`, and counts this as a crash. If `files` crashes twice before it has answered its first request, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is always a shell. It does the same if `files` must be started again while `disk` is left stopped.
 
 ## Example
 

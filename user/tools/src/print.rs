@@ -7,22 +7,19 @@ use core::num::NonZeroU64;
 
 use protocol::Failure;
 use protocol::files::How;
-use protocol::streams::Kind;
 use runtime::command::Command;
 use runtime::root::RootCalls;
 use runtime::streams::Stream;
 
-use crate::tool::{FAILURE, Tool, result};
+use crate::input::{PIECE, file_behind};
+use crate::tool::Tool;
 use crate::tree::Tree;
-
-/// How many bytes are read at once. So many fit into the buffer of a server.
-const PIECE: usize = 1 << 16;
 
 /// Prints files one after the other. `-` or no argument means `stdin`.
 pub fn cat<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("cat", command);
     let Some(arguments) = tool.read(words, "") else {
-        return FAILURE;
+        return tool.result(false);
     };
     let paths = if arguments.values.is_empty() {
         vec!["-"]
@@ -42,10 +39,10 @@ pub fn cat<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &
         match cat.print(path) {
             Printed::Whole => {}
             Printed::NotWhole => is_done = false,
-            Printed::NoOutput => return FAILURE,
+            Printed::NoOutput => return tool.result(false),
         }
     }
-    result(is_done)
+    tool.result(is_done)
 }
 
 /// How far `cat` has come with a file. If not all has worked, it has printed a message.
@@ -122,21 +119,11 @@ impl<C: RootCalls> Cat<'_, '_, C> {
                 self.tool.say(path, text);
                 return Printed::NotWhole;
             }
-            let mut out = self.tool.command.stdout();
-            out.add(self.piece.get(..count).unwrap_or_default());
-            if !self.tool.finish(out) {
+            let bytes = self.piece.get(..count).unwrap_or_default();
+            if !self.tool.print_bytes(bytes) {
                 return Printed::NoOutput;
             }
         }
-    }
-}
-
-/// Returns the number of the file behind a stream.
-fn file_behind<C: RootCalls>(stream: &Stream<'_, C>) -> Option<NonZeroU64> {
-    match stream.kind() {
-        Ok((Kind::File(number), _)) => Some(number),
-        // Without an answer, reading or writing will say what is wrong.
-        Ok(_) | Err(Failure::Error(_) | Failure::Malformed) => None,
     }
 }
 
@@ -153,7 +140,7 @@ pub fn echo<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = 
     while let Some(option) = words.next_if(is_option) {
         if option.contains(['e', 'E']) {
             tool.say(option, "there is no such option");
-            return FAILURE;
+            return tool.result(false);
         }
         end = "";
     }
@@ -165,5 +152,5 @@ pub fn echo<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = 
         text.push_str(word);
     }
     text.push_str(end);
-    tool.print(&text)
+    tool.result(tool.print(&text))
 }

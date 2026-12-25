@@ -26,6 +26,8 @@ runtime = { path = "../runtime" }
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 runtime = { path = "../runtime", features = ["stand-in"] }
+# Its names for the layouts must be the same.
+settings = { path = "../../crates/settings" }
 
 [lints]
 workspace = true
