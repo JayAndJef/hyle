@@ -501,10 +501,11 @@ fn pipelines(person: &mut Person) -> Result {
     person.expect("rm big one why; ls", &["x"])?;
 
     // No memory is lost by 200 pipelines.
-    let line = ["ls | cat | wc -l > n"; 10].join("; ");
+    // They fit into one row, because nobody can see a space at the end of a row.
+    let line = ["ls | cat | wc -l > n"; 4].join("; ");
     person.run(&line)?;
     let before = person.run("free")?;
-    for _ in 0..20 {
+    for _ in 0..50 {
         person.run(&line)?;
     }
     let after = person.run("free")?;
