@@ -6,7 +6,7 @@ use abi::SlotName;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use protocol::memory::{self, Access, Address, Answer, Limit, Pages, Place, Range, SharedAccess};
-use protocol::memory::{Request, VERSION};
+use protocol::memory::{DeviceAccess, DeviceAddress, DeviceRange, Request, VERSION};
 use protocol::{Argument, Error, Failure, Message, TypedAnswer, TypedRequest};
 
 const DESCRIBE: u64 = 0x1_0000;
@@ -15,16 +15,23 @@ const UNMAP: u64 = 0x1_0011;
 const SHARE: u64 = 0x1_0012;
 const MAP_SHARED: u64 = 0x1_0013;
 const USAGE: u64 = 0x1_0014;
+const MAP_DEVICE: u64 = 0x1_0015;
 
-const LABELS: [u64; 6] = [DESCRIBE, MAP, UNMAP, SHARE, MAP_SHARED, USAGE];
+const LABELS: [u64; 7] = [DESCRIBE, MAP, UNMAP, SHARE, MAP_SHARED, USAGE, MAP_DEVICE];
 
 /// The part that is free for `map`, and where the server starts to choose.
 const START: u64 = 0x1_0000;
 const END: u64 = 0x7000_0000_0000;
 const CHOICE: u64 = 0x2000_0000_0000;
 
+/// The first physical address that is too high.
+const DEVICE_END: u64 = 1 << 47;
+
 /// Read and Write, in the upper half of a word.
 const READ_WRITE: u64 = 3 << 32;
+
+/// The kind of the memory of a screen, in the upper half of a word.
+const COMBINE: u64 = 1 << 32;
 
 fn message(label: u64, words: [u64; 4]) -> Message {
     Message {
@@ -52,8 +59,8 @@ fn wrong(number: u64) -> Error {
 }
 
 /// Values for a word: both sides of every limit, for addresses, numbers of Pages, access,
-/// and Pages together with access.
-const WORDS: [u64; 30] = [
+/// and Pages together with access or with the kind of device memory.
+const WORDS: [u64; 34] = [
     0,
     1,
     3,
@@ -77,8 +84,13 @@ const WORDS: [u64; 30] = [
     END - 0x1000,
     END,
     0x7000_0000_1000,
+    // The last Page that a device can have, and the first address behind it.
+    DEVICE_END - 0x1000,
+    DEVICE_END,
     1 << 32,
-    (1 << 32) + 1,
+    COMBINE + 1,
+    COMBINE + 256,
+    (2 << 32) + 1,
     READ_WRITE + 256,
     READ_WRITE + 257,
     (5 << 32) + 1,
@@ -117,7 +129,7 @@ fn expected_error(label: u64, words: [u64; 4]) -> Option<Error> {
     let used = match label {
         DESCRIBE | USAGE => 0,
         UNMAP | MAP_SHARED => 2,
-        MAP | SHARE => 3,
+        MAP | SHARE | MAP_DEVICE => 3,
         _ => return Some(Error::UnknownOperation),
     };
     if words[used..].iter().any(|word| *word != 0) {
@@ -139,6 +151,17 @@ fn expected_error(label: u64, words: [u64; 4]) -> Option<Error> {
             range_error(first, pages).or((![1, 3].contains(&access)).then_some(2))
         }
         MAP_SHARED => (second != 0 && !is_address(second)).then_some(2),
+        MAP_DEVICE => {
+            let (pages, kind) = (second % (1 << 32), second / (1 << 32));
+            if !first.is_multiple_of(4096) || first >= DEVICE_END {
+                Some(1)
+            } else if !(1..=256).contains(&pages) || kind > 1 {
+                Some(2)
+            } else {
+                // Here, a range that ends too high is an error of the address too.
+                (third != 0 && range_error(third, pages).is_some()).then_some(3)
+            }
+        }
         _ => None,
     };
     argument.map(wrong)
@@ -169,6 +192,10 @@ fn is_answer(request: &Message, words: [u64; 4]) -> bool {
     let (used, right) = match request.label {
         DESCRIBE => (2, first == 1 && second != 0),
         MAP => (1, is_place(request.words[0], request.words[1])),
+        MAP_DEVICE => {
+            let pages = request.words[1] % (1 << 32);
+            (1, is_place(request.words[2], pages))
+        }
         UNMAP => (0, true),
         SHARE => (1, true),
         MAP_SHARED => (
@@ -208,6 +235,12 @@ fn requests() -> Vec<(Request, Message)> {
         program,
     };
     let map_shared = |share, address| Request::MapShared { share, address };
+    let map_device = |device, access, place| Request::MapDevice {
+        device: DeviceAddress::new(device).unwrap(),
+        access,
+        place,
+    };
+    let (registers, combine) = (DeviceAccess::Registers, DeviceAccess::Combine);
     let last = END - 0x1000;
     let last_256 = END - 0x10_0000;
     [
@@ -266,6 +299,33 @@ fn requests() -> Vec<(Request, Message)> {
             [u64::MAX, last, 0, 0],
         ),
         (Request::Usage, USAGE, [0; 4]),
+        // The example of `map_device`.
+        (
+            map_device(0x8000_0000, combine, any(256)),
+            MAP_DEVICE,
+            [0x8000_0000, 0x1_0000_0100, 0, 0],
+        ),
+        (
+            map_device(0x8010_0000, combine, at(CHOICE + 0x10_0000, 256)),
+            MAP_DEVICE,
+            [0x8010_0000, 0x1_0000_0100, 0x2000_0010_0000, 0],
+        ),
+        (
+            map_device(0x803e_8000, registers, any(1)),
+            MAP_DEVICE,
+            [0x803e_8000, 1, 0, 0],
+        ),
+        // Whether these Pages exist is for the server to find out.
+        (
+            map_device(DEVICE_END - 0x1000, registers, at(last_256, 256)),
+            MAP_DEVICE,
+            [0x7fff_ffff_f000, 256, last_256, 0],
+        ),
+        (
+            map_device(0, combine, at(START, 1)),
+            MAP_DEVICE,
+            [0, 0x1_0000_0001, START, 0],
+        ),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -285,15 +345,16 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((memory::NUMBER.get(), VERSION.get()), (1, 1));
+    assert_eq!((memory::NUMBER.get(), VERSION.get()), (1, 2));
     let operations = [
         memory::MAP,
         memory::UNMAP,
         memory::SHARE,
         memory::MAP_SHARED,
         memory::USAGE,
+        memory::MAP_DEVICE,
     ];
-    assert_eq!(operations, [16, 17, 18, 19, 20]);
+    assert_eq!(operations, [16, 17, 18, 19, 20, 21]);
     assert_eq!(memory::PAGE_SIZE, 4096);
     assert_eq!((memory::MAP_START, memory::MAP_END), (START, END));
     assert_eq!(memory::CHOICE_START, CHOICE);
@@ -307,7 +368,11 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(memory::SHARED_PAGES_PER_TABLE, 127);
     assert_eq!(memory::MAX_PAGES, 256);
     assert_eq!((memory::MAX_RANGES, memory::MAX_SHARES), (128, 128));
-    assert_eq!(memory::MAX_BORROWED, 32);
+    assert_eq!((memory::MAX_BORROWED, memory::MAX_DEVICE_RANGES), (32, 64));
+    // Pieces of 1 MiB.
+    assert_eq!(memory::PIECE_PAGES * memory::PAGE_SIZE, 0x10_0000);
+    assert_eq!(memory::MAX_PIECES, 63);
+    assert_eq!(memory::DEVICE_END, DEVICE_END);
     // After `map(0, 16, 3)`, `usage` is higher by 22: 16 Pages, and three PageTables.
     assert_eq!(16 + 3 * memory::TABLE_PAGES, 22);
 }
@@ -347,6 +412,31 @@ fn every_wrong_value_gives_its_number() {
     ];
     let valid_map = [START, 1, 1, 0];
     let valid_share = [START, READ_WRITE + 1, 12, 0];
+    let valid_device = [0x8000_0000, COMBINE + 1, START, 0];
+    // Physical addresses.
+    let devices = [
+        1,
+        0x800,
+        0x8000_0001,
+        DEVICE_END - 1,
+        DEVICE_END,
+        DEVICE_END + 0x1000,
+        1 << 63,
+        u64::MAX - 0xfff,
+        u64::MAX,
+    ];
+    // Pages and the kind in one word. Each is wrong for another reason.
+    let kinds = [
+        0,
+        257,
+        0xffff_ffff,
+        COMBINE,
+        COMBINE + 257,
+        (2 << 32) + 1,
+        READ_WRITE + 1,
+        (1 << 63) + 1,
+        u64::MAX,
+    ];
     let check_word = |label, valid: [u64; 4], position: usize, values: &[u64], number| {
         assert!(Request::decode(&message(label, valid)).is_ok());
         for value in values {
@@ -368,6 +458,10 @@ fn every_wrong_value_gives_its_number() {
     // 0 means any address only where the page says so.
     check_word(UNMAP, [START, 1, 0, 0], 0, &[0], 1);
     check_word(SHARE, valid_share, 0, &[0], 1);
+    check_word(MAP_DEVICE, valid_device, 0, &devices, 1);
+    check_word(MAP_DEVICE, valid_device, 1, &kinds, 2);
+    check_word(MAP_DEVICE, [0x8000_0000, 1, 0, 0], 1, &kinds, 2);
+    check_word(MAP_DEVICE, valid_device, 2, &addresses, 3);
 
     for (label, valid, unused) in [
         (DESCRIBE, [0; 4], 0..4),
@@ -376,6 +470,7 @@ fn every_wrong_value_gives_its_number() {
         (SHARE, valid_share, 3..4),
         (MAP_SHARED, [31, 0, 0, 0], 2..4),
         (USAGE, [0; 4], 0..4),
+        (MAP_DEVICE, valid_device, 3..4),
     ] {
         for position in unused {
             check_word(label, valid, position, &[1, 1 << 63, u64::MAX], 0);
@@ -412,6 +507,17 @@ fn a_range_that_ends_too_high_is_an_error_of_the_address() {
     ] {
         assert_eq!(Request::decode(&message(label, words)), Err(wrong(2)));
     }
+    // For `map_device`, this is word 3.
+    for count in 1..=256 {
+        let highest = END - count * 4096;
+        let decode =
+            |address, size| Request::decode(&message(MAP_DEVICE, [0x8000_0000, size, address, 0]));
+        assert!(decode(highest, count).is_ok());
+        assert_eq!(decode(highest + 4096, COMBINE + count), Err(wrong(3)));
+        // The number of Pages or the kind is not right alone.
+        assert_eq!(decode(highest + 4096, (2 << 32) + count), Err(wrong(2)));
+        assert_eq!(decode(END - 0x1000, 256 + count), Err(wrong(2)));
+    }
     // Only the server knows the size of a share.
     let last = message(MAP_SHARED, [31, END - 0x1000, 0, 0]);
     assert!(Request::decode(&last).is_ok());
@@ -429,11 +535,18 @@ fn the_first_of_two_errors_counts() {
         (SHARE, [1, 0, 0, 0], 1),
         (SHARE, [1, 0, 0, 1], 0),
         (MAP_SHARED, [31, 1, 1, 0], 0),
+        (MAP_DEVICE, [1, 0, 1, 1], 0),
+        (MAP_DEVICE, [1, 0, 1, 0], 1),
+        (MAP_DEVICE, [1, 1, 1, 0], 1),
+        (MAP_DEVICE, [DEVICE_END, 1, 0, 0], 1),
+        (MAP_DEVICE, [0, 0, 1, 0], 2),
+        (MAP_DEVICE, [0, 2 << 32 | 1, 1, 0], 2),
+        (MAP_DEVICE, [0, 1, 1, 0], 3),
     ] {
         assert_eq!(Request::decode(&message(label, words)), Err(wrong(number)));
     }
     // An unknown operation counts before all others.
-    let unknown = message(0x1_0015, [1, 0, 0, 1]);
+    let unknown = message(0x1_0016, [1, 0, 0, 1]);
     assert_eq!(Request::decode(&unknown), Err(Error::UnknownOperation));
 }
 
@@ -475,6 +588,42 @@ fn numbers_become_types_only_in_their_limits() {
         // Both types mean the same by a number.
         assert!(shared.is_none_or(|shared| Some(Access::from(shared)) == access));
     }
+    for number in [0, 1, 2, 3, 1 << 32, u64::MAX] {
+        let access = DeviceAccess::from_number(number);
+        assert_eq!(
+            access.map(DeviceAccess::number),
+            (number <= 1).then_some(number)
+        );
+    }
+    for address in [
+        0,
+        1,
+        0x1000,
+        0x1800,
+        DEVICE_END - 0x1000,
+        DEVICE_END - 1,
+        DEVICE_END,
+        DEVICE_END + 0x1000,
+        u64::MAX - 0xfff,
+    ] {
+        let is_right = address % 4096 == 0 && address < DEVICE_END;
+        let found = DeviceAddress::new(address);
+        assert_eq!(found.map(DeviceAddress::get), is_right.then_some(address));
+        let Some(first) = found else { continue };
+        let most = (DEVICE_END - address) / 4096;
+        for pages in [0, 1, most - 1, most, most + 1, 1 << 52, u64::MAX] {
+            let range = DeviceRange::new(first, pages);
+            assert_eq!(
+                range.is_some(),
+                (1..=most).contains(&pages),
+                "{address:#x} {pages}"
+            );
+            if let Some(range) = range {
+                assert_eq!((range.address(), range.pages()), (first, pages));
+                assert_eq!(range.end(), address + pages * 4096);
+            }
+        }
+    }
     let range = range(CHOICE, 16);
     assert_eq!((range.address().get(), range.pages().get()), (CHOICE, 16));
     assert_eq!(range.end(), CHOICE + 0x1_0000);
@@ -494,6 +643,11 @@ fn every_answer_of_the_page_has_its_numbers() {
         access: SharedAccess::ReadWrite,
         program: 12,
     };
+    let map_device = |place| Request::MapDevice {
+        device: DeviceAddress::new(0x8000_0000).unwrap(),
+        access: DeviceAccess::Combine,
+        place,
+    };
     let usage = |used, limit, given| Answer::Usage {
         used,
         limit: Limit::new(limit).unwrap(),
@@ -503,7 +657,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            [1, 1, 0, 0],
+            [1, 2, 0, 0],
         ),
         // The example of `map`, and step 1 of the example at the end.
         (
@@ -557,6 +711,21 @@ fn every_answer_of_the_page_has_its_numbers() {
             shared(range(last_256, 256), SharedAccess::ReadWrite),
             [last_256, 256, 3, 0],
         ),
+        // The example of `map_device`.
+        (
+            map_device(Place::Any(pages(256))),
+            Answer::MapDevice {
+                address: address(CHOICE),
+            },
+            [0x2000_0000_0000, 0, 0, 0],
+        ),
+        (
+            map_device(Place::At(range(last_256, 256))),
+            Answer::MapDevice {
+                address: address(last_256),
+            },
+            [last_256, 0, 0, 0],
+        ),
         (Request::Usage, usage(80, 80, 0), [80, 80, 0, 0]),
         (Request::Usage, usage(1000, 1000, 920), [1000, 1000, 920, 0]),
         (
@@ -597,6 +766,7 @@ proptest! {
     #[test]
     fn random_messages_are_checked_like_the_page(
         label in prop_oneof![9 => 0x1_0000..0x1_0018_u64, 1 => any::<u64>()],
+        device in prop_oneof![3 => (0..1_u64 << 35).prop_map(|page| page * 4096), 1 => any::<u64>()],
         address in any_address(),
         size in prop_oneof![
             0..300_u64,
@@ -608,17 +778,19 @@ proptest! {
     ) {
         check(&message(label, [address, size, third, fourth]));
         check(&message(label, [address, size, 0, 0]));
+        check(&message(MAP_DEVICE, [device, size, address, fourth]));
+        check(&message(MAP_DEVICE, [device, size % (2 << 32), address, 0]));
     }
 
     #[test]
     fn random_answers_are_checked_like_the_page(
-        which in 0..16_usize,
+        which in any::<proptest::sample::Index>(),
         address in any_address(),
         second in prop_oneof![Just(0_u64), 1..300_u64, any::<u64>()],
         third in 0..8_u64,
         label in prop_oneof![0..12_u64, any::<u64>()],
     ) {
-        let (typed, request) = requests()[which];
+        let (typed, request) = *which.get(&requests());
         check_answer(&request, [address, second, third, 0]);
         check_answer(&request, [address, 0, 0, 0]);
         let sent = message(label, [second, 0, 0, 0]);

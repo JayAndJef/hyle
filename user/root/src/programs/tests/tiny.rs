@@ -11,9 +11,9 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 
 use protocol::memory::{ARCHIVE_START, Access, CHOICE_START, MAP_END, PAGE_SIZE, STACK_START};
-use protocol::memory::{Place, Request as MemoryRequest};
+use protocol::memory::{DeviceAccess, MAX_PIECES, PIECE_PAGES, Place, Request as MemoryRequest};
 use protocol::programs::{Crash, Ending, ObjectKind, Permission, Request};
-use protocol::{Argument, Badge, Error, Message, TypedRequest};
+use protocol::{Argument, Badge, Error, Message, Name, TypedRequest};
 
 use super::subject::{Arrived, Computer, Event, Given, Seen, Subject, Thread};
 
@@ -116,10 +116,70 @@ pub(super) enum Mistake {
     WaitByTheStop,
     /// The kept request of a program gets no answer when `init` ends.
     InitLeavesOthers,
+    /// The Pages of devices stay mapped when the memory is freed.
+    KeepsDevices,
+    /// The Pages of devices count towards the limit.
+    DevicesCount,
+    /// `unmap` takes only the Pages that it names out of a device range.
+    UnmapSplitsDevices,
+    /// `map_device` asks for no permission.
+    DevicesForEverybody,
+    /// A device range can lie in two ranges of `give_memory`.
+    DevicesFromTwoRanges,
+    /// A program can map a Page of a device twice.
+    DevicesTwice,
+    /// The kind of device memory is ignored.
+    OnlyRegisters,
+    /// Device memory can be shared.
+    SharesDevices,
+    /// There are 64 pieces of device memory.
+    OnePieceTooMany,
+    /// Device memory can be given away again as soon as a program is stopped.
+    GrantEndsEarly,
+    /// Device memory can never be given away again.
+    GrantStays,
+    /// Everybody can hand out device memory.
+    EverybodyGivesMemory,
+    /// Two programs can get the same device memory.
+    MemoryForTwo,
+    /// `give_memory` accepts Pages that belong to no device.
+    GivesOrdinaryMemory,
+    /// A program can get more than 8 ranges of device memory.
+    NinthRange,
+    /// Everybody can ask for the screen.
+    ScreenForEverybody,
+    /// Nobody needs the permission `inspect`.
+    EverybodyInspects,
+    /// `allow_inspect` changes nothing.
+    InspectIsLost,
+    /// A program can pass on `inspect` without having it.
+    InspectFromEverybody,
+    /// A second name does not replace the first.
+    FirstNameCounts,
+    /// `init` has no name.
+    InitHasNoName,
+    /// `next_program` leaves out new programs.
+    ListSkipsNew,
+    /// `next_program` leaves out programs that have ended.
+    ListSkipsEnded,
+    /// `next_program` says Ending as soon as somebody above the program has ended.
+    ListShowsEndings,
+    /// `next_program` does not count what a program has given to others.
+    ListForgetsGiven,
+    /// `next_program` says that a program that has ended counts as nothing.
+    ListForgetsResults,
+    /// `next_program` says that `init` has created everybody.
+    ListKnowsOnlyInit,
+    /// `memory` counts only programs that run.
+    CountsOnlyRunning,
+    /// `creator` answers for programs that are no clients.
+    CreatorForStrangers,
+    /// `creator` answers with the program of `init` at the top of the family.
+    CreatorIsFirst,
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 48] = [
+    pub(super) const ALL: [Self; 78] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -168,6 +228,36 @@ impl Mistake {
         Self::NewsByTheStop,
         Self::WaitByTheStop,
         Self::InitLeavesOthers,
+        Self::KeepsDevices,
+        Self::DevicesCount,
+        Self::UnmapSplitsDevices,
+        Self::DevicesForEverybody,
+        Self::DevicesFromTwoRanges,
+        Self::DevicesTwice,
+        Self::OnlyRegisters,
+        Self::SharesDevices,
+        Self::OnePieceTooMany,
+        Self::GrantEndsEarly,
+        Self::GrantStays,
+        Self::EverybodyGivesMemory,
+        Self::MemoryForTwo,
+        Self::GivesOrdinaryMemory,
+        Self::NinthRange,
+        Self::ScreenForEverybody,
+        Self::EverybodyInspects,
+        Self::InspectIsLost,
+        Self::InspectFromEverybody,
+        Self::FirstNameCounts,
+        Self::InitHasNoName,
+        Self::ListSkipsNew,
+        Self::ListSkipsEnded,
+        Self::ListShowsEndings,
+        Self::ListForgetsGiven,
+        Self::ListForgetsResults,
+        Self::ListKnowsOnlyInit,
+        Self::CountsOnlyRunning,
+        Self::CreatorForStrangers,
+        Self::CreatorIsFirst,
     ];
 }
 
@@ -218,6 +308,20 @@ struct Share {
     access: Access,
 }
 
+/// A range of device memory. All numbers are those of Pages.
+#[derive(Clone, Copy, Debug)]
+struct Device {
+    first: u64,
+    count: u64,
+    physical: u64,
+    kind: DeviceAccess,
+}
+
+/// Whether two ranges of Pages have one in common.
+fn overlap((a, a_count): (u64, u64), (b, b_count): (u64, u64)) -> bool {
+    a < b + b_count && b < a + a_count
+}
+
 #[derive(Clone, Debug)]
 struct Program {
     creator: u64,
@@ -247,6 +351,13 @@ struct Program {
     touched: BTreeSet<u64>,
     /// How many Pages have been freed during its end.
     freed: u64,
+    name: Option<Name>,
+    inspects: bool,
+    /// The device memory that it may use: the first Page, and how many.
+    grants: Vec<(u64, u64)>,
+    devices: Vec<Device>,
+    /// Whether its device Pages count, by mistake.
+    counts_devices: bool,
 }
 
 impl Program {
@@ -275,6 +386,11 @@ impl Program {
             archive: 0,
             touched: BTreeSet::new(),
             freed: 0,
+            name: None,
+            inspects: false,
+            grants: Vec::new(),
+            devices: Vec::new(),
+            counts_devices: false,
         }
     }
 
@@ -295,9 +411,17 @@ impl Program {
         }
     }
 
+    fn device(&self, page: u64) -> Option<&Device> {
+        let mut devices = self.devices.iter();
+        devices.find(|device| overlap((device.first, device.count), (page, 1)))
+    }
+
     fn is_free(&self, first: u64, count: u64) -> bool {
         let mut pages = first..first + count;
-        pages.all(|page| self.own_access(page).is_none() && self.loan(page).is_none())
+        pages.all(|page| {
+            let is_own = self.own_access(page).is_some() || self.device(page).is_some();
+            !is_own && self.loan(page).is_none()
+        })
     }
 
     /// The lowest address that the server chooses for this many Pages.
@@ -317,11 +441,19 @@ impl Program {
                 .clone()
                 .flat_map(|loan| loan.first..loan.first + loan.count),
         );
+        let devices = self.devices.iter();
+        let devices = devices.flat_map(|device| device.first..device.first + device.count);
+        let pages = pages.chain(devices.clone());
         let tables = pages.flat_map(|page| (1..=3).map(move |level| (level, page >> (9 * level))));
         let tables: BTreeSet<(u32, u64)> = tables.collect();
         let loans = loans.map(|loan| 2 * loan.count.div_ceil(127) + length(loan.replaced.len()));
         let own = length(self.pages.len() + 2 * tables.len());
-        80 + self.archive + own + loans.sum::<u64>()
+        let devices = if self.counts_devices {
+            length(devices.count())
+        } else {
+            0
+        };
+        80 + self.archive + own + loans.sum::<u64>() + devices
     }
 }
 
@@ -352,6 +484,8 @@ pub(super) struct Tiny {
     init_ending: Option<Ending>,
     /// All programs that were stopped, in this order.
     stopped: Vec<u64>,
+    /// The device memory of programs that are gone, by mistake.
+    old_grants: Vec<(u64, u64)>,
 }
 
 impl Tiny {
@@ -374,6 +508,7 @@ impl Tiny {
             events: Vec::new(),
             init_ending: None,
             stopped: Vec::new(),
+            old_grants: Vec::new(),
         })
     }
 
@@ -555,6 +690,9 @@ impl Tiny {
         let program = self.at(number);
         program.thread = None;
         program.state = State::Ending(0);
+        if self.does(Mistake::GrantEndsEarly) {
+            self.at(number).grants.clear();
+        }
         if self.does(Mistake::ServicesEndEarly) {
             self.at(number).services.clear();
         }
@@ -657,6 +795,9 @@ impl Tiny {
     /// the last part.
     fn free_some(&mut self, number: u64) -> bool {
         self.end_shares(|share| share.owner == number || share.borrower == number);
+        if !self.does(Mistake::KeepsDevices) && self.lose_devices(number) {
+            return false;
+        }
         let part = if self.does(Mistake::StepIsLarge) {
             u64::MAX
         } else {
@@ -669,6 +810,10 @@ impl Tiny {
             return false;
         }
         program.has_memory = false;
+        let grants = core::mem::take(&mut program.grants);
+        if self.does(Mistake::GrantStays) {
+            self.old_grants.extend(grants);
+        }
         if self.does(Mistake::LosesRam) {
             self.lost += 1;
         }
@@ -676,6 +821,20 @@ impl Tiny {
             self.computer.pages += 1;
         }
         self.events.push(Event::FreeMemory(number));
+        true
+    }
+
+    /// Takes back some Pages of devices. Returns whether there were any. The PageTables that
+    /// nobody needs then are free too, so there are fewer than 256.
+    fn lose_devices(&mut self, number: u64) -> bool {
+        let program = self.at(number);
+        let Some(mut device) = program.devices.pop() else {
+            return false;
+        };
+        if device.count > 240 {
+            device.count -= 240;
+            program.devices.push(device);
+        }
         true
     }
 
@@ -808,7 +967,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 1, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 2, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1046,7 +1205,209 @@ impl Tiny {
                 };
                 Ok(Some(([next.unwrap_or(0), 0, 0, 0], None)))
             }
+            Request::Screen => {
+                if who != 1 && !self.does(Mistake::ScreenForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                let screen = self.computer.screen;
+                Ok(Some((screen.map_or([0; 4], |screen| screen.words()), None)))
+            }
+            Request::GiveMemory { program, range } => {
+                self.new_child(who, program)?;
+                let first = range.address().get() / PAGE_SIZE;
+                self.give_memory(who, program, (first, range.pages()))?;
+                nothing
+            }
+            Request::SetName { program, name } => {
+                self.new_child(who, program)?;
+                let is_kept = self.does(Mistake::FirstNameCounts);
+                let entry = &mut self.at(program).name;
+                if entry.is_none() || !is_kept {
+                    *entry = Some(name);
+                }
+                nothing
+            }
+            Request::AllowInspect { program } => {
+                self.new_child(who, program)?;
+                if !self.may_inspect(who) && !self.does(Mistake::InspectFromEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                self.at(program).inspects = !self.does(Mistake::InspectIsLost);
+                nothing
+            }
+            Request::NextProgram { after } => {
+                if !self.may_inspect(who) {
+                    return Err(Error::NotAllowed);
+                }
+                Ok(Some((self.next_program(after), None)))
+            }
+            Request::NameOf { program } => {
+                if !self.may_inspect(who) {
+                    return Err(Error::NotAllowed);
+                }
+                let program = self.programs.get(&program).ok_or(Error::NotFound)?;
+                let [first, second, third] = program.name.map_or([0; 3], |name| name.words());
+                Ok(Some(([first, second, third, 0], None)))
+            }
+            Request::Memory => {
+                if !self.may_inspect(who) {
+                    return Err(Error::NotAllowed);
+                }
+                let counts = |program: &&Program| {
+                    program.state == State::Running || !self.does(Mistake::CountsOnlyRunning)
+                };
+                let count = length(self.programs.values().filter(counts).count());
+                let (given, places) = (self.computer.given, self.computer.places);
+                Ok(Some(([given, self.free(), count, places], None)))
+            }
+            Request::ClockRate => {
+                let clock = self.computer.clock;
+                let words = [clock.per_second, clock.is_steady.into(), 0, 0];
+                Ok(Some((words, None)))
+            }
+            Request::Creator { program: client } => {
+                let program = self.programs.get(&client).ok_or(Error::NotFound)?;
+                let is_client =
+                    program.servers.contains(&who) || self.does(Mistake::CreatorForStrangers);
+                if program.state != State::Running || !is_client {
+                    return Err(Error::NotFound);
+                }
+                let mut creator = program.creator;
+                while self.does(Mistake::CreatorIsFirst) && creator > 1 {
+                    creator = self.programs[&creator].creator;
+                }
+                Ok(Some(([creator, 0, 0, 0], None)))
+            }
         }
+    }
+
+    fn may_inspect(&self, who: u64) -> bool {
+        who == 1 || self.programs[&who].inspects || self.does(Mistake::EverybodyInspects)
+    }
+
+    /// The words of the answer to `next_program`.
+    fn next_program(&self, after: u64) -> [u64; 4] {
+        let is_left_out = |program: &Program| match program.state {
+            State::New => self.does(Mistake::ListSkipsNew),
+            State::Ended => self.does(Mistake::ListSkipsEnded),
+            _ => false,
+        };
+        let mut programs = self.programs.iter();
+        let next = programs.find(|(number, own)| **number > after && !is_left_out(own));
+        let Some((number, program)) = next else {
+            return [0; 4];
+        };
+        let given = if self.does(Mistake::ListForgetsGiven) {
+            0
+        } else {
+            self.given(*number)
+        };
+        let used = if program.has_memory {
+            program.own() - program.freed + given
+        } else {
+            0
+        };
+        let is_ending = self.does(Mistake::ListShowsEndings) && self.has_ended_above(*number);
+        let (state, pages) = match program.state {
+            State::New | State::Running if is_ending => (3, used),
+            State::New => (1, used),
+            State::Running => (2, used),
+            State::Ending(_) => (3, used),
+            State::Ended if self.does(Mistake::ListForgetsResults) => (4, 0),
+            State::Ended => (4, 80),
+        };
+        let creator = if self.does(Mistake::ListKnowsOnlyInit) {
+            u64::from(*number != 1)
+        } else {
+            program.creator
+        };
+        [*number, state, pages, creator]
+    }
+
+    /// Whether all of these Pages are device memory that the kernel has handed out.
+    fn is_device(&self, (first, count): (u64, u64)) -> bool {
+        let mut page = first;
+        for (start, size) in self.computer.devices {
+            let start = start / PAGE_SIZE;
+            let end = start + (1 << (size - 12));
+            if (start..end).contains(&page) {
+                page = end;
+            }
+        }
+        page >= first + count
+    }
+
+    fn give_memory(&mut self, who: u64, program: u64, pages: (u64, u64)) -> Result<(), Error> {
+        if who != 1 && !self.does(Mistake::EverybodyGivesMemory) {
+            return Err(Error::NotAllowed);
+        }
+        if !self.is_device(pages) && !self.does(Mistake::GivesOrdinaryMemory) {
+            return Err(Error::NotFound);
+        }
+        let grants = self.programs.values().flat_map(|own| &own.grants);
+        let mut grants = grants.chain(&self.old_grants);
+        if grants.any(|grant| overlap(*grant, pages)) && !self.does(Mistake::MemoryForTwo) {
+            return Err(Error::AlreadyExists);
+        }
+        if self.programs[&program].grants.len() >= 8 && !self.does(Mistake::NinthRange) {
+            return Err(Error::LimitReached);
+        }
+        self.at(program).grants.push(pages);
+        Ok(())
+    }
+
+    /// Whether a program may map these Pages of a device.
+    fn may_use(&self, who: u64, (first, count): (u64, u64)) -> bool {
+        let grants = &self.programs[&who].grants;
+        let is_in = |grant: &(u64, u64), page: u64| (grant.0..grant.0 + grant.1).contains(&page);
+        if self.does(Mistake::DevicesForEverybody) {
+            self.is_device((first, count))
+        } else if self.does(Mistake::DevicesFromTwoRanges) {
+            (first..first + count).all(|page| grants.iter().any(|grant| is_in(grant, page)))
+        } else {
+            let last = first + count - 1;
+            let mut grants = grants.iter();
+            grants.any(|grant| is_in(grant, first) && is_in(grant, last))
+        }
+    }
+
+    fn map_device(&mut self, who: u64, first: Option<u64>, mut new: Device) -> Reply {
+        let pages = (new.physical, new.count);
+        if !self.may_use(who, pages) {
+            return Err(Error::NotAllowed);
+        }
+        let program = &self.programs[&who];
+        new.first = first.unwrap_or_else(|| program.choose(new.count));
+        let mut devices = program.devices.iter();
+        let is_mapped = devices.any(|old| overlap((old.physical, old.count), pages));
+        let is_mapped = is_mapped && !self.does(Mistake::DevicesTwice);
+        if is_mapped || !program.is_free(new.first, new.count) {
+            return Err(Error::AlreadyExists);
+        }
+        if program.devices.len() == 64 {
+            return Err(Error::LimitReached);
+        }
+        if self.does(Mistake::OnlyRegisters) {
+            new.kind = DeviceAccess::Registers;
+        }
+        let before = self.programs[&who].clone();
+        let more = self.change(who, |program| program.devices.push(new));
+        let most = MAX_PIECES + u64::from(self.does(Mistake::OnePieceTooMany));
+        if more != Err(Error::LimitReached) && self.pieces(Some(new)) > most {
+            self.programs.insert(who, before);
+            return Err(Error::LimitReached);
+        }
+        more?;
+        Ok(([new.first * PAGE_SIZE, 0, 0, 0], None))
+    }
+
+    /// How many pieces of device memory all programs use, with this range too.
+    fn pieces(&self, more: Option<Device>) -> u64 {
+        let devices = self.programs.values().flat_map(|own| own.devices.clone());
+        let pages = |own: Device| own.physical..own.physical + own.count;
+        let pieces = devices.chain(more).flat_map(pages);
+        let pieces: BTreeSet<u64> = pieces.map(|page| page / PIECE_PAGES).collect();
+        length(pieces.len())
     }
 
     /// Answers those that wait for a service.
@@ -1078,7 +1439,11 @@ impl Tiny {
             return Err(Error::LimitReached);
         }
         self.next += 1;
-        let program = Program::new(creator, limit, thread);
+        let mut program = Program::new(creator, limit, thread);
+        program.counts_devices = self.does(Mistake::DevicesCount);
+        if creator == 0 && !self.does(Mistake::InitHasNoName) {
+            program.name = Name::new("init");
+        }
         self.programs.insert(number.get(), program);
         Ok(number.get())
     }
@@ -1133,7 +1498,7 @@ impl Tiny {
 
     fn memory(&mut self, who: u64, message: &Message) -> Reply {
         match MemoryRequest::decode(message)? {
-            MemoryRequest::Describe => Ok(([1, 1, 0, 0], None)),
+            MemoryRequest::Describe => Ok(([1, 2, 0, 0], None)),
             MemoryRequest::Usage => {
                 let given = self.given(who);
                 let used = self.programs[&who].own() + given;
@@ -1164,6 +1529,7 @@ impl Tiny {
                 program
                     .loans
                     .retain(|loan| loan.first >= end || loan.first + loan.count <= first);
+                self.unmap_devices(who, first, end);
                 let is_gone = |home: &(u64, u64)| home.0 == who && (first..end).contains(&home.1);
                 self.values.retain(|home, _| !is_gone(home));
                 let program = self.at(who);
@@ -1180,7 +1546,12 @@ impl Tiny {
                 let (first, count) = (range.address().get() / PAGE_SIZE, range.pages().get());
                 let own = &self.programs[&who];
                 let access = Access::from(access);
-                let pages = (first..first + count).map(|page| own.pages.get(&page));
+                let is_mistaken = self.does(Mistake::SharesDevices);
+                let pages = (first..first + count).map(|page| {
+                    let is_device = is_mistaken && own.device(page).is_some();
+                    let device = is_device.then_some(&Access::ReadWrite);
+                    own.pages.get(&page).or(device)
+                });
                 let pages: Option<Vec<&Access>> = pages.collect();
                 let mut pages = pages.ok_or(Error::NotFound)?.into_iter();
                 if access == Access::ReadWrite && !pages.all(|page| *page == access) {
@@ -1205,6 +1576,49 @@ impl Tiny {
                 Ok(([number, 0, 0, 0], None))
             }
             MemoryRequest::MapShared { share, address } => self.map_shared(who, share, address),
+            MemoryRequest::MapDevice {
+                device,
+                access,
+                place,
+            } => {
+                let (first, count) = match place {
+                    Place::Any(pages) => (None, pages.get()),
+                    Place::At(range) => {
+                        let first = range.address().get() / PAGE_SIZE;
+                        (Some(first), range.pages().get())
+                    }
+                };
+                let new = Device {
+                    first: 0,
+                    count,
+                    physical: device.get() / PAGE_SIZE,
+                    kind: access,
+                };
+                self.map_device(who, first, new)
+            }
+        }
+    }
+
+    /// Ends all device ranges with one of these Pages.
+    fn unmap_devices(&mut self, who: u64, first: u64, end: u64) {
+        let splits = self.does(Mistake::UnmapSplitsDevices);
+        let devices = &mut self.at(who).devices;
+        for old in core::mem::take(devices) {
+            let old_end = old.first + old.count;
+            if old_end <= first || end <= old.first {
+                devices.push(old);
+            } else if splits {
+                for (start, stop) in [(old.first, first), (end, old_end)] {
+                    if start < stop {
+                        devices.push(Device {
+                            first: start,
+                            count: stop - start,
+                            physical: old.physical + start - old.first,
+                            kind: old.kind,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1429,7 +1843,19 @@ impl Subject for Tiny {
             if !program.interrupts.is_empty() {
                 seen.interrupts.insert(number, program.interrupts.clone());
             }
+            let pages = program.devices.iter().flat_map(|own| {
+                let page = |n| ((own.first + n) * PAGE_SIZE, (own.physical + n) * PAGE_SIZE);
+                (0..own.count)
+                    .map(page)
+                    .map(|(address, physical)| (address, physical, own.kind))
+            });
+            let mut pages: Vec<_> = pages.collect();
+            pages.sort_by_key(|(address, ..)| *address);
+            if !pages.is_empty() {
+                seen.devices.insert(number, pages);
+            }
         }
+        seen.device_pieces = self.pieces(None);
         seen
     }
 
@@ -1452,6 +1878,9 @@ impl Subject for Tiny {
         let Some(program) = self.programs.get(&program) else {
             return false;
         };
+        if program.device(page).is_some() {
+            return access != Access::ReadExecute;
+        }
         let allowed = program.own_access(page);
         let allowed = allowed.or_else(|| program.loan(page).map(|loan| loan.access));
         let allows = |allowed: Access| access.bits() & !allowed.bits() == 0;
@@ -1459,7 +1888,10 @@ impl Subject for Tiny {
     }
 
     fn write(&mut self, program: u64, address: u64, value: u64) -> bool {
-        let can_write = self.can_reach(program, address, Access::ReadWrite);
+        let can_write = self.can_reach(program, address, Access::ReadWrite)
+            && self.programs[&program]
+                .device(address / PAGE_SIZE)
+                .is_none();
         if can_write {
             let home = self.home(program, address / PAGE_SIZE);
             self.values.insert(home, value);
@@ -1469,7 +1901,10 @@ impl Subject for Tiny {
 
     fn read(&self, program: u64, address: u64) -> Option<u64> {
         let home = self.home(program, address / PAGE_SIZE);
-        let can_read = self.can_reach(program, address, Access::Read);
+        let can_read = self.can_reach(program, address, Access::Read)
+            && self.programs[&program]
+                .device(address / PAGE_SIZE)
+                .is_none();
         can_read.then(|| self.values.get(&home).copied().unwrap_or(0))
     }
 

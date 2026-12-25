@@ -301,8 +301,9 @@ pub struct RootStandIn {
     requests: Vec<(ProgramNumber, Request)>,
     /// What [`Root::screen`](crate::root::Root::screen) returns.
     screen: Option<Screen>,
-    /// How many requests are still carried out before one is refused, and with which error.
-    refusal: Option<(usize, Error)>,
+    /// How many requests are still carried out before one is refused, and with which error. If
+    /// there is a program, only its requests count.
+    refusal: Option<(Option<ProgramNumber>, usize, Error)>,
 }
 
 impl RootStandIn {
@@ -315,7 +316,17 @@ impl RootStandIn {
     /// Carries out `count` more requests, and refuses the next one with `error`. Those after
     /// it are carried out again.
     pub const fn refuse_after(&mut self, count: usize, error: Error) {
-        self.refusal = Some((count, error));
+        self.refusal = Some((None, count, error));
+    }
+
+    /// Does the same, but only the requests of this program count.
+    pub const fn refuse_program_after(
+        &mut self,
+        program: ProgramNumber,
+        count: usize,
+        error: Error,
+    ) {
+        self.refusal = Some((Some(program), count, error));
     }
 
     /// Sets what `init` hears about the screen. At first, there is none.
@@ -1025,6 +1036,8 @@ impl RootStandIn {
         program.ended_after = self.ended;
         self.ended += 1;
         program.pages.clear();
+        // Now others can have it.
+        program.devices = Some(Vec::new());
         self.services.retain(|(_, server)| *server != number);
         self.shares
             .retain(|_, share| share.owner != number && share.to != number);
@@ -1067,12 +1080,13 @@ impl Server for RootStandIn {
         self.requests.push((client, request));
         self.running(client).map_err(|_| Error::Gone)?;
         match &mut self.refusal {
-            Some((0, error)) => {
+            Some((Some(program), _, _)) if *program != client => {}
+            Some((_, 0, error)) => {
                 let error = *error;
                 self.refusal = None;
                 return Err(error);
             }
-            Some((count, _)) => *count -= 1,
+            Some((_, count, _)) => *count -= 1,
             None => {}
         }
         match request {

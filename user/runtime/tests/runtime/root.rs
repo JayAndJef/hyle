@@ -676,6 +676,16 @@ fn the_memory_of_a_device_takes_several_requests() {
     assert_eq!(root.usage().unwrap().used, 80);
     let again = root.map_device(range(0x8000_1000, 1), combine);
     assert_eq!(again.unwrap_err(), failure(Error::AlreadyExists));
+
+    // Once the program has ended, another one can have it.
+    let limit = Limit::new(100).unwrap();
+    let next = init
+        .create(limit, Priority::new(5).unwrap(), false)
+        .unwrap();
+    let taken = init.give_memory(next, screen);
+    assert_eq!(taken, Err(failure(Error::AlreadyExists)));
+    stand_in.end(program.get());
+    assert_eq!(init.give_memory(next, screen), Ok(()));
 }
 
 #[test]
@@ -694,4 +704,18 @@ fn only_init_hears_about_the_screen() {
     assert_eq!(init.screen(), Ok(screen));
     let other = Root::with_calls(stand_in.client(7));
     assert_eq!(other.screen(), Err(failure(Error::NotAllowed)));
+}
+
+#[test]
+fn a_refusal_can_be_for_one_program_only() {
+    let stand_in = StandIn::root();
+    let [first, second] = [5, 6].map(|number| Root::with_calls(stand_in.client(number)));
+    let number = ProgramNumber::new(6).unwrap();
+    let error = Error::OutOfMemory;
+    stand_in.server().refuse_program_after(number, 1, error);
+    assert!(first.usage().is_ok());
+    assert!(second.usage().is_ok());
+    assert!(first.usage().is_ok());
+    assert_eq!(second.usage().map(drop), Err(failure(error)));
+    assert!(second.usage().is_ok());
 }

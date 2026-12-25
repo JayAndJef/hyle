@@ -7,10 +7,11 @@ use std::num::NonZeroU64;
 use abi::SlotName;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
-use protocol::memory::{Access, Address, Limit, Pages, Range};
+use protocol::memory::{Access, Address, DeviceAddress, DeviceRange, Limit, Pages, Range};
 use protocol::programs::{
-    self, Answer, Crash, Ending, FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority,
-    Request, SourceAddress, StartAddress, VERSION,
+    self, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, ObjectKind, Overview,
+    Permission, PortRange, Priority, ProgramNote, ProgramState, Request, Screen, SourceAddress,
+    StartAddress, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -32,8 +33,17 @@ const NEXT_GONE: u64 = 0x2_001d;
 const GIVE_PORTS: u64 = 0x2_001f;
 const UNWATCH: u64 = 0x2_0020;
 const GIVE_INTERRUPT: u64 = 0x2_0021;
+const SCREEN: u64 = 0x2_0022;
+const GIVE_MEMORY: u64 = 0x2_0023;
+const SET_NAME: u64 = 0x2_0024;
+const ALLOW_INSPECT: u64 = 0x2_0025;
+const NEXT_PROGRAM: u64 = 0x2_0026;
+const NAME_OF: u64 = 0x2_0027;
+const MEMORY: u64 = 0x2_0028;
+const CLOCK_RATE: u64 = 0x2_0029;
+const CREATOR: u64 = 0x2_002a;
 
-const LABELS: [u64; 18] = [
+const LABELS: [u64; 27] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -52,6 +62,15 @@ const LABELS: [u64; 18] = [
     GIVE_PORTS,
     UNWATCH,
     GIVE_INTERRUPT,
+    SCREEN,
+    GIVE_MEMORY,
+    SET_NAME,
+    ALLOW_INSPECT,
+    NEXT_PROGRAM,
+    NAME_OF,
+    MEMORY,
+    CLOCK_RATE,
+    CREATOR,
 ];
 
 /// The part that is free for `map`.
@@ -69,6 +88,9 @@ const LONGEST: [u64; 3] = [
 /// The highest number of a program, and the one after it.
 const HIGHEST: u64 = 0xffff_ffff_ffff;
 const TOO_HIGH: u64 = 1 << 48;
+
+/// The first physical address that is too high.
+const DEVICE_END: u64 = 1 << 47;
 
 /// Read and Write, in the upper half of a word.
 const READ_WRITE: u64 = 3 << 32;
@@ -98,7 +120,7 @@ fn wrong(number: u64) -> Error {
 
 /// Values for a word: both sides of every limit, parts of names and text, and Pages
 /// together with access.
-const WORDS: [u64; 32] = [
+const WORDS: [u64; 36] = [
     0,
     1,
     2,
@@ -123,6 +145,12 @@ const WORDS: [u64; 32] = [
     END - 0x1000,
     END - 1,
     END,
+    // The last Page that a device can have, and the first address behind it.
+    DEVICE_END - 0x1000,
+    DEVICE_END,
+    // The Pages of all physical addresses, and one more.
+    1 << 35,
+    (1 << 35) + 1,
     ECHO,
     LONGEST[0],
     0x0a61_2061,
@@ -169,11 +197,12 @@ fn first_wrong(conditions: &[(u64, bool)]) -> Option<u64> {
 fn expected_error(message: &Message) -> Option<Error> {
     let words = message.words;
     let used = match message.label {
-        DESCRIBE | LISTEN | NEXT_GONE => 0,
+        DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
-        CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS => 3,
+        ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
+        CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
         GIVE_INTERRUPT => 2,
-        FILL | ALLOW => 4,
+        FILL | ALLOW | SET_NAME => 4,
         _ => return Some(Error::UnknownOperation),
     };
     if words[used..].iter().any(|word| *word != 0) {
@@ -206,6 +235,14 @@ fn expected_error(message: &Message) -> Option<Error> {
             (3, third > 0 && third <= 0x1_0000 - second.min(0xffff)),
         ]),
         GIVE_INTERRUPT => first_wrong(&[(2, second <= 175)]),
+        GIVE_MEMORY => first_wrong(&[
+            (2, second.is_multiple_of(4096) && second < DEVICE_END),
+            (
+                3,
+                third > 0 && third <= DEVICE_END.saturating_sub(second) / 4096,
+            ),
+        ]),
+        SET_NAME => first_wrong(&[(2, is_name(&words[1..]))]),
         _ => None,
     };
     argument.map(wrong)
@@ -224,6 +261,17 @@ fn check(label: u64, words: [u64; 4]) {
             assert_eq!(request.encode(), again);
         }
     }
+}
+
+/// Whether an answer names a creator for `init`, or 0 as the creator of another program.
+fn has_wrong_creator(request: &Message, words: [u64; 4]) -> bool {
+    let [first, _, _, fourth] = words;
+    let (program, creator) = match request.label {
+        NEXT_PROGRAM => (first, fourth),
+        CREATOR => (request.words[0], first),
+        _ => return false,
+    };
+    program != 0 && (program == 1) != (creator == 0)
 }
 
 /// What the page says about a successful answer to `request`.
@@ -252,6 +300,20 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
             (1..=HIGHEST).contains(&first) && answer.capability.is_some(),
         ),
         NEXT_GONE => (1, first == 0 || is_other),
+        SCREEN => {
+            let (width, height) = (second % (1 << 32), second / (1 << 32));
+            let is_screen = width > 0 && height > 0 && fourth < 1 << 48;
+            (4, words == [0; 4] || is_screen)
+        }
+        NEXT_PROGRAM => {
+            let is_program = (1..=HIGHEST).contains(&first) && first > request.words[0];
+            let is_note = is_program && (1..=4).contains(&second) && fourth <= HIGHEST;
+            (4, words == [0; 4] || is_note)
+        }
+        NAME_OF => (3, words[..3] == [0; 3] || is_name(&words[..3])),
+        MEMORY => (4, second <= first && third <= fourth),
+        CLOCK_RATE => (2, first > 0 && second <= 1),
+        CREATOR => (1, first <= HIGHEST),
         _ => (0, true),
     };
     right && words[used..].iter().all(|word| *word == 0)
@@ -260,6 +322,10 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
 /// Checks an answer that reports success against the page, with and without a
 /// capability.
 fn check_answer(typed: &Request, request: &Message, words: [u64; 4]) {
+    if has_wrong_creator(request, words) {
+        // `only_init_has_no_creator` checks these.
+        return;
+    }
     let without = message(0, words);
     for sent in [without, without.with_capability(SLOT)] {
         match Answer::decode(typed, &sent) {
@@ -328,6 +394,14 @@ fn give_interrupt(program: u64, interrupt: u64) -> Request {
     Request::GiveInterrupt {
         program,
         interrupt: Interrupt::new(interrupt).unwrap(),
+    }
+}
+
+fn give_memory(program: u64, address: u64, pages: u64) -> Request {
+    let address = DeviceAddress::new(address).unwrap();
+    Request::GiveMemory {
+        program,
+        range: DeviceRange::new(address, pages).unwrap(),
     }
 }
 
@@ -446,6 +520,71 @@ fn requests() -> Vec<(Request, Message)> {
             GIVE_INTERRUPT,
             [u64::MAX, 175, 0, 0],
         ),
+        (Request::Screen, SCREEN, [0; 4]),
+        // The example of `map_device`.
+        (
+            give_memory(9, 0x8000_0000, 1000),
+            GIVE_MEMORY,
+            [9, 0x8000_0000, 1000, 0],
+        ),
+        (give_memory(0, 0, 1 << 35), GIVE_MEMORY, [0, 0, 1 << 35, 0]),
+        (
+            give_memory(u64::MAX, DEVICE_END - 0x1000, 1),
+            GIVE_MEMORY,
+            [u64::MAX, 0x7fff_ffff_f000, 1, 0],
+        ),
+        (
+            Request::SetName {
+                program: 2,
+                name: echo,
+            },
+            SET_NAME,
+            [2, ECHO, 0, 0],
+        ),
+        (
+            Request::SetName {
+                program: u64::MAX,
+                name: longest,
+            },
+            SET_NAME,
+            [u64::MAX, first, second, third],
+        ),
+        (
+            Request::AllowInspect { program: 2 },
+            ALLOW_INSPECT,
+            [2, 0, 0, 0],
+        ),
+        (
+            Request::AllowInspect { program: u64::MAX },
+            ALLOW_INSPECT,
+            [u64::MAX, 0, 0, 0],
+        ),
+        (Request::NextProgram { after: 0 }, NEXT_PROGRAM, [0; 4]),
+        (
+            Request::NextProgram { after: 1 },
+            NEXT_PROGRAM,
+            [1, 0, 0, 0],
+        ),
+        (
+            Request::NextProgram { after: u64::MAX },
+            NEXT_PROGRAM,
+            [u64::MAX, 0, 0, 0],
+        ),
+        (Request::NameOf { program: 2 }, NAME_OF, [2, 0, 0, 0]),
+        (
+            Request::NameOf { program: u64::MAX },
+            NAME_OF,
+            [u64::MAX, 0, 0, 0],
+        ),
+        (Request::Memory, MEMORY, [0; 4]),
+        (Request::ClockRate, CLOCK_RATE, [0; 4]),
+        (Request::Creator { program: 1 }, CREATOR, [1, 0, 0, 0]),
+        (Request::Creator { program: 2 }, CREATOR, [2, 0, 0, 0]),
+        (
+            Request::Creator { program: u64::MAX },
+            CREATOR,
+            [u64::MAX, 0, 0, 0],
+        ),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -478,7 +617,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 1));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 2));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -497,9 +636,18 @@ fn the_constants_are_those_of_the_page() {
         programs::GIVE_PORTS,
         programs::UNWATCH,
         programs::GIVE_INTERRUPT,
+        programs::SCREEN,
+        programs::GIVE_MEMORY,
+        programs::SET_NAME,
+        programs::ALLOW_INSPECT,
+        programs::NEXT_PROGRAM,
+        programs::NAME_OF,
+        programs::MEMORY,
+        programs::CLOCK_RATE,
+        programs::CREATOR,
     ];
     // There is no operation 30.
-    assert!(operations.into_iter().eq((16..=29).chain(31..=33)));
+    assert!(operations.into_iter().eq((16..=29).chain(31..=42)));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
     let interrupts = programs::INTERRUPT_SLOTS.map(SlotName::raw);
@@ -515,6 +663,7 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(programs::MAX_OBJECTS, 32);
     assert_eq!(programs::MAX_CONNECTIONS, 32);
     assert_eq!(programs::MAX_WATCHED, 128);
+    assert_eq!(programs::MAX_DEVICE_GRANTS, 8);
     assert_eq!(programs::INIT_NAME, "init");
 }
 
@@ -599,6 +748,26 @@ fn every_wrong_value_gives_its_number() {
     // The third one would be fine with 8 bits, and the fourth one with 32.
     let too_high = [176, 255, 256 + 12, (1 << 32) + 12, u64::MAX];
     check_word(GIVE_INTERRUPT, valid_interrupt, 1, &too_high, 2);
+    let valid_memory = [9, 0x8000_0000, 1000, 0];
+    let addresses = [
+        1,
+        0x800,
+        0x8000_0001,
+        DEVICE_END - 1,
+        DEVICE_END,
+        DEVICE_END + 0x1000,
+        u64::MAX - 0xfff,
+        u64::MAX,
+    ];
+    let most = (DEVICE_END - 0x8000_0000) / 4096;
+    // With the last ones, the size in bytes would be 0 or 4,096 in 64 bits.
+    let too_many = [0, most + 1, 1 << 35, 1 << 52, (1 << 52) + 1, u64::MAX];
+    check_word(GIVE_MEMORY, valid_memory, 1, &addresses, 2);
+    check_word(GIVE_MEMORY, valid_memory, 2, &too_many, 3);
+    let valid_set_name = [2, ECHO, 0, 0];
+    check_word(SET_NAME, valid_set_name, 1, &names, 2);
+    check_word(SET_NAME, valid_set_name, 2, &[0x61, u64::MAX], 2);
+    check_word(SET_NAME, valid_set_name, 3, &[0x61, u64::MAX], 2);
 
     for (label, valid, unused) in [
         (DESCRIBE, [0; 4], 0..4),
@@ -617,6 +786,14 @@ fn every_wrong_value_gives_its_number() {
         (GIVE_PORTS, valid_ports, 3..4),
         (GIVE_INTERRUPT, valid_interrupt, 2..4),
         (NEXT_GONE, [0; 4], 0..4),
+        (SCREEN, [0; 4], 0..4),
+        (GIVE_MEMORY, valid_memory, 3..4),
+        (ALLOW_INSPECT, [2, 0, 0, 0], 1..4),
+        (NEXT_PROGRAM, [0; 4], 1..4),
+        (NAME_OF, [2, 0, 0, 0], 1..4),
+        (MEMORY, [0; 4], 0..4),
+        (CLOCK_RATE, [0; 4], 0..4),
+        (CREATOR, [2, 0, 0, 0], 1..4),
     ] {
         for position in unused {
             check_word(label, valid, position, &[1, 1 << 63, u64::MAX], 0);
@@ -693,6 +870,10 @@ fn the_first_of_two_errors_counts() {
         (GIVE_PORTS, [2, 0x1_0000, 0, 1], 0),
         (GIVE_INTERRUPT, [2, 176, 1, 0], 0),
         (GIVE_INTERRUPT, [2, 176, 0, 1], 0),
+        (GIVE_MEMORY, [2, 1, 0, 0], 2),
+        (GIVE_MEMORY, [2, 1, 0, 1], 0),
+        (GIVE_MEMORY, [2, DEVICE_END, 1, 0], 2),
+        (GIVE_MEMORY, [2, DEVICE_END - 0x1000, 2, 0], 3),
         // Without the capability as well.
         (LISTEN, [0, 0, 0, 1], 0),
     ] {
@@ -727,6 +908,18 @@ fn every_other_label_is_unknown() {
     }
 }
 
+/// The screen of the example of `screen`.
+const EXAMPLE_SCREEN: Screen = Screen {
+    address: 0x8000_0000,
+    width: 1280,
+    height: 800,
+    row_size: 5120,
+    bits_per_pixel: 32,
+    red: Colour { shift: 16, size: 8 },
+    green: Colour { shift: 8, size: 8 },
+    blue: Colour { shift: 0, size: 8 },
+};
+
 #[test]
 fn every_answer_of_the_page_has_its_numbers() {
     let connect = Request::Connect { name: name("echo") };
@@ -757,13 +950,22 @@ fn every_answer_of_the_page_has_its_numbers() {
         server: number(server),
         capability,
     };
+    let next = |after| Request::NextProgram { after };
+    let note = |program, state, pages, creator| Answer::NextProgram {
+        program: Some(ProgramNote {
+            program: number(program),
+            state,
+            pages,
+            creator: ProgramNumber::new(creator),
+        }),
+    };
     let without = |words| message(0, words);
     let with = |words| message(0, words).with_capability(SLOT);
     for (request, answer, sent) in [
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 1, 0, 0]),
+            without([2, 2, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -838,6 +1040,117 @@ fn every_answer_of_the_page_has_its_numbers() {
             Answer::GiveInterrupt,
             without([0; 4]),
         ),
+        (
+            Request::Screen,
+            Answer::Screen { screen: None },
+            without([0; 4]),
+        ),
+        (
+            Request::Screen,
+            Answer::Screen {
+                screen: Some(EXAMPLE_SCREEN),
+            },
+            // The numbers of the page.
+            without([
+                0x8000_0000,
+                0x0000_0320_0000_0500,
+                0x0000_0020_0000_1400,
+                0x0000_0800_0808_0810,
+            ]),
+        ),
+        (
+            give_memory(9, 0x8000_0000, 1000),
+            Answer::GiveMemory,
+            without([0; 4]),
+        ),
+        (
+            Request::SetName {
+                program: 2,
+                name: name("echo"),
+            },
+            Answer::SetName,
+            without([0; 4]),
+        ),
+        (
+            Request::AllowInspect { program: 2 },
+            Answer::AllowInspect,
+            without([0; 4]),
+        ),
+        (
+            next(0),
+            Answer::NextProgram { program: None },
+            without([0; 4]),
+        ),
+        (
+            next(0),
+            note(1, ProgramState::Running, 89, 0),
+            without([1, 2, 89, 0]),
+        ),
+        (
+            next(1),
+            note(2, ProgramState::New, 80, 1),
+            without([2, 1, 80, 1]),
+        ),
+        (
+            next(2),
+            note(7, ProgramState::Ending, 100, 3),
+            without([7, 3, 100, 3]),
+        ),
+        (
+            next(HIGHEST - 1),
+            note(HIGHEST, ProgramState::Ended, 0, HIGHEST - 1),
+            without([HIGHEST, 4, 0, HIGHEST - 1]),
+        ),
+        (
+            Request::NameOf { program: 2 },
+            Answer::NameOf { name: None },
+            without([0; 4]),
+        ),
+        (
+            Request::NameOf { program: 2 },
+            Answer::NameOf {
+                name: Some(name("echo")),
+            },
+            without([ECHO, 0, 0, 0]),
+        ),
+        (
+            Request::Memory,
+            Answer::Memory(Overview {
+                pages: 32_768,
+                free: 30_000,
+                programs: 5,
+                places: 409,
+            }),
+            without([32_768, 30_000, 5, 409]),
+        ),
+        (
+            Request::ClockRate,
+            Answer::ClockRate(ClockRate {
+                per_second: 3_000_000_000,
+                is_steady: true,
+            }),
+            without([3_000_000_000, 1, 0, 0]),
+        ),
+        (
+            Request::ClockRate,
+            Answer::ClockRate(ClockRate {
+                per_second: u64::MAX,
+                is_steady: false,
+            }),
+            without([u64::MAX, 0, 0, 0]),
+        ),
+        (
+            Request::Creator { program: 1 },
+            Answer::Creator { creator: None },
+            without([0; 4]),
+        ),
+        (
+            Request::Creator { program: 5 },
+            Answer::Creator {
+                creator: Some(number(HIGHEST)),
+            },
+            without([HIGHEST, 0, 0, 0]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));
@@ -854,6 +1167,87 @@ fn every_request_can_get_an_error() {
     }
 }
 
+/// `next_program` and `creator` answer with 0 instead of a creator only for `init`.
+#[test]
+fn only_init_has_no_creator() {
+    let next = Request::NextProgram { after: 0 };
+    let creator = |program| Request::Creator { program };
+    let mut wrong = vec![];
+    for (request, words, is_right) in [
+        (next, [1, 2, 89, 0], true),
+        (next, [2, 2, 80, 1], true),
+        (next, [2, 2, 80, 0], false),
+        (next, [1, 2, 89, 2], false),
+        (creator(1), [0; 4], true),
+        (creator(2), [1, 0, 0, 0], true),
+        (creator(2), [0; 4], false),
+        (creator(1), [2, 0, 0, 0], false),
+    ] {
+        let answer = Answer::decode(&request, &message(0, words));
+        assert_eq!(has_wrong_creator(&request.encode(), words), !is_right);
+        if answer.is_ok() != is_right {
+            wrong.push(answer);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What the kernel says about the screen, with numbers of 64 bits.
+fn boot_screen() -> abi::Screen {
+    abi::Screen {
+        address: 0x8000_0000,
+        width: 1280,
+        height: 800,
+        row_size: 5120,
+        bits_per_pixel: 32,
+        red_shift: 16,
+        red_size: 8,
+        green_shift: 8,
+        green_size: 8,
+        blue_shift: 0,
+        blue_size: 8,
+    }
+}
+
+#[test]
+fn a_number_of_the_screen_that_does_not_fit_means_no_screen() {
+    assert_eq!(Screen::from_boot(&boot_screen()), Some(EXAMPLE_SCREEN));
+    assert_eq!(Screen::from_boot(&abi::Screen::default()), None);
+    type Field = fn(&mut abi::Screen) -> &mut u64;
+    let halves: [Field; 4] = [
+        |screen| &mut screen.width,
+        |screen| &mut screen.height,
+        |screen| &mut screen.row_size,
+        |screen| &mut screen.bits_per_pixel,
+    ];
+    let bytes: [Field; 6] = [
+        |screen| &mut screen.red_shift,
+        |screen| &mut screen.red_size,
+        |screen| &mut screen.green_shift,
+        |screen| &mut screen.green_size,
+        |screen| &mut screen.blue_shift,
+        |screen| &mut screen.blue_size,
+    ];
+    let halves = halves.map(|field| (field, u64::from(u32::MAX)));
+    let bytes = bytes.map(|field| (field, u64::from(u8::MAX)));
+    for (field, most) in halves.into_iter().chain(bytes) {
+        for (value, fits) in [(most, true), (most + 1, false), (u64::MAX, false)] {
+            let mut screen = boot_screen();
+            *field(&mut screen) = value;
+            let found = Screen::from_boot(&screen);
+            assert_eq!(found.is_some(), fits, "{screen:?}");
+            // Nothing is lost on the way through a message.
+            if let Some(found) = found {
+                assert_eq!(Screen::from_words(found.words()), Some(found));
+            }
+        }
+    }
+    // The address has a word of its own.
+    let mut screen = boot_screen();
+    screen.address = u64::MAX;
+    assert_eq!(Screen::from_boot(&screen).unwrap().address, u64::MAX);
+}
+
 #[test]
 fn nothing_reports_that_exit_has_succeeded() {
     let exit = Request::Exit { code: 0 };
@@ -867,8 +1261,16 @@ fn an_answer_that_breaks_the_protocol_is_malformed() {
     // More values for `how` than the other words need.
     let hows = [0, 1, 2, 3, 0x102, 0xe02, 0xff02, 0x1_0002, u64::MAX];
     let requests = requests();
+    // These use the words 3 and 4 too. Their answers depend little on the request.
+    let long = [SCREEN, NEXT_PROGRAM, NAME_OF, MEMORY];
+    let of_long = requests
+        .iter()
+        .filter(|(_, request)| long.contains(&request.label));
     for words in all_words() {
-        // Only `wait` uses the words 3 and 4, and compares them with 0.
+        for (typed, request) in of_long.clone() {
+            check_answer(typed, request, words);
+        }
+        // Of the others, only `wait` does, and compares them with 0.
         if words[2] > 1 || words[3] > 1 {
             continue;
         }
@@ -892,7 +1294,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_0022_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_002d_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),
@@ -903,6 +1305,8 @@ proptest! {
         check(label, [first, second, 0, 0]);
         check(label, [first, 0, 0, 0]);
         check(FILL, [first, second, third, fourth]);
+        check(SET_NAME, [first, second, third, fourth]);
+        check(GIVE_MEMORY, [first, second, third, 0]);
     }
 
     #[test]
@@ -910,13 +1314,14 @@ proptest! {
         which in any::<proptest::sample::Index>(),
         first in prop_oneof![0..5_u64, any::<u64>()],
         second in prop_oneof![0..3_u64, (0..300_u64).prop_map(|fault| 2 + 256 * fault)],
-        third in prop_oneof![Just(0_u64), any::<u64>()],
-        fourth in prop_oneof![Just(0_u64), any::<u64>()],
+        third in prop_oneof![Just(0_u64), 0..100_u64, any::<u64>()],
+        fourth in prop_oneof![Just(0_u64), 1..100_u64, any::<u64>()],
         label in prop_oneof![1..12_u64, any::<u64>()],
     ) {
         let (typed, request) = which.get(&requests()).to_owned();
         check_answer(&typed, &request, [first, second, third, fourth]);
         check_answer(&typed, &request, [first, 0, 0, 0]);
+        check_answer(&typed, &request, [first, second, 0, 0]);
         let sent = message(label, [first, 0, 0, 0]);
         match Answer::decode(&typed, &sent) {
             Ok(_) => prop_assert_eq!(label, 0),
@@ -932,6 +1337,7 @@ fn any_word() -> impl Strategy<Value = u64> {
         0..100_u64,
         (0..END / 4096 + 2).prop_map(|page| page * 4096),
         (0..80_u64).prop_map(|pages| END - pages * 4096),
+        (0..80_u64).prop_map(|pages| DEVICE_END + 0x4000 - pages * 4096),
         (0..8_u64, 0..80_u64).prop_map(|(access, pages)| (access << 32) + pages),
         (0..5_u64, 0..9_u64).prop_map(|(what, program)| (what << 48) + program),
         any::<[u8; 8]>()

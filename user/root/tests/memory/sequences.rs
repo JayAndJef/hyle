@@ -16,6 +16,8 @@
 //! - Every Page that a program can use is one that the model gives it, with the right access
 //!   and contents. Two addresses lead to the same Page only if the model says so.
 //! - Each program has as many PageTables as the model says.
+//! - The Pages of devices are mapped where the model says and nowhere else, and as many
+//!   pieces of device memory are in use as they need.
 //! - `Memory::check` finds nothing wrong: each block has one owner, and the notes agree
 //!   with the kernel on paper.
 
@@ -24,8 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use protocol::Error;
 use protocol::memory::{
-    ARCHIVE_START, Access, CHOICE_START, MAP_END, MAP_START, MAX_BORROWED, MAX_RANGES, MAX_SHARES,
-    PAGE_SIZE, STACK_START,
+    ARCHIVE_START, Access, CHOICE_START, DEVICE_END, DeviceAccess, MAP_END, MAP_START,
+    MAX_BORROWED, MAX_DEVICE_RANGES, MAX_PIECES, MAX_RANGES, MAX_SHARES, PAGE_SIZE, PIECE_PAGES,
+    STACK_START,
 };
 use root::fake::{ChunkState, Fake};
 use root::machine::{Frame, Parts};
@@ -47,6 +50,35 @@ const ARCHIVE: u64 = ARCHIVE_START / PAGE_SIZE;
 /// Which Page something is: its owner, a number that is never used again, and the address
 /// at the owner.
 type Identity = (usize, u64);
+
+/// The device memory: small Untypeds and holes in the first MiB, a large one, and one at the
+/// end of all addresses.
+const DEVICES: [(u64, u64); 9] = [
+    (0xa_0000, 17),
+    (0xc_0000, 12),
+    (0xc_2000, 13),
+    (0xe_0000, 17),
+    (0x10_0000, 20),
+    (0x20_0000, 21),
+    (0x8000_0000, 28),
+    (1 << 40, 40),
+    (DEVICE_END - (1 << 30), 30),
+];
+
+/// Which device memory which place may use: the number of the first Page, and how many. Some
+/// lie in the same piece, or next to each other, or in several Untypeds.
+const GRANTS: [(usize, u64, u64); 10] = [
+    (0, 0xa0, 33),
+    (1, 0xc2, 2),
+    (64, 0xe0, 32 + 256 + 100),
+    (0, 0x264, 100),
+    (0, 0x8_0000, 1000),
+    (0, 0x8_0000 + 1000, 7),
+    (1, 0x8_0000 + 1007, 700),
+    (127, 0x8_1000, 63 * 256),
+    (64, 1 << 28, 64 * 256),
+    (1, (1 << 35) - 600, 600),
+];
 
 /// What a program may do at an address, and which Page is there.
 struct Found {
@@ -88,6 +120,19 @@ struct Share {
     access: Access,
 }
 
+/// Memory of a device that a program has mapped.
+#[derive(Clone, Copy, Debug)]
+struct Device {
+    /// The first Page.
+    first: u64,
+    /// How many there are.
+    count: u64,
+    /// The number of the first physical Page.
+    physical: u64,
+    /// How it is mapped.
+    kind: DeviceAccess,
+}
+
 /// One program.
 #[derive(Clone, Debug, Default)]
 struct Program {
@@ -97,8 +142,15 @@ struct Program {
     own: BTreeMap<u64, Access>,
     /// Its other ranges.
     borrowed: Vec<Borrowed>,
+    /// Its ranges of device memory.
+    devices: Vec<Device>,
     /// How many Pages of the archive it has.
     archive: u64,
+}
+
+/// Returns whether two ranges have a Page in common.
+fn overlap((a, a_count): (u64, u64), (b, b_count): (u64, u64)) -> bool {
+    a < b + b_count && b < a + a_count
 }
 
 /// Returns all PageTables that lead to these Pages, by level and number.
@@ -115,6 +167,9 @@ impl Program {
         let borrowed = borrowed.flat_map(|range| range.first..range.first + range.count);
         let archive = ARCHIVE..ARCHIVE + self.archive;
         let own = self.own.keys().copied();
+        let devices = self.devices.iter();
+        let devices = devices.flat_map(|range| range.first..range.first + range.count);
+        let own = own.chain(devices);
         own.chain(borrowed).chain(archive).chain(STACK..STACK + 64)
     }
 
@@ -148,7 +203,7 @@ impl Program {
             let before = page.checked_sub(1).and_then(|before| self.own.get(&before));
             before != Some(access)
         });
-        starts.count() as u64 + self.borrowed.len() as u64
+        (starts.count() + self.borrowed.len() + self.devices.len()) as u64
     }
 
     /// Returns the first Page and the size of each range.
@@ -167,6 +222,7 @@ impl Program {
         // Several times, because there are few of them and most is about them.
         for _ in 0..3 {
             spans.extend(self.borrowed.iter().map(|range| (range.first, range.count)));
+            spans.extend(self.devices.iter().map(|range| (range.first, range.count)));
         }
         spans
     }
@@ -177,10 +233,19 @@ impl Program {
         ranges.position(|range| (range.first..range.first + range.count).contains(&page))
     }
 
+    /// Returns the device range with this Page.
+    fn device_at(&self, page: u64) -> Option<&Device> {
+        let mut ranges = self.devices.iter();
+        ranges.find(|range| overlap((range.first, range.count), (page, 1)))
+    }
+
     /// Returns whether nothing is at these Pages.
     fn is_free(&self, first: u64, count: u64) -> bool {
-        (first..first + count)
-            .all(|page| !self.own.contains_key(&page) && self.borrowed_at(page).is_none())
+        let is_free = |page| {
+            let is_own = self.own.contains_key(&page) || self.device_at(page).is_some();
+            !is_own && self.borrowed_at(page).is_none()
+        };
+        (first..first + count).all(is_free)
     }
 
     /// Returns the first of `count` free Pages, from the lowest one that the server chooses.
@@ -295,6 +360,7 @@ impl Model {
         if changed.used() > changed.limit
             || changed.ranges() > MAX_RANGES
             || borrowed > MAX_BORROWED
+            || changed.devices.len() as u64 > MAX_DEVICE_RANGES
         {
             return Err(Error::LimitReached);
         }
@@ -330,6 +396,59 @@ impl Model {
         Ok(first)
     }
 
+    /// Returns the pieces of device memory in which these Pages lie, and all that are in use.
+    fn pieces(&self, more: Option<&Device>) -> BTreeSet<u64> {
+        let devices = self.programs.values().flat_map(|p| &p.devices);
+        let pages = |range: &Device| range.physical..range.physical + range.count;
+        devices
+            .chain(more)
+            .flat_map(pages)
+            .map(|page| page / PIECE_PAGES)
+            .collect()
+    }
+
+    /// Makes a range of device memory. `first` is `None` if the server chooses. Also returns
+    /// whether `LimitReached` would be right too, because the pieces lie far apart.
+    fn map_device(
+        &self,
+        fake: &Fake,
+        who: usize,
+        first: Option<u64>,
+        (physical, count, kind): (u64, u64, DeviceAccess),
+    ) -> (Result<Device, Error>, bool) {
+        let program = &self.programs[&who];
+        let is_permitted = GRANTS.iter().any(|&(place, start, pages)| {
+            place == who && start <= physical && physical + count <= start + pages
+        });
+        if !is_permitted {
+            return (Err(Error::NotAllowed), false);
+        }
+        let new = Device {
+            first: first.unwrap_or_else(|| program.choose(count)),
+            count,
+            physical,
+            kind,
+        };
+        let mut old = program.devices.iter();
+        let is_mapped = old.any(|old| overlap((old.physical, old.count), (physical, count)));
+        if is_mapped || !program.is_free(new.first, count) {
+            return (Err(Error::AlreadyExists), false);
+        }
+        let mut changed = program.clone();
+        changed.devices.push(new);
+        let checked = self.check(fake, who, &changed, 0);
+        if checked == Err(Error::LimitReached) {
+            return (Err(Error::LimitReached), false);
+        }
+        let pieces = self.pieces(Some(&new));
+        if pieces.len() as u64 > MAX_PIECES {
+            return (Err(Error::LimitReached), false);
+        }
+        // Those next to each other are always possible, also if some between them are missing.
+        let extent = pieces.last().unwrap() - pieces.first().unwrap() + 1;
+        (checked.map(|()| new), extent > MAX_PIECES)
+    }
+
     /// Gives memory back.
     fn unmap(&mut self, who: usize, first: u64, count: u64) -> Result<(), Error> {
         let span = first..first + count;
@@ -338,6 +457,9 @@ impl Model {
         changed
             .borrowed
             .retain(|range| range.first + range.count <= first || first + count <= range.first);
+        changed
+            .devices
+            .retain(|range| !overlap((range.first, range.count), (first, count)));
         if changed.ranges() > MAX_RANGES {
             return Err(Error::LimitReached);
         }
@@ -393,7 +515,7 @@ impl Model {
             return Err(Error::NotAllowed);
         }
         let pair = (who.min(borrower), who.max(borrower));
-        if !world.friends.0.contains(&pair) || !self.programs.contains_key(&borrower) {
+        if !world.friends.pairs.contains(&pair) || !self.programs.contains_key(&borrower) {
             return Err(Error::NotFound);
         }
         let shares = self.shares.iter().filter(|share| share.owner == who);
@@ -440,6 +562,9 @@ impl Model {
 
     /// Returns whether a program can use an address. It may get a new Page for that.
     fn touch(&mut self, fake: &Fake, who: usize, page: u64, wanted: Access) -> bool {
+        if self.programs[&who].device_at(page).is_some() {
+            return wanted != RX;
+        }
         let Some(found) = self.find(who, page) else {
             return false;
         };
@@ -503,6 +628,10 @@ impl Model {
     /// Checks everything that a program could notice.
     fn compare(&self, world: &mut World) {
         world.check();
+        assert_eq!(world.fake.device_pieces(), self.pieces(None).len());
+        let mapped = world.fake.device_mappings().count() as u64;
+        let ranges = self.programs.values().flat_map(|p| &p.devices);
+        assert_eq!(mapped, ranges.map(|range| range.count).sum::<u64>());
         let mut pages: BTreeMap<Identity, Frame> = BTreeMap::new();
         for (&who, program) in &self.programs {
             assert_eq!(world.used(who), program.used(), "usage of {who}");
@@ -512,6 +641,17 @@ impl Model {
                 count,
                 "PageTables of {who}"
             );
+            let mut devices: Vec<_> = program
+                .devices
+                .iter()
+                .flat_map(|range| {
+                    let page = |n| (range.first + n, range.physical + n);
+                    (0..range.count).map(page).map(|page| (page, range.kind))
+                })
+                .map(|((page, physical), kind)| (page * PAGE_SIZE, physical * PAGE_SIZE, kind))
+                .collect();
+            devices.sort_by_key(|(address, ..)| *address);
+            assert_eq!(world.device_pages(who), devices, "devices of {who}");
             for (address, frame, access) in world.fake.mapped(at(who)) {
                 let found = self.find(who, address / PAGE_SIZE);
                 let found = found.expect("a Page outside all ranges");
@@ -554,6 +694,8 @@ enum Kind {
     Create,
     /// Makes a range.
     Map,
+    /// Makes a range of device memory.
+    MapDevice,
     /// Gives memory back.
     Unmap,
     /// Shares memory.
@@ -582,6 +724,7 @@ fn op() -> impl Strategy<Value = Op> {
     let kind = prop_oneof![
         3 => Just(Kind::Create),
         6 => Just(Kind::Map),
+        6 => Just(Kind::MapDevice),
         3 => Just(Kind::Unmap),
         7 => Just(Kind::Share),
         7 => Just(Kind::MapShared),
@@ -637,6 +780,31 @@ fn page(model: &Model, who: usize, (kind, number): (u8, u16)) -> u64 {
         _ => 0x1_2345,
     };
     base - 4 + number % 8
+}
+
+/// Chooses physical Pages: mostly some that the program may use, and sometimes others around
+/// them, or those of another program.
+fn device(who: usize, (kind, number): (u8, u16), count: u64) -> (u64, u64) {
+    let number = u64::from(number);
+    let grants = GRANTS.iter();
+    let grants: Vec<_> = grants
+        .filter(|(place, ..)| kind.is_multiple_of(16) || *place == who)
+        .collect();
+    let (_, start, pages) = *grants[usize::from(kind / 16) % grants.len()];
+    match kind % 8 {
+        // From 2 before the first Page to 1 after the last one.
+        0 => ((start - 2 + number % (pages + 4)).min((1 << 35) - 1), count),
+        // The start of a piece, or one Page before it.
+        1 | 2 => {
+            let piece = (start + number % pages) / PIECE_PAGES * PIECE_PAGES;
+            let first = piece.saturating_sub(number % 2).max(start);
+            (first, count.min(start + pages - first))
+        }
+        _ => {
+            let first = start + number % pages;
+            (first, count.min(start + pages - first))
+        }
+    }
 }
 
 /// Chooses Pages of a program's memory for reading: also in the stack and the archive.
@@ -715,6 +883,20 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
             let answer = world.map(who, at_address, count, access);
             assert_eq!(answer, expected.map(|page| page * PAGE_SIZE));
         }
+        Kind::MapDevice if wanted.is_none() || is_valid(first, count) => {
+            let (physical, count) = device(who, (second.0, address.1), count);
+            let kind = if access == RW { COMBINE } else { REGISTERS };
+            let pages = (physical, count, kind);
+            let (expected, is_open) = model.map_device(&world.fake, who, wanted, pages);
+            let answer = world.map_device(who, physical * PAGE_SIZE, count, kind, at_address);
+            if is_open && answer == Err(Error::LimitReached) {
+                return;
+            }
+            assert_eq!(answer, expected.map(|range| range.first * PAGE_SIZE));
+            if let Ok(range) = expected {
+                model.programs.get_mut(&who).unwrap().devices.push(range);
+            }
+        }
         Kind::Unmap if is_valid(first, count) => {
             let expected = model.unmap(who, first, count);
             assert_eq!(world.unmap(who, first * PAGE_SIZE, count), expected);
@@ -765,7 +947,8 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
                 let address = page * PAGE_SIZE + u64::from(second.1) % PAGE_SIZE;
                 let expected = model.touch(&world.fake, who, page, access);
                 assert_eq!(world.touch(who, address, access), expected, "{page:#x}");
-                if expected && access == RW {
+                let is_device = model.programs[&who].device_at(page).is_some();
+                if expected && access == RW && !is_device {
                     let identity = model.find(who, page).unwrap().page.unwrap();
                     model.contents.insert(identity, marker + page);
                     assert!(world.fake.write(at(who), address, marker + page));
@@ -834,10 +1017,14 @@ fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
     }
 }
 
-/// Runs a sequence. Two of the programs may not share with each other.
-fn run(chunks: usize, limits: [u64; 4], ops: &[Op]) {
-    with_ram(chunks, |world| {
+/// Runs a sequence. Two of the programs may not share with each other. At first, the last
+/// one uses `held` pieces of device memory.
+fn run(chunks: usize, limits: [u64; 4], held: u64, ops: &[Op]) {
+    with_devices(chunks, &DEVICES, |world| {
         let mut model = Model::default();
+        for (place, start, pages) in GRANTS {
+            world.permit(place, start * PAGE_SIZE, pages);
+        }
         for a in PLACES {
             for b in PLACES {
                 if a < b && (a, b) != (1, 64) {
@@ -856,6 +1043,22 @@ fn run(chunks: usize, limits: [u64; 4], ops: &[Op]) {
                 let answer = world.map(who, 0, 12, RW);
                 assert_eq!(answer, expected.map(|page| page * PAGE_SIZE));
             }
+        }
+        if held > 0 {
+            let who = PLACES[3];
+            create(world, &mut model, who, limits);
+            for piece in 0..held {
+                if !model.programs.contains_key(&who) {
+                    break;
+                }
+                let pages = (0x8_1000 + piece * 257 % (63 * 256), 1, COMBINE);
+                let (expected, _) = model.map_device(&world.fake, who, None, pages);
+                let answer = world.map_device(who, pages.0 * PAGE_SIZE, 1, COMBINE, 0);
+                assert_eq!(answer, expected.map(|range| range.first * PAGE_SIZE));
+                let program = model.programs.get_mut(&who).unwrap();
+                program.devices.extend(expected.ok());
+            }
+            model.compare(world);
         }
         for (op, number) in ops.iter().zip(1..) {
             step(world, &mut model, op, limits, number << 40);
@@ -895,8 +1098,9 @@ proptest! {
             2 => 120..500_u64,
             2 => Just(PLENTY),
         ]),
+        held in prop_oneof![3 => Just(0), 2 => 55..=63_u64],
         ops in prop::collection::vec(op(), 1..90),
     ) {
-        run(chunks, limits, &ops);
+        run(chunks, limits, held, &ops);
     }
 }
