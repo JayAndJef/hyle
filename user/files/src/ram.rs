@@ -1,0 +1,508 @@
+//! Keeps all files and folders in RAM.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use core::ops::Bound;
+
+use protocol::Error;
+use protocol::files::{EntryKind, FULL};
+
+use crate::bytes::Bytes;
+use crate::memory;
+use crate::store::{Node, Number, Space, Store};
+
+/// The number of the folder that holds everything else.
+const TOP: Number = Number::MIN;
+
+/// All files and folders, by their numbers. A folder holds only names and numbers, so moving
+/// something never touches what is in it.
+///
+/// They stay until the server ends.
+#[derive(Debug)]
+pub(crate) struct Ram {
+    /// Everything that exists, also files without a name that somebody holds.
+    items: BTreeMap<Number, Item>,
+    /// The highest number so far. None is used twice.
+    last: Number,
+    /// How many Pages there are.
+    limit: u64,
+    /// How many of them count as used: 1 for each item, and 1 for each piece of a file. Only the
+    /// first folders can bring it above the limit.
+    used: u64,
+}
+
+/// A file or folder.
+#[derive(Debug)]
+struct Item {
+    /// When it was last changed.
+    time: u64,
+    /// What is in it.
+    contents: Contents,
+}
+
+/// What is in a file or folder.
+#[derive(Debug)]
+enum Contents {
+    /// A file.
+    File {
+        /// Its bytes.
+        bytes: Bytes,
+        /// How often it is held.
+        holds: u64,
+        /// Whether it lies in a folder.
+        has_name: bool,
+    },
+    /// A folder, with the numbers of what lies in it.
+    Folder(BTreeMap<Box<str>, Number>),
+}
+
+impl Item {
+    /// Returns what the server learns about it.
+    fn node(&self, number: Number) -> Node {
+        let (kind, size) = match &self.contents {
+            Contents::File { bytes, .. } => (EntryKind::File, in_64_bits(bytes.size())),
+            Contents::Folder(_) => (EntryKind::Folder, 0),
+        };
+        Node {
+            number,
+            kind,
+            size,
+            time: self.time,
+        }
+    }
+
+    /// Returns how many Pages it counts.
+    fn pages(&self) -> u64 {
+        let pieces = match &self.contents {
+            Contents::File { bytes, .. } => in_64_bits(bytes.pieces()),
+            Contents::Folder(_) => 0,
+        };
+        pieces.saturating_add(1)
+    }
+}
+
+/// Converts a size. It has 64 bits already.
+fn in_64_bits(size: usize) -> u64 {
+    u64::try_from(size).unwrap_or(u64::MAX)
+}
+
+impl Ram {
+    /// Has only an empty folder. `limit` is how many Pages there are.
+    pub(crate) fn new(limit: u64, time: u64) -> Self {
+        let contents = Contents::Folder(BTreeMap::new());
+        Self {
+            items: BTreeMap::from([(TOP, Item { time, contents })]),
+            last: TOP,
+            limit,
+            used: 1,
+        }
+    }
+
+    /// Adds a file or folder with a number of its own, whether or not there is room.
+    pub(crate) fn add(
+        &mut self,
+        folder: Number,
+        name: &str,
+        kind: EntryKind,
+        time: u64,
+    ) -> Result<Node, Error> {
+        // It would take centuries to reach the highest number.
+        let number = self.last.checked_add(1).ok_or(FULL)?;
+        let (names, changed) = self.folder(folder)?;
+        names.insert(name.into(), number);
+        *changed = time;
+        let contents = match kind {
+            EntryKind::File => Contents::File {
+                bytes: Bytes::default(),
+                holds: 0,
+                has_name: true,
+            },
+            EntryKind::Folder => Contents::Folder(BTreeMap::new()),
+        };
+        let item = Item { time, contents };
+        let node = item.node(number);
+        self.items.insert(number, item);
+        self.last = number;
+        self.used = self.used.saturating_add(1);
+        Ok(node)
+    }
+
+    /// Returns how many Pages are free.
+    const fn free(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    /// Returns what lies in a folder, and its time.
+    fn folder(
+        &mut self,
+        folder: Number,
+    ) -> Result<(&mut BTreeMap<Box<str>, Number>, &mut u64), Error> {
+        match self.items.get_mut(&folder) {
+            Some(Item {
+                time,
+                contents: Contents::Folder(names),
+            }) => Ok((names, time)),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// Returns a file: the item, its bytes, and how often it is held.
+    fn file(&mut self, file: Number) -> Result<OpenFile<'_>, Error> {
+        match self.items.get_mut(&file) {
+            Some(Item {
+                time,
+                contents:
+                    Contents::File {
+                        bytes,
+                        holds,
+                        has_name,
+                    },
+            }) => Ok(OpenFile {
+                time,
+                bytes,
+                holds,
+                has_name,
+            }),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// Notes that something has lost its name. It goes, unless it is a file that somebody holds.
+    fn unlink(&mut self, number: Number) {
+        if let Ok(file) = self.file(number) {
+            *file.has_name = false;
+            if *file.holds > 0 {
+                return;
+            }
+        }
+        self.drop_item(number);
+    }
+
+    /// Frees what a file or folder has used.
+    fn drop_item(&mut self, number: Number) {
+        if let Some(item) = self.items.remove(&number) {
+            self.used = self.used.saturating_sub(item.pages());
+        }
+    }
+}
+
+/// The parts of a file, to change them.
+struct OpenFile<'a> {
+    /// When it was last changed.
+    time: &'a mut u64,
+    /// Its bytes.
+    bytes: &'a mut Bytes,
+    /// How often it is held.
+    holds: &'a mut u64,
+    /// Whether it lies in a folder.
+    has_name: &'a mut bool,
+}
+
+impl Store for Ram {
+    fn top(&mut self) -> Result<Node, Error> {
+        self.look(TOP)
+    }
+
+    fn look(&mut self, number: Number) -> Result<Node, Error> {
+        let item = self.items.get(&number).ok_or(Error::NotFound)?;
+        Ok(item.node(number))
+    }
+
+    fn find(&mut self, folder: Number, name: &str) -> Result<Option<Node>, Error> {
+        let (names, _) = self.folder(folder)?;
+        let number = names.get(name).copied();
+        number.map(|number| self.look(number)).transpose()
+    }
+
+    fn is_empty(&mut self, folder: Number) -> Result<bool, Error> {
+        self.folder(folder).map(|(names, _)| names.is_empty())
+    }
+
+    fn list(
+        &mut self,
+        folder: Number,
+        after: &str,
+        mut each: impl FnMut(&str, Node) -> bool,
+    ) -> Result<(), Error> {
+        let Some(Contents::Folder(names)) = self.items.get(&folder).map(|item| &item.contents)
+        else {
+            return Err(Error::NotFound);
+        };
+        let behind = (Bound::Excluded(after), Bound::Unbounded);
+        for (name, number) in names.range::<str, _>(behind) {
+            let item = self.items.get(number).ok_or(Error::NotFound)?;
+            if !each(name, item.node(*number)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn make(
+        &mut self,
+        folder: Number,
+        name: &str,
+        kind: EntryKind,
+        time: u64,
+    ) -> Result<Node, Error> {
+        if self.free() == 0 {
+            return Err(FULL);
+        }
+        memory::check()?;
+        self.add(folder, name, kind, time)
+    }
+
+    fn remove(&mut self, folder: Number, name: &str, time: u64) -> Result<(), Error> {
+        let (names, changed) = self.folder(folder)?;
+        let number = names.remove(name).ok_or(Error::NotFound)?;
+        *changed = time;
+        self.unlink(number);
+        Ok(())
+    }
+
+    fn rename(
+        &mut self,
+        (from, old): (Number, &str),
+        (to, new): (Number, &str),
+        time: u64,
+    ) -> Result<(), Error> {
+        memory::check()?;
+        // Nothing may have changed if this one does not exist.
+        self.folder(to)?;
+        let (names, changed) = self.folder(from)?;
+        let number = names.remove(old).ok_or(Error::NotFound)?;
+        *changed = time;
+        let (names, changed) = self.folder(to)?;
+        let replaced = names.insert(new.into(), number);
+        *changed = time;
+        if let Some(replaced) = replaced {
+            self.unlink(replaced);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, file: Number, position: u64, bytes: &mut [u8]) -> Result<usize, Error> {
+        let file = self.file(file)?;
+        // No file has bytes so far behind.
+        let position = usize::try_from(position).unwrap_or(usize::MAX);
+        Ok(file.bytes.read(position, bytes))
+    }
+
+    fn write(
+        &mut self,
+        file: Number,
+        position: u64,
+        bytes: &[u8],
+        time: u64,
+    ) -> Result<usize, Error> {
+        let room = usize::try_from(self.free()).unwrap_or(usize::MAX);
+        let position = usize::try_from(position).map_err(|_| FULL)?;
+        let file = self.file(file)?;
+        let before = file.bytes.pieces();
+        let count = file.bytes.write(position, bytes, room);
+        if count == 0 {
+            return Err(FULL);
+        }
+        *file.time = time;
+        let added = file.bytes.pieces().saturating_sub(before);
+        self.used = self.used.saturating_add(in_64_bits(added));
+        Ok(count)
+    }
+
+    fn clear(&mut self, file: Number, time: u64) -> Result<(), Error> {
+        let file = self.file(file)?;
+        let freed = file.bytes.pieces();
+        *file.bytes = Bytes::default();
+        *file.time = time;
+        self.used = self.used.saturating_sub(in_64_bits(freed));
+        Ok(())
+    }
+
+    fn hold(&mut self, file: Number) -> Result<(), Error> {
+        let file = self.file(file)?;
+        *file.holds = file.holds.saturating_add(1);
+        Ok(())
+    }
+
+    fn release(&mut self, number: Number) -> Result<(), Error> {
+        let file = self.file(number)?;
+        *file.holds = file.holds.saturating_sub(1);
+        if *file.holds == 0 && !*file.has_name {
+            self.drop_item(number);
+        }
+        Ok(())
+    }
+
+    fn space(&mut self) -> Result<Space, Error> {
+        Ok(Space {
+            pages: self.limit,
+            free: self.free(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::ToOwned;
+    use std::string::String;
+    use std::vec::Vec;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Checks that the count of the Pages is right, and that nothing without a name is left
+    /// unless somebody holds it.
+    fn check(ram: &Ram) {
+        let used: u64 = ram.items.values().map(Item::pages).sum();
+        assert_eq!(ram.used, used);
+        let mut named: Vec<Number> = Vec::from([TOP]);
+        for item in ram.items.values() {
+            if let Contents::Folder(names) = &item.contents {
+                named.extend(names.values());
+            }
+        }
+        named.sort_unstable();
+        for (number, item) in &ram.items {
+            let has_name = named.binary_search(number).is_ok();
+            if let Contents::File {
+                holds,
+                has_name: noted,
+                ..
+            } = &item.contents
+            {
+                assert_eq!(*noted, has_name);
+                assert!(has_name || *holds > 0);
+            } else {
+                assert!(has_name);
+            }
+        }
+        named.dedup();
+        let with_names = named.iter().filter(|number| ram.items.contains_key(number));
+        assert_eq!(with_names.count(), named.len(), "a name leads nowhere");
+    }
+
+    /// Returns the names in the top folder.
+    fn names(ram: &mut Ram, after: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        ram.list(TOP, after, |name, _| {
+            names.push(name.to_owned());
+            true
+        })
+        .unwrap();
+        names
+    }
+
+    #[test]
+    fn a_held_file_stays_without_its_name() {
+        let mut ram = Ram::new(4, 0);
+        let file = ram.make(TOP, "a", EntryKind::File, 5).unwrap().number;
+        ram.hold(file).unwrap();
+        ram.hold(file).unwrap();
+        assert_eq!(ram.write(file, 0, b"text", 6), Ok(4));
+        ram.remove(TOP, "a", 7).unwrap();
+        assert_eq!(ram.find(TOP, "a"), Ok(None));
+        assert_eq!(ram.look(TOP).unwrap().time, 7);
+        let mut text = [0; 9];
+        assert_eq!(ram.read(file, 1, &mut text), Ok(3));
+        assert_eq!(&text[..3], b"ext");
+        check(&ram);
+        ram.release(file).unwrap();
+        assert_eq!(ram.free(), 1);
+        ram.release(file).unwrap();
+        assert_eq!(ram.free(), 3);
+        assert_eq!(ram.look(file), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn renaming_replaces_and_keeps_the_number() {
+        let mut ram = Ram::new(9, 0);
+        let folder = ram.make(TOP, "f", EntryKind::Folder, 1).unwrap().number;
+        let file = ram.make(TOP, "a", EntryKind::File, 1).unwrap().number;
+        let old = ram.make(folder, "b", EntryKind::File, 1).unwrap().number;
+        ram.rename((TOP, "a"), (folder, "b"), 8).unwrap();
+        let found = ram.find(folder, "b").unwrap().unwrap();
+        assert_eq!((found.number, found.time), (file, 1));
+        assert_eq!(ram.look(old), Err(Error::NotFound));
+        assert_eq!(ram.look(TOP).unwrap().time, 8);
+        assert_eq!(ram.look(folder).unwrap().time, 8);
+        check(&ram);
+    }
+
+    #[test]
+    fn a_list_is_in_the_order_of_the_bytes() {
+        let mut ram = Ram::new(9, 0);
+        for name in ["b", "ä", "B", "a", "ab"] {
+            ram.make(TOP, name, EntryKind::File, 0).unwrap();
+        }
+        assert_eq!(names(&mut ram, ""), ["B", "a", "ab", "b", "ä"]);
+        // The name behind which it begins need not exist.
+        assert_eq!(names(&mut ram, "aa"), ["ab", "b", "ä"]);
+        assert_eq!(names(&mut ram, "ä"), [""; 0]);
+    }
+
+    #[test]
+    fn without_room_nothing_changes() {
+        let mut ram = Ram::new(3, 0);
+        let file = ram.make(TOP, "a", EntryKind::File, 1).unwrap().number;
+        assert_eq!(ram.write(file, 4096, b"x", 2), Err(FULL));
+        assert_eq!(ram.write(file, 4095, b"xy", 3), Ok(1));
+        assert_eq!(ram.write(file, 4096, b"y", 4), Err(FULL));
+        assert_eq!(ram.make(TOP, "b", EntryKind::Folder, 5), Err(FULL));
+        assert_eq!(ram.look(file).unwrap().time, 3);
+        assert_eq!(ram.look(TOP).unwrap().time, 1);
+        check(&ram);
+        ram.clear(file, 6).unwrap();
+        assert_eq!(ram.free(), 1);
+        // What was there before does not come back.
+        assert_eq!(ram.write(file, 4000, b"x", 7), Ok(1));
+        let mut bytes = [1; 4096];
+        assert_eq!(ram.read(file, 0, &mut bytes), Ok(4001));
+        assert!(bytes[..4000].iter().all(|byte| *byte == 0));
+        // The room for the first folder can be missing from the start.
+        let space = Ram::new(0, 0).space();
+        assert_eq!(space, Ok(Space { pages: 0, free: 0 }));
+    }
+
+    proptest! {
+        /// Whatever happens, the count of the Pages is right.
+        #[test]
+        fn the_count_stays_right(
+            steps in prop::collection::vec((0..7, 0..4_usize, 0..4_usize, 0..20_000_usize), 1..60),
+        ) {
+            const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+            let mut ram = Ram::new(16, 0);
+            let folder = ram.make(TOP, "folder", EntryKind::Folder, 0).unwrap().number;
+            let mut held = Vec::new();
+            for (step, first, second, size) in steps {
+                let (from, to) = ([TOP, folder][first % 2], [TOP, folder][second % 2]);
+                let (old, new) = (NAMES[first], NAMES[second]);
+                let found = ram.find(from, old).unwrap().map(|node| node.number);
+                match (step, found) {
+                    (0, None) => {
+                        let is_full = ram.free() == 0;
+                        prop_assert_eq!(ram.make(from, old, EntryKind::File, 0).is_err(), is_full);
+                    }
+                    (1, Some(_)) => ram.remove(from, old, 0).unwrap(),
+                    (2, Some(_)) if (from, old) != (to, new) => {
+                        ram.rename((from, old), (to, new), 0).unwrap();
+                    }
+                    (3, Some(file)) => {
+                        let _ = ram.write(file, size as u64, &[1; 9000], 0);
+                    }
+                    (4, Some(file)) => ram.clear(file, 0).unwrap(),
+                    (5, Some(file)) => {
+                        ram.hold(file).unwrap();
+                        held.push(file);
+                    }
+                    (6, _) => if let Some(file) = held.pop() {
+                        ram.release(file).unwrap();
+                    },
+                    _ => {}
+                }
+                check(&ram);
+                prop_assert!(ram.used <= ram.limit);
+            }
+        }
+    }
+}
