@@ -914,8 +914,12 @@ impl TypedAnswer for Answer {
                     is_steady: steady == 1,
                 }))
             }
-            Request::Creator { .. } => {
+            Request::Creator { program } => {
                 let [creator] = message.results()?;
+                // Only `init` has none.
+                if (creator == 0) != (*program == ProgramNumber::INIT.get()) {
+                    return Err(Failure::Malformed);
+                }
                 let creator = match creator {
                     0 => None,
                     _ => Some(ProgramNumber::new(creator).ok_or(Failure::Malformed)?),

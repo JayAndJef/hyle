@@ -186,7 +186,7 @@ Errors, in order:
 2. The address in the caller is no multiple of 4,096: `InvalidArgument` with 3.
 3. `pages` is not from 1 to 64, or `access` is not 1, 3 or 5: `InvalidArgument` with 4.
 4. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
-5. A Page of the caller is not its memory, or lies in a range that another program shares with it: `NotFound`.
+5. A Page of the caller is not its memory, lies in a range that another program shares with it, or belongs to a device: `NotFound`.
 6. Something in the target range is in use: `AlreadyExists`.
 7. The new program would have more than its limit, or more than 128 ranges: `LimitReached`.
 8. There is not enough free RAM: `OutOfMemory`.
@@ -235,7 +235,7 @@ The caller never sees an answer, because it has ended. If another program has ca
 | Request | The program | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The answer comes at once. The program and its family are then Ending, but not all of them are gone yet. `wait` says when they are.
+The answer comes at once. The program is then Ending, and its family [follows step by step](#how-a-program-ends). `wait` says when all of them are gone.
 
 If the program is Ending or has ended already, nothing changes. Its result stays until `wait` has returned it. If a program that is still new is stopped, it also leaves a result.
 
@@ -442,7 +442,7 @@ Errors, in order: the program is not one of the caller: `NotFound`. It is not ne
 | Request | A number, or 0 to begin | 0 | 0 | 0 |
 | Answer | The program with the next higher number, or 0 if there is none | Its state: 1 for New, 2 for Running, 3 for Ending, 4 for Ended | How many Pages count for it, as [`usage`](memory-server.md#usage) says | Its creator, or 0 for `init` |
 
-The number in the request need not name a program. For a program that has ended, word 3 is 80, and 0 in the time until its creator gets its limit back. If there is no next program, all words are 0. Between two requests, programs can begin and end. So a list made with many requests shows no single moment.
+The number in the request need not name a program. While a program is Ending, word 3 becomes smaller step by step, down to 0. Once it is Ended, it is 80. A program further down in a family that ends is not listed any more when it has been cleaned up. If there is no next program, all words are 0. Between two requests, programs can begin and end. So a list made with many requests shows no single moment.
 
 Error: the caller does not have `inspect`: `NotAllowed`.
 

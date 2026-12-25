@@ -5,8 +5,8 @@
 
 use protocol::common::DESCRIBE;
 use protocol::memory::{
-    ARCHIVE_START, CHOICE_START, MAP, MAP_END, MAP_SHARED, MAP_START, PAGE_SIZE, SHARE, STACK_END,
-    STACK_START, UNMAP, USAGE,
+    ARCHIVE_START, CHOICE_START, MAP, MAP_DEVICE, MAP_END, MAP_SHARED, MAP_START, PAGE_SIZE, SHARE,
+    STACK_END, STACK_START, UNMAP, USAGE,
 };
 use protocol::{Argument, Error};
 use root::fake::{ChunkState, Fake, Object};
@@ -403,11 +403,11 @@ fn neighbours_with_another_access_are_two_ranges() {
 // The operations.
 
 #[test]
-fn describe_says_protocol_1_version_1() {
+fn describe_says_protocol_1_version_2() {
     alone(PLENTY, |world| {
-        assert_eq!(world.ask(7, DESCRIBE, [0; 4]), Ok([1, 1, 0, 0]));
+        assert_eq!(world.ask(7, DESCRIBE, [0; 4]), Ok([1, 2, 0, 0]));
         assert_eq!(world.ask(7, 1, [0; 4]), Err(Error::UnknownOperation));
-        for operation in [2, 15, 21] {
+        for operation in [2, 15, 22] {
             assert_eq!(
                 world.ask(7, operation, [0; 4]),
                 Err(Error::UnknownOperation)
@@ -429,6 +429,7 @@ fn words_that_are_not_used_must_be_0() {
             (MAP_SHARED, 3),
             (USAGE, 0),
             (USAGE, 3),
+            (MAP_DEVICE, 3),
         ] {
             let mut words = [0; 4];
             words[unused] = 1;
