@@ -379,6 +379,7 @@ The argument of `begin` is one number. The words of a command could also be fetc
 Decoding the keyboard, drawing a font and taking escape codes apart are solved problems. So `keyboard` uses `pc-keyboard`, `screen` uses `spleen-font`, and `terminal` uses `vte`. For the disk, `redoxfs` 0.9.0 is planned. All work without `std`, and have a licence that fits to ours.
 
 - **We call a library directly, or not at all.** If it needed a layer of ours to fit, we would have to understand both.
+- **Of `spleen-font`, only the font files are used.** In 0.2.0, its functions misread the smallest size, and do not find characters that share a shape, such as `A`. So `screen` reads the files itself.
 - **Never in `abi`, `kcore`, `kernel` or `root`,** and each only in one server. So a mistake in one harms only that server.
 - **The exact version stands in `Cargo.toml`.** We read what a new version changes before we take it.
 
