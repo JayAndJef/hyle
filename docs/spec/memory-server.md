@@ -154,8 +154,8 @@ Errors, in order:
 1. The physical address is not a multiple of 4,096, or is 2^47 or more: `InvalidArgument` with 1.
 2. `pages` is not from 1 to 256, or `kind` is above 1: `InvalidArgument` with 2.
 3. The address is not valid, or the range would end too high: `InvalidArgument` with 3.
-4. Not all of these Pages lie in one range that the program may use: `NotAllowed`.
-5. The program has mapped one of the Pages already, or something in the target range is in use: `AlreadyExists`.
+4. Not all of these Pages lie in one range that the program may use, or they go beyond 2^47: `NotAllowed`. Two ranges directly behind each other are still two.
+5. The program has mapped one of the Pages already, with either `kind`, or something in the target range is in use: `AlreadyExists`.
 6. The program would have more than its limit, more than 128 ranges, or more than 64 of device memory: `LimitReached`.
 7. The root program cannot keep the pieces for it: `LimitReached`. It divides device memory into pieces of 1 MiB, which start at multiples of 1 MiB, and can keep 63 for all programs together. A range needs every piece in which one of its Pages lies, and several ranges can lie in the same piece. If the pieces lie far apart, there can be fewer.
 8. There is not enough free RAM for PageTables: `OutOfMemory`. This also happens if no place is left for the range at any address.
