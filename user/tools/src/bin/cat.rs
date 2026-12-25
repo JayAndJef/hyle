@@ -1,10 +1,5 @@
-//! The program `cat`. It ends at once, because nothing is written yet.
+//! The program `cat`: prints files.
 #![no_std]
 #![no_main]
 
-runtime::main!(main);
-
-/// Returns a code for "not written yet".
-const fn main(_argument: u64) -> u64 {
-    1
-}
+runtime::command!(tools::cat);

@@ -1,0 +1,458 @@
+//! A computer on paper, with a small shell that runs one tool after the other.
+
+use std::cell::{Cell, RefCell};
+use std::num::NonZeroU64;
+
+use abi::SlotName;
+use protocol::files::{Create, EntryKind, How, Rights};
+use protocol::start_page::{self, Streams};
+use protocol::{Error, Message, Name, ProgramNumber};
+use runtime::clients::Clients;
+use runtime::command::Command;
+use runtime::files::Files;
+use runtime::kernel::Received;
+use runtime::links::Links;
+use runtime::root::Root;
+use runtime::stand_in::root::RootStandIn;
+use runtime::stand_in::{Client, Network, Node, Reachable, StandIn};
+
+use crate::files_on_paper::FilesOnPaper;
+use crate::others_on_paper::{Clock, Console, ERRORS, INPUT, OUTPUT, Power};
+
+/// The time of every file: midnight on 28 June 2026.
+pub const TIME: u64 = 1_782_604_800;
+
+/// What programs reach the root program with.
+pub type Calls = Node<'static, 'static>;
+
+/// What a server reaches the root program with.
+type ServerCalls = Client<'static, RootStandIn>;
+
+/// How a tool has ended, and what it has printed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub result: u64,
+    pub out: String,
+    pub errors: String,
+}
+
+/// Lets a test see the requests of the tools to a server, and refuse some of them.
+struct Watched {
+    server: &'static dyn Reachable,
+    /// The labels of the requests, without those of `init`.
+    labels: RefCell<Vec<u64>>,
+    /// Refuses one request with this label, after so many others with it.
+    refusal: Cell<Option<(u64, usize, Error)>>,
+}
+
+impl Reachable for Watched {
+    fn call(
+        &self,
+        client: ProgramNumber,
+        request: Message,
+        target: Option<SlotName>,
+    ) -> Result<Received, abi::Error> {
+        if client != ProgramNumber::INIT {
+            self.labels.borrow_mut().push(request.label);
+            if let Some((label, count, error)) = self.refusal.get()
+                && label == request.label
+            {
+                if let Some(rest) = count.checked_sub(1) {
+                    self.refusal.set(Some((label, rest, error)));
+                } else {
+                    self.refusal.set(None);
+                    let answer = error.encode();
+                    return Ok(Received {
+                        badge: 0,
+                        label: answer.label,
+                        words: answer.words,
+                        has_capability: false,
+                        is_signal: false,
+                    });
+                }
+            }
+        }
+        self.server.call(client, request, target)
+    }
+
+    fn tell_of_ends(&self) {
+        self.server.tell_of_ends();
+    }
+}
+
+/// The computer. Its parts stay until the test ends, so that they can point to each other.
+pub struct World {
+    pub root: &'static StandIn<RootStandIn>,
+    network: &'static Network<'static>,
+    files: &'static Watched,
+    console: &'static StandIn<Console<ServerCalls>>,
+    clock: &'static StandIn<Clock>,
+    power: &'static StandIn<Power>,
+    /// The links of `init`, which starts all tools.
+    init: &'static Links<Calls>,
+    /// The number of the next tool.
+    next: Cell<u64>,
+    /// The current folder.
+    folder: RefCell<String>,
+    rights: Cell<Rights>,
+}
+
+fn keep<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
+}
+
+pub fn name(text: &str) -> Name {
+    Name::new(text).unwrap()
+}
+
+impl World {
+    /// Has only the folders `/bin` and `/home`, and is in the second one.
+    pub fn new() -> Self {
+        Self::with_limit(100_000)
+    }
+
+    /// Does the same with so many Pages for files.
+    pub fn with_limit(limit: usize) -> Self {
+        let root = keep(StandIn::root());
+        let network = keep(Network::new(root));
+        let server_root = |number| Root::with_calls(root.client(number));
+
+        // This is the only place that knows which file server it is.
+        let files = FilesOnPaper::new(server_root(2), root.notification(), limit, TIME);
+        let files = keep(StandIn::new(files));
+
+        let files = keep(Watched {
+            server: files,
+            labels: RefCell::default(),
+            refusal: Cell::new(None),
+        });
+        let console = keep(StandIn::new(Console {
+            clients: Clients::new(server_root(3), root.notification()).unwrap(),
+            columns: None,
+            input: [].into(),
+            output: Vec::new(),
+            errors: Vec::new(),
+            refusal: None,
+        }));
+        let clock = keep(StandIn::new(Clock {
+            now: TIME + 61,
+            ..Clock::default()
+        }));
+        let power = keep(StandIn::new(Power::default()));
+        network.add(2, name("files"), files).unwrap();
+        network.add(3, name("terminal/1"), console).unwrap();
+        network.add(4, name("clock"), clock).unwrap();
+        network.add(5, name("power"), power).unwrap();
+        Self {
+            root,
+            network,
+            files,
+            console,
+            clock,
+            power,
+            init: keep(Links::new(network.root(1))),
+            next: Cell::new(100),
+            folder: RefCell::new("/home".into()),
+            rights: Cell::new(Rights::ReadWrite),
+        }
+    }
+
+    /// Makes files and folders in `/home`. A path with `/` at its end is a folder, and a file
+    /// has its own path as its contents. Folders on the way are made too.
+    pub fn with(paths: &[&str]) -> Self {
+        let world = Self::new();
+        for path in paths {
+            world.add(path);
+        }
+        world
+    }
+
+    /// Makes one of these.
+    pub fn add(&self, path: &str) {
+        for (end, _) in path.match_indices('/') {
+            // It can exist already.
+            let _ = self.files().make_folder(&self.at(&path[..end]));
+        }
+        if !path.ends_with('/') {
+            self.write(path, path.as_bytes());
+        }
+    }
+
+    /// Makes a file with these contents.
+    pub fn write(&self, path: &str, contents: &[u8]) {
+        let how = How::Write {
+            also_read: false,
+            append: false,
+            create: Create::IfMissing,
+            empty: true,
+        };
+        let opened = self.files().open(&self.at(path), how).unwrap();
+        opened.stream.write(contents).unwrap();
+        opened.stream.close().unwrap();
+    }
+
+    /// Returns the contents of a file.
+    pub fn read(&self, path: &str) -> Vec<u8> {
+        self.files().read_all(&self.at(path)).unwrap()
+    }
+
+    /// Returns the files as `init` sees them.
+    pub fn files(&self) -> Files<'static, Calls> {
+        Files::new(self.init.get(name("files")).unwrap())
+    }
+
+    /// Returns a path as `init` has to write it.
+    fn at(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            path.into()
+        } else {
+            format!("{}/{path}", self.folder.borrow())
+        }
+    }
+
+    /// Returns everything that is in a folder, with the contents of the files. Folders end with
+    /// `/`.
+    pub fn tree(&self, folder: &str) -> Vec<(String, String)> {
+        let mut tree = Vec::new();
+        let mut rest = vec![String::new()];
+        while let Some(path) = rest.pop() {
+            for entry in self
+                .files()
+                .list(&self.at(&format!("{folder}/{path}")))
+                .unwrap()
+            {
+                let inner = format!("{path}{}", entry.name);
+                if entry.kind == EntryKind::Folder {
+                    rest.push(format!("{inner}/"));
+                    tree.push((format!("{inner}/"), String::new()));
+                } else {
+                    let contents = self.read(&format!("{folder}/{inner}"));
+                    tree.push((inner, String::from_utf8_lossy(&contents).into()));
+                }
+            }
+        }
+        tree.sort();
+        tree
+    }
+
+    /// Returns the paths of everything in `/home`, with one space between two.
+    pub fn paths(&self) -> String {
+        let tree = self.tree("/home");
+        let paths: Vec<_> = tree.into_iter().map(|(path, _)| path).collect();
+        paths.join(" ")
+    }
+
+    /// Changes the folder in which the tools begin.
+    pub fn go_to(&self, folder: &str) {
+        *self.folder.borrow_mut() = folder.into();
+    }
+
+    /// Lets tools only read files from now on.
+    pub fn forbid_changes(&self) {
+        self.rights.set(Rights::Read);
+    }
+
+    /// Makes the console a terminal with so many columns.
+    pub fn set_columns(&self, columns: u64) {
+        self.console.server().columns = Some(columns);
+    }
+
+    /// Sets what each `read` of the next tool returns.
+    pub fn type_in(&self, pieces: &[&str]) {
+        let pieces = pieces.iter().map(|piece| piece.as_bytes().to_vec());
+        self.console.server().input = pieces.collect();
+    }
+
+    /// Lets the console refuse all output from now on.
+    pub fn refuse_output(&self, error: Error) {
+        self.console.server().refusal = Some(error);
+    }
+
+    /// Lets the file server refuse one request with this number, after so many others with it.
+    /// `protocol` is that of the request.
+    pub fn refuse(&self, protocol: u16, operation: u16, after: usize, error: Error) {
+        let label = u64::from(protocol) << 16 | u64::from(operation);
+        self.files.refusal.set(Some((label, after, error)));
+    }
+
+    /// Returns how many requests with this number the tools have sent to the file server.
+    pub fn count(&self, protocol: u16, operation: u16) -> usize {
+        let label = u64::from(protocol) << 16 | u64::from(operation);
+        let labels = self.files.labels.borrow();
+        labels.iter().filter(|other| **other == label).count()
+    }
+
+    /// Lets the clock refuse everything from now on.
+    pub fn refuse_time(&self, error: Error) {
+        self.clock.server().refusal = Some(error);
+    }
+
+    /// Returns for how long the tools wanted to sleep.
+    pub fn pauses(&self) -> Vec<u32> {
+        self.clock.server().pauses.clone()
+    }
+
+    /// Returns how often a tool wanted to restart the computer.
+    pub fn restarts(&self) -> u32 {
+        self.power.server().restarts
+    }
+
+    /// Ends a server: 2 for the files, 3 for the console, 4 for the clock, 5 for the power
+    /// server.
+    pub fn end(&self, server: u64) {
+        self.network.end(server);
+    }
+
+    /// Runs a line of words with spaces between them, as a shell would. `''` is an empty word.
+    /// `< file`, `> file` and `>> file` work too.
+    pub fn run(&self, line: &str) -> Ran {
+        let Line {
+            words,
+            input,
+            output,
+        } = Line::read(line);
+        self.run_with(&words, input, output)
+    }
+
+    /// Runs a command with these words, which can also contain spaces.
+    pub fn run_words(&self, words: &[&str]) -> Ran {
+        self.run_with(words, None, None)
+    }
+
+    fn run_with(&self, words: &[&str], input: Option<&str>, output: Option<(&str, bool)>) -> Ran {
+        let program = self.next.replace(self.next.get() + 1);
+        let number = ProgramNumber::new(program).unwrap();
+        let files = self.files();
+        files
+            .let_into(number, "/", &self.folder.borrow(), self.rights.get())
+            .unwrap();
+        // Opens a file for the tool.
+        let open = |path: &str, how| {
+            let stream = files.open(&self.at(path), how).unwrap().stream;
+            stream.let_in(number).unwrap();
+            stream.close().unwrap();
+            stream_at("files", stream.number())
+        };
+        let stdin = input.and_then(|path| open(path, How::Read));
+        let stdout = output.and_then(|(path, append)| {
+            open(
+                path,
+                How::Write {
+                    also_read: false,
+                    append,
+                    create: Create::IfMissing,
+                    empty: !append,
+                },
+            )
+        });
+        let streams = Streams {
+            stdin: stdin.or(stream_at("terminal/1", INPUT)),
+            stdout: stdout.or(stream_at("terminal/1", OUTPUT)),
+            stderr: stream_at("terminal/1", ERRORS),
+        };
+        self.run_program(program, words, streams)
+    }
+
+    /// Runs a tool with these streams.
+    pub fn run_with_streams(&self, words: &[&str], streams: Streams) -> Ran {
+        let program = self.next.replace(self.next.get() + 1);
+        self.run_program(program, words, streams)
+    }
+
+    fn run_program(&self, program: u64, words: &[&str], streams: Streams) -> Ran {
+        let command = Command::new(self.network.root(program), streams);
+        let result = start(&command, words);
+        self.network.end(program);
+        let mut console = self.console.server();
+        let mut take = |from: fn(&mut Console<ServerCalls>) -> &mut Vec<u8>| {
+            String::from_utf8(std::mem::take(from(&mut console))).unwrap()
+        };
+        Ran {
+            result,
+            out: take(|console| &mut console.output),
+            errors: take(|console| &mut console.errors),
+        }
+    }
+
+    /// Runs a line that prints nothing and returns 0.
+    #[track_caller]
+    pub fn quietly(&self, line: &str) {
+        assert_eq!(self.run(line), ran(0, "", ""), "{line}");
+    }
+
+    /// Runs a line that prints only this message, and returns 1.
+    #[track_caller]
+    pub fn fails(&self, line: &str, message: &str) {
+        let message = format!("{message}\n");
+        assert_eq!(self.run(line), ran(1, "", &message), "{line}");
+    }
+}
+
+/// Shortens a comparison.
+pub fn ran(result: u64, out: &str, errors: &str) -> Ran {
+    Ran {
+        result,
+        out: out.into(),
+        errors: errors.into(),
+    }
+}
+
+/// Names a stream for a start page.
+pub fn stream_at(service: &str, number: u64) -> Option<start_page::Stream> {
+    Some(start_page::Stream {
+        service: name(service),
+        number: NonZeroU64::new(number)?,
+    })
+}
+
+/// A command with its redirections.
+pub struct Line<'a> {
+    pub words: Vec<&'a str>,
+    pub input: Option<&'a str>,
+    /// A file, and whether the output is added at its end.
+    pub output: Option<(&'a str, bool)>,
+}
+
+impl<'a> Line<'a> {
+    pub fn read(line: &'a str) -> Self {
+        let mut read = Self {
+            words: Vec::new(),
+            input: None,
+            output: None,
+        };
+        let mut words = line.split_whitespace();
+        while let Some(word) = words.next() {
+            match word {
+                "<" => read.input = words.next(),
+                ">" | ">>" => read.output = Some((words.next().unwrap(), word == ">>")),
+                "''" => read.words.push(""),
+                word => read.words.push(word),
+            }
+        }
+        read
+    }
+}
+
+/// Calls the tool with this name. `spin` is not among them, because it never returns.
+fn start(command: &Command<Calls>, words: &[&str]) -> u64 {
+    let all = words.iter().copied();
+    match words[0] {
+        "ls" => tools::ls(command, all),
+        "cat" => tools::cat(command, all),
+        "cp" => tools::cp(command, all),
+        "mv" => tools::mv(command, all),
+        "rm" => tools::rm(command, all),
+        "mkdir" => tools::mkdir(command, all),
+        "clear" => tools::clear(command, all),
+        "echo" => tools::echo(command, all),
+        "ps" => tools::ps(command, all),
+        "free" => tools::free(command, all),
+        "date" => tools::date(command, all),
+        "sleep" => tools::sleep(command, all),
+        "reboot" => tools::reboot(command, all),
+        "crash" => tools::crash(command, all),
+        // Only with a wrong argument.
+        "spin" if words.len() > 1 => tools::spin(command, all),
+        other => panic!("there is no tool {other}"),
+    }
+}
