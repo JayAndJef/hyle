@@ -22,10 +22,6 @@
 //! - Nobody repeats an admission while 64 of its own wait.
 //! - If a program has ended while it waited for room, the server hears of it at once.
 //!
-//! One rule is left to `endings`: a program that has asked something before sends a request
-//! before it ends, if an admission waits for it. See
-//! `a_program_that_ends_before_its_next_request_leaves_the_new_admission`.
-//!
 //! **Which cases come** is part of the test: it fails if one of [`CASES`] never came.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
@@ -50,7 +46,7 @@ const MAX_PROGRAMS: usize = 45;
 const NOBODY: u64 = 1_000_000;
 
 /// The cases that must come in every run, however rare they are.
-const CASES: [&str; 36] = [
+const CASES: [&str; 37] = [
     "a pipe is gone",
     "a program uses its admissions",
     "a request ends an older one",
@@ -67,6 +63,7 @@ const CASES: [&str; 36] = [
     "ended: a reader that waits",
     "ended: a writer that waits",
     "ended: before its first request, with an admission",
+    "ended: after a request, with a new admission",
     "ended: noticed later",
     "ended: noticed later, a reader that waits",
     "kind: not found",
@@ -353,12 +350,11 @@ impl<'w, 'a> Runner<'w, 'a> {
         let mut now = now;
         for number in &family {
             if self.model.is_admitted(*number) {
-                if self.known.contains(number) {
-                    self.send(*number, DESCRIBE, &[], &[]);
+                self.model.count(if self.known.contains(number) {
+                    "ended: after a request, with a new admission"
                 } else {
-                    let case = "ended: before its first request, with an admission";
-                    self.model.count(case);
-                }
+                    "ended: before its first request, with an admission"
+                });
             }
             now |= self.model.waits_for_room(*number);
         }
