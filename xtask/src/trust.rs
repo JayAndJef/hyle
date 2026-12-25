@@ -20,12 +20,13 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 20] = [
+const GUARDED: [&str; 21] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
     "crates/kcore/tests",
     "crates/kcore/proofs",
+    "crates/settings/tests",
     "user/example/tests",
     "user/system-test",
     "user/ktest",

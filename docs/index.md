@@ -17,6 +17,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `crates/abi` | Definitions shared by the kernel and programs, such as system call numbers |
 | `crates/archive` | Writing and reading the [archive](spec/archive.md), the file with other programs |
 | `crates/protocol` | What all servers and clients share: [requests, answers and errors](spec/protocol.md) as Rust types |
+| `crates/settings` | Reading the two files with [settings](spec/settings.md) |
 | `kernel` | The kernel itself: boot, CPU-specific code, and the wiring around `kcore` |
 | `user/runtime` | The library on which every program is built: its start, the system calls, [the requests to the root program, and the loop of a server](design/runtime.md) |
 | `user/root` | The root program, the first one that the kernel starts. It holds [the memory server and the process server](design/root.md) |
@@ -49,4 +50,4 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 
 ## API reference
 
-The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`files`](api/files/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
+The reference is generated from the source code: [`kcore`](api/kcore/index.html), [`abi`](api/abi/index.html), [`archive`](api/archive/index.html), [`protocol`](api/protocol/index.html), [`settings`](api/settings/index.html), [`runtime`](api/runtime/index.html), [`example`](api/example/index.html), [`log`](api/log/index.html), [`clock`](api/clock/index.html), [`files`](api/files/index.html), [`init`](api/init/index.html), [`keyboard`](api/keyboard/index.html), [`power`](api/power/index.html), [`screen`](api/screen/index.html), [`shell`](api/shell/index.html), [`terminal`](api/terminal/index.html), [`tools`](api/tools/index.html), [`system-test`](api-system-test/system_test/index.html), [`ktest`](api-ktest/ktest/index.html) and [`kernel`](api-kernel/kernel/index.html).
