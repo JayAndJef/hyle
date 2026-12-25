@@ -14,7 +14,7 @@ This page says how the root program does what [the memory server](../spec/memory
 | `memory` | Ranges, PageTables, shares, limits, page faults | On the host |
 | `programs` | Programs, services, news about ended programs | On the host |
 | `slots` | Which slot holds what | On the host |
-| `Machine`, a trait | What changes RAM and mappings | |
+| `Machine`, a trait | What changes RAM, device memory and mappings | |
 | `ProgramMachine`, a trait | What changes Threads, Endpoints, small objects and connections | |
 | `Fake`, for tests | Carries them out on paper, and panics if the kernel would refuse | |
 | `Real`, in the program | Carries them out with system calls | In QEMU |
@@ -27,7 +27,7 @@ The library has no `unsafe` and makes no system call. It decides, and `Machine` 
 
 There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-server.md#the-life-of-a-program). So their number is known only at the start.
 
-- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.6 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.1 KiB, and the loop the rest.
+- **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.8 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.4 KiB, and the loop the rest.
 - **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, interrupts, objects and connections. These are 76 of its 127 slots. The own table of the root program needs one slot for each place.
 - **Rooms for borrowed Pages** are CapTables of 8 KiB with 127 places. Each needs a slot in the own table, which follows from the number of its block. The table from the kernel has [one slot for each Page of RAM](#slots), rounded down to a power of two, so there is room for one for every 2 Pages. If there are too few slots, the root program leaves some of the RAM unused.
 - **No request looks at everything known about all programs.** The numbers of all programs lie in one short list, which can be searched. The services lie in a list that is sorted by their names, and so do the programs that wait for one. Whoever has created, watched or connected to a program is found through links between the programs, and not by looking at all of them.
@@ -80,6 +80,10 @@ impl Memory {
 
     /// How many Pages of RAM belong to nobody.
     fn free_pages(&self) -> u64;
+    /// How many Pages count for a program, or 0 if there is none.
+    fn used_pages(&self, place: Place) -> u64;
+    /// Whether the kernel has given all of this to the root program, as device memory.
+    fn has_device_memory(&self, range: DeviceRange) -> bool;
     /// Gives `init` the archive, after `create`.
     fn add_archive(&mut self, machine: &mut impl Machine, place: Place, pages: u32) -> Result<(), Error>;
     /// The frames for the Thread and the objects of a program.
@@ -93,7 +97,7 @@ impl Memory {
 
 `programs` uses these functions through the trait `MemoryServer`. The tests use the real memory server too.
 
-`Others` is a trait with one question, which only `programs` can answer: under which place does the program with this number run, if the caller may share something with it?
+`Others` is a trait with two questions, which only `programs` can answer. Under which place does the program with this number run, if the caller may share something with it? And has `init` permitted the caller to use all of this device memory?
 
 ## RAM
 
@@ -125,7 +129,10 @@ The place of every capability follows from a number, so nobody has to search for
 | Pages | 1 + number of the frame | The Page made from it, or another object |
 | Replies | 1 + number of the Reply | One Reply |
 | Notes | 1 to the number of their Pages and PageTables | The memory for the notes |
-| Own CapTable | 400 to 411 | The tables above, the Endpoint, what the cleaner needs, and slots for one action |
+| Devices | 1 + 256 × number of the piece + number of the Page in it | A Page of [device memory](#device-memory) |
+| Devices | 16,129 + number of the half | Half of an Untyped of device memory |
+| Own CapTable | 6 + number of Untypeds of RAM + number of the Untyped | An Untyped of device memory, where the kernel has put it |
+| Own CapTable | 400 to 412 | The tables above, the Endpoint, what the cleaner needs, and slots for one action |
 | Own CapTable | 416 + place | The kept table of a program |
 | Own CapTable | 416 + number of places + number of the frame ÷ 2 | The room that is made from this block of 8 KiB |
 
@@ -135,9 +142,11 @@ The kernel finds a slot only through a table whose capability is in the caller's
 
 | RAM | Programs | Notes | Tables and Replies | Together |
 |---|---|---|---|---|
-| 128 MiB | 397 | 6.3 MiB | 4.7 MiB | 9 % |
-| 512 MiB | 1,589 | 25 MiB | 19 MiB | 9 % |
-| 2 GiB | 4,096 | 69 MiB | 75 MiB | 7 % |
+| 128 MiB | 397 | 6.5 MiB | 5.7 MiB | 10 % |
+| 512 MiB | 1,589 | 26 MiB | 20 MiB | 9 % |
+| 2 GiB | 4,096 | 70 MiB | 76 MiB | 7 % |
+
+1 MiB of the tables is for device memory, whatever the size of the RAM. That is 3 % of 32 MiB.
 
 There is no smallest size of RAM. If `init` does not fit, the root program says so and stops.
 
@@ -146,6 +155,34 @@ There is no smallest size of RAM. If `init` does not fit, the root program says 
 When a share ends, the root program clears the frames of these CapTables. That ends all mappings of the range with at most 3 calls, instead of one for each Page. The frames are free from then on. By [the limit](../spec/memory-server.md#map_shared) they still count for the program until its range is gone.
 
 If the owner ends or frees a Page first, clearing the frame of the Page destroys the copies too. So both orders are right.
+
+## Device memory
+
+The kernel gives out device memory in up to 150 Untypeds, with up to 2^47 bytes each. A program wants a few Pages at one certain address. Two rules of the kernel stand in the way: `retype` hands out addresses only in order, and `revoke` takes back all that was made from an Untyped, and never a part.
+
+So the root program works with **pieces** of 1 MiB, which start at multiples of 1 MiB. The module `memory/devices` decides this:
+
+1. A program maps the first Page of a piece. The Untyped with this piece is split into two halves, the right half again, and so on until one half is the piece.
+2. This half becomes 256 Pages at once, each with its own slot. The ones that the program wants are mapped.
+3. Other ranges in the same piece use its Pages. One bit for each Page says whether it is mapped.
+4. When the last Page of the piece is unmapped, `revoke` takes all 256 back. If the other half of the same Untyped is unused too, `revoke` joins both, and so on upwards.
+
+Where the kernel's Untypeds are smaller than 1 MiB, nothing is split. All of those in the piece become Pages together. The piece can then have holes, for which slots stay empty.
+
+**Example:** the screen lies at `0x8000_0000`, in an Untyped of 2 GiB. A program maps its first 256 Pages, and later the next 256.
+
+| | Before | After the first request | After the second | After `unmap` of both |
+|---|---|---|---|---|
+| Untypeds that are split | 0 | 11, from 2 GiB to 2 MiB | 11 | 0 |
+| Pieces | 0 | 1 | 2: the second is the other half of the last 2 MiB | 0 |
+
+**The slots are the limit.** They lie in one CapTable of 1 MiB with 16,383 slots. 63 pieces take 256 each. What is left is enough for 254 halves, so 127 Untypeds can be split at the same time. The first piece in the largest possible Untyped needs 27 of them, and its neighbour none. So 63 pieces in a row always fit, but if all pieces lie far apart, there is room for about five.
+
+A request counts first how many pieces and halves it needs, so that nothing has to be undone. It splits at most 53 Untypeds and makes 512 Pages, for a range that lies in two pieces.
+
+**One capability for each Page is enough,** because each Page is mapped at most once: `init` permits it to one program only, and that one cannot map it twice.
+
+A range of device memory has no frames, and nothing in the tree. It notes the slot of its first Page, and the piece knows its physical address. A page fault there can only be a forbidden access.
 
 ## Finding the Page for an address
 
@@ -213,14 +250,14 @@ The Endpoint is made with the program, also if it never offers a service. So `of
 2. `revoke` the kept Endpoint of the root program, the kept ports and interrupts, and all connections of the program. Delete its kept Notification.
 3. `revoke` the frame with its Endpoint and objects. Waiting clients get `Gone`. Its services are gone.
 4. Forget the connections of its clients, 64 in each step.
-5. End its shares and those it has borrowed, and free all other blocks, 256 Pages in each step.
+5. End its shares and those it has borrowed, unmap its device memory, and free all other blocks, 256 Pages in each step. A Page of a device counts like others here. A step also ends after a range that has made a piece disappear, so at most two pieces go in one step. The AddressSpace goes last. After that, `init` can permit others to use the same device memory.
 6. Signal those that have watched it, 64 in each step. Then its creator gets the result and the rest of the limit, or a `wait` of the creator is answered. If the creator is ending too, nobody gets the result.
 
 If `init` ends, `is_over` is true at once, and `init_ending` says what the root program has to print. The root program calls `end_all` after each message, which then ends all others.
 
 ## What `programs` knows
 
-One list has an entry of 4,216 bytes for each place, and never grows.
+One list has an entry of 4,416 bytes for each place, and never grows.
 
 | For each program | What follows from it |
 |---|---|
@@ -228,6 +265,7 @@ One list has an entry of 4,216 bytes for each place, and never grows.
 | Up to 16 names, with whether it may connect and offer | `allow` works only before the program runs, so permissions never change afterwards |
 | Up to 4 services | They are also in the sorted list of all services |
 | Whether it has ports, and up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
+| Up to 8 ranges of device memory that it may use | All programs with such ranges are linked in one list, so that `give_memory` finds out whether a Page belongs to somebody already. Only `init` can make this list longer |
 | Up to 32 places of servers | Each is linked with the other connections to the same server, so its clients are found too |
 | Up to 128 programs that it watches, or that have ended without its asking | An end moves an entry from one use to the other, so the sum never grows by itself. Each is linked with the others who watch the same program. `unwatch` frees either kind |
 | Whether it listens | If a signal fails, it does not any more |

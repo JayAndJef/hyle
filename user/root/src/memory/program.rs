@@ -157,9 +157,9 @@ pub struct Program {
     pub(crate) shares: [Option<Share>; SHARES],
     /// What others share with it, mapped or not. Its items are the numbers of entries.
     pub(crate) offered: Chain,
-    /// The ranges that others share with it. [`ProgramRange::borrowed`] is an index here.
+    /// The ranges that others share with it. [`Source::Borrowed`] holds an index here.
     ///
-    /// [`ProgramRange::borrowed`]: super::ranges::ProgramRange::borrowed
+    /// [`Source::Borrowed`]: super::ranges::Source::Borrowed
     pub(crate) borrowed: [Option<Borrow>; BORROWED],
 }
 

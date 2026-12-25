@@ -16,29 +16,36 @@
 //! | `map` | 256 frames and 6 PageTables |
 //! | `fill` | 64 frames, 64 copies and 6 PageTables |
 //! | `share`, `usage`, `describe` | Nothing |
+//! | `map_device` | 256 Pages of a device and 6 PageTables. Up to 2 new pieces, for which 53 Untypeds are split and 512 Pages made |
 //! | `map_shared` | 3 rooms and 6 PageTables |
-//! | `unmap` | The 256 Pages of the request. Up to 128 shares end, with 3 rooms each. Up to 32 borrowed ranges disappear, with 3 rooms, and 256 Pages if their shares have ended before |
+//! | `unmap` | The 256 Pages of the request. Up to 128 shares end, with 3 rooms each. Up to 32 borrowed ranges disappear, with 3 rooms, and 256 Pages if their shares have ended before. Up to 64 ranges of device memory disappear, with 766 Pages and 63 pieces |
 //! | A page fault | 1 frame |
-//! | One step of [`Memory::end`] | 256 Pages, or as many shares |
+//! | One step of [`Memory::end`] | 256 Pages, or as many shares. Up to 2 pieces of device memory |
 //!
 //! A **room** is a block of 8 KiB for the capabilities of borrowed Pages. It can hold up to
 //! 127 mappings, and the kernel removes each of them. So if several programs have borrowed
 //! the same 256 Pages through 128 shares, one `unmap` removes about 32,000 mappings.
+//!
+//! A **piece** is 1 MiB of device memory, as [`devices`] says. When it disappears, the kernel
+//! deletes 256 capabilities, and up to 27 pairs of halves are joined.
 //!
 //! Only [`Memory::add_archive`] takes time by the number of Pages of a program, and only
 //! [`Memory::new`] by the size of the RAM.
 
 #[cfg(feature = "fake")]
 mod check;
+mod devices;
 mod index;
 mod list;
 mod program;
 mod ranges;
 
+use abi::UntypedBlock;
 use protocol::memory::{
-    ARCHIVE_START, Access, Address, Answer, Limit, MAX_BORROWED, MAX_PAGES, PAGE_SIZE,
-    PROGRAM_PAGES, Pages, Place as Target, Range, Request, SHARED_PAGES_PER_TABLE, STACK_END,
-    STACK_PAGES, STACK_START, SharedAccess, TABLE_PAGES, VERSION,
+    ARCHIVE_START, Access, Address, Answer, DeviceAccess, DeviceAddress, DeviceRange, Limit,
+    MAX_BORROWED, MAX_DEVICE_RANGES, MAX_PAGES, PAGE_SIZE, PIECE_PAGES, PROGRAM_PAGES, Pages,
+    Place as Target, Range, Request, SHARED_PAGES_PER_TABLE, STACK_END, STACK_PAGES, STACK_START,
+    SharedAccess, TABLE_PAGES, VERSION,
 };
 use protocol::programs::{FillRange, SourceAddress};
 use protocol::{Argument, Error};
@@ -46,9 +53,10 @@ use protocol::{Argument, Error};
 pub use self::index::FrameNote;
 pub use self::program::Program;
 
+use self::devices::Devices;
 use self::index::{Index, Key, Progress, table_number};
 use self::program::{Borrow, Core, SHARES, Share, ShareEntry, ShareNumber};
-use self::ranges::{ProgramRange, Span, allows};
+use self::ranges::{ProgramRange, Source, Span, allows};
 use crate::chain::{Linked, Links};
 #[cfg(feature = "fake")]
 use crate::frames::FRAMES_PER_CHUNK;
@@ -103,6 +111,10 @@ pub trait Others {
     /// Returns the place of the program with this number, if it runs and `caller` may share
     /// memory with it: if it is a client or a server of `caller`, or created by it.
     fn find(&self, caller: Place, program: u64) -> Option<Place>;
+
+    /// Returns whether all of this device memory lies in one range that `init` has permitted
+    /// `caller` to use. No two programs can use the same Page.
+    fn may_use(&self, caller: Place, range: DeviceRange) -> bool;
 }
 
 /// What happens to a program after a page fault.
@@ -202,6 +214,8 @@ pub struct Memory<'a> {
     programs: &'a mut [Program],
     /// How many shares there have been, + 1. So no share has a number below 2^19.
     next_share: u64,
+    /// Which device memory is mapped.
+    devices: Devices,
 }
 
 /// Returns how many blocks of 8 KiB the capabilities for this many borrowed Pages need.
@@ -248,7 +262,29 @@ impl<'a> Memory<'a> {
             index: Index::new(frames),
             programs,
             next_share: 1,
+            devices: Devices::new(),
         })
+    }
+
+    /// Notes which device memory there is: the Untypeds from the boot information, in the same
+    /// order. That is sorted by their addresses. This comes before the first program, and only
+    /// once. Without it, there is none.
+    pub fn add_devices(&mut self, devices: &[UntypedBlock]) {
+        self.devices.add(devices);
+    }
+
+    /// Returns whether all of this is device memory that the kernel has given to the root
+    /// program.
+    #[must_use]
+    pub fn has_device_memory(&self, range: DeviceRange) -> bool {
+        self.devices.has(Span::of_device(range))
+    }
+
+    /// Returns how many Pages count for the program at a place, as `usage` says. It is 0 if
+    /// there is none.
+    #[must_use]
+    pub fn used_pages(&self, place: Place) -> u64 {
+        self.program(place).map_or(0, |program| program.used)
     }
 
     /// Returns how many Pages of RAM belong to nobody.
@@ -393,7 +429,7 @@ impl<'a> Memory<'a> {
         let new = ProgramRange {
             span,
             access: fill.access,
-            borrowed: None,
+            source: Source::Own,
         };
         self.add_own(machine, target, new)?;
         for (from, to) in pages.zip(span.first..span.end()) {
@@ -445,8 +481,11 @@ impl<'a> Memory<'a> {
                 limit: Limit::new(program.limit).ok_or(Error::Gone)?,
                 given: program.given,
             }),
-            // Not done yet.
-            Request::MapDevice { .. } => Err(Error::UnknownOperation),
+            Request::MapDevice {
+                device,
+                access,
+                place: target,
+            } => self.map_device(machine, place, (device, access), target, others),
         }
     }
 
@@ -510,12 +549,12 @@ impl<'a> Memory<'a> {
                 return Some(());
             };
             let before = self.free_pages();
-            let count = match range.borrowed {
-                None => range.span.count.min(room),
+            let count = match range.source {
+                Source::Own | Source::Device { .. } => range.span.count.min(room),
                 // A borrowed range disappears as a whole. So its new Pages, which can be as
                 // many as one step may free, go before the PageTables.
-                Some(_) if range.span.count > left => return Some(()),
-                Some(number) => {
+                Source::Borrowed(_) if range.span.count > left => return Some(()),
+                Source::Borrowed(number) => {
                     let is_mapped = self.program(place)?.borrow(number)?.share.is_some();
                     self.free_pages_in(machine, place, range.span);
                     let pages = self.free_pages().saturating_sub(before);
@@ -535,9 +574,14 @@ impl<'a> Memory<'a> {
                 first: range.span.end().saturating_sub(count),
                 count,
             };
-            if self.remove(machine, place, range, part).is_none() {
+            let Some(pieces) = self.remove(machine, place, range, part) else {
                 debug_assert!(false, "{range:?} could not be removed");
                 return None;
+            };
+            if range.is_device() {
+                // None of these Pages becomes free RAM, but all of them are work.
+                let work = pieces.saturating_mul(PIECE_PAGES).saturating_add(count);
+                left = left.saturating_sub(work);
             }
             left = left.saturating_sub(self.free_pages().saturating_sub(before));
         }
@@ -649,7 +693,7 @@ impl<'a> Memory<'a> {
         let new = ProgramRange {
             span: Span::of(range),
             access,
-            borrowed: None,
+            source: Source::Own,
         };
         self.add_own(machine, place, new)?;
         Ok(Answer::Map {
@@ -730,10 +774,13 @@ impl<'a> Memory<'a> {
             }
         }
         while let Some(range) = self.program(place).and_then(|p| p.ranges.first_in(span)) {
-            let removed = range
-                .span
-                .common(span)
-                .and_then(|part| self.remove(machine, place, range, part));
+            // Nobody can give back only a part of what belongs to somebody else.
+            let part = if range.is_own() {
+                range.span.common(span)
+            } else {
+                Some(range.span)
+            };
+            let removed = part.and_then(|part| self.remove(machine, place, range, part));
             if removed.is_none() {
                 debug_assert!(false, "{range:?} could not be removed");
                 break;
@@ -742,28 +789,96 @@ impl<'a> Memory<'a> {
         Ok(())
     }
 
-    /// Takes away a part of a range with everything in it. If the range is borrowed, all of
-    /// it goes. If it is not, the shares of this part have ended before.
+    /// Takes away a part of a range with everything in it, and returns how many pieces of
+    /// device memory have disappeared. If the range is borrowed, `part` is all of it. If it is
+    /// the program's own, the shares of this part have ended before.
     fn remove(
         &mut self,
         machine: &mut impl Machine,
         place: Place,
         range: ProgramRange,
         part: Span,
-    ) -> Option<()> {
-        let part = match range.borrowed {
-            Some(number) => {
+    ) -> Option<u64> {
+        let mut pieces = 0;
+        match range.source {
+            Source::Own => {}
+            Source::Borrowed(number) => {
+                debug_assert_eq!(part, range.span, "a part of a borrowed range");
                 self.give_back_share(machine, place, number);
                 self.count(place, |used| {
                     used.saturating_sub(room_pages(range.span.count))
                 });
-                range.span
             }
-            None => part,
-        };
+            Source::Device { first, .. } => {
+                let offset = part.first.checked_sub(range.span.first)?;
+                let pages = Span {
+                    first: self.devices.number_of(first)?.checked_add(offset)?,
+                    count: part.count,
+                };
+                pieces = self.devices.unmap(machine, pages);
+            }
+        }
+        // Pages of a device have no frames, so this does nothing for them.
         self.free_pages_in(machine, place, part);
         self.leave_tables(machine, place, part);
-        self.program_mut(place)?.ranges.remove(part)
+        self.program_mut(place)?.ranges.remove(part)?;
+        Some(pieces)
+    }
+
+    /// Carries out `map_device`. `device` is the physical address, and what is there.
+    fn map_device(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        (device, access): (DeviceAddress, DeviceAccess),
+        target: Target,
+        others: &impl Others,
+    ) -> Result<Answer, Error> {
+        let count = match target {
+            Target::At(range) => range.pages(),
+            Target::Any(count) => count,
+        };
+        // No permission reaches beyond the last address that a computer can have.
+        let device = DeviceRange::new(device, count.get()).ok_or(Error::NotAllowed)?;
+        let pages = Span::of_device(device);
+        if !others.may_use(place, device) || !self.devices.has(pages) {
+            return Err(Error::NotAllowed);
+        }
+        // Nobody else may use them, so this program has mapped them.
+        if self.devices.is_mapped(pages) {
+            return Err(Error::AlreadyExists);
+        }
+        let range = match target {
+            Target::At(range) => range,
+            Target::Any(count) => self.choose(place, count)?,
+        };
+        let span = Span::of(range);
+        let ranges = &self.program(place).ok_or(Error::Gone)?.ranges;
+        if ranges.first_in(span).is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        let of_devices = ranges.as_slice().iter().filter(|range| range.is_device());
+        let has_most = u64::try_from(of_devices.count()).is_ok_and(|n| n >= MAX_DEVICE_RANGES);
+        if ranges.is_full() || has_most || !self.devices.has_room(pages) {
+            return Err(Error::LimitReached);
+        }
+        self.check_room(place, span, 0, 0)?;
+
+        self.enter_tables(machine, place, span)?;
+        let first = self.devices.map(machine, pages, place, span.first, access);
+        let new = ProgramRange {
+            span,
+            access: Access::ReadWrite,
+            source: Source::Device {
+                first: first.ok_or(Error::LimitReached)?,
+                access,
+            },
+        };
+        let program = self.program_mut(place).ok_or(Error::Gone)?;
+        program.ranges.insert(new).ok_or(Error::LimitReached)?;
+        Ok(Answer::MapDevice {
+            address: range.address(),
+        })
     }
 
     /// Carries out `share`. `borrower` is the other program, if the caller may share with it.
@@ -780,7 +895,7 @@ impl<'a> Memory<'a> {
         let mut page = span.first;
         while page < span.end() {
             let range = program.ranges.find(page).ok_or(Error::NotFound)?;
-            if range.borrowed.is_some() {
+            if !range.is_own() {
                 return Err(Error::NotFound);
             }
             is_allowed &= allows(range.access, access.into());
@@ -859,7 +974,7 @@ impl<'a> Memory<'a> {
         let new = ProgramRange {
             span,
             access: share.access.into(),
-            borrowed: Some(index),
+            source: Source::Borrowed(index),
         };
         if !program.ranges.has_room(&new) {
             return Err(Error::LimitReached);
@@ -970,13 +1085,13 @@ impl<'a> Memory<'a> {
 
     /// Returns with what a Page must be filled to be a copy of this one.
     ///
-    /// Fails with [`Error::NotFound`] if the program has no such Page, or if another one
-    /// shares or has shared it.
+    /// Fails with [`Error::NotFound`] if the program has no such Page, if another one shares or
+    /// has shared it, or if it belongs to a device.
     fn contents(&self, place: Place, page: u64) -> Result<Contents, Error> {
         let area = self.area(place, page).ok_or(Error::NotFound)?;
         // What the Page holds if it has never been used.
         let unused = match area {
-            Area::Range(range) if range.borrowed.is_some() => return Err(Error::NotFound),
+            Area::Range(range) if !range.is_own() => return Err(Error::NotFound),
             Area::Range(_) | Area::Stack => Contents::Empty,
             Area::Archive(number) => Contents::Archive(number),
         };
@@ -1007,16 +1122,22 @@ impl<'a> Memory<'a> {
         page: u64,
         wanted: Access,
     ) -> Option<()> {
-        let (access, contents, borrowed) = match self.area(place, page)? {
+        let area = self.area(place, page)?;
+        let is_device = matches!(area, Area::Range(range) if range.is_device());
+        let (access, contents, borrowed) = match area {
             Area::Stack => (Access::ReadWrite, Contents::Empty, None),
             Area::Archive(number) => (Access::Read, Contents::Archive(number), None),
             Area::Range(range) => {
-                let borrowed = range.borrowed.map(|number| (range.span, number));
+                let borrowed = range.borrowed().map(|number| (range.span, number));
                 (range.access, Contents::Empty, borrowed)
             }
         };
         if !allows(access, wanted) {
             return None;
+        }
+        if is_device {
+            // It has been mapped with its range, so there is nothing to do.
+            return Some(());
         }
         if let Some((span, number)) = borrowed {
             let offset = page.checked_sub(span.first)?;

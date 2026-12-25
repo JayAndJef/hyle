@@ -4,8 +4,8 @@
 //!
 //! | Slots | Hold |
 //! |---|---|
-//! | 1 to 355 | What the kernel puts there |
-//! | 400 to 413 | The tables below, and what the root program needs for itself |
+//! | 1 to 355 | What the kernel puts there, also the Untypeds of device memory |
+//! | 400 to 412 | The tables below, and what the root program needs for itself |
 //! | From 416 on | The kept table of each place for a program |
 //! | After those | The rooms for borrowed Pages, one for each block of 8 KiB |
 //!
@@ -15,9 +15,10 @@
 //! Only the program itself uses this module. It is here because it needs no system call, so its
 //! numbers can be tested on any system.
 
-use crate::machine::{Borrowed, Chunk, Frame, Place};
+use crate::machine::{Borrowed, Chunk, DeviceNode, DevicePage, Frame, Place};
 use crate::program_machine::Connection;
-use abi::SlotName;
+use abi::{BootInfo, SlotName};
+use protocol::memory::{MAX_PIECES, PIECE_PAGES};
 
 /// The table with the Untyped of each chunk.
 pub const CHUNKS: SlotName = SlotName::own(400);
@@ -43,6 +44,15 @@ pub const CLEANER: SlotName = SlotName::own(409);
 pub const CLEANER_CALL: SlotName = SlotName::own(410);
 /// The same for its faults.
 pub const CLEANER_FAULT: SlotName = SlotName::own(411);
+/// The table with the Pages of device memory, and the halves of its Untypeds.
+pub const DEVICES: SlotName = SlotName::own(412);
+
+/// How many slots [`DEVICES`] needs. A CapTable of 1 MiB has exactly so many.
+pub const DEVICE_SLOTS: usize = 16_383;
+/// How many Pages a piece of device memory has.
+const PIECE: u32 = PIECE_PAGES as u32;
+/// How many slots of [`DEVICES`] are for Pages. Those for halves follow.
+const DEVICE_PAGES: u32 = MAX_PIECES as u32 * PIECE;
 
 /// Where the slots for the kept tables start.
 const PLACES: u32 = 416;
@@ -202,6 +212,28 @@ pub fn made(block: Frame) -> SlotName {
     in_table(OBJECTS, block.0)
 }
 
+/// Returns the slot with a Page of device memory.
+#[must_use]
+pub fn device_page(page: DevicePage) -> SlotName {
+    in_table(
+        DEVICES,
+        u32::from(page.piece) * PIECE + u32::from(page.index),
+    )
+}
+
+/// Returns the slot with an Untyped of device memory. The kernel has put those from the boot
+/// information behind the ones of RAM, of which there are `untypeds`.
+#[must_use]
+pub fn device_node(node: DeviceNode, untypeds: u32) -> SlotName {
+    match node {
+        DeviceNode::Boot(index) => {
+            let first = BootInfo::FIRST_UNTYPED.saturating_add(untypeds);
+            SlotName::own(first.saturating_add(u32::from(index)))
+        }
+        DeviceNode::Half(number) => in_table(DEVICES, DEVICE_PAGES + u32::from(number)),
+    }
+}
+
 /// Returns the slot with a Reply.
 #[must_use]
 pub fn reply(number: usize) -> SlotName {
@@ -249,7 +281,12 @@ mod tests {
             CLEANER,
             CLEANER_CALL,
             CLEANER_FAULT,
+            DEVICES,
         ]);
+        for piece in 0..63 {
+            all.extend((0..=u8::MAX).map(|index| device_page(DevicePage { piece, index })));
+        }
+        all.extend((0..=253).map(|half| device_node(DeviceNode::Half(half), 200)));
         for client in (0..PLACES).map(place) {
             all.push(kept_table(client));
             all.extend(PARTS.map(|kind| part(client, kind)));
@@ -322,5 +359,15 @@ mod tests {
         }
         // Too small a table leaves none.
         assert_eq!(most_chunks(1, 300), 0);
+    }
+
+    #[test]
+    fn device_memory_fits_into_its_table() {
+        let last = device_node(DeviceNode::Half(253), 0);
+        assert!(last.index() <= u64::try_from(DEVICE_SLOTS).unwrap());
+        assert!((DEVICE_SLOTS + 1).is_power_of_two());
+        // The last slot that the kernel can use.
+        assert_eq!(device_node(DeviceNode::Boot(149), 200).index(), 355);
+        assert_eq!(device_node(DeviceNode::Boot(0), 9).index(), 15);
     }
 }

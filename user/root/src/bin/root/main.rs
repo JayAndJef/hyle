@@ -19,6 +19,7 @@ mod service;
 mod supply;
 mod window;
 
+use core::cmp::Reverse;
 use core::panic::PanicInfo;
 
 use abi::{BootInfo, object};
@@ -63,14 +64,7 @@ fn main(info: &'static BootInfo) -> ! {
         stop("there is no RAM")
     };
     let places = places_for(all_pages(info));
-    let Prepared {
-        memory,
-        programs,
-        waiting,
-        replies,
-    } = prepare(info, places);
-    let machine = Real::new(archive, Rooms::new(places));
-    let mut service = Service::new(programs, memory, machine, waiting);
+    let (mut service, replies) = make_service(info, archive, places);
     if let Err(reason) = load::start_init(&mut service, limit, archive) {
         stop(reason);
     }
@@ -84,12 +78,43 @@ fn main(info: &'static BootInfo) -> ! {
     kernel::debug_exit(false)
 }
 
+/// Makes both servers.
+///
+/// The notes on device memory make the memory server 5 KiB large, and a debug build copies it at
+/// each step. So this happens here, and not in `prepare` or `main`, which need the stack of 64 KiB
+/// for other things.
+fn make_service(
+    info: &'static BootInfo,
+    archive: &'static [u8],
+    places: usize,
+) -> (Service, &'static mut [ReplyState]) {
+    let Prepared {
+        memory,
+        programs,
+        waiting,
+        replies,
+    } = prepare(info, places);
+    let Some(mut memory) = Memory::new(memory) else {
+        stop("the notes do not fit the RAM")
+    };
+    let Some(programs) = Programs::new(programs) else {
+        stop("the lists of programs have the wrong size")
+    };
+    let (free, all) = (memory.free_pages(), all_pages(info));
+    say!("root: {free} of {all} Pages of RAM are free, for up to {places} programs");
+    let devices = usize::try_from(info.device_count).unwrap_or(0);
+    memory.add_devices(info.devices.get(..devices).unwrap_or(&[]));
+    let untypeds = u32::try_from(info.untyped_count).unwrap_or(0);
+    let machine = Real::new(archive, Rooms::new(places), untypeds);
+    (Service::new(programs, memory, machine, waiting), replies)
+}
+
 /// Everything that is ready before `init` starts.
 struct Prepared {
-    /// The memory server.
-    memory: Memory<'static>,
-    /// The process server.
-    programs: Programs<'static>,
+    /// Space for the notes of the memory server.
+    memory: memory::Storage<'static>,
+    /// Space for those of the process server.
+    programs: programs::Storage<'static>,
     /// Space for the kept request of each program.
     waiting: &'static mut [Option<Kept>],
     /// One Reply for each program, one for the cleaner, and one that is always free.
@@ -126,12 +151,19 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
     let note_slots = pages.saturating_add(tables);
 
     let mut supply = Supply::new(info);
+    let mut tables = [
+        (sizes.frames, slots::BLOCKS),
+        (sizes.frames, slots::OBJECTS),
+        (sizes.chunks, slots::CHUNKS),
+        (slots::DEVICE_SLOTS, slots::DEVICES),
+        (note_slots, slots::NOTES),
+        (reply_count, slots::REPLIES),
+    ];
     // The largest first, so that no RAM is lost between them.
-    supply.make_table(sizes.frames, slots::BLOCKS);
-    supply.make_table(sizes.frames, slots::OBJECTS);
-    supply.make_table(sizes.chunks, slots::CHUNKS);
-    supply.make_table(note_slots, slots::NOTES);
-    supply.make_table(reply_count, slots::REPLIES);
+    tables.sort_unstable_by_key(|(count, _)| Reverse(*count));
+    for (count, target) in tables {
+        supply.make_table(count, target);
+    }
     supply.make(object::ENDPOINT, 0, 1, slots::ENDPOINT);
     supply.make_replies(reply_count);
     cleaner::start(&supply);
@@ -161,12 +193,9 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
             programs: memories,
         })
     });
-    let memory = storage.and_then(Memory::new);
-    let Some((memory, programs)) = memory.zip(Programs::new(programs)) else {
-        stop("the notes do not fit the RAM")
+    let Some(memory) = storage else {
+        stop("there are more chunks than expected")
     };
-    let (free, all) = (memory.free_pages(), all_pages(info));
-    say!("root: {free} of {all} Pages of RAM are free, for up to {places} programs");
     Prepared {
         memory,
         programs,

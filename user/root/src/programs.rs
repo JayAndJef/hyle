@@ -15,6 +15,8 @@
 //!   Programs that work together can have as many as fit into their slots, which are 255 for
 //!   each program.
 //! - `offer` also answers up to 64 of those that wait for the service, with 1 action each.
+//! - `give_memory` looks at all programs that may use device memory. Only `init` can use it, and
+//!   only `init` can make that list longer.
 //!
 //! `exit`, `stop` and a crash only destroy one Thread. Everything else that an end costs is
 //! left to [`Programs::step`], which does it in small steps between the messages.
@@ -496,9 +498,19 @@ impl<'a> Programs<'a> {
                 outside.machine.give_interrupt(place, index, interrupt);
                 Answer::GiveInterrupt
             }
+            Request::GiveMemory { program, range } => {
+                let place = self.table.new_child(caller, program)?;
+                if self.table.caller(caller)?.number != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                if !outside.memory.has_device_memory(range) {
+                    return Err(Error::NotFound);
+                }
+                self.table.add_grant(place, range)?;
+                Answer::GiveMemory
+            }
             // Not done yet.
             Request::Screen
-            | Request::GiveMemory { .. }
             | Request::SetName { .. }
             | Request::AllowInspect { .. }
             | Request::NextProgram { .. }

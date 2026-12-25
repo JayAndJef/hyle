@@ -3,7 +3,9 @@
 use archive::Archive;
 use kcore::elf::{Program, Segment};
 use protocol::memory::Place as Target;
-use protocol::memory::{ARCHIVE_START, Access, Address, Limit, MAX_PAGES, Pages, Range, Request};
+use protocol::memory::{
+    ARCHIVE_START, Access, Address, DeviceRange, Limit, MAX_PAGES, Pages, Range, Request,
+};
 use protocol::programs::{FillRange, INIT_NAME, MAX_FILL_PAGES, SourceAddress, StartAddress};
 use protocol::{Error, Message, ProgramNumber};
 use root::machine::Place;
@@ -23,7 +25,7 @@ const PAGE: u64 = 4096;
 /// Where the header of a file holds the number of entries in its segment table, in 2 bytes.
 const ENTRIES_AT: usize = 56;
 
-/// Nobody waits for an answer, and nobody shares memory.
+/// Nobody waits for an answer, shares memory or uses a device.
 struct Nobody;
 
 impl Answers for Nobody {
@@ -35,6 +37,10 @@ impl Answers for Nobody {
 impl Others for Nobody {
     fn find(&self, _: Place, _: u64) -> Option<Place> {
         None
+    }
+
+    fn may_use(&self, _: Place, _: DeviceRange) -> bool {
+        false
     }
 }
 
