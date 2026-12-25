@@ -92,7 +92,7 @@ Errors, in order:
 
 The cursor is a cell with both colours exchanged. It is hidden at first.
 
-Errors: the row or the column is outside the grid: `InvalidArgument` with 1 or 2. Word 3 is above 1: 3.
+Errors, in order: word 3 is above 1: `InvalidArgument` with 3. The row or the column is outside the grid: 1 or 2.
 
 ## listen
 
