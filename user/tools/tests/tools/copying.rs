@@ -127,6 +127,21 @@ fn an_error_in_the_middle_counts_and_the_next_file_is_copied() {
 }
 
 #[test]
+fn a_file_that_cannot_be_closed_counts_too() {
+    // The target is closed first.
+    for (after, path) in [(0, "b"), (1, "a")] {
+        let world = World::with(&["a"]);
+        world.refuse(
+            streams::NUMBER.get(),
+            streams::CLOSE,
+            after,
+            Error::OutOfMemory,
+        );
+        world.fails("cp a b", &format!("cp: {path}: no RAM is left"));
+    }
+}
+
+#[test]
 fn an_error_in_a_folder_counts_and_the_rest_is_copied() {
     let world = World::with(&["d/a", "d/b", "d/c/x", "d/z"]);
     let number = files::NUMBER.get();
