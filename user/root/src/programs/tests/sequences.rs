@@ -18,7 +18,7 @@ use protocol::{Badge, Message, Name, TypedRequest};
 use super::model::{Model, Rest};
 use super::subject::{Arrived, Computer, Subject};
 use super::{EXIT, LISTEN, World, allow, begin, computer, connect, connect_later, create};
-use super::{library, number, offer, stop, unwatch, wait, watch};
+use super::{allow_inspect, library, number, offer, set_name, stop, unwatch, wait, watch};
 use protocol::programs::ObjectKind;
 
 /// One step: what happens, and random numbers that choose the details.
@@ -58,6 +58,22 @@ enum What {
     GivePorts,
     /// One to six times `give_interrupt` for one program.
     GiveInterrupts,
+    /// A new program with device memory, a name, and mostly `inspect`.
+    Driver,
+    /// `give_memory`, once or ten times.
+    GiveMemory,
+    /// `map_device`, once or for up to 70 Pages in as many pieces.
+    MapDevice,
+    /// `unmap` for a part of a device range.
+    UnmapDevice,
+    /// Twice `set_name`, and `name_of`.
+    SetName,
+    AllowInspect,
+    /// `next_program`, `name_of` and `memory`.
+    Look,
+    Creator,
+    /// `screen` and `clock_rate`.
+    Hardware,
     Share,
     Map,
     Unmap,
@@ -87,6 +103,8 @@ pub(super) fn steps(
         3 => Just(What::Fill),
         6 => Just(What::PageFault),
         1 => Just(What::Usage),
+        4 => Just(What::MapDevice),
+        2 => Just(What::UnmapDevice),
     ];
     let what = prop_oneof![
         8 => Just(What::Spawn),
@@ -115,6 +133,15 @@ pub(super) fn steps(
         3 => Just(What::Anything),
         1 => Just(What::PageFault),
         2 => Just(What::Crash),
+        5 => Just(What::Driver),
+        4 => Just(What::GiveMemory),
+        8 => Just(What::MapDevice),
+        2 => Just(What::UnmapDevice),
+        2 => Just(What::SetName),
+        2 => Just(What::AllowInspect),
+        6 => Just(What::Look),
+        3 => Just(What::Creator),
+        1 => Just(What::Hardware),
     ];
     let ending = prop_oneof![5 => Just(What::Step), 1 => Just(What::Settle)];
     let what = prop_oneof![
@@ -128,12 +155,40 @@ pub(super) fn steps(
     proptest::collection::vec(step, length)
 }
 
+/// Device memory that steps are about: the address, and how many Pages. Some of it lies in no
+/// Untyped, or only a part.
+const RANGES: [(u64, u64); 16] = [
+    (0x8000_0000, 0x1_0000),
+    (0x8000_0000, 0x1_0000),
+    (0x8000_0000, 1000),
+    (0x800f_f000, 2),
+    (0xa_0000, 32),
+    (0xb_f000, 2),
+    (0xc_0000, 1),
+    (0xc_0000, 4),
+    (0xc_1000, 1),
+    (0xc_2000, 2),
+    // Two Untypeds, and in two pieces.
+    (0xe_0000, 288),
+    (0x10_0000, 1),
+    ((1 << 47) - (1 << 30), 1 << 18),
+    ((1 << 47) - 0x1000, 1),
+    (0x9000_0000, 1),
+    // Ordinary RAM.
+    (0x100_0000, 4),
+];
+
 /// The process server and its model, side by side.
 struct Run<'a> {
     world: World<'a>,
     model: Model,
     /// The ranges that there have been: the program, the address, and the bits of the access.
     ranges: Vec<(u64, u64, u64)>,
+    /// The device ranges that there have been: the program, the address, the physical address,
+    /// and how many Pages.
+    devices: Vec<(u64, u64, u64, u64)>,
+    /// The device memory that programs have got: the program, the address, and how many Pages.
+    grants: Vec<(u64, u64, u64)>,
     /// The shares that there have been: the owner, the borrower, and the number.
     shares: Vec<(u64, u64, u64)>,
     /// How many programs ask after each message how much memory they have.
@@ -179,6 +234,8 @@ impl<'a> Run<'a> {
             world,
             model,
             ranges: Vec::new(),
+            devices: Vec::new(),
+            grants: Vec::new(),
             shares: Vec::new(),
             asking: 12,
         }
@@ -238,6 +295,83 @@ impl<'a> Run<'a> {
         let ranges: Vec<u64> = ranges.map(|(_, address, _)| *address).collect();
         let range = one_of(&ranges, dice / 4).filter(|_| !dice.is_multiple_of(4));
         range.unwrap_or_else(|| near(other))
+    }
+
+    /// Asks for `give_memory`, and notes it if it succeeds.
+    fn give(&mut self, who: u64, child: u64, address: u64, pages: u64) {
+        self.words(who, 0x2_0023, [child, address, pages, 0]);
+        if self.result(who).is_some() {
+            self.grants.push((child, address, pages));
+        }
+    }
+
+    /// Picks a device range that somebody has made and that still runs.
+    fn device_of(&self, dice: u8) -> Option<(u64, u64, u64, u64)> {
+        let running = self.model.running();
+        let good = self
+            .devices
+            .iter()
+            .filter(|(who, ..)| running.contains(who));
+        let good: Vec<_> = good.collect();
+        let index = usize::from(dice).checked_rem(good.len())?;
+        Some(*good[index])
+    }
+
+    /// Asks for `map_device`, for a program with a permission.
+    fn map_device(&mut self, who: u64, dice: [u8; 4]) {
+        let [first, second, third, fourth] = dice;
+        let running = self.model.running();
+        let good = self.grants.iter().filter(|(who, ..)| running.contains(who));
+        let good: Vec<_> = good.copied().collect();
+        let index = usize::from(first / 8).checked_rem(good.len());
+        let (owner, start, all) = match index {
+            Some(index) => good[index],
+            None => {
+                let (start, all) = RANGES[usize::from(second % 16)];
+                (who, start, all)
+            }
+        };
+        // Sometimes the permission is that of another program.
+        let who = if first % 8 == 0 { who } else { owner };
+        let kind = u64::from(third % 2) << 32;
+        if fourth % 8 == 0 && all > 4096 {
+            // One Page in each of these pieces, which lie next to each other.
+            for piece in 0..70 - u64::from(second % 16) {
+                self.map_device_at(who, start + (piece << 20), 1 | kind, 0);
+                if self.result(who).is_none() {
+                    break;
+                }
+            }
+            return;
+        }
+        let pages = match third % 16 {
+            0 | 1 => 256,
+            2 | 3 => all.clamp(1, 256),
+            // One Page more than the program may use.
+            4 | 5 => (all + 1).clamp(1, 256),
+            _ => 1 + u64::from(third / 16 % 4),
+        };
+        let page = match second % 8 {
+            0 => all.saturating_sub(pages),
+            1 => all.saturating_sub(1),
+            2 => u64::from(second / 8) * 129 % all,
+            _ => u64::from(second / 8 % 8) * 2 % all,
+        };
+        let address = match fourth % 8 {
+            1 => near(fourth / 8),
+            2 => self.range_of(who, fourth, second),
+            _ => 0,
+        };
+        self.map_device_at(who, start + page * PAGE_SIZE, pages | kind, address);
+    }
+
+    fn map_device_at(&mut self, who: u64, physical: u64, pages: u64, address: u64) {
+        self.words(who, 0x1_0015, [physical, pages, address, 0]);
+        if let Some(address) = self.result(who) {
+            self.ranges.push((who, address, 3));
+            let pages = pages & 0xffff_ffff;
+            self.devices.push((who, address, physical, pages));
+        }
     }
 
     /// Whether the last request of `who` has succeeded. Returns word 1 of the answer.
@@ -542,6 +676,102 @@ impl<'a> Run<'a> {
                     self.words(who, 0x2_0021, [child, number, 0, 0]);
                 }
             }
+            What::Driver => {
+                self.ask(1, &create(self.limit(1, first), 5));
+                let created = self.model.next - 1;
+                let (address, pages) = RANGES[usize::from(second % 16)];
+                self.give(1, created, address, pages);
+                if fourth.is_multiple_of(4) {
+                    // Right behind the first one. They are still two ranges.
+                    self.give(1, created, address + PAGE_SIZE * pages, 4);
+                } else {
+                    let (address, pages) = RANGES[usize::from(third % 16)];
+                    self.give(
+                        1,
+                        created,
+                        address + PAGE_SIZE * u64::from(third / 16),
+                        pages,
+                    );
+                }
+                if !first.is_multiple_of(4) {
+                    self.ask(1, &allow_inspect(created));
+                }
+                self.ask(1, &set_name(created, NAMES[usize::from(fourth % 5)]));
+                let what = PERMISSIONS[usize::from(fourth / 5 % 3)];
+                self.ask(
+                    1,
+                    &allow(created, what, NAMES[usize::from(fourth / 16 % 5)]),
+                );
+                self.ask(1, &begin(created));
+            }
+            What::GiveMemory => {
+                // Others than `init` cannot do it.
+                let who = if first.is_multiple_of(4) { who } else { 1 };
+                let child = self.child_of(who, second, Some(false));
+                let (address, pages) = RANGES[usize::from(third % 16)];
+                if fourth.is_multiple_of(4) {
+                    let first = 0x8000_0000 + (u64::from(fourth) << 16);
+                    for index in 0..10 {
+                        self.give(who, child, first + 2 * PAGE_SIZE * index, 1);
+                    }
+                } else {
+                    self.give(who, child, address, pages);
+                }
+            }
+            What::MapDevice => self.map_device(who, step.dice),
+            What::UnmapDevice => {
+                let Some((who, address, physical, pages)) = self.device_of(first) else {
+                    return;
+                };
+                let page = u64::from(second) % pages;
+                let address = address + page * PAGE_SIZE;
+                self.words(who, 0x1_0011, [address, 1, 0, 0]);
+                if third.is_multiple_of(2) {
+                    self.map_device_at(who, physical, pages, 0);
+                }
+            }
+            What::SetName => {
+                let child = self.child_of(who, first, Some(false));
+                for dice in [second, third] {
+                    let name = self.name(dice);
+                    self.ask(who, &set_name(child, name.as_str()));
+                }
+                self.words(who, 0x2_0027, [child, 0, 0, 0]);
+            }
+            What::AllowInspect => {
+                let child = self.child_of(who, first, Some(false));
+                self.ask(who, &allow_inspect(child));
+            }
+            What::Look => {
+                self.words(who, 0x2_0028, [0; 4]);
+                self.words(who, 0x2_0027, [self.any_program(first), 0, 0, 0]);
+                // Now and then, the whole list.
+                let mut after = match second % 4 {
+                    0 => 0,
+                    _ => u64::from(second) % (self.model.next + 1),
+                };
+                let count = if third.is_multiple_of(4) { 30 } else { 2 };
+                for _ in 0..count {
+                    self.words(who, 0x2_0026, [after, 0, 0, 0]);
+                    match self.result(who) {
+                        Some(next) if next != 0 => after = next,
+                        _ => break,
+                    }
+                }
+            }
+            What::Creator => {
+                let programs = self.model.programs.iter();
+                let is_client =
+                    |(_, own): &(&u64, &super::model::Program)| own.servers.contains(&who);
+                let clients: Vec<u64> = programs.filter(is_client).map(|(own, _)| *own).collect();
+                let client = one_of(&clients, first / 4).filter(|_| !first.is_multiple_of(4));
+                let client = client.unwrap_or_else(|| self.any_program(second));
+                self.words(who, 0x2_002a, [client, 0, 0, 0]);
+            }
+            What::Hardware => {
+                self.words(who, 0x2_0022, [0; 4]);
+                self.words(who, 0x2_0029, [0; 4]);
+            }
             What::Step => {
                 for _ in 0..=first % 4 {
                     self.next_step();
@@ -625,7 +855,7 @@ impl<'a> Run<'a> {
             What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
-                let label = protocol << 16 | u64::from(second % 36);
+                let label = protocol << 16 | u64::from(second % 46);
                 let words = [first, second, third, fourth].map(|dice| match dice % 4 {
                     0 | 1 => 0,
                     2 => u64::from(dice / 16),
@@ -758,6 +988,8 @@ impl<'a> Run<'a> {
         self.settle();
         assert!(self.model.programs.is_empty());
         let seen = self.world.seen();
+        assert!(seen.devices.is_empty(), "a device is still mapped");
+        assert_eq!(seen.device_pieces, 0, "a piece is lost");
         self.world.is_checked = true;
         self.world.check(true);
         assert_eq!(seen.free, self.world.computer.pages, "RAM is lost");

@@ -2,7 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use protocol::memory::{Access, Answer, Limit, NUMBER, PAGE_SIZE, Request, STACK_START};
+use abi::UntypedBlock;
+use protocol::memory::{
+    Access, Answer, DeviceAccess, DeviceAddress, DeviceRange, Limit, NUMBER, PAGE_SIZE, Request,
+    STACK_START,
+};
 use protocol::programs::{FillRange, SourceAddress};
 use protocol::{Error, Message, TypedAnswer, TypedRequest};
 use root::fake::Fake;
@@ -25,15 +29,32 @@ pub const PLENTY: u64 = 1_000_000;
 /// The program at a place with this number has the number of the place + this.
 pub const FIRST_NUMBER: u64 = 1000;
 
-/// Who may share memory with whom, both in both directions.
+/// The memory of a screen, where the processor collects writes.
+pub const COMBINE: DeviceAccess = DeviceAccess::Combine;
+/// The registers of a device.
+pub const REGISTERS: DeviceAccess = DeviceAccess::Registers;
+
+/// What the process server knows about the programs.
 #[derive(Default)]
-pub struct Friends(pub BTreeSet<(usize, usize)>);
+pub struct Friends {
+    /// Who may share memory with whom, both in both directions.
+    pub pairs: BTreeSet<(usize, usize)>,
+    /// Which device memory which program may use.
+    pub grants: Vec<(usize, DeviceRange)>,
+}
 
 impl Others for Friends {
     fn find(&self, caller: Place, program: u64) -> Option<Place> {
         let other = usize::try_from(program.checked_sub(FIRST_NUMBER)?).ok()?;
         let pair = (caller.index().min(other), caller.index().max(other));
-        self.0.contains(&pair).then(|| Place::new(other))?
+        self.pairs.contains(&pair).then(|| Place::new(other))?
+    }
+
+    fn may_use(&self, caller: Place, range: DeviceRange) -> bool {
+        self.grants.iter().any(|(program, grant)| {
+            let has_start = grant.address().get() <= range.address().get();
+            *program == caller.index() && has_start && range.end() <= grant.end()
+        })
     }
 }
 
@@ -51,6 +72,16 @@ pub struct World<'a> {
 
 /// Runs a test on a computer with this much RAM and an archive of 3 Pages.
 pub fn with_ram(chunks: usize, test: impl FnOnce(&mut World)) {
+    with_devices(chunks, &[], test);
+}
+
+/// The same, on a computer with this device memory too: the start and the size of each
+/// Untyped, in the order of their addresses.
+pub fn with_devices(chunks: usize, devices: &[(u64, u64)], test: impl FnOnce(&mut World)) {
+    let devices: Vec<_> = devices
+        .iter()
+        .map(|&(start, size)| UntypedBlock { start, size })
+        .collect();
     let sizes = Sizes::new(chunks).unwrap();
     let memory = Memory::new(Storage {
         chunks: &mut vec![ChunkNote::EMPTY; sizes.chunks],
@@ -58,10 +89,13 @@ pub fn with_ram(chunks: usize, test: impl FnOnce(&mut World)) {
         // More than a computer with so little RAM would have.
         programs: &mut vec![Program::EMPTY; 128],
     })
-    .map(|memory| {
+    .map(|mut memory| {
+        let mut fake = Fake::new(chunks, 3);
+        memory.add_devices(&devices);
+        fake.add_devices(&devices);
         test(&mut World {
             memory,
-            fake: Fake::new(chunks, 3),
+            fake,
             friends: Friends::default(),
             is_checked: true,
         });
@@ -115,19 +149,64 @@ impl World<'_> {
         // After each step, the notes agree with the kernel, and no step does too much.
         loop {
             let before = self.memory.free_pages();
+            let mapped = self.device_pages(index).len();
             let is_gone = self.memory.end(&mut self.fake, at(index));
             self.check();
-            assert!(self.memory.free_pages() - before <= PAGES_PER_STEP);
+            let taken = (mapped - self.device_pages(index).len()) as u64;
+            assert!(self.memory.free_pages() - before + taken <= PAGES_PER_STEP);
             if is_gone {
                 break;
             }
         }
         assert!(self.fake.is_empty(at(index)));
+        assert_eq!(self.device_pages(index), []);
     }
 
     /// Lets two programs share memory with each other.
     pub fn befriend(&mut self, a: usize, b: usize) {
-        self.friends.0.insert((a.min(b), a.max(b)));
+        self.friends.pairs.insert((a.min(b), a.max(b)));
+    }
+
+    /// Lets a program use device memory, as `give_memory` does.
+    pub fn permit(&mut self, index: usize, address: u64, pages: u64) {
+        let range = DeviceRange::new(DeviceAddress::new(address).unwrap(), pages).unwrap();
+        self.friends.grants.push((index, range));
+    }
+
+    /// Asks for a range of device memory at an address, or at any if that is 0, and returns
+    /// its address. If it succeeds, all Pages have to be there.
+    pub fn map_device(
+        &mut self,
+        index: usize,
+        physical: u64,
+        pages: u64,
+        kind: DeviceAccess,
+        address: u64,
+    ) -> Result<u64, Error> {
+        let before = self.device_pages(index).len() as u64;
+        let words = [physical, pages | (kind.number() << 32), address, 0];
+        let answer = self.ask(index, protocol::memory::MAP_DEVICE, words)?;
+        let [found, zeros @ ..] = answer;
+        assert_eq!(zeros, [0; 3]);
+        assert!(address == 0 || address == found);
+        for offset in (0..pages).map(|page| page * PAGE_SIZE) {
+            let page = self.fake.device_page(at(index), found + offset);
+            assert_eq!(page, Some((physical + offset, kind)));
+        }
+        assert_eq!(self.device_pages(index).len() as u64, before + pages);
+        Ok(found)
+    }
+
+    /// Returns the Pages of devices that a program can use: the address, the physical address
+    /// and the kind of each, in the order of the addresses.
+    pub fn device_pages(&self, index: usize) -> Vec<(u64, u64, DeviceAccess)> {
+        let mappings = self.fake.device_mappings();
+        let mut pages: Vec<_> = mappings
+            .filter(|(place, ..)| *place == at(index))
+            .map(|(_, address, physical, kind)| (address, physical, kind))
+            .collect();
+        pages.sort_by_key(|(address, ..)| *address);
+        pages
     }
 
     /// Does something, and checks all notes afterwards. If it fails, nothing may have
@@ -252,7 +331,13 @@ impl World<'_> {
     /// Accesses an address as a program does, with a page fault if needed. Returns `false`
     /// if the program crashes.
     pub fn touch(&mut self, index: usize, address: u64, access: Access) -> bool {
+        let device = self.fake.device_page(at(index), address);
         if self.fake.reach(at(index), address, access).is_some() {
+            assert_eq!(device, None);
+            return true;
+        }
+        // Such a Page can be read and written without the root program, and never executed.
+        if device.is_some() && access != RX {
             return true;
         }
         let before = (self.fake.actions(), self.memory.free_pages());
@@ -292,6 +377,8 @@ impl World<'_> {
                 .all(|&chunk| chunk == root::fake::ChunkState::Free)
         );
         assert_eq!(self.memory.free_pages(), 4 * chunks.len() as u64);
+        assert_eq!(self.fake.device_mappings().count(), 0);
+        assert_eq!(self.fake.device_pieces(), 0);
     }
 }
 

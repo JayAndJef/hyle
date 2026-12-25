@@ -18,12 +18,15 @@
 //! | Its place | In use. As soon as its memory is free, others may have it | Free |
 //! | The answer to `wait` | Only if the memory of all of the family is free | Has come |
 //! | `next_gone` | Returns only programs whose memory is free, but not yet all of them | Returns all |
+//! | Its device memory | Its own. As soon as its Pages are taken back, `init` may give it to others | Free |
+//! | `next_program` | Ending, or Ended as soon as the memory of all of the family is free | Ended |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use protocol::memory::Request as MemoryRequest;
+use protocol::memory::{ARCHIVE_START, DeviceAccess, MAP_END, PAGE_SIZE, PIECE_PAGES, Place};
+use protocol::memory::{MAX_DEVICE_RANGES, MAX_PIECES, Request as MemoryRequest};
 use protocol::programs::{Ending, ObjectKind, Permission, Request};
 use protocol::{Argument, Error, Message, Name, TypedRequest};
 
@@ -121,6 +124,11 @@ pub(super) struct Program {
     /// How many signals still have to come, and how many more may.
     signals: (u64, u64),
     waits: Option<Waits>,
+    /// Its name from `set_name`, as the words of an answer.
+    name: [u64; 3],
+    inspects: bool,
+    /// Its ranges of device memory.
+    devices: Vec<Device>,
 }
 
 impl Program {
@@ -129,6 +137,40 @@ impl Program {
     fn is_running(&self) -> bool {
         self.has_begun && self.rest == Rest::All
     }
+}
+
+/// A range of device memory in a program.
+#[derive(Clone, Copy, Debug)]
+struct Device {
+    address: u64,
+    pages: u64,
+    physical: u64,
+    kind: DeviceAccess,
+}
+
+impl Device {
+    fn overlaps(&self, address: u64, pages: u64) -> bool {
+        overlap((self.address, self.pages), (address, pages))
+    }
+
+    /// The numbers of the pieces in which its Pages lie.
+    fn pieces(&self) -> impl Iterator<Item = u64> + use<> {
+        let first = self.physical / PAGE_SIZE;
+        first / PIECE_PAGES..=(first + self.pages - 1) / PIECE_PAGES
+    }
+}
+
+/// Whether two ranges have a Page in common. Each is an address and a number of Pages.
+fn overlap((a, a_pages): (u64, u64), (b, b_pages): (u64, u64)) -> bool {
+    a < b + b_pages * PAGE_SIZE && b < a + a_pages * PAGE_SIZE
+}
+
+/// Permission to use device memory. It can be there a little longer than the program.
+#[derive(Clone, Copy, Debug)]
+struct Grant {
+    program: u64,
+    address: u64,
+    pages: u64,
 }
 
 /// What the model compares after a message or a step.
@@ -159,6 +201,12 @@ pub(super) struct Model {
     free: u64,
     /// How many pieces were free as a whole then.
     free_pieces: u64,
+    grants: Vec<Grant>,
+    /// How many Pages of devices were mapped at the end of the last message or step, for each
+    /// program that had any.
+    device_pages: BTreeMap<u64, u64>,
+    /// In which pieces of 1 MiB they lay.
+    device_pieces: BTreeSet<u64>,
 }
 
 impl Model {
@@ -176,10 +224,15 @@ impl Model {
             init_ending: None,
             free: seen.free,
             free_pieces: seen.free_pieces,
+            grants: Vec::new(),
+            device_pages: BTreeMap::new(),
+            device_pieces: BTreeSet::new(),
         };
         model.add(0, computer.given, 62);
         let init = model.program(1);
         init.has_begun = true;
+        init.name = Name::new("init").unwrap().words();
+        init.inspects = true;
         init.own = Own {
             least: super::INIT_PAGES,
             most: super::INIT_PAGES,
@@ -214,6 +267,9 @@ impl Model {
             watched: BTreeSet::new(),
             signals: (0, 0),
             waits: None,
+            name: [0; 3],
+            inspects: false,
+            devices: Vec::new(),
         };
         self.programs.insert(number, program);
         number
@@ -439,11 +495,16 @@ impl Model {
     pub(super) fn step(&mut self, has_more: bool, events: &[Event], seen: &Seen) {
         self.now += 1;
         let free = self.free;
+        let mapped: u64 = self.device_pages.values().sum();
         self.follow(Cause::Step, &answers_in(events), events, seen);
         self.signals(events, None);
         assert!(seen.free >= free, "a step takes RAM");
         let freed = seen.free - free;
-        assert!(freed <= STEP_PAGES, "a step frees {freed}: {events:?}");
+        let unmapped = mapped - self.device_pages.values().sum::<u64>();
+        assert!(
+            freed + unmapped <= STEP_PAGES,
+            "a step frees {freed} and unmaps {unmapped}: {events:?}"
+        );
         if !has_more {
             self.settle();
         }
@@ -453,6 +514,9 @@ impl Model {
     /// No step is left. So everything that could take a while has happened.
     fn settle(&mut self) {
         self.settled = self.now;
+        let gone = &self.gone;
+        self.grants
+            .retain(|grant| !gone.contains_key(&grant.program));
         for number in self.programs.keys().copied().collect::<Vec<_>>() {
             let Some(program) = self.programs.get(&number) else {
                 continue;
@@ -610,7 +674,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 1, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 2, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -625,8 +689,14 @@ impl Model {
                 }
             }
             Request::Fill {
-                program, target, ..
+                program,
+                target,
+                source,
+                ..
             } => match self.new_child(who, program) {
+                Ok(()) if self.has_device(who, source.get(), target.get().pages().get()) => {
+                    Self::check(reply, &[fails(Error::NotFound)]);
+                }
                 Err(error) => Self::check(reply, &[fails(error)]),
                 Ok(()) => {
                     let allowed = [
@@ -775,8 +845,207 @@ impl Model {
                 }
             }
             Request::NextGone => self.next_gone(who, reply),
+            Request::Screen => {
+                let screen = self.computer.screen;
+                let expected = match who {
+                    1 => Ok((screen.map_or([0; 4], |screen| screen.words()), None)),
+                    _ => Err(Error::NotAllowed),
+                };
+                Self::check(reply, &[Some(expected)]);
+            }
+            Request::GiveMemory { program, range } => {
+                let grant = Grant {
+                    program,
+                    address: range.address().get(),
+                    pages: range.pages(),
+                };
+                self.give_memory(who, grant, reply);
+            }
+            Request::SetName { program, name } => {
+                let expected = self.new_child(who, program).err().map_or(done, fails);
+                Self::check(reply, &[expected]);
+                if reply == done {
+                    self.program(program).name = name.words();
+                }
+            }
+            Request::AllowInspect { program } => {
+                let expected = match self.new_child(who, program) {
+                    Err(error) => fails(error),
+                    Ok(()) if !self.programs[&who].inspects => fails(Error::NotAllowed),
+                    Ok(()) => done,
+                };
+                Self::check(reply, &[expected]);
+                if reply == done {
+                    self.program(program).inspects = true;
+                }
+            }
+            Request::NextProgram { .. } | Request::NameOf { .. } | Request::Memory
+                if !self.programs[&who].inspects =>
+            {
+                Self::check(reply, &[fails(Error::NotAllowed)]);
+            }
+            Request::NextProgram { after } => {
+                let Some(Ok((words, None))) = reply else {
+                    panic!("{reply:?} is no answer to `next_program`");
+                };
+                self.next_program(after, words);
+            }
+            Request::NameOf { program } => {
+                let name = self.programs.get(&program).map(|program| {
+                    let [first, second, third] = program.name;
+                    Some(Ok(([first, second, third, 0], None)))
+                });
+                let mut allowed = Vec::from([name.unwrap_or(fails(Error::NotFound))]);
+                if !self.is_certain(program) {
+                    allowed.push(fails(Error::NotFound));
+                }
+                Self::check(reply, &allowed);
+            }
+            Request::Memory => {
+                let Some(Ok(([given, free, programs, places], None))) = reply else {
+                    panic!("{reply:?} is no answer to `memory`");
+                };
+                assert_eq!((given, places), (self.computer.given, self.computer.places));
+                assert_eq!(free, self.free, "the number of free Pages");
+                let all = self.programs.keys();
+                let certain = all.clone().filter(|number| self.is_certain(**number));
+                let (least, most) = (certain.count(), all.count());
+                let count = usize::try_from(programs).unwrap();
+                assert!(
+                    (least..=most).contains(&count),
+                    "there are {least}..={most}"
+                );
+            }
+            Request::ClockRate => {
+                let clock = self.computer.clock;
+                let words = [clock.per_second, clock.is_steady.into(), 0, 0];
+                Self::check(reply, &[Some(Ok((words, None)))]);
+            }
+            Request::Creator { program } => {
+                let client = self.programs.get(&program);
+                let client = client.filter(|own| own.is_running() && own.servers.contains(&who));
+                let expected = client.map_or(fails(Error::NotFound), |client| {
+                    Some(Ok(([client.creator, 0, 0, 0], None)))
+                });
+                Self::check(reply, &[expected]);
+            }
         }
         None
+    }
+
+    /// Whether a program is certainly there. Those of an ending family disappear one by one,
+    /// or together.
+    fn is_certain(&self, number: u64) -> bool {
+        self.programs.get(&number).is_some_and(|program| {
+            let creator = self.programs.get(&program.creator);
+            let has_creator = creator.is_none_or(|creator| creator.rest == Rest::All);
+            has_creator || !(program.is_ended || program.rest == Rest::Nothing)
+        })
+    }
+
+    /// Whether one of these Pages is device memory in `who`.
+    fn has_device(&self, who: u64, address: u64, pages: u64) -> bool {
+        let mut devices = self.programs[&who].devices.iter();
+        // The addresses of other Pages can be so high that the end is no number.
+        address < MAP_END.max(ARCHIVE_START)
+            && devices.any(|device| device.overlaps(address, pages))
+    }
+
+    fn give_memory(&mut self, who: u64, new: Grant, reply: Option<Reply>) {
+        let fails = |error| Some(Err(error));
+        if let Err(error) = self.new_child(who, new.program) {
+            return Self::check(reply, &[fails(error)]);
+        }
+        if who != 1 {
+            return Self::check(reply, &[fails(Error::NotAllowed)]);
+        }
+        let devices = self.computer.devices.iter();
+        let is_there = |page: u64| {
+            let mut devices = devices.clone();
+            devices.any(|(start, size)| (*start..start + (1 << size)).contains(&page))
+        };
+        // Each Untyped has at least one Page, so its first one and the one behind it are all
+        // places where something can change.
+        let end = new.address + new.pages * PAGE_SIZE;
+        let changes = devices.clone().map(|(start, size)| start + (1 << size));
+        let mut changes = changes.filter(|at| (new.address..end).contains(at));
+        if !is_there(new.address) || !changes.all(is_there) {
+            return Self::check(reply, &[fails(Error::NotFound)]);
+        }
+        let pages = (new.address, new.pages);
+        let is_other = |grant: &Grant| !overlap((grant.address, grant.pages), pages);
+        let in_use = self.grants.iter().filter(|grant| !is_other(grant));
+        let in_use: Vec<u64> = in_use.map(|grant| grant.program).collect();
+        // The permission ends after the Pages have been taken back.
+        let is_sure = |program: &u64| {
+            let own = self.programs.get(program);
+            let has_pages = self.device_pages.contains_key(program);
+            has_pages || own.is_some_and(|own| own.rest < Rest::NoEndpoint)
+        };
+        let of_program = |grant: &&Grant| grant.program == new.program;
+        let is_full = self.grants.iter().filter(of_program).count() == 8;
+        let mut allowed = Vec::new();
+        if !in_use.is_empty() {
+            allowed.push(fails(Error::AlreadyExists));
+        }
+        if !in_use.iter().any(is_sure) {
+            allowed.push(if is_full {
+                fails(Error::LimitReached)
+            } else {
+                Some(NOTHING)
+            });
+        }
+        Self::check(reply, &allowed);
+        if reply == Some(NOTHING) {
+            self.grants.retain(is_other);
+            self.grants.push(new);
+        }
+    }
+
+    /// Checks the answer to `next_program`.
+    fn next_program(&self, after: u64, words: [u64; 4]) {
+        let [number, state, pages, creator] = words;
+        let mut higher = self.programs.keys().filter(|other| **other > after);
+        let first = higher.find(|other| self.is_certain(**other)).copied();
+        if number == 0 {
+            assert_eq!(words, [0; 4]);
+            assert_eq!(first, None, "a program is missing");
+            return;
+        }
+        assert!(number > after, "{number} is not higher than {after}");
+        assert!(
+            first.is_none_or(|first| number <= first),
+            "{first:?} is missing"
+        );
+        let program = self.programs.get(&number).expect("a program");
+        assert_eq!(creator, program.creator, "the creator of {number}");
+        let states = match program.rest {
+            Rest::All if program.has_begun => 2..=2,
+            Rest::All => 1..=1,
+            Rest::Nothing if program.is_ended => 4..=4,
+            // The page does not say when a program further down has ended.
+            Rest::Nothing if program.ending.is_none() || self.is_clear(number) => 3..=4,
+            _ => 3..=3,
+        };
+        assert!(
+            states.contains(&state),
+            "{number} has the state {state}, not {states:?}"
+        );
+        if program.is_ended {
+            assert_eq!(pages, 80, "a result counts 80");
+        } else if state == 4 {
+            assert!([0, 80].contains(&pages), "{number} has ended with {pages}");
+        } else if program.rest == Rest::All {
+            let Own { least, most } = program.own;
+            let mut given = self.given(number).into_iter();
+            let is_right = given.any(|given| (least + given..=most + given).contains(&pages));
+            assert!(
+                is_right,
+                "{pages} count for {number}, not {:?}",
+                program.own
+            );
+        }
+        assert!(pages <= program.limit, "{number} has {pages}");
     }
 
     fn answers_to_create(
@@ -794,14 +1063,8 @@ impl Model {
             return Vec::from([Some(Err(Error::NotFound))]);
         }
         let all = self.programs.len();
-        // Those of an ending family disappear one by one, or together.
-        let mut places = self.programs.iter();
-        let is_certain = |(number, program): &(&u64, &Program)| {
-            let creator = self.programs.get(&program.creator);
-            let has_creator = creator.is_none_or(|creator| creator.rest == Rest::All);
-            has_creator || !(program.is_ended || self.programs[number].rest == Rest::Nothing)
-        };
-        let certain = places.by_ref().filter(is_certain).count();
+        let certain = self.programs.keys();
+        let certain = certain.filter(|number| self.is_certain(**number)).count();
         let count = |count: usize| u64::try_from(count).unwrap();
         let given = self.given(who);
         let (least, most) = (given.first().unwrap(), given.last().unwrap());
@@ -930,10 +1193,40 @@ impl Model {
             MemoryRequest::Share { program, .. } => self.knows(who, program),
             _ => false,
         };
+        match request {
+            // Nothing else can be wrong before that.
+            MemoryRequest::Share { range, .. }
+                if self.has_device(who, range.address().get(), range.pages().get()) =>
+            {
+                return assert_eq!(reply, Err(Error::NotFound), "device memory is shared");
+            }
+            MemoryRequest::MapDevice {
+                device,
+                access,
+                place,
+            } => {
+                let new = Device {
+                    address: 0,
+                    pages: pages_of(place),
+                    physical: device.get(),
+                    kind: access,
+                };
+                return self.map_device(who, new, place, reply);
+            }
+            _ => {}
+        }
+        // What is new does not lie where device memory is.
+        let new = match (request, reply) {
+            (MemoryRequest::Map { place, .. }, Ok(([at, ..], _))) => Some((at, pages_of(place))),
+            (MemoryRequest::MapShared { .. }, Ok(([at, pages, ..], _))) => Some((at, pages)),
+            _ => None,
+        };
+        let is_free = new.is_none_or(|(at, pages)| !self.has_device(who, at, pages));
+        assert!(is_free, "{who} has a device at {new:?}");
         let program = self.program(who);
         let own = &mut program.own;
         match (request, reply) {
-            (MemoryRequest::Describe, _) => assert_eq!(reply, Ok(([1, 1, 0, 0], None))),
+            (MemoryRequest::Describe, _) => assert_eq!(reply, Ok(([1, 2, 0, 0], None))),
             (MemoryRequest::Usage, Ok(([used, of, third, 0], None))) => {
                 assert_eq!(of, limit);
                 assert!(used <= limit, "{who} has {used} of {limit}");
@@ -943,10 +1236,7 @@ impl Model {
                 (own.least, own.most) = (count, count);
             }
             (MemoryRequest::Map { place, .. }, Ok(_)) => {
-                let pages = match place {
-                    protocol::memory::Place::Any(pages) => pages.get(),
-                    protocol::memory::Place::At(range) => range.pages().get(),
-                };
+                let pages = pages_of(place);
                 own.least += pages;
                 own.most += pages + MOST_TABLES;
             }
@@ -960,12 +1250,78 @@ impl Model {
                 own.most += rooms + MOST_TABLES;
                 program.rooms += rooms;
             }
-            (MemoryRequest::Unmap { .. }, Ok(_)) => own.least = 80,
+            (MemoryRequest::Unmap { range }, Ok(_)) => {
+                own.least = 80;
+                let (address, pages) = (range.address().get(), range.pages().get());
+                let devices = &mut program.devices;
+                devices.retain(|device| !device.overlaps(address, pages));
+            }
             (MemoryRequest::Share { .. }, Ok(_)) => {
                 assert!(may_share, "{who} shares with a stranger");
             }
             (_, Err(error)) => assert_ne!(error, Error::Gone),
             _ => panic!("{reply:?} is no answer to {request:?}"),
+        }
+    }
+
+    /// Checks the answer to `map_device`. `new` has no address yet.
+    fn map_device(&mut self, who: u64, mut new: Device, place: Place, reply: Reply) {
+        let mut grants = self.grants.iter().filter(|grant| grant.program == who);
+        let end = new.physical + new.pages * PAGE_SIZE;
+        let may_use = grants.any(|grant| {
+            grant.address <= new.physical && end <= grant.address + grant.pages * PAGE_SIZE
+        });
+        if !may_use {
+            return assert_eq!(reply, Err(Error::NotAllowed));
+        }
+        let program = &self.programs[&who];
+        let pages = (new.physical, new.pages);
+        let mut devices = program.devices.iter();
+        let is_mapped = devices.any(|old| overlap((old.physical, old.pages), pages));
+        let wanted = match place {
+            Place::Any(_) => None,
+            Place::At(range) => Some(range.address().get()),
+        };
+        let is_in_use = wanted.is_some_and(|at| self.has_device(who, at, new.pages));
+        if is_mapped || is_in_use {
+            return assert_eq!(reply, Err(Error::AlreadyExists));
+        }
+        let needs = |used: BTreeSet<u64>| {
+            let all: BTreeSet<u64> = used.into_iter().chain(new.pieces()).collect();
+            let extent = all.last().unwrap() - all.first().unwrap() + 1;
+            (u64::try_from(all.len()).unwrap(), extent)
+        };
+        // A program that ends can keep its pieces until all of its Pages are gone.
+        let programs = self.programs.values();
+        let living = programs.filter(|program| program.rest != Rest::Nothing);
+        let devices = living.flat_map(|program| &program.devices);
+        let (_, extent) = needs(devices.flat_map(Device::pieces).collect());
+        let (count, _) = needs(self.device_pieces.clone());
+        let is_full = program.devices.len() == usize::try_from(MAX_DEVICE_RANGES).unwrap();
+        let given = self.given(who);
+        let most = program.own.most + given.last().unwrap() + MOST_TABLES;
+        match reply {
+            Ok(([address, 0, 0, 0], None)) => {
+                assert!(!is_full, "{who} has too many ranges");
+                assert!(count <= MAX_PIECES, "there are {count} pieces");
+                assert!(wanted.is_none_or(|wanted| wanted == address));
+                assert!(!self.has_device(who, address, new.pages), "it is in use");
+                new.address = address;
+                let program = self.program(who);
+                program.devices.push(new);
+                program.own.most += MOST_TABLES;
+            }
+            // Something else may be there.
+            Err(Error::AlreadyExists) => assert!(wanted.is_some(), "the server has chosen"),
+            Err(Error::LimitReached) => {
+                let is_right = is_full || extent > MAX_PIECES || most > program.limit;
+                assert!(is_right, "no limit is reached");
+            }
+            Err(Error::OutOfMemory) => {
+                assert!(!is_full && count <= MAX_PIECES, "a limit counts first");
+                assert!(self.free_pieces < ENOUGH, "there is enough RAM");
+            }
+            _ => panic!("{reply:?} is no answer to `map_device`"),
         }
     }
 
@@ -1014,6 +1370,12 @@ impl Model {
         }
         self.free = seen.free;
         self.free_pieces = seen.free_pieces;
+        let devices = seen.devices.iter();
+        let count = |pages: &Vec<_>| u64::try_from(pages.len()).unwrap();
+        self.device_pages = devices.map(|(own, pages)| (*own, count(pages))).collect();
+        let pages = seen.devices.values().flatten();
+        let pieces = pages.map(|(_, physical, _)| physical / (PIECE_PAGES * PAGE_SIZE));
+        self.device_pieces = pieces.collect();
     }
 
     /// How much of a program the kernel has.
@@ -1120,6 +1482,7 @@ impl Model {
             self.revoked.extend(owned.map(|(number, _)| *number));
         }
         if rest == Rest::Nothing {
+            self.program(number).devices.clear();
             self.gone.insert(number, self.now);
             for watcher in self.programs.values_mut() {
                 if watcher.watched.contains(&number) && watcher.notification.is_some() {
@@ -1233,6 +1596,7 @@ impl Model {
             }
         }
         self.check_limits();
+        self.check_devices(seen);
 
         // No RAM is lost. What a program has is in what counts for it.
         let living = self.programs.values();
@@ -1253,6 +1617,40 @@ impl Model {
             seen.free <= self.computer.pages + slack - sum,
             "RAM is there twice"
         );
+    }
+
+    /// Checks that each program has the Pages of its device ranges, and nobody any other one.
+    fn check_devices(&self, seen: &Seen) {
+        let pieces = u64::try_from(self.device_pieces.len()).unwrap();
+        assert_eq!(seen.device_pieces, pieces, "a piece is lost, or missing");
+        assert!(pieces <= MAX_PIECES, "there are {pieces} pieces");
+        let mut physical = BTreeSet::new();
+        let owners = seen.devices.keys();
+        assert!(
+            owners
+                .into_iter()
+                .all(|owner| self.programs.contains_key(owner))
+        );
+        for (number, program) in &self.programs {
+            let pages = seen.devices.get(number).map_or(&[][..], |pages| pages);
+            let wanted = program.devices.iter().flat_map(|device| {
+                let offsets = (0..device.pages).map(|page| page * PAGE_SIZE);
+                offsets.map(|at| (device.address + at, (device.physical + at, device.kind)))
+            });
+            let wanted: BTreeMap<u64, _> = wanted.collect();
+            for (address, page, kind) in pages {
+                assert_eq!(
+                    wanted.get(address),
+                    Some(&(*page, *kind)),
+                    "{number}: {address:#x}"
+                );
+                assert!(physical.insert(*page), "{page:#x} is mapped twice");
+            }
+            // They are taken back together with the memory.
+            if program.rest < Rest::NoEndpoint {
+                assert_eq!(pages.len(), wanted.len(), "{number} misses a Page");
+            }
+        }
     }
 
     /// How many Pages a family has at least, with 80 for each result.
@@ -1278,6 +1676,13 @@ impl Model {
             let all = self.family_pages(*number);
             assert!(all <= program.limit, "the family of {number} has {all}");
         }
+    }
+}
+
+fn pages_of(place: Place) -> u64 {
+    match place {
+        Place::Any(pages) => pages.get(),
+        Place::At(range) => range.pages().get(),
     }
 }
 
