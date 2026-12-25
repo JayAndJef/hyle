@@ -160,7 +160,7 @@ impl World {
         let requests = root.requests().iter();
         let requests = requests.filter_map(|(_, request)| match request {
             Either::First(_) => None,
-            Either::Second(request) => Some(request.clone()),
+            Either::Second(request) => Some(*request),
         });
         requests.collect()
     }
