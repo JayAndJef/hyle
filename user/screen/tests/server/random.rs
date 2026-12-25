@@ -74,12 +74,15 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 60, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 120, failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
-    fn it_follows_four_plain_arrays(steps in prop::collection::vec(step(), 1..40)) {
+    fn it_follows_four_plain_arrays(
+        steps in prop::collection::vec(step(), 1..40),
+        colours in prop::sample::select(&Colours::ALL[..]),
+    ) {
         let root = StandIn::root();
-        let tested = start(&root, TINY);
+        let tested = start_with(&root, TINY, colours);
         let mut model = [(); 4].map(|()| Model::new());
         let mut clients: Vec<_> = (1..=4).map(|terminal| {
             let client = 10 + terminal;

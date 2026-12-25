@@ -2,6 +2,41 @@
 
 use protocol::programs::{Colour, Screen};
 
+/// Whether normal text is light or dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Colours {
+    /// Light text on black, as the numbers of the colours say.
+    #[default]
+    Dark,
+    /// Black text on white: colours 0 and 7 change places, and so do 8 and 15.
+    Light,
+}
+
+impl Colours {
+    /// Both choices.
+    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
+
+    /// Returns its name in the settings.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Returns the colour that appears for this one.
+    const fn shown(self, colour: u8) -> u8 {
+        match (self, colour) {
+            (Self::Light, 0) => 7,
+            (Self::Light, 7) => 0,
+            (Self::Light, 8) => 15,
+            (Self::Light, 15) => 8,
+            _ => colour,
+        }
+    }
+}
+
 /// How many colours there are.
 const COUNT: usize = 256;
 
@@ -70,10 +105,10 @@ pub(crate) struct Pixels256([u32; COUNT]);
 
 impl Pixels256 {
     /// Works all of them out, so that nobody has to do it for each character.
-    pub(crate) fn new(screen: &Screen) -> Self {
+    pub(crate) fn new(screen: &Screen, colours: Colours) -> Self {
         let mut pixels = [0; COUNT];
         for (pixel, colour) in pixels.iter_mut().zip(0..=u8::MAX) {
-            let [red, green, blue] = mixture(colour);
+            let [red, green, blue] = mixture(colours.shown(colour));
             *pixel = bits(red, screen.red) | bits(green, screen.green) | bits(blue, screen.blue);
         }
         Self(pixels)

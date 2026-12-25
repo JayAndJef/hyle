@@ -29,7 +29,7 @@ use runtime::clients::Clients;
 use runtime::root::{Mapping, Root, RootCalls};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
-use screen::{CLIENTS, Font, FontSize, Keyboard, Layout, Pixels, ScreenServer};
+use screen::{CLIENTS, Colours, Font, FontSize, Keyboard, Layout, Pixels, ScreenServer};
 use spleen_font::{FONT_8X16, FONT_12X24, FONT_16X32};
 
 /// The number of the server as a program.
@@ -150,6 +150,8 @@ struct Paper {
     screen: Screen,
     /// The size of the characters.
     size: FontSize,
+    /// Whether text is light or dark.
+    colours: Colours,
     /// The shapes of all visible characters in ASCII, also with a line below.
     shapes: Rc<HashMap<Vec<u16>, (char, bool)>>,
     /// Its memory, which the server uses too.
@@ -193,6 +195,7 @@ impl Paper {
         Self {
             screen,
             size,
+            colours: Colours::Dark,
             shapes: Rc::new(shapes),
             memory: Rc::new(RefCell::new(memory)),
         }
@@ -204,6 +207,13 @@ impl Paper {
         let (mut colour, mut behind) = (cell.colour + bright, cell.behind);
         if cell.exchanged {
             (colour, behind) = (behind, colour);
+        }
+        if self.colours == Colours::Light {
+            let places = [(0, 7), (7, 0), (8, 15), (15, 8)];
+            for colour in [&mut colour, &mut behind] {
+                let place = places.iter().find(|(from, _)| from == colour);
+                *colour = place.map_or(*colour, |(_, to)| *to);
+            }
         }
         let [colour, behind] = [colour, behind].map(|colour| pixel(&self.screen, colour));
         let shape = drawn_shape(self.size, cell.character, cell.underlined);
@@ -345,13 +355,31 @@ fn slots() -> [SlotName; CLIENTS] {
 
 /// Starts the server with this screen.
 fn start(root: &StandIn<RootStandIn>, screen: Screen) -> Tested<'_, impl RootCalls + '_> {
+    start_with(root, screen, Colours::default())
+}
+
+/// Does the same with a choice of colours.
+fn start_with(
+    root: &StandIn<RootStandIn>,
+    screen: Screen,
+    colours: Colours,
+) -> Tested<'_, impl RootCalls + '_> {
     let layout = Layout::new(screen, None).unwrap();
-    let paper = Paper::new(screen, &layout);
+    let mut paper = Paper::new(screen, &layout);
+    paper.colours = colours;
     let keys = Keys::default();
     let calls = Root::with_calls(root.client(SERVER));
     let clients = Clients::new(calls, root.notification()).unwrap();
     let font = Font::new(layout.font()).unwrap();
-    let server = ScreenServer::new(clients, slots(), layout, font, paper.clone(), keys.clone());
+    let server = ScreenServer::new(
+        clients,
+        slots(),
+        layout,
+        font,
+        colours,
+        paper.clone(),
+        keys.clone(),
+    );
     let server = StandIn::new(server.unwrap());
     paper.memory.borrow_mut().writes = 0;
     Tested {

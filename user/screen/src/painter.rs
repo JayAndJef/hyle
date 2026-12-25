@@ -7,7 +7,7 @@ use protocol::screen::Cell;
 use protocol::terminal::Size;
 use runtime::root::DeviceMapping;
 
-use crate::colours::Pixels256;
+use crate::colours::{Colours, Pixels256};
 use crate::font::Font;
 use crate::layout::Layout;
 
@@ -55,11 +55,17 @@ pub(crate) struct Painter<P> {
 }
 
 impl<P: Pixels> Painter<P> {
-    /// Makes the whole screen black, which is what empty cells look like.
+    /// Makes the whole screen black, and then draws empty cells, unless they are black too. So
+    /// what is left at the right and at the bottom is always black.
     ///
     /// # Errors
     /// [`Error::OutOfMemory`] if there is no memory for the cells.
-    pub(crate) fn new(mut pixels: P, layout: Layout, font: Font) -> Result<Self, Error> {
+    pub(crate) fn new(
+        mut pixels: P,
+        layout: Layout,
+        font: Font,
+        colours: Colours,
+    ) -> Result<Self, Error> {
         let shown = empty_cells(&layout)?;
         let zeros = [0; 4096];
         let row_size = u64::from(layout.screen().width) * u64::from(layout.pixel_size());
@@ -75,14 +81,21 @@ impl<P: Pixels> Painter<P> {
                 place += 4096;
             }
         }
-        pixels.finish();
-        Ok(Self {
+        let mut painter = Self {
             pixels,
-            colours: Pixels256::new(layout.screen()),
+            colours: Pixels256::new(layout.screen(), colours),
             layout,
             font,
             shown,
-        })
+        };
+        let empty = Cell::default();
+        if painter.colours.pixel(empty.behind) != 0 {
+            for index in 0..painter.shown.len() {
+                painter.draw(index, empty);
+            }
+        }
+        painter.finish();
+        Ok(painter)
     }
 
     /// Returns how many cells fit on the screen.
