@@ -128,7 +128,7 @@ A server should have a higher priority than its clients. Otherwise a client with
 
 ## Advice for servers
 
-- Give clients only the Write right. Whoever has Read can take the messages of others and answer them.
+- Never give clients the Read right. Whoever has it can take the messages of others and answer them. Extra is needed only by clients that send capabilities.
 - Do not read a Page that a client has sent or still controls. The client can revoke it at any moment, and the server then has a fault. Provide the shared Pages instead.
 
 ## Example

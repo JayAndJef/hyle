@@ -33,6 +33,10 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Dying object** | A dying container, or an Endpoint or Notification that no capability names and that still has Threads in its queue | |
 | **Message, label, word** | A label and four words are the numbers that one Thread passes to another | |
 | **Signal** | A bit that is set in a Notification | |
+| **Program** | One AddressSpace with its Thread, started by the root program | Process, in other systems |
+| **Root program** | The first program. It starts all others and gives them memory | Root task |
+| **Server, client** | A program that answers requests, and one that sends them | |
+| **Service** | The name under which clients find a server | |
 | **Archive** | A file with other programs, which the bootloader loads and the first program can read | |
 | **Interrupts** | A capability for a range of interrupt numbers | IRQHandler |
 | **Ports** | A capability for a range of I/O ports, a small address space of x86 for devices | IOPort |

@@ -344,9 +344,9 @@ fn miri() -> Result<String> {
     Ok(format!("{passed} passed, {ignored} ignored"))
 }
 
-/// Runs `cargo miri test` on `kcore` and `abi` with more arguments. The crate
-/// `archive` has nothing to find for Miri: it forbids unsafe code and uses no
-/// other crate.
+/// Runs `cargo miri test` on `kcore` and `abi` with more arguments. The crates
+/// `archive` and `protocol` have nothing to find for Miri: they forbid unsafe code and
+/// use no crate that contains any.
 fn miri_tests(log: &str, arguments: &[&str]) -> Result {
     let start = [MIRI_TOOLCHAIN, "miri", "test", "-p", "kcore", "-p", "abi"];
     let mut miri = command("cargo", &[&start[..], arguments].concat());
@@ -361,7 +361,8 @@ fn arm() -> Result<String> {
     cargo(
         "arm",
         &[
-            "check", "-p", "abi", "-p", "archive", "-p", "kcore", "--target", target,
+            "check", "-p", "abi", "-p", "archive", "-p", "kcore", "-p", "protocol", "--target",
+            target,
         ],
     )
 }

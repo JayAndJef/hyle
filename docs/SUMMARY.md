@@ -16,6 +16,8 @@
 - [Calling the kernel](spec/abi.md)
 - [The archive](spec/archive.md)
 - [Invariants](spec/invariants.md)
+- [The protocol for servers](spec/protocol.md)
+- [The example server](spec/example-server.md)
 
 # Design
 
@@ -24,6 +26,7 @@
 - [Threads and address spaces](design/threads.md)
 - [Messages](design/messages.md)
 - [Devices](design/devices.md)
+- [The runtime](design/runtime.md)
 
 # Working on locOS
 

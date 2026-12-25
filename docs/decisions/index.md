@@ -60,7 +60,7 @@ The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use 
 
 ## 15. CPU-specific code lives only in `kernel/src/arch`
 
-`kcore`, `abi` and `archive` must also compile for ARM, which keeps a port possible.
+`kcore`, `abi`, `archive` and `protocol` must also compile for ARM, which keeps a port possible.
 
 ## 16. seL4's manual is a reference; its kernel source is not copied
 
@@ -325,3 +325,11 @@ Processors of about the last ten years have instructions for that. The kernel al
 Rust's target for bare hardware, `x86_64-unknown-none`, is made without SSE, and programs could not turn it on with a stable compiler. `x86_64-unknown-linux-gnu` uses it for all ordinary code. Our programs take only the compiler's settings from it: no C library, no Linux calls, and our own start code and linker script. A target of our own would need a nightly compiler.
 
 *Added in M7.*
+
+## 61. A server is a struct below one shared loop
+
+Each server could have a loop of its own, as the examples for seL4 do. Then each would have to follow all the rules about Replies, badges and capabilities, and a test would need a kernel. With one loop, the rules are written and tested once.
+
+The loop reaches the kernel through a small trait. The stand-in for tests implements that trait and uses the same loop, instead of imitating the loop too. So both cannot drift apart. The cost is that a server cannot receive messages in any other way.
+
+*Added after M7.*

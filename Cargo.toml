@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/archive", "crates/kcore", "kernel", "user/ktest", "xtask"]
+members = [
+    "crates/abi",
+    "crates/archive",
+    "crates/kcore",
+    "crates/protocol",
+    "kernel",
+    "user/ktest",
+    "user/runtime",
+    "xtask",
+]
 exclude = ["legacy"]
 
 [workspace.package]
