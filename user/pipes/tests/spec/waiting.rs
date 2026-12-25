@@ -256,3 +256,24 @@ fn one_of_thirty_can_ask_again() {
     crowd[9].0.say_hello();
     assert!(maker.begin_read(reading, 1).is_waiting());
 }
+
+/// The first request of a program ends the admission of a stranger. That was the last writer of
+/// a pipe, so its reader gets the end, and its place is free for this same request.
+#[test]
+fn a_request_can_free_the_place_that_it_needs() {
+    let root = StandIn::root();
+    let world = World::new(&root);
+    let maker = world.program(20, 1);
+    let (reading, _writing) = maker.make().unwrap();
+    let late = world.child(21, &maker, &[reading]);
+    let _crowd = crowd(&world, &maker, reading, MAX_WAITING - 1);
+    let stranger = world.program(30, 1);
+    let (other, into_other) = stranger.make().unwrap();
+    stranger.let_in(into_other, 21).unwrap();
+    stranger.close(into_other).unwrap();
+    let of_stranger = stranger.begin_read(other, 1);
+    assert!(of_stranger.is_waiting());
+    let read = late.begin_read(reading, 1);
+    assert!(read.is_waiting());
+    assert_eq!(of_stranger.count(), Ok(0));
+}

@@ -682,7 +682,8 @@ fn random_sequences_do_what_the_pages_say() {
     let config = ProptestConfig {
         cases: 120,
         failure_persistence: None,
-        max_shrink_iters: 3_000,
+        // The stand-in never gives memory back, about 9 MB for each sequence.
+        max_shrink_iters: 250,
         ..ProptestConfig::default()
     };
     let result = TestRunner::new(config).run(&vec(step(), 0..300), |steps| {
