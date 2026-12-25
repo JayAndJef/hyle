@@ -255,7 +255,15 @@ fn it_goes_on_without_a_working_keyboard() {
     let notification = root.notification();
     let (clients, slots, layout, font) = new(notification);
     let missing = KeyboardLink::new(link, notification);
-    let server = ScreenServer::new(clients, slots, layout, font, paper.clone(), missing);
+    let server = ScreenServer::new(
+        clients,
+        slots,
+        layout,
+        font,
+        Colours::Dark,
+        paper.clone(),
+        missing,
+    );
     let server = StandIn::new(server.unwrap());
     let give = Request::Give {
         terminal: TerminalNumber::new(1).unwrap(),
@@ -267,7 +275,7 @@ fn it_goes_on_without_a_working_keyboard() {
     assert_eq!(answer, Ok(Answer::NextKey { key: None }));
 
     let (clients, slots, layout, font) = new(notification);
-    let server = ScreenServer::new(clients, slots, layout, font, paper, Stuck);
+    let server = ScreenServer::new(clients, slots, layout, font, Colours::Dark, paper, Stuck);
     let server = StandIn::new(server.unwrap());
     server.signal(1);
     assert_eq!(server.client(INIT).ask(give), Ok(Answer::Give));

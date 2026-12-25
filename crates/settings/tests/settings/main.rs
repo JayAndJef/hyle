@@ -1,0 +1,100 @@
+//! Tests of the settings, written from `docs/spec/settings.md`.
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
+
+mod format;
+mod random;
+mod system;
+mod user;
+
+use settings::{Interrupts, Memory, Mistake, Ports, Program, Reason, Share, User};
+
+/// Reads settings of the user, and returns the lines of the mistakes with their reasons.
+fn read_user(file: &[u8]) -> (User<'_>, Vec<(u32, Reason)>) {
+    let mut mistakes = Vec::new();
+    let user = settings::user(file, |mistake| mistakes.push(numbered(mistake)));
+    (user, mistakes)
+}
+
+/// Reads settings of the system, with the table of `docs/spec/init.md`.
+fn read_system(file: &[u8]) -> ([Program<'static>; 11], Vec<(u32, Reason)>) {
+    let mut mistakes = Vec::new();
+    let programs = settings::system(file, &table(), |mistake| mistakes.push(numbered(mistake)));
+    (programs, mistakes)
+}
+
+/// Returns 0 as the line if the whole file is wrong.
+fn numbered(mistake: Mistake) -> (u32, Reason) {
+    assert_ne!(mistake.line, Some(0), "the first line is 1");
+    (mistake.line.unwrap_or(0), mistake.reason)
+}
+
+/// The names of the table, in its order.
+const NAMES: [&str; 11] = [
+    "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
+    "shell",
+];
+
+/// The table of `docs/spec/init.md`. Its shares are those of today's `init`.
+fn table() -> [Program<'static>; 11] {
+    let ports = |first, last| Some(Ports::new(first, last).unwrap());
+    let interrupts = |number| Interrupts::new([number]).unwrap();
+    let share = |parts| Memory::Share(Share::new(parts, 6).unwrap());
+    let server = |name, priority, uses| Program {
+        name,
+        count: 1,
+        uses,
+        priority,
+        memory: Memory::Pages(500),
+        ports: None,
+        interrupts: Interrupts::default(),
+    };
+    [
+        Program {
+            ports: ports(0x3f8, 0x3ff),
+            ..server("log", 58, &[])
+        },
+        Program {
+            ports: ports(0x70, 0x71),
+            interrupts: interrupts(8),
+            ..server("clock", 55, &["log"])
+        },
+        server("pci", 57, &["log"]),
+        Program {
+            interrupts: interrupts(128),
+            ..server("disk", 54, &["log", "clock", "pci"])
+        },
+        Program {
+            memory: share(2),
+            ..server("files", 52, &["log", "clock", "disk"])
+        },
+        server("pipes", 51, &["log"]),
+        Program {
+            ports: ports(0xcf9, 0xcf9),
+            ..server("power", 53, &["log"])
+        },
+        Program {
+            ports: ports(0x60, 0x64),
+            interrupts: interrupts(1),
+            ..server("keyboard", 56, &["log"])
+        },
+        server("screen", 54, &["log", "keyboard"]),
+        Program {
+            count: 4,
+            ..server("terminal", 50, &["log", "screen"])
+        },
+        Program {
+            count: 4,
+            memory: share(1),
+            ..server(
+                "shell",
+                40,
+                &["log", "files", "clock", "pipes", "power", "terminal"],
+            )
+        },
+    ]
+}
+
+/// Returns a program of a table.
+fn program<'a>(programs: &[Program<'a>], name: &str) -> Program<'a> {
+    *programs.iter().find(|one| one.name == name).unwrap()
+}

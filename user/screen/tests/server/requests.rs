@@ -205,7 +205,15 @@ fn a_request_has_at_most_8192_cells() {
     let clients = Clients::new(calls, root.notification()).unwrap();
     let font = Font::new(FontSize::Small).unwrap();
     let keys = Keys::default();
-    let server = ScreenServer::new(clients, slots(), layout, font, paper.clone(), keys.clone());
+    let server = ScreenServer::new(
+        clients,
+        slots(),
+        layout,
+        font,
+        Colours::Dark,
+        paper.clone(),
+        keys.clone(),
+    );
     let tested = Tested {
         root: &root,
         server: StandIn::new(server.unwrap()),

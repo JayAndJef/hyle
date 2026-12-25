@@ -4,6 +4,7 @@ use core::fmt;
 
 use protocol::programs::Screen;
 
+use crate::colours::Colours;
 use crate::font::FontSize;
 
 /// What the words of the start page say.
@@ -13,6 +14,8 @@ pub struct Settings {
     pub screen: Option<Screen>,
     /// The size of the characters, if somebody has chosen one.
     pub font: Option<FontSize>,
+    /// Whether text is light or dark.
+    pub colours: Colours,
 }
 
 /// A word that the server does not use.
@@ -55,6 +58,12 @@ impl Settings {
                     let font = all.find(|font| Some(font.height()) == height);
                     settings.font = font.or(settings.font);
                     font.is_some()
+                }
+                Some(("colours", value)) => {
+                    let mut all = Colours::ALL.into_iter();
+                    let colours = all.find(|colours| colours.name() == value);
+                    settings.colours = colours.unwrap_or(settings.colours);
+                    colours.is_some()
                 }
                 _ => {
                     ignored(Ignored::Unknown(word));

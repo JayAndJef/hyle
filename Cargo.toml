@@ -5,6 +5,7 @@ members = [
     "crates/archive",
     "crates/kcore",
     "crates/protocol",
+    "crates/settings",
     "kernel",
     "user/clock",
     "user/example",

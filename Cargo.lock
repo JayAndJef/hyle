@@ -250,6 +250,7 @@ dependencies = [
  "proptest",
  "protocol",
  "runtime",
+ "settings",
 ]
 
 [[package]]
@@ -435,7 +436,15 @@ dependencies = [
  "proptest",
  "protocol",
  "runtime",
+ "settings",
  "spleen-font",
+]
+
+[[package]]
+name = "settings"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -447,6 +456,7 @@ dependencies = [
  "proptest",
  "protocol",
  "runtime",
+ "settings",
  "terminal",
 ]
 
