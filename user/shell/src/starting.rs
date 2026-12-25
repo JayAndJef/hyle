@@ -1,0 +1,232 @@
+//! Starting one program, with everything that the page of the shell gives it.
+
+use alloc::format;
+use alloc::string::String;
+
+use protocol::files::{EntryKind, NOT_A_FOLDER, Rights, SERVICE};
+use protocol::memory::{Limit, PAGE_SIZE};
+use protocol::programs::{Permission, Priority};
+use protocol::start_page::Streams;
+use protocol::{Error, Failure, Name, ProgramNumber, clock, power};
+use runtime::root::{Loaded, RootCalls, Settings, StartError};
+
+use crate::PROGRAMS;
+use crate::running::{Problem, Shell, Signals};
+
+/// The most Pages that a program gets.
+const MAX_PAGES: u64 = 16_384;
+
+/// The priority of every program.
+const PRIORITY: u64 = 20;
+
+/// What only some files in `/bin` get.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extra {
+    /// Looking at other programs.
+    Inspect,
+    /// The service `power`.
+    Power,
+}
+
+/// Which files these are.
+const EXTRAS: [(&str, Extra); 3] = [
+    ("/bin/ps", Extra::Inspect),
+    ("/bin/free", Extra::Inspect),
+    ("/bin/reboot", Extra::Power),
+];
+
+/// A file that can be tried as a program.
+struct Found {
+    /// Its path.
+    path: String,
+    /// Its size in bytes.
+    size: u64,
+    /// What it gets besides the usual.
+    extra: Option<Extra>,
+}
+
+impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
+    /// Starts the program with this name. If something fails, nothing of it is left.
+    ///
+    /// # Errors
+    /// Says what has failed.
+    pub(crate) fn start(
+        &self,
+        name: &str,
+        words: &[String],
+        streams: &Streams,
+    ) -> Result<ProgramNumber, Problem> {
+        let found = self.find(name)?;
+        let loaded = self.load(&found)?;
+        let program = loaded.program;
+        self.finish(&loaded, &found, words, streams)
+            .inspect_err(|_| {
+                let root = self.command.root();
+                // Both fail only if the root program has forgotten it already.
+                let _ = root.stop(program);
+                let _ = root.wait(program);
+                self.take_back(program, streams);
+            })?;
+        Ok(program)
+    }
+
+    /// Finds the file of a command.
+    fn find(&self, name: &str) -> Result<Found, Problem> {
+        let is_path = name.contains('/');
+        let path = if is_path {
+            name.into()
+        } else {
+            format!("{PROGRAMS}/{name}")
+        };
+        let found = match self.files.look_up(&path) {
+            Ok(found) => found,
+            Err(Failure::Error(Error::NotFound)) if is_path => return Err(Problem::NoFile),
+            // Such as a name that no file can have.
+            Err(Failure::Error(Error::NotFound | Error::InvalidArgument(_))) if !is_path => {
+                return Err(Problem::NoCommand);
+            }
+            Err(Failure::Error(error)) if error == NOT_A_FOLDER => {
+                return Err(Problem::NoProgram("a part of the path is not a folder"));
+            }
+            Err(failure) => return Err(Problem::Failed("the file cannot be found", failure)),
+        };
+        if found.kind == EntryKind::Folder {
+            // For a name alone, bash also looks only for files.
+            return Err(if is_path {
+                Problem::NoProgram("is a folder")
+            } else {
+                Problem::NoCommand
+            });
+        }
+        // A path can be written in many ways, such as `../bin/ps`. Only the number shows that it
+        // is the same file. No file has two names, so the last part must be the same too.
+        for (full, extra) in EXTRAS {
+            let is_same = path.rsplit('/').next() == full.rsplit('/').next()
+                && self
+                    .files
+                    .look_up(full)
+                    .is_ok_and(|other| other.number == found.number);
+            if is_same {
+                // From here on, only the path that nobody but `init` can change is used.
+                return Ok(Found {
+                    path: full.into(),
+                    size: found.size,
+                    extra: Some(extra),
+                });
+            }
+        }
+        Ok(Found {
+            path,
+            size: found.size,
+            extra: None,
+        })
+    }
+
+    /// Makes a new program from its file, with the services that it may use.
+    fn load(&self, found: &Found) -> Result<Loaded, Problem> {
+        let memory = |failure| Problem::Failed("cannot be started", failure);
+        let left = || -> Result<u64, Failure> {
+            let usage = self.command.root().usage()?;
+            Ok(usage.limit.get().saturating_sub(usage.used))
+        };
+        // The shell needs the file in its own memory for a moment, and while the heap grows, up
+        // to three times as much. A large file that is no program must not end the shell.
+        if found.size.div_ceil(PAGE_SIZE) > left().map_err(memory)? / 4 {
+            return Err(Problem::Failed(
+                "the file is too large",
+                Error::OutOfMemory.into(),
+            ));
+        }
+        let file = self.files.read_all(&found.path);
+        let file = file.map_err(|failure| Problem::Failed("cannot be read", failure))?;
+
+        let pages = MAX_PAGES.min(left().map_err(memory)? / 2);
+        let too_little = || memory(Error::OutOfMemory.into());
+        let name = |name| Name::new(name).ok_or_else(too_little);
+        let mut services = [
+            (name(SERVICE)?, Permission::Connect),
+            (name(clock::SERVICE)?, Permission::Connect),
+            (self.terminal_name, Permission::Connect),
+            (name(power::SERVICE)?, Permission::Connect),
+        ];
+        let services = if found.extra == Some(Extra::Power) {
+            services.as_mut_slice()
+        } else {
+            services
+                .split_last_mut()
+                .map_or(&mut [][..], |(_, rest)| rest)
+        };
+        let settings = Settings {
+            limit: Limit::new(pages).ok_or_else(too_little)?,
+            priority: Priority::new(PRIORITY).ok_or_else(too_little)?,
+            avx512: false,
+            services,
+        };
+        let loaded = self.command.root().load(&file, &settings);
+        loaded.map_err(|error| match error {
+            StartError::Failed(failure) => memory(failure),
+            StartError::Damaged(_) | StartError::TooManyEntries | StartError::OutsideMemory => {
+                Problem::NoProgram("is not a program")
+            }
+        })
+    }
+
+    /// Gives a new program all that it gets besides its file, and lets it run.
+    fn finish(
+        &self,
+        loaded: &Loaded,
+        found: &Found,
+        words: &[String],
+        streams: &Streams,
+    ) -> Result<(), Problem> {
+        let root = self.command.root();
+        let program = loaded.program;
+        let failed = |failure| Problem::Failed("cannot be started", failure);
+        if let Some(name) = name_for_lists(&found.path) {
+            root.set_name(program, name).map_err(failed)?;
+        }
+        if found.extra == Some(Extra::Inspect) {
+            root.allow_inspect(program).map_err(failed)?;
+        }
+        // The current folder can have a path that is too long for a request, but `.` always
+        // names it.
+        self.files
+            .let_into(program, "/", ".", Rights::ReadWrite)
+            .map_err(|failure| Problem::Failed("cannot use the current folder", failure))?;
+        for stream in [streams.stdin, streams.stdout, streams.stderr] {
+            if let Some(stream) = self.command.stream(stream) {
+                stream.let_in(program).map_err(failed)?;
+            }
+        }
+        let words = words.iter().map(String::as_str);
+        let argument = root.give_words(loaded, streams, words).map_err(failed)?;
+        root.begin(program, loaded.start, argument).map_err(failed)
+    }
+
+    /// Ends all admissions that a program has not used, at every server where it had some.
+    pub(crate) fn take_back(&self, program: ProgramNumber, streams: &Streams) {
+        // It fails only if the server has ended, and with it all admissions.
+        let _ = self.files.link().take_back(program);
+        let streams = [streams.stdin, streams.stdout, streams.stderr];
+        for stream in streams.into_iter().flatten() {
+            if let Ok(link) = self.command.link(stream.service) {
+                let _ = link.take_back(program);
+            }
+        }
+    }
+}
+
+/// Returns the name of a program for lists: the last part of its path, up to 24 bytes, with `_`
+/// for each character that a name cannot have.
+fn name_for_lists(path: &str) -> Option<Name> {
+    let last = path.rsplit('/').find(|part| !part.is_empty())?;
+    let allowed = |character: char| {
+        if character.is_ascii_graphic() {
+            character
+        } else {
+            '_'
+        }
+    };
+    let name: String = last.chars().take(Name::MAX_LENGTH).map(allowed).collect();
+    Name::new(&name)
+}
