@@ -113,14 +113,13 @@ fn entries_in(source: &Source) -> Vec<Entry> {
         .filter(|(_, files)| !files.iter().any(|file| source.path.ends_with(file)));
     let mut found: Vec<(usize, Result<String>)> = Vec::new();
     for (at, word) in words(&split.code) {
-        let line = line_of(&text, at);
         let inside = attributes
             .iter()
             .find(|(from, to)| (*from..*to).contains(&at));
         let trusted = ASSUMPTIONS.iter().any(|name| word.starts_with(name));
         // `assume_init` is an unsafe call, which needs a SAFETY comment instead.
         let reason = if trusted && !word.starts_with("assume_init") {
-            reason_above(&lines[..line - 1], "//")
+            reason_above(&lines[..line_of(&text, at) - 1], "//")
         } else if let ("unsafe", Some((_, files))) = (word.as_str(), safe) {
             Err(match files {
                 [] => "this folder has no unsafe code".to_owned(),
@@ -137,6 +136,8 @@ fn entries_in(source: &Source) -> Vec<Entry> {
         } else {
             continue;
         };
+        // This counts from the start of the file, so only words that matter get here.
+        let line = line_of(&text, at);
         if found.last().is_none_or(|(last, _)| *last != line) {
             found.push((line, reason));
         }
