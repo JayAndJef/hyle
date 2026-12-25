@@ -490,6 +490,35 @@ fn nobody_passes_on_more_than_they_have() {
 }
 
 #[test]
+fn nothing_gets_into_the_programs_by_renaming() {
+    let (root, clock) = (StandIn::root(), Paper::default());
+    let server = start(&root, &clock, 100);
+    let init = Program::new(&root, &server, 1);
+    init.let_into(20, "/", "/home", Rights::ReadWrite).unwrap();
+    let program = Program::new(&root, &server, 20);
+    let (stream, _) = init.open("/bin/ls", 10).unwrap();
+    init.close(stream).unwrap();
+    program.open("a", 10).unwrap();
+    for (old, new) in [
+        ("a", "/bin/a"),
+        ("a", "/bin/ls"),
+        ("/bin/ls", "b"),
+        ("/bin", "b"),
+    ] {
+        let result = program.rename(old, new);
+        assert_eq!(result, Err(Error::NotAllowed), "{old} {new}");
+    }
+    assert_eq!(program.open("/bin/ls", 2), Err(Error::NotAllowed));
+    assert_eq!(init.rename("/home/a", "/bin/ls"), Ok(()));
+
+    // A missing folder counts before a file.
+    let file = init.let_into(21, "/bin/ls", "/x", Rights::Read);
+    assert_eq!(file, Err(Error::NotFound));
+    let file = init.let_into(21, "/bin/ls", "/bin", Rights::Read);
+    assert_eq!(file, Err(NOT_A_FOLDER));
+}
+
+#[test]
 fn a_long_folder_comes_in_pieces() {
     let (root, clock) = (StandIn::root(), Paper::default());
     let server = start(&root, &clock, 1000);

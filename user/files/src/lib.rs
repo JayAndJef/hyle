@@ -532,8 +532,7 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
         let place = self.place(client, 0, top, Argument::Word2)?;
         let current = self.place(client, top, current, Argument::Word3)?;
         let top = place;
-        // If one is missing, that counts before a file.
-        top.existing()?;
+        // If the second one is missing, that counts before a file at the first one.
         current.existing()?;
         top.existing_folder()?;
         current.existing_folder()?;
