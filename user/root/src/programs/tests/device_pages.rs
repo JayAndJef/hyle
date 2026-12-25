@@ -265,8 +265,8 @@ fn a_device_is_never_off_too_early() {
 }
 
 /// The page says "it has not ended yet, with all that belongs to it", and a program has ended
-/// when its whole family is gone. As for `wait`, the test leaves open what happens between the
-/// moment when all memory is free, and the last step.
+/// when its whole family is gone. This test looks at the memory of the family. The state that
+/// `next_program` returns has a test of its own.
 #[test]
 fn a_device_is_not_off_while_the_family_of_its_driver_is_there() {
     // At first, a child, a grandchild, or nobody has ended by itself, and some steps are done.
@@ -312,6 +312,30 @@ fn a_device_is_not_off_while_the_family_of_its_driver_is_there() {
         world.settle();
         assert!(is_unused(&world, device, 4));
         assert_eq!(turn_off(&mut world, driver), Ok(4));
+    }
+}
+
+/// A program is Ending until everything that belongs to it is gone, and then Ended. So these two
+/// answers have to agree at every step.
+#[test]
+fn a_device_is_not_off_while_its_driver_is_ending() {
+    let mut world = World::in_steps();
+    let driver = driver(&mut world, 200);
+    lend(&mut world, driver, 4).unwrap();
+    world.ok(1, stop(driver));
+    loop {
+        // 3 means Ending, and 4 means Ended.
+        let next = reply(&mut world, 1, 0x2_0026, [driver - 1, 0, 0, 0]);
+        let [program, state, ..] = next.unwrap();
+        assert_eq!(program, driver);
+        let answer = turn_off(&mut world, driver);
+        if state == 4 {
+            assert_eq!(answer, Ok(4));
+            break;
+        }
+        assert_eq!(state, 3);
+        assert_eq!(answer, Err(Error::NotAllowed), "it is still Ending");
+        world.step();
     }
 }
 
