@@ -6,19 +6,19 @@ use protocol::keyboard::{KeyCode, Special};
 use super::*;
 
 /// The bits of a key.
-const SHIFT: u64 = 1 << 32;
-const CTRL: u64 = 1 << 33;
-const ALT: u64 = 1 << 34;
+pub const SHIFT: u64 = 1 << 32;
+pub const CTRL: u64 = 1 << 33;
+pub const ALT: u64 = 1 << 34;
 
 /// The codes of the keys that are held down, in scancode set 1. Adding 0x80 to the last byte
 /// means that the key is let go.
-const LEFT_SHIFT: &[u8] = &[0x2a];
-const RIGHT_SHIFT: &[u8] = &[0x36];
-const LEFT_CTRL: &[u8] = &[0x1d];
-const RIGHT_CTRL: &[u8] = &[0xe0, 0x1d];
-const LEFT_ALT: &[u8] = &[0x38];
-const RIGHT_ALT: &[u8] = &[0xe0, 0x38];
-const CAPS_LOCK: &[u8] = &[0x3a];
+pub const LEFT_SHIFT: &[u8] = &[0x2a];
+pub const RIGHT_SHIFT: &[u8] = &[0x36];
+pub const LEFT_CTRL: &[u8] = &[0x1d];
+pub const RIGHT_CTRL: &[u8] = &[0xe0, 0x1d];
+pub const LEFT_ALT: &[u8] = &[0x38];
+pub const RIGHT_ALT: &[u8] = &[0xe0, 0x38];
+pub const CAPS_LOCK: &[u8] = &[0x3a];
 const NUM_LOCK: &[u8] = &[0x45];
 
 /// Rows of the American keyboard: the code of the first key, and the characters without and
@@ -32,7 +32,7 @@ const ROWS: [(u8, &str, &str); 5] = [
 ];
 
 /// Keys that are the same with Shift.
-const FIXED: [(&[u8], u64); 42] = [
+pub const FIXED: [(&[u8], u64); 42] = [
     (&[0x01], 27),
     (&[0x0e], 8),
     (&[0x0f], 9),
@@ -113,7 +113,7 @@ fn caps() -> Vec<Cap> {
 }
 
 /// Returns the bytes for letting a key go.
-fn up(code: &[u8]) -> Vec<u8> {
+pub fn up(code: &[u8]) -> Vec<u8> {
     let mut code = code.to_vec();
     *code.last_mut().unwrap() |= 0x80;
     code
@@ -121,9 +121,14 @@ fn up(code: &[u8]) -> Vec<u8> {
 
 /// Sends bytes to a new server, and returns the numbers of the keys.
 fn keys(parts: &[&[u8]]) -> Vec<u64> {
+    keys_with(Layout::default(), parts)
+}
+
+/// Does the same with any layout.
+pub fn keys_with(layout: Layout, parts: &[&[u8]]) -> Vec<u64> {
     let root = StandIn::root();
     let chip = Imitation::ready();
-    let server = start(&root, &chip);
+    let server = start_with(&root, &chip, layout);
     listen(&server, 12);
     let mut keys = Vec::new();
     for part in parts {
@@ -358,10 +363,13 @@ proptest! {
 
     /// Whatever the keyboard sends, the server goes on, and every key is one of the page.
     #[test]
-    fn it_survives_random_bytes(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
+    fn it_survives_random_bytes(
+        bytes in prop::collection::vec(any::<u8>(), 0..400),
+        layout in prop::sample::select(&Layout::ALL[..]),
+    ) {
         let root = StandIn::root();
         let chip = Imitation::ready();
-        let server = start(&root, &chip);
+        let server = start_with(&root, &chip, layout);
         listen(&server, 12);
         for bytes in bytes.chunks(20) {
             chip.send(bytes);

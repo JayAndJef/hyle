@@ -6,11 +6,13 @@
 //! | `src/lib.rs` | The server as a `struct`, which makes no system call |
 //! | `src/chip.rs` | The controller chip as a trait, setting it up, and reading its bytes |
 //! | `src/keys.rs` | Turning bytes into the keys of the protocol, with the crate `pc-keyboard` |
+//! | `src/settings.rs` | Reading the words of the start page |
 //! | `src/queue.rs` | The keys that nobody has asked for |
 //! | `src/bin/server.rs` | The program around the server, with the real chip |
 //! | `tests/server/main.rs` | An imitation of the chip and of the kernel's part in an interrupt |
 //! | `tests/server/chip.rs` | Tests of setting up, also with chips that misbehave |
 //! | `tests/server/keys.rs` | Tests of every key |
+//! | `tests/server/layouts.rs` | Tests of every layout, and of the settings |
 //! | `tests/server/requests.rs` | Tests of the requests |
 //!
 //! **The way of a key:** the keyboard sends one to six bytes to the chip. The chip holds one
@@ -40,8 +42,10 @@
 mod chip;
 mod keys;
 mod queue;
+mod settings;
 
 pub use chip::{Chip, MAX_BYTES, Problem, TRIES, set_up};
+pub use settings::{Ignored, Layout, Settings};
 
 use abi::SlotName;
 use protocol::keyboard::{Answer, Request, VERSION};
@@ -86,12 +90,13 @@ impl<P: Chip, C: RootCalls> KeyboardServer<P, C> {
         notification: SlotName,
         listener: SlotName,
         chip: P,
+        layout: Layout,
     ) -> Result<Self, Failure> {
         root.listen(notification)?;
         let mut server = Self {
             root,
             chip,
-            decoder: keys::start(),
+            decoder: keys::start(layout),
             keys: Queue::new(),
             client: None,
             listener,

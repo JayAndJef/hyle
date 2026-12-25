@@ -1,9 +1,9 @@
-//! The program around the [keyboard server](keyboard). It needs the permission to offer
-//! `keyboard`, the ports 0x60 to 0x64, and the interrupt 1. It ends only if something goes
-//! wrong, and writes the reason to the log.
+//! The program around the [keyboard server](keyboard). It needs a start page, which can have the
+//! setting `layout`, the permission to offer `keyboard`, the ports 0x60 to 0x64, and the
+//! interrupt 1. It ends only if something goes wrong, and writes the reason to the log.
 //!
 //! Its code is 1 if the root program has refused something, 2 if it lacks the ports or the
-//! interrupt, and 101 for a panic. A computer without the chip is no reason to end: the server
+//! interrupt, 101 for a panic, and 102 for a wrong start page. A computer without the chip is no reason to end: the server
 //! then runs without keys, so that the screen works.
 #![no_std]
 #![no_main]
@@ -11,17 +11,18 @@
 use core::convert::Infallible;
 
 use abi::SlotName;
-use keyboard::{Chip, KeyboardServer, set_up};
+use keyboard::{Chip, KeyboardServer, Layout, Settings, set_up};
 use protocol::keyboard::{FIRST_PORT, INTERRUPT, SERVICE};
 use protocol::programs::{INTERRUPT_SLOTS, PORTS_SLOT};
+use protocol::start_page::Words;
 use protocol::{Error, Failure, Name};
 use runtime::calls::SystemCalls;
+use runtime::command::Command;
 use runtime::kernel;
-use runtime::root::Root;
 use runtime::server::{Loop, Slots};
 use runtime::slots::FreeSlots;
 
-runtime::main!(main);
+runtime::command!(main);
 
 /// The port for the bytes of the keyboard, and for bytes to the chip.
 const DATA: u64 = FIRST_PORT;
@@ -86,12 +87,15 @@ impl<F: Into<Failure>> From<F> for Reason {
 }
 
 /// Serves, and returns a code if that is not possible any more.
-fn main(_argument: u64) -> u64 {
+fn main(command: &'static Command, words: Words<'static>) -> u64 {
+    let settings = Settings::read(words, |ignored| {
+        runtime::println!("WARN keyboard: {ignored}");
+    });
     if let Err(error) = kernel::port_in(PORTS_SLOT, COMMAND, 1) {
         runtime::println!("ERROR keyboard: it cannot use its ports: {error:?}");
         return 2;
     }
-    let Err(reason) = serve();
+    let Err(reason) = serve(command, settings.layout);
     match reason {
         Reason::Refused(failure) => {
             runtime::println!("ERROR keyboard: {failure:?}");
@@ -105,8 +109,8 @@ fn main(_argument: u64) -> u64 {
 }
 
 /// Makes what the server needs, and receives requests until it fails. Returns the reason.
-fn serve() -> Result<Infallible, Reason> {
-    let root = Root::new();
+fn serve(command: &'static Command, layout: Layout) -> Result<Infallible, Reason> {
+    let root = *command.root();
     let mut slots = FreeSlots::new();
     let notification = root.make_notification(&mut slots)?;
     let reply = root.make_reply(&mut slots)?;
@@ -123,7 +127,7 @@ fn serve() -> Result<Infallible, Reason> {
         }
         Err(error) => return Err(Reason::NoInterrupt(error)),
     }
-    let mut server = KeyboardServer::new(root, notification, listener, Controller)?;
+    let mut server = KeyboardServer::new(root, notification, listener, Controller, layout)?;
 
     // From here on, clients can send requests. So this comes last.
     let name = Name::new(SERVICE).ok_or(Error::NotFound)?;
