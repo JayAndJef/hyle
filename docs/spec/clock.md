@@ -40,7 +40,7 @@ It has no other errors.
 | Request | Thousandths of a second | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The answer never comes early. For 0, it comes at once, however many others are sleeping.
+The answer never comes early. For 0, it comes at once, however many others are sleeping. If the server crashes meanwhile, the runtime asks the new one, and the pause begins again.
 
 Errors, in order: more than 2^32 − 1: `InvalidArgument` with 1. 30 programs are sleeping: `LimitReached`.
 
