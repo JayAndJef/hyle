@@ -1,4 +1,4 @@
-//! What `init` and its helper share: the orders, a small protocol, and the heap.
+//! What `init` and its helper share: the orders and a small protocol.
 //!
 //! `init` is the first program that the root program starts. Here it is a test of the whole
 //! system. It starts the program `helper` many times, and each time the argument says what
@@ -13,12 +13,7 @@ use alloc::vec::Vec;
 
 use protocol::memory::{Access, MAX_PAGES};
 use protocol::{Error, Failure, Name};
-use runtime::heap::Heap;
 use runtime::root::{Mapping, Root};
-
-/// The memory for `Vec` in both programs.
-#[global_allocator]
-static HEAP: Heap = Heap::new();
 
 /// What stands in the file of `helper`, and which code it returns for [`Order::ExitWithMark`].
 /// `init` changes it in its own memory.

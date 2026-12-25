@@ -258,12 +258,7 @@ Every function that can end a stream gets a closure. It is called once with the 
 
 **Example:** a new heap gets a request for 100 bytes. It maps 16 Pages, which are 65,536 bytes, and hands out the first 112. One block of 65,424 bytes is left. After the 112 bytes are freed, there is one block of 65,536 bytes again.
 
-A program puts it to use with two lines, and the feature `heap`:
-
-```rust,ignore
-#[global_allocator]
-static HEAP: Heap = Heap::new();
-```
+A program puts it to use with the feature `heap` of the runtime, and `extern crate alloc`. The `static` for it is in the runtime. Cargo joins the features of all packages that it builds in one call, so a program can get the heap without asking for it. A heap that nobody uses maps nothing.
 
 Tests give the heap memory of their own, through the trait `PageSource`.
 

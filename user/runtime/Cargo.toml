@@ -10,7 +10,8 @@ publish.workspace = true
 program = []
 # What a program does when it panics, unless it has a handler of its own.
 panic-handler = []
-# Memory for `Box` and `Vec`.
+# Memory for `Box` and `Vec`. Cargo turns it on for all programs that it builds in one call, so
+# the runtime brings the heap itself. A program that does not use it pays nothing.
 heap = []
 # The stand-in for the kernel, with which servers are tested on another system.
 stand-in = []
