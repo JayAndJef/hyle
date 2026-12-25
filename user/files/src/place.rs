@@ -191,6 +191,43 @@ pub(crate) fn follow<S: Store>(store: &mut S, view: &View, path: &str) -> Result
     })
 }
 
+/// Checks that everything in a folder can still be reached if the folder gets the path `path`.
+/// This looks at every folder inside, so it takes time by their number.
+///
+/// # Errors
+/// - [`PATH_TOO_LONG`] if a path would be too long.
+/// - [`FULL`] if there is no memory to remember which folders are left.
+/// - Those of the store.
+pub(crate) fn check_inside<S: Store>(
+    store: &mut S,
+    folder: Number,
+    path: &str,
+) -> Result<(), Error> {
+    // Each folder with the number of bytes that can still follow its path.
+    let mut rest = Vec::new();
+    rest.push((folder, MAX_FROM_TOP.saturating_sub(path.len())));
+    while let Some((folder, room)) = rest.pop() {
+        let mut result = Ok(());
+        store.list(folder, "", |name, node| {
+            // A `/` stands before the name.
+            let Some(room) = room.checked_sub(name.len().saturating_add(1)) else {
+                result = Err(PATH_TOO_LONG);
+                return false;
+            };
+            if node.kind == EntryKind::Folder {
+                if rest.try_reserve(1).is_err() {
+                    result = Err(FULL);
+                    return false;
+                }
+                rest.push((node.number, room));
+            }
+            true
+        })?;
+        result?;
+    }
+    Ok(())
+}
+
 /// Returns the names in a path. Several `/` count as one.
 fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|part| !part.is_empty())

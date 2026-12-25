@@ -514,6 +514,9 @@ impl<K: Clock, C: RootCalls> FileServer<K, C> {
         {
             return Err(NOT_EMPTY);
         }
+        if moved.kind == EntryKind::Folder && to.path.len() > from.path.len() {
+            place::check_inside(store, moved.number, &to.path)?;
+        }
         store.rename(from.entry()?, to.entry()?, self.clock.seconds())
     }
 
