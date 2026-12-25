@@ -37,6 +37,13 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Root program** | The first program. It starts all others and gives them memory | Root task |
 | **Server, client** | A program that answers requests, and one that sends them | |
 | **Service** | The name under which clients find a server | |
+| **Stream** | A row of bytes that a server keeps, and that programs read or write in pieces | File descriptor, in other systems |
+| **User of a stream** | A program that may use it | |
+| **To admit** | To let a new program use a stream, or see a part of the files | |
+| **Start page** | Memory of a new program with the words of its command and its streams | |
+| **Terminal** | A program that shows text and reads what is typed. There are four | |
+| **Controller** | The program that a terminal tells when somebody presses Ctrl+C. It is the shell | |
+| **Combine** | A way to map device memory in which the processor collects writes | Write-combining |
 | **Archive** | A file with other programs, which the bootloader loads and the first program can read | |
 | **Interrupts** | A capability for a range of interrupt numbers | IRQHandler |
 | **Ports** | A capability for a range of I/O ports, a small address space of x86 for devices | IOPort |

@@ -37,6 +37,13 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The pr
 | 2 | [Programs](process-server.md), at the root program |
 | 3 | [The example server](example-server.md) |
 | 4 | [The log](log-server.md) |
+| 5 | [Streams](streams.md), spoken by several servers |
+| 6 | [Files](files.md) |
+| 7 | [Terminals](terminal.md) |
+| 8 | [The screen](screen.md) |
+| 9 | [The keyboard](keyboard.md) |
+| 10 | [The clock](clock.md) |
+| 11 | [Power](power.md) |
 
 ### Operations that every protocol has
 

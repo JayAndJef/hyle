@@ -1,10 +1,10 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 1.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 2.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), arguments and environment as text, handing device memory to a program, handing over a running program to another creator, and a file with settings: the largest number of programs, and which program gets which ports and interrupts. For now, the ports and interrupts are in the code of `init`. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
+**Not done:** several Threads in one program, copying a running program (`fork`), an environment as text, handing over a running program to another creator, and a file with settings: the largest number of programs, and which program gets which ports and interrupts. For now, ports, interrupts and device memory are in the code of `init`. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
 
 ## The life of a program
 
@@ -93,6 +93,10 @@ When the last one is gone, the first program of the family is Ended, and its cre
 
 If the root program still keeps a request with the number of the ended program, it answers `Gone` as soon as the Thread is destroyed. Normally nobody waits for that any more, but another program can, if it has [borrowed](protocol.md#who-is-asking) the capability. A request with the number of a program whose Thread has been destroyed also gets `Gone`.
 
+## Looking at other programs
+
+Normally, a program cannot find out which others run. **The permission `inspect`** lets it do that: [`next_program`](#next_program), [`name_of`](#name_of) and [`memory`](#memory) work only with it. `init` has it. A program that has it can pass it on with [`allow_inspect`](#allow_inspect), and nobody else can. It lets a program look, and change nothing.
+
 ## Services
 
 A service is a name under which clients find a server. A program can offer up to 4, and gets the requests for all of them at one Endpoint. There is room for 4 of every program, so nobody can use up the services of others.
@@ -135,10 +139,19 @@ A server does this for its clients, and a client that waits for signals for its 
 | 31 | `0x2_001f` | [`give_ports`](#give_ports) | Hands I/O ports to a new program |
 | 32 | `0x2_0020` | [`unwatch`](#unwatch) | Ends a `watch` |
 | 33 | `0x2_0021` | [`give_interrupt`](#give_interrupt) | Hands an interrupt to a new program |
+| 34 | `0x2_0022` | [`screen`](#screen) | Says where the memory of the screen is |
+| 35 | `0x2_0023` | [`give_memory`](#give_memory) | Permits a new program to use device memory |
+| 36 | `0x2_0024` | [`set_name`](#set_name) | Gives a new program a name for people |
+| 37 | `0x2_0025` | [`allow_inspect`](#allow_inspect) | Lets a new program look at others |
+| 38 | `0x2_0026` | [`next_program`](#next_program) | Goes through all programs |
+| 39 | `0x2_0027` | [`name_of`](#name_of) | Returns the name of a program |
+| 40 | `0x2_0028` | [`memory`](#memory) | Says how much RAM is free |
+| 41 | `0x2_0029` | [`clock_rate`](#clock_rate) | Says how fast the processor's counter runs |
+| 42 | `0x2_002a` | [`creator`](#creator) | Says who has created a client |
 
 There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -305,7 +318,7 @@ Asking twice changes nothing.
 
 Errors, in order:
 
-1. The program does not run, or it is neither a client nor a server of the caller, nor created by it: `NotFound`. So a server that asks too late knows it at once, and nobody can find out which other programs run.
+1. The program does not run, or it is neither a client nor a server of the caller, nor created by it: `NotFound`. So a server that asks too late knows it at once, and nobody can find out in this way which other programs run.
 2. The caller watches 128 programs, together with those that have ended and that it has not asked for yet: `LimitReached`.
 
 ## unwatch
@@ -366,6 +379,110 @@ Errors, in order:
 5. It has 4 others: `LimitReached`.
 
 Some numbers do not exist on a computer. The root program does not check that. The driver learns it from `bind`, which then fails with `InvalidInterrupt`.
+
+## screen
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | Its physical address | Width + height × 2^32, in pixels | Bytes from one row to the next + bits for one pixel × 2^32 | The colours |
+
+The colours are six bytes, from the lowest on: the first bit of red and how many bits it has, then the same for green and for blue. The numbers come from [the boot information](abi.md#boot-information). If there is no screen, or one of the numbers does not fit into its place, all four words are 0.
+
+**Example:** a screen at `0x8000_0000` with 1,280 × 800 pixels of 32 bits, blue in the lowest byte: `0x8000_0000`, `0x0000_0320_0000_0500`, `0x0000_0020_0000_1400`, `0x0000_0800_0808_0810`.
+
+Error: the caller is not `init`: `NotAllowed`.
+
+## give_memory
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The physical address | How many Pages | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program may use this [device memory](devices.md#device-memory) from now on. Nothing is mapped yet: the program does that itself, with [`map_device`](memory-server.md#map_device). So a large range costs nothing. The permission ends when the program is [cleaned up](#how-a-program-ends), after its Pages have been taken back.
+
+**Only `init` can do this,** as for the ports, and it cannot pass on this permission. The registers of a device can control what that device writes to RAM. So whoever gets them must be trusted like the root program.
+
+Errors, in order:
+
+1. The address is not a multiple of 4,096, or is 2^47 or more: `InvalidArgument` with 2. There are no Pages in the range, or it goes beyond 2^47: 3.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller is not `init`: `NotAllowed`.
+4. A part of the range is not device memory that the kernel has given to the root program: `NotFound`.
+5. A part of it is in a range that a program has already, also this one: `AlreadyExists`.
+6. The program has 8 ranges: `LimitReached`.
+
+## set_name
+
+| | Word 1 | Words 2 to 4 |
+|---|---|---|
+| Request | The program | The name |
+| Answer | 0 | 0 |
+
+The name is for people, such as in a list of all programs. It proves nothing, several programs can have the same one, and it has nothing to do with services. A second name replaces the first. `init` has the name `init`, and a program without a name has none.
+
+Errors, in order: the name is not [valid](protocol.md#text): `InvalidArgument` with 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+
+## allow_inspect
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program gets the permission [`inspect`](#looking-at-other-programs). Doing it twice changes nothing.
+
+Errors, in order: the program is not one of the caller: `NotFound`. It is not new any more, or the caller does not have the permission: `NotAllowed`.
+
+## next_program
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | A number, or 0 to begin | 0 | 0 | 0 |
+| Answer | The program with the next higher number, or 0 if there is none | Its state: 1 for New, 2 for Running, 3 for Ending, 4 for Ended | How many Pages count for it, as [`usage`](memory-server.md#usage) says | Its creator, or 0 for `init` |
+
+The number in the request need not name a program. For a program that has ended, word 3 is 80, and 0 in the time until its creator gets its limit back. If there is no next program, all words are 0. Between two requests, programs can begin and end. So a list made with many requests shows no single moment.
+
+Error: the caller does not have `inspect`: `NotAllowed`.
+
+## name_of
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | The name, in words 1 to 3. All 0 if it has none | | | 0 |
+
+Errors, in order: the caller does not have `inspect`: `NotAllowed`. There is no such program: `NotFound`.
+
+## memory
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | How many Pages the kernel has given to the root program | How many of them are free | How many programs there are, in all states | How many there can be |
+
+Error: the caller does not have `inspect`: `NotAllowed`.
+
+## clock_rate
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | How often the processor's counter counts in one second | 1 if it always runs at this speed, otherwise 0 | 0 | 0 |
+
+Every program can read the counter with `rdtsc`, and may ask this. The numbers come from [the boot information](abi.md#boot-information). It has no errors.
+
+## creator
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | The number of its creator | 0 | 0 | 0 |
+
+A server needs this if a program tells it something about another one. The numbers of programs that do not exist yet can be guessed. So the server believes only [the creator](#the-life-of-a-program).
+
+Error: the program does not run, or is not a client of the caller: `NotFound`. A client is a program that has [connected](#connect) to it. `init` has no creator, so for `init` the answer is 0.
 
 ## Example
 

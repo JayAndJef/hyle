@@ -21,6 +21,16 @@
 - [The memory server](spec/memory-server.md)
 - [The process server](spec/process-server.md)
 - [The log server](spec/log-server.md)
+- [Streams](spec/streams.md)
+- [The start page](spec/start-page.md)
+- [The file server](spec/files.md)
+- [Terminals](spec/terminal.md)
+- [The screen](spec/screen.md)
+- [The keyboard](spec/keyboard.md)
+- [The clock](spec/clock.md)
+- [Power](spec/power.md)
+- [The shell](spec/shell.md)
+- [The tools](spec/tools.md)
 
 # Design
 

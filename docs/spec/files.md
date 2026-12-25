@@ -1,0 +1,289 @@
+# The file server
+
+The file server keeps files and folders in one tree. It is an ordinary program, offers the service `files`, and speaks protocol 6, version 1, together with [streams](streams.md).
+
+What holds for all servers is in [The protocol for servers](protocol.md).
+
+**Not done:** a disk. All files are in RAM, so they are gone when the server ends. There are no users, no links, no permissions for single files, and nobody hears when a file changes.
+
+## The tree
+
+The tree starts at `/`. At the start, it has two folders:
+
+| Folder | Holds |
+|---|---|
+| `/bin` | The programs. Only `init` can change anything in it, or `/bin` itself |
+| `/home` | The files of the user |
+
+**A name** has 1 to 252 bytes of UTF-8, without `/` and without the byte 0. It is not `.` or `..`. Upper and lower case differ.
+
+**A path** has 1 to 1,024 bytes of UTF-8, without the byte 0. It consists of names with one or more `/` between them. With a `/` at the start it begins at the top, and otherwise in the current folder of the program. `.` stands for the folder itself, and `..` for the one above it. A `/` at the end is allowed if the path names a folder.
+
+The server works out `.` and `..` from the text of the path alone, before it looks at the tree. So `a/../b` is `b`, even if there is no `a`.
+
+**What a file has:** its bytes, and the time of its last change, in seconds since 1970. The time comes from [the clock](clock.md). If there is no clock, it is 0. A folder has a time too: when something was last added to it, removed or renamed.
+
+## What a program sees
+
+A program sees only what [its creator](process-server.md#the-life-of-a-program) has admitted it to, with [`admit_to`](#admit_to):
+
+| Part | Means |
+|---|---|
+| Its top folder | For this program, it is `/`. `..` does not lead out of it |
+| Its current folder | Where paths without a `/` at the start begin |
+| Its rights | Reading, or reading and writing |
+
+- **Without an admission, a program sees nothing.** It gets `NotAllowed` for every request with a path. It can still use streams to which it was [admitted](streams.md#admitting-a-program).
+- **Nobody can pass on more than they have.** The top folder of the new program lies in that of its creator, and it can only write if its creator can.
+- `init` sees the whole tree and can write, without an admission.
+- The rules for admissions are [those of streams](streams.md#admitting-a-program): only the creator counts, and an admission ends with the one who has given it, until it is used.
+
+The server remembers both folders as text. If somebody renames such a folder, the program gets `NotFound` from then on, and if a new one takes the old name, it sees that one. Its top folder can never be reached from below, so this gives it nothing that its creator did not have.
+
+**Example:** program 20 sees everything, and starts program 31 with the top folder `/home/work`, the current folder `/home/work/a` and only reading.
+
+| Program 31 asks for | It means |
+|---|---|
+| `x` | `/home/work/a/x` |
+| `/x` | `/home/work/x` |
+| `../../../x` | `/home/work/x` |
+| `/home/work/x` | `/home/work/home/work/x`, which probably does not exist |
+
+## Operations
+
+| Number | Label | Operation | Does |
+|---|---|---|---|
+| 0 | `0x6_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
+| 1 | `0x6_0001` | `buffer` | The same. The buffer has 16 Pages |
+| 16 | `0x6_0010` | [`open`](#open) | Opens a file as a stream |
+| 17 | `0x6_0011` | [`list`](#list) | Returns what is in a folder |
+| 18 | `0x6_0012` | [`make_folder`](#make_folder) | Makes a folder |
+| 19 | `0x6_0013` | [`remove`](#remove) | Removes a file or an empty folder |
+| 20 | `0x6_0014` | [`rename`](#rename) | Gives a file or folder another path |
+| 21 | `0x6_0015` | [`look_up`](#look_up) | Returns kind, size and time |
+| 22 | `0x6_0016` | [`move_to`](#move_to) | Changes the position in a stream |
+| 23 | `0x6_0017` | [`admit_to`](#admit_to) | Says what another program sees |
+| 24 | `0x6_0018` | [`set_folder`](#set_folder) | Changes the current folder of the caller |
+| 25 | `0x6_0019` | [`folder`](#folder) | Returns the current folder |
+| 26 | `0x6_001a` | [`space`](#space) | Says how much room there is |
+
+No operation waits, and neither do `read` and `write`. `take_back` of [streams](streams.md#take_back) also ends an admission from `admit_to`.
+
+**Paths are in the buffer,** the first one at its start. A second one follows directly after it. The request has the length of each.
+
+## Errors
+
+Besides the [errors that all servers share](protocol.md#errors), the protocol has these:
+
+| Number | Error | Meaning |
+|---|---|---|
+| 100 | `NotAFolder` | A path leads through a file, ends with `/` after one, or a request for folders names one |
+| 101 | `IsAFolder` | A request for files names a folder |
+| 102 | `NotEmpty` | The folder is not empty |
+| 103 | `Full` | The server has no room left for this |
+| 104 | `TooFar` | The position is more than 1 MiB behind the end of the file |
+
+Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
+
+1. The caller has no buffer: `NotAllowed`.
+2. The length is 0 or above 1,024, or the path is not valid by the rules above: `InvalidArgument` with the word of the length.
+3. The caller sees nothing: `NotAllowed`.
+4. A folder on the way does not exist: `NotFound`. It is a file: `NotAFolder`.
+
+**To change something** in this page means: to make, remove, rename or write. If the caller may only read, or the place is `/bin` or in it and the caller is not `init`, that is `NotAllowed`.
+
+## open
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | `how` | 0 | 0 |
+| Answer | The number of the stream | The size of the file | 0 | 0 |
+
+`how` is the sum of:
+
+| Bit | Value | Means |
+|---|---|---|
+| 0 | 1 | For reading |
+| 1 | 2 | For writing |
+| 2 | 4 | Every write goes to the end of the file, wherever the position is |
+| 3 | 8 | Make the file if it does not exist |
+| 4 | 16 | Make the file empty |
+| 5 | 32 | Fail if the file exists |
+
+The position starts at 0. A file that is removed or replaced while it is open stays as it is for the users of its streams.
+
+Errors, in order:
+
+1. `how` has an unknown bit, has neither 1 nor 2, has one of the bits 2 to 5 without 2, or has 32 without 8: `InvalidArgument` with 2.
+2. The path, as [above](#errors).
+3. It names a folder: `IsAFolder`. It ends with `/`: `NotAFolder`.
+4. The file does not exist, and `how` does not have 8: `NotFound`. It exists, and `how` has 32: `AlreadyExists`.
+5. The caller may not change something here, and `how` has 2: `NotAllowed`.
+6. The caller is a user of 32 streams: `LimitReached`.
+7. There is no room for a new file: `Full`.
+
+## list
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | The length of a name, or 0 | 0 | 0 |
+| Answer | How many bytes there are | 1 if more follow, otherwise 0 | 0 | 0 |
+
+Returns the entries of a folder in the order of the bytes of their names. If a name is given, only those behind it are returned. So a program gets a long folder in pieces, and repeats the request with the last name that it has seen. Entries that others add or remove in the meantime can be missing or not, but none comes twice.
+
+An entry in the buffer has 18 bytes and the name:
+
+| Bytes | Hold |
+|---|---|
+| 0 to 7 | The size of a file in bytes. 0 for a folder |
+| 8 to 15 | The time of the last change |
+| 16 | 1 for a file, 2 for a folder |
+| 17 | The length of the name |
+| From 18 on | The name |
+
+Entries follow each other directly. Only whole ones are returned, and at least one if there is one.
+
+Errors, in order: the name is not valid: `InvalidArgument` with 2, which counts directly after the length of the path. The path. It does not exist: `NotFound`. It is a file: `NotAFolder`.
+
+## make_folder
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Errors, in order: the path. Something with this path exists: `AlreadyExists`. The caller may not change something here: `NotAllowed`. There is no room: `Full`.
+
+## remove
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | 1 for a file, 2 for a folder | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Errors, in order:
+
+1. Word 2 is not 1 or 2: `InvalidArgument` with 2.
+2. The path. It does not exist: `NotFound`.
+3. It is of the other kind: `IsAFolder` or `NotAFolder`.
+4. It is the top folder of the caller, or `/home`, or the caller may not change something here: `NotAllowed`.
+5. The folder is not empty: `NotEmpty`.
+
+A folder can be removed while it is the current folder of a program.
+
+## rename
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the old path | The length of the new path | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new path names the file or folder itself, and not a folder into which it goes. If there is something already, it is replaced in one step: nobody can see a moment in which neither is there.
+
+Errors, in order:
+
+1. Both paths, first the old one.
+2. The old one does not exist: `NotFound`.
+3. It is the top folder of the caller, or `/home`, or the caller may not change something at one of the two places: `NotAllowed`.
+4. Both name the same file or folder: no error, and nothing changes.
+5. The new path lies in the folder that is to be renamed: `InvalidArgument` with 2.
+6. The new path names a folder and the old one a file: `IsAFolder`. The other way round, or the old one is a file and the new path ends with `/`: `NotAFolder`.
+7. The new path names a folder that is not empty: `NotEmpty`.
+
+## look_up
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | 0 | 0 | 0 |
+| Answer | 1 for a file, 2 for a folder | The size of a file. 0 for a folder | The time of the last change | 0 |
+
+Errors, in order: the path. It does not exist: `NotFound`. It is a file, and the path ends with `/`: `NotAFolder`.
+
+## move_to
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The stream | The position | 0 | 0 |
+| Answer | The size of the file | 0 | 0 | 0 |
+
+The next `read` or `write` begins there, for all users of the stream. A position behind the end is allowed. Reading there returns the end. Writing there fills the gap with zeros, up to 1 MiB of them. Beyond that, `write` fails with `TooFar`.
+
+Errors, in order: the position is 2^48 or more: `InvalidArgument` with 2. The caller is no user of the stream: `NotFound`.
+
+## admit_to
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | The length of the path of the top folder | The length of the path of the current folder | 1 for reading, 3 for reading and writing |
+| Answer | 0 | 0 | 0 | 0 |
+
+Both paths are as the caller sees them. A second `admit_to` for the same program replaces the first, if it has not been used yet.
+
+Errors, in order:
+
+1. The program is 0 or above 2^48 − 1, or is the caller: `InvalidArgument` with 1. Word 4 is not 1 or 3: 4. These two count before the paths.
+2. Both paths, first the one of the top folder. One does not exist: `NotFound`. One is a file: `NotAFolder`.
+3. The current folder does not lie in the top folder, and is not the same: `InvalidArgument` with 3.
+4. Word 4 is 3, and the caller may only read: `NotAllowed`.
+5. The caller has [64 admissions](streams.md#admitting-a-program) waiting: `LimitReached`. Those from `admit` count too.
+
+## set_folder
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The length of the path | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Errors, in order: the path. It does not exist: `NotFound`. It is a file: `NotAFolder`.
+
+## folder
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | The length of the path | 0 | 0 | 0 |
+
+The path is at the start of the buffer. It starts with `/`, the top folder of the caller, and has no `/` at the end unless it is `/` alone. The folder need not exist any more.
+
+Error: the caller has no buffer, or sees nothing: `NotAllowed`.
+
+## space
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | How many Pages the server has for files | How many of them are free | 0 | 0 |
+
+A file counts as 1 Page, and 1 for every 4,096 bytes that it has or a part of them. A folder counts as 1. A file that is removed counts as long as a stream leads to it. It has no errors.
+
+## Reading and writing
+
+`read` and `write` are specified in [Streams](streams.md). For files:
+
+- `read` returns 0 bytes at the end of the file.
+- `write` replaces bytes, and makes the file longer where it goes beyond the end. If there is room for only a part, it takes that part. If there is none for the first byte, it fails with `Full`.
+
+## Settings
+
+The server expects a [start page](start-page.md#settings-for-servers) with this setting:
+
+| Name | Means | Built in |
+|---|---|---|
+| `limit` | How many Pages it has for files | 4,096 |
+
+It can serve 128 programs at once. The next one gets `LimitReached`.
+
+## Example
+
+Program 20 sees everything, and its current folder is `/home`.
+
+| Step | Request | In the buffer | Answer |
+|---|---|---|---|
+| 1 | `make_folder(4)` | `work` | Success |
+| 2 | `open(10, 10)`, which is writing and making | `work/a.txt` | Stream 7, size 0 |
+| 3 | `write(7, 5)` | `hello` | 5 |
+| 4 | `remove(4, 2)` | `work` | `NotEmpty` |
+| 5 | `rename(10, 5)` | `work/a.txtb.txt` | Success |
+| 6 | `write(7, 1)` | `!` | 1. The stream still leads to the same file |
+| 7 | `look_up(11)` | `/home/b.txt` | 1, 6, and the time |
+| 8 | `list(1, 0)` | `/` | 43 bytes, 0: `bin` and `home`, both folders |
