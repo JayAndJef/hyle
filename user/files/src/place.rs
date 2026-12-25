@@ -74,8 +74,8 @@ impl View {
 
     /// Returns whether the program with this view may change something at this place.
     pub(crate) fn may_change(&self, program: ProgramNumber, place: &Place) -> bool {
-        let is_kept = place.path == PROGRAMS || is_in(&place.path, PROGRAMS);
-        self.rights == Rights::ReadWrite && (program == ProgramNumber::INIT || !is_kept)
+        let is_open = program == ProgramNumber::INIT || !place.is_programs();
+        self.rights == Rights::ReadWrite && is_open
     }
 
     /// Returns whether this is a folder that this program can neither remove nor rename: its top
@@ -105,6 +105,11 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// Returns whether it is `/bin`, or lies in it.
+    pub(crate) fn is_programs(&self) -> bool {
+        self.path == PROGRAMS || is_in(&self.path, PROGRAMS)
+    }
+
     /// Returns what is there.
     ///
     /// # Errors

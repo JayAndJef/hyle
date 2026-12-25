@@ -44,13 +44,14 @@ impl Paper {
         self.grid.view().collect()
     }
 
-    /// Returns the visible rows without the spaces at their ends.
+    /// Returns the visible rows without the spaces at their ends. Other white space, such as
+    /// U+00A0, stays.
     fn rows(&self) -> Vec<String> {
         let cells = self.cells();
         let rows = cells.chunks(self.grid.columns());
         rows.map(|row| {
             let row: String = row.iter().map(|cell| cell.character).collect();
-            row.trim_end().into()
+            row.trim_end_matches(' ').into()
         })
         .collect()
     }
@@ -60,6 +61,12 @@ impl Paper {
         let (row, column, _) = self.grid.visible_cursor();
         (row, column)
     }
+}
+
+#[test]
+fn a_space_of_another_kind_is_a_character() {
+    let mut paper = Paper::new(4, 1);
+    assert_eq!(paper.print("a\u{a0}").rows(), ["a\u{a0}"]);
 }
 
 #[test]

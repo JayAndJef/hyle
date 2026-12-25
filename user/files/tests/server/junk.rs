@@ -90,7 +90,8 @@ proptest! {
             if let Ok(words) = program.ask(label, &words) {
                 prop_assert!(label != LIST || words[0] <= BUFFER_SIZE as u64);
             }
-            prop_assert!(init.free(limit) <= limit);
+            // This compares both numbers.
+            init.free(limit);
         }
         let top = init.names("/").unwrap();
         prop_assert!(top.iter().any(|name| name == "home"));

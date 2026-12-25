@@ -11,7 +11,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use protocol::memory::{Access, DeviceAccess};
-use protocol::programs::{ClockRate, Ending, ObjectKind, Screen};
+use protocol::programs::{ClockRate, Ending, ObjectKind, PciArea, Screen};
 use protocol::{Badge, Error, Message};
 
 /// A computer, and how much of it the kernel has given to the root program.
@@ -31,11 +31,23 @@ pub(super) struct Computer {
     pub(super) devices: &'static [(u64, u64)],
     pub(super) screen: Option<Screen>,
     pub(super) clock: ClockRate,
+    pub(super) pci: Option<PciArea>,
 }
 
 /// A Page of a device that a program can use: the address, the physical address, and the
 /// kind.
 pub(super) type DevicePage = (u64, u64, DeviceAccess);
+
+/// What a Page of RAM is used for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RamUse {
+    /// No program can use it, and it holds nothing of the kernel or the root program.
+    Unmapped,
+    /// These programs can use it, at these addresses.
+    Mapped(Vec<(u64, u64)>),
+    /// Something else than a Page is made of it, such as a Thread.
+    Other,
+}
 
 /// A capability that comes with a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +206,9 @@ pub(super) trait Subject: Debug {
 
     /// What a program finds at the start of a Page, or `None` for a fault.
     fn read(&self, program: u64, address: u64) -> Option<u64>;
+
+    /// What the Page of RAM with this physical address is used for.
+    fn ram_at(&self, physical: u64) -> RamUse;
 
     /// The next program gets this number.
     fn set_next_number(&mut self, number: u64);

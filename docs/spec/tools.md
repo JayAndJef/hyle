@@ -53,12 +53,17 @@ A full-screen editor for text in UTF-8, up to 16 MiB. The last row shows the nam
 | Arrows, Home, End, Page Up, Page Down | Moves |
 | Ctrl+Home, Ctrl+End | Goes to the start or the end of the text |
 | Ctrl+S | Saves. Asks for a name if there is none |
+| Ctrl+N | Saves under another name, which is the name of the file from then on |
 | Ctrl+Q | Ends. If something has changed, it asks: save, throw away, or go on |
 | Ctrl+F | Searches, from the cursor on and then from the start. Enter goes to the next place, and Escape ends it |
 | Ctrl+Z, Ctrl+Y | Takes back the last change, or makes it again |
 | Ctrl+K, Ctrl+U | Cuts a line, and puts in what was cut |
 
-**Saving never leaves half a file.** The text goes into a new file beside the old one, with `.new` at the end of its name, and then takes its place with [`rename`](files.md#rename). If there is something with this name already, such as after a power cut, `edit` asks whether to replace it. If saving fails, the text stays in the editor. That is so too if the name of the file has more than 248 bytes, because there is no room for `.new`.
+**Saving never leaves half a file.** The text goes into a new file beside the old one, with `.new` at the end of its name, and then takes its place with [`rename`](files.md#rename). If there is something with this name already, such as after a power cut, `edit` asks whether to replace it. If saving fails, the text stays in the editor. That is so too if the name of the file has more than 248 bytes, because there is no room for `.new`. Ctrl+N then saves it elsewhere.
+
+**`edit` asks before it replaces a file that it does not know:** one that has appeared since, or that somebody else has changed since it was opened or saved here. It compares the number, the size and the time of the file. A change in the moment between this look and the end of saving is not noticed.
+
+**Text that is not saved is lost if a server crashes that the terminal or the shell needs,** because [`init`](init.md) then ends the shell with all its programs. The same happens in a power cut.
 
 A file that does not exist is an empty text, and is made when it is saved.
 

@@ -1,4 +1,4 @@
-//! `ps` and `free`.
+//! `ps`, `free` and `df`.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -10,13 +10,13 @@ use runtime::command::Command;
 use runtime::root::{Root, RootCalls};
 
 use crate::table::{Side, table};
-use crate::tool::{FAILURE, Tool};
+use crate::tool::Tool;
 
 /// Lists all programs.
 pub fn ps<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("ps", command);
     if !tool.is_alone(words) {
-        return FAILURE;
+        return tool.result(false);
     }
     match programs(command.root()) {
         Ok(rows) => {
@@ -27,11 +27,11 @@ pub fn ps<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
                 Side::Right,
                 Side::Left,
             ];
-            tool.print(&table(sides, &rows))
+            tool.result(tool.print(&table(sides, &rows)))
         }
         Err(failure) => {
             tool.report("the list of programs", failure);
-            FAILURE
+            tool.result(false)
         }
     }
 }
@@ -75,28 +75,48 @@ fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 5]>, Failure> {
 pub fn free<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
     let tool = Tool::new("free", command);
     if !tool.is_alone(words) {
-        return FAILURE;
+        return tool.result(false);
     }
     match command.root().overview() {
         Ok(overview) => {
-            let (pages, free) = (overview.pages, overview.free);
-            let rows = [
-                ["", "total", "used", "free"].map(String::from),
-                [
-                    "RAM:".into(),
-                    kib(pages),
-                    kib(pages.saturating_sub(free)),
-                    kib(free),
-                ],
-            ];
-            let sides = [Side::Left, Side::Right, Side::Right, Side::Right];
-            tool.print(&table(sides, &rows))
+            let text = room("RAM:", overview.pages, overview.free);
+            tool.result(tool.print(&text))
         }
         Err(failure) => {
             tool.report("the RAM", failure);
-            FAILURE
+            tool.result(false)
         }
     }
+}
+
+/// Says how much room there is for files.
+pub fn df<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'w str>) -> u64 {
+    let tool = Tool::new("df", command);
+    if !tool.is_alone(words) {
+        return tool.result(false);
+    }
+    match tool.files().and_then(|files| files.space()) {
+        Ok((pages, free)) => tool.result(tool.print(&room("Files:", pages, free))),
+        Err(failure) => {
+            tool.report("files", failure);
+            tool.result(false)
+        }
+    }
+}
+
+/// Returns a small table that says how many Pages there are, and how many of them are free.
+fn room(name: &str, pages: u64, free: u64) -> String {
+    let rows = [
+        ["", "total", "used", "free"].map(String::from),
+        [
+            name.into(),
+            kib(pages),
+            kib(pages.saturating_sub(free)),
+            kib(free),
+        ],
+    ];
+    let sides = [Side::Left, Side::Right, Side::Right, Side::Right];
+    table(sides, &rows)
 }
 
 /// Returns how many KiB so many Pages have.

@@ -23,8 +23,10 @@ runtime = { path = "../runtime", features = ["heap"] }
 
 [dev-dependencies]
 files = { path = "../files" }
+pipes = { path = "../pipes" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 runtime = { path = "../runtime", features = ["stand-in"] }
+settings = { path = "../../crates/settings" }
 terminal = { path = "../terminal" }
 
 [lints]

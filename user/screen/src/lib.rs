@@ -53,6 +53,7 @@ mod painter;
 mod settings;
 mod terminals;
 
+pub use colours::Colours;
 pub use font::{Font, FontSize, Shape};
 pub use keys::{Keyboard, KeyboardLink};
 pub use layout::{Layout, Unusable};
@@ -128,6 +129,7 @@ impl<P: Pixels, K: Keyboard, C: RootCalls> ScreenServer<P, K, C> {
         slots: [SlotName; CLIENTS],
         layout: Layout,
         font: Font,
+        colours: Colours,
         pixels: P,
         keyboard: K,
     ) -> Result<Self, Error> {
@@ -142,7 +144,7 @@ impl<P: Pixels, K: Keyboard, C: RootCalls> ScreenServer<P, K, C> {
             clients,
             slots: slots.to_vec(),
             terminals: [new()?, new()?, new()?, new()?],
-            painter: Painter::new(pixels, layout, font)?,
+            painter: Painter::new(pixels, layout, font, colours)?,
             keyboard,
             visible: 0,
             columns: count(size.columns)?,

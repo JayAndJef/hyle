@@ -1,4 +1,4 @@
-//! Keeps all files and folders in RAM.
+//! Keeps files and folders in RAM: `/bin`, and without a disk all others too.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -12,8 +12,11 @@ use crate::bytes::{Bytes, Spare};
 use crate::memory;
 use crate::store::{Node, Number, Space, Store};
 
+/// The bit that the numbers of all files in RAM have, and none of those on a disk.
+pub(crate) const IN_RAM: Number = Number::new(1 << 63).unwrap();
+
 /// The number of the folder that holds everything else.
-const TOP: Number = Number::MIN;
+pub(crate) const TOP: Number = IN_RAM;
 
 /// All files and folders, by their numbers. A folder holds only names and numbers, so moving
 /// something never touches what is in it.
@@ -322,14 +325,14 @@ impl Store for Ram {
         Ok(count)
     }
 
-    fn clear(&mut self, file: Number, time: u64) -> Result<(), Error> {
-        let file = self.file(file)?;
+    fn clear(&mut self, number: Number, time: u64) -> Result<Node, Error> {
+        let file = self.file(number)?;
         let mut old = mem::take(file.bytes);
         *file.time = time;
         let freed = old.pieces();
         self.spare.take_from(&mut old);
         self.used = self.used.saturating_sub(in_64_bits(freed));
-        Ok(())
+        self.look(number)
     }
 
     fn hold(&mut self, file: Number) -> Result<(), Error> {
@@ -352,6 +355,15 @@ impl Store for Ram {
             pages: self.limit,
             free: self.free(),
         })
+    }
+
+    fn touch_top(&mut self, time: u64) -> Result<(), Error> {
+        *self.folder(TOP)?.1 = time;
+        Ok(())
+    }
+
+    fn is_writable(&self) -> bool {
+        true
     }
 }
 
@@ -504,7 +516,7 @@ mod tests {
                     (3, Some(file)) => {
                         let _ = ram.write(file, size as u64, &[1; 9000], 0);
                     }
-                    (4, Some(file)) => ram.clear(file, 0).unwrap(),
+                    (4, Some(file)) => assert_eq!(ram.clear(file, 0).unwrap().size, 0),
                     (5, Some(file)) => {
                         ram.hold(file).unwrap();
                         held.push(file);

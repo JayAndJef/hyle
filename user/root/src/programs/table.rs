@@ -751,6 +751,12 @@ impl<'a> Table<'a> {
         Place::new(self.numbers.iter().position(|found| *found == number)?)
     }
 
+    /// Returns whether the program with this number is being taken apart at the moment.
+    pub(super) fn is_ending(&self, number: u64) -> bool {
+        let program = self.find(number).and_then(|place| self.get(place));
+        program.is_some_and(|program| matches!(program.state, State::Ending(_)))
+    }
+
     /// Returns where the program with the lowest number above this one is, in any state.
     pub(super) fn next_after(&self, number: u64) -> Option<Place> {
         // The number of a free place is 0, so it is never above.

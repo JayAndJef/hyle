@@ -46,6 +46,8 @@ Numbers 0 to 15 report changes and are active high, unless the table says otherw
 
 **Not done:** some computers have devices on the first 16 lines that stay active until served, although the table does not say so. The kernel sets such a line up in the wrong way.
 
+**The settings of PCI devices** are in another table, MCFG. The kernel reads from it where they lie, passes that on in [the boot information](../spec/abi.md#the-settings-of-pci-devices), and never uses it itself. So a missing or damaged MCFG changes nothing for the kernel. The address in the table belongs to bus 0, also if the first bus has another number. The kernel adds 1 MiB for each bus before the first one.
+
 ## Boot
 
 1. Read the firmware's tables while the bootloader's page tables are in use, and copy what is needed. This needs revision 5 of the bootloader's protocol, which Limine has from version 10 on. It maps these tables, separates the firmware's RAM from other reserved addresses, and turns off hardware that could redirect interrupts.

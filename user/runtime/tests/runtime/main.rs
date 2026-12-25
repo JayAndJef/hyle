@@ -16,5 +16,6 @@ mod random;
 mod root;
 mod rules;
 mod slots;
+mod stack;
 mod streams;
 mod users;

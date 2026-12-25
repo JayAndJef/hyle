@@ -45,12 +45,20 @@ The first part of a name says which program is meant, by its name in [the list](
 
 | Name | Value | Example |
 |---|---|---|
-| `….priority` | From 1 to 61 | `files.priority = 52` |
+| `….priority` | From 1 to 61. For `shell` from 21, because tools have 20 | `files.priority = 52` |
 | `….memory` | A number of Pages, or a share of what is left after those, such as `2/6` | `shell.memory = 1/6` |
 | `….ports` | First and last port | `keyboard.ports = 0x60-0x64` |
 | `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 8` |
 
-Numbers are decimal, or start with `0x`. **All shares together can be at most 1.** If they are more, none of them counts. The same goes for a priority that breaks [the order](init.md#what-it-starts): a program must have a lower one than each server that it uses.
+Numbers are decimal, or start with `0x`. Three checks look at several settings together:
+
+- **All shares together can be at most 1.** If they are more, no share of the file counts.
+- **All numbers of Pages together must fit into what `init` can give away.** If they do not, no setting of the memory counts, and `init` writes that to the log without a line.
+- **A program must have a lower priority than each server that it uses,** see [the list](init.md#what-it-starts). A priority that breaks this order does not count.
+
+**Nobody checks whether two programs get the same port or interrupt.** Both are started then. Both can use [the port](process-server.md#give_ports), but only the last one that connects itself with [the interrupt](process-server.md#give_interrupt) hears of it.
+
+If a file has more than 20 mistakes, the log has the first 20 and how many more there are.
 
 Which program may connect to which service is not a setting. It follows from what the programs do.
 

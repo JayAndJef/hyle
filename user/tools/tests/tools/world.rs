@@ -2,9 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
+use std::rc::Rc;
 
 use abi::SlotName;
 use files::FileServer;
+use protocol::clock::Zone;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::start_page::{self, Streams};
 use protocol::{Error, Message, Name, ProgramNumber};
@@ -137,7 +139,7 @@ impl World {
         let console = keep(StandIn::new(Console {
             clients: Clients::new(server_root(3), root.notification()).unwrap(),
             columns: None,
-            input: [].into(),
+            input: Box::new(std::iter::empty()),
             output: Vec::new(),
             errors: Vec::new(),
             refusal: None,
@@ -267,13 +269,29 @@ impl World {
 
     /// Sets what each `read` of the next tool returns.
     pub fn type_in(&self, pieces: &[&str]) {
-        let pieces = pieces.iter().map(|piece| piece.as_bytes().to_vec());
-        self.console.server().input = pieces.collect();
+        let pieces: Vec<_> = pieces.iter().map(|piece| piece.as_bytes().into()).collect();
+        self.feed(pieces.into_iter());
+    }
+
+    /// Does the same with bytes. The same piece can come again and again, so that a large input
+    /// takes no memory.
+    pub fn feed(&self, pieces: impl Iterator<Item = Rc<[u8]>> + 'static) {
+        self.console.server().input = Box::new(pieces);
     }
 
     /// Lets the console refuse all output from now on.
     pub fn refuse_output(&self, error: Error) {
-        self.console.server().refusal = Some(error);
+        self.refuse_output_after(0, error);
+    }
+
+    /// Does the same as soon as it has taken so many bytes from a tool.
+    pub fn refuse_output_after(&self, count: usize, error: Error) {
+        self.console.server().refusal = Some((error, count));
+    }
+
+    /// Changes the time zone of the user.
+    pub fn set_zone(&self, minutes: i16) {
+        self.clock.server().zone = Zone::new(minutes).unwrap();
     }
 
     /// Lets the file server refuse one request with this number, after so many others with it.
@@ -328,6 +346,18 @@ impl World {
     }
 
     fn run_with(&self, words: &[&str], input: Option<&str>, output: Option<(&str, bool)>) -> Ran {
+        let (program, streams) = self.prepare(input, output);
+        self.run_program(program, words, streams)
+    }
+
+    /// Runs a line like [`run`](Self::run), and returns what [`run_bytes`](Self::run_bytes) does.
+    pub fn run_line(&self, line: &Line<'_>) -> (u64, Vec<u8>, String) {
+        let (program, streams) = self.prepare(line.input, line.output);
+        self.run_bytes(program, &line.words, streams)
+    }
+
+    /// Lets a new program see the files, and opens its streams.
+    fn prepare(&self, input: Option<&str>, output: Option<(&str, bool)>) -> (u64, Streams) {
         let program = self.next.replace(self.next.get() + 1);
         let number = ProgramNumber::new(program).unwrap();
         let files = self.files();
@@ -358,7 +388,16 @@ impl World {
             stdout: stdout.or(stream_at("terminal/1", OUTPUT)),
             stderr: stream_at("terminal/1", ERRORS),
         };
-        self.run_program(program, words, streams)
+        (program, streams)
+    }
+
+    /// Returns the streams of the console.
+    pub fn streams() -> Streams {
+        Streams {
+            stdin: stream_at("terminal/1", INPUT),
+            stdout: stream_at("terminal/1", OUTPUT),
+            stderr: stream_at("terminal/1", ERRORS),
+        }
     }
 
     /// Runs a tool with these streams.
@@ -368,18 +407,23 @@ impl World {
     }
 
     fn run_program(&self, program: u64, words: &[&str], streams: Streams) -> Ran {
+        let (result, out, errors) = self.run_bytes(program, words, streams);
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            errors,
+        }
+    }
+
+    /// Returns the result, the output, which need not be text, and the messages.
+    fn run_bytes(&self, program: u64, words: &[&str], streams: Streams) -> (u64, Vec<u8>, String) {
         let command = Command::new(self.network.root(program), streams);
         let result = start(&command, words);
         self.network.end(program);
         let mut console = self.console.server();
-        let mut take = |from: fn(&mut Console<ServerCalls>) -> &mut Vec<u8>| {
-            String::from_utf8(std::mem::take(from(&mut console))).unwrap()
-        };
-        Ran {
-            result,
-            out: take(|console| &mut console.output),
-            errors: take(|console| &mut console.errors),
-        }
+        let out = std::mem::take(&mut console.output);
+        let errors = std::mem::take(&mut console.errors);
+        (result, out, String::from_utf8(errors).unwrap())
     }
 
     /// Runs a line that prints nothing and returns 0.
@@ -446,6 +490,13 @@ fn start(command: &Command<Calls>, words: &[&str]) -> u64 {
     let all = words.iter().copied();
     match words[0] {
         "ls" => tools::ls(command, all),
+        "grep" => tools::grep(command, all),
+        "wc" => tools::wc(command, all),
+        "head" => tools::head(command, all),
+        "tail" => tools::tail(command, all),
+        "sort" => tools::sort(command, all),
+        "find" => tools::find(command, all),
+        "df" => tools::df(command, all),
         "cat" => tools::cat(command, all),
         "cp" => tools::cp(command, all),
         "mv" => tools::mv(command, all),

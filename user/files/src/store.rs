@@ -7,34 +7,35 @@ use protocol::files::EntryKind;
 
 /// The number of a file or folder. Nothing else has the same one as long as it exists, and that
 /// is also as long as somebody [holds](Store::hold) it.
-pub(crate) type Number = NonZeroU64;
+pub type Number = NonZeroU64;
 
 /// What a [`Store`] knows about a file or folder, apart from its contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Node {
+pub struct Node {
     /// Its number.
-    pub(crate) number: Number,
+    pub number: Number,
     /// Whether it is a file or a folder.
-    pub(crate) kind: EntryKind,
+    pub kind: EntryKind,
     /// How many bytes a file has. 0 for a folder.
-    pub(crate) size: u64,
+    pub size: u64,
     /// When it was last changed, in seconds since 1970.
-    pub(crate) time: u64,
+    pub time: u64,
 }
 
 /// How much room a [`Store`] has, in Pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Space {
+pub struct Space {
     /// All of it.
-    pub(crate) pages: u64,
+    pub pages: u64,
     /// What is free. Never more than `pages`.
-    pub(crate) free: u64,
+    pub free: u64,
 }
 
 /// Keeps files and folders. It knows numbers and names, but no paths, programs or rights.
 ///
-/// [`Ram`](crate::ram::Ram) is the only one so far. The functions are cut so that a file system
-/// on a disk fits too, such as `redoxfs`:
+/// There are three: [`Ram`](crate::ram::Ram), [`DiskFiles`](crate::redox::DiskFiles), and
+/// [`Joined`](crate::joined::Joined), which makes one tree of the other two. The functions are
+/// cut so that both kinds fit:
 ///
 /// - **Each function that changes something is complete.** Whatever happens, all of it is done or
 ///   nothing. No request calls more than one of them, so each can be one transaction.
@@ -45,7 +46,7 @@ pub(crate) struct Space {
 ///
 /// A number that does not exist, or that is of the other kind, gives [`Error::NotFound`]. The
 /// server never passes one.
-pub(crate) trait Store {
+pub trait Store {
     /// Returns the folder that holds everything else.
     fn top(&mut self) -> Result<Node, Error>;
 
@@ -110,8 +111,9 @@ pub(crate) trait Store {
         time: u64,
     ) -> Result<usize, Error>;
 
-    /// Takes all bytes out of a file.
-    fn clear(&mut self, file: Number, time: u64) -> Result<(), Error>;
+    /// Takes all bytes out of a file. Returns what is known about it then, so that nothing can
+    /// fail after the change.
+    fn clear(&mut self, file: Number, time: u64) -> Result<Node, Error>;
 
     /// Keeps a file until somebody calls [`release`](Self::release) as often as this, also if it
     /// is removed.
@@ -122,4 +124,48 @@ pub(crate) trait Store {
 
     /// Returns how much room there is.
     fn space(&mut self) -> Result<Space, Error>;
+
+    /// Sets the time of the folder that holds everything else, for a change that this store does
+    /// not see.
+    fn touch_top(&mut self, time: u64) -> Result<(), Error>;
+
+    /// Returns whether anything can be changed.
+    fn is_writable(&self) -> bool;
+}
+
+/// No disk. It has no values, so a server with this type keeps everything in RAM.
+#[derive(Clone, Copy, Debug)]
+pub enum NoDisk {}
+
+/// Implements functions that nobody can call.
+macro_rules! never {
+    ($(fn $name:ident($($argument:ty),*) -> $result:ty;)*) => {
+        $(fn $name(&mut self, $(_: $argument),*) -> $result {
+            match *self {}
+        })*
+    };
+}
+
+impl Store for NoDisk {
+    never! {
+        fn top() -> Result<Node, Error>;
+        fn look(Number) -> Result<Node, Error>;
+        fn find(Number, &str) -> Result<Option<Node>, Error>;
+        fn is_empty(Number) -> Result<bool, Error>;
+        fn list(Number, &str, impl FnMut(&str, Node) -> bool) -> Result<(), Error>;
+        fn make(Number, &str, EntryKind, u64) -> Result<Node, Error>;
+        fn remove(Number, &str, u64) -> Result<(), Error>;
+        fn rename((Number, &str), (Number, &str), u64) -> Result<(), Error>;
+        fn read(Number, u64, &mut [u8]) -> Result<usize, Error>;
+        fn write(Number, u64, &[u8], u64) -> Result<usize, Error>;
+        fn clear(Number, u64) -> Result<Node, Error>;
+        fn hold(Number) -> Result<(), Error>;
+        fn release(Number) -> Result<(), Error>;
+        fn space() -> Result<Space, Error>;
+        fn touch_top(u64) -> Result<(), Error>;
+    }
+
+    fn is_writable(&self) -> bool {
+        match *self {}
+    }
 }

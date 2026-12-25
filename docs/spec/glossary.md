@@ -38,6 +38,8 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Server, client** | A program that answers requests, and one that sends them | |
 | **Service** | The name under which clients find a server | |
 | **Stream** | A row of bytes that a server keeps, and that programs read or write in pieces | File descriptor, in other systems |
+| **Pipe** | A stream in RAM, from the program that writes to the one that reads | |
+| **Pipeline** | Several commands in one line, each connected with the next by a pipe | |
 | **User of a stream** | A program that may use it | |
 | **To admit** | To let a new program use a stream, or see a part of the files | |
 | **Start page** | Memory of a new program with the words of its command and its streams | |
@@ -48,6 +50,8 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Interrupts** | A capability for a range of interrupt numbers | IRQHandler |
 | **Ports** | A capability for a range of I/O ports, a small address space of x86 for devices | IOPort |
 | **Line** | A wire on which a device reports an interrupt | |
+| **Message interrupt** | An interrupt that a device sends by writing a number to a certain address, without a wire | MSI, MSI-X |
+| **Bridge** | A PCI device with a further bus behind it | |
 | **Device memory** | Physical addresses that lead to a device instead of RAM | |
 | **Same object** | Two capabilities name the same object if their kind and their address are equal. An Untyped and a Page made from it can start at the same address, but they are different objects. Two Untyped capabilities never name the same object, even if one covers all the RAM of the other | |
 | **Reset** | To make all of an Untyped's RAM free again, once it has no children left | |

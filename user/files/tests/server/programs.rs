@@ -105,13 +105,13 @@ fn the_end_of_a_program_ends_its_streams() {
     program.write_all(own, &[b'x'; 5_000]).unwrap();
     init.remove("/own", FILE).unwrap();
     init.remove("/shared", FILE).unwrap();
-    assert_eq!(init.free(100), start - 4);
+    init.expect_free(100, start - 4);
     // The admission of program 32 ends with it too.
     world.end(20);
-    assert_eq!(init.free(100), start - 1);
+    init.expect_free(100, start - 1);
     assert!(child.uses(shared));
     world.end(31);
-    assert_eq!(init.free(100), start);
+    init.expect_free(100, start);
 }
 
 #[test]
@@ -125,16 +125,16 @@ fn several_programs_can_end_before_the_server_hears_of_it() {
         program.open("/a", FOR_WRITING | MAKE).unwrap();
     }
     init.remove("/a", FILE).unwrap();
-    assert_eq!(init.free(100), start - 1);
+    init.expect_free(100, start - 1);
     for number in 20..25 {
         root.end(number);
     }
     world.server.signal(1);
-    assert_eq!(init.free(100), start);
+    init.expect_free(100, start);
     // A signal without a reason does no harm.
     world.server.signal(1);
     world.server.signal(1 << 63);
-    assert_eq!(init.free(100), start);
+    init.expect_free(100, start);
 }
 
 /// A request of a program that has ended can still arrive. The server must keep nothing for it.

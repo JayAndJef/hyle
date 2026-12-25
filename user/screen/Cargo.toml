@@ -26,6 +26,8 @@ spleen-font = { version = "=0.2.0", features = ["s8x16", "s12x24", "s16x32"] }
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 runtime = { path = "../runtime", features = ["stand-in"] }
+# Its names and sizes must be the same.
+settings = { path = "../../crates/settings" }
 
 [lints]
 workspace = true

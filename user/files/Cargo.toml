@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 build = "../runtime/link.rs"
+# `src/bin/redox_disk.rs` is a part of the server, and no program.
+autobins = false
 
 [features]
 # For the program. Without it, there is only the library, and its tests run on any system.
@@ -19,6 +21,8 @@ test = false
 [dependencies]
 abi = { path = "../../crates/abi" }
 protocol = { path = "../../crates/protocol" }
+redox_syscall = { version = "0.7", default-features = false }
+redoxfs = { version = "=0.9.0", default-features = false }
 runtime = { path = "../runtime", features = ["heap"] }
 
 [dev-dependencies]

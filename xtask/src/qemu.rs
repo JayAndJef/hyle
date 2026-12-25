@@ -99,7 +99,8 @@ pub enum Image {
     SystemTest,
     /// The whole system, as people use it.
     System,
-    /// The same with [`PROBE`] in `/bin`, and with a way to make a terminal crash.
+    /// The same with [`PROBE`] in `/bin`, and with ways to make a terminal and the
+    /// driver of the disk crash.
     SystemWithProbe,
 }
 
@@ -519,7 +520,7 @@ impl Machine {
     ///
     /// # Errors
     /// Fails if something cannot be built or started, or if another VM of ours is running.
-    pub fn start(build: Build, socket: &Path) -> Result<Self> {
+    pub fn start(build: Build, socket: &Path, disk: Option<(&Path, Slot)>) -> Result<Self> {
         let lock = lock()?;
         let image = Image::SystemWithProbe;
         let iso = build_iso(image, build)?;
@@ -538,6 +539,9 @@ impl Machine {
             .arg(format!("file:{}", serial_log()?.display()))
             .arg("-cdrom")
             .arg(&iso);
+        if let Some((disk, slot)) = disk {
+            use_disk(&mut qemu, disk, slot);
+        }
         let vm = qemu
             .spawn()
             .map_err(|e| format!("cannot start QEMU: {e}"))?;
@@ -571,7 +575,7 @@ fn serial_log() -> Result<PathBuf> {
 ///
 /// # Errors
 /// Fails if something cannot be built or started, or if another VM of ours is running.
-pub fn open_window(firmware: Firmware, build: Build) -> Result {
+pub fn open_window(firmware: Firmware, build: Build, disk: Option<&Path>) -> Result {
     let _lock = lock()?;
     let iso = build_iso(Image::System, build)?;
     let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
@@ -583,6 +587,9 @@ pub fn open_window(firmware: Firmware, build: Build) -> Result {
         .args(["-serial", "stdio"])
         .arg("-cdrom")
         .arg(&iso);
+    if let Some(disk) = disk {
+        use_disk(&mut qemu, disk, Slot::FirstBus);
+    }
     use_firmware(&mut qemu, firmware)?;
     let status = qemu
         .status()
@@ -592,6 +599,34 @@ pub fn open_window(firmware: Firmware, build: Build) -> Result {
     } else {
         Err(format!("QEMU {status}"))
     }
+}
+
+/// Where the disk is in the virtual computer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Directly on the first bus.
+    FirstBus,
+    /// Behind a bridge, on a bus of its own, as in most real computers.
+    BehindBridge,
+}
+
+/// Adds the arguments for QEMU that put a disk into the computer.
+fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot) {
+    // A comma would end the name of the file.
+    let file = disk.display().to_string().replace(',', ",,");
+    qemu.arg("-drive")
+        .arg(format!("if=none,id=disk,format=raw,file={file}"));
+    let bus = match slot {
+        Slot::FirstBus => "",
+        Slot::BehindBridge => {
+            qemu.args(["-device", "pcie-root-port,id=bridge"]);
+            ",bus=bridge"
+        }
+    };
+    qemu.arg("-device")
+        .arg(format!("virtio-blk-pci,drive=disk,disable-legacy=on{bus}"))
+        // Otherwise the firmware first looks for a system on this disk.
+        .args(["-boot", "d"]);
 }
 
 /// Reports whether this computer lets us use hardware virtualisation.
@@ -836,11 +871,14 @@ const TEST_FILES: [(&str, &str); 5] = [
 ];
 
 /// The programs that `init` starts, and `init` itself.
-const FILES: [(&str, &str); 9] = [
+const FILES: [(&str, &str); 12] = [
     ("init", "init"),
     ("log", "log-server"),
     ("clock", "clock-server"),
+    ("pci", "pci-server"),
+    ("disk", "disk-server"),
     ("files", "files-server"),
+    ("pipes", "pipes-server"),
     ("power", "power-server"),
     ("keyboard", "keyboard-server"),
     ("screen", "screen-server"),
@@ -849,10 +887,13 @@ const FILES: [(&str, &str); 9] = [
 ];
 
 /// The programs that `init` puts into `/bin`.
-const TOOLS: [&str; 15] = [
-    "cat", "clear", "cp", "crash", "date", "echo", "free", "ls", "mkdir", "mv", "ps", "reboot",
-    "rm", "sleep", "spin",
+const TOOLS: [&str; 23] = [
+    "cat", "clear", "cp", "crash", "date", "df", "echo", "edit", "find", "free", "grep", "head",
+    "ls", "mkdir", "mv", "ps", "reboot", "rm", "sleep", "sort", "spin", "tail", "wc",
 ];
+
+/// The file with the settings of the system, which goes into the archive.
+const SETTINGS: &str = "user/init/system.conf";
 
 /// A tool that tries what it may not do. Only the test of the whole system has it.
 const PROBE: &str = "probe";
@@ -876,6 +917,11 @@ fn files_for_system(image: Image, built: &Path) -> Result<Vec<u8>> {
         let path = built.join(program);
         let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         files.push((name.as_str(), file));
+    }
+    if image != Image::SystemTest {
+        let path = root().join(SETTINGS);
+        let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        files.push(("system.conf", file));
     }
     let files: Vec<(&str, &[u8])> = files
         .iter()
@@ -924,7 +970,7 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     if !matches!(image, Image::Ktest(_)) {
         let mut others = build_programs(&PROGRAM_PACKAGES);
         if image == Image::SystemWithProbe {
-            others.args(["--features", "terminal/testing"]);
+            others.args(["--features", "terminal/testing,disk/testing"]);
         }
         // The archive lies in RAM, and names of functions would make up most of it.
         others

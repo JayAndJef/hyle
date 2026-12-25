@@ -8,14 +8,17 @@ const FIRST_FOLDERS: u64 = 3;
 /// The settings of the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// How many Pages there are for files.
+    /// How many Pages there are for files in RAM.
     pub limit: u64,
+    /// Whether the server uses the disk.
+    pub disk: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             limit: DEFAULT_LIMIT,
+            disk: false,
         }
     }
 }
@@ -25,8 +28,8 @@ impl Default for Settings {
 pub enum Mistake {
     /// There is no setting with this name.
     Unknown,
-    /// The value makes no sense: it is no number, or too small for the folders that always
-    /// exist.
+    /// The value makes no sense: it is neither `yes` nor `no`, or no number, or too small for
+    /// the folders that always exist.
     WrongValue,
 }
 
@@ -39,9 +42,9 @@ impl Settings {
     /// use files::{Mistake, Settings};
     ///
     /// let mut mistakes = Vec::new();
-    /// let words = ["limit=16384", "limit=many", "colour=red"];
+    /// let words = ["limit=16384", "disk=yes", "limit=many", "colour=red"];
     /// let settings = Settings::read(words, |word, mistake| mistakes.push((word, mistake)));
-    /// assert_eq!(settings.limit, 16_384);
+    /// assert_eq!((settings.limit, settings.disk), (16_384, true));
     /// assert_eq!(
     ///     mistakes,
     ///     [("limit=many", Mistake::WrongValue), ("colour=red", Mistake::Unknown)],
@@ -58,6 +61,9 @@ impl Settings {
                     Some(limit) if limit >= FIRST_FOLDERS => settings.limit = limit,
                     _ => report(word, Mistake::WrongValue),
                 },
+                Some(("disk", "yes")) => settings.disk = true,
+                Some(("disk", "no")) => settings.disk = false,
+                Some(("disk", _)) => report(word, Mistake::WrongValue),
                 _ => report(word, Mistake::Unknown),
             }
         }
@@ -79,8 +85,10 @@ mod tests {
 
     #[test]
     fn a_wrong_value_changes_nothing() {
-        for value in ["", "-1", "+9", "9 ", "0x10", "2", "18446744073709551616"] {
-            let word = std::format!("limit={value}");
+        let limits = ["", "-1", "+9", "9 ", "0x10", "2", "18446744073709551616"];
+        let limits = limits.map(|value| std::format!("limit={value}"));
+        let disks = ["", "Yes", "1", "yes "].map(|value| std::format!("disk={value}"));
+        for word in limits.into_iter().chain(disks) {
             let mut mistakes = Vec::new();
             let settings = Settings::read([&*word], |_, mistake| mistakes.push(mistake));
             assert_eq!(settings, Settings::default(), "{word}");
@@ -90,7 +98,7 @@ mod tests {
 
     #[test]
     fn every_other_word_is_unknown() {
-        for word in ["", "limit", "=", "Limit=9", " limit=9"] {
+        for word in ["", "limit", "=", "Limit=9", " limit=9", "disk"] {
             let mut mistakes = Vec::new();
             let settings = Settings::read([word], |_, mistake| mistakes.push(mistake));
             assert_eq!(settings, Settings::default(), "{word}");
@@ -98,5 +106,7 @@ mod tests {
         }
         let settings = Settings::read(["limit=3", "limit=9"], |word, _| panic!("{word}"));
         assert_eq!(settings.limit, 9);
+        let settings = Settings::read(["disk=yes", "disk=no"], |word, _| panic!("{word}"));
+        assert!(!settings.disk);
     }
 }

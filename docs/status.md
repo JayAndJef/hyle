@@ -1,10 +1,10 @@
 # Status
 
-**M0 to M9 are finished.** locOS starts into a shell on its own screen. It has four terminals, a keyboard, files in RAM and [15 tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
+**M0 to M10 are finished.** locOS starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [22 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
 
-**Try this:** `help`, `ls -l /bin`, `echo hello > a`, `cat a`, `ps`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C.
+**Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again.
 
-**All files are lost when locOS stops,** or when the file server crashes. M10 brings the disk.
+**Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. Each worktree of git has a disk of its own, and `git worktree remove` deletes it without a question. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
 
 A second image boots the kernel with a program that tests the kernel alone.
 
@@ -20,13 +20,16 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M7 | Floating point and vectors in programs: x87, MMX, SSE and AVX, and AVX-512 in Threads of 4,096 bytes. Bases of `fs` and `gs` for each Thread |
 | M8 | [The protocol for servers](spec/protocol.md), the library for programs, and the root program: [the memory server](spec/memory-server.md) and [the process server](spec/process-server.md). [The log server](spec/log-server.md) prints for all programs |
 | M9 | [Four terminals](design/terminal.md) on the screen, with a keyboard. [Files](spec/files.md) in RAM, [a shell](spec/shell.md) that is a strict part of bash, and tools. [`init`](spec/init.md) starts all of it, and starts again what crashes |
+| M10 | Files on [a disk](design/disk.md), which survive [a power cut](design/disk-files.md). The servers for [PCI Express](spec/pci.md) and [pipes](design/pipes.md), pipelines in the shell, [an editor](spec/tools.md#edit), more tools, and [settings](spec/settings.md) in text files |
 
 `user/runtime` is the library on which programs are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. [Write your first server](guide/first-server.md) shows how to use it.
 
 ## Not done
 
-- Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel.
-- No call returns the physical address of a Page, which such devices need. A server can work it out from the boot information.
+- Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel. Today that is `disk`, which says so in the log. M11 changes this.
+- The only kind of disk is virtio, which virtual computers have. It gets one request at a time.
+- locOS cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
+- If a disk of the same size takes the place of another one while locOS runs, nobody notices.
 - Some computers have devices on interrupts 0 to 15 that work in another way than the kernel assumes. Their drivers may never hear of them.
 - If an interrupt is connected but every Thread that could wait for it is gone, the kernel sleeps for ever and reports nothing.
 - A Thread cannot send without waiting, or stop waiting after some time.
@@ -39,10 +42,12 @@ A second image boots the kernel with a program that tests the kernel alone.
 - If a server with a high priority hangs while locOS starts, `init` waits for it for ever.
 - locOS needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
 - A shell that ends at once without a crash is started again without limit.
-- The keyboard must be PS/2, with the US layout. USB keyboards work only if the firmware imitates PS/2.
+- The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
-- One program can use up all of the room for files. The file server also never gives back the memory for names and admissions, so it can serve fewer programs after somebody has used much of it.
+- [A disk with very many gaps](design/disk-files.md#what-it-costs) stops all programs below `files` for seconds at a time.
+- If the file server has only a few MiB of RAM left, it can refuse to read or remove files on a disk with many gaps.
+- One program can use up all of the room for files, and all pipes. The file server also never gives back the memory for names and admissions, so it can serve fewer programs after somebody has used much of it.
 - `sleep` begins again if the clock server crashes meanwhile.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 
@@ -61,10 +66,10 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
-- **The largest archive tried is the real one,** with 24 programs. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
+- **The largest archive tried is the real one,** with 37 files. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **The test of the root program has 160 MiB of RAM,** and the one that presses keys has 512 MiB, always with BIOS, and with hardware virtualisation if the computer allows it. The real system was tried by hand with 96 MiB to 4 GiB, with UEFI, and without virtualisation. It was never tried with 4,096 programs at once.
-- **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that.
+- **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that. Its power cut only ends QEMU, so what the disk still had in its cache is not lost there. Of the settings of the user, it tries `time-zone` and a wrong `font`.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.

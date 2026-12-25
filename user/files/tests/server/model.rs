@@ -12,6 +12,10 @@
 //! **Where the pages leave an answer open,** the model allows several. Then it goes on with the
 //! one that the server has given.
 //!
+//! **With a disk,** it has the free blocks from the last answer to `space`. The page says when
+//! these are too few: if there is no room for the first byte. Everything in `/bin` counts in RAM
+//! as always.
+//!
 //! What it does not know: paths of more than 4,096 bytes, and more than 128 programs. The random
 //! sequences never get there.
 #![expect(
@@ -28,6 +32,7 @@ use protocol::Error;
 use protocol::files::{FULL, IS_A_FOLDER, NOT_A_FOLDER, NOT_EMPTY, TOO_FAR};
 
 use crate::common::*;
+use crate::place::{self, ON_DISK};
 
 /// The most streams that a program can use.
 const MAX_STREAMS: usize = 32;
@@ -150,6 +155,8 @@ struct Thing {
     times: Vec<u64>,
     /// Its number, as soon as the server has said it.
     number: Option<u64>,
+    /// Whether it is in RAM. It stays there, or on the disk, as long as it exists.
+    is_in_ram: bool,
 }
 
 /// An open file.
@@ -221,6 +228,8 @@ pub struct Model {
     /// How many Pages the top folder counts: 0 or 1. The page leaves that open, so the first
     /// answer to `space` says it.
     top_counts: Option<u64>,
+    /// How many blocks of the disk were free when somebody asked last.
+    free_blocks: u64,
     /// What the clock shows.
     pub now: u64,
     /// What is at each path. The top folder has the path "", and every other path starts with a
@@ -240,6 +249,11 @@ pub struct Model {
 /// Returns whether `path` is `folder`, or lies in it.
 fn is_in(path: &str, folder: &str) -> bool {
     path == folder || path.starts_with(&format!("{folder}/"))
+}
+
+/// Returns whether what is at this path is in RAM.
+fn is_in_ram(path: &str) -> bool {
+    !ON_DISK || is_in(path, "/bin")
 }
 
 /// Returns the folder in which something lies.
@@ -286,7 +300,8 @@ impl Model {
     pub fn new(limit: u64, now: u64) -> Self {
         let mut model = Self {
             limit,
-            top_counts: None,
+            top_counts: ON_DISK.then_some(0),
+            free_blocks: 0,
             now,
             paths: BTreeMap::new(),
             things: BTreeMap::new(),
@@ -467,6 +482,7 @@ impl Model {
             contents,
             times: vec![self.now],
             number: None,
+            is_in_ram: is_in_ram(path),
         };
         self.things.insert(self.made, thing);
         self.paths.insert(path.into(), self.made);
@@ -507,19 +523,31 @@ impl Model {
             .collect()
     }
 
-    /// Returns how many Pages everything counts, apart from the top folder.
+    /// Returns how many Pages everything in RAM counts, apart from the top folder.
     fn used(&self) -> u64 {
         let top = self.paths[""];
         let others = self.things.iter().filter(|(thing, _)| **thing != top);
-        let pages = others.map(|(_, thing)| {
+        let in_ram = others.filter(|(_, thing)| thing.is_in_ram);
+        let pages = in_ram.map(|(_, thing)| {
             let size = thing.contents.as_ref().map_or(0, Vec::len);
             1 + (size as u64).div_ceil(PAGE)
         });
         pages.sum()
     }
 
+    /// Returns how many Pages are free in RAM.
     fn free(&self) -> u64 {
         self.limit - self.used() - self.top_counts.unwrap()
+    }
+
+    /// Returns whether there is room for something new at a path.
+    fn has_room_at(&self, path: &str) -> bool {
+        let free = if is_in_ram(path) {
+            self.free()
+        } else {
+            self.free_blocks
+        };
+        free > 0
     }
 
     /// Returns to which path a path leads, by the rules of "The tree" and "Errors". The last
@@ -699,7 +727,7 @@ impl Model {
                 let may = how & FOR_WRITING == 0 || self.may_change(who, &place);
                 unless(may, Error::NotAllowed)?;
                 unless(program.streams.len() < MAX_STREAMS, Error::LimitReached)?;
-                unless(exists || self.free() > 0, FULL)
+                unless(exists || self.has_room_at(&place), FULL)
             }
             Request::List { path, after } => {
                 let found = self.find_folder(who, path, 1);
@@ -723,7 +751,7 @@ impl Model {
                 }
                 unless(self.at(&place).is_none(), Error::AlreadyExists)?;
                 unless(self.may_change(who, &place), Error::NotAllowed)?;
-                unless(self.free() > 0, FULL)
+                unless(self.has_room_at(&place), FULL)
             }
             Request::Remove { path, kind } => {
                 unless([FILE, FOLDER_KIND].contains(kind), wrong(2))?;
@@ -808,6 +836,11 @@ impl Model {
                         also.push(Err(FULL));
                     }
                     return Err(TOO_FAR);
+                }
+                if !self.things[&stream.thing].is_in_ram && self.free_blocks == 1 {
+                    // The first byte can need two: one for the record in which it lies, and one
+                    // for the contents of a small file, which lay in the block with its size.
+                    also.push(Err(FULL));
                 }
                 unless(start < room, FULL)
             }
@@ -903,6 +936,9 @@ impl Model {
         if old == new_place {
             return Ok(());
         }
+        // "These are two different places", also if everything is in RAM.
+        let are_apart = is_in(&old, "/bin") != is_in(&new_place, "/bin");
+        unless(!are_apart, Error::NotAllowed)?;
         unless(!is_in(&new_place, &old), wrong(2))?;
         if self.is_file(&old) {
             unless(!self.is_folder(&new_place), IS_A_FOLDER)?;
@@ -924,7 +960,11 @@ impl Model {
         let size = self.size(stream);
         let is_at_the_end = stream.how & AT_THE_END != 0;
         let start = if is_at_the_end { size } else { stream.position };
-        (start, (size.div_ceil(PAGE) + self.free()) * PAGE)
+        if self.things[&stream.thing].is_in_ram {
+            return (start, (size.div_ceil(PAGE) + self.free()) * PAGE);
+        }
+        // Without a free block, the server does not even replace bytes.
+        (start, if self.free_blocks > 0 { u64::MAX } else { 0 })
     }
 
     /// Checks a number that the server has given to something. No other thing has it.
@@ -936,6 +976,7 @@ impl Model {
             assert!(!has_it || is_same, "two things have the number {number}");
         }
         let known = self.things.get_mut(&thing).unwrap();
+        assert_eq!(number >> 63 == 1, known.is_in_ram, "{number}");
         assert_eq!(*known.number.get_or_insert(number), number);
     }
 
@@ -1081,7 +1122,12 @@ impl Model {
             }
             Request::Space => {
                 used = 2;
-                assert_eq!(one, self.limit);
+                assert_eq!(one, place::pages(self.limit));
+                if ON_DISK {
+                    assert!(two <= one);
+                    self.free_blocks = two;
+                    return;
+                }
                 let taken = one.checked_sub(two).unwrap();
                 let top = taken.checked_sub(self.used());
                 assert!(top.is_some_and(|top| top <= 1), "{taken} Pages are used");

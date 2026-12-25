@@ -19,7 +19,7 @@ fn failure<T>(error: Error) -> Result<T, Failure> {
 #[test]
 fn the_slots_lie_directly_before_that_of_the_log() {
     let slots = LINK_SLOTS.map(|slot| slot.raw());
-    assert!(slots.into_iter().eq(247..=254));
+    assert!(slots.into_iter().eq(243..=254));
     assert_eq!(LOG_SLOT.raw(), 255);
 }
 

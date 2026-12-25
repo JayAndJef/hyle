@@ -108,7 +108,7 @@ impl Memory {
 | Free | Nothing |
 | Whole | One block of 16 KiB: a CapTable with 256 places |
 | Halves | Two blocks of 8 KiB: PageTables, AddressSpaces, kept tables, rooms for borrowed Pages |
-| Quarters | Four blocks of 4 KiB: Pages, Threads, small objects |
+| Quarters | Four blocks of 4 KiB: Pages, Threads, small objects. For [a device](#ram-for-devices), all four are taken at once |
 
 Halves and quarters are Untypeds made from the chunk. So each block can be taken back alone: `revoke` on its Untyped destroys what was made from it, with every copy. When the last block of a chunk is free, `revoke` on the chunk makes it free again. For a CapTable, which is made from the chunk itself, that is the only step.
 
@@ -184,6 +184,26 @@ A request counts first how many pieces and halves it needs, so that nothing has 
 
 A range of device memory has no frames, and nothing in the tree. It notes the slot of its first Page, and the piece knows its physical address. A page fault there can only be a forbidden access.
 
+## RAM for devices
+
+A disk reads and writes RAM by itself. It knows nothing about AddressSpaces, and needs the physical address of a range that lies in one piece. [`device_pages`](../spec/memory-server.md#device_pages) gives a driver such a range. The module `memory/lent` keeps the notes about it.
+
+**Each range takes a chunk of its own,** also for a single Page. A chunk is one Untyped of 16 KiB, so its Pages lie next to each other. That is the reason for the limit of 4 Pages. All of them are made and mapped at once, because a device causes no page faults.
+
+**The physical address** follows from the number of the chunk. At the start, the root program cuts each Untyped of RAM into chunks. It notes for each Untyped the number of its first chunk and the address where that one lies. The kernel says where an Untyped begins, but not how much of it is used. So the root program counts that itself, and stops with a message if the last chunk does not end where the Untyped does.
+
+**A device can go on writing after its driver has ended.** So the chunk is not free when the range is gone. A list with 16 entries knows the drivers, each with its number and up to 64 chunks. This is how one goes through its life:
+
+| Step | The range | The chunk | Counts for the driver |
+|---|---|---|---|
+| The driver, program 7, asks for 1 Page | Mapped at `0x2000_0000_0000` | Number 500, noted for 7 | Yes |
+| It calls `unmap`, or ends | Gone | Still noted for 7, and nobody else gets it | No |
+| `init` calls `device_is_off(7)` | | Free | |
+
+The entry stays after the end of the driver, under a number that is never used again. The kernel clears the RAM before its next use, as for all others.
+
+**What this costs:** a range of 1 Page keeps 16 KiB busy, while 4 KiB count for the program. With all 16 entries full, that is 16 MiB.
+
 ## Finding the Page for an address
 
 Each program has a tree that leads from a Page number to a frame. It takes no space of its own, because the notes of a frame hold its key and one fork of the tree. PageTables are in the same tree, with their level in the key. So all of it has a fixed size, whatever programs do: 23 bytes for each frame, together with the notes about chunks.
@@ -252,7 +272,7 @@ The Endpoint is made with the program, also if it never offers a service. So `of
 2. `revoke` the kept Endpoint of the root program, the kept ports and interrupts, and all connections of the program. Delete its kept Notification.
 3. `revoke` the frame with its Endpoint and objects. Waiting clients get `Gone`. Its services are gone.
 4. Forget the connections of its clients, 64 in each step.
-5. End its shares and those it has borrowed, unmap its device memory, and free all other blocks, 256 Pages in each step. A Page of a device counts like others here. A step also ends after a range that has made a piece disappear, so at most two pieces go in one step. The AddressSpace goes last. After that, `init` can permit others to use the same device memory.
+5. End its shares and those it has borrowed, unmap its device memory, and free all other blocks apart from [those that a device can use](#ram-for-devices), 256 Pages in each step. A Page of a device counts like others here. A step also ends after a range that has made a piece disappear, so at most two pieces go in one step. The AddressSpace goes last. After that, `init` can permit others to use the same device memory.
 6. Signal those that have watched it, 64 in each step. Then its creator gets the result and the rest of the limit, or a `wait` of the creator is answered. If the creator is ending too, nobody gets the result.
 
 If `init` ends, `is_over` is true at once, and `init_ending` says what the root program has to print. The root program calls `end_all` after each message, which then ends all others.
@@ -277,7 +297,7 @@ One list has an entry of 4,440 bytes for each place, and never grows.
 
 An ended program keeps its place until `wait` has returned its result, but only its number, its creator, its name, and how it has ended. The links of the others lead only to programs that are not gone yet.
 
-**What the kernel says about the computer** comes in through `set_computer`, before the first program: where the screen is, how fast the processor's counter runs, and how many Pages of RAM there are. `programs` passes it on to whoever may ask.
+**What the kernel says about the computer** comes in through `set_computer`, before the first program: where the screen and the settings of the PCI devices are, how fast the processor's counter runs, and how many Pages of RAM there are. `programs` passes it on to whoever may ask.
 
 **`next_program`** searches the list of all numbers for the lowest one above that in the request. So it needs no order, and nothing has to be kept between two requests. A list of all 4,096 programs takes as many searches of 32 KiB each.
 

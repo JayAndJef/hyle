@@ -8,6 +8,7 @@
 
 mod connecting;
 mod creating;
+mod device_pages;
 mod devices;
 mod ending;
 mod families;
@@ -35,8 +36,8 @@ use protocol::memory::{
 };
 use protocol::memory::{PIECE_PAGES, Place, Request as MemoryRequest};
 use protocol::programs::{
-    Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, Permission, PortRange,
-    Priority, Request, Screen, StartAddress,
+    Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, PciArea, Permission,
+    PortRange, Priority, Request, Screen, StartAddress,
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
@@ -97,6 +98,13 @@ const CLOCK: ClockRate = ClockRate {
     is_steady: true,
 };
 
+/// The settings of the PCI devices: 64 buses, from bus 2 on.
+const PCI: PciArea = PciArea {
+    address: DeviceAddress::new(0xb000_0000).unwrap(),
+    first_bus: 2,
+    bus_count: 64,
+};
+
 /// The device memory of all tests: small Untypeds and a hole in the first MiB, a large one
 /// with the screen, and one at the end of all addresses.
 const DEVICES: &[(u64, u64)] = &[
@@ -121,6 +129,7 @@ const fn computer(pages: u64, given: u64) -> Computer {
         devices: DEVICES,
         screen: Some(SCREEN),
         clock: CLOCK,
+        pci: Some(PCI),
     }
 }
 
@@ -217,6 +226,25 @@ fn unmap(address: u64, pages: u64) -> MemoryRequest {
     MemoryRequest::Unmap {
         range: Range::new(address, pages).unwrap(),
     }
+}
+
+/// Asks for RAM for a device at an address, or at any if that is 0.
+fn device_pages(pages: u64, address: u64) -> MemoryRequest {
+    let pages = Pages::new(pages).unwrap();
+    MemoryRequest::DevicePages {
+        place: match address {
+            0 => Place::Any(pages),
+            _ => Place::At(Range::new(Address::new(address).unwrap(), pages).unwrap()),
+        },
+    }
+}
+
+fn allow_device_pages(program: u64) -> Request {
+    Request::AllowDevicePages { program }
+}
+
+fn device_is_off(program: u64) -> Request {
+    Request::DeviceIsOff { program }
 }
 
 fn set_name(program: u64, text: &str) -> Request {

@@ -36,6 +36,7 @@ use runtime::stand_in::StandIn;
 
 use crate::common::*;
 use crate::model::{Model, Request, Text, pattern};
+use crate::place::{self, ON_DISK};
 
 /// How many programs there are besides `init`.
 const OTHERS: usize = 4;
@@ -479,6 +480,9 @@ impl<'w, 'a> Runner<'w, 'a> {
         };
         let decoded = Either::<protocol::files::Request, streams::Request>::decode(&message);
         self.arrive(index, decoded.is_ok());
+        if ON_DISK {
+            self.check_space();
+        }
 
         let verdict = self.model.judge(who, request);
         let program = &self.members[index].program;
@@ -496,6 +500,10 @@ impl<'w, 'a> Runner<'w, 'a> {
             };
             let had_buffer = self.model.has_buffer(who);
             self.model.carry_out(who, request, words, &bytes);
+            // The model does not know how many blocks this has needed.
+            if ON_DISK {
+                self.check_space();
+            }
             if !had_buffer && self.model.has_buffer(who) {
                 self.members[index].program.map(words[0]);
             }
@@ -509,7 +517,10 @@ impl<'w, 'a> Runner<'w, 'a> {
         let program = &self.members[index].program;
         let who = program.number;
         let unsure = self.model.unsure(who);
-        if self.model.givers(who).is_empty() || (is_request && unsure.is_none()) {
+        // With an admission, a stream can end, and then a file on the disk is freed. The model has
+        // to know that before it judges the request. In RAM, it knows without asking.
+        let frees_unseen = ON_DISK && !self.model.givers(who).is_empty();
+        if self.model.givers(who).is_empty() || (is_request && unsure.is_none() && !frees_unseen) {
             if is_request {
                 self.model.arrive(who, None);
             }
@@ -754,6 +765,7 @@ fn compare(limit: u64, begins: Vec<(usize, Option<Folders>)>, steps: Vec<Step>) 
     }
     runner.check_tree();
     runner.check_the_end();
+    place::check();
 }
 
 proptest! {

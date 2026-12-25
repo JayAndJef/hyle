@@ -131,13 +131,17 @@ impl Mapping {
     }
 }
 
-/// Memory of a device that this program has mapped, until it ends.
+/// Memory of a device that this program has mapped, until [`Root::unmap_device`] or until it ends.
 ///
 /// The device can change it at any time, so the value gives out no reference.
 #[derive(Debug)]
-#[must_use = "without it, nobody can use the memory"]
+#[must_use = "without it, nobody can use the memory or give it back"]
 pub struct DeviceMapping {
-    /// Copies in.
+    /// Where it starts in this program.
+    address: Address,
+    /// How many Pages it has.
+    pages: u64,
+    /// Copies in and out.
     contents: Buffer,
 }
 
@@ -577,10 +581,26 @@ impl<C: RootCalls> Root<C> {
         // A range has at least one Page, so there is a start.
         let start = start.ok_or(Failure::Malformed)?;
         let pages = usize::try_from(range.pages()).unwrap_or(usize::MAX);
-        // SAFETY: as in `mapping`. No request gives back the memory of a device, because
-        // nobody else knows its address.
+        // SAFETY: as in `mapping`. Only `unmap_device` gives back the memory of a device, and it
+        // takes the value.
         let contents = unsafe { Buffer::new(self.calls.find(start), pages) };
-        Ok(DeviceMapping { contents })
+        Ok(DeviceMapping {
+            address: start,
+            pages: range.pages(),
+            contents,
+        })
+    }
+
+    /// Gives back the memory of a device. This program can map it again.
+    ///
+    /// # Errors
+    /// Only those that every function has.
+    pub fn unmap_device(&self, memory: DeviceMapping) -> Result<(), Failure> {
+        // Each piece is a range of its own, so none is split in two.
+        for (first, count) in pieces(memory.pages, MAX_PAGES) {
+            self.unmap_piece(memory.address, first, count)?;
+        }
+        Ok(())
     }
 
     /// Gets RAM that a device can use too, at an address that is free. It lies in one piece for

@@ -1,13 +1,16 @@
 //! Every row of the tables in `docs/spec/shell.md` about the language.
 
 use shell::language::{
-    Command, MAX_LINE, Piece, RedirectionKind, Refusal, parse, quote, word_at_end,
+    Command, Condition, MAX_COMMANDS, MAX_LINE, Output, Piece, RedirectionKind, Refusal, parse,
+    quote, word_at_end,
 };
 use shell::names::{BUILT_IN, KEYWORDS, ONLY_IN_BASH};
 
 /// Returns the only command of a line.
 fn one(line: &str) -> Command {
-    let mut commands = parse(line).unwrap_or_else(|refusal| panic!("{line}: {refusal}"));
+    let mut pipelines = parse(line).unwrap_or_else(|refusal| panic!("{line}: {refusal}"));
+    assert_eq!(pipelines.len(), 1, "{line}");
+    let mut commands = pipelines.remove(0).commands;
     assert_eq!(commands.len(), 1, "{line}");
     commands.remove(0)
 }
@@ -37,26 +40,47 @@ fn commands_are_separated() {
     for empty in ["", "  \t ", "# a > ( comment", "  #"] {
         assert_eq!(parse(empty), Ok(vec![]), "{empty}");
     }
-    let names = |line: &str| -> Vec<(bool, String)> {
-        let commands = parse(line).unwrap();
-        let name = |command: &Command| command.words[0].text().unwrap().into();
-        commands
-            .iter()
-            .map(|command| (command.needs_success, name(command)))
-            .collect()
+    use Condition::{Always, Failure, Success};
+    let names = |line: &str| -> Vec<(Condition, String)> {
+        let pipelines = parse(line).unwrap();
+        let pipelines = pipelines.iter().map(|one| {
+            let names = one.commands.iter();
+            let names: Vec<_> = names.map(|one| one.words[0].text().unwrap()).collect();
+            (one.condition, names.join("|"))
+        });
+        pipelines.collect()
     };
-    let expected = |list: &[(bool, &str)]| -> Vec<(bool, String)> {
+    let expected = |list: &[(Condition, &str)]| -> Vec<(Condition, String)> {
         list.iter()
-            .map(|(and, name)| (*and, (*name).into()))
+            .map(|(condition, names)| (*condition, (*names).into()))
             .collect()
     };
-    assert_eq!(names("a; b"), expected(&[(false, "a"), (false, "b")]));
+    assert_eq!(names("a; b"), expected(&[(Always, "a"), (Always, "b")]));
     assert_eq!(
         names("a&&b;c"),
-        expected(&[(false, "a"), (true, "b"), (false, "c")])
+        expected(&[(Always, "a"), (Success, "b"), (Always, "c")])
     );
-    assert_eq!(names("a ;"), expected(&[(false, "a")]));
-    assert_eq!(names("a;# b"), expected(&[(false, "a")]));
+    assert_eq!(
+        names("a||b&&c || d"),
+        expected(&[
+            (Always, "a"),
+            (Failure, "b"),
+            (Success, "c"),
+            (Failure, "d")
+        ])
+    );
+    assert_eq!(names("a ;"), expected(&[(Always, "a")]));
+    assert_eq!(names("a;# b"), expected(&[(Always, "a")]));
+    // A `|` holds more tightly than all others.
+    assert_eq!(names("a|b | c"), expected(&[(Always, "a|b|c")]));
+    assert_eq!(
+        names("a | b || c | d; e"),
+        expected(&[(Always, "a|b"), (Failure, "c|d"), (Always, "e")])
+    );
+    // The page allows 7.
+    assert_eq!(MAX_COMMANDS, 7);
+    let longest = ["a"; 7].join("|");
+    assert_eq!(names(&longest), expected(&[(Always, &longest)]));
 }
 
 #[test]
@@ -118,7 +142,23 @@ fn redirections_stand_anywhere() {
     };
     let line = "> a b<c d>>'e f'";
     assert_eq!(words(line), ["b", "d"]);
-    let expected = [(Replace, "a"), (Read, "c"), (Append, "e f")];
+    let expected = [
+        (Replace(Output::Stdout), "a"),
+        (Read, "c"),
+        (Append(Output::Stdout), "e f"),
+    ];
+    assert_eq!(
+        redirections(line),
+        expected.map(|(kind, name)| (kind, name.into()))
+    );
+    let line = "2>a 2 b2>c 2>> d 2> 2";
+    assert_eq!(words(line), ["2", "b2"]);
+    let expected = [
+        (Replace(Output::Stderr), "a"),
+        (Replace(Output::Stdout), "c"),
+        (Append(Output::Stderr), "d"),
+        (Replace(Output::Stderr), "2"),
+    ];
     assert_eq!(
         redirections(line),
         expected.map(|(kind, name)| (kind, name.into()))
@@ -134,9 +174,14 @@ fn redirections_stand_anywhere() {
 fn what_is_refused() {
     use Refusal::*;
     let cases: &[(&str, Refusal)] = &[
-        ("a | b", Pipe),
-        ("a || b", Pipe),
-        ("| a", Pipe),
+        ("a |& b", PipeForBoth),
+        ("a | b |&", PipeForBoth),
+        ("a|a|a|a|a|a|a|a", TooManyCommands),
+        ("cd a | cat", OnlyAlone("cd".into())),
+        ("a | 'cd'", OnlyAlone("cd".into())),
+        ("a | pwd | b", OnlyAlone("pwd".into())),
+        ("exit | a", OnlyAlone("exit".into())),
+        ("a | help", OnlyAlone("help".into())),
         ("a & b", Background),
         ("a &", Background),
         ("a &&& b", Background),
@@ -160,7 +205,17 @@ fn what_is_refused() {
         ("a?", Pattern('?')),
         ("a [b", Pattern('[')),
         ("a b]", Pattern(']')),
-        ("a 2>b", OtherRedirection),
+        ("a 1>b", OtherRedirection),
+        ("a 02>b", OtherRedirection),
+        ("a 22>b", OtherRedirection),
+        ("a 2<b", OtherRedirection),
+        ("a 0<b", OtherRedirection),
+        ("a 2>&1", OtherRedirection),
+        ("a 2>&-", OtherRedirection),
+        ("a 2>>&1", OtherRedirection),
+        ("a 2>|b", OtherRedirection),
+        ("a 2<>b", OtherRedirection),
+        ("a > 2> b", OtherRedirection),
         ("a 10<b", OtherRedirection),
         ("a >1>b", OtherRedirection),
         ("a >&b", OtherRedirection),
@@ -173,7 +228,10 @@ fn what_is_refused() {
         ("a >>& b", OtherRedirection),
         ("a <(b)", Group('(')),
         ("a > b*", StarInRedirection),
+        ("a 2> b*", StarInRedirection),
         ("> a", OnlyRedirections),
+        ("2> a", OnlyRedirections),
+        ("a | > b", OnlyRedirections),
         ("a; < b", OnlyRedirections),
         ("a ~root", Tilde),
         ("a ~\"/x\"", Tilde),
@@ -192,8 +250,19 @@ fn what_is_refused() {
         ("a \"b", OpenQuote('"')),
         ("a \"b\\", OpenQuote('"')),
         ("a \\", LastBackslash),
-        ("a &&", LastAnd),
-        ("a && # b", LastAnd),
+        ("a &&", LastOperator("&&")),
+        ("a && # b", LastOperator("&&")),
+        ("a ||", LastOperator("||")),
+        ("a |", LastOperator("|")),
+        ("a | b | # c", LastOperator("|")),
+        ("| a", NoCommand),
+        ("|| a", NoCommand),
+        ("a | | b", NoCommand),
+        ("a ||| b", NoCommand),
+        ("a | ; b", NoCommand),
+        ("a | && b", NoCommand),
+        ("a && | b", NoCommand),
+        ("a || ; b", NoCommand),
         ("a ;; b", NoCommand),
         ("&& a", NoCommand),
         ("; a", NoCommand),
@@ -201,6 +270,8 @@ fn what_is_refused() {
         ("a && ; b", NoCommand),
         ("a >", NoName),
         ("a > ; b", NoName),
+        ("a 2>", NoName),
+        ("a 2> | b", NoName),
         ("a > # b", NoName),
         ("a >>> b", NoName),
         ("a\nb", WrongCharacter),
@@ -223,7 +294,7 @@ fn what_is_refused() {
             }
         }
     }
-    assert!(Pipe.to_string().contains("not supported"));
+    assert!(PipeForBoth.to_string().contains("not supported"));
 }
 
 #[test]
@@ -276,6 +347,11 @@ fn the_word_before_the_cursor() {
     assert_eq!(found("cat a b"), word(6, false, "b"));
     assert_eq!(found("cat a;"), word(6, true, ""));
     assert_eq!(found("cat a && "), word(9, true, ""));
+    assert_eq!(found("cat a |"), word(7, true, ""));
+    assert_eq!(found("cat a | b"), word(8, true, "b"));
+    assert_eq!(found("cat a || b c"), word(11, false, "c"));
+    assert_eq!(found("cat 2> a"), word(7, false, "a"));
+    assert_eq!(found("cat 2>"), word(6, false, ""));
     assert_eq!(found("cat >"), word(5, false, ""));
     assert_eq!(found("> a"), word(2, false, "a"));
     assert_eq!(found("> a "), word(4, true, ""));
@@ -284,7 +360,7 @@ fn the_word_before_the_cursor() {
     assert_eq!(found("cat é'a "), word(4, false, "éa "));
     assert_eq!(found(r"cat a\ b"), word(4, false, "a b"));
     for nothing in [
-        "cat # a", "cat | a", "cat $", r"cat a\", "a ;;", "cat `", "a | ",
+        "cat # a", "cat |& a", "cat $", r"cat a\", "a ;;", "cat `", "a | | ",
     ] {
         assert_eq!(found(nothing), None, "{nothing}");
     }
