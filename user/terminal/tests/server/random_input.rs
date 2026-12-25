@@ -427,10 +427,7 @@ impl<'w, 'r> Both<'w, 'r> {
         self.speak(index);
         let result = self.readers[index].as_ref().unwrap().program.set_way(way);
         if is_other && !is_controller {
-            let refusal = refused(Error::AlreadyExists);
-            // The page says both that 0 changes nothing then, and that this is an error.
-            let is_right = result == refusal || (way == Way::Lines && result.is_ok());
-            assert!(is_right, "{result:?}");
+            assert_eq!(result, refused(Error::AlreadyExists));
             return;
         }
         assert_eq!(result, Ok(()));

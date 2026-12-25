@@ -175,9 +175,7 @@ fn a_second_program_cannot_have_the_keys() {
     let (editor, other) = (world.tool(31), world.tool(32));
     editor.set_way(Way::Keys).unwrap();
     assert_eq!(other.set_way(Way::Keys), refused(Error::AlreadyExists));
-    // The page says both that 0 changes nothing, and that this is an error.
-    let result = other.set_way(Way::Lines);
-    assert!([Ok(()), refused(Error::AlreadyExists)].contains(&result));
+    assert_eq!(other.set_way(Way::Lines), refused(Error::AlreadyExists));
     world.enter("a");
     assert_eq!(editor.all_keys(), keys("a"));
     // They are free again when the first one ends.
