@@ -3,7 +3,9 @@
 use archive::Archive;
 use kcore::elf::{Program, Segment};
 use protocol::memory::Place as Target;
-use protocol::memory::{ARCHIVE_START, Access, Address, Limit, MAX_PAGES, Pages, Range, Request};
+use protocol::memory::{
+    ARCHIVE_START, Access, Address, DeviceRange, Limit, MAX_PAGES, Pages, Range, Request,
+};
 use protocol::programs::{FillRange, INIT_NAME, MAX_FILL_PAGES, SourceAddress, StartAddress};
 use protocol::{Error, Message, ProgramNumber};
 use root::machine::Place;
@@ -13,13 +15,17 @@ use root::programs::{Answers, Outside};
 
 use crate::service::Service;
 use root::slots;
+use runtime::root::MAX_ENTRIES;
 
 use crate::window;
 
 /// The size of a Page.
 const PAGE: u64 = 4096;
 
-/// Nobody waits for an answer, and nobody shares memory.
+/// Where the header of a file holds the number of entries in its segment table, in 2 bytes.
+const ENTRIES_AT: usize = 56;
+
+/// Nobody waits for an answer, shares memory or uses a device.
 struct Nobody;
 
 impl Answers for Nobody {
@@ -31,6 +37,10 @@ impl Answers for Nobody {
 impl Others for Nobody {
     fn find(&self, _: Place, _: u64) -> Option<Place> {
         None
+    }
+
+    fn may_use(&self, _: Place, _: DeviceRange) -> bool {
+        false
     }
 }
 
@@ -45,6 +55,12 @@ pub fn start_init(
 ) -> Result<(), &'static str> {
     let archive = Archive::new(bytes).map_err(|_| "there is no archive, or it is damaged")?;
     let file = archive.file(INIT_NAME).ok_or("the archive has no init")?;
+    let entries = file.get(ENTRIES_AT..).and_then(|rest| rest.first_chunk());
+    // The time for the next check grows with the square of this number. A file without it is
+    // too short, which that check reports.
+    if entries.is_some_and(|entries| u16::from_le_bytes(*entries) > MAX_ENTRIES) {
+        return Err("init has more than 64 entries in its segment table");
+    }
     let program = Program::new(file).map_err(|_| "init is not a program that can be loaded")?;
     let start = StartAddress::new(program.entry()).ok_or("init starts at a wrong address")?;
     let size = number(bytes.len());

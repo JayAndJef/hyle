@@ -4,6 +4,7 @@
 use proptest::prelude::*;
 use protocol::memory::{Access, Limit, PAGE_SIZE};
 use protocol::programs::{self, Ending, Permission, Priority};
+use protocol::start_page::{StartPage, Stream, Streams};
 use protocol::{Error, Failure, Name};
 use runtime::either::Either;
 use runtime::root::{MAX_ENTRIES, Root, Settings, StartError};
@@ -293,4 +294,52 @@ proptest! {
         let result = root.start(&file, &settings(400), 0);
         prop_assert_eq!(is_clean(&stand_in), result.is_err());
     }
+}
+
+#[test]
+fn a_start_page_lies_behind_the_file() {
+    let stand_in = StandIn::root();
+    let root = Root::with_calls(stand_in.client(1));
+    let parts = parts();
+    let file = Aligned::new(&elf(parts[0].address, &parts, PAGE, 0));
+    let loaded = root.load(file.get(), &settings(1000)).unwrap();
+    let last = parts.iter().map(|part| part.address + part.size).max();
+    assert_eq!(loaded.end.get(), last.unwrap().next_multiple_of(PAGE_SIZE));
+
+    let streams = Streams {
+        stdout: Some(Stream {
+            service: Name::new("files").unwrap(),
+            number: 5.try_into().unwrap(),
+        }),
+        ..Streams::default()
+    };
+    // It takes three Pages, and words cross from one to the next.
+    let long = "é".repeat(5_000);
+    let words = ["cat", "", &*long];
+    let argument = root.give_words(&loaded, &streams, words).unwrap();
+    assert_eq!(argument, loaded.end.get());
+    let mut bytes = Vec::new();
+    for page in 0..3 {
+        let server = stand_in.server();
+        let (contents, access) = server
+            .page(loaded.program, argument + page * PAGE_SIZE)
+            .unwrap();
+        assert_eq!(access, Access::Read);
+        bytes.extend(contents);
+    }
+    assert!(
+        stand_in
+            .server()
+            .page(loaded.program, argument + 3 * PAGE_SIZE)
+            .is_none()
+    );
+    let size = StartPage::used_size(bytes.first_chunk().unwrap()).unwrap();
+    let page = StartPage::read(&bytes[..size]).unwrap();
+    assert_eq!(page.streams(), streams);
+    assert!(page.words().eq(words));
+    assert!(bytes[size..].iter().all(|byte| *byte == 0));
+
+    let too_long = "a".repeat(262_144);
+    let refused = root.give_words(&loaded, &streams, [&*too_long]);
+    assert_eq!(refused, Err(Failure::Error(Error::LimitReached)));
 }

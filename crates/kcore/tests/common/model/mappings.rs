@@ -34,8 +34,11 @@ pub struct Entry {
     /// The address of the PageTable or Page.
     pub leads_to: u64,
     pub access: Access,
-    /// Whether it has the bits for device memory: "mapped without caching".
+    /// Whether it has the bits for device memory: "either not cached or marked for
+    /// Combine".
     pub device: bool,
+    /// Which of these two.
+    pub combine: bool,
     pub by: By,
 }
 
@@ -56,6 +59,7 @@ impl Model {
                 leads_to,
                 access,
                 device: false,
+                combine: false,
                 by,
             };
             self.entries.insert((table, index), entry);
@@ -133,11 +137,16 @@ impl Model {
         space: u64,
         address: u64,
         access: Rights,
+        combine: bool,
     ) -> Result<(), Error> {
         let cap = self.cap_of(page, Kind::Page)?;
         let space = self.cap_of(space, Kind::AddressSpace)?;
         let had = cap.rights.unwrap();
         if !had.read || (access.write && !had.write) || (access.extra && !had.extra) {
+            return Err(Error::InvalidAccess);
+        }
+        // "If `access` has the bit for Combine, the Page is device memory."
+        if combine && !cap.device {
             return Err(Error::InvalidAccess);
         }
         if cap.mapped.is_some() {
@@ -158,6 +167,7 @@ impl Model {
             self.happened("a device Page is mapped".to_owned());
         }
         self.fill(way[3], &cap, access, page);
+        self.entries.get_mut(&way[3]).unwrap().combine = combine;
         Ok(())
     }
 
@@ -183,6 +193,7 @@ impl Model {
             leads_to: cap.address,
             access,
             device: cap.device,
+            combine: false,
             by: By::Slot(slot),
         };
         assert!(self.entries.insert(at, entry).is_none(), "{at:x?} was full");

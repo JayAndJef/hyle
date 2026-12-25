@@ -323,3 +323,32 @@ fn a_buffer_that_nobody_may_write_to_is_refused() {
     let unmap = |(_, request)| matches!(request, Either::First(memory::Request::Unmap { .. }));
     assert!(last.is_some_and(unmap));
 }
+
+#[test]
+fn a_place_can_be_free_again_before_the_client_ends() {
+    let root = StandIn::root();
+    let notification = root.notification();
+    let runtime = Root::with_calls(root.client(SERVER));
+    let mut clients: Clients<u64, 2, _> = Clients::new(runtime, notification).unwrap();
+    let [first, second, third] = [12, 13, 14].map(crate::common::number);
+    *clients.find_or_add(first).unwrap() = 5;
+    *clients.find_or_add(second).unwrap() = 6;
+    assert_eq!(clients.find_or_add(third), Err(Error::LimitReached));
+    let all: Vec<_> = clients
+        .iter_mut()
+        .map(|(client, kept)| (client, *kept))
+        .collect();
+    assert_eq!(all, [(first, 5), (second, 6)]);
+
+    assert_eq!(clients.forget(first), Some(5));
+    assert_eq!(clients.forget(first), None);
+    assert_eq!(
+        root.server().watched(crate::common::number(SERVER)).len(),
+        1
+    );
+    assert_eq!(clients.find_or_add(third), Ok(&mut 0));
+    // One with a buffer stays.
+    clients.open_buffer(second, PAGES).unwrap();
+    assert_eq!(clients.forget(second), None);
+    assert_eq!(clients.find(second), Some(&mut 6));
+}

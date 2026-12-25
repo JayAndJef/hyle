@@ -1184,8 +1184,8 @@ fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
     }
 }
 
-/// Reports whether an entry maps the Page at `page` in the way for its kind of
-/// memory, and allows no more than `rights`.
+/// Reports whether an entry maps the Page at `page` in a way for its kind of
+/// memory, and allows no more than `rights`. Device memory has two ways, and RAM one.
 fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights, device: bool) -> bool {
     let format = &core.machine().tables;
     let mut found = false;
@@ -1195,7 +1195,14 @@ fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights, device: bo
         let is_allowed = (rights.read || !access.read)
             && (rights.write || !access.write)
             && (rights.extra || !access.extra);
-        found |= is_allowed && format.same_entry(value, format.page_entry(page, access, device));
+        let entry = format.page_entry(page, access, false);
+        let fits = if device {
+            format.same_entry(value, entry | format.device)
+                || format.same_entry(value, entry | format.combine)
+        } else {
+            format.same_entry(value, entry)
+        };
+        found |= is_allowed && fits;
     }
     found
 }
@@ -2965,6 +2972,24 @@ mod tests {
             let entry = mapped(&program, 11);
             let as_ram = MACHINE.tables.page_entry(start, Rights::ALL, false);
             breaks_anyway(&mut program, entry, as_ram, 6);
+            // Collecting writes is fine.
+            let combining = as_ram | MACHINE.tables.combine;
+            program.core.mem_mut().write_entry(entry, combining);
+            assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    #[test]
+    fn rule_6_ram_is_mapped_like_a_device() {
+        with_program(|mut program| {
+            program.retype(ObjectType::Page, 1, 10);
+            let page = program.slot(10);
+            program.map_page(page, 0x5000, Rights::ALL).unwrap();
+            let entry = mapped(&program, 10);
+            let as_ram = program.core.mem().read_entry(entry);
+            for caching in [MACHINE.tables.device, MACHINE.tables.combine] {
+                breaks_anyway(&mut program, entry, as_ram | caching, 6);
+            }
         });
     }
 

@@ -4,7 +4,7 @@ use abi::SlotName;
 use protocol::programs::INTERRUPT_SLOTS;
 
 use crate::calls::SlotCalls;
-use crate::log::LOG_SLOT;
+use crate::links::{LINK_SLOTS, MAX_LINKS};
 
 /// How many slots a program has, with slot 0, which nobody can use.
 const SLOTS: usize = 256;
@@ -15,9 +15,16 @@ const LAST_KEPT: SlotName = {
     last
 };
 
-/// Hands out the empty slots of a program, from 7 to 254. Slot 1 is that of the root program,
+/// The first slot after them.
+const FIRST_LINK: SlotName = {
+    let [first, ..] = LINK_SLOTS;
+    first
+};
+
+/// Hands out the empty slots of a program, from 7 to 246. Slot 1 is that of the root program,
 /// slot 2 is kept for [I/O ports](protocol::programs::PORTS_SLOT), slots 3 to 6 for
-/// [interrupts](INTERRUPT_SLOTS), and slot 255 for [printing](LOG_SLOT).
+/// [interrupts](INTERRUPT_SLOTS), slots 247 to 254 for [links](LINK_SLOTS), and slot 255 for
+/// [the log](crate::log::LOG_SLOT).
 ///
 /// It only counts. If a program makes a second one, or uses slots without asking, two
 /// capabilities want the same slot, and the second one does not arrive. So make one when the
@@ -46,10 +53,14 @@ impl FreeSlots {
     #[must_use]
     pub const fn new() -> Self {
         let mut free = [true; SLOTS];
-        let [none, root, ports, one, two, three, four, .., log] = &mut free;
-        (*none, *root, *ports, *log) = (false, false, false, false);
-        // The slots for interrupts.
-        (*one, *two, *three, *four) = (false, false, false, false);
+        // Slot 0, that of the root program, and those for ports and interrupts.
+        if let Some(first) = free.first_chunk_mut::<7>() {
+            *first = [false; 7];
+        }
+        // Those for links, and that for the log server.
+        if let Some(last) = free.last_chunk_mut::<{ MAX_LINKS + 1 }>() {
+            *last = [false; MAX_LINKS + 1];
+        }
         Self { free }
     }
 
@@ -64,7 +75,7 @@ impl FreeSlots {
     /// has failed. Slots that never belong to the empty ones are ignored.
     pub fn give_back(&mut self, slot: SlotName) {
         if LAST_KEPT.raw() < slot.raw()
-            && slot.raw() < LOG_SLOT.raw()
+            && slot.raw() < FIRST_LINK.raw()
             && let Ok(index) = usize::try_from(slot.raw())
             && let Some(is_free) = self.free.get_mut(index)
         {

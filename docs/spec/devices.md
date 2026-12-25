@@ -6,7 +6,7 @@ A device driver is an ordinary program. It needs three things from the kernel: t
 
 - **Nothing limits what a device does by itself.** A device that writes to RAM on its own (DMA) can overwrite any RAM, also the kernel's. A device that sends interrupts as messages can send so many that nothing else runs, or one that stops the computer. So whoever controls such a device must be trusted like the kernel. Hardware that could limit this (an IOMMU) is not used.
 - No call returns the physical address of a Page, which DMA needs. A server can work it out from the [boot information](abi.md#boot-information) and the order in which it has made its Pages.
-- Large Pages, and caching that suits a screen's memory.
+- Large Pages.
 
 ## Permissions without an object
 
@@ -71,6 +71,8 @@ The first program gets Untypeds of **device memory** for the physical addresses 
 
 - The kernel never reads, writes or clears device memory.
 - Pages of it are mapped without caching, so that every access reaches the device, in order.
+- **For the memory of a screen,** a program can map them with [Combine](address-spaces.md#access) instead. The processor then still caches nothing, but it collects writes. Reading is as slow as before. Writes that must have arrived need the instruction `sfence` after them.
+- One Page should not be mapped in both ways at once. The kernel does not check that, because it happens only through two capabilities for the same Page. Makers of processors advise against it.
 - An access to an address where no device is can stop the computer.
 - The boot information says at which physical address each of these Untypeds starts, where the screen is, and where the firmware's tables are. The tables say which PCI device uses which line.
 - A driver finds the address of its device in the device's configuration, and needs the Page at exactly that place. `retype` hands out addresses in order, so a server can split an Untyped into halves until it has the right piece.

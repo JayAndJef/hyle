@@ -1,10 +1,11 @@
 //! A protocol and a server that use everything the loop offers.
+#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use core::num::NonZeroU16;
 
 use abi::SlotName;
 use protocol::common::FIRST_OWN;
-use protocol::{Argument, Error, Failure, Message, ProgramNumber, TypedAnswer, TypedRequest};
+use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 use runtime::server::{AfterFault, Call, Context, Fault, Kept, Outcome, Server};
 
 /// The highest number that a protocol can have.
@@ -245,4 +246,14 @@ impl Server for Tester {
         self.faults.push(fault);
         self.after_fault
     }
+}
+
+/// Returns the program with this number.
+pub fn number(number: u64) -> ProgramNumber {
+    ProgramNumber::new(number).unwrap()
+}
+
+/// Returns the name of a service.
+pub fn name(text: &str) -> Name {
+    Name::new(text).unwrap()
 }

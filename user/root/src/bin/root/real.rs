@@ -3,13 +3,15 @@
 //! The library has checked everything before. So if the kernel refuses one of these calls,
 //! that is a mistake in the root program, and it stops.
 
-use abi::{BootInfo, SlotName, object, rights};
-use protocol::memory::Access;
+use abi::{BootInfo, COMBINE, SlotName, object, rights};
+use protocol::memory::{Access, DeviceAccess};
 use protocol::programs::{
     INTERRUPT_SLOTS, Interrupt, ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, StartAddress,
 };
 use protocol::{Badge, ProgramNumber, ThreadNumber};
-use root::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
+use root::machine::{
+    Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
+};
 use root::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
 use runtime::kernel;
 
@@ -31,6 +33,8 @@ pub struct Real {
     has_avx512: bool,
     /// Where the rooms for borrowed Pages are.
     rooms: Rooms,
+    /// How many Untypeds of RAM the kernel has given. Those of device memory are behind them.
+    untypeds: u32,
 }
 
 /// Stops the root program if the kernel has refused a call.
@@ -56,7 +60,7 @@ pub fn slot_of(capability: Capability) -> SlotName {
 
 impl Real {
     /// Finds out what the processor can do.
-    pub fn new(archive: &'static [u8], rooms: Rooms) -> Self {
+    pub fn new(archive: &'static [u8], rooms: Rooms, untypeds: u32) -> Self {
         // The kernel looks at the size before it looks at the slots. This one is empty, so
         // the call never makes anything.
         let result = kernel::retype(TEMPORARY, object::THREAD, 12, 1, ARRIVED);
@@ -64,7 +68,13 @@ impl Real {
             archive,
             has_avx512: result == Err(abi::Error::EmptySlot),
             rooms,
+            untypeds,
         }
+    }
+
+    /// Returns the slot with an Untyped of device memory.
+    fn device(&self, node: DeviceNode) -> SlotName {
+        slots::device_node(node, self.untypeds)
     }
 }
 
@@ -185,6 +195,53 @@ impl Machine for Real {
         must(kernel::copy(slots::made(page), copy, access.bits(), 0));
         let space = slots::part(to.place, Part::Space);
         must(kernel::map_page(copy, space, address, access.bits()));
+    }
+
+    fn split_device(&mut self, node: DeviceNode, size: u32, lower: u8) {
+        // The kernel places the lower half first.
+        let target = self.device(DeviceNode::Half(lower));
+        let source = self.device(node);
+        must(kernel::retype(
+            source,
+            object::UNTYPED,
+            size.into(),
+            2,
+            target,
+        ));
+    }
+
+    fn clear_device(&mut self, node: DeviceNode) {
+        must(kernel::revoke(self.device(node)));
+    }
+
+    fn make_device_pages(&mut self, node: DeviceNode, first: DevicePage, count: u16) {
+        let target = slots::device_page(first);
+        let source = self.device(node);
+        must(kernel::retype(
+            source,
+            object::PAGE,
+            0,
+            count.into(),
+            target,
+        ));
+    }
+
+    fn map_device(&mut self, page: DevicePage, place: Place, address: u64, access: DeviceAccess) {
+        let access = match access {
+            DeviceAccess::Registers => rights::READ | rights::WRITE,
+            DeviceAccess::Combine => rights::READ | rights::WRITE | COMBINE,
+        };
+        let space = slots::part(place, Part::Space);
+        must(kernel::map_page(
+            slots::device_page(page),
+            space,
+            address,
+            access,
+        ));
+    }
+
+    fn unmap_device(&mut self, page: DevicePage) {
+        must(kernel::unmap(slots::device_page(page)));
     }
 }
 

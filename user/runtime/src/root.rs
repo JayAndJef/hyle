@@ -20,7 +20,7 @@ use crate::client::Connection;
 pub use load::{Loaded, MAX_ENTRIES, Settings, StartError};
 #[cfg(feature = "stand-in")]
 pub(crate) use memory::sealed::Sealed;
-pub use memory::{Mapping, RootCalls, Usage};
+pub use memory::{DeviceMapping, Mapping, RootCalls, Usage};
 
 /// The root program, as one of its clients sees it.
 ///
@@ -72,6 +72,11 @@ impl<C: Copy> Root<C> {
             calls,
             connection: Connection::with_calls(calls, ROOT_SLOT, None),
         }
+    }
+
+    /// Returns what sends the requests, for example for a [`Log`](crate::log::Log).
+    pub const fn calls(&self) -> C {
+        self.calls
     }
 
     /// Returns the connection, for requests that have no function here.

@@ -1,6 +1,6 @@
 # The memory server
 
-The memory server gives programs memory at the addresses they ask for, and lets them share it. It is a part of the root program and speaks protocol 1, version 1.
+The memory server gives programs memory at the addresses they ask for, and lets them share it. It is a part of the root program and speaks protocol 1, version 2.
 
 What holds for all servers is in [The protocol for servers](protocol.md). How a program is started and ended is in [The process server](process-server.md).
 
@@ -40,7 +40,7 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 `usage` returns the sum. It can reach the limit, but never exceed it. The root program also takes about 10 % of the RAM for itself when it starts. No program pays for that.
 
-A program can have at most 128 ranges. At most 32 of them can be shared by other programs. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program.
+A program can have at most 128 ranges. At most 32 of them can be shared by other programs, and at most 64 can be device memory. Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program or is device memory.
 
 ## Operations
 
@@ -52,6 +52,7 @@ A program can have at most 128 ranges. At most 32 of them can be shared by other
 | 18 | `0x1_0012` | [`share`](#share) | Allows another program to use a range |
 | 19 | `0x1_0013` | [`map_shared`](#map_shared) | Makes a range out of what another program shares |
 | 20 | `0x1_0014` | [`usage`](#usage) | Says how much memory the program has |
+| 21 | `0x1_0015` | [`map_device`](#map_device) | Makes a range out of the memory of a device |
 
 There is no `buffer`, and no operation waits. The protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count.
 
@@ -88,6 +89,7 @@ Pages that are in no range are skipped, so doing it twice does no harm. The Page
 
 - If the program [shares](#share) one of the Pages, the whole share ends, and the other program loses all Pages of it.
 - If one of the Pages belongs to another program, the whole range with it is gone from this program, also the Pages outside the request. The other program keeps its memory.
+- The same goes for a Page of a device: the whole range is gone, as [`map_device`](#map_device) has made it.
 
 ## share
 
@@ -101,7 +103,7 @@ The other program can then map the Pages with [`map_shared`](#map_shared). Both 
 Errors, in order:
 
 1. `access` is not 1 or 3: `InvalidArgument` with 2 in word 1. Programs do not share code.
-2. A part of it is in no range of this program, or in one that another program shares with it: `NotFound`.
+2. A part of it is in no range of this program, in one that another program shares with it, or in one of device memory: `NotFound`.
 3. The range does not allow this access: `NotAllowed`.
 4. The other program does not run, or is neither a client nor a server of the caller, nor created by it: `NotFound`. A client is a program that has [connected](process-server.md#connect) to the caller.
 5. The program shares 128 ranges already: `LimitReached`.
@@ -135,6 +137,39 @@ After `unmap`, the caller can map the share again, as long as it exists.
 - A write gets a new Page full of zeros, which counts for the writer from then on. [The protocol](protocol.md#the-buffer) explains why.
 - Any other access ends the program. So does a write if the range does not allow it, if the new Page would exceed the limit, or if no RAM is free.
 - In everything else, the range is still one that another program shares, also its new Pages. It is never joined with another one, counts as before, and `unmap` for a part of it ends all of it. Its Pages cannot be shared, or copied with `fill`.
+
+## map_device
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The physical address | `pages` + `kind` × 2^32 | The address, or 0 for any | 0 |
+| Answer | The address | 0 | 0 | 0 |
+
+Makes a range out of [device memory](devices.md#device-memory) that `init` has [permitted](process-server.md#give_memory) this program to use. The program can read and write there, and execute nothing. `kind` is 0 for the registers of a device, or 1 for the memory of a screen, where the processor [collects writes](address-spaces.md#access).
+
+The Pages are there at once, and not only at the first use. The root program never reads, writes or clears them, so the program finds what the device has there. They do not count towards the limit, apart from the PageTables that they need. They cannot be shared, or copied with `fill`. `unmap` for a part of the range ends all of it. After that, the program can map them again.
+
+Errors, in order:
+
+1. The physical address is not a multiple of 4,096, or is 2^47 or more: `InvalidArgument` with 1.
+2. `pages` is not from 1 to 256, or `kind` is above 1: `InvalidArgument` with 2.
+3. The address is not valid, or the range would end too high: `InvalidArgument` with 3.
+4. Not all of these Pages lie in one range that the program may use, or they go beyond 2^47: `NotAllowed`. Two ranges directly behind each other are still two.
+5. The program has mapped one of the Pages already, with either `kind`, or something in the target range is in use: `AlreadyExists`.
+6. The program would have more than its limit, more than 128 ranges, or more than 64 of device memory: `LimitReached`.
+7. The root program cannot keep the pieces for it: `LimitReached`. It divides device memory into pieces of 1 MiB, which start at multiples of 1 MiB, and can keep 63 for all programs together. A range needs every piece in which one of its Pages lies, and several ranges can lie in the same piece. If the pieces lie far apart, there can be fewer.
+8. There is not enough free RAM for PageTables: `OutOfMemory`. This also happens if no place is left for the range at any address.
+
+If it fails, nothing has changed.
+
+**Example:** program 9 may use 1,000 Pages from `0x8000_0000` on, the memory of the screen.
+
+| Step | Request | Answer |
+|---|---|---|
+| 1 | `map_device(0x8000_0000, 256 Pages, kind 1, 0)` | `0x2000_0000_0000` |
+| 2 | The same for `0x8010_0000`, at the address `0x2000_0010_0000` | `0x2000_0010_0000`, right behind the first one |
+| 3 | `map_device(0x803e_8000, 1 Page, kind 0, 0)` | `NotAllowed`: this is the first Page behind the 1,000 |
+| 4 | `unmap(0x2000_0000_0000, 1 Page)` | Success. All 256 Pages of step 1 are gone |
 
 ## usage
 

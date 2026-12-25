@@ -282,6 +282,8 @@ impl Programs<'_> {
                 if !outside.memory.end(outside.machine, place) {
                     return;
                 }
+                // From here on, `init` can permit others to use it.
+                self.table.remove_grants(place);
                 Phase::Watchers
             }
             Phase::Watchers => {

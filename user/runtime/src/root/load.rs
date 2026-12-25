@@ -2,8 +2,9 @@
 
 use kcore::boot::BootError;
 use kcore::elf::{Program, Segment};
-use protocol::memory::{Access, Address, Limit, MAP_END, PAGE_SIZE, PROGRAM_PAGES};
+use protocol::memory::{Access, Address, Limit, MAP_END, MAP_START, PAGE_SIZE, PROGRAM_PAGES};
 use protocol::programs::{Permission, Priority, StartAddress};
+use protocol::start_page::{self, Streams};
 use protocol::{Error, Failure, Name, ProgramNumber};
 
 use super::memory::in_64_bits;
@@ -43,6 +44,8 @@ pub struct Loaded {
     pub program: ProgramNumber,
     /// Where its first instruction is.
     pub start: StartAddress,
+    /// The first address behind the contents of its file, where its creator can put more.
+    pub end: Address,
 }
 
 /// Why a file has not become a program.
@@ -70,6 +73,8 @@ struct Checked<'a> {
     program: Program<'a>,
     /// Where its first instruction is.
     start: StartAddress,
+    /// The first Page behind all segments.
+    end: Address,
 }
 
 impl<'a> Checked<'a> {
@@ -85,11 +90,13 @@ impl<'a> Checked<'a> {
         }
         let program = Program::new(file).map_err(StartError::Damaged)?;
         let mut needed = PROGRAM_PAGES;
+        let mut last = MAP_START;
         for segment in segments(program) {
             let end = segment.address.checked_add(segment.size);
             if Address::new(segment.address).is_none() || end.is_none_or(|end| end > MAP_END) {
                 return Err(StartError::OutsideMemory);
             }
+            last = last.max(end.unwrap_or(MAP_END));
             // Segments never share a Page, so all of them together fit into 64 bits.
             needed = needed.saturating_add(segment.size.div_ceil(PAGE_SIZE));
         }
@@ -98,7 +105,13 @@ impl<'a> Checked<'a> {
             return Err(StartError::Failed(Error::LimitReached.into()));
         }
         let start = StartAddress::new(program.entry()).ok_or(StartError::OutsideMemory)?;
-        Ok(Self { program, start })
+        let end = Address::new(last.next_multiple_of(PAGE_SIZE));
+        let end = end.ok_or(StartError::OutsideMemory)?;
+        Ok(Self {
+            program,
+            start,
+            end,
+        })
     }
 }
 
@@ -151,7 +164,7 @@ impl<C: RootCalls> Root<C> {
         settings: &Settings<'_>,
         argument: u64,
     ) -> Result<ProgramNumber, StartError> {
-        let Loaded { program, start } = self.load(file, settings)?;
+        let Loaded { program, start, .. } = self.load(file, settings)?;
         self.begin(program, start, argument)
             .inspect_err(|_| self.give_up(program))?;
         Ok(program)
@@ -178,11 +191,60 @@ impl<C: RootCalls> Root<C> {
         let Checked {
             program: file,
             start,
+            end,
         } = Checked::new(file, settings.limit)?;
         let program = self.create(settings.limit, settings.priority, settings.avx512)?;
         self.finish(program, file, settings.services)
             .inspect_err(|_| self.give_up(program))?;
-        Ok(Loaded { program, start })
+        Ok(Loaded {
+            program,
+            start,
+            end,
+        })
+    }
+
+    /// Gives a new program its [start page](protocol::start_page), directly behind the contents
+    /// of its file. Returns the argument for [`begin`](Self::begin).
+    ///
+    /// The program must also be admitted to the streams, at their servers. After an error,
+    /// [`stop`](Self::stop) it.
+    ///
+    /// # Errors
+    /// - [`Error::LimitReached`] if the words have more than about 256 KiB together, or if the
+    ///   limit of the new program is too small.
+    /// - The others of [`fill`](Self::fill).
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use protocol::start_page::Streams;
+    /// # use runtime::root::{Root, Settings, StartError};
+    /// # fn example(file: &[u8], settings: &Settings<'_>) -> Result<(), StartError> {
+    /// let root = Root::new();
+    /// let loaded = root.load(file, settings)?;
+    /// let argument = root.give_words(&loaded, &Streams::default(), ["ls", "-l"])?;
+    /// root.begin(loaded.program, loaded.start, argument)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn give_words<'a>(
+        &self,
+        loaded: &Loaded,
+        streams: &Streams,
+        words: impl IntoIterator<Item = &'a str> + Clone,
+    ) -> Result<u64, Failure> {
+        let mut filler = Filler {
+            root: self,
+            program: loaded.program,
+            address: loaded.end.get(),
+            page: Page([0; PAGE]),
+            length: 0,
+            result: Ok(()),
+        };
+        let size = start_page::write(streams, words, |bytes| filler.add(bytes));
+        size.ok_or(Error::LimitReached)?;
+        filler.flush();
+        filler.result?;
+        Ok(loaded.end.get())
     }
 
     /// Gives a new program its memory and its permissions.
@@ -244,5 +306,56 @@ impl<C: RootCalls> Root<C> {
         // Both fail only if the root program has forgotten the program already.
         let _ = self.stop(program);
         let _ = self.wait(program);
+    }
+}
+
+/// Copies bytes into a new program, one Page after the other, which it can only read.
+struct Filler<'a, C> {
+    /// Copies the Pages.
+    root: &'a Root<C>,
+    /// The new program.
+    program: ProgramNumber,
+    /// Where the next Page goes.
+    address: u64,
+    /// The next Page.
+    page: Page,
+    /// How many of its bytes are filled. The others are zeros.
+    length: usize,
+    /// The first error.
+    result: Result<(), Failure>,
+}
+
+impl<C: RootCalls> Filler<'_, C> {
+    /// Adds bytes.
+    fn add(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let count = bytes.len().min(PAGE.saturating_sub(self.length));
+            let (part, rest) = bytes.split_at_checked(count).unwrap_or_default();
+            let end = self.length.saturating_add(count);
+            if let Some(place) = self.page.0.get_mut(self.length..end) {
+                place.copy_from_slice(part);
+            }
+            self.length = end;
+            bytes = rest;
+            if self.length == PAGE {
+                self.flush();
+            }
+        }
+    }
+
+    /// Copies the Page, if it has anything.
+    fn flush(&mut self) {
+        if self.length == 0 || self.result.is_err() {
+            return;
+        }
+        self.result = match Address::new(self.address) {
+            Some(address) => self
+                .root
+                .fill(self.program, address, &self.page.0, Access::Read),
+            None => Err(Error::LimitReached.into()),
+        };
+        self.address = self.address.saturating_add(PAGE_SIZE);
+        self.page.0.fill(0);
+        self.length = 0;
     }
 }

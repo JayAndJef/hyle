@@ -15,6 +15,8 @@
 //!   Programs that work together can have as many as fit into their slots, which are 255 for
 //!   each program.
 //! - `offer` also answers up to 64 of those that wait for the service, with 1 action each.
+//! - `give_memory` looks at all programs that may use device memory. Only `init` can use it, and
+//!   only `init` can make that list longer.
 //!
 //! `exit`, `stop` and a crash only destroy one Thread. Everything else that an end costs is
 //! left to [`Programs::step`], which does it in small steps between the messages.
@@ -32,6 +34,7 @@
 mod check;
 mod cleaning;
 mod endings;
+mod looking;
 pub mod memory;
 mod services;
 mod table;
@@ -39,13 +42,16 @@ mod table;
 mod tests;
 
 use protocol::memory::{Access, Limit, PAGE_SIZE, STACK_END};
-use protocol::programs::{Answer, Crash, Ending, Priority, Request, StartAddress, VERSION};
-use protocol::{Badge, Error, Label, Message, ProgramNumber, TypedAnswer, TypedRequest};
+use protocol::programs::{
+    Answer, Crash, Ending, INIT_NAME, Priority, Request, StartAddress, VERSION,
+};
+use protocol::{Badge, Error, Label, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
 use crate::chain::Chain;
 use crate::machine::Place;
 use crate::program_machine::{Capability, NewThread, ProgramMachine};
 use cleaning::Priorities;
+pub use looking::Computer;
 use memory::{Fill, MemoryServer, Outcome};
 pub use table::{Program, Sizes, Storage};
 use table::{State, Table};
@@ -164,6 +170,8 @@ pub struct Programs<'a> {
     priorities: Priorities,
     /// How `init` has ended.
     init_ending: Option<Ending>,
+    /// What the kernel has said about the computer.
+    computer: Computer,
 }
 
 /// Returns what a program has tried to do, from the processor's code for a page fault.
@@ -190,6 +198,7 @@ impl<'a> Programs<'a> {
             announcing: Chain::EMPTY,
             priorities: Priorities::NONE,
             init_ending: None,
+            computer: Computer::UNKNOWN,
         })
     }
 
@@ -223,6 +232,9 @@ impl<'a> Programs<'a> {
         let pages = pages.map_err(|_| Error::LimitReached)?;
         let number = self.create(outside, None, limit, Priority::INIT, false)?;
         let place = self.table.find(number.get()).ok_or(Error::NotFound)?;
+        let init = self.table.caller_mut(place)?;
+        init.name = Name::new(INIT_NAME);
+        init.may_inspect = true;
         let added = outside.memory.add_archive(outside.machine, place, pages);
         if let Err(error) = added {
             // There is no other program yet, so this ends soon.
@@ -496,6 +508,51 @@ impl<'a> Programs<'a> {
                 outside.machine.give_interrupt(place, index, interrupt);
                 Answer::GiveInterrupt
             }
+            Request::GiveMemory { program, range } => {
+                let place = self.table.new_child(caller, program)?;
+                if self.table.caller(caller)?.number != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                if !outside.memory.has_device_memory(range) {
+                    return Err(Error::NotFound);
+                }
+                self.table.add_grant(place, range)?;
+                Answer::GiveMemory
+            }
+            Request::Screen => {
+                if self.table.caller(caller)?.number != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                Answer::Screen {
+                    screen: self.computer.screen,
+                }
+            }
+            Request::SetName { program, name } => {
+                let place = self.table.new_child(caller, program)?;
+                self.table.caller_mut(place)?.name = Some(name);
+                Answer::SetName
+            }
+            Request::AllowInspect { program } => {
+                let place = self.table.new_child(caller, program)?;
+                self.needs_inspect(caller)?;
+                self.table.caller_mut(place)?.may_inspect = true;
+                Answer::AllowInspect
+            }
+            Request::NextProgram { after } => Answer::NextProgram {
+                program: self.next_program(outside.memory, caller, after)?,
+            },
+            Request::NameOf { program } => {
+                self.needs_inspect(caller)?;
+                let place = self.table.find(program).ok_or(Error::NotFound)?;
+                Answer::NameOf {
+                    name: self.table.get(place).and_then(|program| program.name),
+                }
+            }
+            Request::Memory => Answer::Memory(self.overview(outside.memory, caller)?),
+            Request::ClockRate => Answer::ClockRate(self.computer.clock),
+            Request::Creator { program } => Answer::Creator {
+                creator: self.creator_of(caller, program)?,
+            },
         };
         Ok(Some(answer.into()))
     }

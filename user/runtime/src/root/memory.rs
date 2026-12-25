@@ -1,11 +1,12 @@
 //! Protocol 1: the memory of this program.
 
+use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
 use protocol::memory::{
-    Access, Address, Answer, Limit, MAP_END, MAP_START, MAX_PAGES, PAGE_SIZE, Pages, Place, Range,
-    Request, SharedAccess,
+    Access, Address, Answer, DeviceAccess, DeviceAddress, DeviceRange, Limit, MAP_END, MAP_START,
+    MAX_PAGES, PAGE_SIZE, Pages, Place, Range, Request, SharedAccess,
 };
 use protocol::{Argument, Error, Failure, ProgramNumber};
 
@@ -126,6 +127,41 @@ impl Mapping {
             Access::ReadWrite => self.contents.write(place, bytes),
             Access::Read | Access::ReadExecute => Err(OutsideBuffer),
         }
+    }
+}
+
+/// Memory of a device that this program has mapped, until it ends.
+///
+/// The device can change it at any time, so the value gives out no reference.
+#[derive(Debug)]
+#[must_use = "without it, nobody can use the memory"]
+pub struct DeviceMapping {
+    /// Copies in.
+    contents: Buffer,
+}
+
+impl DeviceMapping {
+    /// Returns how many bytes there are.
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        self.contents.size()
+    }
+
+    /// Copies `bytes` to the bytes from `place` on. In which order and in which groups they
+    /// arrive is not certain, so this is for the memory of a screen and not for registers.
+    ///
+    /// The processor can keep them back until [`finish`](Self::finish).
+    ///
+    /// # Errors
+    /// [`OutsideBuffer`] if one of them does not exist. Nothing has changed then.
+    pub fn write(&self, place: u64, bytes: &[u8]) -> Result<(), OutsideBuffer> {
+        self.contents.write(place, bytes)
+    }
+
+    /// Sends everything to the device that the processor has collected.
+    pub fn finish(&self) {
+        // SAFETY: the instruction only waits. It changes no memory and no register.
+        unsafe { asm!("sfence", options(nostack, preserves_flags)) };
     }
 }
 
@@ -394,6 +430,68 @@ impl<C: RootCalls> Root<C> {
             }
             _ => Err(Failure::Malformed),
         }
+    }
+
+    /// Maps the memory of a device that `init` has [permitted](Self::give_memory) this program
+    /// to use, at an address that is free.
+    ///
+    /// More than 256 Pages take several requests. The first one gets the lowest address that is
+    /// free, and the others follow it. If one of them fails, those before it are undone. So a
+    /// program with many gaps between its ranges can fail here although there is room elsewhere.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotAllowed`] if not all of the range lies in one that this program may use.
+    /// - [`Error::AlreadyExists`] if this program has mapped a part of it already, or uses
+    ///   something behind the address of the first request.
+    /// - [`Error::LimitReached`] if this program would have more than its limit, more than 128
+    ///   ranges or more than 64 of devices, or if the root program can keep no more of it.
+    /// - [`Error::OutOfMemory`] if there is not enough free RAM for PageTables.
+    pub fn map_device(
+        &self,
+        range: DeviceRange,
+        access: DeviceAccess,
+    ) -> Result<DeviceMapping, Failure> {
+        let mut start = None;
+        for (first, count) in pieces(range.pages(), MAX_PAGES) {
+            let offset = first.saturating_mul(PAGE_SIZE);
+            let device = DeviceAddress::new(range.address().get().saturating_add(offset));
+            let place = Pages::new(count).and_then(|count| match start {
+                None => Some(Place::Any(count)),
+                Some(start) => {
+                    let start: Address = start;
+                    let address = Address::new(start.get().saturating_add(offset))?;
+                    Range::new(address, count).map(Place::At)
+                }
+            });
+            let result = match (device, place) {
+                (Some(device), Some(place)) => self.connection.ask(&Request::MapDevice {
+                    device,
+                    access,
+                    place,
+                }),
+                // Behind the last address that a program can have.
+                _ => Err(Error::AlreadyExists.into()),
+            };
+            match result {
+                Ok(Answer::MapDevice { address }) => start = start.or(Some(address)),
+                result => {
+                    if let Some(start) = start {
+                        for (first, count) in pieces(first, MAX_PAGES) {
+                            let _ = self.unmap_piece(start, first, count);
+                        }
+                    }
+                    return Err(result.err().unwrap_or(Failure::Malformed));
+                }
+            }
+        }
+        // A range has at least one Page, so there is a start.
+        let start = start.ok_or(Failure::Malformed)?;
+        let pages = usize::try_from(range.pages()).unwrap_or(usize::MAX);
+        // SAFETY: as in `mapping`. No request gives back the memory of a device, because
+        // nobody else knows its address.
+        let contents = unsafe { Buffer::new(self.calls.find(start), pages) };
+        Ok(DeviceMapping { contents })
     }
 
     /// Returns how much memory this program has, and how much it may have.

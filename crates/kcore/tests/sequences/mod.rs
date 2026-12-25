@@ -780,6 +780,7 @@ impl Run {
                     write: number(f, 3) == 0,
                     extra: number(g, 3) == 0,
                 },
+                combine: number(g, 4) == 1,
             },
             What::MapTable => Deed::MapTable {
                 // Sometimes one that still holds something.
@@ -887,11 +888,13 @@ impl Run {
                 space,
                 address,
                 access,
+                combine,
             } => Deed::MapPage {
                 page,
                 space,
                 address: if skipped == 0 { address + 8 } else { far },
                 access,
+                combine,
             },
             Deed::MapTable { table, space, .. } => Deed::MapTable {
                 table,
@@ -955,6 +958,7 @@ impl Run {
             space,
             address,
             access,
+            combine: false,
         });
     }
 

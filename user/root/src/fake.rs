@@ -5,10 +5,14 @@
 //! refuse, and for a block that is used again without having been cleared. Of each Page it
 //! keeps the first 8 bytes, so that a test can write in one program and read in another.
 //!
-//! It is stricter than the kernel in one point. The kernel lets a PageTable or an
+//! It is stricter than the kernel in two points. The kernel lets a PageTable or an
 //! AddressSpace disappear while something is mapped in it. The root program never needs
 //! that, so [`Fake`] panics. The same goes for the CapTable in which the root program keeps
-//! the capabilities for a program: they have to be gone first.
+//! the capabilities for a program: they have to be gone first. And a Page of device memory
+//! must be unmapped before it disappears.
+//!
+//! There is device memory only after [`Fake::add_devices`]. Its Pages have no contents here.
+//! The functions about them have `device` in their names, and all others are about RAM only.
 //!
 //! # Examples
 //! ```
@@ -42,10 +46,14 @@ use std::format;
 use std::vec;
 use std::vec::Vec;
 
-use abi::rights;
-use protocol::memory::{Access, PAGE_SIZE, SHARED_PAGES_PER_TABLE};
+use abi::{UntypedBlock, rights};
+use protocol::memory::{
+    Access, DEVICE_END, DeviceAccess, MAX_PIECES, PAGE_SIZE, PIECE_PAGES, SHARED_PAGES_PER_TABLE,
+};
 
-use crate::machine::{Borrowed, Chunk, Contents, Frame, Machine, Parts, Place};
+use crate::machine::{
+    Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
+};
 
 /// The first address that the kernel refuses to map.
 const ADDRESS_END: u64 = 0x7fff_ffff_f000;
@@ -110,6 +118,37 @@ struct Mapping {
     capability: Capability,
 }
 
+/// An Untyped of device memory.
+#[derive(Clone, Copy, Debug)]
+struct DeviceUntyped {
+    /// Its physical address.
+    start: u64,
+    /// Its size, as a power of two.
+    size: u32,
+    /// What has been made from it.
+    made: Made,
+}
+
+/// What has been made from an Untyped of device memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    /// Nothing.
+    Nothing,
+    /// Two halves. This is the number of the lower one.
+    Halves(u8),
+    /// Pages, with the slots from this one on.
+    Pages(DevicePage),
+}
+
+/// A Page of device memory.
+#[derive(Clone, Copy, Debug)]
+struct DeviceSlot {
+    /// Its physical address.
+    device: u64,
+    /// Where it is mapped, and how.
+    mapped: Option<(Place, u64, DeviceAccess)>,
+}
+
 /// What the kernel knows about one program.
 #[derive(Clone, Debug, Default)]
 struct Space {
@@ -123,6 +162,8 @@ struct Space {
     tables: BTreeMap<(u32, u64), Frame>,
     /// Its Pages by address.
     pages: BTreeMap<u64, Mapping>,
+    /// Its Pages of device memory by address.
+    devices: BTreeMap<u64, DevicePage>,
 }
 
 /// The kernel on paper.
@@ -136,6 +177,10 @@ pub struct Fake {
     bytes: BTreeMap<Frame, u64>,
     /// What each program has. There is nothing about one that has never had anything.
     spaces: BTreeMap<Place, Space>,
+    /// The Untypeds of device memory.
+    device_nodes: BTreeMap<DeviceNode, DeviceUntyped>,
+    /// The Pages of device memory.
+    device_pages: BTreeMap<DevicePage, DeviceSlot>,
     /// How many Pages the archive has.
     archive_pages: u32,
     /// How many actions there have been.
@@ -163,6 +208,7 @@ static NOTHING: Space = Space {
     cap_table: false,
     tables: BTreeMap::new(),
     pages: BTreeMap::new(),
+    devices: BTreeMap::new(),
 };
 
 /// Returns which room of a borrowed range has the place for a Page, and which one there, as
@@ -170,6 +216,18 @@ static NOTHING: Space = Space {
 fn room_of(page: u8) -> (u64, u64) {
     let page = u64::from(page);
     (page / SHARED_PAGES_PER_TABLE, page % SHARED_PAGES_PER_TABLE)
+}
+
+/// Returns `count` slots for Pages of device memory in a row.
+fn slots_from(first: DevicePage, count: u16) -> impl Iterator<Item = DevicePage> {
+    let end = u64::from(first.index) + u64::from(count);
+    assert!(
+        u64::from(first.piece) < MAX_PIECES && end <= PIECE_PAGES,
+        "there are no {count} slots from {first:?} on"
+    );
+    (first.index..=u8::MAX)
+        .take(usize::from(count))
+        .map(move |index| DevicePage { index, ..first })
 }
 
 impl Fake {
@@ -181,9 +239,75 @@ impl Fake {
             objects: BTreeMap::new(),
             bytes: BTreeMap::new(),
             spaces: BTreeMap::new(),
+            device_nodes: BTreeMap::new(),
+            device_pages: BTreeMap::new(),
             archive_pages,
             actions: 0,
         }
+    }
+
+    /// Adds the device memory of the computer: Untypeds as in the boot information. Their
+    /// order is the one in which the kernel puts them into slots.
+    ///
+    /// # Panics
+    /// If the kernel would never give such Untypeds: they are not sorted, overlap, are smaller
+    /// than a Page or do not start at a multiple of their size.
+    pub fn add_devices(&mut self, devices: &[UntypedBlock]) {
+        assert!(self.device_nodes.is_empty(), "there are devices already");
+        let mut end = 0;
+        for (block, index) in devices.iter().zip(0..) {
+            let size = u32::try_from(block.size).unwrap_or(u32::MAX);
+            let is_right = (12..=47).contains(&size)
+                && block.start >= end
+                && block.start.is_multiple_of(1 << size)
+                && block.start < DEVICE_END;
+            assert!(is_right, "the kernel gives no such Untyped: {block:?}");
+            end = block.start + (1 << size);
+            let node = DeviceUntyped {
+                start: block.start,
+                size,
+                made: Made::Nothing,
+            };
+            self.device_nodes.insert(DeviceNode::Boot(index), node);
+        }
+    }
+
+    /// Returns which Page of a device a program has at this address, by the physical address of
+    /// its start, and how it is mapped. `None` means a page fault, or a Page of RAM.
+    #[must_use]
+    pub fn device_page(&self, place: Place, address: u64) -> Option<(u64, DeviceAccess)> {
+        let start = address - address % PAGE_SIZE;
+        let page = self.space(place).devices.get(&start)?;
+        let slot = self.device_pages.get(page)?;
+        Some((slot.device, slot.mapped?.2))
+    }
+
+    /// Returns every mapping of device memory: the program, the address there, the physical
+    /// address, and how it is mapped. They are sorted by the program and then by the address.
+    pub fn device_mappings(&self) -> impl Iterator<Item = (Place, u64, u64, DeviceAccess)> + '_ {
+        self.spaces.iter().flat_map(move |(&place, space)| {
+            space.devices.keys().filter_map(move |&address| {
+                let (device, access) = self.device_page(place, address)?;
+                Some((place, address, device, access))
+            })
+        })
+    }
+
+    /// Returns how many pieces of 1 MiB of device memory hold Pages now.
+    #[must_use]
+    pub fn device_pieces(&self) -> usize {
+        let mut pieces: Vec<u8> = self.device_pages.keys().map(|page| page.piece).collect();
+        pieces.dedup();
+        pieces.len()
+    }
+
+    /// Returns how many halves of Untypeds of device memory there are now.
+    #[must_use]
+    pub fn device_halves(&self) -> usize {
+        let nodes = self.device_nodes.keys();
+        nodes
+            .filter(|node| matches!(node, DeviceNode::Half(_)))
+            .count()
     }
 
     /// Returns the first 8 bytes of a Page of the archive. They are never 0.
@@ -340,9 +464,6 @@ impl Fake {
         if self.object(frame) != Some(Object::Page) {
             refuse(&format!("{frame:?} is no Page"));
         }
-        if address >= ADDRESS_END || !address.is_multiple_of(PAGE_SIZE) {
-            refuse(&format!("InvalidAddress: {address:#x}"));
-        }
         let is_mapped = match capability {
             Capability::First => {
                 let mut pages = self.spaces.values().flat_map(|space| space.pages.values());
@@ -357,7 +478,17 @@ impl Fake {
         if is_mapped {
             refuse(&format!("AlreadyMapped: {frame:?} with {capability:?}"));
         }
-        let space = self.space_mut(place);
+        self.needs_free_address(place, address);
+        self.space_mut(place).pages.insert(address, mapping);
+        self.actions += 1;
+    }
+
+    /// Makes sure that a Page can be mapped at this address.
+    fn needs_free_address(&self, place: Place, address: u64) {
+        if address >= ADDRESS_END || !address.is_multiple_of(PAGE_SIZE) {
+            refuse(&format!("InvalidAddress: {address:#x}"));
+        }
+        let space = self.space(place);
         let has = |level| {
             let key = (level, table_index(level, address));
             space.tables.contains_key(&key)
@@ -365,10 +496,20 @@ impl Fake {
         if !(1..=3).all(has) {
             refuse(&format!("NoPageTable: {address:#x}"));
         }
-        if space.pages.insert(address, mapping).is_some() {
+        if space.pages.contains_key(&address) || space.devices.contains_key(&address) {
             refuse(&format!("AddressInUse: {address:#x}"));
         }
-        self.actions += 1;
+    }
+
+    /// Returns an Untyped of device memory from which nothing is made.
+    fn free_node(&mut self, node: DeviceNode) -> &mut DeviceUntyped {
+        match self.device_nodes.get_mut(&node) {
+            None => refuse(&format!("EmptySlot: {node:?}")),
+            Some(found) if found.made != Made::Nothing => {
+                refuse(&format!("NotEnoughRam: {node:?} is {:?}", found.made))
+            }
+            Some(found) => found,
+        }
     }
 
     /// Takes a PageTable out of the AddressSpace where it is mapped.
@@ -379,7 +520,7 @@ impl Fake {
             refuse("a PageTable that is mapped nowhere");
         };
         let is_used = if level == 1 {
-            let mut pages = space.pages.keys();
+            let mut pages = space.pages.keys().chain(space.devices.keys());
             pages.any(|&address| table_index(1, address) == index)
         } else {
             let mut tables = space.tables.keys();
@@ -563,5 +704,99 @@ impl Machine for Fake {
             },
         };
         self.map(to.place, address, mapping);
+    }
+
+    fn split_device(&mut self, node: DeviceNode, size: u32, lower: u8) {
+        assert!(
+            lower.is_multiple_of(2) && lower <= 252,
+            "there is no slot for half {lower}"
+        );
+        let old = self.free_node(node);
+        assert_eq!(old.size, size + 1, "two halves of {size} bits: {old:?}");
+        assert!(size >= 12, "smaller than a Page: {old:?}");
+        old.made = Made::Halves(lower);
+        let start = old.start;
+        for (half, start) in [(lower, start), (lower + 1, start + (1 << size))] {
+            let new = DeviceUntyped {
+                start,
+                size,
+                made: Made::Nothing,
+            };
+            let old = self.device_nodes.insert(DeviceNode::Half(half), new);
+            if old.is_some() {
+                refuse(&format!("SlotInUse: half {half}"));
+            }
+        }
+        self.actions += 1;
+    }
+
+    fn clear_device(&mut self, node: DeviceNode) {
+        let Some(found) = self.device_nodes.get_mut(&node) else {
+            refuse(&format!("EmptySlot: {node:?}"))
+        };
+        let size = found.size;
+        match std::mem::replace(&mut found.made, Made::Nothing) {
+            Made::Nothing => {}
+            Made::Halves(lower) => {
+                for half in [lower, lower + 1] {
+                    let old = self.device_nodes.remove(&DeviceNode::Half(half));
+                    let is_unused = old.is_some_and(|old| old.made == Made::Nothing);
+                    assert!(is_unused, "half {half} of {node:?} is still in use");
+                }
+            }
+            Made::Pages(first) => {
+                let count = u16::try_from((1_u64 << size) / PAGE_SIZE).unwrap_or(u16::MAX);
+                for page in slots_from(first, count) {
+                    let old = self.device_pages.remove(&page);
+                    let is_unused = old.is_some_and(|old| old.mapped.is_none());
+                    assert!(is_unused, "{page:?} is still mapped");
+                }
+            }
+        }
+        self.actions += 1;
+    }
+
+    fn make_device_pages(&mut self, node: DeviceNode, first: DevicePage, count: u16) {
+        let found = self.free_node(node);
+        let all = (1_u64 << found.size) / PAGE_SIZE;
+        assert_eq!(u64::from(count), all, "not all Pages of {found:?}");
+        found.made = Made::Pages(first);
+        let start = found.start;
+        for (page, offset) in slots_from(first, count).zip(0..) {
+            let slot = DeviceSlot {
+                device: start + offset * PAGE_SIZE,
+                mapped: None,
+            };
+            if self.device_pages.insert(page, slot).is_some() {
+                refuse(&format!("SlotInUse: {page:?}"));
+            }
+        }
+        self.actions += 1;
+    }
+
+    fn map_device(&mut self, page: DevicePage, place: Place, address: u64, access: DeviceAccess) {
+        self.needs_free_address(place, address);
+        match self.device_pages.get_mut(&page) {
+            None => refuse(&format!("EmptySlot: {page:?}")),
+            Some(slot) => {
+                if let Some(old) = slot.mapped.replace((place, address, access)) {
+                    refuse(&format!("AlreadyMapped: {page:?} is at {old:?}"));
+                }
+            }
+        }
+        self.space_mut(place).devices.insert(address, page);
+        self.actions += 1;
+    }
+
+    fn unmap_device(&mut self, page: DevicePage) {
+        let Some(slot) = self.device_pages.get_mut(&page) else {
+            refuse(&format!("EmptySlot: {page:?}"))
+        };
+        // The kernel would do nothing. But the notes are wrong then.
+        let Some((place, address, _)) = slot.mapped.take() else {
+            refuse(&format!("{page:?} is mapped nowhere"))
+        };
+        self.space_mut(place).devices.remove(&address);
+        self.actions += 1;
     }
 }

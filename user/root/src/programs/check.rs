@@ -52,6 +52,13 @@ impl Programs<'_> {
                 priorities.add(program.priority);
             }
             let creator = program.creator.and_then(|creator| self.table.get(creator));
+            let may_get = creator.is_none_or(|creator| creator.may_inspect);
+            assert!(may_get || !program.may_inspect, "nobody let {place:?} look");
+            if creator.is_none() {
+                let name = program.name.map(|name| name.words());
+                assert_eq!(name, Some([0x7469_6e69, 0, 0]), "the name of `init`");
+                assert!(program.may_inspect);
+            }
             if let State::Ending(_) = program.state
                 && program.is_first
             {

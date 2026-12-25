@@ -197,22 +197,3 @@ impl<C: ClientCalls + Copy> Drop for Printer<C> {
         self.flush();
     }
 }
-
-/// Prints a line on the serial port, through the log server. Nothing happens if this program
-/// may not connect to `log`, or if there is no such service.
-///
-/// [`say!`](crate::say) asks the kernel instead, which works only in tests of the kernel.
-///
-/// # Examples
-/// ```no_run
-/// runtime::println!("20 + 22 = {}", 20 + 22);
-/// ```
-#[macro_export]
-macro_rules! println {
-    ($($text:tt)*) => {{
-        use core::fmt::Write as _;
-        let mut printer = $crate::log::Printer::new($crate::log::Log::new());
-        // `Printer` never returns an error.
-        let _ = writeln!(printer, $($text)*);
-    }};
-}

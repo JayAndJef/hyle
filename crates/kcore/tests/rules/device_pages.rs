@@ -49,6 +49,7 @@ fn device_memory_is_mapped_without_caching() {
                         execute: access.extra,
                     },
                     device,
+                    combine: false,
                     by: By::Slot(at(slot)),
                 };
                 assert_eq!(os.entry(lowest, index), Some(expected));
@@ -69,7 +70,58 @@ fn device_memory_is_mapped_without_caching() {
     });
 }
 
-/// The checks of `map_page` are the same for device memory: there is none about it.
+/// "Bit 3 of `access` is Combine": the entry has other bits then, and the same access.
+/// "It is no right, so every capability for such a Page allows it."
+#[test]
+fn device_memory_can_be_mapped_with_combine() {
+    check_messages(|os| {
+        let page = device_page(os, 10);
+        assert_eq!(os.copy(own(10), own(11), READ, 0), Ok(()));
+        let lowest = object_in(os, 62);
+        let index = indices(ADDRESS)[3];
+        let format = os.layout.machine.tables;
+        for (slot, access, position) in [(10, READ_WRITE, 1), (11, READ, 0)] {
+            assert_eq!(os.map_combining(slot, SPACE, ADDRESS, access), Ok(()));
+            let expected = Entry {
+                leads_to: page,
+                access: Access::Page {
+                    write: access.write,
+                    execute: false,
+                },
+                device: true,
+                combine: true,
+                by: By::Slot(at(slot)),
+            };
+            assert_eq!(os.entry(lowest, index), Some(expected));
+            if let Some(memory) = os.ram() {
+                let value = memory.read(lowest + 8 * index) & !format.set_by_processor;
+                assert_eq!(value, page | format.pages[position] | format.combine);
+            }
+            assert_eq!(os.unmap(slot), Ok(()));
+        }
+    });
+}
+
+/// "If `access` has the bit for Combine, the Page is device memory: `InvalidAccess`", in
+/// check 3, so after both slots and before check 4.
+#[test]
+fn ram_cannot_be_mapped_with_combine() {
+    check_messages(|os| {
+        device_page(os, 10);
+        make(os, Kind::Page, 1, 11);
+        let map = |os: &mut Os, space| os.map_combining(11, space, ADDRESS, READ);
+        assert_eq!(map(os, 10), Err(Error::WrongKind));
+        assert_eq!(map(os, SPACE), Err(Error::InvalidAccess));
+        assert_eq!(os.map_page(11, SPACE, ADDRESS, READ), Ok(()));
+        assert_eq!(map(os, SPACE), Err(Error::InvalidAccess));
+        assert_eq!(
+            os.map_combining(10, SPACE, ADDRESS, READ),
+            Err(Error::AddressInUse)
+        );
+    });
+}
+
+/// The other checks of `map_page` are the same for device memory.
 #[test]
 fn a_device_page_is_checked_like_others() {
     check_messages(|os| {

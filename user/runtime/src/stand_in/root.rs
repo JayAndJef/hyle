@@ -7,13 +7,16 @@
 //! It follows the pages `docs/spec/memory-server.md` and `docs/spec/process-server.md`, but
 //! leaves out what a test of a server does not need:
 //! - Every program with a number runs until it ends, also without `create`. It has the limit
-//!   [`LIMIT`], and may connect to and offer everything.
+//!   [`LIMIT`], may connect to and offer everything, look at all others, and use all memory of
+//!   devices. Its creator is `init`, unless [`RootStandIn::set_creator`] says otherwise.
 //! - Every program counts as a client of every other one. So nobody is a stranger.
 //! - PageTables and shared ranges do not count towards the limit, and there is no limit for
 //!   the number of ranges, programs, services and connections.
 //! - It never reports a fault. Memory can still be used after `unmap` and after the end of a
 //!   share.
-//! - Services exist, but nobody can send a request to their Endpoints.
+//! - Services exist, but nobody can send a request to their Endpoints. A
+//!   [`Network`](super::Network) can.
+//! - The memory of a device is ordinary memory, full of zeros at first.
 //! - A program ends at once with all that it has created, and not in steps.
 //!
 //! # Examples
@@ -41,11 +44,12 @@ use std::vec::Vec;
 
 use abi::SlotName;
 use protocol::memory::{
-    self, Access, Address, CHOICE_START, Limit, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range,
-    SharedAccess,
+    self, Access, Address, CHOICE_START, DeviceAddress, DeviceRange, Limit, PAGE_SIZE,
+    PROGRAM_PAGES, Pages, Place, Range, SharedAccess,
 };
 use protocol::programs::{
-    self, Ending, INTERRUPT_SLOTS, Interrupt, MAX_WATCHED, ObjectKind, Permission, PortRange,
+    self, ClockRate, Ending, INTERRUPT_SLOTS, Interrupt, MAX_DEVICE_GRANTS, MAX_WATCHED,
+    ObjectKind, Overview, Permission, PortRange, ProgramNote, ProgramState, Screen,
 };
 use protocol::{Argument, Error, Name, ProgramNumber};
 
@@ -62,6 +66,9 @@ pub type Answer = Either<memory::Answer, programs::Answer>;
 
 /// The limit of every program that nobody has created.
 pub const LIMIT: u64 = 3000;
+
+/// How many Pages of RAM there seem to be.
+const RAM: u64 = 100_000;
 
 /// The first number for programs that `create` makes. Tests use lower ones as they like.
 const FIRST_CREATED: u64 = 1000;
@@ -93,6 +100,19 @@ struct Page {
     access: Access,
     /// If another program shares it, the number of the share.
     share: Option<u64>,
+    /// If it belongs to a device, its physical address.
+    device: Option<u64>,
+}
+
+impl Page {
+    /// An ordinary Page.
+    const fn new(access: Access) -> Self {
+        Self {
+            access,
+            share: None,
+            device: None,
+        }
+    }
 }
 
 /// A program.
@@ -106,6 +126,14 @@ struct Program {
     has_begun: bool,
     /// Who has created it, until that one knows how it has ended.
     creator: Option<ProgramNumber>,
+    /// Who has created it, also later.
+    parent: ProgramNumber,
+    /// Its name for people.
+    name: Option<Name>,
+    /// Whether it may look at others.
+    inspects: bool,
+    /// Which memory of devices it may use. `None` for all.
+    devices: Option<Vec<DeviceRange>>,
     /// How many Pages it may have.
     limit: u64,
     /// Its Pages, by their numbers.
@@ -134,6 +162,17 @@ impl Program {
             ended_after: 0,
             has_begun: creator.is_none(),
             creator,
+            parent: match creator {
+                Some(creator) => creator,
+                None => ProgramNumber::INIT,
+            },
+            name: None,
+            inspects: creator.is_none(),
+            devices: if creator.is_none() {
+                None
+            } else {
+                Some(Vec::new())
+            },
             limit,
             pages: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -148,8 +187,11 @@ impl Program {
 
     /// Returns how many Pages count, without those for programs that it has created.
     fn own(&self) -> u64 {
-        let own = self.pages.values().filter(|page| page.share.is_none());
-        PROGRAM_PAGES.saturating_add(count(own))
+        let mut own = 0;
+        for page in self.pages.values() {
+            own += u64::from(page.share.is_none() && page.device.is_none());
+        }
+        PROGRAM_PAGES.saturating_add(own)
     }
 
     /// Returns how many Pages count for its creator.
@@ -171,6 +213,19 @@ impl Program {
         } else {
             Ok(())
         }
+    }
+
+    /// Returns whether this memory of a device lies in one range that the program may use.
+    fn may_use(&self, device: DeviceAddress, pages: Pages) -> bool {
+        let Some(wanted) = DeviceRange::new(device, pages.get()) else {
+            return false;
+        };
+        self.devices.as_ref().is_none_or(|ranges| {
+            let holds = |range: &DeviceRange| {
+                range.address() <= wanted.address() && wanted.end() <= range.end()
+            };
+            ranges.iter().any(holds)
+        })
     }
 
     /// Returns the lowest free range.
@@ -244,8 +299,11 @@ pub struct RootStandIn {
     source: Vec<u8>,
     /// All requests so far.
     requests: Vec<(ProgramNumber, Request)>,
-    /// How many requests are still carried out before one is refused, and with which error.
-    refusal: Option<(usize, Error)>,
+    /// What [`Root::screen`](crate::root::Root::screen) returns.
+    screen: Option<Screen>,
+    /// How many requests are still carried out before one is refused, and with which error. If
+    /// there is a program, only its requests count.
+    refusal: Option<(Option<ProgramNumber>, usize, Error)>,
 }
 
 impl RootStandIn {
@@ -258,7 +316,45 @@ impl RootStandIn {
     /// Carries out `count` more requests, and refuses the next one with `error`. Those after
     /// it are carried out again.
     pub const fn refuse_after(&mut self, count: usize, error: Error) {
-        self.refusal = Some((count, error));
+        self.refusal = Some((None, count, error));
+    }
+
+    /// Does the same, but only the requests of this program count.
+    pub const fn refuse_program_after(
+        &mut self,
+        program: ProgramNumber,
+        count: usize,
+        error: Error,
+    ) {
+        self.refusal = Some((Some(program), count, error));
+    }
+
+    /// Sets what `init` hears about the screen. At first, there is none.
+    pub const fn set_screen(&mut self, screen: Option<Screen>) {
+        self.screen = screen;
+    }
+
+    /// Makes `creator` the creator of a program that nobody has created, for servers that ask
+    /// for it. The program does not end with its creator.
+    pub fn set_creator(&mut self, program: ProgramNumber, creator: ProgramNumber) {
+        if let Ok(program) = self.running(program) {
+            program.parent = creator;
+        }
+    }
+
+    /// Sets how many Pages a program can have that nobody has created. At first, that is
+    /// [`LIMIT`].
+    pub fn set_limit(&mut self, program: ProgramNumber, limit: Limit) {
+        if let Ok(program) = self.running(program) {
+            program.limit = limit.get();
+        }
+    }
+
+    /// Returns which memory of devices a program has been given.
+    #[must_use]
+    pub fn devices(&self, program: ProgramNumber) -> &[DeviceRange] {
+        let devices = self.programs.get(&program);
+        devices.map_or(&[], |program| program.devices.as_deref().unwrap_or(&[]))
     }
 
     /// Returns how many programs exist that somebody has created, in any state.
@@ -399,6 +495,50 @@ impl RootStandIn {
         NonNull::from(area).cast()
     }
 
+    /// Fills Pages of a program with zeros.
+    fn clear(&mut self, program: ProgramNumber, range: Range) {
+        for number in numbers(range) {
+            let page = self.area(program, number * PAGE_SIZE);
+            page.iter().take(PAGE).for_each(|byte| byte.set(0));
+        }
+    }
+
+    /// Returns a note about a program that exists.
+    fn note(&self, number: ProgramNumber, program: &Program) -> ProgramNote {
+        let (state, pages) = match program.ending {
+            Some(_) => (ProgramState::Ended, PROGRAM_PAGES),
+            None => {
+                let state = if program.has_begun {
+                    ProgramState::Running
+                } else {
+                    ProgramState::New
+                };
+                (state, program.own().saturating_add(self.given(number)))
+            }
+        };
+        let creator = (number != ProgramNumber::INIT).then_some(program.parent);
+        ProgramNote {
+            program: number,
+            state,
+            pages,
+            creator,
+        }
+    }
+
+    /// Returns whether a program is still listed: it runs, or somebody can ask for its result.
+    const fn is_listed(program: &Program) -> bool {
+        program.ending.is_none() || program.creator.is_some()
+    }
+
+    /// Makes sure that a program may look at others.
+    fn check_inspects(&mut self, client: ProgramNumber) -> Result<(), Error> {
+        if self.running(client)?.inspects {
+            Ok(())
+        } else {
+            Err(Error::NotAllowed)
+        }
+    }
+
     /// Carries out a request of protocol 1.
     fn memory(
         &mut self,
@@ -417,17 +557,11 @@ impl RootStandIn {
                     Place::At(range) => range,
                 };
                 program.check(range, range.pages().get(), given)?;
-                let page = Page {
-                    access,
-                    share: None,
-                };
+                let page = Page::new(access);
                 program
                     .pages
                     .extend(numbers(range).map(|number| (number, page)));
-                for number in numbers(range) {
-                    let page = self.area(client, number * PAGE_SIZE);
-                    page.iter().take(PAGE).for_each(|byte| byte.set(0));
-                }
+                self.clear(client, range);
                 memory::Answer::Map {
                     address: range.address(),
                 }
@@ -453,7 +587,7 @@ impl RootStandIn {
             } => {
                 for number in numbers(range) {
                     let page = program.pages.get(&number);
-                    let page = page.filter(|page| page.share.is_none());
+                    let page = page.filter(|page| page.share.is_none() && page.device.is_none());
                     let page = page.ok_or(Error::NotFound)?;
                     if page.access.bits() & access.bits() != access.bits() {
                         return Err(Error::NotAllowed);
@@ -497,8 +631,8 @@ impl RootStandIn {
                 }
                 program.check(range, 0, given)?;
                 let page = Page {
-                    access: share.access.into(),
                     share: Some(number),
+                    ..Page::new(share.access.into())
                 };
                 program
                     .pages
@@ -513,6 +647,43 @@ impl RootStandIn {
                 limit: Limit::new(program.limit).ok_or(Error::NotFound)?,
                 given,
             },
+            memory::Request::MapDevice { device, place, .. } => {
+                let pages = match place {
+                    Place::Any(pages) => pages,
+                    Place::At(range) => range.pages(),
+                };
+                if !program.may_use(device, pages) {
+                    return Err(Error::NotAllowed);
+                }
+                let addresses = (device.get()..).step_by(PAGE);
+                let is_mapped = |address: &u64| {
+                    let mut mapped = program.pages.values();
+                    mapped.any(|page| page.device == Some(*address))
+                };
+                if addresses
+                    .clone()
+                    .zip(0..pages.get())
+                    .any(|(address, _)| is_mapped(&address))
+                {
+                    return Err(Error::AlreadyExists);
+                }
+                let range = match place {
+                    Place::Any(pages) => program.choose(pages)?,
+                    Place::At(range) => range,
+                };
+                program.check(range, 0, given)?;
+                for (number, address) in numbers(range).zip(addresses) {
+                    let page = Page {
+                        device: Some(address),
+                        ..Page::new(Access::ReadWrite)
+                    };
+                    program.pages.insert(number, page);
+                }
+                self.clear(client, range);
+                memory::Answer::MapDevice {
+                    address: range.address(),
+                }
+            }
         })
     }
 
@@ -555,11 +726,7 @@ impl RootStandIn {
                 }
                 program.check(range, range.pages().get(), 0)?;
                 for (number, copy) in numbers(range).zip(copies.chunks(PAGE)) {
-                    let page = Page {
-                        access,
-                        share: None,
-                    };
-                    program.pages.insert(number, page);
+                    program.pages.insert(number, Page::new(access));
                     program.contents.insert(number, copy.into());
                 }
                 programs::Answer::Fill
@@ -702,6 +869,90 @@ impl RootStandIn {
                 program.interrupts.push(interrupt);
                 programs::Answer::GiveInterrupt
             }
+            programs::Request::Screen => {
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                programs::Answer::Screen {
+                    screen: self.screen,
+                }
+            }
+            programs::Request::GiveMemory { program, range } => {
+                self.new_one(client, program)?;
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                let given = self.programs.values().flat_map(|program| &program.devices);
+                let overlaps = |other: &DeviceRange| {
+                    other.address().get() < range.end() && range.address().get() < other.end()
+                };
+                if given.flatten().any(overlaps) {
+                    return Err(Error::AlreadyExists);
+                }
+                let devices = self
+                    .new_one(client, program)?
+                    .devices
+                    .get_or_insert_default();
+                if count(devices.iter()) == MAX_DEVICE_GRANTS {
+                    return Err(Error::LimitReached);
+                }
+                devices.push(range);
+                programs::Answer::GiveMemory
+            }
+            programs::Request::SetName { program, name } => {
+                self.new_one(client, program)?.name = Some(name);
+                programs::Answer::SetName
+            }
+            programs::Request::AllowInspect { program } => {
+                self.new_one(client, program)?;
+                self.check_inspects(client)?;
+                self.new_one(client, program)?.inspects = true;
+                programs::Answer::AllowInspect
+            }
+            programs::Request::NextProgram { after } => {
+                self.check_inspects(client)?;
+                let mut programs = self.programs.iter();
+                let next = programs
+                    .find(|(number, program)| number.get() > after && Self::is_listed(program));
+                let program = next.map(|(number, program)| self.note(*number, program));
+                programs::Answer::NextProgram { program }
+            }
+            programs::Request::NameOf { program } => {
+                self.check_inspects(client)?;
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let program = self.programs.get(&number);
+                let program = program.filter(|program| Self::is_listed(program));
+                let name = match program.ok_or(Error::NotFound)?.name {
+                    None if number == ProgramNumber::INIT => Name::new("init"),
+                    name => name,
+                };
+                programs::Answer::NameOf { name }
+            }
+            programs::Request::Memory => {
+                self.check_inspects(client)?;
+                let programs = self.programs.values();
+                let listed: Vec<_> = programs
+                    .filter(|program| Self::is_listed(program))
+                    .collect();
+                let used = listed.iter().fold(0, |sum, program| sum + program.own());
+                programs::Answer::Memory(Overview {
+                    pages: RAM,
+                    free: RAM.saturating_sub(used),
+                    programs: count(listed.iter()),
+                    places: 500,
+                })
+            }
+            programs::Request::ClockRate => programs::Answer::ClockRate(ClockRate {
+                per_second: 1_000_000_000,
+                is_steady: true,
+            }),
+            programs::Request::Creator { program } => {
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let parent = self.running(number)?.parent;
+                programs::Answer::Creator {
+                    creator: (number != ProgramNumber::INIT).then_some(parent),
+                }
+            }
         }))
     }
 
@@ -785,6 +1036,8 @@ impl RootStandIn {
         program.ended_after = self.ended;
         self.ended += 1;
         program.pages.clear();
+        // Now others can have it.
+        program.devices = Some(Vec::new());
         self.services.retain(|(_, server)| *server != number);
         self.shares
             .retain(|_, share| share.owner != number && share.to != number);
@@ -827,12 +1080,13 @@ impl Server for RootStandIn {
         self.requests.push((client, request));
         self.running(client).map_err(|_| Error::Gone)?;
         match &mut self.refusal {
-            Some((0, error)) => {
+            Some((Some(program), _, _)) if *program != client => {}
+            Some((_, 0, error)) => {
                 let error = *error;
                 self.refusal = None;
                 return Err(error);
             }
-            Some((count, _)) => *count -= 1,
+            Some((_, count, _)) => *count -= 1,
             None => {}
         }
         match request {

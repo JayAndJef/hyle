@@ -40,6 +40,7 @@ pub fn run(info: &BootInfo) {
     sleeping_is_no_free_time();
     fast_device();
     cleaning_up_can_wait();
+    screen(info);
     edu(info);
 }
 
@@ -386,6 +387,41 @@ fn device_page(kit: &mut Kit, info: &BootInfo, wanted: u64) -> SlotName {
     page
 }
 
+/// Maps the start of the screen so that the processor may collect writes, and finds what
+/// it has written there. RAM cannot be mapped in this way.
+fn screen(info: &BootInfo) {
+    let mut kit = Kit::new();
+    let access = rights::READ | rights::WRITE | abi::COMBINE;
+    let (ram, there) = kit.page();
+    assert_eq!(kernel::unmap(ram), Ok(()));
+    let refused = kernel::map_page(ram, SPACE, there, access);
+    assert_eq!(refused, Err(Error::InvalidAccess));
+
+    let page = device_page(&mut kit, info, info.screen.address);
+    let address = kit.address(1);
+    kit.map(page, SPACE, address, access);
+    let word = |index: u64| (address + 8 * index) as *mut u64;
+    let value = |index: u64| index.wrapping_mul(0x0101_0101_0101_0101);
+    for index in 0..512 {
+        // SAFETY: the Page is mapped there, and nothing else uses the screen.
+        unsafe { word(index).write_volatile(value(index)) };
+    }
+    for index in 0..512 {
+        // SAFETY: as above.
+        assert_eq!(unsafe { word(index).read_volatile() }, value(index));
+    }
+    end_device_pages(info);
+    kit.finish();
+}
+
+/// Takes back everything that was made from device memory.
+fn end_device_pages(info: &BootInfo) {
+    let first = u64::from(BootInfo::FIRST_UNTYPED) + info.untyped_count;
+    for index in 0..info.device_count {
+        assert_eq!(kernel::revoke(SlotName::from_raw(first + index)), Ok(()));
+    }
+}
+
 /// The registers of `edu`, by their distance from its start.
 mod register {
     /// Says which device this is.
@@ -457,10 +493,7 @@ fn edu(info: &BootInfo) {
     pci_write(device, place, pci_read(device, place) & !(1 << 16));
     assert_eq!(kernel::bind(INTERRUPTS, number, 0), Ok(()));
     say!("ktest: edu at {start:#x} interrupts on line {line} and by messages");
-    let first = u64::from(BootInfo::FIRST_UNTYPED) + info.untyped_count;
-    for index in 0..info.device_count {
-        assert_eq!(kernel::revoke(SlotName::from_raw(first + index)), Ok(()));
-    }
+    end_device_pages(info);
     kit.finish();
 }
 

@@ -3,10 +3,10 @@
 use core::num::NonZeroU64;
 
 use abi::SlotName;
-use protocol::memory::{Access, Address, Limit, PAGE_SIZE, Pages, Range};
+use protocol::memory::{Access, Address, DeviceRange, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Answer, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Permission, PortRange,
-    Priority, Request, SourceAddress, StartAddress,
+    Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Overview,
+    Permission, PortRange, Priority, ProgramNote, Request, Screen, SourceAddress, StartAddress,
 };
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
 
@@ -588,6 +588,133 @@ impl<C: RootCalls> Root<C> {
             program: program.get(),
             interrupt,
         })
+    }
+
+    /// Returns where the memory of the screen is, and how its pixels look. `None` if there is no
+    /// screen. Only `init` may ask.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if this program is not `init`.
+    pub fn screen(&self) -> Result<Option<Screen>, Failure> {
+        match self.connection.ask(&Request::Screen)? {
+            Answer::Screen { screen } => Ok(screen),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Permits a new program to use this memory of a device, with
+    /// [`map_device`](Self::map_device). Only `init` may do this.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
+    ///   `init`.
+    /// - [`Error::NotFound`] if a part of the range is not device memory.
+    /// - [`Error::AlreadyExists`] if a program may use a part of it already.
+    /// - [`Error::LimitReached`] if the new program has 8 ranges.
+    pub fn give_memory(&self, program: ProgramNumber, range: DeviceRange) -> Result<(), Failure> {
+        let program = program.get();
+        self.done(&Request::GiveMemory { program, range })
+    }
+
+    /// Gives a new program a name for lists. It proves nothing.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more.
+    pub fn set_name(&self, program: ProgramNumber, name: Name) -> Result<(), Failure> {
+        let program = program.get();
+        self.done(&Request::SetName { program, name })
+    }
+
+    /// Lets a new program [look at others](Self::next_program), which this one must be allowed
+    /// to do itself.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program may not look
+    ///   either.
+    pub fn allow_inspect(&self, program: ProgramNumber) -> Result<(), Failure> {
+        let program = program.get();
+        self.done(&Request::AllowInspect { program })
+    }
+
+    /// Returns the program with the next higher number than `after`, or `None` if there is
+    /// none. It begins with 0.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if this program may not look at others.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use runtime::root::Root;
+    ///
+    /// let root = Root::new();
+    /// let mut last = 0;
+    /// while let Some(note) = root.next_program(last)? {
+    ///     last = note.program.get();
+    ///     runtime::println!("{last}: {} Pages", note.pages);
+    /// }
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn next_program(&self, after: u64) -> Result<Option<ProgramNote>, Failure> {
+        match self.connection.ask(&Request::NextProgram { after })? {
+            Answer::NextProgram { program } => Ok(program),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns the name that the creator of a program has given it, or `None` if it has none.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotAllowed`] if this program may not look at others.
+    /// - [`Error::NotFound`] if there is no such program.
+    pub fn name_of(&self, program: ProgramNumber) -> Result<Option<Name>, Failure> {
+        let program = program.get();
+        match self.connection.ask(&Request::NameOf { program })? {
+            Answer::NameOf { name } => Ok(name),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns how much RAM there is, and how many programs.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if this program may not look at others.
+    pub fn overview(&self) -> Result<Overview, Failure> {
+        match self.connection.ask(&Request::Memory)? {
+            Answer::Memory(overview) => Ok(overview),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns how fast the processor's counter runs.
+    ///
+    /// # Errors
+    /// Only those that every function has.
+    pub fn clock_rate(&self) -> Result<ClockRate, Failure> {
+        match self.connection.ask(&Request::ClockRate)? {
+            Answer::ClockRate(rate) => Ok(rate),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns who has created a client of this program. `None` for `init`.
+    ///
+    /// A server believes only the creator if somebody tells it something about another program.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if the program does not run, or is no client of this one.
+    pub fn creator(&self, client: ProgramNumber) -> Result<Option<ProgramNumber>, Failure> {
+        let program = client.get();
+        match self.connection.ask(&Request::Creator { program })? {
+            Answer::Creator { creator } => Ok(creator),
+            _ => Err(OTHER_ANSWER),
+        }
     }
 
     /// Sends a request whose answer says nothing but success.

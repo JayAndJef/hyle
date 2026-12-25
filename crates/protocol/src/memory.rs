@@ -6,7 +6,9 @@ mod range;
 
 use core::num::{NonZeroU16, NonZeroU64};
 
-pub use range::{Access, Address, Limit, Pages, Range, SharedAccess};
+pub use range::{
+    Access, Address, DeviceAccess, DeviceAddress, DeviceRange, Limit, Pages, Range, SharedAccess,
+};
 
 use crate::common::{DESCRIBE, Description};
 use crate::error::{Argument, Error, Failure};
@@ -16,7 +18,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(1).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The number of [`Request::Map`].
 pub const MAP: u16 = 16;
@@ -32,6 +34,9 @@ pub const MAP_SHARED: u16 = 19;
 
 /// The number of [`Request::Usage`].
 pub const USAGE: u16 = 20;
+
+/// The number of [`Request::MapDevice`].
+pub const MAP_DEVICE: u16 = 21;
 
 /// The size of a Page in bytes.
 pub const PAGE_SIZE: u64 = 4096;
@@ -79,6 +84,19 @@ pub const MAX_SHARES: u64 = 128;
 
 /// How many ranges of a program can be shared by other programs.
 pub const MAX_BORROWED: u64 = 32;
+
+/// How many ranges of a program can be device memory.
+pub const MAX_DEVICE_RANGES: u64 = 64;
+
+/// How many Pages a piece has into which the root program divides device memory. Pieces
+/// start at multiples of their size.
+pub const PIECE_PAGES: u64 = 256;
+
+/// How many pieces of device memory the root program can keep for all programs together.
+pub const MAX_PIECES: u64 = 63;
+
+/// The first physical address after all that a computer can have.
+pub const DEVICE_END: u64 = 1 << 47;
 
 /// Where the bits of the access start in a word that also holds a number of Pages.
 const ACCESS_SHIFT: u32 = 32;
@@ -164,6 +182,19 @@ pub enum Request {
     },
     /// Asks how much memory the caller has.
     Usage,
+    /// Makes a range out of the memory of a device, which the caller must be allowed to
+    /// use.
+    ///
+    /// Only the number of Pages is checked together with the address in the program. That the
+    /// Pages of the device exist is for the server to find out, also beyond [`DEVICE_END`].
+    MapDevice {
+        /// The physical address of the first Page.
+        device: DeviceAddress,
+        /// What kind of memory it is.
+        access: DeviceAccess,
+        /// Where the range lies in the program.
+        place: Place,
+    },
 }
 
 /// Reads a range from words 1 and 2. If both are right alone, but the end is too high,
@@ -204,6 +235,18 @@ impl TypedRequest for Request {
                 (MAP_SHARED, [*share, address, 0, 0])
             }
             Self::Usage => (USAGE, [0; 4]),
+            Self::MapDevice {
+                device,
+                access,
+                place,
+            } => {
+                let (address, pages) = match place {
+                    Place::Any(pages) => (0, *pages),
+                    Place::At(range) => (range.address().get(), range.pages()),
+                };
+                let size = join_pages(pages, access.number());
+                (MAP_DEVICE, [device.get(), size, address, 0])
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -256,6 +299,27 @@ impl TypedRequest for Request {
             USAGE => {
                 let [] = message.arguments()?;
                 Ok(Self::Usage)
+            }
+            MAP_DEVICE => {
+                let [device, size, address] = message.arguments()?;
+                let device =
+                    DeviceAddress::new(device).ok_or(Error::InvalidArgument(Argument::Word1))?;
+                let (pages, access) = split_pages(size);
+                let pages = Pages::new(pages).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                let access = DeviceAccess::from_number(access)
+                    .ok_or(Error::InvalidArgument(Argument::Word2))?;
+                let place = match address {
+                    0 => Place::Any(pages),
+                    _ => Address::new(address)
+                        .and_then(|address| Range::new(address, pages))
+                        .map(Place::At)
+                        .ok_or(Error::InvalidArgument(Argument::Word3))?,
+                };
+                Ok(Self::MapDevice {
+                    device,
+                    access,
+                    place,
+                })
             }
             _ => Err(Error::UnknownOperation),
         }
@@ -316,6 +380,11 @@ pub enum Answer {
         /// How many of those in `used` count for programs that it has created.
         given: u64,
     },
+    /// The range exists.
+    MapDevice {
+        /// Where it starts. It follows the same rules as [`Answer::Map`].
+        address: Address,
+    },
 }
 
 /// Reads the range of an answer. Returns `None` if the server may not answer with it, to a
@@ -329,6 +398,18 @@ fn answered_range(wanted: Option<Address>, address: u64, pages: u64) -> Option<R
     right.then_some(range)
 }
 
+/// Reads the address of a new range, for a client that has asked for `place`.
+fn answered_address(place: &Place, message: &Message) -> Result<Address, Failure> {
+    let [address] = message.results()?;
+    let (wanted, pages) = match place {
+        Place::Any(pages) => (None, *pages),
+        Place::At(range) => (Some(range.address()), range.pages()),
+    };
+    // The answer does not repeat the size, but the whole range has to fit.
+    let range = answered_range(wanted, address, pages.get()).ok_or(Failure::Malformed)?;
+    Ok(range.address())
+}
+
 impl TypedAnswer for Answer {
     type Request = Request;
 
@@ -339,7 +420,9 @@ impl TypedAnswer for Answer {
                 version: *version,
             }
             .encode(),
-            Self::Map { address } => Message::success([address.get(), 0, 0, 0]),
+            Self::Map { address } | Self::MapDevice { address } => {
+                Message::success([address.get(), 0, 0, 0])
+            }
             Self::Unmap => Message::success([0; 4]),
             Self::Share { share } => Message::success([*share, 0, 0, 0]),
             Self::MapShared { range, access } => {
@@ -357,17 +440,12 @@ impl TypedAnswer for Answer {
                 Ok(Self::Describe { version })
             }
             Request::Map { place, .. } => {
-                let [address] = message.results()?;
-                let (wanted, pages) = match place {
-                    Place::Any(pages) => (None, *pages),
-                    Place::At(range) => (Some(range.address()), range.pages()),
-                };
-                // The answer does not repeat the size, but the whole range has to fit.
-                let range =
-                    answered_range(wanted, address, pages.get()).ok_or(Failure::Malformed)?;
-                Ok(Self::Map {
-                    address: range.address(),
-                })
+                let address = answered_address(place, message)?;
+                Ok(Self::Map { address })
+            }
+            Request::MapDevice { place, .. } => {
+                let address = answered_address(place, message)?;
+                Ok(Self::MapDevice { address })
             }
             Request::Unmap { .. } => {
                 let [] = message.results()?;

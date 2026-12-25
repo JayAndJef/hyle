@@ -39,6 +39,8 @@ A mapping allows reading, and optionally writing and executing. The program choo
 
 Read must always be there, because the processor has no Pages that can only be written or executed. The capability must have every right that `access` asks for. A Page can be mapped as writable and executable at once. Whether that is wise is for servers to decide.
 
+**Bit 3 of `access` is Combine,** and is only for Pages of [device memory](devices.md#device-memory). It is no right, so every capability for such a Page allows it. The processor then collects neighbouring writes and sends them to the device together. That makes filling a screen many times faster. Such writes can arrive late and in another order, so this is wrong for the registers of a device.
+
 ## Example
 
 A program wants a new Page at address `0x100_0000_0000` (1 TiB). Its AddressSpace is in slot 3. It has made a Page in slot 60 and three PageTables in slots 61 to 63. No PageTable covers that address yet.

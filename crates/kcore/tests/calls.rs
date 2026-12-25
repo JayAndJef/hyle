@@ -800,16 +800,30 @@ fn a_program_maps_a_page() {
     os.succeeds(MAP_TABLE, &[13, 3, FAR]);
 }
 
-/// abi.md: "`access` has the same three bits. Here an unknown bit is an error".
-/// Each value gives the entry its own bits.
+/// abi.md: "`access` has the same three bits, and bit 3 for Combine. Here an unknown bit
+/// is an error". Each value gives the entry its own bits. This Page is RAM, so bit 3 is
+/// an error too.
 #[test]
-fn access_has_three_bits() {
+fn access_has_four_bits() {
     let mut os = Os::boot();
     make_map(&mut os);
     for table in 11..=13 {
         os.succeeds(MAP_TABLE, &[table, 3, FAR]);
     }
-    for access in [0, 2, 4, 6, 8, 9, 15, 1 << 32 | 1, 1 << 63 | 1, u64::MAX] {
+    for access in [
+        0,
+        2,
+        4,
+        6,
+        8,
+        9,
+        15,
+        16,
+        17,
+        1 << 32 | 1,
+        1 << 63 | 1,
+        u64::MAX,
+    ] {
         os.fails(MAP_PAGE, &[14, 3, FAR, access], INVALID_ACCESS);
     }
     let page = ROOMY + 0x6000;
@@ -872,7 +886,9 @@ fn the_new_calls_report_errors_in_order() {
         INVALID_ADDRESS,
     );
     os.fails(MAP_PAGE, &[past, through_empty, FAR, 8], INVALID_ACCESS);
+    os.fails(MAP_PAGE, &[past, through_empty, FAR, 17], INVALID_ACCESS);
     os.fails(MAP_PAGE, &[past, through_empty, FAR, 1], INVALID_SLOT);
+    os.fails(MAP_PAGE, &[past, through_empty, FAR, 9], INVALID_SLOT);
     os.fails(MAP_PAGE, &[through_empty, past, FAR, 1], EMPTY_SLOT);
     // `space` is not found, and `page` is of the wrong kind.
     os.fails(MAP_PAGE, &[1, past, FAR, 1], INVALID_SLOT);

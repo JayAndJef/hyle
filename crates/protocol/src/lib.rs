@@ -68,14 +68,22 @@
 )]
 
 mod badge;
+pub mod clock;
 pub mod common;
 mod error;
 pub mod example;
+pub mod files;
+pub mod keyboard;
 pub mod log;
 pub mod memory;
 mod message;
 mod name;
+pub mod power;
 pub mod programs;
+pub mod screen;
+pub mod start_page;
+pub mod streams;
+pub mod terminal;
 mod text;
 
 pub use badge::{Badge, ProgramNumber, ThreadNumber};

@@ -58,14 +58,8 @@ unsafe impl PageSource for RootPages {
 /// and `alloc` takes the first one that is large enough. Neighbours in the list that touch
 /// each other become one block. So each call can take as many steps as there are free blocks.
 ///
-/// # Examples
-/// In a program for locOS:
-/// ```ignore
-/// extern crate alloc;
-///
-/// #[global_allocator]
-/// static HEAP: runtime::heap::Heap = runtime::heap::Heap::new();
-/// ```
+/// With the feature `heap`, every program for locOS has one, and can use `Box` and `Vec` after
+/// `extern crate alloc`.
 #[derive(Debug)]
 pub struct Heap<S = RootPages> {
     /// Where more memory comes from.
@@ -95,6 +89,11 @@ impl Heap {
         Self::with_source(RootPages)
     }
 }
+
+/// The memory for `Box` and `Vec` of this program.
+#[cfg(feature = "program")]
+#[global_allocator]
+static HEAP: Heap = Heap::new();
 
 impl Default for Heap {
     fn default() -> Self {

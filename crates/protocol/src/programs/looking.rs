@@ -1,0 +1,279 @@
+//! What programs can find out about the computer and about each other.
+
+use crate::badge::ProgramNumber;
+use crate::memory::{DeviceAddress, DeviceRange, PAGE_SIZE};
+
+/// Which bits of a pixel hold one colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Colour {
+    /// The position of the lowest one.
+    pub shift: u8,
+    /// How many there are.
+    pub size: u8,
+}
+
+/// Where the memory of the screen is, and how its pixels look.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::{Colour, Screen};
+///
+/// let screen = Screen {
+///     address: 0x8000_0000,
+///     width: 1_280,
+///     height: 800,
+///     row_size: 5_120,
+///     bits_per_pixel: 32,
+///     red: Colour { shift: 16, size: 8 },
+///     green: Colour { shift: 8, size: 8 },
+///     blue: Colour { shift: 0, size: 8 },
+/// };
+/// let words = [0x8000_0000, 0x0320_0000_0500, 0x0020_0000_1400, 0x0800_0808_0810];
+/// assert_eq!(screen.words(), words);
+/// assert_eq!(Screen::from_words(words), Some(screen));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Screen {
+    /// The physical address of the first pixel, at the top left. It need not be at the start
+    /// of a Page.
+    pub address: u64,
+    /// How many pixels there are in a row.
+    pub width: u32,
+    /// How many rows there are.
+    pub height: u32,
+    /// How many bytes there are from the start of one row to the start of the next.
+    pub row_size: u32,
+    /// The size of a pixel.
+    pub bits_per_pixel: u32,
+    /// Where red is.
+    pub red: Colour,
+    /// Where green is.
+    pub green: Colour,
+    /// Where blue is.
+    pub blue: Colour,
+}
+
+/// Puts two numbers into one word, the first one into the lower half.
+fn join(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
+
+/// Undoes [`join`].
+fn split(word: u64) -> Option<(u32, u32)> {
+    let low = u32::try_from(word & 0xffff_ffff).ok()?;
+    Some((low, u32::try_from(word >> 32).ok()?))
+}
+
+impl Screen {
+    /// Reads what the kernel says. Returns `None` if there is no screen, or if a number does
+    /// not fit into the answer.
+    #[must_use]
+    pub fn from_boot(screen: &abi::Screen) -> Option<Self> {
+        let colour = |shift, size| {
+            Some(Colour {
+                shift: u8::try_from(shift).ok()?,
+                size: u8::try_from(size).ok()?,
+            })
+        };
+        let screen = Self {
+            address: screen.address,
+            width: u32::try_from(screen.width).ok()?,
+            height: u32::try_from(screen.height).ok()?,
+            row_size: u32::try_from(screen.row_size).ok()?,
+            bits_per_pixel: u32::try_from(screen.bits_per_pixel).ok()?,
+            red: colour(screen.red_shift, screen.red_size)?,
+            green: colour(screen.green_shift, screen.green_size)?,
+            blue: colour(screen.blue_shift, screen.blue_size)?,
+        };
+        screen.has_pixels().then_some(screen)
+    }
+
+    /// Returns the Pages in which the pixels lie. `None` if they would end behind the last
+    /// address that a device can have.
+    ///
+    /// # Examples
+    /// ```
+    /// use protocol::programs::Screen;
+    ///
+    /// // 1,280 × 800 pixels with 4 bytes each, not at the start of a Page.
+    /// let words = [0x8000_0100, 0x0320_0000_0500, 0x0020_0000_1400, 0x0800_0808_0810];
+    /// let memory = Screen::from_words(words).unwrap().memory().unwrap();
+    /// assert_eq!((memory.address().get(), memory.pages()), (0x8000_0000, 1_001));
+    /// ```
+    #[must_use]
+    pub fn memory(&self) -> Option<DeviceRange> {
+        let offset = self.address % PAGE_SIZE;
+        let address = DeviceAddress::new(self.address.checked_sub(offset)?)?;
+        let size = u64::from(self.row_size).checked_mul(u64::from(self.height))?;
+        DeviceRange::new(address, size.checked_add(offset)?.div_ceil(PAGE_SIZE))
+    }
+
+    /// Reports whether there is anything to see.
+    const fn has_pixels(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
+
+    /// Returns the four words that hold all of it.
+    #[must_use]
+    pub fn words(&self) -> [u64; 4] {
+        let Self {
+            red, green, blue, ..
+        } = self;
+        let colours = [
+            red.shift,
+            red.size,
+            green.shift,
+            green.size,
+            blue.shift,
+            blue.size,
+            0,
+            0,
+        ];
+        [
+            self.address,
+            join(self.width, self.height),
+            join(self.row_size, self.bits_per_pixel),
+            u64::from_le_bytes(colours),
+        ]
+    }
+
+    /// Undoes [`Screen::words`]. Returns `None` if there is not a single pixel, or if a byte
+    /// is not 0 that must be.
+    #[must_use]
+    pub fn from_words([address, size, rows, colours]: [u64; 4]) -> Option<Self> {
+        let (width, height) = split(size)?;
+        let (row_size, bits_per_pixel) = split(rows)?;
+        let [red, red_size, green, green_size, blue, blue_size, 0, 0] = colours.to_le_bytes()
+        else {
+            return None;
+        };
+        let colour = |shift, size| Colour { shift, size };
+        let screen = Self {
+            address,
+            width,
+            height,
+            row_size,
+            bits_per_pixel,
+            red: colour(red, red_size),
+            green: colour(green, green_size),
+            blue: colour(blue, blue_size),
+        };
+        screen.has_pixels().then_some(screen)
+    }
+}
+
+/// How far a program is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProgramState {
+    /// It exists, but does not run yet.
+    New,
+    /// It runs.
+    Running,
+    /// It does not run any more, and is being cleaned up.
+    Ending,
+    /// Only its result is left.
+    Ended,
+}
+
+impl ProgramState {
+    /// Returns the number that goes into a message.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        match self {
+            Self::New => 1,
+            Self::Running => 2,
+            Self::Ending => 3,
+            Self::Ended => 4,
+        }
+    }
+
+    /// Undoes [`ProgramState::number`]. Returns `None` for every other number.
+    #[must_use]
+    pub const fn from_number(number: u64) -> Option<Self> {
+        Some(match number {
+            1 => Self::New,
+            2 => Self::Running,
+            3 => Self::Ending,
+            4 => Self::Ended,
+            _ => return None,
+        })
+    }
+}
+
+/// What a list of programs shows about one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProgramNote {
+    /// Its number.
+    pub program: ProgramNumber,
+    /// How far it is.
+    pub state: ProgramState,
+    /// How many Pages count for it.
+    pub pages: u64,
+    /// Who has created it. `None` for `init`.
+    pub creator: Option<ProgramNumber>,
+}
+
+impl ProgramNote {
+    /// Returns the four words of the answer.
+    pub(super) fn words(&self) -> [u64; 4] {
+        let creator = self.creator.map_or(0, ProgramNumber::get);
+        [self.program.get(), self.state.number(), self.pages, creator]
+    }
+
+    /// Undoes [`ProgramNote::words`]. Only `init` can be without a creator.
+    pub(super) fn from_words([program, state, pages, creator]: [u64; 4]) -> Option<Self> {
+        let program = ProgramNumber::new(program)?;
+        let creator = match creator {
+            0 => None,
+            _ => Some(ProgramNumber::new(creator)?),
+        };
+        if creator.is_none() != (program == ProgramNumber::INIT) {
+            return None;
+        }
+        Some(Self {
+            program,
+            state: ProgramState::from_number(state)?,
+            pages,
+            creator,
+        })
+    }
+}
+
+/// How much RAM there is, and how many programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Overview {
+    /// How many Pages the kernel has given to the root program.
+    pub pages: u64,
+    /// How many of them are free.
+    pub free: u64,
+    /// How many programs there are, in all states.
+    pub programs: u64,
+    /// How many there can be.
+    pub places: u64,
+}
+
+impl Overview {
+    /// Returns the four words of the answer.
+    pub(super) const fn words(&self) -> [u64; 4] {
+        [self.pages, self.free, self.programs, self.places]
+    }
+
+    /// Undoes [`Overview::words`]. Returns `None` if more is free or in use than there is.
+    pub(super) fn from_words([pages, free, programs, places]: [u64; 4]) -> Option<Self> {
+        (free <= pages && programs <= places).then_some(Self {
+            pages,
+            free,
+            programs,
+            places,
+        })
+    }
+}
+
+/// How fast the processor's counter runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClockRate {
+    /// How often it counts in one second. Never 0.
+    pub per_second: u64,
+    /// Whether it always runs at this speed.
+    pub is_steady: bool,
+}

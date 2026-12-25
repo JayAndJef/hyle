@@ -37,6 +37,13 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The pr
 | 2 | [Programs](process-server.md), at the root program |
 | 3 | [The example server](example-server.md) |
 | 4 | [The log](log-server.md) |
+| 5 | [Streams](streams.md), spoken by several servers |
+| 6 | [Files](files.md) |
+| 7 | [Terminals](terminal.md) |
+| 8 | [The screen](screen.md) |
+| 9 | [The keyboard](keyboard.md) |
+| 10 | [The clock](clock.md) |
+| 11 | [Power](power.md) |
 
 ### Operations that every protocol has
 
@@ -79,6 +86,8 @@ The numbers 1 to 99 mean the same for every server:
 | 8 | `Gone` | The server has ended, or has given up this request |
 
 If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them. A badge that [the root program gives nobody](#who-is-asking) counts before all of them.
+
+Two kinds of `InvalidArgument` count later, because the server cannot see them in the message alone. A mistake in a place or a length for [the buffer](#the-buffer) counts after all other wrong arguments. One that depends on what the server knows counts where the page of the protocol lists it.
 
 From 100 on, each protocol has errors of its own. If a second protocol needs one of them, the error also gets a number in the common list. The first protocol goes on using its old number, and all others use the new one.
 
