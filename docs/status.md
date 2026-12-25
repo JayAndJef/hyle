@@ -2,6 +2,8 @@
 
 **M0 to M8 are finished.** The kernel boots in QEMU and starts the root program, which runs other programs. Each of them has its own memory, gets RAM when it first uses it, and can crash without harm to the rest. Programs find servers by name and share memory with them. The first one, `init`, is a test of all this for now. So there is no shell yet, and nothing to use.
 
+**M9 has begun:** the terminal, files in RAM and the first tools. The kernel and the root program have what these need: fast access to the memory of the screen, device memory for programs, and requests that list all programs. The pages for the new servers are written: [streams](spec/streams.md), [files](spec/files.md), [the terminal](spec/terminal.md), [the screen](spec/screen.md) and those behind them.
+
 A second image boots the kernel with a program that tests the kernel alone.
 
 | Milestone | Adds |
@@ -27,7 +29,6 @@ A second image boots the kernel with a program that tests the kernel alone.
 - A Thread cannot send without waiting, or stop waiting after some time.
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
-- Programs can use the ports and interrupts of a device if `init` gives them away, but not its memory. The root program keeps that for itself.
 - If the root program crashes, nobody can go on for long: each program stops at its next request or its next new Page. One that only computes goes on. If `init` ends, all other programs end too.
 - **Nothing limits processor time.** A program that always computes keeps all with a lower priority from running, and one that always prints holds up those with [the same priority](spec/log-server.md#write).
 - A program has one Thread, and cannot learn its own number.
@@ -55,6 +56,8 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
+- **Fast access to the memory of the screen is tested only for the right bits** in the PageTables, and that what was written can be read back. QEMU ignores caching, so whether it is fast shows only on a real computer.
+- **The speed of the clock is not exact:** the kernel measures it at boot, against another timer.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
 ## Assumed
