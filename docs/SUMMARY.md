@@ -45,6 +45,7 @@
 
 # Guide
 
+- [Write your first tool](guide/first-tool.md)
 - [Write your first server](guide/first-server.md)
 
 # Working on locOS
