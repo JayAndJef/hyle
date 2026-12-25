@@ -2,11 +2,15 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem;
 
 use crate::memory;
 
 /// How many bytes a piece has. As many as a Page.
 pub(crate) const PIECE: usize = 4096;
+
+/// The memory of one piece.
+type Piece = Box<[u8; PIECE]>;
 
 /// A row of bytes in pieces, so that it grows without being copied.
 ///
@@ -15,9 +19,45 @@ pub(crate) const PIECE: usize = 4096;
 #[derive(Debug, Default)]
 pub(crate) struct Bytes {
     /// The pieces.
-    pieces: Vec<Box<[u8; PIECE]>>,
+    pieces: Vec<Piece>,
     /// How many bytes there are.
     size: usize,
+}
+
+/// Pieces of files that are gone. New ones are taken from here first.
+///
+/// The heap needs a step for each free block that lies before the one it gets back. For a file
+/// of 125 MiB whose pieces lie apart, that took 3.6 s. This takes over all pieces of a file at
+/// once.
+#[derive(Debug, Default)]
+pub(crate) struct Spare {
+    /// The pieces of each file. None of them is empty.
+    files: Vec<Vec<Piece>>,
+}
+
+impl Spare {
+    /// Takes the pieces of a file, which is empty then.
+    pub(crate) fn take_from(&mut self, bytes: &mut Bytes) {
+        let Bytes { pieces, .. } = mem::take(bytes);
+        // Without memory for the list, the heap gets them.
+        if !pieces.is_empty() && self.files.try_reserve(1).is_ok() {
+            self.files.push(pieces);
+        }
+    }
+
+    /// Returns a piece full of zeros, or `None` if there is no memory for it.
+    fn piece(&mut self) -> Option<Piece> {
+        let Some(file) = self.files.last_mut() else {
+            return new_piece();
+        };
+        let piece = file.pop();
+        if file.is_empty() {
+            self.files.pop();
+        }
+        let mut piece = piece?;
+        piece.fill(0);
+        Some(piece)
+    }
 }
 
 impl Bytes {
@@ -49,10 +89,16 @@ impl Bytes {
     }
 
     /// Replaces the bytes from `position` on, and adds what goes beyond the end. It adds at most
-    /// `room` pieces, and fewer if there is no memory for them.
+    /// `room` pieces, and fewer if there is no memory for them. They come from `spare` first.
     ///
     /// Returns how many bytes it has taken. If that is 0, nothing has changed.
-    pub(crate) fn write(&mut self, position: usize, bytes: &[u8], room: usize) -> usize {
+    pub(crate) fn write(
+        &mut self,
+        position: usize,
+        bytes: &[u8],
+        room: usize,
+        spare: &mut Spare,
+    ) -> usize {
         let old = self.pieces.len();
         let Some(end) = position.checked_add(bytes.len()) else {
             return 0;
@@ -60,7 +106,7 @@ impl Bytes {
         if old.saturating_add(room) <= position / PIECE {
             return 0;
         }
-        self.grow(end.div_ceil(PIECE), room);
+        self.grow(end.div_ceil(PIECE), room, spare);
         let possible = self.pieces.len().saturating_mul(PIECE);
         let count = bytes.len().min(possible.saturating_sub(position));
         if count == 0 {
@@ -86,13 +132,13 @@ impl Bytes {
     }
 
     /// Adds pieces until there are `wanted`, or no more room.
-    fn grow(&mut self, wanted: usize, room: usize) {
+    fn grow(&mut self, wanted: usize, room: usize, spare: &mut Spare) {
         let missing = wanted.saturating_sub(self.pieces.len()).min(room);
         if self.pieces.try_reserve(missing).is_err() {
             return;
         }
         for _ in 0..missing {
-            let Some(piece) = new_piece() else {
+            let Some(piece) = spare.piece() else {
                 return;
             };
             self.pieces.push(piece);
@@ -100,8 +146,8 @@ impl Bytes {
     }
 }
 
-/// Returns a piece full of zeros, or `None` if there is no memory for it.
-fn new_piece() -> Option<Box<[u8; PIECE]>> {
+/// Gets a piece full of zeros from the heap, or `None` if there is no memory for it.
+fn new_piece() -> Option<Piece> {
     memory::check().ok()?;
     // `Box::new` would end the program without memory.
     let mut piece = Vec::new();
@@ -117,7 +163,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{Bytes, PIECE};
+    use super::{Bytes, PIECE, Spare};
 
     /// Returns all bytes, and checks what must always be true.
     fn contents(bytes: &Bytes) -> Vec<u8> {
@@ -136,7 +182,8 @@ mod tests {
     #[test]
     fn a_gap_is_full_of_zeros() {
         let mut bytes = Bytes::default();
-        assert_eq!(bytes.write(PIECE + 5, b"end", 2), 3);
+        let mut spare = Spare::default();
+        assert_eq!(bytes.write(PIECE + 5, b"end", 2, &mut spare), 3);
         let mut expected = vec![0; PIECE + 5];
         expected.extend(b"end");
         assert_eq!(contents(&bytes), expected);
@@ -147,17 +194,18 @@ mod tests {
     #[test]
     fn it_takes_what_fits() {
         let mut bytes = Bytes::default();
-        assert_eq!(bytes.write(0, &[7; PIECE + 1], 0), 0);
-        assert_eq!(bytes.write(10, &[7; 2 * PIECE], 1), PIECE - 10);
+        let mut spare = Spare::default();
+        assert_eq!(bytes.write(0, &[7; PIECE + 1], 0, &mut spare), 0);
+        assert_eq!(bytes.write(10, &[7; 2 * PIECE], 1, &mut spare), PIECE - 10);
         // Without room, only what lies in the last piece.
-        assert_eq!(bytes.write(PIECE - 1, b"ab", 0), 1);
-        assert_eq!(bytes.write(PIECE, b"b", 0), 0);
+        assert_eq!(bytes.write(PIECE - 1, b"ab", 0, &mut spare), 1);
+        assert_eq!(bytes.write(PIECE, b"b", 0, &mut spare), 0);
         // The gap would fit, but not the byte behind it.
-        assert_eq!(bytes.write(3 * PIECE, b"b", 2), 0);
+        assert_eq!(bytes.write(3 * PIECE, b"b", 2, &mut spare), 0);
         assert_eq!(contents(&bytes).len(), PIECE);
-        assert_eq!(bytes.write(3 * PIECE - 1, b"bc", 2), 1);
+        assert_eq!(bytes.write(3 * PIECE - 1, b"bc", 2, &mut spare), 1);
         assert_eq!(contents(&bytes).len(), 3 * PIECE);
-        assert_eq!(bytes.write(usize::MAX, b"b", 9), 0);
+        assert_eq!(bytes.write(usize::MAX, b"b", 9, &mut spare), 0);
     }
 
     proptest! {
@@ -165,15 +213,21 @@ mod tests {
         #[test]
         fn it_is_like_a_vec(
             steps in prop::collection::vec(
-                (0..5 * PIECE, 0..2 * PIECE, 0..4_usize, any::<u8>()),
+                (0..5 * PIECE, 0..2 * PIECE, 0..4_usize, any::<u8>(), prop::bool::weighted(0.1)),
                 1..20,
             ),
         ) {
             let mut bytes = Bytes::default();
+        let mut spare = Spare::default();
             let mut model = Vec::new();
-            for (position, length, room, value) in steps {
+            for (position, length, room, value, is_emptied) in steps {
+                if is_emptied {
+                    // What was in it must not come back.
+                    spare.take_from(&mut bytes);
+                    model.clear();
+                }
                 let new: Vec<u8> = (0..length).map(|at| value.wrapping_add(at as u8)).collect();
-                let count = bytes.write(position, &new, room);
+                let count = bytes.write(position, &new, room, &mut spare);
 
                 let possible = (model.len().div_ceil(PIECE) + room) * PIECE;
                 prop_assert_eq!(count, length.min(possible.saturating_sub(position)));

@@ -58,7 +58,8 @@
 //!   Otherwise the request fails with `Full`. So the server does not end because its memory is
 //!   used up, also if `limit` promises more than there is. This was tried by hand with a full
 //!   heap. No test here does it, because that needs unsafe code.
-//! - **To free a large file takes time by its size,** because the pieces go one by one.
+//! - **The memory of a file that is gone goes to the next file,** and never back to the heap. So
+//!   removing takes the same time for each size. The heap would need a step for each free block.
 #![no_std]
 #![forbid(unsafe_code)]
 
