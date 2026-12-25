@@ -1,8 +1,10 @@
 # Status
 
-**M0 to M8 are finished.** The kernel boots in QEMU and starts the root program, which runs other programs. Each of them has its own memory, gets RAM when it first uses it, and can crash without harm to the rest. Programs find servers by name and share memory with them. The first one, `init`, is a test of all this for now. So there is no shell yet, and nothing to use.
+**M0 to M9 are finished.** locOS starts into a shell on its own screen. It has four terminals, a keyboard, files in RAM and [15 tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
 
-**M9 has begun:** the terminal, files in RAM and the first tools. The kernel and the root program have what these need: fast access to the memory of the screen, device memory for programs, and requests that list all programs. The pages for the new servers are written: [streams](spec/streams.md), [files](spec/files.md), [the terminal](spec/terminal.md), [the screen](spec/screen.md) and those behind them.
+**Try this:** `help`, `ls -l /bin`, `echo hello > a`, `cat a`, `ps`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C.
+
+**All files are lost when locOS stops,** or when the file server crashes. M10 brings the disk.
 
 A second image boots the kernel with a program that tests the kernel alone.
 
@@ -17,6 +19,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M6 | What servers need: waiting for a message and a signal at once, an archive with more programs, and more facts about the computer |
 | M7 | Floating point and vectors in programs: x87, MMX, SSE and AVX, and AVX-512 in Threads of 4,096 bytes. Bases of `fs` and `gs` for each Thread |
 | M8 | [The protocol for servers](spec/protocol.md), the library for programs, and the root program: [the memory server](spec/memory-server.md) and [the process server](spec/process-server.md). [The log server](spec/log-server.md) prints for all programs |
+| M9 | [Four terminals](design/terminal.md) on the screen, with a keyboard. [Files](spec/files.md) in RAM, [a shell](spec/shell.md) that is a strict part of bash, and tools. [`init`](spec/init.md) starts all of it, and starts again what crashes |
 
 `user/runtime` is the library on which programs are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. [Write your first server](guide/first-server.md) shows how to use it.
 
@@ -33,6 +36,12 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **Nothing limits processor time.** A program that always computes keeps all with a lower priority from running, and one that always prints holds up those with [the same priority](spec/log-server.md#write).
 - A program has one Thread, and cannot learn its own number.
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
+- If a server with a high priority hangs while locOS starts, `init` waits for it for ever.
+- locOS needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
+- A shell that ends at once without a crash is started again without limit.
+- The keyboard must be PS/2, with the US layout. USB keyboards work only if the firmware imitates PS/2.
+- The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
+- A program that is told to clear the screen thousands of times in one request keeps its terminal busy for about a tenth of a second, as measured on the host.
 - When no Thread can run and no interrupt is connected, the kernel stops the computer.
 
 ## What the checks do not cover
@@ -50,9 +59,10 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
-- **The largest archive tried has 18 KB.** Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
+- **The largest archive tried is the real one,** with 24 programs. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `init` in QEMU.
-- **The whole system is booted with 160 MiB of RAM.** Its start has been tried by hand with 32 MiB to 2.9 GiB, and never with 4,096 programs at once.
+- **The test of the root program has 160 MiB of RAM,** and the one that presses keys has 512 MiB, always with BIOS, and with hardware virtualisation if the computer allows it. The real system was tried by hand with 96 MiB to 4 GiB, with UEFI, and without virtualisation. It was never tried with 4,096 programs at once.
+- **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
