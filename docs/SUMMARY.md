@@ -14,6 +14,7 @@
 - [Devices](spec/devices.md)
 - [System calls](spec/syscalls.md)
 - [Calling the kernel](spec/abi.md)
+- [The archive](spec/archive.md)
 - [Invariants](spec/invariants.md)
 
 # Design

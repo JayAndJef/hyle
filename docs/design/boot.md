@@ -6,22 +6,39 @@ What happens on every later entry into the kernel is in [Threads and address spa
 
 ## What the kernel starts with
 
-Limine, the bootloader, loads the kernel and the first program into RAM and switches the processor to 64-bit mode. It leaves a list of which RAM is free, and its own page tables, stack and descriptor tables. The kernel replaces all of these before it runs a program, because it cannot check them.
+Limine, the bootloader, loads the kernel, the first program and the [archive](../spec/archive.md) into RAM and switches the processor to 64-bit mode. It leaves a list of which RAM is free, and its own page tables, stack and descriptor tables. The kernel replaces all of these before it runs a program, because it cannot check them.
 
 ## Steps
 
 1. Set up the serial port, so that errors can be reported.
 2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
-3. Read what Limine left: the list of RAM, where the kernel is, and the file of the first program.
+3. Read what Limine left: the list of RAM, where the kernel is, the two files, and the screen.
 4. Take RAM for the kernel's own page tables, and build them.
-5. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Then switch to its page tables.
+5. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Map the archive where Limine has put it. Then switch to its page tables.
 6. Split what is left into Untypeds.
 7. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
 8. Fill in the boot information and jump to the program.
 
 Steps 4 and 5 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 5, because it is the hardest to find room for.
 
-Step 5 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 5. Everything after that uses only the kernel's own mappings.
+Step 5 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 5. Everything after that uses only the kernel's own mappings. What Limine left has the type `Answers`, whose lifetime ends before the switch. So the compiler refuses a later use.
+
+## The archive
+
+Limine puts each file at a multiple of 4,096, into RAM that its list calls "kernel and modules". The kernel never hands that RAM out as free RAM or as device memory. So the archive needs no copy: the kernel maps the Pages where they are, for the program and only for reading. It refuses an archive that does not start at a multiple of 4,096.
+
+These Pages lie outside the `Window`, so `kcore` cannot read or write them. It never needs to: the entries count as made at boot, like those for the program's own Pages.
+
+The limit of 512 MiB comes from the layout below. The page tables for so much take about 2 MiB, because each has a second half for the back links.
+
+## The first program's address space
+
+| Address | What | Access |
+|---|---|---|
+| `0x1000` to `0x7fff_0000_0000` | The program's file | As its segments say |
+| `0x7fff_3fff_0000` to `0x7fff_4000_0000` | The stack | Read and write |
+| `0x7fff_8000_0000` | The boot information, two Pages | Read |
+| `0x7fff_c000_0000` and up | The archive, at most 512 MiB | Read |
 
 ## The kernel's address space
 
@@ -63,6 +80,16 @@ There is one kernel stack, because only one thing happens in the kernel at a tim
 **The linker script must place every section.** Boot maps only what lies between `kernel_start` and `kernel_end`. The linker puts sections that the script does not name after the end, where using them causes a fault.
 
 Interrupts are on while a program runs, and off in the kernel. Before the first program starts, boot turns off the old interrupt controller and sets up the [timer](threads.md#the-timer).
+
+## The speed of the clock
+
+Programs read the time with `rdtsc`, which the processor allows them. The boot information says how fast this counter runs. The kernel gets the number in the same way as the speed of its timer: from the processor (`cpuid` leaf `0x15`), if that says all of it, and otherwise by measuring both in the same 10 ms of the old PC timer. As for the timer, the middle one of three results counts. A leaf that gives only a part is ignored.
+
+## Kernels for tests
+
+The feature `testing` of the `kernel` crate adds what only tests may do: the two debug calls, and the write to QEMU's exit port when the kernel stops. Without it, the kernel only halts then, because on a real computer another device could be at that port. The feature does not depend on the kind of build, so the tests run on a debug and on a release kernel.
+
+Release builds check arithmetic for overflow too. `kcore` has none that could overflow, because a lint forbids it. The `kernel` crate has no such lint.
 
 ## Handling a call
 

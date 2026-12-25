@@ -12,18 +12,18 @@ Only what the registers do not hold gets fields of its own.
 
 A Thread waits for at most one thing. So its two queue links serve every queue: that of its priority, of an Endpoint, or of a Notification.
 
-| State | Number | 488: the object where it waits | 496: its Reply | 504: badge | 512 to 543: fault words |
-|---|---|---|---|---|---|
-| Stopped, Ready, Running | 0, 1, 2 | 0 | 0 | 0 | 0 |
-| Sending, in `send` | 3 | Endpoint | 0 | Set | 0 |
-| Calling, in `call` | 4 | Endpoint | 0 | Set | 0 |
-| Faulting | 5 | Endpoint | 0 | Set | Set |
-| Receiving | 6 | Endpoint | Set, or 0 | 0 | 0 |
-| Awaiting the answer to a call | 7 | 0 | Set | 0 | 0 |
-| Awaiting the answer to a fault | 8 | 0 | Set | 0 | 0 |
-| Awaiting a signal | 9 | Notification | 0 | 0 | 0 |
+| State | Number | 488: the object where it waits | 496: its Reply | 504: badge | 512 to 543: fault words | 544: its Notification |
+|---|---|---|---|---|---|---|
+| Stopped, Ready, Running | 0, 1, 2 | 0 | 0 | 0 | 0 | 0 |
+| Sending, in `send` | 3 | Endpoint | 0 | Set | 0 | 0 |
+| Calling, in `call` | 4 | Endpoint | 0 | Set | 0 | 0 |
+| Faulting | 5 | Endpoint | 0 | Set | Set | 0 |
+| Receiving | 6 | Endpoint | Set, or 0 | 0 | 0 | Set, or 0 |
+| Awaiting the answer to a call | 7 | 0 | Set | 0 | 0 | 0 |
+| Awaiting the answer to a fault | 8 | 0 | Set | 0 | 0 | 0 |
+| Awaiting a signal | 9 | Notification | 0 | 0 | 0 | 0 |
 
-Addresses are stored plus 1. Every other field in this table must be 0, and `check_all` tests that as a part of rule 17. The Thread's other bytes from 544 on stay zero.
+Addresses are stored plus 1. Every other field in this table must be 0, and `check_all` tests that as a part of rule 17. The Thread's other bytes from 552 on stay zero.
 
 ## Three small objects
 
@@ -32,12 +32,28 @@ Each has 64 bytes and starts as all zero, which means that nobody waits.
 | Object | Byte 48 | Byte 56 |
 |---|---|---|
 | Endpoint | Its first waiting Thread, plus 1 | 0 |
-| Notification | Its first waiting Thread, plus 1 | The bits |
+| Notification | Its first waiting Thread, or the one that uses it in `recv`, plus 1 | The bits |
 | Reply | Its Thread, plus 1 | 0 |
 
 **The queues are rings:** the last Thread's `next` is the first one, and the first one's `previous` is the last. A single Thread names itself in both. So one word is enough to find both ends. The queues of priorities stay as they are: with two ends, and links that are 0 there.
 
 Whether an Endpoint has senders or receivers is what the state of its first Thread says. It is not stored twice.
+
+## A Notification that a receiver uses
+
+A Thread that waits in `recv` is in the ring of the Endpoint, so its queue links are taken. It cannot be in the ring of the Notification too. It does not need to be: only one receiver can use a Notification, so byte 48 of the Notification names that Thread, as a Reply does, and byte 544 of the Thread names the Notification.
+
+**The state of the Thread in byte 48 says what it means.** If it is Receiving, it is the one receiver. If it is Awaiting a signal, it is the first of a ring. No other state is possible there. So the Notification needs no field of its own for this.
+
+| Where | What it does |
+|---|---|
+| `recv`, `reply_recv` | If byte 48 is not 0: `NotificationInUse`. If bits are set: take them and return the signal. Otherwise receive, and if the Thread has to wait, `start_wait` stores both links |
+| `wait` | If byte 48 names a Thread that is Receiving: `NotificationInUse` |
+| `raise`, for `signal` and interrupts | Byte 48 names a Thread: `leave_wait` takes it out of whatever ring it is in and frees its Reply. The state it had decides which registers it gets: all of them for a receiver, only the bits after `wait` |
+| `leave_wait` | Clears both links, as for the Reply. So every way in which a wait can end is covered |
+| The last capability for the Notification is deleted | `dies_slowly` returns `None` if the Thread is Receiving. Finishing the object clears both links, as `forget_reply` does for a Reply |
+
+`reply_recv` sends its answer before it looks at the bits. The order of the checks has no effect on this: the answer cannot set bits, or make a Thread wait at the Notification.
 
 ## Dying with a queue
 
@@ -108,7 +124,7 @@ If `schedule` finds no Thread, the kernel calls `sweep`, one budget at a time, u
 
 ## Faults
 
-The kernel calls `fault(words)` instead of `stop_current`. It returns `false` if nobody is told, so that debug builds can print a line. `kcore` looks at slot 3 of the current Thread. If it holds an Endpoint with the Write right, the Thread becomes a sender there, in state 5, or its message is delivered at once. Otherwise it is Stopped.
+The kernel calls `fault(words)` instead of `stop_current`. It returns `false` if nobody is told. The kernel then prints a line on the serial port, in every build. Otherwise a crash of the first program would leave no trace. Any program that can make Threads can cause such lines too, and they can mix with the output of a serial driver. The first program prevents that if it keeps all Threads for itself and fills slot 3 of each. `kcore` looks at slot 3 of the current Thread. If it holds an Endpoint with the Write right, the Thread becomes a sender there, in state 5, or its message is delivered at once. Otherwise it is Stopped.
 
 If the handler answers 0 without changing anything, the same fault comes back at once. The two take turns like other Threads that wake each other.
 
@@ -119,13 +135,14 @@ If the handler answers 0 without changing anything, the same fault comes back at
 /// The label of a message that the kernel sends about a fault.
 pub const FAULT: u64 = 0xfa17;
 /// Bits of the register that says what has arrived.
-pub mod arrived { pub const CAPABILITY: u64 = 1; }
+pub mod arrived { pub const CAPABILITY: u64 = 1; pub const SIGNAL: u64 = 2; }
 
 // kcore::machine
 pub struct RegisterFormat {
     // As before, and the positions of: badge or signals, label, the four words,
     // the slot of a capability to send, the slot for one that arrives, the slot of
-    // the Reply, and what has arrived. `assert_valid` checks them too.
+    // the Reply, and what has arrived. The last one also holds the slot of the
+    // Notification before a call. `assert_valid` checks them too.
     pub badge: usize, pub label: usize, pub words: [usize; 4],
     pub capability: usize, pub target: usize, pub reply: usize, pub arrived: usize,
 }
@@ -147,9 +164,9 @@ impl Core {
     /// `with_capability` is the slot that the message names, if it names one.
     pub fn send(&mut self, endpoint: SlotAddr, with_capability: Option<SlotAddr>) -> Result<(), Error>;
     pub fn call(&mut self, endpoint: SlotAddr, with_capability: Option<SlotAddr>) -> Result<(), Error>;
-    pub fn recv(&mut self, endpoint: SlotAddr, reply: Option<SlotAddr>) -> Result<(), Error>;
+    pub fn recv(&mut self, endpoint: SlotAddr, reply: Option<SlotAddr>, notification: Option<SlotAddr>) -> Result<(), Error>;
     pub fn reply(&mut self, reply: SlotAddr, with_capability: Option<SlotAddr>) -> Result<(), Error>;
-    pub fn reply_recv(&mut self, endpoint: SlotAddr, reply: SlotAddr, with_capability: Option<SlotAddr>) -> Result<(), Error>;
+    pub fn reply_recv(&mut self, endpoint: SlotAddr, reply: SlotAddr, with_capability: Option<SlotAddr>, notification: Option<SlotAddr>) -> Result<(), Error>;
     pub fn signal(&mut self, notification: SlotAddr) -> Result<(), Error>;
     pub fn wait(&mut self, notification: SlotAddr) -> Result<(), Error>;
 

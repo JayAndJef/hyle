@@ -109,6 +109,7 @@ fn carry_out(
         first: register(registers, format.arguments[0]),
         capability: register(registers, format.capability),
         reply: register(registers, format.reply),
+        notification: register(registers, format.arrived),
     };
     let mut work = None;
     let result = match number {
@@ -176,6 +177,9 @@ struct Names {
     capability: u64,
     /// The Reply for `recv` and `reply_recv`, or 0.
     reply: u64,
+    /// The Notification for `recv` and `reply_recv`, or 0. After a call, the same
+    /// register says what has arrived.
+    notification: u64,
 }
 
 /// Carries out a call that passes a message or a signal. Looks up all slots first,
@@ -196,7 +200,8 @@ fn message_call(core: &mut Core, number: u64, names: Names) -> Result<(), Error>
         }
         abi::number::RECV => {
             let reply = find_unless_0(core, names.reply)?;
-            core.recv(first, reply)
+            let notification = find_unless_0(core, names.notification)?;
+            core.recv(first, reply, notification)
         }
         abi::number::REPLY => {
             let capability = find_unless_0(core, names.capability)?;
@@ -206,7 +211,8 @@ fn message_call(core: &mut Core, number: u64, names: Names) -> Result<(), Error>
             // This call needs a Reply, so 0 is an error here.
             let reply = core.find(SlotName::from_raw(names.reply))?;
             let capability = find_unless_0(core, names.capability)?;
-            core.reply_recv(first, reply, capability)
+            let notification = find_unless_0(core, names.notification)?;
+            core.reply_recv(first, reply, capability, notification)
         }
         abi::number::SIGNAL => core.signal(first),
         abi::number::WAIT => core.wait(first),

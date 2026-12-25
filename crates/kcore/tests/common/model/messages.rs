@@ -2,6 +2,7 @@
 //!
 //! Who waits where is one list of Threads for each Endpoint and Notification. A
 //! Reply has no record of its own: the Thread that names it is found by searching.
+//! Which Thread uses a Notification in `recv` or `reply_recv` is a list of pairs.
 
 use abi::Error;
 use kcore::cap::Rights;
@@ -59,6 +60,7 @@ impl Model {
         let first = registers[format.arguments[0]];
         let capability = registers[format.capability];
         let reply = registers[format.reply];
+        let notification = registers[format.arrived];
         match number {
             // send and call
             15 | 16 => {
@@ -85,6 +87,7 @@ impl Model {
             17 => {
                 let endpoint = self.named(caller, first)?;
                 let reply = self.named_or_none(caller, reply)?;
+                let notification = self.named_or_none(caller, notification)?;
                 let at = self.may_receive(endpoint)?;
                 let reply = match reply {
                     Some(slot) => Some(self.cap_of(slot, Kind::Reply)?.address),
@@ -93,7 +96,8 @@ impl Model {
                 if reply.is_some_and(|reply| self.user_of(reply).is_some()) {
                     return Err(Error::ReplyInUse);
                 }
-                self.receive(caller, at, reply);
+                let bell = self.may_use(notification)?;
+                self.receive(caller, at, reply, bell);
                 Ok(())
             }
             // reply
@@ -119,17 +123,24 @@ impl Model {
                 let endpoint = self.named(caller, first)?;
                 let reply = self.named(caller, reply)?;
                 let capability = self.named_or_none(caller, capability)?;
+                let notification = self.named_or_none(caller, notification)?;
                 let at = self.may_receive(endpoint)?;
                 let reply = self.cap_of(reply, Kind::Reply)?.address;
                 if let Some(slot) = capability {
                     self.can_be_sent(slot)?;
                 }
-                match self.user_of(reply) {
-                    Some(waits) if self.receives(waits) => return Err(Error::ReplyInUse),
+                let user = self.user_of(reply);
+                if user.is_some_and(|waits| self.receives(waits)) {
+                    return Err(Error::ReplyInUse);
+                }
+                let bell = self.may_use(notification)?;
+                // "If bits of the Notification are set already, the answer is sent
+                // first, and then the call returns the signal."
+                match user {
                     Some(waits) => self.answer(caller, waits),
                     None => self.happened("reply_recv without a caller".to_owned()),
                 }
-                self.receive(caller, at, Some(reply));
+                self.receive(caller, at, Some(reply), bell);
                 Ok(())
             }
             // signal
@@ -149,6 +160,10 @@ impl Model {
                 let (at, rights, _) = self.with_rights(slot, Kind::Notification)?;
                 if !rights.read {
                     return Err(Error::MissingRight);
+                }
+                // "`wait` fails in the same way while a receiver uses it."
+                if self.receivers.contains_key(&at) {
+                    return Err(Error::NotificationInUse);
                 }
                 match self.bits.remove(&at) {
                     Some(bits) => {
@@ -215,6 +230,22 @@ impl Model {
         }
     }
 
+    /// "the slot holds a Notification with the Read right, and no Thread waits there,
+    /// neither in `wait` nor in a `recv` or `reply_recv` that has named it".
+    fn may_use(&self, notification: Option<u64>) -> Result<Option<u64>, Error> {
+        let Some(slot) = notification else {
+            return Ok(None);
+        };
+        let (at, rights, _) = self.with_rights(slot, Kind::Notification)?;
+        if !rights.read {
+            return Err(Error::MissingRight);
+        }
+        if self.waiting.contains_key(&at) || self.receivers.contains_key(&at) {
+            return Err(Error::NotificationInUse);
+        }
+        Ok(Some(at))
+    }
+
     /// "What cannot be copied cannot be sent: Untypeds and PageTables."
     fn can_be_sent(&self, slot: u64) -> Result<(), Error> {
         match self.cap(slot) {
@@ -255,15 +286,34 @@ impl Model {
             return self.begin_wait(sender, state);
         };
         let reply = self.threads[&receiver].state.reply();
+        if self.notification_of(receiver).is_some() {
+            // "When a message comes, the Notification is free again."
+            self.happened("a message frees a Notification".to_owned());
+        }
         self.leave_list(receiver);
         self.pass(sender, state, receiver, reply, First::Receiver);
         self.wake(receiver);
         self.after_sending(sender, state, reply);
     }
 
-    /// Receives for the current Thread, or lets it wait.
-    fn receive(&mut self, receiver: u64, at: u64, reply: Option<u64>) {
+    /// Receives for the current Thread, or lets it wait. With the Notification `bell`,
+    /// it takes signals too.
+    fn receive(&mut self, receiver: u64, at: u64, reply: Option<u64>, bell: Option<u64>) {
+        // "If bits are set already, the call takes them all, clears them and returns at
+        // once, also if a message is waiting."
+        if let Some(bits) = bell.and_then(|bell| self.bits.remove(&bell)) {
+            let message = match self.first_at(at, false) {
+                Some(_) => "before a message",
+                None => "without a message",
+            };
+            self.happened(format!("recv finds bits {message}"));
+            return self.give_signal(receiver, bits);
+        }
         let Some(sender) = self.first_at(at, false) else {
+            if let Some(bell) = bell {
+                self.happened("a receiver uses a Notification".to_owned());
+                self.receivers.insert(bell, receiver);
+            }
             return self.begin_wait(receiver, State::Receiving { at, reply });
         };
         let state = self.threads[&sender].state;
@@ -397,7 +447,31 @@ impl Model {
         }
     }
 
+    /// "If `recv` or `reply_recv` returns a signal, `r15` is 2, `rdi` holds the bits, and
+    /// `rsi`, `rdx`, `r10`, `r8`, `r9` and `r12` are 0. `r13` and `r14` are unchanged."
+    fn give_signal(&mut self, to: u64, bits: u64) {
+        let format = self.rules.format;
+        for place in
+            format
+                .words
+                .into_iter()
+                .chain([format.number, format.label, format.capability])
+        {
+            self.put(to, place, 0);
+        }
+        self.put(to, format.badge, bits);
+        self.put(to, format.arrived, 2);
+    }
+
     pub(super) fn signal(&mut self, at: u64, bits: u64) {
+        // "The next `signal` or interrupt there wakes the Thread, which leaves the queue.
+        // It gets the bits, and the Notification stays clear."
+        if let Some(thread) = self.receiver_of(at) {
+            self.happened("signal ends a recv".to_owned());
+            self.leave_list(thread);
+            self.give_signal(thread, bits);
+            return self.wake(thread);
+        }
         // "If several Threads wait, one `signal` wakes the one that came first. It
         // gets all the bits."
         let first = self.waiting.get(&at).map(|threads| threads[0]);
@@ -422,7 +496,10 @@ impl Model {
         self.set_state(thread, state);
     }
 
+    /// Takes a Thread out of where it waits. "However the wait ends, that Notification
+    /// is free at once."
     fn leave_list(&mut self, thread: u64) {
+        self.receivers.retain(|_, receiver| *receiver != thread);
         for list in self.waiting.values_mut() {
             list.retain(|other| *other != thread);
         }
@@ -451,7 +528,7 @@ impl Model {
     }
 
     /// Ends a wait because what the Thread waited for is gone.
-    fn cancel(&mut self, thread: u64, why: &str) {
+    pub(super) fn cancel(&mut self, thread: u64, why: &str) {
         let state = self.threads[&thread].state;
         self.end_wait(thread, why);
         if matches!(
@@ -487,6 +564,14 @@ impl Model {
             self.happened("Receiving: its Reply dies".to_owned());
         } else {
             self.cancel(thread, "its Reply dies");
+        }
+    }
+
+    /// "If the Notification dies while a Thread uses it, the Thread goes on waiting, for
+    /// messages alone."
+    pub(super) fn end_notification(&mut self, cap: &Capability) {
+        if self.receivers.remove(&cap.address).is_some() {
+            self.happened("Receiving: its Notification dies".to_owned());
         }
     }
 
@@ -536,6 +621,18 @@ impl Model {
         self.bits.get(&notification).copied().unwrap_or(0)
     }
 
+    /// Returns the Thread that uses a Notification in `recv` or `reply_recv`.
+    pub fn receiver_of(&self, notification: u64) -> Option<u64> {
+        self.receivers.get(&notification).copied()
+    }
+
+    /// Returns the Notification that a Thread uses in `recv` or `reply_recv`.
+    pub fn notification_of(&self, thread: u64) -> Option<u64> {
+        let mut pairs = self.receivers.iter();
+        let pair = pairs.find(|(_, receiver)| **receiver == thread);
+        pair.map(|(notification, _)| *notification)
+    }
+
     /// Checks the rules 17 and 18.
     pub(super) fn check_messages(&self) -> Result<(), String> {
         let broken = |rule: u8, at: u64| Err(format!("rule {rule} is broken at {at:#x}"));
@@ -554,6 +651,16 @@ impl Model {
                 if !is_named_once || !is_live(Kind::Reply, reply) {
                     return broken(18, *address);
                 }
+            }
+        }
+        for (at, thread) in &self.receivers {
+            let waits = self.threads.contains_key(thread) && self.receives(*thread);
+            let is_only_one = self.notification_of(*thread) == Some(*at);
+            if !waits || !is_only_one || !is_live(Kind::Notification, *at) {
+                return broken(18, *at);
+            }
+            if self.waiting.contains_key(at) || self.bits.contains_key(at) {
+                return broken(17, *at);
             }
         }
         for (at, list) in &self.waiting {

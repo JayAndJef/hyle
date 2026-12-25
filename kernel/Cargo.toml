@@ -11,6 +11,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# The debug calls, and QEMU's exit port. Only for kernels that run tests.
+testing = []
+
 [dependencies]
 abi = { path = "../crates/abi" }
 kcore = { path = "../crates/kcore" }

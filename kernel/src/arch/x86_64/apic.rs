@@ -7,7 +7,7 @@ use core::arch::x86_64::_rdtsc;
 
 use kcore::device::Interrupt;
 
-use super::cpu::{self, Msr, read_msr};
+use super::cpu::{self, Msr, Speeds, read_msr};
 use super::port;
 use super::serial::report;
 use crate::cell::KernelCell;
@@ -48,13 +48,20 @@ unsafe fn write(msr: Msr, value: u64) {
     unsafe { cpu::write_msr(msr, value) };
 }
 
-/// Turns the controller and its timer on. Returns how far the timer counts in
-/// one turn of a Thread. The steps and their order come from
-/// `docs/design/threads.md`.
+/// How fast time passes for the kernel and for programs.
+pub struct Time {
+    /// How far the timer counts in one turn of a Thread.
+    pub turn: u64,
+    /// How often the counter that `rdtsc` reads counts in one second. Never 0.
+    pub clock_rate: u64,
+}
+
+/// Turns the controller and its timer on, and finds out how fast the timer and the
+/// CPU's counter run. The steps and their order come from `docs/design/threads.md`.
 ///
 /// # Errors
-/// If the CPU has no x2APIC, or the speed of the timer cannot be measured.
-pub fn start() -> Result<u64, &'static str> {
+/// If the CPU has no x2APIC, or one of the two speeds cannot be found out.
+pub fn start() -> Result<Time, &'static str> {
     if !cpu::features().x2apic {
         return Err("the CPU has no x2APIC");
     }
@@ -73,18 +80,25 @@ pub fn start() -> Result<u64, &'static str> {
     // SAFETY: a valid setting. The timer is masked.
     unsafe { write(Msr::TimerDivide, DIVIDE_BY_1) };
 
-    let (per_second, source) = match cpu::timer_clock() {
-        Some(clock) => (clock, "says the CPU"),
+    let (Speeds { timer, counter }, source) = match cpu::speeds() {
+        Some(speeds) => (speeds, "says the CPU"),
         None => (measure()?, "measured"),
     };
-    report!("locOS: the timer counts {per_second} times per second, {source}");
-    let turn = per_second / TURNS_PER_SECOND;
+    report!("locOS: the timer counts {timer} times per second, {source}");
+    report!("locOS: the clock counts {counter} times per second, {source}");
+    if counter == 0 {
+        return Err("the CPU's counter has an impossible speed");
+    }
+    let turn = timer / TURNS_PER_SECOND;
     if turn == 0 || turn > u64::from(u32::MAX) {
         return Err("the timer has an impossible speed");
     }
     // SAFETY: fires once each time it is started. The interrupt has a handler.
     unsafe { write(Msr::LvtTimer, TIMER) };
-    Ok(turn)
+    Ok(Time {
+        turn,
+        clock_rate: counter,
+    })
 }
 
 /// Returns the number of this controller, for those who send it interrupts.
@@ -144,25 +158,33 @@ fn finish_old_interrupts() {
     }
 }
 
-/// Measures how far the timer counts in a second, with the old PC timer (PIT).
+/// Measures how far the timer and the CPU's counter count in a second, with the old PC
+/// timer (PIT).
 ///
 /// # Errors
 /// If the PIT does not run. Some computers have it turned off.
-fn measure() -> Result<u64, &'static str> {
-    // Something outside the kernel can hold up the CPU during a measurement,
-    // which makes the result too large. So the smallest one is the best.
-    let mut best = measure_once()?;
-    for _ in 0..2 {
-        best = best.min(measure_once()?);
-    }
-    Ok(best)
+fn measure() -> Result<Speeds, &'static str> {
+    // Something outside the kernel can hold up the CPU. At the start of a measurement
+    // that makes the results too small, and later too large. So the middle one of three
+    // counts, for each of the two by itself.
+    let results = [measure_once()?, measure_once()?, measure_once()?];
+    Ok(Speeds {
+        timer: middle(results.map(|speeds| speeds.timer)),
+        counter: middle(results.map(|speeds| speeds.counter)),
+    })
+}
+
+/// Returns the number that is neither the smallest nor the largest.
+fn middle(mut numbers: [u64; 3]) -> u64 {
+    numbers.sort_unstable();
+    numbers[1]
 }
 
 /// Does one measurement, which takes 10 ms.
 ///
 /// # Errors
 /// As [`measure`].
-fn measure_once() -> Result<u64, &'static str> {
+fn measure_once() -> Result<Speeds, &'static str> {
     /// How often the PIT counts in a second.
     const PIT_CLOCK: u64 = 1_193_182;
     /// How far it counts here: 10 ms.
@@ -195,21 +217,31 @@ fn measure_once() -> Result<u64, &'static str> {
         unsafe { port::write_u8(port, value) };
     }
     set_timer(u64::from(u32::MAX));
+    // SAFETY: every CPU with 64-bit mode has this counter.
+    let start = unsafe { _rdtsc() };
     if read_gate() & FINISHED != 0 {
         return Err("the old PC timer is missing, so the new one cannot be measured");
     }
-    // SAFETY: every CPU with 64-bit mode has this counter.
-    let start = unsafe { _rdtsc() };
-    while read_gate() & FINISHED == 0 {
+    let cycles = loop {
+        let is_finished = read_gate() & FINISHED != 0;
         // SAFETY: as above.
-        let now = unsafe { _rdtsc() };
-        if now.wrapping_sub(start) > LIMIT {
+        let cycles = unsafe { _rdtsc() }.wrapping_sub(start);
+        if cycles > LIMIT {
             return Err("the old PC timer does not count, so the new one cannot be measured");
         }
-    }
+        if is_finished {
+            break cycles;
+        }
+    };
     let counted = elapsed();
     set_timer(0);
-    Ok(counted * PIT_CLOCK / u64::from(COUNT))
+    // Neither product can overflow: `counted` has 32 bits, and `cycles` is at most
+    // `LIMIT`.
+    let per_second = |count: u64| count * PIT_CLOCK / u64::from(COUNT);
+    Ok(Speeds {
+        timer: per_second(counted),
+        counter: per_second(cycles),
+    })
 }
 
 /// Sets the timer to fire after `count`, or never if it is 0.

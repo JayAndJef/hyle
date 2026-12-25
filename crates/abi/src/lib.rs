@@ -62,9 +62,9 @@ pub mod number {
     pub const PORT_IN: u64 = 26;
     /// Writes to an I/O port.
     pub const PORT_OUT: u64 = 27;
-    /// Sends one byte to the serial port. Only in debug builds of the kernel.
+    /// Sends one byte to the serial port. Only in kernels with the feature `testing`.
     pub const DEBUG_WRITE: u64 = 0xd000;
-    /// Ends QEMU and reports a result. Only in debug builds of the kernel.
+    /// Ends QEMU and reports a result. Only in kernels with the feature `testing`.
     pub const DEBUG_EXIT: u64 = 0xd001;
 }
 
@@ -104,11 +104,14 @@ pub mod rights {
 /// The label of a message that the kernel sends about a fault.
 pub const FAULT: u64 = 0xfa17;
 
-/// The bits of the register that says what has arrived with a message. The others
-/// are 0 and may get a meaning later.
+/// The bits of the register that says what has arrived. The others are 0 and may get
+/// a meaning later.
 pub mod arrived {
     /// A capability is in the slot that the receiver has named.
     pub const CAPABILITY: u64 = 1;
+    /// This is a signal, and not a message. The bits of the Notification are where
+    /// the badge would be.
+    pub const SIGNAL: u64 = 2;
 }
 
 /// A slot as a program names it: `table:index`.
@@ -163,18 +166,51 @@ impl SlotName {
     }
 }
 
-/// An Untyped of device memory in the boot information.
+/// An Untyped in the boot information, of RAM or of device memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
-pub struct DeviceBlock {
+pub struct UntypedBlock {
     /// Its physical address.
     pub start: u64,
     /// Its size as a power of two.
     pub size: u64,
 }
 
-/// What the kernel tells the first program about its capabilities. It fills one
-/// Page, whose address is in `rdi` when the program starts.
+/// Where the pixels of the screen are, and how a pixel is made up. Everything is 0 if
+/// there is no screen.
+///
+/// Each pixel is one number, in which every colour has some of the bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Screen {
+    /// The physical address of the first pixel, at the top left. It need not be at the
+    /// start of a Page.
+    pub address: u64,
+    /// How many pixels there are in a row.
+    pub width: u64,
+    /// How many rows there are.
+    pub height: u64,
+    /// How many bytes there are from the start of one row to the start of the next.
+    pub row_size: u64,
+    /// The size of a pixel.
+    pub bits_per_pixel: u64,
+    /// The position of the lowest bit of red.
+    pub red_shift: u64,
+    /// How many bits red has.
+    pub red_size: u64,
+    /// The position of the lowest bit of green.
+    pub green_shift: u64,
+    /// How many bits green has.
+    pub green_size: u64,
+    /// The position of the lowest bit of blue.
+    pub blue_shift: u64,
+    /// How many bits blue has.
+    pub blue_size: u64,
+}
+
+/// What the kernel tells the first program about its capabilities and the computer. It
+/// lies at the start of two Pages, whose address is in `rdi` when the program starts.
+/// The rest of them is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct BootInfo {
@@ -188,16 +224,29 @@ pub struct BootInfo {
     pub device_count: u64,
     /// The physical address of the firmware's root table (RSDP), or 0.
     pub firmware: u64,
-    /// The size of each Untyped of RAM as a power of two. The first is in slot
+    /// The address of the archive in the program's memory, or 0 if there is none.
+    pub archive: u64,
+    /// The size of the archive in bytes, or 0.
+    pub archive_size: u64,
+    /// How often the counter that `rdtsc` reads counts in one second. Never 0.
+    pub clock_rate: u64,
+    /// 1 if the processor promises that this counter always runs at the same speed,
+    /// otherwise 0.
+    pub clock_is_steady: u64,
+    /// The screen.
+    pub screen: Screen,
+    /// Each Untyped of RAM, largest first. The first is in slot
     /// [`BootInfo::FIRST_UNTYPED`], and the others follow.
-    pub untyped: [u64; Self::MAX_UNTYPED],
+    pub untyped: [UntypedBlock; Self::MAX_UNTYPED],
     /// Each Untyped of device memory. They are in the slots after those of RAM.
-    pub devices: [DeviceBlock; Self::MAX_DEVICES],
+    pub devices: [UntypedBlock; Self::MAX_DEVICES],
 }
 
 impl BootInfo {
     /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0002;
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0003;
+    /// The size of the Pages that hold it, in bytes.
+    pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
     pub const TABLE: u32 = 1;
     /// The slot with the capability for the program's Thread.
@@ -286,11 +335,14 @@ pub enum Error {
     OutOfRange,
     /// The computer has no such interrupt, or it cannot be used in this way.
     InvalidInterrupt,
+    /// Another Thread waits for signals of this Notification, in a way that excludes
+    /// this call.
+    NotificationInUse,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -319,6 +371,7 @@ impl Error {
         Self::NoReply,
         Self::OutOfRange,
         Self::InvalidInterrupt,
+        Self::NotificationInUse,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -336,11 +389,50 @@ impl Error {
 }
 
 /// Checked here, because programs may be compiled apart from the kernel.
-const _: () = assert!(size_of::<BootInfo>() <= 4096);
+const _: () = assert!(size_of::<BootInfo>() <= BootInfo::SPACE);
 
 #[cfg(test)]
 mod tests {
+    use core::mem::offset_of;
+
     use super::*;
+
+    #[test]
+    fn the_boot_information_lies_as_in_the_specification() {
+        let offsets = [
+            offset_of!(BootInfo, magic),
+            offset_of!(BootInfo, slots),
+            offset_of!(BootInfo, untyped_count),
+            offset_of!(BootInfo, device_count),
+            offset_of!(BootInfo, firmware),
+            offset_of!(BootInfo, archive),
+            offset_of!(BootInfo, archive_size),
+            offset_of!(BootInfo, clock_rate),
+            offset_of!(BootInfo, clock_is_steady),
+            offset_of!(BootInfo, screen.address),
+            offset_of!(BootInfo, screen.width),
+            offset_of!(BootInfo, screen.height),
+            offset_of!(BootInfo, screen.row_size),
+            offset_of!(BootInfo, screen.bits_per_pixel),
+            offset_of!(BootInfo, screen.red_shift),
+            offset_of!(BootInfo, screen.red_size),
+            offset_of!(BootInfo, screen.green_shift),
+            offset_of!(BootInfo, screen.green_size),
+            offset_of!(BootInfo, screen.blue_shift),
+            offset_of!(BootInfo, screen.blue_size),
+            offset_of!(BootInfo, untyped),
+        ];
+        // Every field before the lists is one number.
+        for (position, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(offset, position * 8, "field {position}");
+        }
+        assert_eq!(offset_of!(UntypedBlock, start), 0);
+        assert_eq!(offset_of!(UntypedBlock, size), 8);
+        assert_eq!(offset_of!(BootInfo, untyped), 160);
+        assert_eq!(offset_of!(BootInfo, devices), 160 + 200 * 16);
+        assert_eq!(size_of::<BootInfo>(), 5760);
+        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0003);
+    }
 
     #[test]
     fn errors_are_numbered_as_in_the_specification() {
@@ -349,7 +441,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(29), None);
+        assert_eq!(Error::from_number(30), None);
     }
 
     #[test]

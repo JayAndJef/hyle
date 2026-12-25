@@ -26,7 +26,7 @@ use super::model::{
     State, Step, Thread, Tree, entry_address,
 };
 use super::wires::{interrupt, sources};
-use super::{ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, REPLY_RECV, SIGNAL};
+use super::{ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, RECV, REPLY_RECV, SIGNAL};
 
 /// The calls that the tests make. Slots are given by address, and the caller has
 /// found them with `find` first.
@@ -139,16 +139,22 @@ pub mod offset {
     pub const BADGE: u64 = 504;
     /// Four words about a fault.
     pub const WORDS: u64 = 512;
-    pub const UNUSED: u64 = 544;
+    /// The Notification that it uses in `recv`, plus 1.
+    pub const NOTIFICATION: u64 = 544;
+    pub const UNUSED: u64 = 552;
     pub const END: u64 = 2048;
     /// In an Endpoint or Notification: the first Thread that waits, plus 1. In a
-    /// Reply: its Thread, plus 1.
+    /// Notification also the one that uses it in `recv`. In a Reply: its Thread,
+    /// plus 1.
     pub const FIRST: u64 = 48;
     /// In a Notification: the bits.
     pub const BITS: u64 = 56;
     /// Where the back link of an entry is, counted from the entry.
     pub const BACK_LINK: u64 = 4096;
 }
+
+/// The number of the state Receiving.
+const RECEIVING: u64 = 6;
 
 /// Stops a walk that would never end because the links form a loop.
 const MOST_SLOTS: usize = 100_000;
@@ -292,6 +298,17 @@ impl Real {
         queues
     }
 
+    /// Returns the Thread that uses a Notification in `recv`. "The state of the Thread
+    /// in byte 48 says what it means. If it is Receiving, it is the one receiver." Such a
+    /// Thread names the Notification too. If it does not, this must be a ring.
+    fn receiver_of(&self, object: u64, threads: &BTreeSet<u64>) -> Option<u64> {
+        let first = self.ram.read(object + offset::FIRST).checked_sub(1)?;
+        let receives =
+            threads.contains(&first) && self.ram.read(first + offset::STATE) == RECEIVING;
+        let names = |thread| self.ram.read(thread + offset::NOTIFICATION);
+        (receives && names(first) == object + 1).then_some(first)
+    }
+
     /// Follows the ring of Threads that wait at an Endpoint or Notification. "The
     /// last Thread's `next` is the first one, and the first one's `previous` is the
     /// last."
@@ -302,6 +319,9 @@ impl Real {
         nonsense: &mut Vec<String>,
     ) -> Vec<u64> {
         let mut ring = Vec::new();
+        if self.receiver_of(object, threads).is_some() {
+            return ring;
+        }
         let mut next = self.ram.read(object + offset::FIRST).checked_sub(1);
         while let Some(thread) = next {
             if !threads.contains(&thread) || ring.contains(&thread) {
@@ -365,6 +385,17 @@ impl Real {
             if !ring.is_empty() {
                 seen.waiting.insert(object, ring);
             }
+            if let Some(receiver) = self.receiver_of(object, &threads) {
+                seen.receivers.insert(object, receiver);
+            }
+        }
+        for thread in &threads {
+            let names = self.ram.read(thread + offset::NOTIFICATION);
+            let mut pairs = seen.receivers.iter();
+            let used = pairs.find(|(_, receiver)| *receiver == thread);
+            if names != used.map_or(0, |(object, _)| object + 1) {
+                nonsense.push(format!("Thread {thread:#x} names {names:#x} - 1"));
+            }
         }
         seen.nonsense.append(&mut nonsense);
     }
@@ -381,7 +412,7 @@ impl Real {
         let [one, two, three, four] = words;
         let (at, reply) = (stored(state.at()), stored(state.reply()));
         let expected = [at, reply, badge, one, two, three, four];
-        let mut found = (offset::AT..offset::UNUSED).step_by(8);
+        let mut found = (offset::AT..offset::NOTIFICATION).step_by(8);
         let wrong = expected
             .into_iter()
             .any(|value| Some(value) != found.next().map(|byte| self.ram.read(thread + byte)));
@@ -827,7 +858,7 @@ impl Kernel for Real {
                 badge,
                 words: [0, 8, 16, 24].map(|byte| word(offset::WORDS + byte)),
             },
-            6 => State::Receiving {
+            RECEIVING => State::Receiving {
                 at,
                 reply: word(offset::REPLY).checked_sub(1),
             },
@@ -988,6 +1019,14 @@ pub enum Bug {
     LostFaultGoesOn,
     /// `sweep` takes a dying Endpoint only after older containers.
     EndpointsWaitBehindTables,
+    /// `recv` takes a message although bits of its Notification are set.
+    MessagesHideSignals,
+    /// A receiver is not told that it got a signal and not a message.
+    SignalLooksLikeMessage,
+    /// A Notification stays in use after the wait of its receiver.
+    NotificationStaysUsed,
+    /// A receiver whose Notification dies gets an error.
+    LostNotificationEndsWait,
     /// A device Page is mapped like RAM, with caching.
     DevicePageIsCached,
     /// A narrowed range becomes a sibling of its source.
@@ -1014,7 +1053,7 @@ pub enum Bug {
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 51] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -1051,6 +1090,10 @@ impl Bug {
         Self::LostReplySaysCancelled,
         Self::LostFaultGoesOn,
         Self::EndpointsWaitBehindTables,
+        Self::MessagesHideSignals,
+        Self::SignalLooksLikeMessage,
+        Self::NotificationStaysUsed,
+        Self::LostNotificationEndsWait,
         Self::DevicePageIsCached,
         Self::NarrowIsSibling,
         Self::NarrowIgnoresSource,
@@ -1138,6 +1181,8 @@ impl Pretend {
             let received = matches!(then.state, State::Receiving { .. }) && !now.state.waits();
             let is_woken = then.state.waits() && now.state == State::Ready;
             let has_failed = now.registers[format.number] != 0;
+            let used = before.notification_of(address);
+            let lost = used.filter(|_| after.notification_of(address).is_none());
             let registers = &mut change.thread(address).registers;
             match bug {
                 Bug::MessageHasNoBadge if received && !has_failed => registers[format.badge] = 0,
@@ -1163,6 +1208,19 @@ impl Pretend {
                 {
                     registers[format.number] = Error::Cancelled.number();
                 }
+                Bug::SignalLooksLikeMessage if now.registers[format.arrived] == 2 => {
+                    registers[format.arrived] = 0;
+                }
+                Bug::NotificationStaysUsed if !now.state.waits() => {
+                    if let Some(notification) = lost {
+                        change.use_notification(notification, address);
+                    }
+                }
+                Bug::LostNotificationEndsWait
+                    if lost.is_some() && matches!(now.state, State::Receiving { .. }) =>
+                {
+                    change.cancel(address);
+                }
                 Bug::WokenGetsNewTurn if is_woken => {
                     change.thread(address).left = Some(self.turn);
                 }
@@ -1177,6 +1235,30 @@ impl Pretend {
         if bug == Bug::LastIsServedFirst {
             change.serve_newcomers_first(before);
         }
+    }
+
+    /// Clears the bits that the current Thread would find in `recv` or `reply_recv`, if
+    /// a message waits too. Returns the Notification and the bits.
+    fn hide_signals(&mut self, registers: &[u64; REGISTERS]) -> Option<(u64, u64)> {
+        let format = self.format;
+        if !matches!(registers[format.number], RECV | REPLY_RECV) {
+            return None;
+        }
+        let caller = self.model.current()?;
+        let object = |name| {
+            let slot = self.model.named(caller, name).ok()?;
+            self.model.cap(slot).map(|cap| cap.address)
+        };
+        let endpoint = object(registers[format.arguments[0]])?;
+        let notification = object(registers[format.arrived])?;
+        let first = *self.model.waiting_at(endpoint).first()?;
+        let state = self.model.thread(first)?.state;
+        let bits = self.model.bits(notification);
+        if bits == 0 || matches!(state, State::Receiving { .. }) {
+            return None;
+        }
+        self.model.sabotage().forget_bits(notification, bits);
+        Some((notification, bits))
     }
 
     /// Makes one of the calls of M5 wrongly, if this stand-in has a bug there.
@@ -1434,7 +1516,12 @@ impl Kernel for Pretend {
         if (NARROW..=PORT_OUT).contains(&number) {
             return self.device_call(&before, registers);
         }
+        let hidden = self.has(Bug::MessagesHideSignals);
+        let hidden = hidden.then(|| self.hide_signals(registers)).flatten();
         self.model.handle();
+        if let Some((notification, bits)) = hidden {
+            self.model.sabotage().set_bits(notification, bits);
+        }
         self.spoil_messages(&before);
         let (Some(caller), Manner::Buggy(bug)) = (caller, self.manner) else {
             return None;

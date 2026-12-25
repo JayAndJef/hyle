@@ -47,6 +47,7 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `NotConfigured` | The Thread has no CapTable or no AddressSpace |
 | `MissingRight` | The capability lacks the right that the call needs |
 | `ReplyInUse` | The Reply is connected to a caller, or another Thread waits to receive with it |
+| `NotificationInUse` | Another Thread waits for signals of this Notification, in a way that excludes this call |
 | `NoCaller` | No Thread waits for the answer of this Reply |
 | `Cancelled` | The wait has ended, and no message has passed |
 | `NoReply` | The message has arrived, but no answer will come |
@@ -206,11 +207,11 @@ Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start
 
 ## send, call and recv
 
-`send(endpoint, message, capability)` passes a message to a Thread that receives at this Endpoint. `call` does the same and then waits for an answer, which it returns. `recv(endpoint, reply, target)` receives a message. [Messages](messages.md) explains what they do, and [Calling the kernel](abi.md#messages) where the parts of a message go.
+`send(endpoint, message, capability)` passes a message to a Thread that receives at this Endpoint. `call` does the same and then waits for an answer, which it returns. `recv(endpoint, reply, target, notification)` receives a message, or a signal. [Messages](messages.md) explains what they do, and [Calling the kernel](abi.md#messages) where the parts of a message go.
 
-Here `capability` is the slot of a capability to send along, `target` the slot for one that arrives, and `reply` the slot of a Reply. Each of these can be 0 for none. `call` has a `target` too, for a capability that comes with the answer.
+Here `capability` is the slot of a capability to send along, `target` the slot for one that arrives, `reply` the slot of a Reply, and `notification` the slot of a Notification whose signals also end the wait. Each of these can be 0 for none. `call` has a `target` too, for a capability that comes with the answer.
 
-As for every call, all slots are looked up first, in the order `endpoint`, `reply`, `capability`. Only then come the checks of what they hold.
+As for every call, all slots are looked up first, in the order `endpoint`, `reply`, `capability`, `notification`. Only then come the checks of what they hold.
 
 Checks of `send` and `call`, in order:
 
@@ -223,6 +224,7 @@ Checks of `recv`, in order:
 1. `endpoint` holds an Endpoint: `EmptySlot`, `WrongKind`.
 2. It has the Read right: `MissingRight`.
 3. If `reply` is not 0: the slot holds a Reply (`EmptySlot`, `WrongKind`) that no Thread uses (`ReplyInUse`).
+4. If `notification` is not 0: the slot holds a Notification (`EmptySlot`, `WrongKind`) with the Read right (`MissingRight`), and no Thread waits there, neither in `wait` nor in a `recv` or `reply_recv` that has named it (`NotificationInUse`).
 
 `target` is not looked up in advance. If it cannot take the capability when one comes, the message arrives without it.
 
@@ -234,7 +236,7 @@ After the checks, `send` can still fail with `Cancelled`, `recv` with `Cancelled
 
 Checks, in order: `reply` holds a Reply (`EmptySlot`, `WrongKind`). If `capability` is not 0, its slot holds a capability that can be copied (`EmptySlot`, `CannotCopy`). A caller is connected (`NoCaller`).
 
-`reply_recv(endpoint, reply, message, capability, target)` is `reply` followed by `recv` with the same Reply, in one call. It first makes the checks 1 and 2 of `recv`, then those of `reply`. A missing caller is not an error here, because a caller can disappear at any time and the server must go on. But if another Thread waits to receive with this Reply, the error is `ReplyInUse`. If any check fails, nothing has been sent.
+`reply_recv(endpoint, reply, message, capability, target, notification)` is `reply` followed by `recv` with the same Reply, in one call. It first makes the checks 1 and 2 of `recv`, then those of `reply`, then check 4 of `recv`. A missing caller is not an error here, because a caller can disappear at any time and the server must go on. But if another Thread waits to receive with this Reply, the error is `ReplyInUse`, in the place of `NoCaller`: after the checks of `capability`, and before check 4. If any check fails, nothing has been sent. If bits of the Notification are set already, the answer is sent first, and then the call returns the signal.
 
 ## signal and wait
 
@@ -242,7 +244,7 @@ Checks, in order: `reply` holds a Reply (`EmptySlot`, `WrongKind`). If `capabili
 
 `wait(notification)` returns the bits that are set and clears them, or waits until some are. The capability needs the Read right. It can fail with `Cancelled`.
 
-Checks of both, in order: the slot holds a Notification (`EmptySlot`, `WrongKind`), it has the right (`MissingRight`).
+Checks of both, in order: the slot holds a Notification (`EmptySlot`, `WrongKind`), it has the right (`MissingRight`). For `wait` also: no receiver [uses it](messages.md#waiting-for-a-message-or-a-signal) (`NotificationInUse`).
 
 ## narrow
 

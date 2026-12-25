@@ -16,7 +16,7 @@ mod trust;
 use std::process::ExitCode;
 
 use clap::Parser;
-use qemu::Firmware;
+use qemu::{Build, Firmware};
 
 /// The result of a step. The error is the reason, written for the reader.
 type Result<T = ()> = std::result::Result<T, String>;
@@ -47,6 +47,9 @@ enum Command {
         /// Boot through UEFI instead of BIOS
         #[arg(long)]
         uefi: bool,
+        /// Compile the kernel and the test program with optimisations
+        #[arg(long)]
+        release: bool,
     },
 }
 
@@ -70,13 +73,22 @@ fn run(command: &Command) -> Result {
         Command::Gate { name } => gates::run_one(name),
         Command::Docs => docs::build().map(|summary| println!("{summary}")),
         Command::Trust => trust::print_report(),
-        Command::Qemu { times, uefi } => {
+        Command::Qemu {
+            times,
+            uefi,
+            release,
+        } => {
             let firmware = if *uefi {
                 Firmware::Uefi
             } else {
                 Firmware::Bios
             };
-            qemu::boot(*times, firmware).map(|summary| println!("{summary}"))
+            let build = if *release {
+                Build::Release
+            } else {
+                Build::Debug
+            };
+            qemu::boot(*times, firmware, build).map(|summary| println!("{summary}"))
         }
     }
 }

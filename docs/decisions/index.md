@@ -36,7 +36,7 @@ A message is a label, four 64-bit words in registers, and at most one capability
 
 ## 9. Capability tables are flat
 
-A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server keeps one capability for each 4 KiB page it hands out, so that it can take the page back. Its slots use about 1.6% of that RAM.
+A table is an array of 64-byte slots, with a fixed size chosen when it is created. Slot 0 is the table's header, so index 0 is never valid. This is simpler than seL4's nested tables. The cost is that a table cannot grow, and a memory server keeps one capability for each 4 KiB page it hands out, so that it can take the page back. Its slots use about 1.6% of that RAM. If the server wants to reuse single Pages, each one needs an Untyped of its own, and so a second slot. That makes 3.1%.
 
 ## 10. Deleting a capability leaves its copies working
 
@@ -60,7 +60,7 @@ The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use 
 
 ## 15. CPU-specific code lives only in `kernel/src/arch`
 
-`kcore` and `abi` must also compile for ARM, which keeps a port possible.
+`kcore`, `abi` and `archive` must also compile for ARM, which keeps a port possible.
 
 ## 16. seL4's manual is a reference; its kernel source is not copied
 
@@ -80,7 +80,7 @@ Servers build those from kernel objects. A server tells its callers apart by bad
 
 ## 20. Agents are used mainly to check each other
 
-At most three run at once. The core is small and tightly connected, so more would get in each other's way.
+There is no limit on how many run at once. The core is small and tightly connected, so agents that change code at the same time work on separate files. Only the lead session runs QEMU, one VM at a time.
 
 ## 21. All documentation follows one writing guide
 
@@ -279,3 +279,23 @@ seL4 masks a line at the first interrupt, whatever its kind. The I/O APIC forget
 A program chooses the addresses that it gives to the kernel, so each must be checked to lie in the programs' half. A `ProgramAddr` can only be made by that check, so no function can forget it. There is no type for the kernel's own addresses. They are a few constants and what the kernel calculates from them, and nobody else can choose them.
 
 *Added after M5.*
+
+## 54. A receiver names a Notification in each call
+
+`recv` and `reply_recv` can name a Notification, whose signals end the wait too. In seL4, a Notification is *bound* to a Thread once, and then every receive of that Thread hears its signals. With a slot in each call, the kernel needs no calls to bind and unbind, and a Thread can wait for different Notifications at different Endpoints. The cost is one more register, and that a server has to set it again before each call.
+
+A signal comes before a waiting message, as in seL4. Otherwise clients that send all the time could hide an interrupt for ever.
+
+*Added in M6.*
+
+## 55. Other programs come in an archive
+
+The bootloader could load each program as a file of its own. Then the kernel would have to pass on a list of any length, with names. With one archive, it passes on one address and one size, and does not look inside. The archive has its own format instead of `tar` or `cpio`, because files at multiples of 4,096 can be mapped without copying, and because a reader for it is short enough to test completely.
+
+*Added in M6.*
+
+## 56. Debug calls depend on a feature, not on the kind of build
+
+Before, they existed in every debug build. So nobody could run several programs on a debug kernel without letting each of them stop the computer, and no test could run on a release kernel. The feature `testing` separates the two questions.
+
+*Added in M6.*

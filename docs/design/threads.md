@@ -21,7 +21,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 |---|---|---|
 | System call | `calls::handle` | Cannot happen |
 | Non-maskable interrupt, double fault, machine check | Report and stop the computer | The same |
-| Any other fault, also a debug exception | `fault`, which [tells a handler](messages.md#faults) or stops the Thread. Debug builds report it if nobody is told | Report and stop the computer |
+| Any other fault, also a debug exception | `fault`, which [tells a handler](messages.md#faults) or stops the Thread. The kernel reports it if nobody is told | Report and stop the computer |
 | Timer | Acknowledge | Only [while the kernel sleeps](devices.md#waiting-for-interrupts), and then handled as if from a program. At any other time interrupts are off, so the kernel reports it and stops the computer |
 | A device's interrupt | [`interrupt`](devices.md#what-to-do-with-an-interrupt), then acknowledge | The same |
 | Spurious interrupt of the controller | Acknowledge only if it was a real one | The same |
@@ -48,8 +48,8 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 272, 280 | The next and the previous Thread in the queue, stored like the links of a slot |
 | 288 to 479 | 24 words of saved registers. x86-64 uses 22 |
 | 480 | The rest of its turn, in units of the timer |
-| 488 to 543 | [What it waits for](messages.md#one-waiting-place-per-thread) |
-| 544 to 2,047 | Not used, all zero |
+| 488 to 551 | [What it waits for](messages.md#one-waiting-place-per-thread) |
+| 552 to 2,047 | Not used, all zero |
 
 A Thread made by retype is all zero, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write the initial ones from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel.
 
@@ -226,7 +226,7 @@ The kernel uses the timer in the processor's own interrupt controller (APIC), th
 
 The kernel remembers what the timer showed when it last looked. Step 3 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
 
-**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the smallest result. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
+**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the middle result. If something outside the kernel holds up the processor, a result can be too large or too small. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
 
 **Turning the controller on**, in this order, because the processor refuses or ignores other orders:
 

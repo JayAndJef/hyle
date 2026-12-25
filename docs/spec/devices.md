@@ -5,7 +5,7 @@ A device driver is an ordinary program. It needs three things from the kernel: t
 **Not done:**
 
 - **Nothing limits what a device does by itself.** A device that writes to RAM on its own (DMA) can overwrite any RAM, also the kernel's. A device that sends interrupts as messages can send so many that nothing else runs, or one that stops the computer. So whoever controls such a device must be trusted like the kernel. Hardware that could limit this (an IOMMU) is not used.
-- A driver cannot ask for the physical address of a Page, which DMA needs.
+- No call returns the physical address of a Page, which DMA needs. A server can work it out from the [boot information](abi.md#boot-information) and the order in which it has made its Pages.
 - Large Pages, and caching that suits a screen's memory.
 
 ## Permissions without an object
@@ -36,7 +36,7 @@ Two kinds of capability name a range of numbers instead of an object in RAM:
 **After a signal, the driver must call `acknowledge`** before it hears of the same interrupt again. The order for a driver is:
 
 1. `bind`, and serve the device once. It may have called before, and some devices call only once until they are served.
-2. `wait`.
+2. `wait`, or `recv` with the Notification if it has clients too.
 3. Serve the device.
 4. `acknowledge`, and back to step 2.
 
@@ -72,7 +72,7 @@ The first program gets Untypeds of **device memory** for the physical addresses 
 - The kernel never reads, writes or clears device memory.
 - Pages of it are mapped without caching, so that every access reaches the device, in order.
 - An access to an address where no device is can stop the computer.
-- The boot information says at which physical address each of these Untypeds starts, and where the firmware's tables are. Those say which PCI device uses which line.
+- The boot information says at which physical address each of these Untypeds starts, where the screen is, and where the firmware's tables are. The tables say which PCI device uses which line.
 - A driver finds the address of its device in the device's configuration, and needs the Page at exactly that place. `retype` hands out addresses in order, so a server can split an Untyped into halves until it has the right piece.
 
 ## Example

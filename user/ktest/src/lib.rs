@@ -12,7 +12,7 @@ pub struct Output;
 impl fmt::Write for Output {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            // It fails only in a release build of the kernel, where nobody
+            // It fails only in a kernel without the feature `testing`, where nobody
             // could read the message.
             let _ = kernel::debug_write(byte);
         }

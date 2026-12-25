@@ -1256,6 +1256,9 @@ struct Parts {
     target: u64,
     /// The slot of the Reply for `recv` and `reply_recv`, or 0.
     reply: u64,
+    /// The slot of a Notification for `recv` and `reply_recv`, or 0. The other calls
+    /// find rubbish in its register.
+    notification: u64,
 }
 
 /// Fills the registers of the current Thread for a message call, and returns them.
@@ -1269,6 +1272,9 @@ fn prepare_message(os: &mut Os, number: u64, first: u64, parts: Parts) -> [u64; 
     registers[format.capability] = parts.capability;
     registers[format.target] = parts.target;
     registers[format.reply] = parts.reply;
+    if matches!(number, RECV | REPLY_RECV) {
+        registers[format.arrived] = parts.notification;
+    }
     registers[format.arguments[0]] = first;
     os.core.save_registers(&registers);
     registers
@@ -1328,6 +1334,7 @@ fn a_message_goes_through_the_registers_of_the_table() {
             capability: 1000,
             target: 25,
             reply: 11,
+            notification: 13,
         };
         let mut server = prepare_message(&mut os, RECV, 10, receives);
         handle_with(&mut os, 1);
@@ -1338,8 +1345,9 @@ fn a_message_goes_through_the_registers_of_the_table() {
             words: [1 << 63, 2, 3, u64::MAX],
             capability: 13,
             target: 26,
-            // `call` ignores this one.
+            // `call` ignores these.
             reply: 1000,
+            notification: 1000,
         };
         let mut caller = prepare_message(&mut os, CALL, 12, sends);
         handle_with(&mut os, 1);
@@ -1362,6 +1370,7 @@ fn a_message_goes_through_the_registers_of_the_table() {
             capability: 25,
             target: 27,
             reply: 11,
+            notification: 13,
         };
         let mut server = prepare_message(&mut os, REPLY_RECV, 10, answers);
         handle_with(&mut os, 1);
@@ -1393,6 +1402,55 @@ fn a_message_goes_through_the_registers_of_the_table() {
             server[place] = 0;
         }
         has_registers(&os, FIRST, server);
+    }
+}
+
+/// abi.md: "If `recv` or `reply_recv` returns a signal, `r15` is 2, `rdi` holds the
+/// bits, and `rsi`, `rdx`, `r10`, `r8`, `r9` and `r12` are 0. `r13` and `r14` are
+/// unchanged." Whether the signal comes before the call or while it waits.
+#[test]
+fn a_signal_goes_through_the_registers_of_the_table() {
+    for (machine, number) in [
+        (X86, RECV),
+        (X86, REPLY_RECV),
+        (ODD, RECV),
+        (ODD, REPLY_RECV),
+    ] {
+        for signal_first in [false, true] {
+            let mut os = Os::boot_on(machine);
+            let format = machine.registers;
+            let client = make_client(&mut os);
+            os.succeeds(COPY, &[13, 14, 2, 1 << 63 | 5]);
+            if signal_first {
+                os.succeeds(SIGNAL, &[14]);
+            }
+            let parts = Parts {
+                label: 99,
+                words: [98, 97, 96, 95],
+                capability: 13,
+                target: 25,
+                reply: 11,
+                notification: 13,
+            };
+            let mut expected = prepare_message(&mut os, number, 10, parts);
+            handle_with(&mut os, 1);
+            if !signal_first {
+                assert_eq!(leave(&mut os), Some(client));
+                os.succeeds(SIGNAL, &[14]);
+            }
+            for place in
+                format
+                    .words
+                    .into_iter()
+                    .chain([format.number, format.label, format.capability])
+            {
+                expected[place] = 0;
+            }
+            expected[format.badge] = 1 << 63 | 5;
+            expected[format.arrived] = abi::arrived::SIGNAL;
+            has_registers(&os, FIRST, expected);
+            os.check();
+        }
     }
 }
 
@@ -1437,6 +1495,7 @@ fn a_message_call_that_fails_changes_only_its_result() {
             capability: 13,
             target: 25,
             reply: 11,
+            notification: 13,
         };
         for number in SEND..=WAIT {
             // Slot 1 holds a CapTable.
@@ -1670,6 +1729,46 @@ fn a_name_fails_in_the_same_way_in_the_message_calls() {
             fails(number, 10, 0, name, error);
         }
     }
+    for (name, error) in wrong {
+        for number in [RECV, REPLY_RECV] {
+            let parts = Parts {
+                reply: 11,
+                notification: name,
+                ..Parts::default()
+            };
+            prepare_message(&mut os, number, 10, parts);
+            assert_eq!(os.call_as_prepared(1), error, "call {number}");
+        }
+    }
+}
+
+/// syscalls.md: "all slots are looked up first, in the order `endpoint`, `reply`,
+/// `capability`, `notification`. Only then come the checks of what they hold."
+#[test]
+fn the_slot_of_the_notification_is_found_last() {
+    let mut os = Os::boot();
+    make_client(&mut os);
+    let (past, empty) = (LAST + 1, inside(30, 1));
+    for (number, first, reply, capability, notification, error) in [
+        (RECV, empty, 0, 0, past, EMPTY_SLOT),
+        (RECV, 10, empty, 0, past, EMPTY_SLOT),
+        (RECV, 30, 30, past, empty, EMPTY_SLOT),
+        (RECV, 30, 30, past, past, INVALID_SLOT),
+        (REPLY_RECV, 10, empty, past, past, EMPTY_SLOT),
+        (REPLY_RECV, 10, 11, empty, past, EMPTY_SLOT),
+        (REPLY_RECV, 10, 11, past, empty, INVALID_SLOT),
+        // Slot 13 holds no Endpoint, and slot 30 nothing.
+        (REPLY_RECV, 13, 30, 30, past, INVALID_SLOT),
+    ] {
+        let parts = Parts {
+            capability,
+            reply,
+            notification,
+            ..Parts::default()
+        };
+        prepare_message(&mut os, number, first, parts);
+        assert_eq!(os.call_as_prepared(1), error, "call {number}: {parts:?}");
+    }
 }
 
 /// A caller without a CapTable cannot name anything.
@@ -1762,12 +1861,13 @@ fn the_operations_read_the_message_from_the_registers() {
         capability: 13,
         target: 25,
         reply: 11,
+        notification: 0,
     };
     let format = os.machine.registers;
     let words = |os: &Os, thread| format.words.map(|place| register(os, thread, place));
 
     prepare_message(&mut os, RECV, 10, parts);
-    assert_eq!(os.core.recv(endpoint, Some(reply)), Ok(()));
+    assert_eq!(os.core.recv(endpoint, Some(reply), None), Ok(()));
     assert_eq!(os.core.current(), None);
     assert_eq!(leave(&mut os), Some(client));
     prepare_message(&mut os, CALL, 12, parts);
@@ -1788,7 +1888,7 @@ fn the_operations_read_the_message_from_the_registers() {
     assert_eq!(os.core.reply(reply, None), Ok(()));
     assert_eq!(words(&os, client), [8, 9, 0, 0]);
     assert_eq!(os.core.reply(reply, None), Err(abi::Error::NoCaller));
-    assert_eq!(os.core.reply_recv(endpoint, reply, None), Ok(()));
+    assert_eq!(os.core.reply_recv(endpoint, reply, None, None), Ok(()));
     assert_eq!(os.core.current(), None);
     os.check();
 
@@ -2143,8 +2243,9 @@ fn any_message() -> impl Strategy<Value = Event> {
     let first = prop_oneof![5 => 10..=14_u64, 1 => any_name()];
     let parts = (0..2_u64, any::<[u64; 4]>(), optional(), optional());
     let reply = prop_oneof![1 => Just(0), 4 => Just(11), 1 => any_name()];
-    (SEND..=WAIT, first, parts, reply).prop_map(
-        |(number, first, (label, words, capability, target), reply)| {
+    let notification = prop_oneof![3 => Just(0), 3 => Just(13), 1 => any_name()];
+    (SEND..=WAIT, first, parts, reply, notification).prop_map(
+        |(number, first, (label, words, capability, target), reply, notification)| {
             // Slot 11 holds a Reply and slot 13 a Notification.
             let first = match number {
                 REPLY if first <= 14 => 11,
@@ -2157,6 +2258,7 @@ fn any_message() -> impl Strategy<Value = Event> {
                 capability,
                 target,
                 reply,
+                notification,
             };
             Event::Message(number, first, parts)
         },
@@ -2311,7 +2413,8 @@ proptest! {
                 let gone = os.core.current().is_none();
                 prop_assert_eq!(outcome == Outcome::NotCurrent, gone);
                 if let Outcome::Return(result) = outcome {
-                    prop_assert!(result <= 28);
+                    // The last error in the table of abi.md.
+                    prop_assert!(result <= 29);
                 }
             }
             os.core.charge(u64::from(steps));

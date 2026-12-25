@@ -644,8 +644,8 @@ fn check_dying_list(core: &Core, expected: u64) -> Result<(), Violation> {
     ensure(found == expected, 14, core.root())
 }
 
-/// How many Threads say that they are somewhere. The queues and Replies must hold
-/// as many.
+/// How many Threads say that they are somewhere. The queues, Replies and
+/// Notifications must hold as many.
 #[derive(Clone, Copy)]
 struct Threads {
     /// Those that are Ready.
@@ -654,6 +654,8 @@ struct Threads {
     waiting: u64,
     /// Those that name a Reply.
     connected: u64,
+    /// Those that wait to receive and name a Notification too.
+    receivers: u64,
 }
 
 /// Checks every Thread by itself (rules 16 to 18), and counts them.
@@ -662,6 +664,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
         ready: 0,
         waiting: 0,
         connected: 0,
+        receivers: 0,
     };
     let mut running: u64 = 0;
     let mut place = first_position(core);
@@ -670,8 +673,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
         let state = match cap {
             Cap::Thread { object } if is_first_for_object(core, at, cap) => {
                 let state = check_thread(core, object)?;
-                let has_reply = check_wait(core, object, state)?;
-                threads.connected = threads.connected.saturating_add(u64::from(has_reply));
+                check_wait(core, object, state, &mut threads)?;
                 state
             }
             Cap::Dying {
@@ -681,7 +683,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
                 let thread = at.slot.address();
                 let state = check_thread(core, thread)?;
                 ensure(state == State::Stopped, 16, at.slot)?;
-                let _has_reply = check_wait(core, thread, state)?;
+                check_wait(core, thread, state, &mut threads)?;
                 state
             }
             _ => State::Stopped,
@@ -720,8 +722,13 @@ fn check_thread(core: &Core, thread: PhysAddr) -> Result<State, Violation> {
 }
 
 /// Checks that the fields about waiting are those that belong to the state
-/// (rules 17 and 18), and returns whether the Thread names a Reply.
-fn check_wait(core: &Core, thread: PhysAddr, state: State) -> Result<bool, Violation> {
+/// (rules 17 and 18), and counts the Thread if it names a Reply or a Notification.
+fn check_wait(
+    core: &Core,
+    thread: PhysAddr,
+    state: State,
+    threads: &mut Threads,
+) -> Result<(), Violation> {
     let header = SlotAddr::in_container(thread, 0);
     let wait = message::load_raw_wait(core.mem(), thread);
     ensure((wait.place != 0) == is_at_object(state), 17, header)?;
@@ -735,7 +742,11 @@ fn check_wait(core: &Core, thread: PhysAddr, state: State) -> Result<bool, Viola
         _ => !has_reply,
     };
     ensure(is_right, 18, header)?;
-    Ok(has_reply)
+    let is_receiver = wait.notification != 0;
+    ensure(!is_receiver || state == State::Receiving, 18, header)?;
+    threads.connected = threads.connected.saturating_add(u64::from(has_reply));
+    threads.receivers = threads.receivers.saturating_add(u64::from(is_receiver));
+    Ok(())
 }
 
 /// Reports whether a Thread in this state waits until its message is received.
@@ -795,10 +806,11 @@ fn check_queue(
 }
 
 /// Checks every Endpoint, Notification and Reply, and that together they hold the
-/// Threads that wait there, each once (rules 15, 17 and 18).
+/// Threads that wait there or use them, each once (rules 15, 17 and 18).
 fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
     let mut waiting: u64 = 0;
     let mut connected: u64 = 0;
+    let mut receivers: u64 = 0;
     let mut place = first_position(core);
     while let Some(at) = place {
         let cap = core.cap(at.slot);
@@ -812,13 +824,22 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
                 let is_empty = message::load_raw_waiting(core.mem(), object) == 0;
                 let has_bits = message::load_bits(core.mem(), object) != 0;
                 ensure(is_empty || !has_bits, 17, SlotAddr::new(object))?;
-                waiting = check_ring(core, object, true, waiting, expected.waiting)?;
+                if let Some(names) = receiver_names(core, object) {
+                    let place = SlotAddr::new(object);
+                    ensure(names == encode_address(Some(object)), 18, place)?;
+                    receivers = receivers.saturating_add(1);
+                } else {
+                    waiting = check_ring(core, object, true, waiting, expected.waiting)?;
+                }
             }
             Cap::Dying { container, .. }
                 if matches!(container, Container::Endpoint | Container::Notification) =>
             {
                 let is_notification = container == Container::Notification;
                 let object = at.slot.address();
+                // A Notification with a receiver is finished at once.
+                let has_receiver = is_notification && receiver_names(core, object).is_some();
+                ensure(!has_receiver, 18, at.slot)?;
                 waiting = check_ring(core, object, is_notification, waiting, expected.waiting)?;
             }
             Cap::Reply { object } if is_first_for_object(core, at, cap) => {
@@ -833,7 +854,22 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
     // Every Thread that was found names the object where it was found. So if the
     // numbers are equal, no Thread names an object that does not hold it.
     ensure(waiting == expected.waiting, 17, core.root())?;
-    ensure(connected == expected.connected, 18, core.root())
+    ensure(connected == expected.connected, 18, core.root())?;
+    ensure(receivers == expected.receivers, 18, core.root())
+}
+
+/// Returns which Notification the first Thread at a Notification names as its
+/// receiver, as it is stored. `None` if that is no live Thread that waits to receive,
+/// or if it names none. Then the word must lead to a queue.
+fn receiver_names(core: &Core, notification: PhysAddr) -> Option<u64> {
+    let thread = linked(message::load_raw_waiting(core.mem(), notification))?;
+    if covering(core, thread.raw()) != Some(Cap::Thread { object: thread })
+        || thread::load_state(core.mem(), thread) != State::Receiving
+    {
+        return None;
+    }
+    let names = message::load_raw_wait(core.mem(), thread).notification;
+    (names != 0).then_some(names)
 }
 
 /// Checks that the bytes that a live Endpoint, Notification or Reply does not use
@@ -1273,11 +1309,15 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
+    use crate::calls::handle;
     use crate::mem::Window;
     use crate::mem::testing::{with_blocks, with_window};
+    use crate::message::{Wait, start_wait};
     use crate::ops::{Budget, Count, Progress};
     use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
-    use crate::testing::{BOOT_TABLES, INTERRUPTS, MACHINE, PORTS, Program, RAM, with_program};
+    use crate::testing::{
+        BOOT_TABLES, INTERRUPTS, MACHINE, PORTS, Program, RAM, steps, with_program,
+    };
 
     const START: u64 = 0x10_0000;
 
@@ -1989,12 +2029,14 @@ mod tests {
     }
 
     /// Where a Thread has the rest of its turn, the object where it waits, its Reply,
-    /// the badge of its message, and the words about its fault.
+    /// the badge of its message, the words about its fault, and the Notification whose
+    /// receiver it is.
     const REST: u64 = 480;
     const PLACE: u64 = 488;
     const REPLY: u64 = 496;
     const BADGE: u64 = 504;
     const WORDS: u64 = 512;
+    const RECEIVES_FROM: u64 = 544;
     /// Where an Endpoint, Notification or Reply names a Thread, and where a
     /// Notification has its bits.
     const WAITING: u64 = 48;
@@ -2027,8 +2069,7 @@ mod tests {
             run(&mut program, 13);
             program.core.call(handler, None).unwrap();
             assert_eq!(program.core.schedule(), Some(program.object(2)));
-            let reply = at(&program, 25);
-            program.core.recv(handler, Some(reply)).unwrap();
+            receive(&mut program, 20, 25);
             for index in [10, 11] {
                 run(&mut program, index);
                 program.core.send(handler, None).unwrap();
@@ -2036,8 +2077,7 @@ mod tests {
             run(&mut program, 15);
             assert!(program.core.fault([14, 0, 0, 0]));
             run(&mut program, 12);
-            let (endpoint, reply) = (at(&program, 21), at(&program, 24));
-            program.core.recv(endpoint, Some(reply)).unwrap();
+            receive(&mut program, 21, 24);
             run(&mut program, 14);
             program.core.wait(at(&program, 22)).unwrap();
             assert_eq!(program.core.schedule(), Some(program.object(2)));
@@ -2052,6 +2092,47 @@ mod tests {
         program.core.start(program.slot(index)).unwrap();
         assert_eq!(program.core.schedule(), Some(program.object(index)));
         program.core.save_registers(&[0; crate::machine::REGISTERS]);
+    }
+
+    /// Lets the current Thread receive at the Endpoint in slot `endpoint`, with the
+    /// Reply in slot `reply`.
+    fn receive(program: &mut Program, endpoint: u64, reply: u64) {
+        let format = MACHINE.registers;
+        let mut registers = [0; crate::machine::REGISTERS];
+        registers[format.number] = abi::number::RECV;
+        registers[format.arguments[0]] = endpoint;
+        registers[format.reply] = reply;
+        let receiver = program.core.current().unwrap();
+        program.core.save_registers(&registers);
+        assert_eq!(handle(&mut program.core, &mut steps(1)), None);
+        let result = thread::load_register(program.core.mem(), receiver, format.number);
+        assert_eq!(result, 0, "the call failed");
+    }
+
+    /// The same as [`with_waiting`], and these besides:
+    ///
+    /// | Slot | Holds |
+    /// |---|---|
+    /// | 16 | A Thread that waits to receive at the Endpoint in slot 27, and is the receiver of the Notification in slot 28 |
+    /// | 29 | A Notification that nobody uses |
+    fn with_receiver(test: impl FnOnce(Program)) {
+        with_waiting(|mut program| {
+            let receiver = program.make_thread(16, 50);
+            program.retype(ObjectType::Endpoint, 1, 27);
+            program.retype(ObjectType::Notification, 2, 28);
+            run(&mut program, 16);
+            let wait = Wait {
+                state: State::Receiving,
+                place: Some(program.object(27)),
+                notification: Some(program.object(28)),
+                ..Wait::NONE
+            };
+            let (mem, watched) = program.core.parts();
+            start_wait(mem, &mut watched.threads, receiver, wait);
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+            assert_eq!(program.broken_rule(), None);
+            test(program);
+        });
     }
 
     fn link(to: PhysAddr) -> u64 {
@@ -2202,6 +2283,106 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_18_a_notification_and_its_receiver_disagree() {
+        with_receiver(|mut program| {
+            let [sender, with_reply, caller, waiter, faulting, receiver, runs] =
+                [10, 12, 13, 14, 15, 16, 2].map(|index| program.object(index));
+            let [signals, used, unused] = [22, 28, 29].map(|index| program.object(index));
+            let elsewhere = program.object(27);
+            for (at, value) in [
+                // Threads in every other state, which have no such Notification.
+                (sender.plus(RECEIVES_FROM), link(unused)),
+                (caller.plus(RECEIVES_FROM), link(unused)),
+                (waiter.plus(RECEIVES_FROM), link(unused)),
+                (waiter.plus(RECEIVES_FROM), link(signals)),
+                (faulting.plus(RECEIVES_FROM), link(unused)),
+                (runs.plus(RECEIVES_FROM), link(unused)),
+                (runs.plus(RECEIVES_FROM), 1),
+                // A Notification that does not name the Thread: it names nobody,
+                // another receiver, or a queue. And things that are none.
+                (with_reply.plus(RECEIVES_FROM), link(unused)),
+                (with_reply.plus(RECEIVES_FROM), link(used)),
+                (with_reply.plus(RECEIVES_FROM), link(signals)),
+                (receiver.plus(RECEIVES_FROM), link(unused)),
+                (receiver.plus(RECEIVES_FROM), link(signals)),
+                (receiver.plus(RECEIVES_FROM), link(elsewhere)),
+                (receiver.plus(RECEIVES_FROM), 7),
+                (receiver.plus(RECEIVES_FROM), u64::MAX),
+                (used.plus(WAITING), 0),
+                // Two Notifications with one receiver.
+                (unused.plus(WAITING), link(receiver)),
+            ] {
+                breaks(&mut program, at, value, 18);
+            }
+            // The Notification names a Thread that is not its receiver, or says so
+            // itself. That can only be the start of a queue, and there is none.
+            for (at, value) in [
+                (receiver.plus(RECEIVES_FROM), 0),
+                (used.plus(WAITING), link(with_reply)),
+                (used.plus(WAITING), link(sender)),
+                (used.plus(WAITING), link(waiter)),
+                (used.plus(WAITING), link(runs)),
+                (used.plus(WAITING), link(receiver.plus(64))),
+                (used.plus(WAITING), 0x40 + 1),
+                (used.plus(WAITING), u64::MAX),
+                // The bits belong to the receiver.
+                (used.plus(BITS), 1),
+                (used.plus(BITS), 1 << 63),
+            ] {
+                breaks(&mut program, at, value, 17);
+            }
+        });
+    }
+
+    /// "A Notification that a receiver uses […] has no queue and is live."
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_18_a_dying_notification_has_a_receiver() {
+        with_receiver(|mut program| {
+            let [waiter, receiver] = [14, 16].map(|index| program.object(index));
+            let [signals, used] = [22, 28].map(|index| program.object(index));
+            program.core.delete(program.slot(22));
+            assert_eq!(program.core.oldest_dying(), Some(SlotAddr::new(signals)));
+            assert_eq!(program.broken_rule(), None);
+            // The receiver of a live one waits at a dying one, and both agree.
+            let mem = program.core.mem_mut();
+            mem.write_word(used.plus(WAITING), 0);
+            mem.write_word(receiver.plus(RECEIVES_FROM), link(signals));
+            breaks_anyway(&mut program, signals.plus(WAITING), link(receiver), 18);
+            // Everything else is right: with the old links, no rule is broken.
+            let mem = program.core.mem_mut();
+            mem.write_word(used.plus(WAITING), link(receiver));
+            mem.write_word(receiver.plus(RECEIVES_FROM), link(used));
+            mem.write_word(signals.plus(WAITING), link(waiter));
+            assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    /// Two receivers cannot share a Notification, even if each names it.
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_18_holds_while_everything_agrees() {
+        with_receiver(|mut program| {
+            let [with_reply, receiver] = [12, 16].map(|index| program.object(index));
+            let [used, unused] = [28, 29].map(|index| program.object(index));
+            // A second receiver with a Notification of its own is right.
+            let mem = program.core.mem_mut();
+            mem.write_word(unused.plus(WAITING), link(with_reply));
+            mem.write_word(with_reply.plus(RECEIVES_FROM), link(unused));
+            assert_eq!(program.broken_rule(), None);
+            for (thread, other) in [(with_reply, used), (receiver, unused)] {
+                breaks(&mut program, thread.plus(RECEIVES_FROM), link(other), 18);
+            }
+            // The queue of its Endpoint can be dying.
+            program.core.delete(program.slot(27));
+            assert!(program.core.oldest_dying().is_some());
+            assert_eq!(program.broken_rule(), None);
+            breaks(&mut program, used.plus(WAITING), 0, 18);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
     fn rule_14_a_dying_endpoint_is_not_in_the_list() {
         with_waiting(|mut program| {
             // A Thread joins the list behind the Notification.
@@ -2223,6 +2404,7 @@ mod tests {
             breaks(&mut program, thread.plus(272), 1, 16);
             breaks(&mut program, thread.plus(256), 6, 16);
             breaks(&mut program, thread.plus(PLACE), 1, 17);
+            breaks(&mut program, thread.plus(RECEIVES_FROM), 1, 18);
         });
     }
 

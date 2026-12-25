@@ -1099,6 +1099,34 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_ends_a_wait_for_a_message() {
+        with_devices(|mut program| {
+            let format = MACHINE.registers;
+            program.retype(ObjectType::Endpoint, 1, EMPTY);
+            let driver = program.make_thread(40, 50);
+            program.core.start(program.slot(40)).unwrap();
+            bind(&mut program, 4, BADGED);
+            assert_eq!(program.core.schedule(), Some(driver));
+            let mut registers = [7; REGISTERS];
+            registers[format.number] = number::RECV;
+            registers[format.arguments[0]] = EMPTY;
+            registers[format.reply] = 0;
+            registers[format.arrived] = WAIT_ONLY;
+            program.core.save_registers(&registers);
+            assert_eq!(handle(&mut program.core, &mut steps(1)), None);
+            assert_eq!(program.core.current(), None);
+            program.check_rules();
+            assert!(!come(&mut program, 4));
+            assert_eq!(program.core.schedule(), Some(driver));
+            let registers = program.core.registers().unwrap();
+            assert_eq!(registers[format.number], 0);
+            assert_eq!(registers[format.badge], 4);
+            assert_eq!(registers[format.arrived], abi::arrived::SIGNAL);
+            assert_eq!(take_bits(&mut program), 0);
+        });
+    }
+
+    #[test]
     fn a_range_can_be_sent() {
         with_devices(|mut program| {
             let format = MACHINE.registers;
@@ -1109,7 +1137,7 @@ mod tests {
             let mut registers = [0; REGISTERS];
             registers[format.target] = EMPTY + 1;
             program.core.save_registers(&registers);
-            program.core.recv(program.slot(EMPTY), None).unwrap();
+            program.core.recv(program.slot(EMPTY), None, None).unwrap();
             assert!(program.core.schedule().is_some());
             let mut registers = [0; REGISTERS];
             registers[format.capability] = ALL_PORTS;

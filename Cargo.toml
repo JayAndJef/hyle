@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/abi", "crates/kcore", "kernel", "user/ktest", "xtask"]
+members = ["crates/abi", "crates/archive", "crates/kcore", "kernel", "user/ktest", "xtask"]
 exclude = ["legacy"]
 
 [workspace.package]
@@ -40,6 +40,8 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+# A wrong number must stop the kernel, and not be used.
+overflow-checks = true
 
 # Tests keep all debug checks, but some of them make millions of calls.
 [profile.test]

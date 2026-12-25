@@ -242,6 +242,9 @@ pub struct Picture {
     pub waiting: BTreeMap<u64, Vec<u64>>,
     /// The bits of every live Notification where some are set.
     pub bits: BTreeMap<u64, u64>,
+    /// For every live Notification that a Thread uses in `recv` or `reply_recv`, that
+    /// Thread.
+    pub receivers: BTreeMap<u64, u64>,
     /// For every live Reply that a Thread uses, that Thread.
     pub replies: BTreeMap<u64, u64>,
     pub current: Option<u64>,
@@ -283,6 +286,7 @@ impl fmt::Display for Picture {
         writeln!(f, "queues: {:x?}", self.queues)?;
         writeln!(f, "waiting: {:x?}", self.waiting)?;
         writeln!(f, "bits: {:x?}, Replies: {:x?}", self.bits, self.replies)?;
+        writeln!(f, "receivers: {:x?}", self.receivers)?;
         writeln!(f, "current: {:x?}, on {:x?}", self.current, self.top)?;
         write!(f, "nonsense: {:#?}", self.nonsense)
     }
@@ -421,6 +425,9 @@ pub struct Model {
     waiting: BTreeMap<u64, Vec<u64>>,
     /// The bits of every Notification where some are set.
     bits: BTreeMap<u64, u64>,
+    /// The Thread that uses each Notification in `recv` or `reply_recv`. It is in
+    /// `waiting` too, but at the Endpoint.
+    receivers: BTreeMap<u64, u64>,
     /// What the kernel was told about turns and registers.
     rules: Rules,
     lines: Lines,
@@ -453,6 +460,7 @@ impl Model {
             current: None,
             waiting: BTreeMap::new(),
             bits: BTreeMap::new(),
+            receivers: BTreeMap::new(),
             rules: Rules::new(machine),
             lines: Lines::default(),
             events: Vec::new(),
@@ -613,6 +621,7 @@ impl Model {
             self.finish_table(&cap);
         } else if last && cap.kind == Kind::Notification {
             self.bits.remove(&cap.address);
+            self.end_notification(&cap);
         } else if last && cap.kind == Kind::Reply {
             self.end_reply(&cap);
         }
@@ -931,6 +940,7 @@ impl Model {
             queues: self.queues.clone(),
             waiting: self.waiting.clone(),
             bits: self.bits.clone(),
+            receivers: self.receivers.clone(),
             replies: self
                 .threads
                 .iter()
@@ -1235,6 +1245,21 @@ impl Sabotage<'_> {
         if left != 0 {
             self.0.bits.insert(notification, left);
         }
+    }
+
+    /// Sets bits of a Notification, whoever waits there.
+    pub fn set_bits(&mut self, notification: u64, bits: u64) {
+        self.0.bits.insert(notification, bits);
+    }
+
+    /// Lets a Thread use a Notification, whatever it does.
+    pub fn use_notification(&mut self, notification: u64, thread: u64) {
+        self.0.receivers.insert(notification, thread);
+    }
+
+    /// Ends the wait of a Thread as if its object had died.
+    pub fn cancel(&mut self, thread: u64) {
+        self.0.cancel(thread, "is ended by mistake");
     }
 
     /// Puts the dying object that is first in the list at its end, if it is an
