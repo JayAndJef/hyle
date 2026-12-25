@@ -619,8 +619,8 @@ fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot) {
     let bus = match slot {
         Slot::FirstBus => "",
         Slot::BehindBridge => {
-            qemu.args(["-device", "pcie-root-port,id=port"]);
-            ",bus=port"
+            qemu.args(["-device", "pcie-root-port,id=bridge"]);
+            ",bus=bridge"
         }
     };
     qemu.arg("-device")
