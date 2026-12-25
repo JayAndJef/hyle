@@ -73,7 +73,15 @@ impl Device for Shared {
             0,
             "the date stands still"
         );
-        self.0.borrow_mut().registers[usize::from(register)] = value;
+        let mut paper = self.0.borrow_mut();
+        paper.registers[usize::from(register)] = value;
+        // A tick that the chip has noted before interrupts as soon as ticks are on.
+        if paper.is_ticking() && paper.registers[12] & 0x40 != 0 {
+            paper.registers[12] |= 0x80;
+            if !std::mem::replace(&mut paper.is_up, true) {
+                paper.interrupt();
+            }
+        }
     }
 
     fn acknowledge(&mut self) {
@@ -104,6 +112,8 @@ impl Paper {
 
     /// One 128th of a second passes at the chip.
     fn tick(&mut self) {
+        // The chip notes it also if nobody wants to hear of it.
+        self.registers[12] |= 0x40;
         if self.is_ticking() {
             assert_eq!(self.registers[10] & 0xf, 9, "128 ticks in a second");
             self.registers[12] |= 0xc0;

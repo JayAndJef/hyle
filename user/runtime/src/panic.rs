@@ -4,13 +4,10 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::root::Root;
-
-/// The code with which a program ends that has panicked. Rust uses the same one on other
-/// systems.
-const CODE: u64 = 101;
+use crate::start::PANICKED;
 
 /// Prints the reason to `stderr` or to the log, if that works, and ends the
-/// program with the code 101.
+/// program with the code [`PANICKED`].
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     static HAS_PANICKED: AtomicBool = AtomicBool::new(false);
@@ -18,5 +15,5 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     if !HAS_PANICKED.swap(true, Ordering::Relaxed) {
         crate::eprintln!("ERROR program {info}");
     }
-    Root::new().exit(CODE)
+    Root::new().exit(PANICKED)
 }
