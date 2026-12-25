@@ -94,8 +94,8 @@ prop_compose! {
 
 /// Priorities for the whole table that keep the order, by moving all of them.
 fn priorities() -> impl Strategy<Value = [u64; 11]> {
-    // The built-in ones are from 40 to 58.
-    (0_u64..=39, 0_u64..=3)
+    // The built-in ones are from 40 to 58, and the shell needs at least 21.
+    (0_u64..=19, 0_u64..=3)
         .prop_map(|(down, up)| table().map(|program| (program.priority - down + up).min(61)))
 }
 
@@ -301,7 +301,7 @@ proptest! {
 fn check_rules(programs: &[Program<'_>]) -> Result<(), TestCaseError> {
     let mut sum = 0.0;
     for client in programs {
-        prop_assert!((1..=61).contains(&client.priority));
+        prop_assert!((client.lowest_priority..=61).contains(&client.priority));
         for server in programs {
             if client.uses.contains(&server.name) {
                 prop_assert!(client.priority < server.priority);

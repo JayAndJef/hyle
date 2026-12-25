@@ -140,13 +140,16 @@ fn numbers_are_decimal_or_start_with_0x() {
 
 #[test]
 fn priority() {
-    for priority in [1, 39, 49] {
+    for priority in [21, 39, 49] {
         check_one(&format!("shell.priority = {priority}"), "shell", |shell| {
             shell.priority = priority;
         });
     }
     check_one("log.priority = 61", "log", |log| log.priority = 61);
     check_wrong("log.priority", &["0", "62", "63", "0xff", "1/2"]);
+    // Tools have 20, and the shell starts them.
+    check_wrong("shell.priority", &["0", "1", "20", "62"]);
+    check_one("pipes.priority = 41", "pipes", |pipes| pipes.priority = 41);
 }
 
 #[test]
