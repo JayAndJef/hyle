@@ -9,6 +9,8 @@ build = "../runtime/link.rs"
 [features]
 # For the program. Without it, there is only the library, and its tests run on any system.
 program = ["runtime/program", "runtime/panic-handler"]
+# For the test of the whole system: `ESC [ 6 6 6 z` makes the server crash.
+testing = []
 
 [[bin]]
 name = "terminal-server"

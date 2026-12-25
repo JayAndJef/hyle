@@ -53,6 +53,8 @@ impl Perform for Grid {
         let mut numbers = params.iter().flatten().copied();
         match (intermediates, action) {
             ([], 'm') => self.change_look(numbers),
+            #[cfg(feature = "testing")]
+            ([], 'z') if numbers.next() == Some(666) => panic!("somebody has asked for it"),
             ([], _) => {
                 let first = numbers.next().unwrap_or(0);
                 self.carry_out(action, first, numbers.next().unwrap_or(0));
