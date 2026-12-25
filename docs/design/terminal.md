@@ -35,6 +35,23 @@ These are seven steps, but only one small message each. Nobody can type so fast 
 
 **When a tool reads,** the terminal handles the key itself: it shows it, lets the person correct the line, and answers the waiting `read` after Enter. So `cat` needs no code for Backspace.
 
+## Who obeys which setting
+
+[The settings of the user](../spec/settings.md#settings-of-the-user) are in one file, but no server reads files. `init` reads it with the crate `settings`, and puts a word onto the [start page](../spec/start-page.md#settings-for-servers) of the program that needs it.
+
+| In the file | Goes to | As |
+|---|---|---|
+| `keyboard = de` | `keyboard` | `layout=de` |
+| `font = 12x24` | `screen` | `font=24`. For `auto`, there is no word, and `screen` chooses |
+| `colours = light` | `screen` | `colours=light` |
+| `prompt = "> "` | Each `shell` | `prompt=> `, without the quotes |
+
+**Not done:** `init` does not read the file yet. So everything that is built in counts.
+
+**A terminal knows nothing about `colours`.** It asks `screen` for colour 7 on colour 0, whatever that looks like. `screen` exchanges the colours at the last moment, when it turns their numbers into pixels. So nothing else has to know which way round they are.
+
+**Each server checks its words again,** although `init` has done so already. A wrong word costs a line in the log, and the server goes on with what is built in.
+
 ## Why so many programs
 
 | Program | Has alone | If it crashes |
