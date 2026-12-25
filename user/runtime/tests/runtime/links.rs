@@ -47,6 +47,15 @@ fn a_link_connects_when_it_is_needed_and_again_after_the_end_of_a_server() {
     network.add(8, name("example"), &second).unwrap();
     assert_eq!(link.ask(&ADD), Ok(SUM));
 
+    // Without the old connection, it makes a new one.
+    let mut links = links;
+    let requests = root.server().requests().len();
+    links.reset(name("example"));
+    links.reset(name("unknown"));
+    let link = links.get(name("example")).unwrap();
+    assert_eq!(link.ask(&ADD), Ok(SUM));
+    assert_eq!(root.server().requests().len(), requests + 1);
+
     // This protocol has no buffer.
     let buffer = link.buffer(NUMBER);
     assert_eq!(buffer.unwrap_err(), Failure::Error(Error::UnknownOperation));

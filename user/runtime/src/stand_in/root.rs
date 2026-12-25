@@ -331,6 +331,14 @@ impl RootStandIn {
         }
     }
 
+    /// Sets how many Pages a program can have that nobody has created. At first, that is
+    /// [`LIMIT`].
+    pub fn set_limit(&mut self, program: ProgramNumber, limit: Limit) {
+        if let Ok(program) = self.running(program) {
+            program.limit = limit.get();
+        }
+    }
+
     /// Returns which memory of devices a program has been given.
     #[must_use]
     pub fn devices(&self, program: ProgramNumber) -> &[DeviceRange] {
