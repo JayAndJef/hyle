@@ -45,7 +45,7 @@ pub mod view;
 pub use running::{CrashText, Shell, Signals, meaning};
 pub use settings::{Ignored, Settings};
 
-use protocol::files::{IS_A_FOLDER, NOT_A_FOLDER, PATH_TOO_LONG};
+use protocol::files::{DISK_FAILED, IS_A_FOLDER, NOT_A_FOLDER, PATH_TOO_LONG};
 use protocol::{Error, Failure};
 
 /// The folder that `~` stands for.
@@ -84,6 +84,8 @@ const fn own_reason(error: Error) -> &'static str {
         "there is no room for more files"
     } else if number == PATH_TOO_LONG.number() {
         "the path is too long"
+    } else if number == DISK_FAILED.number() {
+        "the disk does not work"
     } else {
         "an unknown error"
     }

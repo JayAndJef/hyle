@@ -294,6 +294,17 @@ fn a_command_that_is_too_long_fails_alone() {
 }
 
 #[test]
+fn the_shell_says_that_the_disk_does_not_work() {
+    with_shell(|world, shell| {
+        // So the shell has its buffer already.
+        run(world, shell, "echo a > first");
+        world.files.server().refusal = Refusal::after(0, protocol::files::DISK_FAILED);
+        let expected = "shell: a.txt: the disk does not work\n";
+        assert_eq!(run(world, shell, "cat < a.txt"), (expected.into(), 1));
+    });
+}
+
+#[test]
 fn a_large_file_that_is_no_program_does_no_harm() {
     with_shell(|world, shell| {
         let large = Some(vec![b'a'; 4 << 20]);
