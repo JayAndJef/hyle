@@ -40,7 +40,7 @@ mod starting;
 mod typing;
 pub mod view;
 
-pub use running::{Shell, Signals, meaning};
+pub use running::{CrashText, Shell, Signals, meaning};
 
 use protocol::files::{IS_A_FOLDER, NOT_A_FOLDER, PATH_TOO_LONG};
 use protocol::{Error, Failure};

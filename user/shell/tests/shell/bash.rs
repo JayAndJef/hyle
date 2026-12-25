@@ -5,7 +5,8 @@
 //! it reads, and really carry out the redirections, each in a folder of its own.
 //!
 //! **Nothing outside of these folders can be touched.** Bash gets only lines that the parser
-//! accepts, finds no program, and every command is a function that writes itself down. Lines
+//! accepts, finds no program, and every command is a function that writes itself down. Its own
+//! commands, such as `cd`, are switched off, apart from four that the functions need. Lines
 //! with a `/` or a `~` have no redirection and only one command, see [`is_harmless`].
 
 use std::fmt::Write as _;
@@ -53,6 +54,11 @@ b() { __note b "$@"; }
 x() { __note x "$@"; }
 .() { __note . "$@"; }
 :() { __note : "$@"; }
+cd() { __note cd "$@"; }
+for name in $(compgen -b); do
+    [[ $name == @(enable|local|printf|read|return) ]] || enable -n "$name"
+done
+enable -n enable
 "#;
 
 /// A folder for one test, which is removed at the end.
@@ -145,6 +151,33 @@ fn find_bash() -> Option<PathBuf> {
         );
     }
     bash
+}
+
+/// Runs fixed lines in bash itself, with its own commands. Each one starts in a new folder
+/// `/home` with the files of the example on the page and a folder `work`. Returns what each one
+/// prints, and its result in `[]`. Returns `None` without bash.
+///
+/// The lines come from the tests, and stay in their folder.
+pub fn run_lines(lines: &[&str]) -> Option<Vec<String>> {
+    let bash = find_bash()?;
+    let playground = Playground::new();
+    let results = lines.iter().map(|line| {
+        let top = playground.0.join("own");
+        fs::create_dir_all(top.join("home/work")).unwrap();
+        for (file, text) in [("a.txt", "one\n"), ("b c.txt", "two\n"), ("work/x", "")] {
+            fs::write(top.join("home").join(file), text).unwrap();
+        }
+        // The end of a subshell is that of the line, also after `exit`.
+        let script = format!(
+            "HOME=$1/home; cd; unset OLDPWD\n(eval {})\nprintf '[%d]' $?",
+            quote(line)
+        );
+        let printed = playground.bash(&bash, &script, &[&top]);
+        fs::remove_dir_all(&top).unwrap();
+        // Bash writes the whole path of the folder.
+        printed.replace(top.to_str().unwrap(), "")
+    });
+    Some(results.collect())
 }
 
 /// Returns whether nothing of a line can reach outside of the folder, even if the parser has
@@ -327,6 +360,7 @@ const LINES: &[&str] = &[
     "a b;#it's \"x",
     "'if' a; \"time\" b; i\\f; '{' ; \\}; '[['; \\!",
     "a if then do",
+    "cd d; echo a > c; echo *; pwd; exit; help",
     "a = b=c =d 1=2 b+=c",
     "1A=2; =b; A-=1; +=1; 'A'=1; A\\=1; A''=1; A$?=1; é=1",
     // Words with `*`.
@@ -415,6 +449,11 @@ fn a_difference_is_noticed() {
         read(&notes)
     };
     assert_eq!(run("a 'b c'"), "history\ncommand 2\n1:a\n3:b c\nline 0\n");
+    // Its own commands are off, so this changes no folder.
+    assert_eq!(
+        run("cd d; true"),
+        "history\ncommand 2\n2:cd\n1:d\ncommand 1\n4:true\nline 0\n"
+    );
     // Bash finds no such line in the history, and does nothing.
     assert_eq!(run("a !zz"), "history\nline 0\n");
     // Why these are refused: they do something else than their characters say.

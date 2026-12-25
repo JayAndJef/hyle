@@ -318,13 +318,14 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
     }
 
     /// Waits until a program ends by itself, or stops it if somebody presses Ctrl+C or Ctrl+\.
-    /// Returns which of the two it was. After this, `wait` does not take long.
+    /// Returns which of the two it was, also if the program was faster. After this, `wait` does
+    /// not take long.
     fn wait_for_end(&mut self, program: ProgramNumber) -> Option<Stop> {
         let root = self.command.root();
         match root.watch(program) {
             Ok(()) => {}
             // It has ended already.
-            Err(Failure::Error(Error::NotFound)) => return None,
+            Err(Failure::Error(Error::NotFound)) => return self.next_stop(),
             // Nobody would say when it ends, so it must not go on.
             Err(_) => {
                 let _ = root.stop(program);
@@ -334,7 +335,7 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         loop {
             loop {
                 match root.next_gone() {
-                    Ok(Some(gone)) if gone == program => return None,
+                    Ok(Some(gone)) if gone == program => return self.next_stop(),
                     // One that has ended before the shell has looked at it.
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -344,14 +345,19 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
                     }
                 }
             }
-            // Only the controller of a terminal may ask this. A shell that was started from
-            // another one is not, and Ctrl+C ends it as a whole.
-            let stop = self.terminal.next_stop().unwrap_or(None);
+            let stop = self.next_stop();
             if stop.is_some() || self.signals.wait().is_err() {
                 let _ = root.stop(program);
                 return stop;
             }
         }
+    }
+
+    /// Returns whether somebody has pressed Ctrl+C or Ctrl+\ since the last time.
+    fn next_stop(&self) -> Option<Stop> {
+        // Only the controller of a terminal may ask this. A shell that was started from another
+        // one is not, and Ctrl+C ends it as a whole.
+        self.terminal.next_stop().unwrap_or(None)
     }
 
     /// Prints a line to `stderr`.
@@ -395,8 +401,10 @@ pub fn meaning(ending: Ending, stop: Option<Stop>) -> u8 {
     }
 }
 
-/// Says what has happened in a crash.
-struct CrashText(Crash);
+/// Says what has happened in a crash: the kind of the fault, the address of the instruction, and
+/// for a forbidden access the address that the program wanted.
+#[derive(Clone, Copy, Debug)]
+pub struct CrashText(pub Crash);
 
 impl fmt::Display for CrashText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
