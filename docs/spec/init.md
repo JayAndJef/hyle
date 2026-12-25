@@ -37,7 +37,8 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 
 | What is missing | What `init` does |
 |---|---|
-| The area with the settings, or a virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
+| The area with the settings | It starts neither `pci` nor `disk`, tells `files` to use RAM, and writes that to the log |
+| A virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
 | An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM |
 
 **`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
