@@ -836,11 +836,12 @@ const TEST_FILES: [(&str, &str); 5] = [
 ];
 
 /// The programs that `init` starts, and `init` itself.
-const FILES: [(&str, &str); 9] = [
+const FILES: [(&str, &str); 10] = [
     ("init", "init"),
     ("log", "log-server"),
     ("clock", "clock-server"),
     ("files", "files-server"),
+    ("pipes", "pipes-server"),
     ("power", "power-server"),
     ("keyboard", "keyboard-server"),
     ("screen", "screen-server"),
@@ -849,9 +850,9 @@ const FILES: [(&str, &str); 9] = [
 ];
 
 /// The programs that `init` puts into `/bin`.
-const TOOLS: [&str; 15] = [
-    "cat", "clear", "cp", "crash", "date", "echo", "free", "ls", "mkdir", "mv", "ps", "reboot",
-    "rm", "sleep", "spin",
+const TOOLS: [&str; 22] = [
+    "cat", "clear", "cp", "crash", "date", "df", "echo", "find", "free", "grep", "head", "ls",
+    "mkdir", "mv", "ps", "reboot", "rm", "sleep", "sort", "spin", "tail", "wc",
 ];
 
 /// A tool that tries what it may not do. Only the test of the whole system has it.
