@@ -265,8 +265,8 @@ proptest! {
                 }
                 Step::Forget(program) => {
                     model.uses.retain(|(user, _)| *user != program);
-                    model.waiting.retain(|(to, from, _)| *to != program && *from != program);
-                    model.views.retain(|(to, from), _| *to != program && *from != program);
+                    model.waiting.retain(|(_, from, _)| *from != program);
+                    model.views.retain(|(_, from), _| *from != program);
                     users.forget(of(program), &mut end);
                 }
             }

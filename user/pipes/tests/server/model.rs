@@ -103,8 +103,6 @@ pub struct Model {
     ended: BTreeSet<u64>,
     /// Those with a buffer.
     buffers: BTreeSet<u64>,
-    /// Those that have ever used something here. So the server hears of their end.
-    known: BTreeSet<u64>,
     /// Program and stream.
     uses: BTreeSet<(u64, u64)>,
     admissions: Vec<Admission>,
@@ -122,7 +120,6 @@ impl Model {
             creators: BTreeMap::new(),
             ended: BTreeSet::new(),
             buffers: BTreeSet::new(),
-            known: BTreeSet::new(),
             uses: BTreeSet::new(),
             admissions: Vec::new(),
             pipes: Vec::new(),
@@ -218,7 +215,6 @@ impl Model {
             return;
         }
         self.admissions = others;
-        self.known.insert(program);
         // The page leaves open which ones count, if only some have room. The server begins with
         // the lowest number.
         mine.sort_by_key(|admission| admission.stream);
@@ -255,7 +251,6 @@ impl Model {
                         return Err(Error::LimitReached);
                     }
                     self.buffers.insert(program);
-                    self.known.insert(program);
                 }
                 Outcome::Buffer
             }
@@ -274,7 +269,6 @@ impl Model {
                     bytes: VecDeque::new(),
                 });
                 self.uses.extend([(program, reading), (program, writing)]);
-                self.known.insert(program);
                 Outcome::Words([reading, writing, 0, 0])
             }
             Request::Read { stream, most } => {
@@ -432,14 +426,11 @@ impl Model {
     /// The server hears of all that have ended. Returns who gets an answer now.
     pub fn hear(&mut self) -> Vec<(u64, Outcome)> {
         for program in std::mem::take(&mut self.ended) {
-            // "A program that never uses its stream keeps its admission, also after its end." The
-            // page leaves open whether that also goes for a program that has used others.
-            let is_known = self.known.remove(&program);
+            // "A program that never uses its stream keeps its admission, also after its end."
             self.waiting.retain(|waiting| waiting.program != program);
             self.uses.retain(|(user, _)| *user != program);
             self.buffers.remove(&program);
-            self.admissions
-                .retain(|one| one.by != program && !(is_known && one.program == program));
+            self.admissions.retain(|one| one.by != program);
         }
         self.remove_pipes();
         let mut answers = Vec::new();
