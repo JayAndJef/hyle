@@ -1,0 +1,31 @@
+[package]
+name = "screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "screen-server"
+path = "src/bin/server.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["heap"] }
+# The shapes of the characters.
+spleen-font = { version = "=0.2.0", features = ["s8x16", "s12x24", "s16x32"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+
+[lints]
+workspace = true
