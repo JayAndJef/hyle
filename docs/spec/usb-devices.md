@@ -142,7 +142,9 @@ Only for `usb-disks`. A driver calls it once, as soon as all of this is so:
 
 - 1 second has passed since the power of the last port was switched on, also of each hub that it has found. Before that, a port can still say that nothing is connected. **The second begins anew whenever the driver switches off the USB 3 half of a hub,** or when [a port of USB 3 gives up](usb.md#ports-of-usb-3): only then do the devices there move to the USB 2 half, and they need time for it.
 - It has looked at every port of its controller, and of every hub behind it, at the end of this second or later.
-- Each device that it has found there has been offered, or is none for a server, or has failed [all 3 attempts](usb.md#a-new-device). For a port of USB 3 whose connection fails, that means after the 3 quick resets.
+- Each device that it has found there has been offered, or is known to be neither a stick nor a hub. For a port of USB 3 whose connection fails, that means after the 3 quick resets.
+
+**A device that has failed [all 3 attempts](usb.md#a-new-device) keeps the driver from calling it,** unless the driver has read before that it is neither a stick nor a hub. It could be the right stick, or a hub with this stick behind it, and a copy could be at another port. The log says which port it is. As soon as somebody pulls the device out, it does not count any more.
 
 If this takes too long, `stick-disk` [uses no stick](stick-disk.md#which-stick), which is safe.
 
