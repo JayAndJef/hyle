@@ -176,6 +176,8 @@ pub struct Stick {
     home: Option<Range<u64>>,
     /// Whether the server should have chosen it, also if its card has been changed since.
     was_home: bool,
+    /// Whether the server does not know yet that there is another card.
+    hides_card: bool,
     /// What [`Stick::swap_later`] has said.
     next_disk: Option<Disk>,
     judge: Judge,
@@ -240,6 +242,7 @@ impl Stick {
             disk,
             unstored: Vec::new(),
             was_home: home.is_some(),
+            hides_card: false,
             next_disk: None,
             home,
             judge: judge.clone(),
@@ -324,6 +327,7 @@ impl Stick {
         self.home = None;
         self.disk = disk;
         self.attentions.push((0x70, CARD_CHANGED));
+        self.hides_card = true;
     }
 
     /// The next reset or sense key 6 comes together with this other card. The stick does not say so.
@@ -788,7 +792,7 @@ impl Stick {
 
     /// Whether the card was changed, and the stick will say so instead of doing anything.
     fn is_another_card(&self) -> bool {
-        self.was_home && self.home.is_none() && self.attentions.contains(&(0x70, CARD_CHANGED))
+        self.hides_card
     }
 
     fn check_sync(&self) {
@@ -1084,6 +1088,7 @@ impl Stick {
                 self.must_read_table();
             }
             if self.was_home && (sense == CARD_CHANGED || sense == NO_CARD) {
+                self.hides_card = false;
                 self.judge
                     .kill(now, format!("the stick has said {sense:x?}"));
             }
@@ -1121,6 +1126,12 @@ impl Stick {
             self.lose_cache();
         }
         self.swap();
+        let news = (0x70, CARD_CHANGED);
+        if self.hides_card && !self.attentions.contains(&news) {
+            // The answer with this was lost. Without it, nobody could know, because the table can
+            // be the same. A real stick can forget it here, and the page has no rule for that.
+            self.attentions.push(news);
+        }
         if self.tells_of_reset {
             self.attentions.insert(0, (0x70, RESTARTED));
         }
