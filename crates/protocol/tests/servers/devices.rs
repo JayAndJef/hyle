@@ -76,6 +76,51 @@ fn keyboard_messages_are_those_of_the_page() {
     check_unknown::<Request>(&[0, 0x8_0010, 0x9_0001, 0x9_000f, 0x9_0013, 0x1_0009_0010]);
 }
 
+/// "Request | The number of the key | 1 if it was pressed, 0 if it was let go | 0 | 0", and an
+/// answer without words. The page names the numbers of its example too.
+#[test]
+fn keys_from_other_drivers_are_those_of_the_page() {
+    use keyboard::{Answer, KEY, Request};
+
+    assert_eq!(KEY, 18);
+    for usage in 0..=u8::MAX {
+        for (is_down, second) in [(false, 0), (true, 1)] {
+            let sent = message(0x9_0012, [usage.into(), second, 0, 0]);
+            let request = Request::Key { usage, is_down };
+            check(request, sent, 2, Answer::Key, [0; 4], 0);
+        }
+    }
+}
+
+/// "Errors, in order: the number is above 255: `InvalidArgument` with 1. Word 2 is above 1: 2."
+/// A word that is not used counts before both.
+#[test]
+fn wrong_keys_from_other_drivers() {
+    use Argument::{Unused, Word1, Word2};
+
+    for (words, argument) in [
+        ([256, 0, 0, 0], Word1),
+        ([256, 1, 0, 0], Word1),
+        ([256, 2, 0, 0], Word1),
+        // The lowest 8 bits are a good number, and so are the lowest 32.
+        ([0x104, 1, 0, 0], Word1),
+        ([1 << 32 | 4, 1, 0, 0], Word1),
+        ([u64::MAX, u64::MAX, 0, 0], Word1),
+        ([0, 2, 0, 0], Word2),
+        ([255, 2, 0, 0], Word2),
+        ([4, 0x101, 0, 0], Word2),
+        ([4, 1 << 32, 0, 0], Word2),
+        ([4, 1 << 32 | 1, 0, 0], Word2),
+        ([4, u64::MAX, 0, 0], Word2),
+        ([256, 2, 1, 0], Unused),
+        ([256, 2, 0, 1], Unused),
+        ([4, 1, 1 << 63, 0], Unused),
+    ] {
+        let decoded = keyboard::Request::decode(&message(0x9_0012, words));
+        assert_eq!(decoded, wrong(argument), "{words:x?}");
+    }
+}
+
 #[test]
 fn keys_have_the_numbers_of_the_page() {
     let special = [
