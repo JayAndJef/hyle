@@ -259,12 +259,13 @@ fn without_a_stream_there_is_nothing_to_read() {
 
 #[test]
 fn only_a_pipe_can_be_without_a_reader() {
-    let other = Kind::Other { kind: 4, detail: 0 };
+    let other = Kind::Other { kind: 5, detail: 0 };
     for (kind, error, expected) in [
         (Kind::Pipe, NO_READER, true),
         (Kind::Pipe, Error::Gone, false),
         // The same number means something else there.
         (Kind::File(NonZeroU64::MIN), NO_READER, false),
+        (Kind::Connection, NO_READER, false),
         (other, NO_READER, false),
     ] {
         with_stream(b"", 3, (kind, error), |command| {

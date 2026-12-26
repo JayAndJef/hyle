@@ -1,5 +1,5 @@
-//! Protocol 5: reads and writes bytes in pieces. The file server, the terminals and the
-//! pipes serve it, next to a protocol of their own.
+//! Protocol 5: reads and writes bytes in pieces. The file server, the terminals, the pipes and
+//! the network serve it, next to a protocol of their own.
 //!
 //! `docs/spec/streams.md` specifies it.
 
@@ -116,9 +116,11 @@ pub enum Kind {
     Terminal,
     /// A pipe.
     Pipe,
+    /// A connection to another computer.
+    Connection,
     /// Something that this version does not know.
     Other {
-        /// Its number, from 4 on.
+        /// Its number, from 5 on.
         kind: u64,
         /// What the server says about it.
         detail: u64,
@@ -132,6 +134,7 @@ impl Kind {
             Self::File(number) => (1, number.get()),
             Self::Terminal => (2, 0),
             Self::Pipe => (3, 0),
+            Self::Connection => (4, 0),
             Self::Other { kind, detail } => (kind, detail),
         }
     }
@@ -143,7 +146,8 @@ impl Kind {
             (1, number) => NonZeroU64::new(number).map(Self::File),
             (2, 0) => Some(Self::Terminal),
             (3, 0) => Some(Self::Pipe),
-            (2 | 3, _) => None,
+            (4, 0) => Some(Self::Connection),
+            (2..=4, _) => None,
             _ => Some(Self::Other { kind, detail }),
         }
     }
