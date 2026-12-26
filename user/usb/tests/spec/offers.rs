@@ -4,6 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use protocol::usb_devices::{ARRIVED, Ending, Task};
+use usb::Service;
 
 use crate::bus::{Device, Speed, Step, bulk, configuration, endpoint, human, interface};
 use crate::controller::Shape;
@@ -109,6 +110,30 @@ fn the_example() {
     computer.run(300);
     assert_eq!(computer.news(), [News::Gone(1)]);
     assert_eq!(computer.get().controller.used_slots(), 0);
+}
+
+/// "`usb-disks`: first, but only if `usb` has the setting `disks=yes`."
+#[test]
+fn the_first_server_comes_first() {
+    let mut computer = Computer::with_disks();
+    computer.plug_stick(&[3], Device::stick(Speed::High, 7));
+    computer.run(3_000);
+    let is_wanted = true;
+    let ids = (0x0781, 7);
+    let arrived = News::Arrived {
+        device: 1,
+        ids,
+        is_wanted,
+    };
+    assert_eq!(computer.news(), [arrived, News::Looked]);
+    check_stick(&mut computer, &[3], 7);
+    computer.service = Service::Devices;
+    assert_eq!(computer.news(), []);
+    computer.service = Service::Disks;
+    computer.get().disks.order(7, Task::PassOn, &[], 1_000);
+    computer.service = Service::Devices;
+    computer.wait_for(7);
+    check_stick(&mut computer, &[3], 7);
 }
 
 /// "A part of it has the class 8, the subclass 6 and the protocol `0x50`, with one bulk endpoint in

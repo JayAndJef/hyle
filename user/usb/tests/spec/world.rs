@@ -15,7 +15,7 @@ use runtime::either::Either;
 use runtime::root::Root;
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, StandIn};
-use usb::{End, Hardware, Page, Settings, Signals, Usb, start};
+use usb::{End, Hardware, Page, Service, Settings, Signals, Usb, start};
 
 use crate::bus::{Device, MS, Place, Port};
 use crate::controller::{Controller, Shape};
@@ -81,8 +81,11 @@ pub struct World {
     /// What the server answers to each key.
     pub key_error: Option<Error>,
     pub keys: Vec<Key>,
-    /// The server for devices.
+    /// The server `usb-devices`.
     pub server: Server,
+    /// The server `usb-disks`. It does not run unless the test starts it, and the driver asks for it
+    /// only if [`Self::settings`] have `disks`.
+    pub disks: Server,
     plans: Vec<Plan>,
 }
 
@@ -115,9 +118,15 @@ impl World {
         }
         let now = self.now;
         self.controller.run(now);
-        self.server.run(now);
-        self.signals.has_order |= std::mem::take(&mut self.server.has_signalled);
-        self.signals.devices_ended |= std::mem::take(&mut self.server.has_ended);
+        for service in Service::ALL {
+            let server = self.server_of(service);
+            server.run(now);
+            let has_order = std::mem::take(&mut server.has_signalled);
+            let has_ended = std::mem::take(&mut server.has_ended);
+            let signals = self.signals.of_mut(service);
+            signals.has_order |= has_order;
+            signals.has_ended |= has_ended;
+        }
         if std::mem::take(&mut self.controller.interrupts) {
             // Before the driver has connected its interrupt, nobody hears it.
             self.signals.interrupt |= self.controller.is_connected;
@@ -134,8 +143,18 @@ impl World {
     fn due(&self) -> Option<u64> {
         let plan = self.plans.iter().map(|(due, _)| *due).min();
         let alarm = self.alarm.map(|(due, _)| due);
-        let all = [plan, alarm, self.controller.due(), self.server.due()];
-        all.into_iter().flatten().min()
+        let servers = [self.server.due(), self.disks.due()];
+        let all = [plan, alarm, self.controller.due()];
+        let all = all.into_iter().chain(servers);
+        all.flatten().min()
+    }
+
+    /// Returns one of the two servers for devices.
+    pub fn server_of(&mut self, service: Service) -> &mut Server {
+        match service {
+            Service::Disks => &mut self.disks,
+            Service::Devices => &mut self.server,
+        }
     }
 
     /// Does something at this moment.
@@ -145,8 +164,9 @@ impl World {
     }
 
     /// Lets a stick begin with its script, or checks that everything has gone as it says.
-    fn follow(&mut self, request: &usb_devices::Request) {
-        let Some((script, data, is_fetched, place, model)) = self.server.script() else {
+    fn follow(&mut self, service: Service, request: &usb_devices::Request) {
+        let script = self.server_of(service).script();
+        let Some((script, data, is_fetched, place, model)) = script else {
             return;
         };
         let devices = &mut self.controller.bus.devices;
@@ -382,35 +402,54 @@ impl Hardware for Shared {
         world.key_error.map_or(Ok(()), |error| Err(error.into()))
     }
 
-    fn connect_devices(&mut self) -> Result<(), Failure> {
+    fn connect_devices(&mut self, service: Service) -> Result<(), Failure> {
         let mut world = self.get();
+        assert!(
+            service == Service::Devices || world.settings.disks,
+            "\"`no`: never connect to that\""
+        );
         let now = world.now;
-        world.server.connect(now)
+        world.server_of(service).connect(now)
     }
 
     fn ask_devices(
         &mut self,
+        service: Service,
         request: usb_devices::Request,
     ) -> Result<usb_devices::Answer, Failure> {
         let world = &mut *self.get();
-        world.follow(&request);
+        world.follow(service, &request);
         let uses = &world.controller.uses;
+        let bus = &world.controller.bus;
+        let (server, other) = match service {
+            Service::Disks => (&mut world.disks, &world.server),
+            Service::Devices => (&mut world.server, &world.disks),
+        };
+        if let usb_devices::Request::Arrived { device, .. } = request {
+            assert!(
+                !other.has_used(device),
+                "{device} was used at the other one"
+            );
+        }
         let is_used = |place: Option<&Place>| {
             let mut uses = uses.iter();
-            uses.any(|one| place.is_none_or(|place| one.place == *place))
+            uses.any(|one| match place {
+                Some(place) => one.place == *place,
+                // The other server can have an order of its own.
+                None => !other.may_have(&one.place, bus),
+            })
         };
-        let bus = &world.controller.bus;
-        let answer = world.server.ask(request, world.now, bus, is_used);
+        let answer = server.ask(request, world.now, bus, is_used);
         world.happen();
         answer
     }
 
-    fn read_buffer(&mut self, place: usize, copy: &mut [u8]) {
-        self.get().server.read(place, copy);
+    fn read_buffer(&mut self, service: Service, place: usize, copy: &mut [u8]) {
+        self.get().server_of(service).read(place, copy);
     }
 
-    fn write_buffer(&mut self, place: usize, bytes: &[u8]) {
-        self.get().server.write(place, bytes);
+    fn write_buffer(&mut self, service: Service, place: usize, bytes: &[u8]) {
+        self.get().server_of(service).write(place, bytes);
     }
 }
 
@@ -444,6 +483,9 @@ pub struct Computer {
     requests: usize,
     /// How often this root program can be used again.
     reuses: Cell<usize>,
+    /// The server for devices that is meant wherever a function here names only a stick or an order.
+    /// A test can change it at any time.
+    pub service: Service,
 }
 
 impl Home {
@@ -506,6 +548,7 @@ impl Computer {
                 interrupt: Some(INTERRUPT),
                 number: 1,
                 reset: false,
+                disks: false,
             },
             has_pci: true,
             switch_on: Ok(()),
@@ -530,6 +573,7 @@ impl Computer {
             key_error: None,
             keys: Vec::new(),
             server: Server::new(),
+            disks: Server::disks(),
             plans: Vec::new(),
         };
         Self {
@@ -539,6 +583,7 @@ impl Computer {
             driver: None,
             requests: 0,
             reuses: Cell::new(reuses),
+            service: Service::Devices,
         }
     }
 
@@ -547,7 +592,18 @@ impl Computer {
         Self::running(Shape::default())
     }
 
-    /// The same with another controller.
+    /// A usual computer with both servers, whose driver runs with `disks=yes`. The functions for
+    /// sticks and orders mean `usb-disks`, until the test changes [`Self::service`].
+    pub fn with_disks() -> Self {
+        let mut computer = Self::new(Shape::default());
+        computer.get().settings.disks = true;
+        computer.get().disks.start();
+        computer.service = Service::Disks;
+        computer.start().unwrap();
+        computer
+    }
+
+    /// The same as [`Self::started`] with another controller.
     pub fn running(shape: Shape) -> Self {
         let mut computer = Self::new(shape);
         computer.start().unwrap();
@@ -658,7 +714,7 @@ impl Computer {
         world.controller.check();
         for one in &world.controller.uses {
             assert!(
-                !world.server.is_idle_at(&one.place),
+                !world.server.is_idle_at(&one.place) && !world.disks.is_idle_at(&one.place),
                 "nobody has ordered the transfer at {:?}",
                 one.place
             );
@@ -752,14 +808,14 @@ impl Computer {
             if time > limit * MS {
                 let world = self.get();
                 panic!(
-                    "nothing has happened for {limit} ms: {:?}, {:?}",
-                    world.server.news, world.lines
+                    "nothing has happened for {limit} ms: {:?}, {:?}, {:?}",
+                    world.server.news, world.disks.news, world.lines
                 );
             }
         }
     }
 
-    /// Plugs in a stick, and waits until the server has it.
+    /// Plugs in a stick, and waits until [the server](Self::service) has it.
     pub fn plug_stick(&mut self, place: &[u8], stick: Device) {
         self.plug_stick_within(place, stick, 5_000);
     }
@@ -769,19 +825,30 @@ impl Computer {
         let [low, high] = [stick.description[10], stick.description[11]];
         let model = u16::from_le_bytes([low, high]);
         self.plug(place, stick);
-        self.run_until(limit, |world| world.server.number(model).is_some());
+        let service = self.service;
+        self.run_until(limit, |world| {
+            world.server_of(service).number(model).is_some()
+        });
     }
 
     /// Waits until the server has the device with this model.
     pub fn wait_for(&mut self, model: u16) {
-        self.run_until(5_000, |world| world.server.number(model).is_some());
+        let service = self.service;
+        self.run_until(5_000, |world| {
+            world.server_of(service).number(model).is_some()
+        });
     }
 
     /// Gives an order for this model, and waits for its end.
     pub fn order(&mut self, model: u16, task: Task, data: &[u8], milliseconds: u32) -> Done {
-        assert!(self.get().server.is_idle(), "one after the other");
-        self.get().server.news.clear();
-        self.get().server.order(model, task, data, milliseconds);
+        let service = self.service;
+        {
+            let mut world = self.get();
+            let server = world.server_of(service);
+            assert!(server.is_idle(), "one after the other");
+            server.news.clear();
+            server.order(model, task, data, milliseconds);
+        }
         self.finish_order(milliseconds)
     }
 
@@ -790,8 +857,9 @@ impl Computer {
         let mut done = None;
         // "Never more than twice that", and the times for giving up.
         let limit = 2 * u64::from(milliseconds) + 4_000;
+        let service = self.service;
         self.run_until(limit, |world| {
-            let news = world.server.news.iter();
+            let news = world.server_of(service).news.iter();
             done = news.rev().find_map(|(_, news)| match news {
                 News::Done(done) => Some(done.clone()),
                 _ => None,
@@ -814,7 +882,7 @@ impl Computer {
 
     /// Takes everything that the driver has told the server so far.
     pub fn news(&self) -> Vec<News> {
-        let news = std::mem::take(&mut self.get().server.news);
+        let news = std::mem::take(&mut self.get().server_of(self.service).news);
         news.into_iter().map(|(_, news)| news).collect()
     }
 

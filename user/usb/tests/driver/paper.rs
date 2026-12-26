@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
+use usb::Service;
 
 use crate::bus::{Answer, Device, Packet, PortTrick, Speed, Training, Way, buffer};
 
@@ -1394,6 +1395,20 @@ impl Paper {
         self.interrupts += 1;
     }
 
+    /// Calls this for each port that has power, with when a hub has given it, and the device there. A
+    /// hub that nobody uses gives none.
+    pub fn each_powered(&self, visit: &mut impl FnMut(&Way, Option<u64>, Option<&Device>)) {
+        for (port, number) in self.ports.iter().zip(1..=255) {
+            let way = vec![number];
+            if port.bits & POWER != 0 {
+                visit(&way, None, port.device.as_ref());
+            }
+            if let Some(device) = &port.device {
+                device.each_powered(&way, visit);
+            }
+        }
+    }
+
     /// Calls this for each device that hears what is said on the bus.
     fn each_reachable(&self, visit: &mut impl FnMut(&Way, &Device)) {
         for (port, number) in self.ports.iter().zip(1..=255) {
@@ -2120,10 +2135,24 @@ impl Paper {
         self.store_words(entry.context, &words);
     }
 
-    /// Returns whether the controller can still use the RAM for the data of a stick.
-    pub fn uses_data(&self) -> bool {
+    /// Returns whether the controller can still use the RAM for the data of this server. Every job of
+    /// a stick has some of that, or of the other one if there are two.
+    pub fn uses_data(&self, service: Service, has_disks: bool) -> bool {
         let endpoints = self.slots.values().flat_map(|slot| slot.endpoints.values());
-        { endpoints }.any(|endpoint| endpoint.is_bulk && endpoint.job.is_some())
+        let jobs = endpoints
+            .filter(|endpoint| endpoint.is_bulk)
+            .filter_map(|endpoint| endpoint.job.as_ref());
+        let entries = jobs.flat_map(|job| &job.entries);
+        let owners = entries.map(|(_, [low, high, ..])| {
+            // The list of devices is the first Page of the driver, and the pieces follow each other.
+            match (long(*low, *high) - self.devices) / 4_096 {
+                20..36 => Service::Devices,
+                36..52 if has_disks => Service::Disks,
+                page => panic!("the Page {page} is not for data"),
+            }
+        });
+        // Each of them has to be checked.
+        { owners }.filter(|owner| *owner == service).count() != 0
     }
 
     /// "Reset Endpoint" and "Stop Endpoint" (sections 4.6.8 and 4.6.9), which need another state.

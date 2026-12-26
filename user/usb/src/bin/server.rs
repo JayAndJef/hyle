@@ -1,7 +1,7 @@
 //! The program around the [driver for USB](usb). It expects a [start page](protocol::start_page),
 //! whose words can hold [`Settings`]. It needs the registers of the controller, its interrupt in
 //! slot 3, and the controller itself from `give_device`. It may connect to `pci`, `keyboard`,
-//! `usb-devices`, `clock` and `log`. It offers no service.
+//! `usb-disks`, `usb-devices`, `clock` and `log`. It offers no service.
 //!
 //! `docs/spec/usb.md` lists the codes for the end. After a panic it is 101, and 102 for a wrong
 //! start page.
@@ -24,7 +24,7 @@ use runtime::links::Link;
 use runtime::root::{DeviceMapping, Mapping, Root};
 use runtime::slots::FreeSlots;
 use usb::clock::{Clock, Counter, connect};
-use usb::{End, Hardware, Page, Settings, Signals, start};
+use usb::{End, Hardware, Page, ServerSignals, Service, Settings, Signals, start};
 
 runtime::command!(main);
 
@@ -34,7 +34,7 @@ const INTERRUPT_SLOT: SlotName = {
     first
 };
 
-/// The bit for the end of the clock, or of the server for devices.
+/// The bit for the end of the clock, or of a server for devices.
 const GONE: u64 = 1 << 0;
 /// The bit for the interrupt of the controller.
 const INTERRUPT: u64 = 1 << 1;
@@ -42,8 +42,10 @@ const INTERRUPT: u64 = 1 << 1;
 const ALARM: u64 = 1 << 2;
 /// The bit for a signal of the program itself.
 const ITSELF: u64 = 1 << 3;
-/// The bit for the server for devices.
+/// The bit for `usb-devices`.
 const ORDER: u64 = 1 << 4;
+/// The bit for `usb-disks`.
+const DISK_ORDER: u64 = 1 << 5;
 
 /// How long the program looks for a new clock again and again after the old one has ended, in
 /// millionths of a second. `init` starts another one within this time. After that, the program looks
@@ -103,12 +105,26 @@ struct Computer {
     keyboard: SlotName,
     /// The capability that the interrupt signals.
     interrupt: SlotName,
-    /// The server for devices.
+    /// `usb-disks`, if the program has the setting `disks`.
+    disks: Option<Devices>,
+    /// `usb-devices`.
     devices: Devices,
 }
 
-/// The connection to the server for devices.
+impl Computer {
+    /// Returns one of the two servers for devices.
+    const fn server(&mut self, service: Service) -> Option<&mut Devices> {
+        match service {
+            Service::Disks => self.disks.as_mut(),
+            Service::Devices => Some(&mut self.devices),
+        }
+    }
+}
+
+/// The connection to a server for devices.
 struct Devices {
+    /// Which one it is.
+    service: Service,
     /// The slot for it. Nobody else uses it.
     slot: SlotName,
     /// The capability that it signals.
@@ -120,6 +136,23 @@ struct Devices {
 }
 
 impl Devices {
+    /// Makes one that is not connected yet. The server signals the Notification with this bit.
+    fn new(
+        service: Service,
+        notification: SlotName,
+        badge: u64,
+        slots: &mut FreeSlots,
+    ) -> Result<Self, Failure> {
+        let order = with_badge(notification, badge, slots)?;
+        Ok(Self {
+            service,
+            slot: slots.take().ok_or(Error::LimitReached)?,
+            order,
+            server: None,
+            buffer: None,
+        })
+    }
+
     /// Forgets the server.
     fn forget(&mut self, root: &Root) {
         self.server = None;
@@ -132,7 +165,7 @@ impl Devices {
     /// Connects to the server that runs now.
     fn connect(&mut self, root: &Root) -> Result<(), Failure> {
         self.forget(root);
-        let server = connect(root, usb_devices::SERVICE, self.slot)?;
+        let server = connect(root, self.service.name(), self.slot)?;
         // Before anything else. Otherwise nobody would say when it ends.
         root.watch(server)?;
         let connection = Connection::new(self.slot);
@@ -220,28 +253,33 @@ impl Hardware for Computer {
         server.ask(&request).map(drop)
     }
 
-    fn connect_devices(&mut self) -> Result<(), Failure> {
-        self.devices.connect(&self.root)
+    fn connect_devices(&mut self, service: Service) -> Result<(), Failure> {
+        let root = self.root;
+        self.server(service).ok_or(Error::NotFound)?.connect(&root)
     }
 
     fn ask_devices(
         &mut self,
+        service: Service,
         request: usb_devices::Request,
     ) -> Result<usb_devices::Answer, Failure> {
+        let devices = self.server(service).ok_or(Error::Gone)?;
         // Without a server, the slot can be full after an attempt that has failed.
-        self.devices.server.ok_or(Error::Gone)?;
-        Connection::new(self.devices.slot).ask(&request)
+        devices.server.ok_or(Error::Gone)?;
+        Connection::new(devices.slot).ask(&request)
     }
 
-    fn read_buffer(&mut self, place: usize, copy: &mut [u8]) {
-        if let Some(buffer) = &self.devices.buffer {
+    fn read_buffer(&mut self, service: Service, place: usize, copy: &mut [u8]) {
+        let devices = self.server(service);
+        if let Some(buffer) = devices.and_then(|devices| devices.buffer.as_ref()) {
             // The driver names only places that exist.
             let _ = buffer.read(place as u64, copy);
         }
     }
 
-    fn write_buffer(&mut self, place: usize, bytes: &[u8]) {
-        if let Some(buffer) = &self.devices.buffer {
+    fn write_buffer(&mut self, service: Service, place: usize, bytes: &[u8]) {
+        let devices = self.server(service);
+        if let Some(buffer) = devices.and_then(|devices| devices.buffer.as_ref()) {
             // As above.
             let _ = buffer.write(place as u64, bytes);
         }
@@ -283,10 +321,12 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
     let alarm = with_badge(notification, ALARM, &mut slots)?;
     let interrupt = with_badge(notification, INTERRUPT, &mut slots)?;
     let itself = with_badge(notification, ITSELF, &mut slots)?;
-    let order = with_badge(notification, ORDER, &mut slots)?;
     let clock = slots.take().ok_or(Error::LimitReached)?;
     let keyboard = slots.take().ok_or(Error::LimitReached)?;
-    let devices = slots.take().ok_or(Error::LimitReached)?;
+    let devices = Devices::new(Service::Devices, notification, ORDER, &mut slots)?;
+    let disks = settings.disks.then_some(Service::Disks);
+    let disks = disks.map(|service| Devices::new(service, notification, DISK_ORDER, &mut slots));
+    let disks = disks.transpose()?;
     root.listen(gone)?;
     let name = Name::new(pci::SERVICE).ok_or(Error::NotFound)?;
     let processor = Processor {
@@ -300,12 +340,8 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
         clock: Clock::new(root, processor, root.clock_rate()?, clock, alarm),
         keyboard,
         interrupt,
-        devices: Devices {
-            slot: devices,
-            order,
-            server: None,
-            buffer: None,
-        },
+        disks,
+        devices,
     };
     let mut usb = match start(root, computer, &settings) {
         Ok(usb) => usb,
@@ -331,7 +367,6 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
             let bits = usb.hardware().clock.counter().wait()?;
             let mut signals = Signals {
                 interrupt: bits & INTERRUPT != 0,
-                has_order: bits & ORDER != 0,
                 ..Signals::default()
             };
             if signals.interrupt {
@@ -341,7 +376,14 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
             let computer = usb.hardware();
             let has_ended = bits & GONE != 0;
             signals.clock_ended = has_ended && computer.clock.hear_end();
-            signals.devices_ended = has_ended && computer.devices.hear_end(&computer.root);
+            let root = computer.root;
+            for (service, order) in [(Service::Disks, DISK_ORDER), (Service::Devices, ORDER)] {
+                let server = computer.server(service);
+                *signals.of_mut(service) = ServerSignals {
+                    has_order: bits & order != 0,
+                    has_ended: has_ended && server.is_some_and(|server| server.hear_end(&root)),
+                };
+            }
             signals.alarm = bits & ALARM != 0 && computer.clock.hear_alarm();
             signals
         };

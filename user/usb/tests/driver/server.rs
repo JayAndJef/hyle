@@ -1,5 +1,5 @@
-//! The server for sticks, on paper. It is as strict as `docs/spec/usb-devices.md` allows: whatever
-//! the page does not name fails the test.
+//! A server for sticks, on paper: `usb-devices` or `usb-disks`. It is as strict as
+//! `docs/spec/usb-devices.md` allows: whatever the page does not name fails the test.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
@@ -48,6 +48,8 @@ pub struct Server {
     /// If it is there, the server works by itself: from time to time, it moves data at each device.
     /// The number chooses how much.
     pub script: Option<u64>,
+    /// Whether the script passes sticks on that work.
+    pub passes_on: bool,
     /// When it gives out its next order, and the devices with an error, with how often in a row.
     pub due: Option<u64>,
     failed: BTreeMap<u64, usize>,
@@ -60,15 +62,34 @@ pub struct Server {
     pub done: Vec<Done>,
     /// Every `gone`, with its time.
     pub gone: Vec<(u64, u64)>,
+    /// Whether it is `usb-disks`, and each `looked`, with its time. The current one can have it once.
+    pub is_disks: bool,
+    pub looked: Vec<u64>,
+    has_looked: bool,
+    /// Every `arrived`, with its time, the number and the model.
+    pub offers: Vec<(u64, u64, u16)>,
 }
 
 impl Server {
+    /// `usb-disks`, which does not run yet.
+    pub fn disks() -> Self {
+        Self {
+            is_disks: true,
+            ..Self::default()
+        }
+    }
+
     pub fn start(&mut self) {
+        if self.running.is_some() {
+            // Whoever is connected to the old one hears that it has ended.
+            self.end();
+        }
         self.count += 1;
         self.running = Some(self.count);
         self.known.clear();
         self.waiting.clear();
         self.current = None;
+        self.has_looked = false;
         self.buffer = vec![0xee; MAX_BYTES as usize];
     }
 
@@ -92,7 +113,10 @@ impl Server {
         let task = match (failures, number / 64 % 5) {
             (0, 0 | 1) => Task::Send { bytes },
             (0, 2 | 3) => Task::Receive { bytes },
+            // After the decision, all sticks but one go to the other server.
+            (0, _) if self.passes_on && self.has_looked && number / 512 % 4 == 0 => Task::PassOn,
             (0..3, _) => Task::Reset,
+            _ if self.is_disks => Task::PassOn,
             _ => Task::Forget,
         };
         let data = vec![number as u8; bytes as usize];
@@ -145,6 +169,7 @@ impl Server {
             } => {
                 assert!(device > self.last, "the number {device} was used already");
                 self.last = device;
+                self.offers.push((now, device, model));
                 if self.crashes > 0 {
                     self.crashes -= 1;
                     self.end();
@@ -179,7 +204,7 @@ impl Server {
                 assert_eq!(self.current, None, "one after the other");
                 if let Some((order, data)) = self.waiting.pop_front() {
                     self.buffer[..data.len()].copy_from_slice(&data);
-                    if order.task == Task::Forget {
+                    if matches!(order.task, Task::Forget | Task::PassOn) {
                         self.known.retain(|known| known.0 != order.device);
                     } else {
                         self.current = Some(order);
@@ -218,6 +243,12 @@ impl Server {
                     data,
                 });
                 Ok(Answer::Done)
+            }
+            Request::Looked if self.is_disks => {
+                assert!(!self.has_looked, "a driver calls it once");
+                self.has_looked = true;
+                self.looked.push(now);
+                Ok(Answer::Looked)
             }
             _ => panic!("nobody needs {request:?} here"),
         }

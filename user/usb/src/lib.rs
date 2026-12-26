@@ -6,7 +6,8 @@
 //! | `src/driver.rs` | [`Usb`]: events, commands, times, and the list of devices |
 //! | `src/prepare.rs` | Getting one device ready, step by step |
 //! | `src/hub.rs` | What the driver asks a hub that works |
-//! | `src/sticks.rs` | The orders of the server for sticks |
+//! | `src/sticks.rs` | The two servers for sticks, and their orders |
+//! | `src/looked.rs` | When the driver has looked at everything that was there at the start |
 //! | `src/device.rs`, `src/path.rs` | The states of a device, and where it is |
 //! | `src/place.rs`, `src/pipe.rs`, `src/ring.rs` | The RAM for a device, its endpoints, and their queues |
 //! | `src/controller.rs`, `src/registers.rs` | The registers: getting the controller ready, and its ports |
@@ -48,6 +49,7 @@ mod keys;
 mod layout;
 mod links;
 mod log;
+mod looked;
 mod outcome;
 mod path;
 mod pipe;
@@ -65,6 +67,6 @@ mod trouble;
 mod typing;
 
 pub use driver::{Usb, start};
-pub use hardware::{Hardware, Page, Signals};
+pub use hardware::{Hardware, Page, ServerSignals, Service, Signals};
 pub use outcome::End;
 pub use settings::{Mistake, Settings};

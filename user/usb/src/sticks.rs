@@ -1,13 +1,17 @@
-//! Sticks: offering them to the server for devices, and carrying out its orders
+//! Sticks: offering them to the servers for devices, and carrying out the orders of both
 //! (`docs/spec/usb-devices.md`).
 //!
 //! **The driver never waits here.** An order is something that the driver remembers, like a request
 //! or a command. Each event, and each time that is over, brings it one step further. Meanwhile
 //! everything else goes on.
 //!
-//! **The controller writes only to RAM of the driver.** The buffer of the server lies in memory
-//! that the root program does not give to a device. So the driver copies the data between the two.
-//! There is only one order at a time, so one area of 16 Pages is enough for all sticks.
+//! **The two servers never wait for each other.** Each one has an order in progress of its own,
+//! with a time limit, a buffer, and RAM for the data. Only the queue for commands to the controller
+//! is the same for both.
+//!
+//! **The controller writes only to RAM of the driver.** The buffer of a server lies in memory that
+//! the root program does not give to a device. So the driver copies the data between the two. Each
+//! server has only one order at a time, so one area of 16 Pages is enough for all of its sticks.
 
 use alloc::vec::Vec;
 
@@ -15,8 +19,8 @@ use protocol::usb_devices::{Answer, BUFFER_PAGES, Ending, Order, Request, Task};
 use protocol::{Error, Failure};
 
 use crate::device::{Device, State, Stick};
-use crate::driver::{DATA, Usb};
-use crate::hardware::{Hardware, Signals};
+use crate::driver::{Usb, data_of};
+use crate::hardware::{Hardware, Service, Signals};
 use crate::path::Path;
 use crate::pipe::{Clearing, Flow};
 use crate::place::{Side, Work};
@@ -30,9 +34,9 @@ pub(crate) const DATA_PAGES: u16 = BUFFER_PAGES as u16;
 
 /// How long the driver waits until it looks for a server again, in thousandths of a second.
 const RETRY_TIME: u32 = 1_000;
-/// How often the server may end while it has the same device.
+/// How often `usb-devices` may end while it has the same device.
 const MOST_ENDS: u8 = 2;
-/// How often one call of [`Usb::handle`] asks for an order. So a server that gives out nonsense
+/// How often one call of [`Usb::handle`] asks each server for an order. So a server that gives out nonsense
 /// without end does not keep the program from its keyboards.
 const MOST_FETCHES: u8 = 16;
 /// How many bytes the driver copies at once. They lie on its stack.
@@ -50,7 +54,7 @@ enum Stage {
     Clear(Side),
 }
 
-/// The order that the driver carries out.
+/// An order that the driver carries out.
 #[derive(Clone, Copy, Debug)]
 struct Current {
     /// The number of the order.
@@ -71,17 +75,15 @@ struct Current {
     moved: u32,
 }
 
-/// The connection to the server for devices, and its order.
+/// The connection to a server for devices, and its order.
 #[derive(Debug)]
-pub(crate) struct Sticks {
+pub(crate) struct Server {
     /// Whether the driver is connected to a server.
     is_connected: bool,
     /// Whether this server has ended, and the driver has not acted on that yet.
     has_ended: bool,
     /// When the driver looks for a server again.
     pub(crate) retry: Option<Timer>,
-    /// The number of the last device that it has offered.
-    last: u64,
     /// Whether the server can have an order that the driver has not fetched. Its signal sets this,
     /// and only an answer without an order ends it.
     has_order: bool,
@@ -91,125 +93,236 @@ pub(crate) struct Sticks {
     current: Option<Current>,
 }
 
-impl Sticks {
+impl Server {
     /// Is not connected yet.
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             is_connected: false,
             has_ended: false,
             retry: None,
-            last: 0,
             has_order: false,
             fetches: 0,
             current: None,
         }
     }
+}
 
-    /// Returns the time of the order in progress.
-    pub(crate) fn order_timer(&self) -> Option<Timer> {
-        self.current?.timer
+/// Both servers.
+#[derive(Debug)]
+pub(crate) struct Sticks {
+    /// `usb-disks`. `None` without the setting `disks`, and as soon as that server is not there or
+    /// has ended. The driver never asks for it again.
+    disks: Option<Server>,
+    /// `usb-devices`.
+    pub(crate) devices: Server,
+    /// The number of the last device that the driver has offered, to whichever server.
+    last: u64,
+}
+
+impl Sticks {
+    /// Is not connected yet. `disks` says whether `usb-disks` comes first.
+    pub(crate) fn new(disks: bool) -> Self {
+        Self {
+            disks: disks.then(Server::new),
+            devices: Server::new(),
+            last: 0,
+        }
+    }
+
+    /// Returns a server, unless the driver does not use it.
+    const fn server(&self, service: Service) -> Option<&Server> {
+        match service {
+            Service::Disks => self.disks.as_ref(),
+            Service::Devices => Some(&self.devices),
+        }
     }
 
     /// The same, to change it.
-    pub(crate) fn order_timer_mut(&mut self) -> Option<&mut Timer> {
-        self.current.as_mut()?.timer.as_mut()
+    const fn server_mut(&mut self, service: Service) -> Option<&mut Server> {
+        match service {
+            Service::Disks => self.disks.as_mut(),
+            Service::Devices => Some(&mut self.devices),
+        }
+    }
+
+    /// Returns those that the driver uses.
+    fn servers_mut(&mut self) -> impl Iterator<Item = &mut Server> {
+        self.disks.iter_mut().chain([&mut self.devices])
+    }
+
+    /// Returns the order in progress of a server, to change it.
+    fn current_mut(&mut self, service: Service) -> Option<&mut Current> {
+        self.server_mut(service)?.current.as_mut()
+    }
+
+    /// Returns the time of the order in progress for the stick with this place.
+    pub(crate) fn order_timer(&self, place: usize) -> Option<Timer> {
+        let servers = self.disks.iter().chain([&self.devices]);
+        let mut orders = servers.filter_map(|server| server.current);
+        orders.find(|order| order.place == place)?.timer
+    }
+
+    /// Returns the times of all orders in progress, to change them.
+    pub(crate) fn order_timers_mut(&mut self) -> impl Iterator<Item = &mut Timer> {
+        self.servers_mut()
+            .filter_map(|server| server.current.as_mut()?.timer.as_mut())
+    }
+
+    /// Returns which server gets a stick next that none has.
+    const fn next_for(&self, device: &Device) -> Service {
+        if self.disks.is_some() && !device.skips_disks {
+            Service::Disks
+        } else {
+            Service::Devices
+        }
     }
 }
 
 impl<H: Hardware, C> Usb<H, C> {
-    /// Notes what the server for devices has signalled.
-    pub(crate) fn hear_server(&mut self, signals: Signals) {
-        let sticks = &mut self.sticks;
-        sticks.fetches = MOST_FETCHES;
-        sticks.has_order |= signals.has_order && sticks.is_connected;
-        sticks.has_ended |= signals.devices_ended && sticks.is_connected;
+    /// Notes what the servers for devices have signalled.
+    pub(crate) fn hear_servers(&mut self, signals: Signals) {
+        for service in Service::ALL {
+            let signals = signals.of(service);
+            if let Some(server) = self.sticks.server_mut(service) {
+                server.fetches = MOST_FETCHES;
+                server.has_order |= signals.has_order && server.is_connected;
+                server.has_ended |= signals.has_ended && server.is_connected;
+            }
+        }
     }
 
     /// Returns whether there can be orders that the driver has only put off.
-    pub(crate) const fn wants_more_orders(&self) -> bool {
-        let sticks = &self.sticks;
-        sticks.is_connected && sticks.has_order && sticks.fetches == 0 && sticks.current.is_none()
+    pub(crate) fn wants_more_orders(&self) -> bool {
+        let servers = Service::ALL.into_iter();
+        let mut servers = servers.filter_map(|service| self.sticks.server(service));
+        servers.any(|server| {
+            server.is_connected
+                && server.has_order
+                && server.fetches == 0
+                && server.current.is_none()
+        })
     }
 
-    /// Does what the sticks need now. Returns whether something has changed.
-    pub(crate) fn tend_sticks(&mut self, now: u64) -> bool {
-        if self.sticks.has_ended {
-            self.lose_server();
+    /// Does what the sticks of a server need now. Returns whether something has changed.
+    pub(crate) fn tend_server(&mut self, service: Service, now: u64) -> bool {
+        let Some(server) = self.sticks.server(service) else {
+            return false;
+        };
+        if server.has_ended {
+            self.lose_server(service);
             return true;
         }
-        let is_new =
-            |device: &&Device| matches!(device.state, State::Stick(Stick { number: None }));
+        let is_new = |device: &&Device| {
+            matches!(device.state, State::Stick(Stick { owner: None }))
+                && self.sticks.next_for(device) == service
+        };
         let new = self.devices.iter().find(is_new).copied();
-        if !self.sticks.is_connected {
-            // Without a server, no stick has a number.
+        if !server.is_connected {
+            // Without a server, it has no stick either.
             if new.is_none() {
-                self.sticks.retry = None;
+                if let Some(server) = self.sticks.server_mut(service) {
+                    server.retry = None;
+                }
                 return false;
             }
-            return self.find_server(now);
+            return self.find_server(service, now);
         }
         if let Some(device) = new {
-            self.offer(&device);
+            self.offer(service, &device);
             return true;
         }
-        if let Some(current) = self.sticks.current {
-            return self.go_on_with_order(current, now);
+        if let Some(current) = server.current {
+            return self.go_on_with_order(service, current, now);
         }
         // The controller can still use the RAM for an order whose device is gone.
-        let uses_data = self.places.iter().any(|place| place.uses_data());
-        if !self.sticks.has_order || self.sticks.fetches == 0 || uses_data {
+        let uses_data = self.places.iter().any(|place| place.uses_data(service));
+        if !server.has_order || server.fetches == 0 || uses_data {
             return false;
         }
-        self.sticks.fetches -= 1;
-        self.fetch_order();
+        if let Some(server) = self.sticks.server_mut(service) {
+            server.fetches -= 1;
+        }
+        self.fetch_order(service);
         true
     }
 
-    /// Looks for a server, if it is time for that.
-    fn find_server(&mut self, now: u64) -> bool {
+    /// Looks for a server, if it is time for that. Returns whether it was. If `usb-disks` is not
+    /// there, the driver goes on without it.
+    fn find_server(&mut self, service: Service, now: u64) -> bool {
         let is_early = |timer| !self.is_over(timer, now);
-        if self.sticks.retry.is_some_and(is_early) {
+        let retry = self.sticks.server(service).and_then(|server| server.retry);
+        if retry.is_some_and(is_early) {
             return false;
         }
-        if self.hardware.connect_devices().is_ok() {
-            self.sticks.is_connected = true;
-            self.sticks.retry = None;
-        } else {
-            self.sticks.retry = Some(self.begin(RETRY_TIME));
+        let is_connected = self.hardware.connect_devices(service).is_ok();
+        if !is_connected && service == Service::Disks {
+            self.give_disks_up();
+            return true;
+        }
+        let retry = (!is_connected).then(|| self.begin(RETRY_TIME));
+        if let Some(server) = self.sticks.server_mut(service) {
+            server.is_connected = is_connected;
+            server.retry = retry;
         }
         true
     }
 
-    /// Asks the server, and notes if it has ended.
-    fn ask_server(&mut self, request: Request) -> Result<Answer, Failure> {
-        let gone = Failure::Error(Error::Gone);
-        if !self.sticks.is_connected || self.sticks.has_ended {
-            return Err(gone);
+    /// Says to `usb-disks` that the driver has looked at everything. Connects to it first if no
+    /// stick has led to that yet.
+    pub(crate) fn say_looked(&mut self, now: u64) {
+        let is_connected = |server: &Server| server.is_connected;
+        if !self.sticks.disks.as_ref().is_some_and(is_connected) {
+            self.find_server(Service::Disks, now);
         }
-        let result = self.hardware.ask_devices(request);
-        self.sticks.has_ended = result == Err(gone);
+        // If the server has ended, that is noted. Nothing else that it can answer matters.
+        let _ = self.ask_server(Service::Disks, Request::Looked);
+    }
+
+    /// Goes on without `usb-disks`, and never asks for it again.
+    fn give_disks_up(&mut self) {
+        self.sticks.disks = None;
+        self.looking = None;
+    }
+
+    /// Asks a server, and notes if it has ended.
+    fn ask_server(&mut self, service: Service, request: Request) -> Result<Answer, Failure> {
+        let gone = Failure::Error(Error::Gone);
+        let server = self.sticks.server_mut(service);
+        let server = server.filter(|server| server.is_connected && !server.has_ended);
+        let Some(server) = server else {
+            return Err(gone);
+        };
+        let result = self.hardware.ask_devices(service, request);
+        server.has_ended = result == Err(gone);
         result
     }
 
-    /// Forgets the server that has ended. A new one knows nothing. So every stick that the old one
-    /// had begins anew, and can be waiting for nothing any more.
-    fn lose_server(&mut self) {
-        self.sticks.is_connected = false;
-        self.sticks.has_ended = false;
-        self.sticks.has_order = false;
-        self.sticks.current = None;
+    /// Forgets a server that has ended. A new one knows nothing, and the other one has not heard of
+    /// these sticks. So every stick that the old one had begins anew, and can be waiting for nothing
+    /// any more.
+    fn lose_server(&mut self, service: Service) {
+        match service {
+            Service::Disks => self.give_disks_up(),
+            Service::Devices => self.sticks.devices = Server::new(),
+        }
         let devices = self.devices.iter();
         let paths = devices.filter_map(|device| match device.state {
-            State::Stick(Stick { number: Some(_) }) => Some(device.path),
+            State::Stick(Stick {
+                owner: Some((owner, _)),
+            }) if owner == service => Some(device.path),
             _ => None,
         });
         for path in paths.collect::<Vec<_>>() {
-            self.set_number(path, None);
+            self.set_owner(path, None);
+            // After the end of `usb-disks`, another server gets the device. That one shall have as
+            // many attempts as with every other device.
             let mut ends = 0;
-            self.change(path, |device| {
-                device.server_ends += 1;
-                ends = device.server_ends;
-            });
+            if service == Service::Devices {
+                self.change(path, |device| {
+                    device.server_ends += 1;
+                    ends = device.server_ends;
+                });
+            }
             if ends < MOST_ENDS {
                 self.begin_anew(path);
             } else {
@@ -221,81 +334,107 @@ impl<H: Hardware, C> Usb<H, C> {
         }
     }
 
-    /// Notes under which number the server has a stick.
-    fn set_number(&mut self, path: Path, number: Option<u64>) {
+    /// Notes which server has a stick, and under which number.
+    fn set_owner(&mut self, path: Path, owner: Option<(Service, u64)>) {
         self.change(path, |device| {
             if let State::Stick(stick) = &mut device.state {
-                stick.number = number;
+                stick.owner = owner;
             }
         });
     }
 
-    /// Offers a stick to the server.
-    fn offer(&mut self, device: &Device) {
+    /// Offers a stick to a server.
+    fn offer(&mut self, service: Service, device: &Device) {
         let path = device.path;
         self.sticks.last += 1;
         let number = self.sticks.last;
-        self.set_number(path, Some(number));
-        let answer = self.ask_server(Request::Arrived {
+        self.set_owner(path, Some((service, number)));
+        self.change(path, |device| {
+            device.is_settled = true;
+            device.skips_disks |= service == Service::Devices;
+        });
+        let arrived = Request::Arrived {
             device: number,
             maker: device.names.maker,
             model: device.names.model,
-        });
+        };
+        let answer = self.ask_server(service, arrived);
         let is_wanted = matches!(answer, Ok(Answer::Arrived { is_wanted: true }));
+        let server = self.sticks.server(service);
         // If the server has ended with that, it had the device.
-        if !is_wanted && !self.sticks.has_ended {
-            self.put_away(path, State::Ignored(false));
+        if is_wanted || server.is_none_or(|server| server.has_ended) {
+            return;
+        }
+        match service {
+            // It has never got an order, so the next server can have it as it is.
+            Service::Disks => {
+                self.set_owner(path, None);
+                self.change(path, |device| device.skips_disks = true);
+            }
+            Service::Devices => self.put_away(path, State::Ignored(false)),
         }
     }
 
-    /// Tells the server that it cannot use a stick any more. Does nothing if the device is none, or
-    /// if the server does not have it. The order for it has ended with that.
+    /// Tells its server that it cannot use a stick any more. Does nothing if the device is none, or
+    /// if no server has it. The order for it has ended with that.
     pub(crate) fn part_with(&mut self, path: Path) {
         let state = self.device(path).map(|device| device.state);
         let Some(State::Stick(Stick {
-            number: Some(number),
+            owner: Some((service, number)),
         })) = state
         else {
             return;
         };
-        self.set_number(path, None);
-        if self.sticks.current.is_some_and(|order| order.path == path) {
-            self.sticks.current = None;
+        self.set_owner(path, None);
+        if let Some(server) = self.sticks.server_mut(service)
+            && server.current.is_some_and(|order| order.path == path)
+        {
+            server.current = None;
         }
         // If the server has ended, or does not know the stick, nothing is left to do.
-        let _ = self.ask_server(Request::Gone { device: number });
+        let _ = self.ask_server(service, Request::Gone { device: number });
     }
 
-    /// Asks the server for an order, and begins with it.
-    fn fetch_order(&mut self) {
-        let Ok(Answer::Next(Some(order))) = self.ask_server(Request::Next) else {
-            self.sticks.has_order = false;
+    /// Asks a server for an order, and begins with it.
+    fn fetch_order(&mut self, service: Service) {
+        let Ok(Answer::Next(Some(order))) = self.ask_server(service, Request::Next) else {
+            if let Some(server) = self.sticks.server_mut(service) {
+                server.has_order = false;
+            }
             return;
         };
         let mut devices = self.devices.iter();
         let found = devices.find_map(|device| match device.state {
-            State::Stick(stick) if stick.number == Some(order.device) => {
+            State::Stick(stick) if stick.owner == Some((service, order.device)) => {
                 Some((device.path, device.place?))
             }
             _ => None,
         });
         let Some((path, number)) = found else {
-            // The server has heard that it is gone, so this makes no sense.
-            self.answer_order(order.number.get(), Err(Fault::Senseless), 0);
+            // The server has heard that it is gone, or never had it. So this makes no sense.
+            self.answer_order(service, order.number.get(), Err(Fault::Senseless), 0);
             return;
         };
-        self.begin_order(order, path, number);
+        self.begin_order(service, order, path, number);
     }
 
     /// Begins with an order for the stick at `path`, which has the place `number`.
-    fn begin_order(&mut self, order: Order, path: Path, number: usize) {
+    fn begin_order(&mut self, service: Service, order: Order, path: Path, number: usize) {
         let stage = match order.task {
+            Task::PassOn if service == Service::Disks => {
+                // The server has forgotten the stick already, and hears no more of it.
+                self.set_owner(path, None);
+                self.change(path, |device| device.skips_disks = true);
+                self.begin_anew(path);
+                return;
+            }
+            // Nobody comes behind `usb-devices`.
             Task::Forget | Task::PassOn => {
                 self.put_away(path, State::Ignored(false));
                 return;
             }
             Task::Send { bytes } => {
-                self.copy_from_server(bytes);
+                self.copy_from_server(service, bytes);
                 Stage::Move(Side::Send, 0)
             }
             Task::Receive { .. } => Stage::Move(Side::Receive, 0),
@@ -304,27 +443,29 @@ impl<H: Hardware, C> Usb<H, C> {
             Task::ClearReceiving => Stage::Clear(Side::Receive),
         };
         let timer = self.begin(order.milliseconds);
-        self.sticks.current = Some(Current {
-            number: order.number.get(),
-            path,
-            place: number,
-            task: order.task,
-            timer: Some(timer),
-            stage,
-            fault: None,
-            moved: 0,
-        });
+        if let Some(server) = self.sticks.server_mut(service) {
+            server.current = Some(Current {
+                number: order.number.get(),
+                path,
+                place: number,
+                task: order.task,
+                timer: Some(timer),
+                stage,
+                fault: None,
+                moved: 0,
+            });
+        }
         match stage {
             Stage::Move(side, _) => {
                 let place = self.places.get(number);
                 if place.is_some_and(|place| place.pipe(side).is_idle()) {
-                    self.move_part(number, side, 0);
+                    self.move_part(service, number, side, 0);
                 } else {
                     // It stands still, and the server has not cleared it.
-                    self.end_order(Err(Fault::Refused));
+                    self.end_order(service, Err(Fault::Refused));
                 }
             }
-            Stage::Clear(side) => self.clear(number, side),
+            Stage::Clear(side) => self.clear(service, number, side),
             Stage::Reset(_) => {}
         }
     }
@@ -333,19 +474,22 @@ impl<H: Hardware, C> Usb<H, C> {
     ///
     /// The RAM lies in pieces of 4 Pages, and each part has one of them at most. So 65,536 bytes
     /// are 4 parts, or a few more.
-    fn move_part(&mut self, number: usize, side: Side, moved: u32) {
-        let Some(current) = &mut self.sticks.current else {
+    fn move_part(&mut self, service: Service, number: usize, side: Side, moved: u32) {
+        let Some(current) = self.sticks.current_mut(service) else {
             return;
         };
         let bytes = u32::try_from(current.task.bytes()).unwrap_or_default();
         let (Some(timer), Some(place)) = (current.timer, self.places.get_mut(number)) else {
             return;
         };
-        let (address, size) = self.ram.run(DATA, moved, bytes.saturating_sub(moved));
+        let (address, size) = self
+            .ram
+            .run(data_of(service), moved, bytes.saturating_sub(moved));
         current.stage = Stage::Move(side, size);
         current.moved = moved;
         // The data must be there before the entry.
         self.ram.keep_order();
+        place.data = Some(service);
         let pipe = place.pipe_mut(side);
         pipe.move_data(&self.ram, address, size, timer);
         let index = pipe.index;
@@ -353,8 +497,8 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Begins to clear an endpoint.
-    fn clear(&mut self, number: usize, side: Side) {
-        if let Some(current) = &mut self.sticks.current {
+    fn clear(&mut self, service: Service, number: usize, side: Side) {
+        if let Some(current) = self.sticks.current_mut(service) {
             current.stage = Stage::Clear(side);
         }
         if let Some(place) = self.places.get_mut(number) {
@@ -364,15 +508,17 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Notes that something has gone wrong with the data of a stick.
     pub(crate) fn fail_order(&mut self, number: usize, fault: Fault) {
-        if let Some(current) = &mut self.sticks.current
-            && current.place == number
-        {
-            current.fault = Some(fault);
+        let servers = self.sticks.servers_mut();
+        for current in servers.filter_map(|server| server.current.as_mut()) {
+            if current.place == number {
+                current.fault = Some(fault);
+            }
         }
     }
 
-    /// Brings the order in progress further, if that is possible now. Returns whether it was.
-    fn go_on_with_order(&mut self, current: Current, now: u64) -> bool {
+    /// Brings the order in progress of a server further, if that is possible now. Returns whether it
+    /// was.
+    fn go_on_with_order(&mut self, service: Service, current: Current, now: u64) -> bool {
         let number = current.place;
         let is_late = current.timer.is_some_and(|timer| self.is_over(timer, now));
         let Some(place) = self.places.get_mut(number) else {
@@ -391,19 +537,19 @@ impl<H: Hardware, C> Usb<H, C> {
                         return false;
                     }
                     pipe.give_up();
-                    self.miss_time(Fault::Late);
+                    self.miss_time(service, Fault::Late);
                     return true;
                 }
                 let part = pipe.moved;
                 let moved = current.moved + part;
                 let is_full = part == size && u64::from(moved) < current.task.bytes();
                 match current.fault {
-                    None if is_full => self.move_part(number, side, moved),
+                    None if is_full => self.move_part(service, number, side, moved),
                     fault => {
-                        if let Some(current) = &mut self.sticks.current {
+                        if let Some(current) = self.sticks.current_mut(service) {
                             current.moved = moved;
                         }
-                        self.end_order(fault.map_or(Ok(()), Err));
+                        self.end_order(service, fault.map_or(Ok(()), Err));
                     }
                 }
             }
@@ -414,8 +560,8 @@ impl<H: Hardware, C> Usb<H, C> {
                 };
                 place.work = Work::None;
                 match result {
-                    Ok(_) => self.clear(number, Side::Receive),
-                    Err(fault) => self.end_order(Err(fault)),
+                    Ok(_) => self.clear(service, number, Side::Receive),
+                    Err(fault) => self.end_order(service, Err(fault)),
                 }
             }
             Stage::Reset(false) => {
@@ -423,12 +569,12 @@ impl<H: Hardware, C> Usb<H, C> {
                 let can_ask = place.can_ask();
                 match current.timer {
                     Some(_) if can_ask && !is_late => {
-                        if let Some(current) = &mut self.sticks.current {
+                        if let Some(current) = self.sticks.current_mut(service) {
                             current.stage = Stage::Reset(true);
                         }
                         self.send_request_of_order(number, ToDevice::reset_stick(interface));
                     }
-                    _ if is_late => self.end_order(Err(Fault::Late)),
+                    _ if is_late => self.end_order(service, Err(Fault::Late)),
                     _ => return false,
                 }
             }
@@ -438,15 +584,15 @@ impl<H: Hardware, C> Usb<H, C> {
                     (Flow::Idle, Clearing::No) => {
                         let is_last = current.task != Task::Reset || side == Side::Send;
                         match current.fault {
-                            _ if is_last => self.end_order(Ok(())),
-                            None => self.clear(number, Side::Send),
-                            Some(fault) => self.end_order(Err(fault)),
+                            _ if is_last => self.end_order(service, Ok(())),
+                            None => self.clear(service, number, Side::Send),
+                            Some(fault) => self.end_order(service, Err(fault)),
                         }
                     }
-                    (Flow::Still, Clearing::Failed(fault)) => self.end_order(Err(fault)),
+                    (Flow::Still, Clearing::Failed(fault)) => self.end_order(service, Err(fault)),
                     _ if is_late => {
                         pipe.stop_clearing(Fault::Late);
-                        self.miss_time(Fault::Late);
+                        self.miss_time(service, Fault::Late);
                     }
                     _ => return false,
                 }
@@ -457,26 +603,33 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Notes that the time of the order is over. It can end only when the controller has finished
     /// with what it does now.
-    const fn miss_time(&mut self, fault: Fault) {
-        if let Some(current) = &mut self.sticks.current {
+    fn miss_time(&mut self, service: Service, fault: Fault) {
+        if let Some(current) = self.sticks.current_mut(service) {
             current.timer = None;
             current.fault = Some(fault);
         }
     }
 
     /// Ends the order in progress, and gives the server what the stick has sent.
-    fn end_order(&mut self, result: Result<(), Fault>) {
-        let Some(current) = self.sticks.current.take() else {
+    fn end_order(&mut self, service: Service, result: Result<(), Fault>) {
+        let server = self.sticks.server_mut(service);
+        let Some(current) = server.and_then(|server| server.current.take()) else {
             return;
         };
         if let Task::Receive { .. } = current.task {
-            self.copy_to_server(current.moved);
+            self.copy_to_server(service, current.moved);
         }
-        self.answer_order(current.number, result, current.moved);
+        self.answer_order(service, current.number, result, current.moved);
     }
 
     /// Says how an order has ended.
-    fn answer_order(&mut self, order: u64, result: Result<(), Fault>, bytes: u32) {
+    fn answer_order(
+        &mut self,
+        service: Service,
+        order: u64,
+        result: Result<(), Fault>,
+        bytes: u32,
+    ) {
         let ending = match result {
             Ok(()) => Ending::Worked,
             Err(Fault::Refused) => Ending::Refused,
@@ -485,28 +638,29 @@ impl<H: Hardware, C> Usb<H, C> {
         };
         // If the server has ended, that is noted. Any other error means that it does not wait for
         // this any more.
-        let _ = self.ask_server(Request::Done {
+        let done = Request::Done {
             order,
             ending,
             bytes: bytes.into(),
-        });
+        };
+        let _ = self.ask_server(service, done);
     }
 
     /// Copies the data for a stick to the RAM of the controller.
-    fn copy_from_server(&mut self, bytes: u64) {
+    fn copy_from_server(&mut self, service: Service, bytes: u64) {
         each_piece(bytes, |place, piece| {
-            self.hardware.read_buffer(place, piece);
-            self.ram.fill(DATA, place, piece);
+            self.hardware.read_buffer(service, place, piece);
+            self.ram.fill(data_of(service), place, piece);
         });
     }
 
     /// Copies the data from a stick to the buffer of the server.
-    fn copy_to_server(&mut self, bytes: u32) {
+    fn copy_to_server(&mut self, service: Service, bytes: u32) {
         let (ram, hardware): (&Ram, _) = (&self.ram, &mut self.hardware);
         ram.keep_order();
         each_piece(bytes.into(), |place, piece| {
-            ram.take(DATA, place, piece);
-            hardware.write_buffer(place, piece);
+            ram.take(data_of(service), place, piece);
+            hardware.write_buffer(service, place, piece);
         });
     }
 }

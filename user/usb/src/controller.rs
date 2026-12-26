@@ -187,6 +187,8 @@ pub(crate) struct Look {
     pub(crate) is_reset_over: bool,
     /// How fast the device is. Only known after a reset.
     pub(crate) speed: Option<Speed>,
+    /// The port was without power, and the driver has switched it on again.
+    pub(crate) has_new_power: bool,
 }
 
 /// The controller.
@@ -631,7 +633,8 @@ impl<P: Page> Controller<P> {
             return Err(Trouble::Gone);
         }
         // After too much power was taken, the port is off (section 4.19.1.1.7).
-        if changes & POWER_CHANGED != 0 && value & HAS_POWER == 0 {
+        let has_new_power = changes & POWER_CHANGED != 0 && value & HAS_POWER == 0;
+        if has_new_power {
             self.write_port(port, HAS_POWER);
         }
         let ports = self.ports_with(port);
@@ -650,6 +653,7 @@ impl<P: Page> Controller<P> {
             is_enabled: value & IS_ENABLED != 0,
             is_reset_over: changes & RESET_OVER != 0 && value & IS_IN_RESET == 0,
             speed,
+            has_new_power,
         })
     }
 
@@ -667,6 +671,11 @@ impl<P: Page> Controller<P> {
         let value = self.port(port);
         // While it is being reset, the state of the connection means nothing.
         value & (1 | IS_IN_RESET) == 0 && is_link_broken(value)
+    }
+
+    /// Returns whether a port is being reset.
+    pub(crate) fn is_in_reset(&self, port: u8) -> bool {
+        self.port(port) & IS_IN_RESET != 0
     }
 
     /// Begins to reset a port of USB 3 with its connection ("Warm Reset", section 4.19.5.1).

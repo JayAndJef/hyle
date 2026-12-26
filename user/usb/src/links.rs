@@ -49,6 +49,8 @@ struct Link {
     rest: u8,
     /// Whether the driver has switched it off, because a hub is there.
     is_off: bool,
+    /// Whether its connection has failed, and one of the resets that come at once can still help.
+    is_open: bool,
 }
 
 /// All ports of USB 3.
@@ -73,6 +75,7 @@ impl Links {
             resets: 0,
             rest: 0,
             is_off: false,
+            is_open: false,
         });
         Self {
             links: links.collect(),
@@ -116,7 +119,14 @@ impl<H: Hardware, C> Usb<H, C> {
             if link.is_off && link.other.is_some() && link.half != OtherHalf::There {
                 self.switch_link_on(link.port);
             }
-            if link.is_off || !self.controller.has_failed(link.port) {
+            if link.is_off {
+                continue;
+            }
+            if !self.controller.has_failed(link.port) {
+                let is_in_reset = self.controller.is_in_reset(link.port);
+                if let Some(link) = self.links.find(link.port) {
+                    link.is_open &= is_in_reset;
+                }
                 continue;
             }
             self.links.is_due_again = true;
@@ -127,6 +137,7 @@ impl<H: Hardware, C> Usb<H, C> {
             if let Some(link) = self.links.find(link.port) {
                 if is_resting {
                     link.rest -= 1;
+                    link.is_open = false;
                 } else {
                     link.resets = link.resets.saturating_add(1);
                     link.rest = if link.resets < QUICK_RESETS {
@@ -134,6 +145,8 @@ impl<H: Hardware, C> Usb<H, C> {
                     } else {
                         LOOKS_BETWEEN
                     };
+                    // Only the next look shows whether the last one has helped.
+                    link.is_open = link.resets <= QUICK_RESETS;
                 }
             }
         }
@@ -157,6 +170,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if look.is_connected {
             link.resets = 0;
             link.rest = 0;
+            link.is_open = false;
             // It is on again, such as after it has lost its power.
             link.is_off = false;
         }
@@ -195,9 +209,27 @@ impl<H: Hardware, C> Usb<H, C> {
             return;
         };
         link.is_off = true;
-        if link.half == OtherHalf::Gone {
+        let (is_gone, is_lone) = (link.half == OtherHalf::Gone, link.other.is_none());
+        if is_gone {
             self.switch_link_on(port);
+        } else if is_lone {
+            // Nobody knows which port to watch, so the other half gets the time of a new one.
+            self.note_power();
         }
+    }
+
+    /// Returns whether a device can still appear at a port of USB 3 that was there at the start: its
+    /// connection has failed, and not all resets that come at once are over, or a hub there has not
+    /// come with its other half yet.
+    pub(crate) fn has_open_link(&self) -> bool {
+        self.links.links.iter().any(|link| {
+            if link.is_off {
+                link.other.is_some() && link.half != OtherHalf::There
+            } else {
+                // Not every failure has an event, so the driver may not have acted on it yet.
+                link.is_open || link.resets == 0 && self.controller.has_failed(link.port)
+            }
+        })
     }
 
     /// Switches a port on again. If the controller is not ready for that, the driver tries it again
@@ -208,6 +240,7 @@ impl<H: Hardware, C> Usb<H, C> {
             link.is_off = !is_on;
             link.half = OtherHalf::Empty;
         }
+        self.note_power();
         self.look_at_links_later();
     }
 

@@ -5,6 +5,7 @@
 //! device, because it can use the RAM until then.
 
 use crate::descriptors::{Bulk, Endpoint, HubFacts, MOST, Pair};
+use crate::hardware::Service;
 use crate::path::Path;
 use crate::pipe::{Clearing, Flow, Halt, Pipe};
 use crate::ram::{Frame, Ram, halves};
@@ -138,6 +139,9 @@ pub(crate) struct Place {
     pub(crate) reporter: Option<(Endpoint, Option<HubFacts>)>,
     /// The two endpoints if it is a stick.
     pub(crate) pair: Option<Pair>,
+    /// The server whose data the endpoints of the stick have moved, if they have moved any. A device
+    /// that changes to the other server after that gets another place.
+    pub(crate) data: Option<Service>,
     /// The endpoint whose halt the device is asked to end.
     pub(crate) resuming: Option<Side>,
     /// Whether an endpoint cannot be used any more.
@@ -169,6 +173,7 @@ impl Place {
             work: Work::None,
             reporter: None,
             pair: None,
+            data: None,
             resuming: None,
             is_broken: false,
             is_stuck: false,
@@ -189,6 +194,7 @@ impl Place {
         self.work = Work::None;
         self.reporter = None;
         self.pair = None;
+        self.data = None;
         self.resuming = None;
         self.is_broken = false;
         self.is_stuck = false;
@@ -209,11 +215,12 @@ impl Place {
         }
     }
 
-    /// Returns whether the controller can still use the RAM for the data of sticks for this one.
-    pub(crate) fn uses_data(&self) -> bool {
+    /// Returns whether the controller can still use the RAM for the data of this server, because of
+    /// this device.
+    pub(crate) fn uses_data(&self, service: Service) -> bool {
         let is_unknown = self.is_broken && self.slot != 0;
         self.usage != Use::Free
-            && self.pair.is_some()
+            && self.data == Some(service)
             && (is_unknown || self.receive.uses_ram() || self.send.uses_ram())
     }
 

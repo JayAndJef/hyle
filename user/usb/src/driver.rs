@@ -18,11 +18,12 @@ use runtime::root::{Root, RootCalls};
 use crate::controller::{Controller, Look, Tables};
 use crate::descriptors::Names;
 use crate::device::{Device, Preparing, State};
-use crate::hardware::{Hardware, Signals};
+use crate::hardware::{Hardware, Service, Signals};
 use crate::keys::{Keys, REPORT, modifier_bit};
 use crate::layout::Layout;
 use crate::links::Links;
 use crate::log::Log;
+use crate::looked::{self, Looking};
 use crate::outcome::End;
 use crate::path::{LAST_PORT, Path};
 use crate::pipe::{Clearing, Flow, Halt, check, code};
@@ -58,12 +59,19 @@ const INPUT: Frame = Frame::new(1);
 const EVENTS: Frame = Frame::new(2);
 /// The first Page for a device.
 const FIRST_PLACE: u16 = 3;
-/// The first Page for the data of sticks.
+/// The first Page for the data of `usb-devices`.
 const FIRST_DATA: u16 = FIRST_PLACE + PLACES as u16;
-/// The same, as the start of all of them.
-pub(crate) const DATA: Frame = Frame::new(FIRST_DATA);
-/// The first Page for the controller itself.
-const FIRST_OWN: u16 = FIRST_DATA + DATA_PAGES;
+/// Behind that, the first one for the data of `usb-disks`. Without the setting `disks`, nobody pays
+/// for these Pages.
+const FIRST_DISK_DATA: u16 = FIRST_DATA + DATA_PAGES;
+/// Returns the first Page for the data of a server.
+pub(crate) const fn data_of(service: Service) -> Frame {
+    match service {
+        Service::Disks => Frame::new(FIRST_DISK_DATA),
+        Service::Devices => Frame::new(FIRST_DATA),
+    }
+}
+
 /// How many Pages the controller may want for itself.
 const MOST_OWN: u32 = 128;
 
@@ -179,8 +187,11 @@ pub struct Usb<H: Hardware, C = SystemCalls> {
     count: u64,
     /// The ports of USB 3.
     pub(crate) links: Links,
-    /// The connection to the server for sticks.
+    /// The connections to the servers for sticks.
     pub(crate) sticks: Sticks,
+    /// How far the driver has looked at everything that was there at the start. `None` if nobody
+    /// has to hear of that, or not any more.
+    pub(crate) looking: Option<Looking>,
     /// The connection to the keyboard server.
     typing: Typing,
     /// Whether there is a clock, as far as the driver knows. Without one, no time is ever over.
@@ -230,6 +241,9 @@ pub fn start<H: Hardware, C: RootCalls>(
 ) -> Result<Usb<H, C>, End> {
     let log = Log::new(settings.number);
     let ready = get_ready(&root, &mut hardware, settings).map_err(|trouble| {
+        if trouble.end() == End::Unusable && settings.disks && !settings.reset {
+            looked::say_without_controller(&mut hardware);
+        }
         log.error(&mut hardware, trouble);
         trouble.end()
     })?;
@@ -258,12 +272,16 @@ pub fn start<H: Hardware, C: RootCalls>(
         devices: Vec::new(),
         count: 0,
         links,
-        sticks: Sticks::new(),
+        sticks: Sticks::new(settings.disks),
+        looking: None,
         typing: Typing::new(),
         has_clock: true,
         alarm: None,
         calls: PhantomData,
     };
+    if settings.disks {
+        usb.begin_looking();
+    }
     let result = usb.look_at_all_ports();
     usb.end(result)?;
     // Events can have come already, and their interrupts too.
@@ -295,7 +313,12 @@ fn get_ready<H: Hardware>(
     let own = own.ok_or(Trouble::ManyPages(controller.own_pages))?;
     let (address, value) = hardware.message(interrupt).map_err(Trouble::NoMessage)?;
     let message = choose_message(hardware, &mut controller, layout, address, value)?;
-    let ram = Ram::new(root, FIRST_OWN + own).map_err(Trouble::NoMemory)?;
+    let first_own = if settings.disks {
+        FIRST_DISK_DATA + DATA_PAGES
+    } else {
+        FIRST_DISK_DATA
+    };
+    let ram = Ram::new(root, first_own + own).map_err(Trouble::NoMemory)?;
     let has_long_addresses = controller.has_long_addresses() && !layout.is_short_sighted;
     if !has_long_addresses && !ram.is_low() {
         return Err(Trouble::HighMemory);
@@ -328,7 +351,7 @@ fn get_ready<H: Hardware>(
     ram.write(LISTS, PIECE_TABLE + 8, Events::SIZE.into());
     if own != 0 {
         for number in 0..own {
-            let address = ram.address(Frame::new(FIRST_OWN + number), 0);
+            let address = ram.address(Frame::new(first_own + number), 0);
             ram.write_long(LISTS, OWN_LIST + 8 * number, address);
         }
         // The entry 0 of the list of devices leads there (section 4.20).
@@ -419,7 +442,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if signals.clock_ended || !self.has_clock {
             self.look_for_clock();
         }
-        self.hear_server(signals);
+        self.hear_servers(signals);
         let mut has_found = false;
         let mut is_done = false;
         for _ in 0..ROUNDS {
@@ -689,7 +712,10 @@ impl<H: Hardware, C> Usb<H, C> {
             has_changed |= self.tend_device(device, now)?;
             number += 1;
         }
-        has_changed |= self.tend_sticks(now);
+        for service in Service::ALL {
+            has_changed |= self.tend_server(service, now);
+        }
+        has_changed |= self.tend_looking(now)?;
         has_changed |= self.choose_next();
         has_changed |= self.send_command();
         Ok(has_changed)
@@ -937,11 +963,11 @@ impl<H: Hardware, C> Usb<H, C> {
         self.controller.ring(place.slot, place.control.index);
     }
 
-    /// Sends a request that belongs to the order in progress. It has as much time as every other
-    /// one, but not more than the order.
+    /// Sends a request that belongs to the order in progress for this place. It has as much time as
+    /// every other one, but not more than the order.
     pub(crate) fn send_request_of_order(&mut self, number: usize, request: Request) {
         let timer = self.begin(COMMAND_TIME);
-        let order = self.sticks.order_timer();
+        let order = self.sticks.order_timer(number);
         let order = order.filter(|order| order.end() < timer.end());
         self.send_request_until(number, request, order.unwrap_or(timer));
     }
@@ -1039,6 +1065,9 @@ impl<H: Hardware, C> Usb<H, C> {
     pub(crate) fn look_at_port(&mut self, port: u8) -> Result<(), Trouble> {
         if self.controller.ports_with(port).is_some() {
             let look = self.controller.look(port)?;
+            if look.has_new_power {
+                self.note_power();
+            }
             if !self.see_link(port, &look) {
                 self.see(Path::new(port), look);
             }
@@ -1047,7 +1076,7 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Looks at all ports of the controller.
-    fn look_at_all_ports(&mut self) -> Result<(), Trouble> {
+    pub(crate) fn look_at_all_ports(&mut self) -> Result<(), Trouble> {
         self.look_at_links_later();
         for port in self.controller.all_ports() {
             self.look_at_port(port)?;
@@ -1080,6 +1109,8 @@ impl<H: Hardware, C> Usb<H, C> {
                 is_fresh: true,
                 is_known: false,
                 server_ends: 0,
+                skips_disks: false,
+                is_settled: false,
             });
             return;
         };
@@ -1217,6 +1248,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if failures < MOST_FAILURES {
             self.put_away(path, State::Waiting);
         } else {
+            self.change(path, |device| device.is_settled = true);
             self.ignore(path, fault);
         }
     }
@@ -1316,7 +1348,10 @@ impl<H: Hardware, C> Usb<H, C> {
         if let Some(timer) = self.typing.timer() {
             change(timer);
         }
-        if let Some(timer) = self.sticks.order_timer_mut() {
+        for timer in self.sticks.order_timers_mut() {
+            change(timer);
+        }
+        if let Some(Looking::Power(timer)) = &mut self.looking {
             change(timer);
         }
     }
@@ -1327,7 +1362,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if let Some(timer) = &mut self.links.timer {
             change(timer);
         }
-        if let Some(timer) = &mut self.sticks.retry {
+        if let Some(timer) = &mut self.sticks.devices.retry {
             change(timer);
         }
     }

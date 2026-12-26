@@ -390,7 +390,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 Kind::Keyboard(..) => Step::BootProtocol,
                 Kind::Hub(..) => Step::ReadHub,
                 Kind::Stick(_) => {
-                    self.finish(&device, State::Stick(Stick { number: None }));
+                    self.finish(&device, State::Stick(Stick { owner: None }));
                     let names = device.names;
                     self.write(
                         path,
@@ -451,7 +451,9 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Notes that a device works.
     fn finish(&mut self, device: &Device, state: State) {
+        let is_keyboard = matches!(state, State::Keyboard(_));
         self.change(device.path, |device| {
+            device.is_settled |= is_keyboard;
             device.state = state;
             device.failures = 0;
             device.is_known = true;
@@ -475,8 +477,13 @@ impl<H: Hardware, C> Usb<H, C> {
                     Use::Nothing { class } if names.class == 0 => class,
                     _ => names.class,
                 };
+                // Nobody has looked at the ports of a hub that is one too many.
+                let is_settled = matches!(configuration.usage, Use::Nothing { .. });
                 self.put_away(path, State::Ignored(false));
-                self.change(path, |device| device.is_known = false);
+                self.change(path, |device| {
+                    device.is_known = false;
+                    device.is_settled = is_settled;
+                });
                 self.write(
                     path,
                     false,
@@ -489,8 +496,13 @@ impl<H: Hardware, C> Usb<H, C> {
             }
         };
         if self.count_in_use() >= MOST_IN_USE {
+            // A keyboard is nothing for a server. A stick comes to one as soon as there is room.
+            let is_settled = matches!(kind, Kind::Keyboard(..));
             self.put_away(path, State::Ignored(true));
-            self.change(path, |device| device.is_known = false);
+            self.change(path, |device| {
+                device.is_known = false;
+                device.is_settled = is_settled;
+            });
             let text = format_args!("there are {MOST_IN_USE} keyboards, hubs and sticks already");
             self.write(path, true, text);
             return Some(Next::Over);

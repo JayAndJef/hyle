@@ -1,6 +1,7 @@
 //! The devices that the driver knows, and in which state each one is.
 
 use crate::descriptors::{Endpoint, HubFacts, Names, Pair};
+use crate::hardware::Service;
 use crate::keys::Keys;
 use crate::path::Path;
 use crate::place::Side;
@@ -37,8 +38,14 @@ pub(crate) struct Device {
     pub(crate) is_fresh: bool,
     /// Whether the log says when it is gone.
     pub(crate) is_known: bool,
-    /// How often the server for sticks has ended while it had this device.
+    /// How often `usb-devices` has ended while it had this device.
     pub(crate) server_ends: u8,
+    /// Whether `usb-disks` never gets it any more: it did not want the device or has passed it on,
+    /// or `usb-devices` had it already.
+    pub(crate) skips_disks: bool,
+    /// Whether nothing is open about it for [`looked`](crate::looked) once it is ignored: it was
+    /// offered, is nothing for a server, or has failed in all attempts.
+    pub(crate) is_settled: bool,
 }
 
 /// What happens with a device.
@@ -173,11 +180,11 @@ pub(crate) struct Keyboard {
     pub(crate) errors: u8,
 }
 
-/// A stick that is ready. What happens with it is up to the server for sticks.
+/// A stick that is ready. What happens with it is up to the server that has it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stick {
-    /// The number that the server knows. `None` if it has not heard of the stick.
-    pub(crate) number: Option<u64>,
+    /// The server that has it, and the number that this one knows. `None` if none has it.
+    pub(crate) owner: Option<(Service, u64)>,
 }
 
 /// A hub that works.
@@ -208,6 +215,17 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
+    /// Returns whether a port still waits for its power, or for a look. All looks that the driver
+    /// has asked for are over if not.
+    pub(crate) const fn is_busy(&self) -> bool {
+        self.without_power != 0
+            || self.powered != 0
+            || self.power_timer.is_some()
+            || self.unseen != 0
+            || self.seen.is_some()
+            || matches!(self.question, Some(Question::Look(_)))
+    }
+
     /// Returns whether the driver is looking at this port.
     pub(crate) fn is_looking_at(&self, port: u8) -> bool {
         matches!(self.question, Some(Question::Look(other)) if other == port)

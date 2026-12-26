@@ -12,7 +12,31 @@ use protocol::memory::DeviceAddress;
 use protocol::pci::Setting;
 use protocol::{Error, usb_devices};
 
-/// The controller, the time, the log, and the keyboard server.
+/// One of the two servers for devices. `docs/spec/usb-devices.md` says which one gets a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    /// The one that looks for a stick with `/home`. The driver asks it first, and only if it has
+    /// the setting `disks`.
+    Disks,
+    /// The one for `/usb`.
+    Devices,
+}
+
+impl Service {
+    /// Both, in the order in which a device is offered to them.
+    pub const ALL: [Self; 2] = [Self::Disks, Self::Devices];
+
+    /// Returns the name under which the root program knows it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Disks => usb_devices::DISKS_SERVICE,
+            Self::Devices => usb_devices::SERVICE,
+        }
+    }
+}
+
+/// The controller, the time, the log, the keyboard server, and the servers for devices.
 ///
 /// No function here may wait for a device. Every one of them returns soon.
 pub trait Hardware {
@@ -88,36 +112,38 @@ pub trait Hardware {
     /// connected to it. The others are those of the server.
     fn key(&mut self, usage: u8, is_down: bool) -> Result<(), Failure>;
 
-    /// Connects to the server for devices that runs now, and forgets the one before. Then asks for
-    /// its buffer, calls [`listen`](usb_devices::Request::Listen), and asks to be told when it
-    /// ends. From now on, [`Signals::has_order`] and [`Signals::devices_ended`] can come.
+    /// Connects to the server that offers this service now, and forgets the one before. Then asks
+    /// for its buffer, calls [`listen`](usb_devices::Request::Listen), and asks to be told when it
+    /// ends. From now on, its [`ServerSignals`] can come. The other server has a buffer and signals
+    /// of its own, and hears nothing of this.
     ///
     /// # Errors
     /// [`Error::NotFound`] if there is none, and others of the root program and of the server.
     /// Then the driver is connected to none.
-    fn connect_devices(&mut self) -> Result<(), Failure> {
+    fn connect_devices(&mut self, _service: Service) -> Result<(), Failure> {
         Err(Error::NotFound.into())
     }
 
-    /// Asks the server for devices. The driver uses only `Arrived`, `Gone`, `Next` and `Done`. It
-    /// never connects by itself.
+    /// Asks this server. The driver uses only `Arrived`, `Gone`, `Next` and `Done`, and once
+    /// `Looked` at [`Service::Disks`]. It never connects by itself.
     ///
     /// # Errors
     /// [`Error::Gone`] if the server has ended or the driver has not connected to it. The others
     /// are those of the server.
     fn ask_devices(
         &mut self,
+        _service: Service,
         _request: usb_devices::Request,
     ) -> Result<usb_devices::Answer, Failure> {
         Err(Error::Gone.into())
     }
 
-    /// Copies bytes out of the buffer of the server for devices, from `place` on. The driver stays
-    /// within [`usb_devices::MAX_BYTES`].
-    fn read_buffer(&mut self, _place: usize, _copy: &mut [u8]) {}
+    /// Copies bytes out of the buffer of this server, from `place` on. The driver stays within
+    /// [`usb_devices::MAX_BYTES`].
+    fn read_buffer(&mut self, _service: Service, _place: usize, _copy: &mut [u8]) {}
 
     /// Copies bytes into this buffer, from `place` on.
-    fn write_buffer(&mut self, _place: usize, _bytes: &[u8]) {}
+    fn write_buffer(&mut self, _service: Service, _place: usize, _bytes: &[u8]) {}
 }
 
 /// One Page of registers.
@@ -144,8 +170,36 @@ pub struct Signals {
     pub alarm: bool,
     /// The clock has ended at which the alarm was set. So the alarm does not come any more.
     pub clock_ended: bool,
-    /// The server for devices has signalled. Perhaps there is an order.
+    /// What has come from [`Service::Disks`].
+    pub disks: ServerSignals,
+    /// What has come from [`Service::Devices`].
+    pub devices: ServerSignals,
+}
+
+impl Signals {
+    /// Returns what has come from this server.
+    #[must_use]
+    pub const fn of(&self, service: Service) -> ServerSignals {
+        match service {
+            Service::Disks => self.disks,
+            Service::Devices => self.devices,
+        }
+    }
+
+    /// The same, to change it.
+    pub const fn of_mut(&mut self, service: Service) -> &mut ServerSignals {
+        match service {
+            Service::Disks => &mut self.disks,
+            Service::Devices => &mut self.devices,
+        }
+    }
+}
+
+/// What a server for devices can say without being asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerSignals {
+    /// It has signalled. Perhaps there is an order.
     pub has_order: bool,
-    /// The server for devices has ended, to which the driver was connected.
-    pub devices_ended: bool,
+    /// It has ended, and the driver was connected to it.
+    pub has_ended: bool,
 }
