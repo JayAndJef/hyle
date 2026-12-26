@@ -1,4 +1,6 @@
-//! `clear`, `reboot`, `crash` and `spin`.
+//! `clear`, `reboot`, `shutdown`, `crash` and `spin`.
+
+use alloc::format;
 
 use protocol::memory::{self, Access, Pages, Range};
 use protocol::power::{Request, SERVICE};
@@ -6,7 +8,7 @@ use protocol::{Error, Failure};
 use runtime::command::Command;
 use runtime::root::{Root, RootCalls};
 
-use crate::tool::Tool;
+use crate::tool::{Tool, reason};
 
 /// Moves the cursor to the first place, clears the screen, and forgets the lines for scrolling
 /// back. `clear` on Linux prints the same.
@@ -33,6 +35,38 @@ pub fn reboot<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item 
         // The server never says that it has worked.
         Ok(_) => tool.report("the power server", Failure::Malformed),
     }
+    tool.result(false)
+}
+
+/// Switches the computer off. If that works, it never returns.
+pub fn shutdown<'w, C: RootCalls>(
+    command: &Command<C>,
+    words: impl Iterator<Item = &'w str>,
+) -> u64 {
+    let tool = Tool::new("shutdown", command);
+    if !tool.is_alone(words) {
+        return tool.result(false);
+    }
+    let failure = match tool.link(SERVICE) {
+        Ok(power) => match power.ask(&Request::SwitchOff) {
+            // The root program answers the same if there is no such server.
+            Err(failure) if failure == Error::NotFound.into() => match power.connect_again() {
+                Ok(()) => {
+                    tool.complain(
+                        "this computer does not switch off by itself. Hold the power button.",
+                    );
+                    return tool.result(false);
+                }
+                Err(failure) => failure,
+            },
+            Err(failure) => failure,
+            // The server never says that it has worked.
+            Ok(_) => Failure::Malformed,
+        },
+        Err(failure) => failure,
+    };
+    let why = format!("{}. Hold the power button.", reason(failure));
+    tool.say("the power server", &why);
     tool.result(false)
 }
 

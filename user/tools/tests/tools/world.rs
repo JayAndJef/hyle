@@ -1,6 +1,7 @@
 //! A computer on paper with the real file server, and with a small shell that runs one tool after the other.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
@@ -19,7 +20,7 @@ use runtime::root::Root;
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Client, Network, Node, Reachable, StandIn};
 
-use crate::others_on_paper::{Clock, Console, ERRORS, INPUT, OUTPUT, Power};
+use crate::others_on_paper::{Clock, Console, ERRORS, INPUT, LogServer, OUTPUT, Power};
 
 /// The time of every file: midnight on 28 June 2026.
 pub const TIME: u64 = 1_782_604_800;
@@ -99,6 +100,7 @@ pub struct World {
     console: &'static StandIn<Console<ServerCalls>>,
     clock: &'static StandIn<Clock>,
     power: &'static StandIn<Power>,
+    log: Cell<Option<&'static StandIn<LogServer<ServerCalls>>>>,
     /// The links of `init`, which starts all tools.
     init: &'static Links<Calls>,
     /// The number of the next tool.
@@ -160,6 +162,7 @@ impl World {
             console,
             clock,
             power,
+            log: Cell::new(None),
             init: keep(Links::new(network.root(1))),
             next: Cell::new(100),
             folder: RefCell::new("/home".into()),
@@ -323,8 +326,38 @@ impl World {
         self.power.server().restarts
     }
 
+    /// Returns how often a tool wanted to switch the computer off.
+    pub fn switched_off(&self) -> u32 {
+        self.power.server().switched_off
+    }
+
+    /// Lets the power server refuse to switch off with this error.
+    pub fn refuse_to_switch_off(&self, error: Error) {
+        self.power.server().refusal = Some(error);
+    }
+
+    /// Adds a log server with these old lines, as number 6. Not every world has one, because it
+    /// is in the output of `ps`.
+    pub fn add_log(&self, text: &str) {
+        let root = Root::with_calls(self.root.client(6));
+        let log = keep(StandIn::new(LogServer {
+            clients: Clients::new(root, self.root.notification()).unwrap(),
+            text: text.into(),
+            first: 0,
+            meanwhile: VecDeque::new(),
+            refusal: None,
+        }));
+        self.network.add(6, name("log"), log).unwrap();
+        self.log.set(Some(log));
+    }
+
+    /// Changes the log server.
+    pub fn change_log(&self, change: impl FnOnce(&mut LogServer<ServerCalls>)) {
+        change(&mut self.log.get().unwrap().server());
+    }
+
     /// Ends a server: 2 for the files, 3 for the console, 4 for the clock, 5 for the power
-    /// server.
+    /// server, 6 for the log server.
     pub fn end(&self, server: u64) {
         self.network.end(server);
     }
@@ -509,6 +542,8 @@ fn start(command: &Command<Calls>, words: &[&str]) -> u64 {
         "date" => tools::date(command, all),
         "sleep" => tools::sleep(command, all),
         "reboot" => tools::reboot(command, all),
+        "shutdown" => tools::shutdown(command, all),
+        "log" => tools::log(command, all),
         "crash" => tools::crash(command, all),
         // Only with a wrong argument.
         "spin" if words.len() > 1 => tools::spin(command, all),

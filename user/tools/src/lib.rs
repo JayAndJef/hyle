@@ -14,7 +14,8 @@
 //! | `folders` | [`mkdir`] |
 //! | `looking` | [`ps`], [`free`] and [`df`] |
 //! | `time` | [`date`] and [`sleep`] |
-//! | `computer` | [`clear`], [`reboot`], [`crash`] and [`spin`] |
+//! | `computer` | [`clear`], [`reboot`], [`shutdown`], [`crash`] and [`spin`] |
+//! | `old_lines` | [`log`] |
 //! | `search` | [`grep`] |
 //! | `count` | [`wc`] |
 //! | `ends` | [`head`] and [`tail`] |
@@ -53,6 +54,7 @@ mod folders;
 mod input;
 mod list;
 mod looking;
+mod old_lines;
 mod output;
 mod path;
 mod print;
@@ -66,7 +68,7 @@ mod tool;
 mod tree;
 mod walk;
 
-pub use computer::{clear, crash, reboot, spin};
+pub use computer::{clear, crash, reboot, shutdown, spin};
 pub use copy::cp;
 pub use count::wc;
 pub use ends::{head, tail};
@@ -74,6 +76,7 @@ pub use finding::find;
 pub use folders::mkdir;
 pub use list::ls;
 pub use looking::{df, free, ps};
+pub use old_lines::log;
 pub use print::{cat, echo};
 pub use remove::rm;
 pub use rename::mv;

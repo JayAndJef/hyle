@@ -154,6 +154,21 @@ impl<C: RootCalls> Link<C> {
         Ok(self.buffer.get_or_init(|| buffer))
     }
 
+    /// Connects once more, to find out whether the service can be reached at all. The errors
+    /// [`Error::NotFound`] and [`Error::NotAllowed`] of [`ask`](Self::ask) can come from the
+    /// server too.
+    ///
+    /// # Errors
+    /// - [`Error::Gone`] if there is a buffer already, because the link then stays with its server.
+    /// - [`Error::NotAllowed`] if this program may not connect to the service.
+    /// - [`Error::NotFound`] if there is no such service.
+    pub fn connect_again(&self) -> Result<(), Failure> {
+        if self.buffer.get().is_some() {
+            return Err(Error::Gone.into());
+        }
+        self.connect()
+    }
+
     /// Puts a capability for the service into the slot.
     fn connect(&self) -> Result<(), Failure> {
         // After the end of a server, the slot is empty already.

@@ -77,6 +77,12 @@ required-features = ["program"]
 test = false
 
 [[bin]]
+name = "log"
+path = "src/bin/log.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
 name = "ls"
 path = "src/bin/ls.rs"
 required-features = ["program"]
@@ -109,6 +115,12 @@ test = false
 [[bin]]
 name = "rm"
 path = "src/bin/rm.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "shutdown"
+path = "src/bin/shutdown.rs"
 required-features = ["program"]
 test = false
 
