@@ -104,6 +104,13 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         if self.usb.count() == 0 {
             return false;
         }
+        let older = self.usb.older();
+        if older > 0 {
+            // Without a copy at another port, this changes nothing.
+            self.note(&format!(
+                "Hyle cannot see sticks at the older USB controllers of this computer: {older}"
+            ));
+        }
         self.note("looking for /home on a USB stick");
         // The search can take a while, so nobody should have to wait for this line.
         self.write_messages();

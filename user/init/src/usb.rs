@@ -26,6 +26,9 @@ use crate::{Init, Problem, System};
 /// The class of a USB controller with xHCI.
 const CONTROLLER: u32 = 0x0c_0330;
 
+/// The classes of the older USB controllers: UHCI, OHCI and EHCI.
+const OLDER_CONTROLLERS: [u32; 3] = [0x0c_0300, 0x0c_0310, 0x0c_0320];
+
 /// How many thousandths of a second a reset can take.
 const RESET_PATIENCE: u64 = 10_000;
 
@@ -57,6 +60,8 @@ pub(crate) struct Usb {
     controllers: Option<Vec<Controller>>,
     /// There are more, and nobody looks at those.
     leaves_others: bool,
+    /// How many there are of a kind for which Hyle has no driver.
+    older: u32,
 }
 
 impl Usb {
@@ -68,6 +73,11 @@ impl Usb {
     /// Returns whether there are controllers that Hyle does not use.
     pub(crate) const fn leaves_others(&self) -> bool {
         self.leaves_others
+    }
+
+    /// Returns how many controllers there are of a kind for which Hyle has no driver.
+    pub(crate) const fn older(&self) -> u32 {
+        self.older
     }
 
     /// Returns whether this driver offers sticks to `stick-disk` first.
@@ -236,12 +246,15 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         let most = entry.map_or(0, |entry| entry.interrupts.numbers().count());
         let mut controllers = Vec::new();
         let mut others: u32 = 0;
+        let mut older: u32 = 0;
         let mut from = Some(Place(0));
         while let Some(place) = from {
             let Some(device) = self.next_device(place)? else {
                 break;
             };
-            if device.class != CONTROLLER {
+            if OLDER_CONTROLLERS.contains(&device.class) {
+                older = older.saturating_add(1);
+            } else if device.class != CONTROLLER {
                 // Nothing that `init` starts here.
             } else if controllers.len() < most {
                 controllers.push(Controller {
@@ -258,6 +271,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             from = device.place.0.checked_add(1).map(Place);
         }
         self.usb.leaves_others = others > 0;
+        self.usb.older = older;
         if others > 0 {
             self.note(&format!(
                 "USB controllers without a driver, because usb.interrupts has no number for them: \
