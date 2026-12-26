@@ -3,7 +3,7 @@
 use alloc::format;
 
 use protocol::Failure;
-use protocol::clock::{Answer, Request, SERVICE, Zone};
+use protocol::clock::{Answer, Moment, Request, SERVICE, Zone};
 use runtime::command::Command;
 use runtime::root::RootCalls;
 
@@ -39,10 +39,33 @@ pub fn date<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = 
 /// Returns the date of this moment.
 fn now<C: RootCalls>(tool: &Tool<'_, C>) -> Result<Date, Failure> {
     let zone = zone(tool)?;
+    Ok(Date::new(moment(tool)?.seconds(), zone))
+}
+
+/// Returns this moment.
+///
+/// # Errors
+/// If the clock does not tell it.
+pub fn moment<C: RootCalls>(tool: &Tool<'_, C>) -> Result<Moment, Failure> {
     match tool.link(SERVICE)?.ask(&Request::Now)? {
-        Answer::Now(moment) => Ok(Date::new(moment.seconds(), zone)),
+        Answer::Now(moment) => Ok(moment),
         _ => Err(Failure::Malformed),
     }
+}
+
+/// Waits for so many thousandths of a second.
+///
+/// # Errors
+/// If the clock cannot do that.
+pub fn pause<C: RootCalls>(tool: &Tool<'_, C>, milliseconds: u64) -> Result<(), Failure> {
+    let mut rest = milliseconds;
+    // One request can wait for 49 days at most.
+    while rest > 0 {
+        let milliseconds = u32::try_from(rest).unwrap_or(u32::MAX);
+        tool.link(SERVICE)?.ask(&Request::Sleep { milliseconds })?;
+        rest = rest.saturating_sub(milliseconds.into());
+    }
+    Ok(())
 }
 
 /// Waits. As on Linux, several numbers count together.
@@ -63,17 +86,10 @@ pub fn sleep<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item =
         };
         rest = rest.saturating_add(pause);
     }
-    // One request can wait for 49 days at most.
-    while rest > 0 {
-        let milliseconds = u32::try_from(rest).unwrap_or(u32::MAX);
-        let clock = tool.link(SERVICE);
-        if let Err(failure) = clock.and_then(|clock| clock.ask(&Request::Sleep { milliseconds })) {
-            tool.report("the clock", failure);
-            return tool.result(false);
-        }
-        rest = rest.saturating_sub(milliseconds.into());
-    }
-    tool.result(true)
+    let is_done = pause(&tool, rest)
+        .inspect_err(|failure| tool.report("the clock", *failure))
+        .is_ok();
+    tool.result(is_done)
 }
 
 /// Reads a number of seconds, such as `0.5`, and returns thousandths. It rounds up, so that

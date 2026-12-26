@@ -53,6 +53,12 @@ required-features = ["program"]
 test = false
 
 [[bin]]
+name = "fetch"
+path = "src/bin/fetch.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
 name = "find"
 path = "src/bin/find.rs"
 required-features = ["program"]
@@ -77,6 +83,12 @@ required-features = ["program"]
 test = false
 
 [[bin]]
+name = "host"
+path = "src/bin/host.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
 name = "log"
 path = "src/bin/log.rs"
 required-features = ["program"]
@@ -97,6 +109,18 @@ test = false
 [[bin]]
 name = "mv"
 path = "src/bin/mv.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "net"
+path = "src/bin/net.rs"
+required-features = ["program"]
+test = false
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
 required-features = ["program"]
 test = false
 

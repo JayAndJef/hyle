@@ -8,12 +8,15 @@
 
 mod computer;
 mod copying;
+mod fetching;
 mod linux;
 mod linux_texts;
 mod listing;
 mod little_memory;
 mod log_lines;
 mod long_paths;
+mod net_on_paper;
+mod network;
 mod no_reader;
 mod old_lines;
 mod on_stick;
