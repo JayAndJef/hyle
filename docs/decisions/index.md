@@ -853,3 +853,14 @@ This costs one more program with its own memory and share of time, and a copy of
 It reads and writes in small pieces, and 4 bytes at a time in its tables. So `stick` keeps sectors in RAM below it, and joins writes that follow each other.
 
 *Added in M13.*
+
+## 108. A stick with /home has a program of its own
+
+[`stick`](../spec/stick.md) could serve `/home` too, because it can already talk to sticks. Instead, [`stick-disk`](../spec/stick-disk.md) does that. Both share the code for the commands.
+
+- **A second stick must not take `/home` away.** `stick` reads whatever somebody plugs in, and may crash on it. `stick-disk` reads only tables of partitions of other sticks, and only at the start.
+- **`files` needs no change.** For it, a stick is a disk like any other.
+- **A stick that was pulled out does not come back** until the computer restarts. Linux does the same. Another computer can have changed it, and `files` would write its old state over that.
+- **`init` waits up to 10 seconds for a stick,** but only if no other disk fits, and if Hyle knows which one it looks for.
+
+The rules for the partition are [those for all disks](#104-hyle-uses-a-partition-only-if-two-things-say-so).
