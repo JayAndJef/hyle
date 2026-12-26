@@ -9,8 +9,7 @@ The controller must speak **xHCI**, the interface of all computers since about 2
 **Not done:**
 
 - All other devices apart from keyboards and sticks.
-- The USB 3 half of hubs. [A stick of USB 3 behind one](#ports-of-usb-3) does not work.
-- Speeds above 5 Gbit/s. A faster device usually falls back to this one.
+- The USB 3 half of hubs. [Sticks behind one](#ports-of-usb-3) work with the speed of USB 2.
 - Controllers of the older kinds (UHCI, OHCI, EHCI). Some Intel computers from about 2012 to 2014 connect their ports to such a controller until somebody changes the settings of a PCI device, which Hyle does not do.
 - The lights for Caps Lock, keys for volume and the like, and saving power.
 - **Only QEMU has tried it so far.** Its controller needs no memory of its own, and is never used by the firmware when Hyle starts. Its hub is as slow as its keyboard.
@@ -70,7 +69,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 
 **A request that takes too long can still write to RAM.** So `usb` stops this endpoint of the device, and uses the RAM again only when the controller says that it has stopped. That is a command too, with the same limits.
 
-**After an error, an endpoint of the device stands still.** Before `usb` uses it again, it tells the controller to reset it and where to go on. The endpoint for reports also gets the request `ClearFeature(ENDPOINT_HALT)`. If a slow device is behind a fast hub, the hub gets the request `CLEAR_TT_BUFFER` after an error in a control request.
+**After an error, an endpoint of the device stands still.** Before `usb` uses it again, it tells the controller to reset it and where to go on. The endpoint for reports is [cleared](usb-devices.md#clearing-an-endpoint) on both sides. If a slow device is behind a fast hub, the hub gets the request `CLEAR_TT_BUFFER` after an error in a control request.
 
 ## Hubs
 
@@ -86,9 +85,11 @@ A hub is a device with ports of its own. `usb` switches on the power of all its 
 
 A blue port is two ports for the controller: one of USB 2 and one of USB 3. A device uses only one of them, and a hub of USB 3 both. Keyboards are always at the half for USB 2. A stick of USB 3 is at the other one, so without it, most sticks of today would not appear at all.
 
-- **The port trains the connection by itself.** `usb` waits until the port says that it is enabled, and resets it only if it is not after 1 second. If the port says that the connection has failed (compliance mode or inactive), it gets a "warm reset".
-- The largest packet at the start has 512 bytes. A bulk endpoint can send several packets in a row, and its additional descriptor says how many.
-- **A hub at the half for USB 3 is ignored,** without a line in the log, because its other half works. A stick of USB 3 behind it cannot be seen, and nothing in the log says so.
+- **The port trains the connection by itself.** `usb` waits until the port says that it is enabled, and resets it only if it is not after 1 second.
+- **If that has failed, the port says that nothing is connected.** Only the state of its link shows it ("compliance mode" or "inactive"), and for the first of these there is not even an event. So `usb` looks at the link of every such port 1 second after the start, and 1 second after each event of a port. If it has failed, the port gets a "warm reset", 3 times at most until something is connected there.
+- **Every speed is accepted,** also those above 5 Gbit/s, which have numbers above 4.
+- The largest packet at the start has 512 bytes. The description gives it as an exponent: 9 means 512. A bulk endpoint can send several packets in a row, and its additional descriptor says how many.
+- **If a hub is at the half for USB 3, `usb` switches this port off.** The hub then works through its other half, and what is behind it should connect there too, at the speed of USB 2. Nobody has tried that with a real hub. The port is switched on again when its other half says that the hub is gone.
 - In the log, the port has the number that the controller gives it. So the same hole in the case has two numbers.
 
 ## Sticks
