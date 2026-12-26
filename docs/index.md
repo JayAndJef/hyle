@@ -36,7 +36,8 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/init` | [The first program](spec/init.md), which starts all others |
 | `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting and switching off](spec/power.md) |
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
-| `user/pci`, `user/disk` | The servers for [the settings of devices](spec/pci.md) and for [the disk](spec/disk.md) |
+| `user/pci` | The server for [the settings of devices](spec/pci.md) |
+| `user/block-server`, `user/disk` | What all servers for [disks](spec/disk.md) have in common, and the one for virtio |
 | `user/files` | [The file server](spec/files.md) |
 | `user/pipes` | [The server for pipes](spec/pipes.md) |
 | `user/shell`, `user/tools`, `user/edit` | [The shell](spec/shell.md), [the programs in `/bin`](spec/tools.md) and [the editor](spec/tools.md#edit) |
