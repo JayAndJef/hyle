@@ -292,6 +292,10 @@ fn nothing_is_handed_over_without_a_command() {
         (0, 0, 0xa1, (0, 0)),
         (0, 0, 0, (0, 0)),
         (0xb2, 0xff, 0xff, (0xb2, 0xff)),
+        // "Then nothing else about them matters": no such port is needed.
+        (0x1_0000, 0, 0, (0, 0)),
+        (0x1_00b2, 0, 0, (0, 0)),
+        (u32::MAX, 0, 0, (0, 0)),
     ] {
         for plan in [OLD, BOTH] {
             let plan = Plan {
@@ -306,15 +310,16 @@ fn nothing_is_handed_over_without_a_command() {
     }
 }
 
-/// The table is missing the first port, however one reads it.
-///
-/// The page leaves open what holds for a table that ends between the first port and the
-/// flags. No version of ACPI has such a table: the first one has 116 bytes.
+/// "A table that ends before byte 116 counts as damaged."
 #[test]
-fn a_table_that_ends_before_the_first_port_says_nothing() {
-    for length in HEADER..68 {
-        assert_eq!(Plan { length, ..BOTH }.found(), None, "{length} bytes");
+fn a_table_that_ends_before_byte_116_says_nothing() {
+    for length in HEADER..116 {
+        for plan in [OLD, BOTH] {
+            assert_eq!(Plan { length, ..plan }.found(), None, "{length} bytes");
+        }
     }
+    let length = 116;
+    assert!(Plan { length, ..BOTH }.found().is_some());
 }
 
 /// If no place names a DSDT, the kernel must not follow any address.

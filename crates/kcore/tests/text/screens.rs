@@ -270,20 +270,23 @@ fn the_first_pixel_is_at_a_multiple_of_4() {
     }
 }
 
-/// Rule 5: "All rows together take at most 256 MiB".
+/// Rule 5: "All rows together, each with its full `row_size`, take at most 256 MiB."
 #[test]
 fn a_screen_has_at_most_256_mib() {
-    for width in [320, 4096] {
+    for (width, height) in [(320, 16_384), (4096, 16_384), (1920, 1024), (320, 256)] {
+        let row_size = LARGEST / height;
         let screen = Screen {
             width,
-            height: 16_384,
-            row_size: 16_384,
+            height,
+            row_size,
             ..USUAL
         };
-        assert_eq!(grid(&screen).range().0, USUAL.address);
-        // Now it is too much with and without the unused end of the last row.
-        let row_size = 16_388;
+        // The unused end of the last row belongs to it.
+        assert_eq!(grid(&screen).range(), (USUAL.address, LARGEST));
+        let row_size = row_size + 4;
         refused(&Screen { row_size, ..screen }, END);
+        let height = height + 1;
+        refused(&Screen { height, ..screen }, END);
     }
     // The largest one that is allowed, without a gap between the rows.
     let largest = Screen {
@@ -299,27 +302,31 @@ fn a_screen_has_at_most_256_mib() {
     refused(&Screen { height, ..largest }, END);
 }
 
-/// Rule 5: "and end below what the processor can address".
-///
-/// The page leaves open whether the last byte of the screen can be the last one of all, so
-/// that is not tried.
+/// Rule 5: "They can end exactly where the addresses of the processor do, but not after it."
 #[test]
-fn a_screen_ends_below_the_end_of_the_addresses() {
-    let size = USUAL.row_size * USUAL.height;
-    for end in [1 << 32, 1 << 36, END, 1 << 52, u64::MAX - 3] {
-        let last = end - size;
-        let at = |address| Screen { address, ..USUAL };
-        for address in [last - 4, last - 4096] {
-            let found = Grid::new(&at(address), end);
-            assert_eq!(found.unwrap().range(), (address, size));
+fn a_screen_can_end_with_the_last_address() {
+    let padded = Screen {
+        row_size: 8192,
+        ..USUAL
+    };
+    for screen in [USUAL, padded] {
+        let size = screen.row_size * screen.height;
+        for end in [1 << 32, 1 << 36, END, 1 << 52, u64::MAX - 3] {
+            let last = end - size;
+            let at = |address| Screen { address, ..screen };
+            for address in [last, last - 4, last - 4096] {
+                let found = Grid::new(&at(address), end);
+                assert_eq!(found.unwrap().range(), (address, size));
+            }
+            for address in [last + 4, last + 4096, end - 4, end, u64::MAX - 3] {
+                refused(&at(address), end);
+            }
         }
-        for address in [last + 4, last + 4096, end - 4, end & !3, u64::MAX - 3] {
-            refused(&at(address), end);
+        // The end of the screen does not fit into 64 bits, and wraps around to a low address.
+        for address in [u64::MAX - size + 1, u64::MAX - size + 1 + 4096] {
+            refused(&Screen { address, ..screen }, u64::MAX);
         }
     }
-    // The end of the screen does not fit into 64 bits, and wraps around to a low address.
-    let address = u64::MAX - size + 1 + 4096;
-    refused(&Screen { address, ..USUAL }, u64::MAX);
 }
 
 /// Where a pixel is, from the page "The screen": the rows follow each other after `row_size`
@@ -369,10 +376,10 @@ fn there_is_no_character_outside_the_screen() {
     }
 }
 
-/// What the page says about rules 1 to 5, or `None` where it leaves something open.
+/// What the page says about rules 1 to 5.
 ///
 /// All numbers have 128 bits, so nothing here can overflow.
-fn works(screen: &Screen, end: u64) -> Option<bool> {
+fn works(screen: &Screen, end: u64) -> bool {
     let wide = u128::from;
     let shifts = [screen.red_shift, screen.green_shift, screen.blue_shift].map(wide);
     let sizes = [screen.red_size, screen.green_size, screen.blue_size];
@@ -392,16 +399,9 @@ fn works(screen: &Screen, end: u64) -> Option<bool> {
     let [row_size, width, height] = [screen.row_size, screen.width, screen.height].map(wide);
     let has_rows =
         row_size >= width * 4 && row_size.is_multiple_of(4) && screen.address.is_multiple_of(4);
-    if !(has_colours && has_size && has_rows) {
-        return Some(false);
-    }
-    // With the unused end of the last row, and without it.
-    let ends = [row_size * height, row_size * (height - 1) + width * 4];
-    let fits = ends.map(|size| {
-        let last = wide(screen.address) + size;
-        (last != wide(end)).then_some(size <= wide(LARGEST) && last < wide(end))
-    });
-    if fits[0] == fits[1] { fits[0] } else { None }
+    let size = row_size * height;
+    let fits = size <= wide(LARGEST) && wide(screen.address) + size <= wide(end);
+    has_colours && has_size && has_rows && fits
 }
 
 /// A screen that works, in which up to 3 fields are then replaced.
@@ -490,18 +490,14 @@ proptest! {
         place in any::<[usize; 3]>(),
     ) {
         let found = Grid::new(&screen, end);
-        if let Some(expected) = works(&screen, end) {
-            prop_assert_eq!(found.is_ok(), expected, "{:?}", found.err());
-        }
+        prop_assert_eq!(found.is_ok(), works(&screen, end), "{:?}", found.err());
         let Ok(grid) = found else { return Ok(()) };
         let [columns, rows] = [screen.width / 8, screen.height / 16];
         prop_assert_eq!(u64::try_from(grid.columns()).unwrap(), columns);
         prop_assert_eq!(u64::try_from(grid.rows()).unwrap(), rows);
         // All that the kernel draws lies in the range that it checks for rule 6.
         let (address, size) = grid.range();
-        prop_assert_eq!(address, screen.address);
-        prop_assert!(size <= screen.row_size * screen.height);
-        prop_assert!(size >= screen.row_size * (screen.height - 1) + screen.width * 4);
+        prop_assert_eq!((address, size), (screen.address, screen.row_size * screen.height));
         let [column, row, line] = place;
         let (column, row) = (column % grid.columns(), row % grid.rows());
         let offset = grid.glyph_offset(column, row, line % 16).unwrap();

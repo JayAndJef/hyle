@@ -6,20 +6,16 @@
 //!   passes them on.
 //! - `ports` is about the FADT, and `numbers` about the definitions of `_S5_`. They have one
 //!   test for each statement, with results by hand.
-//! - `paper` is the page a second time: it takes the same bytes and decides for itself. It
-//!   says so where the page leaves something open, and then nothing is compared.
+//! - `damaged` is about tables whose bytes do not add up to 0, and about a missing DSDT.
+//! - `paper` is the page a second time: it takes the same bytes and decides for itself.
 //! - `random` compares both on random tables and on slightly damaged ones, and shows that no
 //!   bytes at all make the kernel panic.
 //!
-//! These tests cannot see how the `kernel` crate finds the tables, whether their sums are
-//! checked, and whether a missing DSDT means that all numbers are 0. Nor can they see that a
-//! real computer switches off.
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "a helper that fails must stop the test"
-)]
+//! These tests cannot see how the `kernel` crate finds the tables. Nor can they see that a real
+//! computer switches off.
+#![expect(clippy::unwrap_used, reason = "a helper that fails must stop the test")]
 
+mod damaged;
 mod numbers;
 mod paper;
 mod ports;

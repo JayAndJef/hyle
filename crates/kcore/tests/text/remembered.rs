@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use kcore::text::Lines;
 use proptest::prelude::*;
 
-use super::{config, shown};
+use super::config;
 
 /// The most bytes, with one after each line.
 const MOST: usize = 2048;
@@ -153,25 +153,52 @@ fn an_empty_line_takes_1_byte() {
     assert_eq!(found.last().unwrap(), b"ab");
 }
 
-/// Characters that the kernel cannot draw take their room like the others.
-///
-/// The page does not say whether they are kept as they are or as `?`, so both are right.
+/// "It remembers and hands over the bytes as they are", also those that it cannot draw.
 #[test]
-fn characters_that_nobody_can_draw_are_kept_or_replaced() {
-    let text = "a\tb\u{1}\u{7f}\u{0}c\u{1b}[0m";
-    let lines = with(&[text, "next"]);
-    let found = remembered(&lines);
-    assert_eq!(found.len(), 2);
-    let expected: Vec<u8> = text.bytes().map(shown).collect();
-    let drawn: Vec<u8> = found[0].iter().map(|byte| shown(*byte)).collect();
-    assert_eq!(drawn, expected);
-    // Letters of several bytes, also where the line is cut inside of one.
+fn bytes_are_kept_as_they_are() {
+    let texts = ["a\tb\u{1}\u{7f}\u{0}c\u{1b}[0m\r", "é€😀", "next"];
+    holds(&with(&texts), &texts);
+    assert_eq!(all_bytes(&with(&["é"])), [0xc3, 0xa9, 10]);
+    // The limit counts bytes, and not letters. It can cut a letter.
     for before in 0..4 {
         for letter in ["é", "€", "😀"] {
-            let text = ["x".repeat(before), letter.repeat(2047)].concat();
-            let lines = with(&["first", &text, "last"]);
-            let found = remembered(&lines);
-            assert_eq!(found.last().unwrap(), b"last");
+            let text = ["x".repeat(before), letter.repeat(1500)].concat();
+            let mut lines = with(&["first", &text]);
+            assert_eq!(remembered(&lines), [&text.as_bytes()[..2047]]);
+            lines.add("last");
+            assert_eq!(remembered(&lines), [b"last"]);
+        }
+    }
+}
+
+/// A character 10 inside a line ends it there, so no line ever has one inside.
+///
+/// It is not tried whether what follows is the next line, or is left out.
+#[test]
+fn a_character_10_ends_a_line() {
+    for (text, first) in [
+        ("ab\ncd", "ab"),
+        ("ab\n", "ab"),
+        ("\ncd", ""),
+        ("a\nb\nc", "a"),
+    ] {
+        let lines = with(&["before", text]);
+        let found = remembered(&lines);
+        assert_eq!(found[0], b"before");
+        assert_eq!(found[1], first.as_bytes(), "{text:?}");
+        assert!(found.iter().flatten().all(|byte| *byte != 10), "{text:?}");
+        let bytes = all_bytes(&lines);
+        assert!(bytes.starts_with(format!("before\n{first}\n").as_bytes()));
+    }
+    // Near the limit, whole lines are left all the same.
+    let long = "x".repeat(2046);
+    for text in [
+        format!("{long}\n{long}"),
+        format!("a\n{long}"),
+        "\n".repeat(5000),
+    ] {
+        for line in remembered(&with(&["before", &text, "last"])) {
+            assert!(!line.contains(&10));
         }
     }
 }

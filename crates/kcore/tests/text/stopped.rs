@@ -13,11 +13,10 @@ const LAST: &str = "Hold the power button to switch off.";
 /// A grid of 40 columns and 12 rows is that of the smallest screen, with 320 × 200 pixels.
 const SMALLEST: (usize, usize) = (40, 12);
 
-/// A grid of characters on paper. It starts empty, as the screen does after the kernel has
-/// cleared it.
+/// A grid of characters on paper. A cell is `None` until somebody draws there.
 struct Paper {
     columns: usize,
-    cells: Vec<u8>,
+    cells: Vec<Option<u8>>,
 }
 
 impl Target for Paper {
@@ -25,11 +24,13 @@ impl Target for Paper {
         assert!(column < self.columns, "column {column} of {}", self.columns);
         let rows = self.cells.len() / self.columns;
         assert!(row < rows, "row {row} of {rows}");
-        self.cells[row * self.columns + column] = character;
+        self.cells[row * self.columns + column] = Some(character);
     }
 }
 
 /// Draws a picture, and returns what one sees in each row, without the spaces at its end.
+///
+/// Every cell must have been drawn: "nothing of the old picture stays".
 fn drawn(
     (columns, rows): (usize, usize),
     reason: &[u8],
@@ -38,11 +39,11 @@ fn drawn(
 ) -> Vec<String> {
     let mut paper = Paper {
         columns,
-        cells: vec![b' '; columns * rows],
+        cells: vec![None; columns * rows],
     };
     picture(columns, rows, reason, lines, reason_lines, &mut paper);
     let rows = paper.cells.chunks(columns).map(|row| {
-        let row = row.iter().map(|character| char::from(shown(*character)));
+        let row = row.iter().map(|cell| char::from(shown(cell.unwrap())));
         row.collect::<String>().trim_end().to_string()
     });
     rows.collect()
@@ -350,6 +351,55 @@ fn other_characters_are_question_marks() {
     shows(&found, &expected);
 }
 
+/// "It remembers and hands over the bytes as they are", so a letter of two bytes takes two
+/// cells.
+#[test]
+fn a_letter_takes_a_cell_for_each_of_its_bytes() {
+    let found = drawn_after((80, 25), &["é", "a€b"], "é😀!");
+    let expected = [TITLE, "", "??????!", "", HEADING, "??", "a???b", "", LAST];
+    shows(&found, &expected);
+    // 41 bytes need two rows, though they are only 21 letters.
+    let long = ["é".repeat(20), "x".to_string()].concat();
+    let row = "?".repeat(40);
+    let expected = [TITLE, "", &row, "x", "", HEADING, &row, "x", "", LAST];
+    shows(&drawn_after(SMALLEST, &[&long], &long), &expected);
+}
+
+/// "A character 10 in the reason begins a new row", and a row can stay empty.
+#[test]
+fn a_reason_can_have_empty_rows() {
+    for (reason, rows) in [
+        ("", &[""][..]),
+        ("a\n\nb", &["a", "", "b"]),
+        ("\nb", &["", "b"]),
+        ("a\n", &["a", ""]),
+        ("\n\n\n\n\n\n\nh\ni", &["", "", "", "", "", "", "", "h"]),
+        ("\n\n\n\n\n\n\n\ni", &["", "", "", "", "", "", "", ""]),
+    ] {
+        let mut lines = lines_of(&["old"]);
+        let found = drawn((80, 25), reason.as_bytes(), &lines, 0);
+        let expected = [&[TITLE, ""], rows, &["", HEADING, "old", "", LAST]].concat();
+        shows(&found, &expected);
+        lines.add("reason");
+        assert_eq!(drawn((80, 25), reason.as_bytes(), &lines, 1), found);
+    }
+}
+
+/// "back to the first one that does not fit completely": an older one is not shown, even if
+/// it is short enough.
+#[test]
+fn no_line_is_skipped() {
+    // The reason has 1 row, so there is room for 5.
+    let long = "l".repeat(41);
+    let old = ["older", &long, "a", "b", "c", "d"];
+    let expected = [TITLE, "", "why", "", HEADING, "a", "b", "c", "d", "", LAST];
+    shows(&drawn_after(SMALLEST, &old, "why"), &expected);
+    // Then even nothing can be left.
+    let huge = "h".repeat(201);
+    let expected = [TITLE, "", "why", "", LAST];
+    shows(&drawn_after(SMALLEST, &["a", "b", &huge], "why"), &expected);
+}
+
 /// The largest screen has 2,048 columns or 1,024 rows, and all lines fit.
 #[test]
 fn on_a_large_screen_everything_fits() {
@@ -376,14 +426,7 @@ fn rows_of(line: &str, columns: usize) -> Vec<&str> {
 
 /// The picture in another way: writes down the picture with all old lines first, then with
 /// one less, and so on, and takes the first one that fits.
-///
-/// Returns `None` if a line that does not fit has an older one that would. The page can be
-/// read in two ways there.
-fn on_paper(
-    (columns, rows): (usize, usize),
-    reason: &[String],
-    old: &[String],
-) -> Option<Vec<String>> {
+fn on_paper((columns, rows): (usize, usize), reason: &[String], old: &[String]) -> Vec<String> {
     let reason = reason.iter().flat_map(|line| rows_of(line, columns));
     let reason: Vec<&str> = reason.take(8).collect();
     let with = |lines: &[String]| {
@@ -396,13 +439,10 @@ fn on_paper(
         all.extend(["", LAST]);
         all.into_iter().map(str::to_string).collect::<Vec<_>>()
     };
-    let first = (0..=old.len()).find(|first| with(&old[*first..]).len() <= rows)?;
-    let newest = &old[first..];
-    let could_skip = old[..first].iter().any(|line| {
-        let more = [std::slice::from_ref(line), newest].concat();
-        with(&more).len() <= rows
-    });
-    (!could_skip).then(|| with(newest))
+    let mut pictures = (0..=old.len()).map(|first| with(&old[first..]));
+    let mut picture = pictures.find(|picture| picture.len() <= rows).unwrap();
+    picture.resize(rows, String::new());
+    picture
 }
 
 /// A line of up to `longest` characters, without spaces at its end, which nobody sees.
@@ -414,45 +454,30 @@ fn any_line(longest: usize) -> impl Strategy<Value = String> {
     })
 }
 
-/// The size of a grid, a reason of up to 3 lines, and old lines that are all short, or all
-/// long.
+/// The size of a grid, a reason of up to 3 lines, and up to 30 old ones.
 fn any_scene() -> impl Strategy<Value = ((usize, usize), Vec<String>, Vec<String>)> {
     let columns = prop_oneof![2 => Just(40_usize), 1 => 40..90_usize, 1 => Just(240)];
     let rows = prop_oneof![1 => Just(12_usize), 3 => 12..40_usize];
     let widths = select(vec![1, 1, 2, 5]);
     ((columns, rows), widths).prop_flat_map(|((columns, rows), width)| {
-        // An empty line in a reason of several is unusual, so the reason has none.
-        let reason = any_line(columns * 4).prop_filter("empty", |line| !line.is_empty());
         (
             Just((columns, rows)),
-            prop::collection::vec(reason, 1..=3),
+            prop::collection::vec(any_line(columns * 4), 1..=3),
             prop::collection::vec(any_line(columns * width), 0..30),
         )
     })
 }
 
-#[test]
-fn random_pictures_are_as_on_paper() {
-    use std::cell::Cell;
+proptest! {
+    #![proptest_config(config(4000))]
 
-    use proptest::test_runner::TestRunner;
-
-    let (all, compared) = (Cell::new(0), Cell::new(0));
-    let mut runner = TestRunner::new(config(4000));
-    let result = runner.run(&any_scene(), |(size, reason, old)| {
-        all.set(all.get() + 1);
+    #[test]
+    fn random_pictures_are_as_on_paper((size, reason, old) in any_scene()) {
         let lines = lines_of(&[&old[..], &reason].concat());
         // The oldest ones can be forgotten already.
         let kept = lines.iter().count().saturating_sub(reason.len());
         let old = &old[old.len() - kept.min(old.len())..];
         let found = drawn(size, reason.join("\n").as_bytes(), &lines, reason.len());
-        if let Some(mut expected) = on_paper(size, &reason, old) {
-            compared.set(compared.get() + 1);
-            expected.resize(size.1, String::new());
-            prop_assert_eq!(found, expected);
-        }
-        Ok(())
-    });
-    result.unwrap();
-    assert!(cfg!(miri) || compared.get() * 2 >= all.get());
+        prop_assert_eq!(found, on_paper(size, &reason, old));
+    }
 }
