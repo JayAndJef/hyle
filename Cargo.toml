@@ -4,6 +4,7 @@ members = [
     "crates/abi",
     "crates/archive",
     "crates/kcore",
+    "crates/partitions",
     "crates/protocol",
     "crates/settings",
     "kernel",
