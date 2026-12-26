@@ -611,7 +611,8 @@ impl Grid {
         if bytes > Self::MOST_BYTES {
             return Err("it has more than 256 MiB");
         }
-        if screen.address.saturating_add(bytes) > end_of_addresses {
+        let end = screen.address.checked_add(bytes);
+        if end.is_none_or(|end| end > end_of_addresses) {
             return Err("the processor cannot reach it");
         }
         Ok(Self {
