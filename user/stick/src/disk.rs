@@ -19,7 +19,7 @@ const READY_STEP: u32 = 100;
 /// How often a command is tried if nobody knows how it has ended.
 const ATTEMPTS: u32 = 2;
 
-/// How often a stick may say about one command that it has just been reset. A real one says so
+/// How often a stick may say about one command that somebody has reset it. A real one says so
 /// once.
 const MOST_RESETS: u32 = 8;
 
