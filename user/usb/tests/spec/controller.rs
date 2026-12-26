@@ -1824,10 +1824,10 @@ impl Controller {
         if device.address != slot.address {
             return;
         }
-        // A device can also be a hub and say something else.
-        if let Kind::Hub(hub) = &device.kind
-            && device.description.get(4) == Some(&9)
-        {
+        if !device.is_honest {
+            return;
+        }
+        if let Kind::Hub(hub) = &device.kind {
             assert!(is_hub, "the controller must know that it is a hub");
             assert_eq!(ports, hub.count, "how many ports it has");
             let is_fast = device.speed == Speed::High;
@@ -1864,6 +1864,7 @@ impl Controller {
         if let Some(device) = self.bus.devices.get(&slot.place)
             && device.address == slot.address
             && self.bus.is_reachable(&slot.place)
+            && device.is_honest
         {
             let mut rest = device.configuration.as_slice();
             let mut found = None;
