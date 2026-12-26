@@ -222,22 +222,31 @@ fn what_a_program_gets() {
             .server()
             .tree
             .insert("home/work/reboot".into(), own.clone());
+        for path in ["home/work/shutdown", "home/work/log"] {
+            world.files.server().tree.insert(path.into(), own.clone());
+        }
         let cases = [
-            ("ps", true, false),
-            ("/bin/ps", true, false),
-            ("../../bin/./ps", true, false),
-            ("free", true, false),
-            ("./ps", false, false),
-            ("reboot", false, true),
-            ("../../bin/reboot", false, true),
-            ("./reboot", false, false),
-            ("cat < x", false, false),
+            ("ps", true, None),
+            ("/bin/ps", true, None),
+            ("../../bin/./ps", true, None),
+            ("free", true, None),
+            ("./ps", false, None),
+            ("reboot", false, Some("power")),
+            ("../../bin/reboot", false, Some("power")),
+            ("./reboot", false, None),
+            ("shutdown", false, Some("power")),
+            ("../../bin/shutdown", false, Some("power")),
+            ("./shutdown", false, None),
+            ("log", false, Some("log")),
+            ("../../bin/log", false, Some("log")),
+            ("./log", false, None),
+            ("cat < x", false, None),
         ];
-        for (line, inspects, has_power) in cases {
+        for (line, inspects, extra) in cases {
             assert_eq!(run(world, shell, line), (String::new(), 0), "{line}");
             assert_eq!(made(world).3, inspects, "{line}");
-            let extra: &[&str] = if has_power { &["power"] } else { &[] };
-            assert_eq!(world.ran.borrow().last().unwrap().services, services(extra));
+            let expected = services(extra.as_slice());
+            assert_eq!(world.ran.borrow().last().unwrap().services, expected);
         }
 
         // The name for lists.

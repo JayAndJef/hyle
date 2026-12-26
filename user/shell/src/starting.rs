@@ -2,12 +2,13 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use protocol::files::{EntryKind, NOT_A_FOLDER, Rights, SERVICE};
 use protocol::memory::{Limit, PAGE_SIZE};
 use protocol::programs::{Permission, Priority};
 use protocol::start_page::Streams;
-use protocol::{Error, Failure, Name, ProgramNumber, clock, pipes, power};
+use protocol::{Error, Failure, Name, ProgramNumber, clock, log, pipes, power};
 use runtime::root::{Loaded, MarkError, RootCalls, Settings, StartError};
 
 use crate::PROGRAMS;
@@ -25,15 +26,17 @@ const PRIORITY: u64 = 20;
 enum Extra {
     /// Looking at other programs.
     Inspect,
-    /// The service `power`.
-    Power,
+    /// Connecting to the service with this name.
+    Service(&'static str),
 }
 
 /// Which files these are, by their names in `/bin`.
-const EXTRAS: [(&str, Extra); 3] = [
+const EXTRAS: [(&str, Extra); 5] = [
     ("ps", Extra::Inspect),
     ("free", Extra::Inspect),
-    ("reboot", Extra::Power),
+    ("reboot", Extra::Service(power::SERVICE)),
+    ("shutdown", Extra::Service(power::SERVICE)),
+    ("log", Extra::Service(log::SERVICE)),
 ];
 
 /// How much memory each program of a pipeline gets.
@@ -188,25 +191,20 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         let pages = share.next(left().map_err(memory)?);
         let too_little = || memory(Error::OutOfMemory.into());
         let name = |name| Name::new(name).ok_or_else(too_little);
-        let mut services = [
+        let mut services = Vec::from([
             (name(SERVICE)?, Permission::Connect),
             (name(clock::SERVICE)?, Permission::Connect),
             (name(pipes::SERVICE)?, Permission::Connect),
             (self.terminal_name, Permission::Connect),
-            (name(power::SERVICE)?, Permission::Connect),
-        ];
-        let services = if found.extra == Some(Extra::Power) {
-            services.as_mut_slice()
-        } else {
-            services
-                .split_last_mut()
-                .map_or(&mut [][..], |(_, rest)| rest)
-        };
+        ]);
+        if let Some(Extra::Service(extra)) = found.extra {
+            services.push((name(extra)?, Permission::Connect));
+        }
         let settings = Settings {
             limit: Limit::new(pages).ok_or_else(too_little)?,
             priority: Priority::new(PRIORITY).ok_or_else(too_little)?,
             avx512: false,
-            services,
+            services: &services,
         };
         let loaded = self.command.root().load(&file, &settings);
         loaded.map_err(|error| match error {

@@ -24,8 +24,8 @@ flowchart TB
 ## What the picture leaves out
 
 - **The root program.** Everybody asks it for memory.
-- **`log`.** All servers print there. The shells use it too, for a mistake in their settings.
-- **`power`.** Only the shells may use it, and the tool `reboot`.
+- **`log`.** All servers print there. The shells use it too, for a mistake in their settings. The tool `log` reads old lines from it.
+- **`power`.** Only the shells may use it, and the tools `reboot` and `shutdown`.
 - **`init`.** It asks many servers when it starts others, and nobody asks it for anything.
 
 ## What each one does
@@ -34,13 +34,13 @@ flowchart TB
 |---|---|
 | Root program | Gives out memory. Starts and ends programs, and connects them with servers |
 | `init` | Starts all below, and starts again what has crashed |
-| `log` | Writes text of other programs to the serial port. With `cargo xtask run`, that is your own terminal |
+| `log` | Writes text of other programs to the serial port. With `cargo xtask run`, that is your own terminal. Keeps the last 64 KiB |
 | `clock` | Knows date and time, and wakes others after a pause |
 | `pci` | Finds the devices of the computer |
 | `disk` | Reads and writes blocks of 4,096 bytes. It knows nothing of files |
 | `files` | Makes files and folders out of blocks. `/bin` is in its own RAM |
 | `pipes` | Keeps what one program writes until another one reads it |
-| `power` | Restarts the computer |
+| `power` | Restarts the computer, and switches it off |
 | `keyboard` | Turns the bytes of the keyboard into keys |
 | `screen` | Draws characters, and knows which terminal is visible |
 | `terminal/1` to `terminal/4` | Keep the text of one terminal, and the line that is being typed |

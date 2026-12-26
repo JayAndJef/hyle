@@ -35,7 +35,7 @@ flowchart TB
 2. `power` is not on it, so the answer is `NotAllowed`. The answer is the same if there is no such server, so `ls` does not even learn that.
 3. The slot stays empty. A message through an empty slot gets the error `EmptySlot` from the kernel, and reaches nobody.
 
-Only the tool `reboot` gets `power` from the shell. **Nobody can give away more than they have:** the shell could allow `power` only because `init` has allowed it to the shell.
+Only the tools `reboot` and `shutdown` get `power` from the shell. **Nobody can give away more than they have:** the shell could allow `power` only because `init` has allowed it to the shell.
 
 ## Two kinds of checks
 

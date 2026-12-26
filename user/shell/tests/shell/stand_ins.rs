@@ -989,8 +989,8 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         tree.insert(folder.into(), None);
     }
     for name in [
-        "cat", "print", "code", "hang", "race", "quiet", "ps", "free", "reboot", "test", "echo",
-        "lines", "take", "many", "flood", "sleep",
+        "cat", "print", "code", "hang", "race", "quiet", "ps", "free", "reboot", "shutdown", "log",
+        "test", "echo", "lines", "take", "many", "flood", "sleep",
     ] {
         tree.insert(format!("bin/{name}"), Some(program()));
     }
