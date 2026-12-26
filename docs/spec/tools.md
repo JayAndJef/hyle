@@ -83,11 +83,11 @@ If the computer does not switch off, it prints `shutdown: this computer does not
 
 ## The network
 
-These three and `fetch` have the permission [`network`](network.md#who-may-do-what). If something fails, they print the reason to `stderr`, and the result is 1.
+These three and `fetch` may use the service [`network`](network.md#who-may-do-what). If something fails, they print the reason to `stderr`, and the result is 1.
 
 | Tool | Prints |
 |---|---|
-| `net` | One line each: `state`, `address`, `router`, `names`, `card`, `received`, `sent` and `dropped`, with a space before the value. The state is `ready`, `no card`, `no cable` or `no address`. Without an address, the lines that need one are missing, and without a card those that need that. If there is a network, the result is 0, otherwise 1 |
+| `net` | One line each: `state`, `address`, `router`, `names`, `card`, `received` and `sent`, with a space before the value. The state is `ready`, `no card`, `no cable` or `no address`. Without an address, the lines that need one are missing, and without a card those that need that. If there is a network, the result is 0, otherwise 1 |
 | `ping` | For each answer `56 bytes from 10.0.2.2: 0.231 ms`, and for a missing one `no answer from 10.0.2.2`. It asks 4 times, or as often as `-c` says, from 1 to 1,000. It begins once each second, and waits for 1 second at most. If at least one answer has come, the result is 0 |
 | `host` | One address in each line |
 

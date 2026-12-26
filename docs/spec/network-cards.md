@@ -48,12 +48,12 @@ It follows [the rules for signals](protocol.md#hearing-of-something-later). Erro
 
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
-| Request | The number of the card | 1 if the cable is plugged in, otherwise 0 | 0 | 0 |
+| Request | The number of the card | 1 if the cable is plugged in, otherwise 0 | The size of the largest packet that this network takes, from 590 to 1,514 | 0 |
 | Answer | 1 if `net` wants it, otherwise 0 | 0 | 0 | 0 |
 
 The number of the card is the one that its maker has given it, with 6 bytes: the first one is the highest. `net` takes the first card, and no other one as long as that is there. If the answer is 0, the driver can offer it again, but not more than once each second.
 
-Errors, in order: the number is 0, 2^48 or more, or one for groups, with bit 40 set: `InvalidArgument` with 1. Word 2 is above 1: 2. The caller has not called `listen` or has no buffer: `NotAllowed`. `net` has a card of this caller: `AlreadyExists`.
+Errors, in order: the number is 0, 2^48 or more, or one for groups, with bit 40 set: `InvalidArgument` with 1. Word 2 is above 1: 2. Word 3 is no such size: 3. The caller has not called `listen` or has no buffer: `NotAllowed`. `net` has a card of this caller: `AlreadyExists`.
 
 ## gone
 
@@ -71,7 +71,7 @@ The same happens if the driver ends. `net` forgets its address, and [all connect
 | Request | 1 if the cable is plugged in, otherwise 0 | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-When the cable comes back, `net` asks DHCP whether its address is still right, because it can be another network. Errors, in order: word 1 is above 1: `InvalidArgument` with 1. `net` has no card of this caller: `NotFound`.
+[`net` keeps its address for 5 seconds](network.md#addresses) without a cable. Errors, in order: word 1 is above 1: `InvalidArgument` with 1. `net` has no card of this caller: `NotFound`.
 
 ## exchange
 
@@ -98,9 +98,11 @@ Errors, in order: word 1 is above 64: `InvalidArgument` with 1. Word 2: 2. `net`
 
 The program `virtio-net` drives the network card of virtual computers, as "Virtual I/O Device (VIRTIO) Version 1.2" describes it in section 5.1. [`init`](init.md#network-cards) starts it, and gives it the registers of the card, an interrupt, and the card itself, as for [`disk`](disk.md#who-may-use-it). It offers no service.
 
-- It uses one queue to receive and one to send, with 64 places each. A place has 2,048 bytes in RAM that the program has got [for the device](memory-server.md#device_pages).
-- It asks for the features `VIRTIO_F_VERSION_1`, `VIRTIO_NET_F_MAC` and `VIRTIO_NET_F_STATUS`, and with `limited=yes` for `VIRTIO_F_ACCESS_PLATFORM`. Without the first two, it cannot use the card. Without the third, the cable counts as plugged in. It takes no other feature, so each packet stands alone and has complete checksums.
-- **It believes nothing that the card writes into RAM.** A place that does not belong to the card at this moment, or a length above 2,048 bytes, means that the card is broken. Then the driver resets it, and ends with the code 1.
+- It uses queue 0 to receive and queue 1 to send, with 64 places each, or as many as the card has if that is less. A place has 2,048 bytes in RAM that the program has got [for the device](memory-server.md#device_pages).
+- **Before each packet stand 12 bytes** (`virtio_net_hdr`), in both directions. The driver sends them as zeros, and passes them on to nobody. The length that the card reports includes them.
+- Both queues and changes of the settings of the card, such as the cable, lead to the same interrupt. After each one, the driver looks at all three.
+- It asks for the features `VIRTIO_F_VERSION_1`, `VIRTIO_NET_F_MAC`, `VIRTIO_NET_F_STATUS` and `VIRTIO_NET_F_MTU`, and with `limited=yes` for `VIRTIO_F_ACCESS_PLATFORM`. Without the first two, it cannot use the card. Without the third, the cable counts as plugged in, and without the fourth, the largest packet has 1,514 bytes. The fourth gives the size without the 14 bytes at the start of a packet. If it is below 576, the driver cannot use the card. It takes no other feature, so each packet stands alone and has complete checksums.
+- **It believes nothing that the card writes into RAM.** A place that does not belong to the card at this moment, or a length below 26 or above 1,526 bytes, means that the card is broken. Then the driver resets it, and ends with the code 1.
 - If the card asks for a reset, or 64 packets wait to be sent and none of them leaves within 5 seconds, it does the same.
 
 | Setting | Means | Built in |
@@ -120,7 +122,7 @@ The program `virtio-net` drives the network card of virtual computers, as "Virtu
 
 | Step | The driver | `net` |
 |---|---|---|
-| 1 | `listen`, `buffer`, `arrived(0x5254_0012_3456, 1)` | 1: it wants the card. It has a question for DHCP, and signals |
+| 1 | `listen`, `buffer`, `arrived(0x5254_0012_3456, 1, 1514)` | 1: it wants the card. It has a question for DHCP, and signals |
 | 2 | `exchange(0, 64)` | 1 packet at place 64, and 0 |
 | 3 | Copies it to the card. The answer arrives, and an interrupt with it | |
 | 4 | `exchange(1, 64)`, with the answer at place 0 | 1 packet, the next question to DHCP |
