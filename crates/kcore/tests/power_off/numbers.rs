@@ -374,6 +374,169 @@ fn a_definition_can_run_out_of_its_table() {
     }
 }
 
+/// The same for the end that the list gives itself. It can also claim to be longer than the
+/// table, if all that counts is there.
+#[test]
+fn a_list_can_be_shorter_than_its_entries() {
+    let right = entries(&[Entry::One(5), Entry::One(6), Entry::One(1)]).bytes();
+    // The length is at byte 6. It counts itself, the number of entries, and the entries.
+    assert_eq!(right[6], 8);
+    for length in 0..64 {
+        let mut bytes = right.clone();
+        bytes[6] = length;
+        let program = [dsdt(&bytes)];
+        let expected = if length >= 6 { Some((5, 6)) } else { None };
+        assert_eq!(kinds(&program), expected, "{length} bytes");
+        let expected = if length >= 4 { Some(5) } else { None };
+        assert_eq!(only_kind(&program), expected, "{length} bytes");
+    }
+    for width in 2..=4 {
+        let needed = usize::from(width) + 1 + 4;
+        for length in [0, 1, needed - 1, needed, needed + 1, 255, 256, 4095] {
+            let start = &right[..6];
+            let bytes = [start, &list_length(length, width), &right[7..]].concat();
+            let expected = if length >= needed { Some((5, 6)) } else { None };
+            assert_eq!(
+                kinds(&[dsdt(&bytes)]),
+                expected,
+                "{length} in {width} bytes"
+            );
+        }
+    }
+    // Entries that end after byte 15 of the list need the other bytes of its length too.
+    let long = entries(&[Entry::Eight(5), Entry::Eight(6), Entry::One(1)]).bytes();
+    for width in 2..=4 {
+        let needed = usize::from(width) + 1 + 2 * 9;
+        for length in needed - 8..needed + 8 {
+            let start = &long[..6];
+            let bytes = [start, &list_length(length, width), &long[7..]].concat();
+            let expected = if length >= needed { Some((5, 6)) } else { None };
+            assert_eq!(
+                kinds(&[dsdt(&bytes)]),
+                expected,
+                "{length} in {width} bytes"
+            );
+        }
+    }
+    // A single entry must be there completely, also if only its lowest byte is needed.
+    let mut bytes = entries(&[Entry::Four(5)]).bytes();
+    assert_eq!(only_kind(&[dsdt(&bytes)]), Some(5));
+    bytes[6] -= 1;
+    assert_eq!(only_kind(&[dsdt(&bytes)]), None);
+}
+
+/// "If there is no second port, […] nobody looks at the second entry of a longer list."
+#[test]
+fn without_a_second_port_the_second_entry_can_be_missing() {
+    // By the end of the table.
+    let bytes = Definition::usual(5, 6).bytes();
+    let needed = bytes.len() - 6;
+    for len in 0..bytes.len() {
+        let program = [dsdt(&bytes[..len])];
+        let expected = if len >= needed { Some(5) } else { None };
+        assert_eq!(only_kind(&program), expected, "{len} bytes");
+    }
+    // By the end of the list: it claims to have two entries, and has one.
+    let bytes = entries(&[Entry::One(5), Entry::Other(vec![])]).bytes();
+    for after in [&[][..], &[0x0a, 6], &[0xff]] {
+        let program = [dsdt(&[&bytes[..], after].concat())];
+        assert_eq!(only_kind(&program), Some(5));
+        assert_eq!(kinds(&program), None);
+    }
+}
+
+/// "one of them cannot be used: its list is empty or cut off […]. A good definition beside it
+/// does not help."
+#[test]
+fn an_unusable_definition_spoils_the_others() {
+    let right = Definition::usual(5, 6).bytes();
+    let empty = entries(&[]).bytes();
+    let mut short = right.clone();
+    short[6] = 5;
+    let mut wrong = vec![empty, short];
+    // Cut off by the table, at each place after the byte that begins the list.
+    wrong.extend((6..12).map(|len| right[..len].to_vec()));
+    for wrong in wrong {
+        for programs in [
+            vec![dsdt(&right), ssdt(&wrong)],
+            vec![dsdt(&wrong), ssdt(&right)],
+            vec![dsdt(&[&right[..], &wrong].concat())],
+        ] {
+            assert_eq!(kinds(&programs), None, "{wrong:x?}");
+        }
+    }
+    // Without the byte that begins a list, there is no definition.
+    for len in 1..6 {
+        let programs = [dsdt(&right), ssdt(&right[..len])];
+        assert_eq!(kinds(&programs), Some((5, 6)), "{len} bytes");
+    }
+}
+
+/// "Two definitions lead to different numbers in `kind_a` or `kind_b`." How they are written
+/// does not matter, and neither does what nobody needs.
+#[test]
+fn definitions_are_compared_by_their_numbers() {
+    let mut same = vec![
+        entries(&[Entry::Two(0x0605)]),
+        entries(&[Entry::Eight(0xff_0605)]),
+        entries(&[Entry::One(5), Entry::One(6), name(), Entry::One(99)]),
+    ];
+    for first in Entry::forms(5) {
+        for second in Entry::forms(6) {
+            same.push(entries(&[first.clone(), second]));
+        }
+    }
+    let right = Definition::usual(5, 6).bytes();
+    for other in &same {
+        let other = other.bytes();
+        let programs = [dsdt(&right), ssdt(&other)];
+        assert_eq!(kinds(&programs), Some((5, 6)), "{other:x?}");
+        let programs = [dsdt(&[&other[..], &right].concat())];
+        assert_eq!(kinds(&programs), Some((5, 6)), "{other:x?}");
+    }
+    let all: Vec<u8> = same.iter().flat_map(Definition::bytes).collect();
+    assert_eq!(kinds(&[dsdt(&all)]), Some((5, 6)));
+    // Only the first number is the same.
+    for other in [
+        entries(&[Entry::One(5), Entry::One(4)]),
+        entries(&[Entry::One(5), Entry::One(8)]),
+        entries(&[Entry::One(5), name()]),
+        entries(&[Entry::One(5)]),
+        entries(&[Entry::Two(0x0205)]),
+    ] {
+        let programs = [dsdt(&right), ssdt(&other.bytes())];
+        assert_eq!(kinds(&programs), None, "{other:?}");
+        assert_eq!(only_kind(&programs), Some(5), "{other:?}");
+    }
+}
+
+/// "at every byte behind the header, also within another definition".
+#[test]
+fn a_definition_within_another_one_counts() {
+    let inside = |first, second| Entry::Other(Definition::usual(first, second).bytes());
+    let around = |inside| entries(&[Entry::One(5), Entry::One(6), inside]);
+    assert_eq!(kinds_of(&around(inside(5, 6))), Some((5, 6)));
+    assert_eq!(kinds_of(&around(inside(5, 5))), None);
+    assert_eq!(kinds_of(&around(inside(9, 6))), None);
+    // Its bytes can also be those of a number, with the entries after it.
+    let number = u64::from_le_bytes(*b"\x08_S5_\x12\x06\x04");
+    let rest = [
+        Entry::Eight(number),
+        Entry::Short(true),
+        Entry::Short(false),
+    ];
+    for (first, second, expected) in [(1, 0, Some((1, 0))), (0, 0, None), (1, 1, None)] {
+        let outer = [&[Entry::One(first), Entry::One(second)], &rest[..]].concat();
+        assert_eq!(kinds_of(&entries(&outer)), expected);
+    }
+    // A definition also begins within the bytes that look like the start of another one.
+    let right = Definition::usual(5, 6).bytes();
+    let broken = [&b"\x08_S5_\x12"[..], &right].concat();
+    assert_eq!(kinds(&[dsdt(&broken)]), None);
+    let no_list = [&b"\x08_S5_"[..], &right].concat();
+    assert_eq!(kinds(&[dsdt(&no_list)]), Some((5, 6)));
+}
+
 /// A definition does not go on in the next table.
 #[test]
 fn tables_are_read_one_by_one() {
@@ -387,10 +550,14 @@ fn tables_are_read_one_by_one() {
 /// Without an entry there is no number.
 #[test]
 fn an_empty_list_says_nothing() {
-    // The bytes after it are no entries, even if they look like some.
-    let bytes = [&entries(&[]).bytes()[..], &[0x0a, 5, 0x0a, 6]].concat();
-    assert_eq!(kinds(&[dsdt(&bytes)]), None);
-    assert_eq!(only_kind(&[dsdt(&bytes)]), None);
+    let numbers = [0x0a, 5, 0x0a, 6];
+    let mut bytes = [&entries(&[]).bytes()[..], &numbers].concat();
+    // The bytes after it are no entries, even if its length covers them.
+    for length in [bytes[6], bytes[6] + 4] {
+        bytes[6] = length;
+        assert_eq!(kinds(&[dsdt(&bytes)]), None);
+        assert_eq!(only_kind(&[dsdt(&bytes)]), None);
+    }
 }
 
 /// The first byte after the header, the last ones of the table, and all places between.

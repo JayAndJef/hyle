@@ -7,220 +7,116 @@ use abi::PowerOff;
 
 use super::tables::HEADER;
 
-/// What the page says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// These numbers, or that all are 0.
-    Sure(Option<PowerOff>),
-    /// The page does not say it. The text names the question.
-    Open(&'static str),
-}
-
-/// What one definition says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Meaning {
-    /// The numbers for the first and the second port, and the bytes that say so.
-    Kinds(u128, u128, Vec<u8>),
-    /// A number is above 7, or no plain number.
-    Wrong,
-    /// It has no entry, or the table ends before the last one that counts.
-    Incomplete,
-}
-
 /// The number in these bytes, lowest byte first.
 fn number(bytes: &[u8]) -> u128 {
     let bytes = bytes.iter().rev();
     bytes.fold(0, |number, byte| number * 256 + u128::from(*byte))
 }
 
-/// Decides for a computer with these tables. Their headers must be right.
-pub fn decide(fadt: &[u8], programs: &[Vec<u8>]) -> Verdict {
-    // A field that is not completely there is as good as 0. That is so for the extended
-    // places, and a first port of 0 means that nothing is known.
+/// Whether a table has this signature and is whole.
+fn is_good(table: &[u8], signature: &[u8]) -> bool {
+    let sum: u64 = table.iter().map(|byte| u64::from(*byte)).sum();
+    table.len() >= HEADER
+        && table.starts_with(signature)
+        && number(&table[4..8]) == u128::try_from(table.len()).unwrap()
+        && sum.is_multiple_of(256)
+}
+
+/// Decides for a computer with these tables.
+pub fn decide(fadt: &[u8], programs: &[Vec<u8>]) -> Option<PowerOff> {
+    if !is_good(fadt, b"FACP") || fadt.len() < 116 {
+        return None;
+    }
+    // An extended place that is not completely there is as good as one with the address 0.
     let field = |at: usize, len: usize| fadt.get(at..at + len).map_or(0, number);
     let port = |old: usize, new: usize| match field(new + 4, 8) {
         0 => Some(field(old, 4)),
         address => (field(new, 1) == 1).then_some(address),
     };
-    let nothing = Verdict::Sure(None);
-    if field(112, 4) >> 20 & 1 == 1 {
-        return nothing;
-    }
-    let (Some(control_a), Some(control_b)) = (port(64, 172), port(68, 184)) else {
-        return nothing;
-    };
-    if control_a == 0 || control_a.max(control_b) > 65_534 {
-        return nothing;
-    }
-    if fadt.len() < 116 {
-        return Verdict::Open("a table that ends before the flags");
+    let (control_a, control_b) = (port(64, 172)?, port(68, 184)?);
+    let is_reduced = field(112, 4) >> 20 & 1 == 1;
+    if is_reduced || control_a == 0 || control_a.max(control_b) > 65_534 {
+        return None;
     }
     let (command, enable) = match (field(48, 4), field(52, 1), field(53, 1)) {
-        (0, _, _) => (0, 0),
-        (65_536.., 0, 0) => return Verdict::Open("a wrong command that nobody needs"),
-        (65_536.., _, _) => return nothing,
-        (_, 0, 0) => (0, 0),
+        (0, _, _) | (_, 0, 0) => (0, 0),
+        (65_536.., _, _) => return None,
         (command, enable, _) => (command, enable),
     };
-    let (kind_a, kind_b) = match kinds(programs, control_b != 0) {
-        Ok(Some(kinds)) => kinds,
-        Ok(None) => return nothing,
-        Err(question) => return Verdict::Open(question),
-    };
+    let (kind_a, kind_b) = kinds(programs, control_b != 0)?;
     let small = |number: u128| u64::try_from(number).unwrap();
-    Verdict::Sure(Some(PowerOff {
+    Some(PowerOff {
         control_a: small(control_a),
         kind_a: small(kind_a),
         control_b: small(control_b),
         kind_b: small(kind_b),
         command: small(command),
         enable: small(enable),
-    }))
+    })
 }
 
-/// The two numbers in which all definitions agree, or the question that the page leaves open.
-fn kinds(programs: &[Vec<u8>], has_second: bool) -> Result<Option<(u128, u128)>, &'static str> {
+/// The two numbers to which all definitions lead.
+fn kinds(programs: &[Vec<u8>], has_second: bool) -> Option<(u128, u128)> {
+    if !programs.iter().any(|program| is_good(program, b"DSDT")) {
+        return None;
+    }
     let mut found = Vec::new();
     for program in programs {
-        let places: Vec<usize> = (HEADER + 1..program.len())
-            .filter(|at| program[*at..].starts_with(b"_S5_\x12"))
-            .filter(|at| matches!(program[HEADER..*at], [.., 0x08, 0x5c] | [.., 0x08]))
-            .collect();
-        for (index, at) in places.iter().enumerate() {
-            // Where the next definition starts: at its byte 0x08, before 0x5c if that is there.
-            let end = places.get(index + 1).map_or(program.len(), |next| {
-                next - if program[next - 1] == 0x5c { 2 } else { 1 }
-            });
-            let (meaning, used) = meaning(&program[*at + 5..], has_second)?;
-            if at + 5 + used > end {
-                return Err("a definition inside another one");
+        if !is_good(program, b"DSDT") && !is_good(program, b"SSDT") {
+            continue;
+        }
+        let names = HEADER + 1..program.len();
+        for at in names.filter(|at| program[*at..].starts_with(b"_S5_\x12")) {
+            if matches!(program[HEADER..at], [.., 0x08, 0x5c] | [.., 0x08]) {
+                found.push(meaning(&program[at + 5..], has_second));
             }
-            found.push(meaning);
         }
     }
-    if found.contains(&Meaning::Wrong) {
-        return Ok(None);
-    }
-    let complete = found.iter().filter(|one| **one != Meaning::Incomplete);
-    let complete: Vec<&Meaning> = complete.collect();
-    let Some(Meaning::Kinds(first, second, _)) = complete.first() else {
-        return Ok(None);
-    };
-    let differs = |same: fn(&Meaning, &Meaning) -> bool| {
-        let mut all = complete.iter();
-        all.any(|one| !same(one, complete[0]))
-    };
-    // Whatever else is open, these differ.
-    if differs(|one, other| pair(one).0 == pair(other).0) {
-        return Ok(None);
-    }
-    if differs(|one, other| pair(one).1 == pair(other).1) {
-        return if has_second {
-            Ok(None)
-        } else {
-            Err("definitions that differ in a number that nobody needs")
-        };
-    }
-    if differs(PartialEq::eq) {
-        return Err("definitions with the same numbers in other bytes");
-    }
-    if complete.len() < found.len() {
-        return Err("a definition without its end beside a whole one");
-    }
-    Ok(Some((*first, if has_second { *second } else { 0 })))
-}
-
-fn pair(meaning: &Meaning) -> (u128, u128) {
-    match meaning {
-        Meaning::Kinds(first, second, _) => (*first, *second),
-        _ => panic!("only whole definitions have numbers"),
-    }
-}
-
-/// Reads what comes after the byte `0x12`. Also returns how many bytes that took.
-fn meaning(list: &[u8], has_second: bool) -> Result<(Meaning, usize), &'static str> {
-    let Some(first) = list.first() else {
-        return Ok((Meaning::Incomplete, 0));
-    };
-    let width = 1 + usize::from(first / 64);
-    let Some((start, entries)) = list.split_at_checked(width + 1) else {
-        return Ok((Meaning::Incomplete, list.len()));
-    };
-    let count = start[width];
-    let length = match width {
-        1 => number(&start[..1]) % 64,
-        _ => number(&start[..1]) % 16 + 16 * number(&start[1..width]),
-    };
-    let one = plain(entries);
-    let two = match &one {
-        Plain::Number(_, used) => plain(&entries[*used..]),
-        _ => Plain::Missing,
-    };
-    let (meaning, used) = match (count, one, two) {
-        (0, _, _) => (Meaning::Incomplete, 0),
-        (_, Plain::Missing, _) => (Meaning::Incomplete, 0),
-        (_, Plain::Other, _) => (Meaning::Wrong, 1),
-        (1, Plain::Number(both, used), _) => {
-            let (first, second) = (both % 256, both / 256 % 256);
-            (checked(first, second, has_second, list), used)
-        }
-        (_, Plain::Number(first, used), _) if first > 7 => (Meaning::Wrong, used),
-        (_, Plain::Number(first, used), Plain::Number(second, more)) => {
-            (checked(first, second, has_second, list), used + more)
-        }
-        (_, Plain::Number(..), Plain::Missing) if !has_second => {
-            return Err("a second number that is missing, and that nobody needs");
-        }
-        (_, Plain::Number(_, used), Plain::Missing) => (Meaning::Incomplete, used),
-        (_, Plain::Number(first, used), Plain::Other) if !has_second => {
-            (checked(first, 0, has_second, list), used)
-        }
-        (_, Plain::Number(_, used), Plain::Other) => (Meaning::Wrong, used + 1),
-    };
-    let used = width + 1 + used;
-    // The page says how to skip the length, but not what a wrong one means.
-    if meaning != Meaning::Incomplete && length < u128::try_from(used).unwrap() {
-        return Err("a list that is longer than it says");
-    }
-    if let Meaning::Kinds(first, second, _) = meaning {
-        let bytes = list[width..used].to_vec();
-        return Ok((Meaning::Kinds(first, second, bytes), used));
-    }
-    Ok((meaning, used))
-}
-
-/// The meaning of two numbers. A second one above 7 matters only with a second port.
-fn checked(first: u128, second: u128, has_second: bool, list: &[u8]) -> Meaning {
-    if first > 7 || has_second && second > 7 {
-        Meaning::Wrong
+    // One that cannot be used is `None`, so it differs from all that can be.
+    let first = *found.first()?;
+    if found.iter().all(|one| *one == first) {
+        first
     } else {
-        Meaning::Kinds(first, second, list.to_vec())
+        None
     }
 }
 
-/// An entry of a list.
-enum Plain {
-    /// A plain number, and how many bytes it takes.
-    Number(u128, usize),
-    /// Something else.
-    Other,
-    /// The table ends before.
-    Missing,
-}
-
-fn plain(entries: &[u8]) -> Plain {
-    let size = match entries.first() {
-        None => return Plain::Missing,
-        Some(0x00) => return Plain::Number(0, 1),
-        Some(0x01) => return Plain::Number(1, 1),
-        Some(0x0a) => 1,
-        Some(0x0b) => 2,
-        Some(0x0c) => 4,
-        Some(0x0e) => 8,
-        Some(_) => return Plain::Other,
+/// Reads what comes after the byte `0x12`, up to the end of the table. Returns the numbers for
+/// both ports, or `None` if the definition cannot be used.
+fn meaning(rest: &[u8], has_second: bool) -> Option<(u128, u128)> {
+    let first = rest.first()?;
+    let width = 1 + usize::from(first / 64);
+    let length = match width {
+        1 => number(&rest[..1]) % 64,
+        _ => number(&rest[..1]) % 16 + 16 * number(rest.get(1..width)?),
     };
-    match entries.get(1..=size) {
-        None => Plain::Missing,
-        Some(bytes) => Plain::Number(number(bytes), 1 + size),
-    }
+    // The list ends by its own length or with the table, whichever comes first.
+    let length = usize::try_from(length).unwrap().min(rest.len());
+    let (count, entries) = rest[..length].get(width..)?.split_first()?;
+    let (first, next) = match count {
+        0 => return None,
+        _ => plain(entries)?,
+    };
+    let (first, second) = match count {
+        1 => (first % 256, first / 256 % 256),
+        _ if has_second => (first, plain(next)?.0),
+        _ => (first, 0),
+    };
+    let second = if has_second { second } else { 0 };
+    (first <= 7 && second <= 7).then_some((first, second))
+}
+
+/// The plain number at the start of these entries, and what comes after it.
+fn plain(entries: &[u8]) -> Option<(u128, &[u8])> {
+    let (form, rest) = entries.split_first()?;
+    let size = match form {
+        0x00 | 0x01 => return Some((u128::from(*form), rest)),
+        0x0a => 1,
+        0x0b => 2,
+        0x0c => 4,
+        0x0e => 8,
+        _ => return None,
+    };
+    let (value, rest) = rest.split_at_checked(size)?;
+    Some((number(value), rest))
 }

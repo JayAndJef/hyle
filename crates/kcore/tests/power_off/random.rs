@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 
-use super::paper::{Verdict, decide};
+use super::paper::decide;
 use super::tables::{Definition, Entry, Extended, HEADER, Plan, dsdt, seal, ssdt, switch, table};
 
 fn config(cases: u32) -> Config {
@@ -51,7 +51,9 @@ fn fadt_for(wanted: PowerOff) -> impl Strategy<Value = Vec<u8>> {
     let length = select(vec![116, 129, 132, 147, 148, 183, 184, 195, 196, 244, 276]);
     let numbers = (any::<u32>(), any::<u64>(), any::<u32>(), 1..=255_u8);
     let choices = (any::<[bool; 2]>(), any::<[u32; 2]>(), any::<u8>());
-    (length, numbers, choices).prop_map(move |(length, numbers, (is_new, other, kind))| {
+    let unused = (any::<u32>(), any::<[u8; 2]>(), any::<bool>());
+    let all = (length, numbers, choices, unused);
+    all.prop_map(move |(length, numbers, (is_new, other, kind), unused)| {
         let (old_dsdt, new_dsdt, flags, disable) = numbers;
         // Returns what is in the old place and in the extended one.
         let places = |port: u64, end: usize, is_new: bool, other: u32| {
@@ -67,13 +69,22 @@ fn fadt_for(wanted: PowerOff) -> impl Strategy<Value = Vec<u8>> {
         };
         let (old_a, new_a) = places(wanted.control_a, 184, is_new[0], other[0]);
         let (old_b, new_b) = places(wanted.control_b, 196, is_new[1], other[1]);
+        let (command, [enable, disable]) = match (wanted.command, unused) {
+            // Two ways to say that nothing is handed over.
+            (0, (_, numbers, true)) => (0, numbers),
+            (0, (command, _, false)) => (command, [0, 0]),
+            // An `enable` of 0 needs a number that undoes it.
+            (command, _) => {
+                let enable = u8::try_from(wanted.enable).unwrap();
+                (u32::try_from(command).unwrap(), [enable, disable])
+            }
+        };
         let plan = Plan {
             length,
             old_dsdt,
             new_dsdt,
-            command: u32::try_from(wanted.command).unwrap(),
-            enable: u8::try_from(wanted.enable).unwrap(),
-            // Not 0, because an `enable` of 0 needs that.
+            command,
+            enable,
             disable,
             old_a,
             new_a,
@@ -109,6 +120,8 @@ fn definition_for(wanted: PowerOff) -> impl Strategy<Value = Definition> {
         any::<u64>().prop_map(Entry::Eight),
         any::<u8>().prop_map(|byte| Entry::One(byte.max(8))),
         Just(Entry::Other(b"ABCD".to_vec())),
+        // Nothing at all: the list ends before it.
+        Just(Entry::Other(vec![])),
     ];
     let second = if wanted.control_b == 0 {
         prop_oneof![form(second), nobody_needs_it].boxed()
@@ -227,35 +240,27 @@ fn is_fadt_by_hand(bytes: &[u8]) -> bool {
 struct Verdicts {
     known: Cell<u32>,
     nothing: Cell<u32>,
-    open: Cell<u32>,
 }
 
 impl Verdicts {
     /// Compares the kernel with the page.
     fn compare(&self, fadt: &[u8], programs: &[Vec<u8>]) -> Result<(), TestCaseError> {
-        // The kernel must not panic, also where the page leaves something open.
-        let found = switch(fadt, programs);
-        let verdict = decide(fadt, programs);
-        let count = match verdict {
-            Verdict::Sure(Some(_)) => &self.known,
-            Verdict::Sure(None) => &self.nothing,
-            Verdict::Open(_) => &self.open,
+        let expected = decide(fadt, programs);
+        let count = match expected {
+            Some(_) => &self.known,
+            None => &self.nothing,
         };
         count.set(count.get() + 1);
-        if let Verdict::Sure(expected) = verdict {
-            prop_assert_eq!(found, expected);
-        }
+        prop_assert_eq!(switch(fadt, programs), expected);
         Ok(())
     }
 
-    /// At least one of 10 tables says something and one says nothing. At most 4 of 10 are
-    /// about open questions.
+    /// At least one of 10 tables says something, and one says nothing.
     fn are_mixed(&self) {
-        let counts = [&self.known, &self.nothing, &self.open].map(Cell::get);
-        let [known, nothing, open] = counts;
-        let all = known + nothing + open;
-        let is_mixed = known * 10 >= all && nothing * 10 >= all && open * 10 <= all * 4;
-        assert!(cfg!(miri) || is_mixed, "{counts:?}");
+        let (known, nothing) = (self.known.get(), self.nothing.get());
+        let least = (known + nothing) / 10;
+        let is_mixed = known >= least && nothing >= least;
+        assert!(cfg!(miri) || is_mixed, "{known} and {nothing}");
     }
 }
 
@@ -267,7 +272,7 @@ fn the_kernel_finds_the_numbers_that_were_written() {
     let result = runner.run(&found_again(), |(wanted, fadt, programs)| {
         prop_assert_eq!(switch(&fadt, &programs), Some(wanted));
         // The second decision must be right too, or comparing with it means nothing.
-        prop_assert_eq!(decide(&fadt, &programs), Verdict::Sure(Some(wanted)));
+        prop_assert_eq!(decide(&fadt, &programs), Some(wanted));
         Ok(())
     });
     result.unwrap();
@@ -277,8 +282,10 @@ fn the_kernel_finds_the_numbers_that_were_written() {
 fn both_decisions_are_the_same_for_damaged_tables() {
     let verdicts = Verdicts::default();
     let mut runner = TestRunner::new(config(20_000));
-    let damaged = (found_again(), damage());
-    let result = runner.run(&damaged, |((_, fadt, programs), damage)| {
+    // Mostly with a right sum, because otherwise the changes do not matter.
+    let has_sum = prop::bool::weighted(0.9);
+    let damaged = (found_again(), damage(), has_sum);
+    let result = runner.run(&damaged, |((_, fadt, programs), damage, has_sum)| {
         let mut tables = [vec![fadt], programs].concat();
         for (which, place, value) in damage {
             let which = which.index(tables.len());
@@ -286,7 +293,9 @@ fn both_decisions_are_the_same_for_damaged_tables() {
             let places = places_that_matter(table);
             if !places.is_empty() {
                 table[places[place.index(places.len())]] = value;
-                seal(table);
+                if has_sum {
+                    seal(table);
+                }
             }
         }
         verdicts.compare(&tables[0], &tables[1..])
@@ -424,7 +433,8 @@ fn no_bytes_stop_the_kernel() {
     result.unwrap();
 }
 
-/// Every shorter piece of tables that are right, also in the middle of their headers.
+/// Every shorter piece of tables that are right, also in the middle of their headers. Then the
+/// same pieces as whole tables, with their own length and sum.
 #[test]
 fn no_piece_of_a_table_stops_the_kernel() {
     let fadt = super::tables::BOTH.bytes();
@@ -432,5 +442,9 @@ fn no_piece_of_a_table_stops_the_kernel() {
     for len in 0..=fadt.len() {
         read_all(&fadt[..len], &program[..len.min(program.len())]);
     }
-    read_all(&[], &[]);
+    for len in 0..=fadt.len() - HEADER {
+        let program = &program[HEADER..];
+        let program = dsdt(&program[..len.min(program.len())]);
+        read_all(&table(*b"FACP", &fadt[HEADER..][..len]), &program);
+    }
 }
