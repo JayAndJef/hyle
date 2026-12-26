@@ -569,6 +569,10 @@ fn start(command: &Command<Calls>, words: &[&str]) -> u64 {
         "reboot" => tools::reboot(command, all),
         "shutdown" => tools::shutdown(command, all),
         "log" => tools::log(command, all),
+        "net" => tools::net(command, all),
+        "ping" => tools::ping(command, all),
+        "host" => tools::host(command, all),
+        "fetch" => tools::fetch(command, all),
         "crash" => tools::crash(command, all),
         // Only with a wrong argument.
         "spin" if words.len() > 1 => tools::spin(command, all),

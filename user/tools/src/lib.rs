@@ -21,6 +21,8 @@
 //! | `ends` | [`head`] and [`tail`] |
 //! | `sorting` | [`sort`] |
 //! | `finding` | [`find`] |
+//! | `network` | [`net`], [`ping`] and [`host`] |
+//! | `fetching` | [`fetch`] |
 //!
 //! What they share:
 //!
@@ -34,6 +36,8 @@
 //! | `path` | Taking paths apart |
 //! | `calendar` | The date for a number of seconds |
 //! | `table` | Text in columns |
+//! | `address` | Addresses in the web, such as `http://example.org/a.txt` |
+//! | `answer` | Reading the answer of a web server |
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(
@@ -44,16 +48,20 @@
 
 extern crate alloc;
 
+mod address;
+mod answer;
 mod calendar;
 mod computer;
 mod copy;
 mod count;
 mod ends;
+mod fetching;
 mod finding;
 mod folders;
 mod input;
 mod list;
 mod looking;
+mod network;
 mod old_lines;
 mod output;
 mod path;
@@ -72,10 +80,12 @@ pub use computer::{clear, crash, reboot, shutdown, spin};
 pub use copy::cp;
 pub use count::wc;
 pub use ends::{head, tail};
+pub use fetching::fetch;
 pub use finding::find;
 pub use folders::mkdir;
 pub use list::ls;
 pub use looking::{df, free, ps};
+pub use network::{host, net, ping};
 pub use old_lines::log;
 pub use print::{cat, echo};
 pub use remove::rm;

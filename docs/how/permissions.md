@@ -37,6 +37,8 @@ flowchart TB
 
 Only the tools `reboot` and `shutdown` get `power` from the shell. **Nobody can give away more than they have:** the shell could allow `power` only because `init` has allowed it to the shell.
 
+**The network works in the same way.** Four tools get the service `network` from the shell: `net`, `ping`, `host` and `fetch`. A program of your own gets it only if you say so in the line, as in `allow network ./a`. Without that, it can reach no other computer. [The page of the shell](../spec/shell.md#programs-that-may-use-the-network) has the rules.
+
 ## Two kinds of checks
 
 | Who checks | What |
