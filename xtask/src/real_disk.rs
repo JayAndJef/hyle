@@ -203,6 +203,21 @@ impl RealDisk {
     }
 }
 
+/// Returns the NVMe disk of the user, as [`disk::user_disk`] does with the usual one.
+///
+/// # Errors
+/// Fails if it cannot be made, or if the user does not agree.
+pub fn user_disk(is_new: bool) -> Result<PathBuf> {
+    disk::keep("disk-nvme.img", is_new, |path| {
+        // An attempt that fails must not leave half a disk behind. `disk::make` uses "new" itself.
+        let new = path.with_extension("unfinished");
+        let made = RealDisk::make(&new, 512, None, &[])?;
+        // Only tests compare.
+        fs::remove_file(&made.copy).map_err(failed("remove", &made.copy))?;
+        fs::rename(&new, path).map_err(failed("make", path))
+    })
+}
+
 /// Says what was being done with a file when something has failed.
 pub fn failed(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> String {
     let text = format!("cannot {what} {}", path.display());

@@ -61,6 +61,8 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask run` | Opens Hyle in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
 | `cargo xtask run --new-disk` | The same with a new disk. It asks before it deletes the files on the old one. `--no-disk` runs without one |
 | `cargo xtask run --iommu none` | The same without an IOMMU. Usually, one of AMD keeps the disk from writing to the RAM of others. `--iommu intel` has one of Intel |
+| `cargo xtask run --nvme` | The same with an NVMe disk, as in a laptop. Hyle has one partition of several on it. Its files are on a disk of their own, `disk-nvme.img` |
+| `cargo xtask run --usb` | The same with a keyboard on USB, and no other one. `--stick FILE` plugs in a USB stick whose contents are in this file, and changes it |
 | `cargo xtask laptop` | Builds a folder with which [a real computer](guide/real-computer.md) starts Hyle, and prints how to install it |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
 | `cargo xtask gate nvme` | Does that on computers with NVMe disks, where Hyle has one partition among others, and compares every byte outside of it afterwards |

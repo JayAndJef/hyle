@@ -25,6 +25,7 @@ mod system;
 mod trust;
 mod web;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -105,6 +106,15 @@ enum Command {
         /// Run without a disk, so that all files are lost at the end
         #[arg(long, conflicts_with = "new_disk")]
         no_disk: bool,
+        /// Use an NVMe disk with partitions, as in a laptop. Its files are kept in disk-nvme.img
+        #[arg(long, conflicts_with = "no_disk")]
+        nvme: bool,
+        /// Connect the keyboard by USB, and leave out the usual one
+        #[arg(long)]
+        usb: bool,
+        /// Plug in a USB stick with the contents of this file. What Hyle writes goes into it
+        #[arg(long, value_name = "FILE")]
+        stick: Option<PathBuf>,
         /// What limits the devices, such as the disk
         #[arg(long, value_enum, default_value_t = Iommu::Amd)]
         iommu: Iommu,
@@ -180,6 +190,9 @@ fn run(command: &Command) -> Result {
             uefi,
             new_disk,
             no_disk,
+            nvme,
+            usb,
+            stick,
             iommu,
         } => {
             let firmware = if *uefi {
@@ -188,13 +201,24 @@ fn run(command: &Command) -> Result {
                 Firmware::Bios
             };
             let build = if *debug { Build::Debug } else { Build::Release };
+            if let Some(stick) = stick
+                && !stick.is_file()
+            {
+                return Err(format!("there is no file {}", stick.display()));
+            }
             // Before the build, which takes long, and nobody waits for a question then.
-            let disk = if *no_disk {
-                None
-            } else {
-                Some(disk::user_disk(*new_disk)?)
+            let disk = match (no_disk, nvme) {
+                (true, _) => None,
+                (_, true) => Some(real_disk::user_disk(*new_disk)?),
+                _ => Some(disk::user_disk(*new_disk)?),
             };
-            qemu::open_window(firmware, build, *iommu, disk.as_deref())
+            let devices = qemu::Devices {
+                disk: disk.as_deref(),
+                is_nvme: *nvme,
+                usb_keyboard: *usb,
+                stick: stick.as_deref(),
+            };
+            qemu::open_window(firmware, build, *iommu, devices)
         }
     }
 }
