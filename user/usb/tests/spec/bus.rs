@@ -581,9 +581,11 @@ impl Bus {
         if port.reset.is_some() {
             return;
         }
+        // The driver may not know yet that nobody is there any more.
         assert!(
-            port.is_connected && now >= port.since + 100 * MS,
-            "the device at {place:?} was not connected for 100 ms"
+            !port.is_connected || now >= port.since + 100 * MS,
+            "at {now}, the device at {place:?} was not connected for 100 ms, but since {}",
+            port.since
         );
         port.is_enabled = false;
         port.reset = Some(if is_stuck { u64::MAX } else { now + time });

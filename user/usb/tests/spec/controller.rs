@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
 
-use crate::bus::{Bus, Kind, MS, Packet, Place, Reply, Setup, Speed};
+use crate::bus::{Bus, Device, Kind, MS, Packet, Place, Reply, Setup, Speed};
 
 /// Where the registers are, and how many bytes.
 pub const REGISTERS: u64 = 0xfe40_0000;
@@ -1824,7 +1824,10 @@ impl Controller {
         if device.address != slot.address {
             return;
         }
-        if let Kind::Hub(hub) = &device.kind {
+        // A device can also be a hub and say something else.
+        if let Kind::Hub(hub) = &device.kind
+            && device.description.get(4) == Some(&9)
+        {
             assert!(is_hub, "the controller must know that it is a hub");
             assert_eq!(ports, hub.count, "how many ports it has");
             let is_fast = device.speed == Speed::High;
@@ -2375,6 +2378,12 @@ impl Controller {
         }
         self.deliver(now);
         self.interrupt(now);
+    }
+
+    /// Exchanges a device so fast that its port never looks empty.
+    pub fn swap(&mut self, place: &[u8], device: Device, now: u64) {
+        self.bus.swap(place, device, now);
+        self.step(now);
     }
 
     /// How many slots are in use.
