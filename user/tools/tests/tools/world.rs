@@ -331,11 +331,6 @@ impl World {
         self.power.server().switched_off
     }
 
-    /// Lets the power server refuse to switch off with this error.
-    pub fn refuse_to_switch_off(&self, error: Error) {
-        self.power.server().refusal = Some(error);
-    }
-
     /// Adds a log server with these old lines, as number 6. Not every world has one, because it
     /// is in the output of `ps`.
     pub fn add_log(&self, text: &str) {
@@ -354,6 +349,16 @@ impl World {
     /// Changes the log server.
     pub fn change_log(&self, change: impl FnOnce(&mut LogServer<ServerCalls>)) {
         change(&mut self.log.get().unwrap().server());
+    }
+
+    /// Sets the answer to that. Without an error, it is one that makes no sense.
+    pub fn answer_switch_off(&self, refusal: Option<Error>) {
+        self.power.server().refusal = refusal;
+    }
+
+    /// Adds another server, which has this number and offers this service.
+    pub fn add_server(&self, number: u64, service: &str, server: &'static dyn Reachable) {
+        self.network.add(number, name(service), server).unwrap();
     }
 
     /// Ends a server: 2 for the files, 3 for the console, 4 for the clock, 5 for the power

@@ -12,6 +12,7 @@ mod language;
 mod pipelines;
 mod replace;
 mod running;
+mod services;
 mod settings;
 mod stand_ins;
 mod tools;
