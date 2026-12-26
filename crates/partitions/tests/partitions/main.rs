@@ -580,6 +580,21 @@ fn a_disk_without_a_number_is_not_the_boot_disk() {
     find(&mut paper, Wanted::Partition(MINE)).unwrap();
 }
 
+/// The number 0 names nothing, also if a partition has it.
+#[test]
+fn a_partition_without_a_number_cannot_be_named() {
+    let nothing = id(0);
+    assert_eq!(nothing.bytes(), [0; 16]);
+    let mut paper = laptop();
+    for entry in &mut paper.entries {
+        if entry.id == MINE {
+            entry.id = nothing;
+        }
+    }
+    let result = find(&mut paper, Wanted::Partition(nothing));
+    assert_eq!(result, Err(Reason::NotFound));
+}
+
 #[test]
 fn of_several_marked_partitions_only_a_number_chooses_one() {
     let good = Entry::new(HYLE, id(9), 950_000_000, 950_000_007);
