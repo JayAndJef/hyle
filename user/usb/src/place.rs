@@ -177,6 +177,9 @@ impl Place {
 
     /// Returns the command that an endpoint, the device or its end needs next.
     pub(crate) fn next_order(&self) -> Option<Order> {
+        if self.usage == Use::Free {
+            return None;
+        }
         for (pipe, side) in [
             (&self.control, Side::Control),
             (&self.reports, Side::Reports),
