@@ -111,6 +111,15 @@ impl Control {
         .map(drop)
     }
 
+    /// Returns whether the computer stands still after it was to be switched off.
+    ///
+    /// # Errors
+    /// Fails if QEMU has ended.
+    pub fn has_stopped(&mut self) -> Result<bool> {
+        let answer = self.execute(r#"{"execute":"query-status"}"#)?;
+        Ok(answer.contains(r#""status": "shutdown""#))
+    }
+
     /// Runs a command of QEMU's monitor for people, and returns the line with its answer. The
     /// ends of lines in it are written as in JSON. The command must have no `"` and no `\`.
     ///

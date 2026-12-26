@@ -1,18 +1,13 @@
 //! Turns a picture of Hyle's screen back into text.
 //!
-//! The font is the one of the screen server, `docs/spec/screen.md`, but it is read here once
-//! more on purpose: if both used the same code, a mistake in it would never show.
+//! The fonts are those of the screen server, `docs/spec/screen.md`, and of the kernel,
+//! `docs/spec/kernel-text.md`, but they are read here once more on purpose: if both used the same code, a mistake in it would never show.
 
 use std::collections::HashMap;
 
-use spleen_font::FONT_12X24;
+use spleen_font::{FONT_8X16, FONT_12X24};
 
 use crate::Result;
-
-/// The size of a character in pixels on the screens that we test. They have from 1,200 to
-/// 1,599 columns of pixels, and then the server takes this one.
-const WIDTH: usize = 12;
-const HEIGHT: usize = 24;
 
 /// How the font file starts, in the format PSF 2.
 const START: [u8; 4] = [0x72, 0xb5, 0x4a, 0x86];
@@ -22,17 +17,62 @@ type Shape = Vec<bool>;
 
 /// All shapes, with the character for each.
 pub struct Font {
+    /// The size of a character in pixels.
+    width: usize,
+    height: usize,
     /// If characters share a shape, such as `A` in Latin and in Greek, it is the first one.
     characters: HashMap<Shape, char>,
 }
 
 impl Font {
-    /// Reads the file.
+    /// Reads the font of the screen server on the screens that we test. They have from 1,200 to
+    /// 1,599 columns of pixels, and then the server takes this one.
     ///
     /// # Errors
-    /// Fails if it is not as expected.
+    /// Fails if the file is not as expected.
     pub fn new() -> Result<Self> {
         Self::read(FONT_12X24).ok_or_else(|| "cannot read the font".to_owned())
+    }
+
+    /// Reads the font of the kernel.
+    ///
+    /// # Errors
+    /// Fails if the file is not as expected.
+    pub fn of_kernel() -> Result<Self> {
+        Self::read_old(FONT_8X16).ok_or_else(|| "cannot read the font".to_owned())
+    }
+
+    /// Reads a file in the older format PSF 1: 4 bytes, then the shapes with one byte for each row
+    /// of dots, and then the characters for each shape, as numbers of 16 bits.
+    fn read_old(file: &[u8]) -> Option<Self> {
+        /// How the file starts: the two bytes of the format, that it has 512 shapes and a list of
+        /// characters, and the height.
+        const START: [u8; 4] = [0x36, 0x04, 3, 16];
+        const HEIGHT: usize = 16;
+        let (shapes, names) = file.strip_prefix(&START)?.split_at_checked(512 * HEIGHT)?;
+        let (names, _) = names.as_chunks();
+        let names: Vec<u16> = names.iter().map(|name| u16::from_le_bytes(*name)).collect();
+        let mut characters = HashMap::new();
+        let (shapes, _) = shapes.as_chunks::<HEIGHT>();
+        for (shape, names) in shapes.iter().zip(names.split(|name| *name == 0xffff)) {
+            let dots = |row: &u8| {
+                let row = *row;
+                (0..8).map(move |x| row & (0x80 >> x) != 0)
+            };
+            let shape: Shape = shape.iter().flat_map(dots).collect();
+            // Behind 0xfffe come characters that consist of several.
+            let names = names.split(|name| *name == 0xfffe).next()?;
+            for name in names {
+                let name = char::from_u32(u32::from(*name))?;
+                let known = characters.entry(shape.clone()).or_insert(name);
+                *known = name.min(*known);
+            }
+        }
+        Some(Self {
+            width: 8,
+            height: HEIGHT,
+            characters,
+        })
     }
 
     /// Reads a file in the format PSF 2.
@@ -46,7 +86,7 @@ impl Font {
         };
         let [first, count, size, height, width] =
             [number(2)?, number(4)?, number(5)?, number(6)?, number(7)?];
-        if (width, height) != (WIDTH, HEIGHT) {
+        if (width, height) != (12, 24) {
             return None;
         }
         let shapes = file.get(first..)?.get(..count.checked_mul(size)?)?;
@@ -57,8 +97,8 @@ impl Font {
             .zip(names.split(|byte| *byte == 0xff))
         {
             let shape: Shape = shape
-                .chunks_exact(size / HEIGHT)
-                .flat_map(|row| (0..WIDTH).map(|x| row[x / 8] & (0x80 >> (x % 8)) != 0))
+                .chunks_exact(size / height)
+                .flat_map(|row| (0..width).map(move |x| row[x / 8] & (0x80 >> (x % 8)) != 0))
                 .collect();
             // Behind 0xfe come characters that consist of several.
             let names = names.split(|byte| *byte == 0xfe).next()?;
@@ -67,7 +107,11 @@ impl Font {
                 *known = name.min(*known);
             }
         }
-        Some(Self { characters })
+        Some(Self {
+            width,
+            height,
+            characters,
+        })
     }
 
     /// Returns the character with these dots. The cursor exchanges both colours, so the other
@@ -82,6 +126,15 @@ impl Font {
         self.characters.get(&shape).copied().unwrap_or('\u{fffd}')
     }
 
+    /// Returns the width and the height of a picture in pixels.
+    ///
+    /// # Errors
+    /// Fails if it is no file in the format PPM.
+    pub fn size_of(picture: &[u8]) -> Result<(usize, usize)> {
+        let picture = Picture::read(picture).ok_or("QEMU's picture cannot be read")?;
+        Ok((picture.width, picture.height))
+    }
+
     /// Returns the rows of text in a picture, without the spaces at their ends. `picture` is a
     /// file in the format PPM, as QEMU writes it.
     ///
@@ -89,9 +142,9 @@ impl Font {
     /// Fails if it is no such file.
     pub fn read_picture(&self, picture: &[u8]) -> Result<Vec<String>> {
         let picture = Picture::read(picture).ok_or("QEMU's picture cannot be read")?;
-        let rows = (0..picture.height / HEIGHT).map(|row| {
-            let cells = (0..picture.width / WIDTH).map(|column| {
-                let colours = picture.cell(row, column);
+        let rows = (0..picture.height / self.height).map(|row| {
+            let cells = (0..picture.width / self.width).map(|column| {
+                let colours = picture.cell(self, row, column);
                 let behind = colours.first();
                 self.find(
                     colours
@@ -139,10 +192,10 @@ impl<'a> Picture<'a> {
     }
 
     /// Returns the pixels of one character.
-    fn cell(&self, row: usize, column: usize) -> Vec<[u8; 3]> {
+    fn cell(&self, font: &Font, row: usize, column: usize) -> Vec<[u8; 3]> {
         let rows = self.pixels.chunks_exact(self.width);
-        let rows = rows.skip(row * HEIGHT).take(HEIGHT);
-        rows.flat_map(|pixels| &pixels[column * WIDTH..][..WIDTH])
+        let rows = rows.skip(row * font.height).take(font.height);
+        rows.flat_map(|pixels| &pixels[column * font.width..][..font.width])
             .copied()
             .collect()
     }
@@ -151,6 +204,10 @@ impl<'a> Picture<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size of a character of the screen server.
+    const WIDTH: usize = 12;
+    const HEIGHT: usize = 24;
 
     /// Draws text, with the colours exchanged at one place.
     fn draw(font: &Font, rows: &[&str], width: usize, cursor: (usize, usize)) -> Vec<u8> {
@@ -191,10 +248,11 @@ mod tests {
 
     #[test]
     fn every_character_of_ascii_has_a_shape_of_its_own() {
-        let font = Font::new().unwrap();
-        for character in ' '..='~' {
-            let count = font.characters.values().filter(|one| **one == character);
-            assert_eq!(count.count(), 1, "{character}");
+        for font in [Font::new().unwrap(), Font::of_kernel().unwrap()] {
+            for character in ' '..='~' {
+                let count = font.characters.values().filter(|one| **one == character);
+                assert_eq!(count.count(), 1, "{character}");
+            }
         }
     }
 

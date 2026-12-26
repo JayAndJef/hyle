@@ -786,7 +786,7 @@ impl Machine {
         if let Some((disk, slot)) = disk {
             boot.extend(disk_arguments(disk, slot, iommu));
         }
-        Self::turn_on(lock, sockets, iommu, image.ram(Cpu::Host), &boot)
+        Self::turn_on(lock, sockets, iommu, image.ram(Cpu::Host), true, &boot)
     }
 
     /// Turns on a computer with UEFI and without a window, which starts from a folder. The folder
@@ -807,7 +807,35 @@ impl Machine {
             "none".to_owned(),
         ];
         boot.extend(firmware_arguments(Firmware::Uefi)?);
-        Self::turn_on(lock, &[socket], Iommu::Amd, "2G", &boot)
+        Self::turn_on(lock, &[socket], Iommu::Amd, "2G", true, &boot)
+    }
+
+    /// Turns on a computer whose kernel stops at a place of the boot, which `kernel/src/places.rs`
+    /// lists. When the kernel ends QEMU, the computer stands still, so its screen can still be
+    /// looked at. `files` come from the image [`Image::KTEST`].
+    ///
+    /// # Errors
+    /// Fails if QEMU does not start, or if another VM of ours is running.
+    pub fn start_to_stop(
+        files: &Built,
+        place: &str,
+        firmware: Firmware,
+        look: Look,
+        socket: &Path,
+    ) -> Result<Self> {
+        let lock = lock()?;
+        let iso = make_iso("hyle-stop", files, &format!("    cmdline: stop={place}\n"))?;
+        let mut boot: Vec<String> = ["-no-shutdown", "-device", TEST_EXIT, "-cdrom"]
+            .map(str::to_owned)
+            .into();
+        boot.push(iso.display().to_string());
+        boot.extend(firmware_arguments(firmware)?);
+        if look == Look::Laptop {
+            let screen = "VGA,edid=on,xres=1920,yres=1200";
+            boot.extend(["-vga", "none", "-device", screen].map(str::to_owned));
+        }
+        let has_serial = look == Look::Usual;
+        Self::turn_on(lock, &[socket], Iommu::Amd, "512M", has_serial, &boot)
     }
 
     /// Starts QEMU with the arguments that say from what it boots.
@@ -816,6 +844,7 @@ impl Machine {
         sockets: &[&Path],
         iommu: Iommu,
         ram: &str,
+        has_serial: bool,
         boot: &[String],
     ) -> Result<Self> {
         let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
@@ -834,7 +863,11 @@ impl Machine {
             .args(["-m", ram])
             .args(["-display", "none"])
             .arg("-serial")
-            .arg(format!("file:{}", serial_log()?.display()))
+            .arg(if has_serial {
+                format!("file:{}", serial_log()?.display())
+            } else {
+                "none".to_owned()
+            })
             .args(boot);
         let vm = qemu
             .spawn()
@@ -894,6 +927,15 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<
     } else {
         Err(format!("QEMU {status}"))
     }
+}
+
+/// What a computer that is about to stop shows, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// QEMU's usual screen, and a serial port.
+    Usual,
+    /// 1,920 × 1,200 pixels and no serial port, as in the laptop that Hyle shall start on.
+    Laptop,
 }
 
 /// Where the disk is in the virtual computer.
@@ -1424,18 +1466,24 @@ pub fn system_iso() -> Result<PathBuf> {
 
 /// Builds the kernel, the programs, and a disc image that boots through BIOS or UEFI.
 fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
-    let limine = fetch_limine()?;
     let files = build_files(image, build)?;
-    let name = format!("{}-{}", image.name(), build.name());
+    make_iso(&format!("{}-{}", image.name(), build.name()), &files, "")
+}
+
+/// Makes a disc image with these files that boots through BIOS or UEFI. `more` is added to the
+/// settings of the bootloader for the kernel.
+fn make_iso(name: &str, files: &Built, more: &str) -> Result<PathBuf> {
+    let limine = fetch_limine()?;
     let disc = work_dir()?.join(format!("disc-{name}"));
     let boot = disc.join("boot/limine");
     empty_folder(&disc)?;
     empty_folder(&boot)?;
     files.copy_to(&disc.join("boot"))?;
-    copy(
-        &root().join("kernel/limine.conf"),
-        &boot.join("limine.conf"),
-    )?;
+    let path = root().join("kernel/limine.conf");
+    let settings =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let settings = format!("{}\n{more}", settings.trim_end());
+    write(&boot.join("limine.conf"), settings.as_bytes())?;
     for name in [
         "limine-bios.sys",
         "limine-bios-cd.bin",
