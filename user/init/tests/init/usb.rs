@@ -58,7 +58,7 @@ fn registers(place: pci::Place) -> u64 {
 const CLASS: u32 = 0x0c_0330;
 
 /// The controller with this number, from 1 on.
-fn controller(number: u16) -> pci::Device {
+pub fn controller(number: u16) -> pci::Device {
     pci::Device {
         place: place(number),
         maker: 0x8086,
@@ -67,7 +67,7 @@ fn controller(number: u16) -> pci::Device {
     }
 }
 
-fn place(number: u16) -> pci::Place {
+pub fn place(number: u16) -> pci::Place {
     pci::Place(0x100 * number)
 }
 
@@ -169,7 +169,7 @@ fn freed(world: &World) -> Vec<u64> {
 }
 
 /// A computer with the usual disk and so many USB controllers.
-fn computer(count: u16, is_limited: bool) -> World {
+pub fn computer(count: u16, is_limited: bool) -> World {
     let world = World::new(Some(screen()));
     world.root.server().limit_devices(is_limited);
     let controllers = (1..=count).map(controller);
@@ -177,20 +177,20 @@ fn computer(count: u16, is_limited: bool) -> World {
     world
 }
 
-fn start_with(world: &World, archive: Archive<'static>) -> InitOnPaper {
+pub fn start_with(world: &World, archive: Archive<'static>) -> InitOnPaper {
     let mut init = world.init(archive);
     init.step();
     world.check(&init);
     init
 }
 
-fn start(count: u16) -> (World, InitOnPaper) {
+pub fn start(count: u16) -> (World, InitOnPaper) {
     let world = computer(count, true);
     let init = start_with(&world, archive(""));
     (world, init)
 }
 
-fn start_with_file(count: u16, text: &str) -> (World, InitOnPaper) {
+pub fn start_with_file(count: u16, text: &str) -> (World, InitOnPaper) {
     let world = computer(count, true);
     let init = start_with(&world, archive_with("", Some(text)));
     (world, init)
@@ -228,13 +228,13 @@ fn programs_at(world: &World, number: u16) -> Vec<u64> {
 }
 
 /// The drivers that run.
-fn drivers(world: &World) -> Vec<String> {
+pub fn drivers(world: &World) -> Vec<String> {
     let running = world.running().into_keys();
     running.filter(|name| name.starts_with("usb/")).collect()
 }
 
 /// How often this line is in the log.
-fn count(world: &World, line: &str) -> usize {
+pub fn count(world: &World, line: &str) -> usize {
     let notes = world.notes.borrow();
     let line = format!("init: {line}");
     notes.log.lines().filter(|one| *one == line).count()
@@ -249,19 +249,19 @@ fn react(world: &World, init: &mut InitOnPaper) {
 }
 
 /// Ends a driver long after everything else, and lets `init` react.
-fn end_driver(world: &World, init: &mut InitOnPaper, name: &str, code: u64) {
+pub fn end_driver(world: &World, init: &mut InitOnPaper, name: &str, code: u64) {
     world.time.set(world.time.get() + 60_000);
     world.end_usb(name, code);
     react(world, init);
 }
 
-fn behave(world: &World, number: u16, behaviour: Behaviour) {
+pub fn behave(world: &World, number: u16, behaviour: Behaviour) {
     let mut notes = world.notes.borrow_mut();
     notes.usb.insert(place(number), behaviour);
 }
 
 /// How many Pages each program had when it was made, by name.
-fn limits(world: &World) -> BTreeMap<String, u64> {
+pub fn limits(world: &World) -> BTreeMap<String, u64> {
     let mut limits = BTreeMap::new();
     let mut last = None;
     for request in world.requests() {
@@ -279,24 +279,26 @@ fn limits(world: &World) -> BTreeMap<String, u64> {
 #[test]
 fn each_controller_gets_a_driver_between_the_disk_and_files() {
     let (world, _init) = start(2);
-    assert_eq!(world.running().len(), 19);
+    assert_eq!(world.running().len(), 20);
     assert_eq!(world.notes.borrow().log, "");
     let requests = world.requests();
     let names = requests.iter().filter_map(|request| match request {
         programs::Request::SetName { name, .. } => Some(name.as_str().to_owned()),
         _ => None,
     });
-    let names: Vec<_> = names.take(7).collect();
+    let names: Vec<_> = names.take(8).collect();
     assert_eq!(
         names,
-        ["log", "clock", "pci", "disk", "usb/1", "usb/2", "files"]
+        [
+            "log", "clock", "pci", "disk", "stick", "usb/1", "usb/2", "files"
+        ]
     );
     let priorities = requests.iter().filter_map(|request| match request {
         programs::Request::Create { priority, .. } => Some(priority.get()),
         _ => None,
     });
-    let priorities: Vec<_> = priorities.take(7).collect();
-    assert_eq!(priorities, [58, 56, 57, 54, 54, 54, 52]);
+    let priorities: Vec<_> = priorities.take(8).collect();
+    assert_eq!(priorities, [58, 56, 57, 54, 55, 54, 54, 52]);
 
     let running = world.running();
     for (number, interrupt) in [(1, 129), (2, 130)] {
@@ -320,7 +322,7 @@ fn each_controller_gets_a_driver_between_the_disk_and_files() {
         let names = root.names(driver).iter();
         let mut names: Vec<_> = names.map(|(name, _)| name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["clock", "keyboard", "log", "pci"]);
+        assert_eq!(names, ["clock", "keyboard", "log", "pci", "usb-devices"]);
         assert_eq!(story(&world, number), "serve");
     }
 }
@@ -353,7 +355,7 @@ fn they_share_time_and_memory() {
             assert_eq!(world.words(name).0[2], interrupt);
         }
         for shell in 1..=4 {
-            assert_eq!(times[&format!("shell/{shell}")], 120);
+            assert_eq!(times[&format!("shell/{shell}")], 117);
         }
         let log = world.notes.borrow().log.clone();
         let expected = match controllers - used {
@@ -426,7 +428,7 @@ fn with_none_no_controller_is_touched() {
     assert_eq!(drivers(&world), [""; 0]);
     assert_eq!(world.running().len(), 17);
     assert_eq!(story(&world, 1), "");
-    // A quarter of `usb.time`, rounded down.
+    // A quarter of `usb.time` and `stick.time` together, rounded down.
     assert_eq!(times(&world)["shell/4"], 125);
     let line = "USB controllers without a driver, because usb.interrupts has no number for them: 2";
     assert_eq!(count(&world, line), 1);
@@ -440,16 +442,15 @@ fn without_the_file_everything_else_runs() {
     assert_eq!(world.running().len(), 17);
     assert_eq!(story(&world, 1), "");
     let log = world.notes.borrow().log.clone();
-    let lines: Vec<_> = log.lines().collect();
-    assert_eq!(lines.len(), 2, "{log}");
-    for (line, name) in lines.iter().zip(["usb/1", "usb/2"]) {
-        assert!(line.starts_with(&format!("init: ERROR cannot start {name}: ")));
-    }
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.starts_with("init: ERROR cannot start a driver for USB: "));
+    // Hyle uses no controller then.
+    assert_eq!(times(&world)["shell/1"], 125);
     // It does not say so again later.
     world.end("shell/1", 0);
     init.step();
     world.check(&init);
-    assert_eq!(world.notes.borrow().log.lines().count(), 3);
+    assert_eq!(world.notes.borrow().log.lines().count(), 2);
 
     // Without a controller, nobody misses the file.
     let world = computer(0, true);
@@ -521,7 +522,7 @@ fn five_crashes_in_a_minute_are_too_many() {
     assert_eq!(drivers(&world), ["usb/2"]);
     let line = "ERROR usb/1 crashes too often, and is not started again";
     assert_eq!(count(&world, line), 1);
-    assert_eq!(world.running().len(), 18);
+    assert_eq!(world.running().len(), 19);
 
     // The same from the start on.
     let world = computer(2, false);
@@ -530,7 +531,7 @@ fn five_crashes_in_a_minute_are_too_many() {
     let _init = start_with(&world, archive(""));
     assert_eq!(drivers(&world), ["usb/2"]);
     assert_eq!(count(&world, line), 1);
-    assert_eq!(world.running().len(), 18);
+    assert_eq!(world.running().len(), 19);
 }
 
 /// "If the reset fails, `init` leaves this driver stopped until the computer restarts."
@@ -552,7 +553,7 @@ fn a_failed_reset_is_the_last_one() {
             let waited = world.time.get() - before - 60_000;
             assert_eq!(waited, if reset == Act::Run { 10_000 } else { 0 });
             assert_eq!(drivers(&world), ["usb/2"]);
-            assert_eq!(world.running().len(), 18);
+            assert_eq!(world.running().len(), 19);
             // It is off in the end.
             assert_eq!(story(&world, 1), "serve, back, reset, back");
             let ram = if is_limited {
@@ -616,7 +617,7 @@ fn a_controller_that_cannot_be_used_is_left_alone() {
         assert_eq!(story(&world, 1), "serve, back, reset, back, serve, back");
         assert_eq!(freed(&world), programs_at(&world, 1));
         assert_eq!(count(&world, &line), 1);
-        assert_eq!(world.running().len(), 18);
+        assert_eq!(world.running().len(), 19);
     }
 }
 
@@ -744,7 +745,9 @@ fn a_reset_works_also_without_a_disk() {
 #[test]
 fn the_others_do_not_end_with_a_server() {
     let (world, mut init) = start(2);
-    for name in ["log", "clock", "keyboard", "files", "disk", "screen"] {
+    for name in [
+        "log", "clock", "stick", "keyboard", "files", "disk", "screen",
+    ] {
         let before = drivers(&world);
         let numbers = [world.running()["usb/1"], world.running()["usb/2"]];
         world.time.set(world.time.get() + 60_000);
@@ -797,7 +800,7 @@ fn a_controller_that_nobody_can_get_is_given_up() {
     world.notes.borrow_mut().not_handed_over = vec![place(1)];
     let _init = start_with(&world, archive(""));
     assert_eq!(drivers(&world), ["usb/2"]);
-    assert_eq!(world.running().len(), 18);
+    assert_eq!(world.running().len(), 19);
     let line = "ERROR usb/1 crashes too often, and is not started again";
     assert_eq!(count(&world, line), 1);
     // Five attempts, and none of them had the controller.
@@ -837,7 +840,7 @@ fn one_refused_request_stops_nobody() {
         let log = world.notes.borrow().log.clone();
         assert_eq!(
             world.running().len(),
-            18,
+            19,
             "{refused}: {refused_one:?}\n{log}"
         );
         let present = [world.running()["usb/1"], world.running()["disk"]];

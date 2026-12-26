@@ -17,7 +17,7 @@ fn read_user(file: &[u8]) -> (User<'_>, Vec<(u32, Reason)>) {
 }
 
 /// Reads settings of the system, with the table of `docs/spec/init.md`.
-fn read_system(file: &[u8]) -> ([Program<'static>; 12], Vec<(u32, Reason)>) {
+fn read_system(file: &[u8]) -> ([Program<'static>; 13], Vec<(u32, Reason)>) {
     let mut mistakes = Vec::new();
     let programs = settings::system(file, &table(), |mistake| mistakes.push(numbered(mistake)));
     (programs, mistakes)
@@ -30,13 +30,13 @@ fn numbered(mistake: Mistake) -> (u32, Reason) {
 }
 
 /// The names of the table, in its order.
-const NAMES: [&str; 12] = [
-    "log", "clock", "pci", "disk", "usb", "files", "pipes", "power", "keyboard", "screen",
+const NAMES: [&str; 13] = [
+    "log", "clock", "pci", "disk", "stick", "usb", "files", "pipes", "power", "keyboard", "screen",
     "terminal", "shell",
 ];
 
 /// The table of `docs/spec/init.md`. Its shares are those of today's `init`.
-fn table() -> [Program<'static>; 12] {
+fn table() -> [Program<'static>; 13] {
     let ports = |first, last| Some(Ports::new(first, last).unwrap());
     let interrupts = |number| Interrupts::new([number]).unwrap();
     let share = |parts| Memory::Share(Share::new(parts, 6).unwrap());
@@ -68,14 +68,18 @@ fn table() -> [Program<'static>; 12] {
             ..server("disk", 54, 60, &["log", "clock", "pci"])
         },
         Program {
+            memory: Memory::Pages(1_200),
+            ..server("stick", 55, 12, &["log", "clock"])
+        },
+        Program {
             memory: Memory::Pages(1_600),
             lowest_time: 8,
             interrupts: Interrupts::range(129, 136).unwrap(),
-            ..server("usb", 54, 20, &["log", "clock", "pci", "keyboard"])
+            ..server("usb", 54, 20, &["log", "clock", "pci", "keyboard", "stick"])
         },
         Program {
             memory: share(2),
-            ..server("files", 52, 70, &["log", "clock", "disk"])
+            ..server("files", 52, 70, &["log", "clock", "disk", "stick"])
         },
         server("pipes", 51, 20, &["log"]),
         Program {
@@ -100,7 +104,7 @@ fn table() -> [Program<'static>; 12] {
             ..server(
                 "shell",
                 40,
-                120,
+                117,
                 &["log", "files", "clock", "pipes", "power", "terminal"],
             )
         },

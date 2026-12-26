@@ -1,5 +1,5 @@
-//! Finding the USB controllers and starting their drivers, also after a crash.
-//! `docs/spec/init.md` says how.
+//! Finding the USB controllers and starting their drivers, also after a crash, and the server for
+//! sticks if there is a controller. `docs/spec/init.md` says how.
 //!
 //! **Nothing waits for these drivers,** and none of them can keep the others or the shells from
 //! starting. Only a reset holds `init` up, for 10 seconds at most. If the driver of the disk ends
@@ -75,6 +75,49 @@ impl Usb {
 }
 
 impl<S: System, C: RootCalls> Init<'_, S, C> {
+    /// Starts the server for sticks, if Hyle uses a USB controller. It comes before their drivers,
+    /// so this is where `init` looks for the controllers.
+    ///
+    /// If that is not possible, it returns early, and the next round tries it again.
+    pub(crate) fn start_stick(&mut self) -> Result<(), Problem> {
+        let first = Program::Usb(UsbNumber::FIRST);
+        // Otherwise `pci` or the first driver is given up, and there never is a list.
+        let can_look = self.number(Program::Pci).is_some() && !self.is_given_up(first);
+        if self.usb.controllers.is_none() && can_look {
+            if !self.await_all(&[Program::Pci]) {
+                return Ok(());
+            }
+            match self.find_controllers() {
+                Ok(controllers) => self.usb.controllers = Some(controllers),
+                Err(failure) => {
+                    // `stick` has no part in this.
+                    let name = self.name_of(first);
+                    self.note(&format!(
+                        "ERROR cannot start {name}: {}",
+                        Problem::from(failure)
+                    ));
+                    self.look_who_has_ended();
+                    if self.number(Program::Pci).is_some() {
+                        self.count_crash(first);
+                    }
+                    self.has_lost = true;
+                    return Ok(());
+                }
+            }
+        }
+        let program = Program::Stick;
+        if self.usb.count() == 0 {
+            self.give_up(program);
+            return Ok(());
+        }
+        if self.archive.file(program.file()).is_none() {
+            self.note(&format!("ERROR cannot start stick: {}", Problem::NoFile));
+            self.give_up(program);
+            return Ok(());
+        }
+        self.start(program)
+    }
+
     /// Starts the driver of a USB controller. If there was one before, the controller is reset
     /// first. Without a controller for this number, it only notes that.
     ///
@@ -82,24 +125,13 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// goes on.
     pub(crate) fn start_usb(&mut self, number: UsbNumber) -> Result<(), Problem> {
         let program = Program::Usb(number);
-        if self.usb.controllers.is_none() && number == UsbNumber::FIRST {
-            let controllers = self.find_controllers()?;
-            self.usb.controllers = Some(controllers);
-        }
-        // If the first driver was given up before there was a list, no other one gets one.
+        // There is no list if the first driver was given up before that.
         let Some(controller) = self.usb.controller(number) else {
             self.give_up(program);
             return Ok(());
         };
         let (place, is_useless) = (controller.place, controller.is_useless);
         let name = self.name_of(program);
-        if self.archive.file(program.file()).is_none() {
-            // Another attempt would not find it either. The controller stays as it is.
-            self.note(&format!("ERROR cannot start {name}: {}", Problem::NoFile));
-            self.give_up(program);
-            return Ok(());
-        }
-
         let drivers = self.devices.drivers_of(place);
         if is_useless && drivers == 1 {
             // This driver has never switched the controller on, and no other one was there since
@@ -143,7 +175,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     }
 
     /// Asks `pci` for all USB controllers, and returns those that Hyle uses. The log says if there
-    /// are others.
+    /// are others. Without a driver in the archive, Hyle uses none, and they stay as they are.
     fn find_controllers(&mut self) -> Result<Vec<Controller>, Failure> {
         let entry = self.resources(Program::Usb(UsbNumber::FIRST));
         let most = entry.map_or(0, |entry| entry.interrupts.numbers().count());
@@ -173,6 +205,14 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 "USB controllers without a driver, because usb.interrupts has no number for them: \
                  {others}"
             ));
+        }
+        let file = Program::Usb(UsbNumber::FIRST).file();
+        if !controllers.is_empty() && self.archive.file(file).is_none() {
+            self.note(&format!(
+                "ERROR cannot start a driver for USB: {}",
+                Problem::NoFile
+            ));
+            controllers.clear();
         }
         Ok(controllers)
     }

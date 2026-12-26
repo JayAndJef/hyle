@@ -61,12 +61,12 @@ fn number(number: u64, is_hexadecimal: bool) -> String {
     }
 }
 
-/// An amount of memory, and how it is written. With 18 programs, all shares together are at
-/// most 72/75.
+/// An amount of memory, and how it is written. With 19 programs, all shares together are at
+/// most 76/80.
 fn memory() -> impl Strategy<Value = (Memory, String)> {
     let pages = (1..=u64::MAX, any::<bool>())
         .prop_map(|(pages, hexadecimal)| (Memory::Pages(pages), number(pages, hexadecimal)));
-    let share = (1_u64..=4, 75_u64..=1_000, any::<[bool; 2]>()).prop_map(|(parts, whole, how)| {
+    let share = (1_u64..=4, 80_u64..=1_000, any::<[bool; 2]>()).prop_map(|(parts, whole, how)| {
         let text = format!("{}/{}", number(parts, how[0]), number(whole, how[1]));
         (Memory::Share(Share::new(parts, whole).unwrap()), text)
     });
@@ -102,7 +102,7 @@ prop_compose! {
 }
 
 /// Priorities for the whole table that keep the order, by moving all of them.
-fn priorities() -> impl Strategy<Value = [u64; 12]> {
+fn priorities() -> impl Strategy<Value = [u64; 13]> {
     // The built-in ones are from 40 to 58, and the shell needs at least 21.
     (0_u64..=19, 0_u64..=3)
         .prop_map(|(down, up)| table().map(|program| (program.priority - down + up).min(61)))
@@ -111,11 +111,11 @@ fn priorities() -> impl Strategy<Value = [u64; 12]> {
 prop_compose! {
     /// Settings for all programs, and their lines.
     fn system_file()(
-        resources in prop::collection::vec(resources(), 12),
+        resources in prop::collection::vec(resources(), 13),
         priorities in priorities(),
-        // With 18 programs, that is at most 918. `usb` needs 8.
-        times in prop::collection::vec(8_u64..=51, 12),
-    ) -> ([Program<'static>; 12], Vec<Setting>) {
+        // With 19 programs, that is at most 912. `usb` needs 8.
+        times in prop::collection::vec(8_u64..=48, 13),
+    ) -> ([Program<'static>; 13], Vec<Setting>) {
         let mut programs = table();
         let mut settings = Vec::new();
         for (((program, resources), priority), time) in
@@ -282,9 +282,9 @@ proptest! {
     /// count is reported, and all the rest counts.
     #[test]
     fn the_result_always_keeps_the_rules(
-        priorities in prop::collection::btree_map(0..12_usize, 1_u64..=61, 0..6),
-        shares in prop::collection::btree_map(0..12_usize, (1_u64..=4, 4_u64..=60), 0..6),
-        times in prop::collection::btree_map(0..12_usize, 8_u64..=150, 0..6),
+        priorities in prop::collection::btree_map(0..13_usize, 1_u64..=61, 0..6),
+        shares in prop::collection::btree_map(0..13_usize, (1_u64..=4, 4_u64..=60), 0..6),
+        times in prop::collection::btree_map(0..13_usize, 8_u64..=150, 0..6),
     ) {
         let mut lines = Vec::new();
         for (index, priority) in &priorities {

@@ -12,6 +12,7 @@ mod kernel;
 mod nvme;
 mod search;
 mod settings;
+mod stick;
 mod usb;
 
 use std::cell::{Cell, RefCell};
@@ -82,6 +83,8 @@ struct Notes {
     ends_at_usb_reset: Option<&'static str>,
     /// This one ends when the next USB controller is reset, and the reset works all the same.
     ends_with_usb_reset: Option<&'static str>,
+    /// `pci` refuses the next few questions for the first device from this place on.
+    refused_questions: Option<(pci::Place, u32)>,
     /// `pci` ends when `nvme` runs for the time with this number, counted from 0.
     pci_ends_at_run: Option<usize>,
     /// `pci` ends each time when `nvme` runs for the disk in this place.
@@ -298,6 +301,14 @@ impl Server for PciOnPaper {
                 version: pci::VERSION,
             },
             pci::Request::NextDevice { from } => {
+                let refused = &mut notes.refused_questions;
+                if let Some((place, left)) = refused
+                    && *place == from
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Err(Error::OutOfMemory);
+                }
                 let mut devices = notes.devices.iter();
                 let device = devices.find(|device| device.place >= from);
                 pci::Answer::NextDevice(device.copied())
@@ -859,7 +870,7 @@ fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
     let mut files: Vec<(String, &[u8])> = Vec::new();
     for name in [
         "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
-        "shell", "nvme", "usb",
+        "shell", "nvme", "usb", "stick",
     ] {
         if name != missing {
             files.push((name.to_owned(), &program));
