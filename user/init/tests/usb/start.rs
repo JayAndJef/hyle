@@ -20,8 +20,9 @@ fn names(count: usize) -> Vec<String> {
 
 /// The share of the processor's time that a program has got, in thousandths.
 fn time(started: &Started, name: &str) -> u64 {
+    let program = started.number(name);
     let root = started.computer.root.server();
-    root.time(started.number(name)).unwrap().get()
+    root.time(program).unwrap().get()
 }
 
 /// How many Pages a driver has got.
