@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Result;
+use crate::real_disk::PARTITION;
 use crate::run::{
     KERNEL_TARGET, PROGRAM_PACKAGES, PROGRAM_TARGET, command, logged, root, work_dir,
 };
@@ -958,9 +959,15 @@ fn serial_log() -> Result<PathBuf> {
 ///
 /// # Errors
 /// Fails if something cannot be built or started, or if another VM of ours is running.
-pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<&Path>) -> Result {
+pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, devices: Devices) -> Result {
     let _lock = lock()?;
-    let iso = build_iso(Image::System, build)?;
+    let iso = if devices.is_nvme {
+        let line = format!("disk.partition = {PARTITION}\n");
+        let files = build_files_with(Image::System, build, &line)?;
+        make_iso(&format!("hyle-nvme-{}", build.name()), &files, "")?
+    } else {
+        build_iso(Image::System, build)?
+    };
     let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
     let mut qemu = memory_limited(QEMU);
     qemu.args(["-M", &iommu.machine(PC, cpu)])
@@ -971,15 +978,20 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<
         .args(["-serial", "stdio"])
         .arg("-cdrom")
         .arg(&iso);
-    if let Some(disk) = disk {
+    if let Some(path) = devices.disk {
         let disk = Disk {
-            path: disk,
+            path,
             slot: Slot::FirstBus,
-            kind: Kind::Virtio,
+            kind: if devices.is_nvme {
+                Kind::Nvme { sector: 512 }
+            } else {
+                Kind::Virtio
+            },
         };
         qemu.args(disk_arguments(&[disk], iommu))
             .args(["-boot", "d"]);
     }
+    qemu.args(devices.on_usb());
     qemu.args(firmware_arguments(firmware)?);
     let status = qemu
         .status()
@@ -988,6 +1000,44 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<
         Ok(())
     } else {
         Err(format!("QEMU {status}"))
+    }
+}
+
+/// What the user's computer has.
+#[derive(Clone, Copy, Debug)]
+pub struct Devices<'a> {
+    /// The file with the contents of the disk.
+    pub disk: Option<&'a Path>,
+    /// The disk is one for NVMe, and has partitions.
+    pub is_nvme: bool,
+    /// The keyboard is on USB, and there is no other.
+    pub usb_keyboard: bool,
+    /// The file with the contents of a USB stick.
+    pub stick: Option<&'a Path>,
+}
+
+impl Devices<'_> {
+    /// Returns the arguments for QEMU that add everything on USB.
+    fn on_usb(&self) -> Vec<String> {
+        let mut arguments = Vec::new();
+        if self.usb_keyboard || self.stick.is_some() {
+            arguments.extend(["-device", "qemu-xhci,id=usb"]);
+        }
+        if self.usb_keyboard {
+            arguments.extend(["-machine", "i8042=off", "-device", "usb-kbd,bus=usb.0"]);
+        }
+        let mut arguments: Vec<String> = arguments.into_iter().map(str::to_owned).collect();
+        if let Some(path) = self.stick {
+            // A comma would end the name of the file.
+            let file = path.display().to_string().replace(',', ",,");
+            arguments.extend([
+                "-drive".to_owned(),
+                format!("if=none,id=stick,format=raw,file={file}"),
+                "-device".to_owned(),
+                "usb-storage,bus=usb.0,drive=stick".to_owned(),
+            ]);
+        }
+        arguments
     }
 }
 

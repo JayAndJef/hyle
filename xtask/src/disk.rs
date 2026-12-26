@@ -44,7 +44,16 @@ fn failed(what: &str, path: &Path) -> impl FnOnce(syscall::error::Error) -> Stri
 /// # Errors
 /// Fails if it cannot be made, or if the user does not agree.
 pub fn user_disk(is_new: bool) -> Result<PathBuf> {
-    let path = root().join(USER_DISK);
+    keep(USER_DISK, is_new, |path| make(path, USER_SIZE, &[]))
+}
+
+/// Returns the file with this name in the main folder. Makes it if there is none, or if `is_new`
+/// and the user agrees.
+///
+/// # Errors
+/// As for [`user_disk`].
+pub fn keep(name: &str, is_new: bool, make: impl FnOnce(&Path) -> Result) -> Result<PathBuf> {
+    let path = root().join(name);
     let exists = path
         .try_exists()
         .map_err(|e| format!("cannot look for {}: {e}", path.display()))?;
@@ -54,7 +63,7 @@ pub fn user_disk(is_new: bool) -> Result<PathBuf> {
     if exists && !agrees(&path, &mut io::stdin().lock())? {
         return Err(format!("{} was not replaced", path.display()));
     }
-    make(&path, USER_SIZE, &[])?;
+    make(&path)?;
     println!("made a new disk: {}", path.display());
     Ok(path)
 }

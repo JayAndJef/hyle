@@ -4,9 +4,10 @@ target/
 *.iso
 nvme-disk.img
 
-# The disk of `cargo xtask run`, with the files of the user
+# The disks of `cargo xtask run`, with the files of the user
 /disk.img
 /disk.new
+/disk-nvme.*
 iso_root*/
 
 # Downloaded boot files
