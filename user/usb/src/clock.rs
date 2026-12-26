@@ -172,7 +172,7 @@ impl<T: Counter, C: RootCalls> Clock<T, C> {
     /// Takes the signal of the root program that a program has ended. Returns whether it was the
     /// clock.
     pub fn hear_end(&mut self) -> bool {
-        // The program watches nobody else. But a signal can come without a reason.
+        // Whoever watches another program asks for that one too, so its number is not needed.
         while let Ok(Some(_)) = self.root.next_gone() {}
         let Some(server) = self.server else {
             return false;
