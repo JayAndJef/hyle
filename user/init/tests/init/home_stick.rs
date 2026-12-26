@@ -322,7 +322,7 @@ fn a_stick_with_home_is_used() {
 fn it_gets_what_the_table_says() {
     let file = "disk.time = 50\ndisk.memory = 600\ndisk.interrupts = 130\ndisk.ports = 1-2\n\
                 usb.priority = 53\nstick.priority = 54";
-    for (file, time, memory, priority) in [("", 60, 500, 55), (file, 50, 600, 54)] {
+    for (file, time, memory, priority) in [("", 60, 800, 55), (file, 50, 600, 54)] {
         let world = computer(1, holds_home());
         let _init = start_with(&world, archive_with("", Some(file)));
         check_found(&world);

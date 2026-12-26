@@ -398,7 +398,7 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
         entry(Program::Pci, 57, 10, Memory::Pages(500)),
         settings::Program {
             interrupts: interrupt(DISK_INTERRUPT),
-            ..entry(Program::Disk, 54, 60, Memory::Pages(500))
+            ..entry(Program::Disk, 54, 60, Memory::Pages(800))
         },
         entry(Program::Stick, 55, 12, Memory::Pages(1_200)),
         settings::Program {
