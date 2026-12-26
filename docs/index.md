@@ -66,6 +66,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask run --nvme` | The same with an NVMe disk, as in a laptop. Hyle has one partition of several on it. Its files are on a disk of their own, `disk-nvme.img` |
 | `cargo xtask run --usb` | The same with a keyboard on USB, and no other one. `--stick FILE` plugs in a USB stick whose contents are in this file, and changes it |
 | `cargo xtask laptop` | Builds a folder with which [a real computer](guide/real-computer.md) starts Hyle, and prints how to install it |
+| `cargo xtask stick` | Builds an image for a USB stick that holds [Hyle and your files](guide/real-computer.md#hyle-on-a-usb-stick), and prints how to write it. `--size` says how many MiB it has |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
 | `cargo xtask gate nvme` | Does that on computers with NVMe disks, where Hyle has one partition among others, and compares every byte outside of it afterwards |
 | `cargo xtask gate home-stick` | The same with `/home` on a USB stick |

@@ -20,6 +20,7 @@ mod real_disk;
 mod run;
 mod samples;
 mod sources;
+mod stick_image;
 mod stops;
 mod system;
 mod trust;
@@ -122,6 +123,13 @@ enum Command {
     /// Makes a folder with which a real computer starts Hyle, and prints how to use it. Installs
     /// nothing
     Laptop,
+    /// Makes an image for a USB stick that holds Hyle and an empty /home, and prints how to use it.
+    /// Writes to no stick
+    Stick {
+        /// How many MiB the image has. The stick must be at least as large
+        #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u64).range(stick_image::SMALLEST..=65_536))]
+        size: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -178,6 +186,7 @@ fn run(command: &Command) -> Result {
             qemu::boot(*times, image, build, computer).map(|summary| println!("{summary}"))
         }
         Command::Laptop => laptop::prepare(),
+        Command::Stick { size } => stick_image::prepare(*size),
         Command::Measure {
             programs: false, ..
         } => measure::calls(),

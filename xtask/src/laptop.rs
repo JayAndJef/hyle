@@ -41,8 +41,8 @@ fn build(build: Build) -> Result<PathBuf> {
 }
 
 /// Makes a folder whose firmware needs no other bootloader: a computer that finds it on the EFI
-/// partition of its first disk starts Hyle at once. Only for tests, because it would take the
-/// place of the bootloader that is there.
+/// partition of its first disk starts Hyle at once. Never for the disk of a computer, because it would take the
+/// place of the bootloader that is there. An image for a stick uses it too.
 ///
 /// # Errors
 /// Fails if something cannot be built or written.
@@ -90,12 +90,15 @@ pub fn prepare() -> Result {
     Ok(())
 }
 
+/// Returns a path as one word for a shell, also if there is a space or a quote in it.
+pub fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
 /// Returns what the user has to know and to type. `folder` is what [`build`] returns.
 fn instructions(folder: &Path) -> String {
-    // A path can have a space or a quote in it.
-    let quoted = |path: PathBuf| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-    let files = quoted(folder.join(FOLDER));
-    let entry = quoted(folder.join("custom.cfg"));
+    let files = quoted(&folder.join(FOLDER));
+    let entry = quoted(&folder.join("custom.cfg"));
     format!(
         "\
 Built {files}. Nothing outside of target/ has changed.

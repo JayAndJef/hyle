@@ -18,10 +18,10 @@ use crate::run::command;
 
 /// The type of Hyle's partitions, from `docs/spec/partitions.md`. It is written here again, so
 /// that a mistake in the crate `partitions` does not hide itself.
-const HYLE: &str = "76a45115-a19f-447e-b77c-79a0b278db7c";
+pub const HYLE: &str = "76a45115-a19f-447e-b77c-79a0b278db7c";
 
 /// The type of partitions for the firmware.
-const EFI: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+pub const EFI: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 
 /// The type of partitions of Linux.
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
@@ -73,8 +73,8 @@ impl RealDisk {
         for _ in 0..SIZE / PIECE as u64 {
             file.write_all(&noise).map_err(failed("write", path))?;
         }
-        write_table(path, sector)?;
-        let places = read_table(path, sector)?;
+        write_table(path, sector, &partitions())?;
+        let places = read_table(path, sector, PARTITIONS.len())?;
         let place = |index: usize| {
             let place = places.get(index).cloned();
             place.ok_or_else(|| format!("{} has too few partitions", path.display()))
@@ -240,9 +240,9 @@ pub fn put(part: &Path, file: &mut File, place: u64) -> Result {
         .map_err(failed("copy", part))
 }
 
-/// Lets `sfdisk` write the table.
-fn write_table(path: &Path, sector: u64) -> Result {
-    let mut text = "label: gpt\n".to_owned();
+/// Returns the lines for `sfdisk` that describe [`PARTITIONS`].
+fn partitions() -> String {
+    let mut text = String::new();
     for (index, (size, kind)) in PARTITIONS.iter().enumerate() {
         text += &format!("size={size}M, type={kind}");
         if index == HYLE_INDEX {
@@ -250,6 +250,15 @@ fn write_table(path: &Path, sector: u64) -> Result {
         }
         text += "\n";
     }
+    text
+}
+
+/// Lets `sfdisk` write a table with these partitions, one in each line.
+///
+/// # Errors
+/// Fails if `sfdisk` is missing or refuses them.
+pub fn write_table(path: &Path, sector: u64, partitions: &str) -> Result {
+    let text = format!("label: gpt\n{partitions}");
     let mut tool = command("sfdisk", &["--quiet", "--wipe", "never", "--sector-size"])
         .arg(sector.to_string())
         .arg(path)
@@ -270,8 +279,11 @@ fn write_table(path: &Path, sector: u64) -> Result {
         .ok_or_else(|| format!("`sfdisk` {status}"))
 }
 
-/// Asks `sfdisk` where the partitions are, in bytes.
-fn read_table(path: &Path, sector: u64) -> Result<Vec<Range<u64>>> {
+/// Asks `sfdisk` where the partitions are, in bytes. There must be `count` of them.
+///
+/// # Errors
+/// Fails if `sfdisk` is missing or finds others.
+pub fn read_table(path: &Path, sector: u64, count: usize) -> Result<Vec<Range<u64>>> {
     let output = command("sfdisk", &["--dump", "--sector-size"])
         .arg(sector.to_string())
         .arg(path)
@@ -282,7 +294,7 @@ fn read_table(path: &Path, sector: u64) -> Result<Vec<Range<u64>>> {
         .lines()
         .filter_map(|line| place_in(line, sector))
         .collect();
-    if places.len() == PARTITIONS.len() {
+    if places.len() == count {
         Ok(places)
     } else {
         Err(format!("`sfdisk` describes the disk as {text}"))
@@ -301,7 +313,10 @@ fn place_in(line: &str, sector: u64) -> Option<Range<u64>> {
 }
 
 /// Makes the file system for the firmware, with everything in `folder`.
-fn make_efi(part: &Path, sector: u64, place: Range<u64>, folder: &Path) -> Result {
+///
+/// # Errors
+/// Fails if a tool is missing, or if the files do not fit.
+pub fn make_efi(part: &Path, sector: u64, place: Range<u64>, folder: &Path) -> Result {
     let file = create(part)?;
     file.set_len(place.end - place.start)
         .map_err(failed("make", part))?;
