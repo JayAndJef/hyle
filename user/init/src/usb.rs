@@ -55,12 +55,19 @@ pub(crate) struct Usb {
     /// Those that Hyle uses, in the order of their places. `None` until `pci` has named all
     /// devices.
     controllers: Option<Vec<Controller>>,
+    /// There are more, and nobody looks at those.
+    leaves_others: bool,
 }
 
 impl Usb {
     /// Returns how many controllers Hyle uses.
     pub(crate) fn count(&self) -> usize {
         self.controllers.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Returns whether there are controllers that Hyle does not use.
+    pub(crate) const fn leaves_others(&self) -> bool {
+        self.leaves_others
     }
 
     /// Returns whether this driver offers sticks to `stick-disk` first.
@@ -250,6 +257,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             }
             from = device.place.0.checked_add(1).map(Place);
         }
+        self.usb.leaves_others = others > 0;
         if others > 0 {
             self.note(&format!(
                 "USB controllers without a driver, because usb.interrupts has no number for them: \

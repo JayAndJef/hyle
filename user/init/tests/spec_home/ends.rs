@@ -352,7 +352,7 @@ fn any_request_is_refused() {
     }
 }
 
-/// `stick-disk` hangs, and a driver ends meanwhile: the 25 seconds hold all the same.
+/// `stick-disk` hangs, and a driver ends meanwhile: the 35 seconds hold all the same.
 #[test]
 fn stick_disk_hangs_and_a_driver_ends() {
     let act = StickDisk::GOOD.decides(Decides::Never);
@@ -364,7 +364,7 @@ fn stick_disk_hangs_and_a_driver_ends() {
     check(&started);
     let files = started.history().begins("files")[0].0;
     assert!(
-        (25_000..=25_000 + 2 * SLACK).contains(&files),
+        (35_000..=35_000 + 2 * SLACK).contains(&files),
         "{}",
         started.report()
     );
@@ -372,7 +372,7 @@ fn stick_disk_hangs_and_a_driver_ends() {
 }
 
 /// The same while the controller of that driver is being reset, which takes 10 seconds here. "It waits
-/// […] for 25 seconds at most".
+/// […] for 35 seconds at most".
 #[test]
 fn a_slow_reset_does_not_make_the_wait_longer() {
     let mut second = Controller::empty().ends(20_000, PANICKED);
@@ -383,7 +383,7 @@ fn a_slow_reset_does_not_make_the_wait_longer() {
     check(&started);
     assert_eq!(home(&started), Home::Ram);
     let files = started.history().begins("files")[0].0;
-    let is_right = (25_000..=25_000 + 2 * SLACK).contains(&files);
+    let is_right = (35_000..=35_000 + 2 * SLACK).contains(&files);
     assert!(is_right, "{files}\n{}", started.report());
 }
 

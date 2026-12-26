@@ -137,8 +137,8 @@ fn finds(setup: &Setup) -> (bool, bool) {
     let decision = match act.decides {
         Decides::Never => return (false, is_close),
         Decides::At(time) => {
-            is_close |= time.abs_diff(start + 25_000) < APART;
-            Some(time).filter(|time| *time < start + 25_000)
+            is_close |= time.abs_diff(start + 35_000) < APART;
+            Some(time).filter(|time| *time < start + 35_000)
         }
         Decides::ByThePage => {
             let (decision, is_near) = decision(setup, start);

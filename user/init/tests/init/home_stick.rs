@@ -569,7 +569,7 @@ fn a_stick_disk_that_never_answers_is_stopped() {
         offers_after: None,
         ..hangs.clone()
     };
-    for (behaviour, time) in [(hangs, 25_000), (silent, 5_000)] {
+    for (behaviour, time) in [(hangs, 35_000), (silent, 5_000)] {
         let is_silent = behaviour.offers_after.is_none();
         let world = computer(2, behaviour);
         let _init = start_with(&world, archive(""));
@@ -652,7 +652,7 @@ fn servers_that_end_again_and_again_do_not_prolong_the_search() {
             .collect();
         let _init = start_with(&world, archive(""));
         check_not_found(&world);
-        assert_eq!(world.time.get(), 25_000);
+        assert_eq!(world.time.get(), 35_000);
         assert_eq!(count(&world, TOO_LATE), 1);
         // Each time, the program ran again long before the end of the search.
         for name in names {
@@ -680,7 +680,7 @@ fn a_slow_reset_comes_after_the_search() {
     for (behaviour, ends, files) in [
         (decides(4_000, &home), "usb/1", 4_000),
         (decides(4_000, &Decision::End(2)), "usb/1", 4_000),
-        (decides(0, &Decision::Hang), "usb/1", 25_000),
+        (decides(0, &Decision::Hang), "usb/1", 35_000),
         // The drivers have ended with it.
         (decides(4_000, &home), "pci", 2_000),
     ] {
@@ -709,7 +709,7 @@ fn a_slow_reset_comes_after_the_search() {
     }
 }
 
-/// The 25 seconds begin when the last driver does, and not when `init` begins to prepare it.
+/// The 35 seconds begin when the last driver does, and not when `init` begins to prepare it.
 #[test]
 fn the_time_counts_from_the_last_driver() {
     let hangs = Behaviour {
@@ -720,7 +720,7 @@ fn the_time_counts_from_the_last_driver() {
     world.notes.borrow_mut().hand_over_takes = 2_000;
     let _init = start_with(&world, archive(""));
     check_not_found(&world);
-    assert_eq!(files_began(&world), 6_000 + 25_000);
+    assert_eq!(files_began(&world), 6_000 + 35_000);
 }
 
 /// `stick-disk` misses a driver that has never run, and gives up after 20 seconds.
@@ -885,7 +885,7 @@ proptest! {
         offers in 0..3_000_u64,
         decides in 0..30_000_u64,
         kind in 0..4_u64,
-        ends in prop::collection::vec((0..25_000_u64, 0..7_usize, 0..4_u64), 0..6),
+        ends in prop::collection::vec((0..35_000_u64, 0..7_usize, 0..4_u64), 0..6),
     ) {
         let behaviour = Behaviour {
             offers_after: Some(offers),
@@ -909,7 +909,7 @@ proptest! {
         world.check(&init);
         check_shells(&world);
         prop_assert_eq!(world.notes.borrow().stick_runs.len(), 1);
-        prop_assert!(world.time.get() <= 3_000 + 25_000);
+        prop_assert!(world.time.get() <= 3_000 + 35_000);
         let is_there = world.running().contains_key("stick-disk");
         prop_assert_eq!(has_disk(&world), is_there);
         prop_assert_eq!(count(&world, NOT_FOUND), usize::from(!is_there));

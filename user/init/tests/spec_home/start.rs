@@ -68,6 +68,11 @@ fn the_number_of_drivers() {
             let used = count.min(interrupts.unwrap_or(8));
             let started = setup.start();
             check(&started);
+            if used < count {
+                // "Hyle uses all of them", or there is no search.
+                assert!(!started.runs("stick-disk"));
+                continue;
+            }
             let word = format!("drivers={used}");
             assert!(started.words("stick-disk").contains(&word), "{word}");
             for number in 1..=used {

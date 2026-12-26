@@ -73,16 +73,18 @@ fn an_end_before_usb_disks_ends_the_wait() {
     }
 }
 
-/// "It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most, counted from the start
+/// "It waits until `stick-disk` offers `disk` or ends, for 35 seconds at most, counted from the start
 /// of the last of these drivers."
 #[test]
-fn twenty_five_seconds_for_disk() {
+fn thirty_five_seconds_for_disk() {
     for (at, is_in_time) in [
         (1_000, true),
         (19_000, true),
         (24_900, true),
-        (25_100, false),
-        (28_000, false),
+        (28_000, true),
+        (34_900, true),
+        (35_100, false),
+        (38_000, false),
     ] {
         let act = StickDisk::GOOD.decides(Decides::At(at));
         let started = Setup::home().stick_disk(act).start();
@@ -102,16 +104,16 @@ fn twenty_five_seconds_for_disk() {
 /// The time does not begin with `stick-disk`, and also not with the first driver.
 #[test]
 fn the_last_driver_counts() {
-    // `usb-disks` comes after 4.8 seconds, and `disk` 24.8 seconds after that.
+    // `usb-disks` comes after 4.8 seconds, and `disk` 34.8 seconds after that.
     let act = StickDisk::GOOD.offers(Some(4_800));
-    let act = act.decides(Decides::At(4_800 + 24_800));
+    let act = act.decides(Decides::At(4_800 + 34_800));
     let started = Setup::home().stick_disk(act).start();
     check(&started);
     assert_eq!(home(&started), Home::Stick);
 
     // `pci` needs 2 seconds for each `hand_over`. So the third driver begins 6 seconds after
     // `stick-disk`, and 4 after the first one.
-    for (after_the_last, wanted) in [(24_800, Home::Stick), (25_300, Home::Ram)] {
+    for (after_the_last, wanted) in [(34_800, Home::Stick), (35_300, Home::Ram)] {
         let act = StickDisk::GOOD.decides(Decides::At(6_000 + after_the_last));
         let mut setup = Setup::new(&vec![Controller::home(); 3]).stick_disk(act);
         setup.hand_over_takes = 2_000;
@@ -215,7 +217,7 @@ fn a_disk_that_does_not_answer_costs_nothing_more() {
     assert!(difference <= SLACK, "{difference}\n{}", with.report());
 }
 
-/// "`clock` or `log`: it starts them again as usual, and goes on waiting. The 25 seconds do not begin
+/// "`clock` or `log`: it starts them again as usual, and goes on waiting. The 35 seconds do not begin
 /// again."
 #[test]
 fn an_end_of_clock_or_log_does_not_begin_the_time_again() {
@@ -231,7 +233,7 @@ fn an_end_of_clock_or_log_does_not_begin_the_time_again() {
             assert_eq!(started.history().begins(who).len(), 2);
 
             // And whoever comes in time still counts.
-            let act = StickDisk::GOOD.decides(Decides::At(24_800));
+            let act = StickDisk::GOOD.decides(Decides::At(34_800));
             let setup = Setup::home().stick_disk(act);
             let started = setup.fault(When::Time(time), who, 101).start();
             assert_eq!(home(&started), Home::Stick, "{}", started.report());

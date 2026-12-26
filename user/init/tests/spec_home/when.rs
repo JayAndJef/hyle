@@ -204,8 +204,8 @@ fn the_controllers() {
     starts(setup, Home::Ram, false);
 }
 
-/// Hyle uses only so many as `usb.interrupts` has numbers, and at most 8. A stick at another
-/// controller is not there.
+/// "There is a USB controller, Hyle uses all of them": it uses only so many as `usb.interrupts` has
+/// numbers, and at most 8. At another one, there could be the right stick or a copy of it.
 #[test]
 fn a_controller_that_hyle_does_not_use() {
     let last = |count: usize| {
@@ -213,12 +213,15 @@ fn a_controller_that_hyle_does_not_use() {
         controllers.push(Controller::home());
         Setup::new(&controllers)
     };
-    starts(last(2).interrupts(1), Home::Ram, true);
+    starts(last(2).interrupts(1), Home::Ram, false);
     starts(last(2).interrupts(2), Home::Stick, true);
-    starts(last(3).interrupts(2), Home::Ram, true);
+    starts(last(3).interrupts(2), Home::Ram, false);
     starts(last(8), Home::Stick, true);
-    starts(last(9), Home::Ram, true);
-    starts(last(10), Home::Ram, true);
+    starts(last(9), Home::Ram, false);
+    starts(last(10), Home::Ram, false);
+    // The one that Hyle uses has a stick that fits. It could be the copy.
+    let copy = [Controller::home(), Controller::home()];
+    starts(Setup::new(&copy).interrupts(1), Home::Ram, false);
 }
 
 /// "And the archive has the files `usb` and `stick-disk`."

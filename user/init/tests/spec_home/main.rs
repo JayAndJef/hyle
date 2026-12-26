@@ -9,7 +9,7 @@
 //! | `model.rs` | Where `/home` must be, computed from the computer alone |
 //! | `when.rs` | Every condition for the search, true and false |
 //! | `start.rs` | The words, the permissions and the order of the starts |
-//! | `clock.rs` | The 5 and the 25 seconds, and that nobody else waits |
+//! | `clock.rs` | The 5 and the 35 seconds, and that nobody else waits |
 //! | `ends.rs` | Programs that end, at each stage and at each moment |
 //! | `later.rs` | Ends after `files` has started |
 //! | `strict.rs` | That the rules notice mistakes, and that the random computers are not boring |
