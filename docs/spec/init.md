@@ -93,7 +93,7 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 - `system.conf` could be read, and `disk.partition` in it names a partition or is not set. In the second case, the bootloader must know the disk from which Hyle has started. After [a mistake there](settings.md#settings-of-the-system), Hyle uses no stick either.
 - There is no virtio disk, or `system.conf` names a partition.
 - There is no NVMe disk, or every one of them has ended with the code 2 after a look or a start. One that has not answered could be the right one.
-- There is a [USB controller](#usb-controllers) that Hyle uses, and the archive has the files `usb` and `stick-disk`.
+- There is a [USB controller](#usb-controllers), Hyle uses all of them, and the archive has the files `usb` and `stick-disk`. If `usb.interrupts` has too few numbers, a copy of the right stick could be at a controller at which nobody looks. The log then says `init: no stick is used for /home, because Hyle does not look at all USB controllers`.
 - There is a screen. Without one, `init` does not start `usb`.
 
 Then it does the following:

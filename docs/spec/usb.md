@@ -26,7 +26,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 
 ## Getting the controller ready
 
-1. `usb` checks whether it can use the controller. Otherwise it ends with [the code 2](#how-it-ends), and has changed nothing. With `disks=yes`, it first [says that it has looked](usb-devices.md#looked). With `reset=yes`, it leaves this step out.
+1. `usb` checks whether it can use the controller. Otherwise it ends with [the code 2](#how-it-ends), and has changed nothing. With `disks=yes`, it connects to `usb-disks` before that, so that [nobody waits for it](usb-devices.md#looked). With `reset=yes`, it leaves this step out.
 2. It takes the controller from the firmware, which often uses it to imitate a PS/2 keyboard. It asks, waits for up to 1 second, and then goes on in any case. It also switches off the interrupts for the firmware.
 3. It stops the controller, and resets it only when it has stopped. After it has asked for the reset, it touches no register for 1 ms, because some controllers of Intel stop the whole computer otherwise. Then it waits until the controller says that the reset is over and that it is ready. All of this has 5 seconds.
 4. Only now, after the reset, it calls [`switch_on`](pci.md#switch_on). Before, the controller could still use addresses that the firmware has given it, and somebody else may have that RAM by now.
