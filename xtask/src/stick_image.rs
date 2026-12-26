@@ -31,7 +31,7 @@ pub fn prepare(size: u64) -> Result {
     let settings =
         fs::read_to_string(qemu::SETTINGS).map_err(failed("read", Path::new(qemu::SETTINGS)))?;
     if let Some(problem) = problem_in(&settings) {
-        return Err(format!("{}: {problem}", qemu::SETTINGS).into());
+        return Err(format!("{}: {problem}", qemu::SETTINGS));
     }
     let files = qemu::build_files(Image::System, Build::Release)?;
     let path = make("hyle-stick", &files, size)?;
