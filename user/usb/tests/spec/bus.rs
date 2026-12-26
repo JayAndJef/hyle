@@ -623,6 +623,9 @@ pub struct Port {
     pub is_connected: bool,
     /// Since when it does or does not.
     since: u64,
+    /// When the driver has asked a hub about this port and was shown a device, and since when that
+    /// one was there.
+    shown: Option<(u64, u64)>,
     pub is_enabled: bool,
     /// When the reset ends that goes on.
     pub reset: Option<u64>,
@@ -759,9 +762,17 @@ impl Bus {
             return;
         }
         port.resets.push((now, false));
+        // Looking at the port of a hub and resetting it are two requests. No driver can notice that
+        // somebody exchanges the device in between.
+        let was_exchanged = port
+            .shown
+            .is_some_and(|(at, since)| now >= since + 100 * MS && now < at + 4 * MS);
         // The driver may not know yet that nobody is there any more.
         assert!(
-            !port.is_connected || port.link.is_some() || now >= port.since + 100 * MS,
+            !port.is_connected
+                || port.link.is_some()
+                || now >= port.since + 100 * MS
+                || was_exchanged,
             "at {now}, the device at {place:?} was not connected for 100 ms, but since {}",
             port.since
         );
@@ -1088,6 +1099,7 @@ impl Bus {
         let state = self.ports.get_mut(place).unwrap();
         match (setup.kind, setup.request, setup.value) {
             (0xa3, 0, 0) => {
+                state.shown = state.is_connected.then_some((now, state.since));
                 let mut status = u16::from(state.is_connected);
                 status |= u16::from(state.is_enabled) << 1;
                 status |= u16::from(state.reset.is_some()) << 4;
