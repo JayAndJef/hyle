@@ -79,12 +79,15 @@ Each stick gets its result as soon as it has arrived. A stick that fits is kept 
 
 ## Memory
 
-| What | KiB |
-|---|---|
-| The buffer of `files` | 512 |
-| The blocks of requests that have not ended | up to 512 |
-| The buffer of each driver, of which there are at most 8 | 64 |
-| The stack | 256 |
-| The program | about 150, and 520 without optimization |
+These numbers were measured in a test on Linux, with the heap of the runtime and [the rules for the limit](../spec/memory-server.md#the-limit). The file server used all 8 places, and with eight drivers, 28 more sticks were there. The size of the program comes from its file.
 
-With one driver, this is about 1.5 MiB, or 375 Pages, and a little more for its lists and page tables. With eight drivers, it is about 490 Pages. That is close to the 500 of `disk.memory`, and without optimization it is more.
+| What | Pages with one driver | With eight |
+|---|---|---|
+| The program itself, with 64 for the stack | 80 | 80 |
+| The buffer of `files` | 128 | 128 |
+| The buffers of the drivers | 16 | 128 |
+| The heap, nearly all of it for the blocks of 8 requests | 144 | 144 |
+| The code | 40 | 40 |
+| Together | 408 | 520 |
+
+Without optimization, the code has 133 Pages, so the sums are 501 and 613. The test does not count the PageTables, which are about 16 more. `disk.memory` is 800.
