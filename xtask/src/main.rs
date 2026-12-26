@@ -18,6 +18,7 @@ mod qemu;
 mod run;
 mod samples;
 mod sources;
+mod stops;
 mod system;
 mod trust;
 mod web;
