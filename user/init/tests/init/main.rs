@@ -85,6 +85,8 @@ struct Notes {
     ends_with_usb_reset: Option<&'static str>,
     /// `pci` refuses the next few questions for the first device from this place on.
     refused_questions: Option<(pci::Place, u32)>,
+    /// It does not refuse them, but ends. The next one takes a while to offer its service.
+    ends_when_asked: bool,
     /// `pci` ends when `nvme` runs for the time with this number, counted from 0.
     pci_ends_at_run: Option<usize>,
     /// `pci` ends each time when `nvme` runs for the disk in this place.
@@ -284,7 +286,7 @@ impl Server for KeyboardOnPaper {
 }
 
 /// The server that knows the devices.
-struct PciOnPaper(Shared);
+struct PciOnPaper(Shared, World);
 
 impl Server for PciOnPaper {
     type Request = pci::Request;
@@ -307,7 +309,15 @@ impl Server for PciOnPaper {
                     && *left > 0
                 {
                     *left -= 1;
-                    return Err(Error::OutOfMemory);
+                    if !notes.ends_when_asked {
+                        return Err(Error::OutOfMemory);
+                    }
+                    notes.late.insert("pci".to_owned(), 20);
+                    drop(notes);
+                    let number = self.1.running()["pci"];
+                    let exit = programs::Request::Exit { code: PANICKED };
+                    self.1.root.client(number.get()).begin(exit);
+                    return Err(Error::Gone);
                 }
                 let mut devices = notes.devices.iter();
                 let device = devices.find(|device| device.place >= from);
@@ -623,7 +633,7 @@ impl World {
             }
             "pci" => {
                 notes.borrow_mut().drivers.clear();
-                Box::new(StandIn::new(PciOnPaper(notes)))
+                Box::new(StandIn::new(PciOnPaper(notes, self.clone())))
             }
             "disk" => Box::new(StandIn::new(DiskOnPaper)),
             "nvme" => {

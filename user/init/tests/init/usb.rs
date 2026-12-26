@@ -116,7 +116,7 @@ impl World {
         }
     }
 
-    fn end_usb(&self, name: &str, code: u64) {
+    pub fn end_usb(&self, name: &str, code: u64) {
         let program = self.running()[name];
         let mut notes = self.notes.borrow_mut();
         let mut runs = notes.usb_runs.iter_mut();

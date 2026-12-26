@@ -241,3 +241,43 @@ fn if_pci_does_not_answer_stick_is_not_blamed() {
     assert_eq!(times(&world)["shell/1"], 125);
     assert!(!world.notes.borrow().log.contains("stick"));
 }
+
+#[test]
+fn pci_ends_during_the_search() {
+    let next = pci::Place(place(1).0 + 1);
+    let world = computer(2, true);
+    {
+        let mut notes = world.notes.borrow_mut();
+        notes.refused_questions = Some((next, 4));
+        notes.ends_when_asked = true;
+    }
+    let mut init = start_with(&world, archive(""));
+    let how_often = |world: &World, text: &str| world.notes.borrow().log.matches(text).count();
+    assert_eq!(how_often(&world, "pci has ended"), 4);
+    assert_eq!(world.running().len(), 20);
+    // That was no crash of `usb/1` or `stick`, so one more is not too many.
+    for name in ["usb/1", "stick"] {
+        if name == "stick" {
+            world.end(name, PANICKED);
+        } else {
+            world.end_usb(name, PANICKED);
+        }
+        init.step();
+        world.check(&init);
+        assert!(world.running().contains_key(name), "{name}");
+    }
+
+    // Without a driver for the disk, nobody else waits for the new `pci`, which is slow here.
+    let world = computer(2, true);
+    {
+        let mut notes = world.notes.borrow_mut();
+        notes.may_lack_disk = true;
+        notes.refused_questions = Some((next, 1));
+        notes.ends_when_asked = true;
+        notes.broken = BTreeMap::from([("disk".to_owned(), u32::MAX)]);
+    }
+    let _init = start_with(&world, archive(""));
+    assert_eq!(how_often(&world, "cannot start usb/1"), 1);
+    assert_eq!(drivers(&world), ["usb/1", "usb/2"]);
+    assert!(world.running().contains_key("stick"));
+}
