@@ -19,6 +19,10 @@ Built into the shell:
   echo [-n] [words] Prints its arguments. With -n, without a new line at the end
   exit [number]     Ends the shell with this number
   help              Prints this list
+  allow permissions command
+                    Runs a program that may use the network. The permissions are
+                    network, to reach others, listen, to be reached, or both:
+                    allow network,listen ./program
 All other commands are programs in /bin. ls /bin lists them.
 ";
 

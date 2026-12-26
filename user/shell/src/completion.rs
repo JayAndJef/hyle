@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use protocol::files::MAX_PATH;
 
 use crate::language::{Piece, WordAtEnd, quote, word_at_end};
-use crate::names::{BUILT_IN, belongs_to_bash};
+use crate::names::{ALLOW, BUILT_IN, belongs_to_bash};
 use crate::replace::{Folders, Item};
 use crate::{HOME, PROGRAMS};
 
@@ -96,7 +96,8 @@ pub fn complete(line: &str, folders: &impl Folders) -> Option<Completion> {
 fn commands(folders: &impl Folders) -> Vec<Item> {
     let mut items = folders.list(PROGRAMS).unwrap_or_default();
     items.retain(|item| !item.is_folder && !belongs_to_bash(&item.name));
-    items.extend(BUILT_IN.map(|name| Item {
+    let built_in = BUILT_IN.into_iter().chain([ALLOW]);
+    items.extend(built_in.map(|name| Item {
         name: name.into(),
         is_folder: false,
     }));

@@ -9,6 +9,7 @@ mod bash;
 mod completion;
 mod editor;
 mod language;
+mod network;
 mod pipelines;
 mod replace;
 mod running;

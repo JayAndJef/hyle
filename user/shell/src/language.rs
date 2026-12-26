@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::str::Chars;
 
-use crate::names::{KEYWORDS, belongs_to_bash, runs_only_alone};
+use crate::allow::{self, Permissions};
+use crate::names::{ALLOW, KEYWORDS, belongs_to_bash, runs_only_alone};
 
 /// The most bytes in a line.
 pub const MAX_LINE: usize = 4_096;
@@ -99,7 +100,9 @@ pub struct Redirection {
 /// A command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Command {
-    /// Its words, at least one.
+    /// What `allow` lets it do with the network.
+    pub permissions: Permissions,
+    /// Its words, at least one. `allow` and the permissions are not among them.
     pub words: Vec<Word>,
     /// Its redirections, from left to right.
     pub redirections: Vec<Redirection>,
@@ -183,6 +186,18 @@ pub enum Refusal {
     OnlyInBash(String),
     /// A command that is built into the shell gets an option that only bash has.
     Option(&'static str),
+    /// Nothing stands behind `allow`.
+    NoPermissions,
+    /// Something behind `allow` is not `network` or `listen`.
+    WrongPermission,
+    /// The same permission stands twice behind `allow`.
+    PermissionTwice(&'static str),
+    /// There is no command behind the permissions.
+    NothingAllowed,
+    /// The command behind the permissions is built into the shell, and is not `echo`.
+    OnlyPrograms(String),
+    /// A `*` has become `allow`.
+    AllowFromStar,
     /// A quote is not closed.
     OpenQuote(char),
     /// `\` is the last character.
@@ -249,6 +264,17 @@ impl fmt::Display for Refusal {
             }
             Self::Option("echo") => "of the options of echo, only -n is supported",
             Self::Option(name) => return write!(f, "{name} has no options here"),
+            Self::NoPermissions => "allow needs permissions, as in allow network ./program",
+            Self::WrongPermission => "allow knows only network, listen, and network,listen",
+            Self::PermissionTwice(name) => return write!(f, "allow has {name} twice"),
+            Self::NothingAllowed => "allow needs a command after the permissions",
+            Self::OnlyPrograms(name) => {
+                return write!(
+                    f,
+                    "{name} is built into the shell, and allow works only for programs"
+                );
+            }
+            Self::AllowFromStar => return write!(f, "{ALLOW} must stand in the line itself"),
             Self::OpenQuote(quote) => return write!(f, "there is no second {quote}"),
             Self::LastBackslash => "there is nothing after the \\ at the end",
             Self::LastOperator(operator) => {
@@ -324,7 +350,11 @@ pub fn word_at_end(line: &str) -> Option<WordAtEnd> {
     }
     let can_follow = matches!(
         result,
-        Ok(_) | Err(Refusal::LastOperator(_) | Refusal::NoName | Refusal::OnlyRedirections)
+        Ok(_)
+            | Err(Refusal::LastOperator(_)
+                | Refusal::NoName
+                | Refusal::OnlyRedirections
+                | Refusal::NothingAllowed)
     );
     let is_at_end = parser.rest.as_str().is_empty() && !parser.has_comment;
     (can_follow && is_at_end).then(|| WordAtEnd {
@@ -607,14 +637,15 @@ impl<'a> Parser<'a> {
                         self.redirection(Output::Stderr, &mut command)?;
                         continue;
                     }
-                    if command.words.is_empty() {
+                    if allow::expect_name(&command.words) {
                         word.check_first()?;
                     }
                     command.words.push(word.word);
-                    self.expects_command = false;
+                    self.expects_command = allow::expect_name(&command.words);
                 }
             }
         }
+        command.permissions = allow::take(&mut command.words)?;
         check_options(&command.words)?;
         match (command.words.is_empty(), command.redirections.is_empty()) {
             (false, _) => Ok(Some(command)),
@@ -657,7 +688,7 @@ impl<'a> Parser<'a> {
         }
         let name = name.word;
         command.redirections.push(Redirection { kind, name });
-        self.expects_command = command.words.is_empty();
+        self.expects_command = allow::expect_name(&command.words);
         Ok(())
     }
 

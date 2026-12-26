@@ -6,12 +6,14 @@ use alloc::vec::Vec;
 
 use protocol::files::{EntryKind, NOT_A_FOLDER, Rights, SERVICE};
 use protocol::memory::{Limit, PAGE_SIZE};
+use protocol::network;
 use protocol::programs::{Permission, Priority};
 use protocol::start_page::Streams;
 use protocol::{Error, Failure, Name, ProgramNumber, clock, log, pipes, power};
 use runtime::root::{Loaded, MarkError, RootCalls, Settings, StartError};
 
 use crate::PROGRAMS;
+use crate::allow::Permissions;
 use crate::ending::Problem;
 use crate::running::{Shell, Signals};
 
@@ -28,15 +30,21 @@ enum Extra {
     Inspect,
     /// Connecting to the service with this name.
     Service(&'static str),
+    /// The same as with `allow network`.
+    Network,
 }
 
 /// Which files these are, by their names in `/bin`.
-const EXTRAS: [(&str, Extra); 5] = [
+const EXTRAS: [(&str, Extra); 9] = [
     ("ps", Extra::Inspect),
     ("free", Extra::Inspect),
     ("reboot", Extra::Service(power::SERVICE)),
     ("shutdown", Extra::Service(power::SERVICE)),
     ("log", Extra::Service(log::SERVICE)),
+    ("net", Extra::Network),
+    ("ping", Extra::Network),
+    ("host", Extra::Network),
+    ("fetch", Extra::Network),
 ];
 
 /// How much memory each program of a pipeline gets.
@@ -88,21 +96,22 @@ struct Found {
 }
 
 impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
-    /// Starts the program with this name. If something fails, nothing of it is left.
+    /// Starts the program that the first word names. If something fails, nothing of it is left.
     ///
     /// # Errors
     /// Says what has failed.
     pub(crate) fn start(
         &self,
-        name: &str,
         words: &[String],
+        permissions: Permissions,
         streams: &Streams,
         share: &mut Share,
     ) -> Result<ProgramNumber, Problem> {
-        let found = self.find(name)?;
+        let found = self.find(words.first().map_or("", String::as_str))?;
         let loaded = self.load(&found, share)?;
         let program = loaded.program;
-        self.finish(&loaded, &found, words, streams)
+        self.allow_network(program, &found, permissions)
+            .and_then(|()| self.finish(&loaded, &found, words, streams))
             .inspect_err(|_| {
                 let root = self.command.root();
                 // Both fail only if the root program has forgotten it already.
@@ -213,6 +222,35 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
                 Problem::NoProgram("is not a program")
             }
         })
+    }
+
+    /// Lets a new program use the network, as far as its file or the line says so. It does not
+    /// matter whether `net` runs.
+    fn allow_network(
+        &self,
+        program: ProgramNumber,
+        found: &Found,
+        permissions: Permissions,
+    ) -> Result<(), Problem> {
+        let connects = permissions.network || found.extra == Some(Extra::Network);
+        let services = [
+            ("network", network::SERVICE, connects),
+            ("listen", network::LISTEN_SERVICE, permissions.listen),
+        ];
+        for (permission, service, is_allowed) in services {
+            if !is_allowed {
+                continue;
+            }
+            let failed = |failure| Problem::Failed("cannot be started", failure);
+            let name = Name::new(service).ok_or(failed(Error::NotFound.into()))?;
+            let root = self.command.root();
+            root.allow(program, Permission::Connect, name)
+                .map_err(|failure| match failure {
+                    Failure::Error(Error::NotAllowed) => Problem::NothingToGive(permission),
+                    failure => failed(failure),
+                })?;
+        }
+        Ok(())
     }
 
     /// Gives a new program all that it gets besides its file, and lets it run.

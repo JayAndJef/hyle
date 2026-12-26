@@ -16,7 +16,7 @@ use runtime::terminal::Terminal;
 
 use crate::ending::{INTERRUPTED, NOT_STARTED};
 use crate::language::{self, Output, Redirection, RedirectionKind, Refusal, parse};
-use crate::names::{BUILT_IN, belongs_to_bash, runs_only_alone};
+use crate::names::{ALLOW, BUILT_IN, belongs_to_bash, is_program, runs_only_alone};
 use crate::reason;
 use crate::replace::{TooLong, replace, replace_name};
 use crate::settings::Settings;
@@ -208,9 +208,17 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
         let replace = |command: &language::Command| replace(&command.words, self.last, &self.files);
         let words: Vec<_> = commands.iter().map(replace).collect();
         let is_alone = commands.len() == 1;
-        for name in words.iter().flatten().filter_map(|words| words.first()) {
+        for (command, words) in commands.iter().zip(&words) {
+            let Some(name) = words.as_ref().ok().and_then(|words| words.first()) else {
+                continue;
+            };
             let refusal = if belongs_to_bash(name) {
                 Refusal::OnlyInBash(name.clone())
+            } else if name == ALLOW {
+                // The parser has taken away the one that stands in the line.
+                Refusal::AllowFromStar
+            } else if !command.permissions.are_none() && !is_program(name) {
+                Refusal::OnlyPrograms(name.clone())
             } else if !is_alone && runs_only_alone(name) {
                 Refusal::OnlyAlone(name.clone())
             } else {
@@ -219,7 +227,9 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
             return After::StopLine(self.refuse(&refusal));
         }
         match (commands, words.as_slice()) {
-            ([command], [Ok(words)]) if is_built_in(words) => self.run_alone(command, words),
+            ([command], [Ok(words)]) if is_built_in(words) && command.permissions.are_none() => {
+                self.run_alone(command, words)
+            }
             _ => self.run_programs(commands, words),
         }
     }
