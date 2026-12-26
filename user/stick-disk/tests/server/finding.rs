@@ -5,7 +5,7 @@ use protocol::usb_devices::Task;
 use stick_disk::{End, Settings, Useless};
 
 use super::gpt::{DISK, LINUX, OWN};
-use super::paper::{Misstep, Stick};
+use super::paper::{Cache, Misstep, Stick};
 use super::world::{
     DRIVER, SERVED, START, World, home, other, right, run, sized_stick, stick_with,
 };
@@ -167,6 +167,76 @@ fn a_reset_during_the_search_does_not_matter() {
         stick.reasons_at.insert(command, (6, 0x29));
         let (end, log) = find([stick]);
         assert_eq!((end, &*log), (SERVED, &[HOME.into()][..]), "{command}");
+    }
+}
+
+/// Returns how many orders the stick gets before the command for its cache.
+fn orders_before_the_cache() -> usize {
+    let world = World::with(home());
+    run(&world);
+    let mut world = world.borrow_mut();
+    assert_eq!(world.stick().commands.last().unwrap()[0], 0x35);
+    // This command has no data.
+    world.stick().orders - 2
+}
+
+#[test]
+fn the_cache_is_tested_before_the_offer() {
+    // It takes 3 seconds at most, and the reset comes after that.
+    for cache in [Cache::Hangs, Cache::Refuses, Cache::Unknown] {
+        let world = World::with(home());
+        world.borrow_mut().stick().cache = cache;
+        assert_eq!(run(&world), SERVED, "{cache:?}");
+        let mut world = world.borrow_mut();
+        let offered = world.offered.unwrap() - START;
+        let time = if cache == Cache::Hangs { 3_000 } else { 0 };
+        assert!((time..time + 200).contains(&offered), "{cache:?} {offered}");
+        assert_eq!(world.stick().count(0x35), 1);
+        assert_eq!(world.stick().resets, usize::from(cache != Cache::Unknown));
+        assert_eq!(world.log, [HOME]);
+    }
+    // One command, also after an error on the line. That says nothing about the stick.
+    let before = orders_before_the_cache();
+    for order in [before, before + 1] {
+        let world = World::with(home());
+        world
+            .borrow_mut()
+            .stick()
+            .missteps
+            .insert(order, Misstep::Line);
+        assert_eq!(run(&world), SERVED);
+        assert_eq!(world.borrow_mut().stick().resets, 1);
+        assert!(world.borrow_mut().stick().count(0x35) <= 1);
+    }
+}
+
+#[test]
+fn a_stick_that_is_gone_before_the_offer() {
+    let before = orders_before_the_cache();
+    // Pulled out, another card, and a driver that hangs. No client ever sees such a stick.
+    for trouble in 0..4 {
+        let world = World::with(home());
+        {
+            let mut world = world.borrow_mut();
+            let stick = world.stick();
+            match trouble {
+                0 => stick.gone_at = Some(before),
+                1 => stick.reasons.push_back((Some(0x35), 6, 0x28)),
+                2 => {
+                    // The reset fails too.
+                    stick.missteps.insert(before, Misstep::TooLong);
+                    stick.missteps.insert(before + 1, Misstep::Line);
+                }
+                _ => world.driver().hangs_after = Some(before),
+            }
+        }
+        assert_eq!(run(&world), End::NoStick, "{trouble}");
+        let world = world.borrow();
+        assert_eq!(
+            (world.offered, &*world.log),
+            (None, &[UNREADABLE.into()][..])
+        );
+        assert!(world.now - START < 10_000);
     }
 }
 
