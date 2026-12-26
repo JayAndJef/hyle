@@ -29,6 +29,7 @@ use crate::arch::x86_64::{apic, cpu, pic, stacks};
 use crate::bootloader::{self, Answers, Archive, Limine, overlap};
 use crate::firmware::{self, Firmware, IommuTables, Problem};
 use crate::limits::{Plan, Tools};
+use crate::places::Place;
 use crate::text::{self, report};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
@@ -254,6 +255,7 @@ pub fn prepare() -> Result<Booted, Failure> {
                 unsafe { text::show(grid, first) };
             }
         }
+        Place::Early.reached();
         let (firmware, iommus) = tables.map_err(Failure::Firmware)?;
 
         for (start, len) in answers.free_ram() {
@@ -314,6 +316,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         // never changes. `find_screen` has checked that nothing else is there.
         unsafe { text::show(grid, text::address_of(&grid) as *mut u8) };
     }
+    Place::Switched.reached();
 
     let vectors = VectorRegisters::start(&features).map_err(Failure::Cpu)?;
     report!("hyle: programs can use {vectors}");
@@ -346,6 +349,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         first_vector: apic::FIRST_DEVICE,
         can_protect,
     };
+    Place::Panic.reached();
     let wiring = io_apics.wiring();
     let (core, info) = build_core(&taken, &mut ram, blocks, machine, wiring, speeds.counter)?;
     // This takes longer with more RAM.

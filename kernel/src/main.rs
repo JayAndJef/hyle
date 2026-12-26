@@ -10,6 +10,7 @@ mod bootloader;
 mod cell;
 mod firmware;
 mod limits;
+mod places;
 mod state;
 mod text;
 
