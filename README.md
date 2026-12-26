@@ -2,7 +2,7 @@
 
 # Hyle
 
-A microkernel in Rust for 64-bit x86, in the style of seL4. It is at an early stage: see [Status](docs/status.md).
+A microkernel in Rust for 64-bit x86, in the style of seL4. Parts of it are formally verified, but the kernel as a whole is not.
 
 ## Build and run
 
@@ -12,19 +12,10 @@ A microkernel in Rust for 64-bit x86, in the style of seL4. It is at an early st
 cargo xtask run
 ```
 
-This opens Hyle in a window. Type `help` there. `cargo xtask qemu` boots the program that tests the kernel instead.
+This opens Hyle in a window. Type `help` there.
 
-`cargo xtask` lists the other commands. Some need more tools:
+## Why the name?
 
-| Command | Also needs |
-|---|---|
-| `cargo xtask docs` | `cargo install --locked mdbook@0.5.4` |
-| `cargo xtask check` | The above |
-| `cargo xtask web` | `curl`, `gzip`, `python3` with `venv`, `ninja`, `autoconf`, `automake`, `libtool`, `pkg-config` and the tools of glib, such as `glib-mkenums` |
-| `cargo xtask ci` | The above, `curl`, `tar`, Miri: `rustup toolchain install nightly-2026-12-01 -c miri,rust-src`, and Kani: `cargo install --locked kani-verifier@0.69.0`, then `cargo kani setup` |
+> Hyle: whatever receives form or determination from outside itself
 
-`cargo xtask docs` builds the documentation as a website in `target/site`. GitHub can publish the same site: [`pages.yml`](.github/workflows/pages.yml) says how to turn that on.
-
-## The previous kernel
-
-This repository began as a hand-written kernel called locOS. It stays in git under the tag `legacy-monolith`, with its framebuffer console, keyboard, PCIe, NVMe and USB code.
+As Aristotle once said...
