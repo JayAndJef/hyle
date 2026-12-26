@@ -1,26 +1,21 @@
 //! The driver for a virtio disk, in the modern form of virtio (version 1).
 //!
 //! It gets the device ready as sections 3.1.1, 4.1.5.1 and 5.2.5 of the specification say, and
-//! sends one request at a time.
+//! keeps as many requests in its queue as the server has begun.
 //!
-//! **After every doubt, there is a reset.** If the disk does not answer in time, stops, or answers
-//! nonsense, it can still write into the memory of the queue. So the driver starts a reset at
-//! once, and touches this memory only after the device has said that the reset is done. The client
-//! does not wait for that: its request has failed already, and the next one waits.
+//! **One command of the server can need several requests,** because a device can limit how many
+//! blocks one has. They run one after another. And a small queue can be full. So the driver keeps
+//! what it cannot send yet, and sends it as soon as others have finished, the oldest first.
 
+use block_server::{Driver, Ended, Facts, Memory, Order, TAGS, Tag, Wait};
 use protocol::disk::{BLOCK_SIZE, MAX_BLOCKS};
 use protocol::pci::Width;
 use runtime::calls::SystemCalls;
-use runtime::root::{Mapping, Root, RootCalls};
+use runtime::root::{Root, RootCalls};
 
-use crate::hardware::{Hardware, Signals};
+use crate::hardware::Hardware;
 use crate::layout::{COMMON_SIZE, Layout, MESSAGE_SIZE, Structure};
-use crate::patience::{Patience, Until};
-#[cfg(feature = "testing")]
-use crate::queue::Mischief;
-use crate::queue::{
-    Kind, MOST_DESCRIPTORS, OTHER_DESCRIPTORS, Order, PIECE_SIZE, Pieces, Progress, Queue,
-};
+use crate::queue::{Kind, MOST_DESCRIPTORS, OTHER_DESCRIPTORS, PIECE_SIZE, Queue, Request};
 use crate::registers::Registers;
 use crate::trouble::Trouble;
 
@@ -97,15 +92,9 @@ const SECTORS: u64 = 8;
 /// How often the driver reads the settings of the disk, until they stay the same meanwhile.
 const TRIES: u32 = 8;
 
-/// What the driver knows about a disk that is ready.
+/// What the driver needs to know to send requests to a disk that is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Facts {
-    /// How many blocks it has.
-    pub blocks: u64,
-    /// Whether it can be written.
-    pub is_writable: bool,
-    /// Whether it has a cache that must be flushed.
-    has_cache: bool,
+struct Limits {
     /// How many bytes a descriptor may name, a power of 2.
     step: u32,
     /// The most blocks in one request to the device, 1 to 16.
@@ -114,22 +103,28 @@ pub struct Facts {
     notify: u64,
 }
 
-/// How far the device is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum State {
-    /// Nobody knows what it does. It needs a reset.
-    Unknown,
-    /// The reset has begun.
-    Resetting,
-    /// It works.
-    Ready(Facts),
-    /// It has not finished a reset. Its memory can never be used again.
-    Lost,
+/// A command of the server that has not ended.
+#[derive(Clone, Copy, Debug)]
+struct Command {
+    /// What to do.
+    kind: Kind,
+    /// The first block.
+    first: u64,
+    /// How many blocks there are. 0 for a flush.
+    count: u64,
+    /// The RAM for them. `None` for a flush.
+    memory: Option<Memory>,
+    /// How many of them are done.
+    done: u64,
+    /// How many are in the request on which the device works. `None` if there is none now.
+    sent: Option<u64>,
+    /// Tells which command is older. It would take centuries to reach the highest number.
+    age: u64,
 }
 
 /// A virtio disk.
 #[derive(Debug)]
-pub struct Disk<H: Hardware, C = SystemCalls> {
+pub struct Virtio<H: Hardware, C = SystemCalls> {
     /// The device.
     hardware: H,
     /// Gives RAM for the device.
@@ -138,21 +133,17 @@ pub struct Disk<H: Hardware, C = SystemCalls> {
     layout: Option<Layout>,
     /// Those that are mapped.
     registers: Registers<H::Page>,
-    /// The memory for the queue, as long as it is not complete.
-    pieces: Pieces,
-    /// The memory for the queue.
+    /// The queue. It exists once the driver has got the RAM for it.
     queue: Option<Queue>,
-    /// How far the device is.
-    state: State,
-    /// Whether something was written since the last `flush`, and can still be in the cache.
-    has_unstored: bool,
-    /// Whether a reset has come after that. The cache can be empty since then.
-    has_lost_cache: bool,
-    /// What the log has got last, unless a request has succeeded since then.
-    reported: Option<Trouble>,
+    /// What the disk allows, if it is ready.
+    limits: Option<Limits>,
+    /// The commands of the server, by their tags.
+    commands: [Option<Command>; TAGS],
+    /// How many commands there have been.
+    count: u64,
 }
 
-impl<H: Hardware, C: RootCalls> Disk<H, C> {
+impl<H: Hardware, C: RootCalls> Virtio<H, C> {
     /// Does nothing with the device yet.
     pub fn new(root: Root<C>, hardware: H) -> Self {
         Self {
@@ -160,162 +151,11 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
             root,
             layout: None,
             registers: Registers::new(),
-            pieces: Pieces::default(),
             queue: None,
-            state: State::Unknown,
-            has_unstored: false,
-            has_lost_cache: false,
-            reported: None,
+            limits: None,
+            commands: [None; TAGS],
+            count: 0,
         }
-    }
-
-    /// Resets the device, so that it writes to no RAM any more, and does nothing else. It needs
-    /// neither RAM for the device nor the permission to switch it on.
-    ///
-    /// # Errors
-    /// Any [`Trouble`] that keeps the driver from it. After [`Trouble::NoReset`], the device can
-    /// still write.
-    pub fn reset(&mut self, patience: &mut Patience<impl Signals, C>) -> Result<(), Trouble> {
-        let result = self.finish_reset(patience).map(drop);
-        patience.end();
-        self.note(result)
-    }
-
-    /// Gets the disk ready if it is not, and returns what it is like.
-    ///
-    /// # Errors
-    /// Any [`Trouble`] that keeps the driver from it.
-    pub fn ready(&mut self, patience: &mut Patience<impl Signals, C>) -> Result<Facts, Trouble> {
-        let result = self.get_ready(patience);
-        self.note(result)
-    }
-
-    /// Reads `count` blocks from `first` on into the buffer of a client. They exist, and there
-    /// are at most 16.
-    ///
-    /// # Errors
-    /// Any [`Trouble`]. The buffer can hold anything then.
-    pub fn read(
-        &mut self,
-        patience: &mut Patience<impl Signals, C>,
-        first: u64,
-        count: u64,
-        buffer: &Mapping,
-    ) -> Result<(), Trouble> {
-        let result = self.move_blocks(patience, Kind::Read, first, count, buffer);
-        self.note(result)
-    }
-
-    /// Writes `count` blocks from `first` on, out of the buffer of a client. They exist, and
-    /// there are at most 16.
-    ///
-    /// # Errors
-    /// Any [`Trouble`]. Each block can be old, new or a mixture then.
-    pub fn write(
-        &mut self,
-        patience: &mut Patience<impl Signals, C>,
-        first: u64,
-        count: u64,
-        buffer: &Mapping,
-    ) -> Result<(), Trouble> {
-        let result = self.move_blocks(patience, Kind::Write, first, count, buffer);
-        // The client does not rely on blocks for which it gets an error.
-        self.has_unstored |= result.is_ok();
-        self.note(result)
-    }
-
-    /// Waits until everything is stored that has been written.
-    ///
-    /// # Errors
-    /// Any [`Trouble`]. Nobody knows then what is stored. [`Trouble::CacheLost`] comes once if
-    /// there was a reset after the last [`write`](Self::write).
-    pub fn flush(&mut self, patience: &mut Patience<impl Signals, C>) -> Result<(), Trouble> {
-        let result = self.get_ready(patience).and_then(|facts| {
-            if !facts.has_cache {
-                return Ok(());
-            }
-            if self.has_lost_cache {
-                return Err(Trouble::CacheLost);
-            }
-            let order = Order {
-                kind: Kind::Flush,
-                sector: 0,
-                size: 0,
-                step: facts.step,
-            };
-            self.carry_out(patience, facts, order)
-        });
-        // Also after an error, because the client knows of it now.
-        self.has_unstored = false;
-        self.has_lost_cache = false;
-        self.note(result)
-    }
-
-    /// Does something wrong.
-    #[cfg(feature = "testing")]
-    pub fn misbehave(&mut self, patience: &mut Patience<impl Signals, C>, mischief: Mischief) {
-        let Ok(facts) = self.get_ready(patience) else {
-            return;
-        };
-        if let Ok(queue) = self.queue() {
-            queue.mischief = Some(mischief);
-        }
-        // Nobody hears of this request, and it changes nothing on the disk.
-        let order = Order {
-            kind: Kind::Read,
-            sector: 0,
-            size: 4_096,
-            step: facts.step,
-        };
-        let _ = self.carry_out(patience, facts, order);
-    }
-
-    /// Passes a new trouble on to the log.
-    fn note<T>(&mut self, result: Result<T, Trouble>) -> Result<T, Trouble> {
-        let trouble = result.as_ref().err().copied();
-        if let Some(trouble) = trouble
-            && self.reported != Some(trouble)
-        {
-            self.hardware.report(trouble);
-        }
-        self.reported = trouble;
-        result
-    }
-
-    /// Reads or writes blocks, in as many requests as the device needs.
-    fn move_blocks(
-        &mut self,
-        patience: &mut Patience<impl Signals, C>,
-        kind: Kind,
-        first: u64,
-        count: u64,
-        buffer: &Mapping,
-    ) -> Result<(), Trouble> {
-        let facts = self.get_ready(patience)?;
-        let mut done = 0;
-        while done < count {
-            let blocks = facts.most.min(count - done);
-            let order = Order {
-                kind,
-                // The disk has a block with this number, and so 8 times as many sectors.
-                sector: (first + done) * SECTORS,
-                size: u32::try_from(blocks * BLOCK_SIZE).map_err(|_| Trouble::Nonsense)?,
-                step: facts.step,
-            };
-            if kind == Kind::Write {
-                for block in 0..blocks {
-                    self.queue()?.take_in(buffer, done + block, block)?;
-                }
-            }
-            self.carry_out(patience, facts, order)?;
-            if kind == Kind::Read {
-                for block in 0..blocks {
-                    self.queue()?.hand_out(buffer, block, done + block)?;
-                }
-            }
-            done += blocks;
-        }
-        Ok(())
     }
 
     /// Returns the queue, which exists once the disk has been ready.
@@ -323,83 +163,47 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         self.queue.as_mut().ok_or(Trouble::NoQueue)
     }
 
-    /// Sends a request to the device, and waits until it is finished. Starts a reset if that does
-    /// not happen, or not as it should.
-    fn carry_out(
-        &mut self,
-        patience: &mut Patience<impl Signals, C>,
-        facts: Facts,
-        order: Order,
-    ) -> Result<(), Trouble> {
-        self.queue()?.send(order)?;
-        // The number of the queue.
-        self.registers.write(facts.notify, Width::Two, 0);
-        #[cfg(feature = "testing")]
-        {
-            let mischief = self.queue()?.mischief.take();
-            assert!(
-                mischief != Some(Mischief::Crash),
-                "somebody has asked for it"
-            );
-        }
-        let result = self.wait_for_result(patience);
-        // After an error of a request, the device goes on.
-        if !matches!(result, Ok(()) | Err(Trouble::Error)) {
-            self.begin_reset();
-        }
-        result
-    }
-
-    /// Waits until the request is finished.
-    fn wait_for_result(&mut self, patience: &mut Patience<impl Signals, C>) -> Result<(), Trouble> {
-        let mut has_time = true;
+    /// Sends what the queue has room for, the oldest first. If one does not fit, all younger ones
+    /// wait too. Otherwise small requests could keep a large one back for ever.
+    fn send(&mut self) -> Result<(), Trouble> {
+        let limits = self.limits.ok_or(Trouble::NoQueue)?;
+        let mut has_sent = false;
         loop {
-            match self.queue()?.look()? {
-                Progress::Done => return Ok(()),
-                Progress::Failed => return Err(Trouble::Error),
-                Progress::Nonsense => return Err(Trouble::Nonsense),
-                Progress::Working => {}
+            let commands = self.commands.iter_mut().enumerate();
+            let waiting = commands.filter_map(|(tag, command)| {
+                let command = command.as_mut()?;
+                command.sent.is_none().then_some((tag, command))
+            });
+            let Some((tag, command)) = waiting.min_by_key(|(_, command)| command.age) else {
+                break;
+            };
+            let blocks = limits.most.min(command.count - command.done);
+            let request = Request {
+                kind: command.kind,
+                // The disk has a block with this number, and so 8 times as many sectors.
+                sector: (command.first + command.done) * SECTORS,
+                memory: command
+                    .memory
+                    .map(|memory| (memory, command.done * BLOCK_SIZE)),
+                size: u32::try_from(blocks * BLOCK_SIZE).map_err(|_| Trouble::Nonsense)?,
+                step: limits.step,
+            };
+            let queue = self.queue.as_mut().ok_or(Trouble::NoQueue)?;
+            if !queue.send(tag, request)? {
+                break;
             }
-            let status = self.status();
-            if status & NEEDS_RESET != 0 || status & READY == 0 {
-                return Err(Trouble::Stopped);
-            }
-            if !has_time {
-                return Err(Trouble::TimeOut);
-            }
-            has_time = patience.wait(Until::Interrupt);
+            command.sent = Some(blocks);
+            has_sent = true;
         }
+        if has_sent {
+            // The number of the queue.
+            self.registers.write(limits.notify, Width::Two, 0);
+        }
+        Ok(())
     }
 
-    /// Gets the disk ready if it is not.
-    fn get_ready(&mut self, patience: &mut Patience<impl Signals, C>) -> Result<Facts, Trouble> {
-        if let State::Ready(facts) = self.state {
-            return Ok(facts);
-        }
-        let (layout, common) = self.finish_reset(patience)?;
-        match self.set_up(&layout, common) {
-            Ok(facts) => {
-                self.state = State::Ready(facts);
-                Ok(facts)
-            }
-            Err(trouble) => {
-                // A driver may set bits, but clear none.
-                self.set_status(common, self.status() | GIVEN_UP);
-                self.state = State::Unknown;
-                Err(trouble)
-            }
-        }
-    }
-
-    /// Finds the registers, begins a reset unless one is running, and waits until it is done.
-    /// Returns where the registers are, and those of the common structure.
-    fn finish_reset(
-        &mut self,
-        patience: &mut Patience<impl Signals, C>,
-    ) -> Result<(Layout, u64), Trouble> {
-        if self.state == State::Lost {
-            return Err(Trouble::NoReset);
-        }
+    /// Finds the registers, and maps the common structure. Returns its address.
+    fn find_registers(&mut self) -> Result<(Layout, u64), Trouble> {
         let layout = match self.layout {
             Some(layout) => layout,
             None => Layout::find(&mut self.hardware)?,
@@ -408,29 +212,7 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         self.registers
             .open(&mut self.hardware, common, COMMON_SIZE)?;
         self.layout = Some(layout);
-
-        if self.state != State::Resetting {
-            self.begin_reset();
-        }
-        let mut has_time = true;
-        while self.status() != 0 {
-            if !has_time {
-                self.state = State::Lost;
-                return Err(Trouble::NoReset);
-            }
-            // The device does not signal the end of a reset.
-            has_time = patience.wait(Until::Change);
-        }
         Ok((layout, common))
-    }
-
-    /// Tells the device to forget everything.
-    fn begin_reset(&mut self) {
-        if let Some(common) = self.layout.and_then(|layout| layout.common) {
-            self.set_status(common.address, 0);
-            self.state = State::Resetting;
-            self.has_lost_cache |= self.has_unstored;
-        }
     }
 
     /// Reads the status. If no device answers, all bits are ones.
@@ -477,13 +259,15 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
             return Err(Trouble::NoQueue);
         }
         self.set_status(common, NOTICED | HAS_DRIVER | FEATURES_OK | READY);
+        self.limits = Some(Limits {
+            step,
+            most: most.min(MAX_BLOCKS),
+            notify,
+        });
         Ok(Facts {
             blocks: sectors / SECTORS,
             is_writable: features & READ_ONLY == 0,
             has_cache: features & FLUSH != 0,
-            step,
-            most: most.min(MAX_BLOCKS),
-            notify,
         })
     }
 
@@ -559,7 +343,7 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
             return Err(Trouble::NoQueue);
         }
         if self.queue.is_none() {
-            self.queue = Some(self.pieces.complete(&self.root)?);
+            self.queue = Some(Queue::new(&self.root)?);
         }
         let queue = self.queue()?;
         queue.clear(size)?;
@@ -635,5 +419,89 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
             return Ok((sectors, largest.min(step), count));
         }
         Err(Trouble::Restless)
+    }
+}
+
+impl<H: Hardware, C: RootCalls> Driver for Virtio<H, C> {
+    type Trouble = Trouble;
+
+    fn begin_reset(&mut self) -> Result<(), Trouble> {
+        let (_, common) = self.find_registers()?;
+        self.set_status(common, 0);
+        self.limits = None;
+        self.commands = [None; TAGS];
+        Ok(())
+    }
+
+    fn is_reset(&mut self) -> bool {
+        self.status() == 0
+    }
+
+    fn get_ready(&mut self, _wait: &mut impl Wait) -> Result<Facts, Trouble> {
+        let (layout, common) = self.find_registers()?;
+        self.set_up(&layout, common).inspect_err(|_| {
+            // A driver may set bits, but clear none.
+            self.set_status(common, self.status() | GIVEN_UP);
+        })
+    }
+
+    fn begin(&mut self, tag: Tag, order: Order) -> Result<(), Trouble> {
+        let (kind, first, count, memory) = match order {
+            Order::Read {
+                first,
+                count,
+                memory,
+            } => (Kind::Read, first, count, Some(memory)),
+            Order::Write {
+                first,
+                count,
+                memory,
+            } => (Kind::Write, first, count, Some(memory)),
+            Order::Flush => (Kind::Flush, 0, 0, None),
+        };
+        self.count += 1;
+        let command = self.commands.get_mut(tag).ok_or(Trouble::Nonsense)?;
+        *command = Some(Command {
+            kind,
+            first,
+            count,
+            memory,
+            done: 0,
+            sent: None,
+            age: self.count,
+        });
+        self.send()
+    }
+
+    fn next_ended(&mut self) -> Result<Option<Ended<Trouble>>, Trouble> {
+        while let Some((tag, has_worked)) = self.queue()?.next_finished()? {
+            let place = self.commands.get_mut(tag).ok_or(Trouble::Nonsense)?;
+            let command = place.as_mut().ok_or(Trouble::Nonsense)?;
+            command.done += command.sent.take().ok_or(Trouble::Nonsense)?;
+            let has_ended = !has_worked || command.done == command.count;
+            if has_ended {
+                *place = None;
+            }
+            // There is room for others now, or for the rest of this one.
+            self.send()?;
+            if has_ended {
+                let result = has_worked.then_some(()).ok_or(Trouble::Error);
+                return Ok(Some((tag, result)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn check(&mut self) -> Result<(), Trouble> {
+        let status = self.status();
+        if status & NEEDS_RESET != 0 || status & READY == 0 {
+            Err(Trouble::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn report(&mut self, trouble: Trouble) {
+        self.hardware.report(trouble);
     }
 }

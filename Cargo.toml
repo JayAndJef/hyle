@@ -8,6 +8,7 @@ members = [
     "crates/protocol",
     "crates/settings",
     "kernel",
+    "user/block-server",
     "user/clock",
     "user/disk",
     "user/edit",

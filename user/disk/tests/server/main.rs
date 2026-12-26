@@ -4,7 +4,9 @@
 //! |---|---|
 //! | `paper` | The disk, which checks what the driver does, and can lie |
 //! | `world` | Everything around the server. Time passes only when it waits or looks |
-//! | `random` | Long random sequences, compared with a model |
+//! | `several` | Several requests at the same time |
+//! | `random` | Long random sequences of single requests, compared with a model |
+//! | `random_places` | The same with several requests in progress |
 //!
 //! The tests of the disk are here, in the order: what the page promises, a disk that lies, one
 //! that cannot be used, time and clocks, the reset at the start.
@@ -17,6 +19,8 @@
 
 mod paper;
 mod random;
+mod random_places;
+mod several;
 mod world;
 
 use disk::Trouble;
@@ -24,15 +28,18 @@ use protocol::disk::{Answer, DISK_FAILED, READ_ONLY, Request, VERSION};
 use protocol::{Argument, Error, Failure};
 
 use paper::Act;
-use world::{CLIENT, Computer, Parts, SECOND, World};
+use world::{CLIENT, Computer, Job, Parts, SECOND, World};
 
-fn read(first: u64, count: u64) -> Request {
-    Request::Read { first, count }
+fn read(first: u64, count: u64) -> Job {
+    Job::Read(first, count)
 }
 
-fn write(first: u64, count: u64) -> Request {
-    Request::Write { first, count }
+fn write(first: u64, count: u64) -> Job {
+    Job::Write(first, count)
 }
+
+const FLUSH: Job = Job::Ask(Request::Flush);
+const SIZE: Job = Job::Ask(Request::Size);
 
 fn error<T>(error: Error) -> Result<T, Failure> {
     Err(Failure::Error(error))
@@ -50,27 +57,41 @@ fn with_act(act: Act) -> Computer {
 fn the_example_of_the_page() {
     let computer = Computer::with(262_144 / 16, |world| world.disk.sectors = Some(262_144 * 8));
     let buffer = computer.open_buffer(CLIENT).unwrap();
-    assert_eq!(buffer.size(), 16 * 4_096);
+    assert_eq!(buffer.size(), 128 * 4_096);
     let size = Answer::Size {
         blocks: 262_144,
         is_writable: true,
     };
     assert_eq!(computer.ask(Request::Size), Ok(size));
-    buffer.write(0, &[7; 4_096]).unwrap();
-    assert_eq!(computer.ask(write(9_000, 1)), Ok(Answer::Write));
-    assert_eq!(computer.ask(Request::Flush), Ok(Answer::Flush));
+    buffer.write(0, &[7; 16 * 4_096]).unwrap();
+    buffer.write(16 * 4_096, &[8; 16 * 4_096]).unwrap();
+    let write = |first, count, place| Request::BeginWrite {
+        first,
+        count,
+        place,
+    };
+    let finish = |place| Request::Finish { place };
+    assert_eq!(computer.ask(write(9_000, 16, 0)), Ok(Answer::BeginWrite));
+    assert_eq!(computer.ask(write(9_016, 16, 1)), Ok(Answer::BeginWrite));
+    assert_eq!(computer.world.get().disk.most_running, 2);
+    assert_eq!(computer.ask(FLUSH), Ok(Answer::Flush));
+    assert_eq!(computer.ask(finish(0)), Ok(Answer::Finish));
+    assert_eq!(computer.ask(finish(1)), Ok(Answer::Finish));
     buffer
-        .write(0, b"The current version is in block 9000")
+        .write(0, b"The current version begins at block 9000")
         .unwrap();
-    assert_eq!(computer.ask(write(0, 1)), Ok(Answer::Write));
-    assert_eq!(computer.ask(Request::Flush), Ok(Answer::Flush));
+    assert_eq!(computer.ask(write(0, 1, 0)), Ok(Answer::BeginWrite));
+    assert_eq!(computer.ask(FLUSH), Ok(Answer::Flush));
+    assert_eq!(computer.ask(finish(0)), Ok(Answer::Finish));
 
     let world = computer.world.get();
     let block = 9_000 * 4_096;
-    assert!(world.disk.blocks[block..block + 4_096] == [7; 4_096]);
+    assert!(world.disk.blocks[block..block + 16 * 4_096] == [7; 16 * 4_096]);
+    assert!(world.disk.blocks[block + 16 * 4_096..block + 32 * 4_096] == [8; 16 * 4_096]);
     assert!(world.disk.blocks.starts_with(b"The current version"));
     let expected = [
-        (1, 72_000, 4_096, 1),
+        (1, 72_000, 65_536, 4),
+        (1, 72_128, 65_536, 4),
         (4, 0, 0, 0),
         (1, 0, 4_096, 1),
         (4, 0, 0, 0),
@@ -93,7 +114,7 @@ fn describe_and_buffer_do_not_need_the_disk() {
 fn it_reads_and_writes_many_blocks_at_once() {
     let computer = Computer::new(32);
     let buffer = computer.open_buffer(CLIENT).unwrap();
-    assert_eq!(computer.ask(read(5, 16)), Ok(Answer::Read));
+    assert_eq!(computer.ask(read(5, 16)), Ok(Answer::Finish));
     let mut bytes = vec![0; 16 * 4_096];
     buffer.read(0, &mut bytes).unwrap();
     assert!(computer.world.get().disk.blocks[5 * 4_096..][..bytes.len()] == bytes);
@@ -102,7 +123,7 @@ fn it_reads_and_writes_many_blocks_at_once() {
         .flat_map(|block| vec![block ^ 0xa5; 4_096])
         .collect();
     buffer.write(0, &new).unwrap();
-    assert_eq!(computer.ask(write(16, 16)), Ok(Answer::Write));
+    assert_eq!(computer.ask(write(16, 16)), Ok(Answer::Finish));
     let world = computer.world.get();
     assert!(world.disk.blocks[16 * 4_096..] == new);
     // Four pieces of RAM, each with four Pages.
@@ -130,7 +151,7 @@ fn it_keeps_to_the_limits_of_the_disk() {
             world.disk.count_limit = count;
         });
         let buffer = computer.open_buffer(CLIENT).unwrap();
-        assert_eq!(computer.ask(read(2, 5)), Ok(Answer::Read));
+        assert_eq!(computer.ask(read(2, 5)), Ok(Answer::Finish));
         let world = computer.world.get();
         let mut bytes = vec![0; 5 * 4_096];
         buffer.read(0, &mut bytes).unwrap();
@@ -144,7 +165,7 @@ fn it_keeps_to_the_limits_of_the_disk() {
     // Without the features for limits, a request may have one piece of any size.
     let computer = Computer::with(8, |world| world.disk.features = paper::VERSION_1);
     let _buffer = computer.open_buffer(CLIENT).unwrap();
-    assert_eq!(computer.ask(read(0, 8)), Ok(Answer::Read));
+    assert_eq!(computer.ask(read(0, 8)), Ok(Answer::Finish));
     assert_eq!(
         computer.world.get().disk.seen,
         [(0, 0, 16_384, 1), (0, 32, 16_384, 1)]
@@ -155,7 +176,7 @@ fn it_keeps_to_the_limits_of_the_disk() {
 fn errors_count_in_the_order_of_the_page() {
     let argument = |argument| error(Error::InvalidArgument(argument));
     let computer = Computer::with(8, |world| world.has_pci = false);
-    for request in [read(9, 0), write(9, 17), Request::Flush] {
+    for request in [read(9, 0), write(9, 17), FLUSH] {
         assert_eq!(computer.ask(request), error(Error::NotAllowed));
     }
     let _buffer = computer.open_buffer(CLIENT).unwrap();
@@ -163,7 +184,7 @@ fn errors_count_in_the_order_of_the_page() {
         assert_eq!(computer.ask(read(9, count)), argument(Argument::Word2));
         assert_eq!(computer.ask(write(9, count)), argument(Argument::Word2));
     }
-    for request in [read(9, 1), write(9, 1), Request::Flush, Request::Size] {
+    for request in [read(9, 1), write(9, 1), FLUSH, SIZE] {
         assert_eq!(computer.ask(request), error(DISK_FAILED));
     }
     computer.world.get().has_pci = true;
@@ -173,7 +194,7 @@ fn errors_count_in_the_order_of_the_page() {
         assert_eq!(computer.ask(write(first, count)), argument(Argument::Word1));
     }
     assert_eq!(computer.ask(write(7, 1)), error(READ_ONLY));
-    assert_eq!(computer.ask(read(7, 1)), Ok(Answer::Read));
+    assert_eq!(computer.ask(read(7, 1)), Ok(Answer::Finish));
     let size = Answer::Size {
         blocks: 8,
         is_writable: false,
@@ -200,7 +221,7 @@ fn the_rest_at_the_end_is_not_used() {
 fn a_disk_without_a_cache_needs_no_flush() {
     let computer = Computer::with(8, |world| world.disk.features &= !paper::FLUSH);
     let _buffer = computer.open_buffer(CLIENT).unwrap();
-    assert_eq!(computer.ask(Request::Flush), Ok(Answer::Flush));
+    assert_eq!(computer.ask(FLUSH), Ok(Answer::Flush));
     assert_eq!(computer.world.get().disk.seen, []);
 }
 
@@ -214,7 +235,7 @@ fn there_is_room_for_one_client_and_a_crashed_one_leaves_at_once() {
     // The server has not got the signal yet.
     computer.end(CLIENT);
     let _second = computer.open_buffer(10).unwrap();
-    assert_eq!(computer.ask_as(10, read(0, 1)), Ok(Answer::Read));
+    assert_eq!(computer.ask_as(10, read(0, 1)), Ok(Answer::Finish));
     assert_eq!(computer.watched().iter().filter(|n| **n < 20).count(), 1);
 }
 
@@ -224,11 +245,31 @@ fn the_end_of_the_client_during_a_request_is_not_lost() {
     let _buffer = computer.open_buffer(CLIENT).unwrap();
     let start = computer.world.get().now;
     computer.world.get().client_ends = Some(start + SECOND);
-    let _ = computer.ask(read(0, 1));
+    let answer = computer.ask(Request::BeginRead {
+        first: 0,
+        count: 1,
+        place: 0,
+    });
+    assert_eq!(answer, Ok(Answer::BeginRead));
+    let _finish = computer.begin(Request::Finish { place: 0 });
+    computer.pass(2 * SECOND);
+    // The signal is used up, and nobody sends another one.
+    assert_eq!(computer.world.get().bits, 0);
+    assert!(!computer.watched().contains(&CLIENT));
+    let _second = computer.open_buffer(10).unwrap();
     // The request gets no more time for it, because the clock still runs.
     let took = computer.world.get().now - start;
-    assert!((5_000_000..5_010_000).contains(&took), "{took}");
-    // The signal is used up, and nobody sends another one.
+    assert!((5_000_000..5_020_000).contains(&took), "{took}");
+}
+
+#[test]
+fn the_end_of_the_client_while_the_disk_gets_ready_is_not_lost() {
+    let computer = Computer::with(8, |world| world.disk.reset_takes = 2 * SECOND);
+    let _buffer = computer.open_buffer(CLIENT).unwrap();
+    let start = computer.world.get().now;
+    computer.world.get().client_ends = Some(start + SECOND);
+    // The server waits inside of this request, and takes the signal there.
+    assert!(computer.ask(SIZE).is_ok());
     assert_eq!(computer.world.get().bits, 0);
     assert!(!computer.watched().contains(&CLIENT));
     let _second = computer.open_buffer(10).unwrap();
@@ -240,7 +281,7 @@ fn an_error_of_the_disk_needs_no_reset() {
         let computer = with_act(Act::Result(result));
         let _buffer = computer.open_buffer(CLIENT).unwrap();
         assert_eq!(computer.ask(read(0, 1)), error(DISK_FAILED));
-        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
         let world = computer.world.get();
         assert_eq!(
             (world.disk.resets, &world.reports[..]),
@@ -258,15 +299,15 @@ fn the_server_believes_no_lie() {
         (Act::Written(one + 2), read(0, 1), Trouble::Nonsense),
         (Act::Written(u32::MAX), read(0, 1), Trouble::Nonsense),
         (Act::Written(2), write(0, 1), Trouble::Nonsense),
-        (Act::Written(2), Request::Flush, Trouble::Nonsense),
+        (Act::Written(2), FLUSH, Trouble::Nonsense),
         (Act::Index(1), read(0, 1), Trouble::Nonsense),
         (Act::Index(u16::MAX - 1), write(0, 1), Trouble::Nonsense),
         (Act::First(1), read(0, 1), Trouble::Nonsense),
-        (Act::First(u32::MAX), Request::Flush, Trouble::Nonsense),
+        (Act::First(u32::MAX), FLUSH, Trouble::Nonsense),
         (Act::Stop, write(0, 16), Trouble::Stopped),
         (Act::Forget, read(0, 1), Trouble::Stopped),
         (Act::Never, read(0, 1), Trouble::TimeOut),
-        (Act::Noise, Request::Flush, Trouble::TimeOut),
+        (Act::Noise, FLUSH, Trouble::TimeOut),
         // It says that some of the bytes are old.
         (Act::Written(one - 1), read(0, 1), Trouble::Error),
         (Act::Written(0), read(0, 1), Trouble::Error),
@@ -279,11 +320,13 @@ fn the_server_believes_no_lie() {
         assert!(computer.ask(request).is_ok(), "{act:?}");
         let resets = if trouble == Trouble::Error { 1 } else { 2 };
         assert_eq!(computer.world.get().disk.resets, resets, "{act:?}");
-        assert_eq!(computer.count_device_pages(), 5);
+        // One Page for the queue, and four pieces for the only place that is in use.
+        let pieces = if matches!(request, Job::Ask(_)) { 0 } else { 4 };
+        assert_eq!(computer.count_device_pages(), 1 + pieces);
         assert_eq!(computer.world.get().alarm(), None, "{act:?}");
     }
     // What a disk writes besides the result is only a hint, as long as it is not too much.
-    for (written, request) in [(one, read(0, 1)), (0, write(0, 1)), (0, Request::Flush)] {
+    for (written, request) in [(one, read(0, 1)), (0, write(0, 1)), (0, FLUSH)] {
         let computer = with_act(Act::Written(written));
         let _buffer = computer.open_buffer(CLIENT).unwrap();
         assert!(computer.ask(request).is_ok());
@@ -295,7 +338,7 @@ fn the_numbers_of_requests_go_round() {
     let computer = Computer::with(2, |world| world.disk.queue_size = 4);
     let _buffer = computer.open_buffer(CLIENT).unwrap();
     for _ in 0..66_000 {
-        assert_eq!(computer.ask(Request::Flush), Ok(Answer::Flush));
+        assert_eq!(computer.ask(FLUSH), Ok(Answer::Flush));
     }
     assert_eq!(computer.world.get().disk.resets, 1);
 }
@@ -443,24 +486,28 @@ fn several_structures_can_share_a_page() {
 
 #[test]
 fn without_ram_the_next_request_tries_again() {
+    let failure = Trouble::NoMemory(Failure::Error(Error::OutOfMemory));
+    // For the queue.
     let mut parts = Parts::new(8, true, |_| {});
-    parts.refuse_after(3);
-    let result = parts.disk.ready(&mut parts.patience);
-    let failure = Failure::Error(Error::OutOfMemory);
-    assert_eq!(result.unwrap_err(), Trouble::NoMemory(failure));
-    parts.patience.end();
-    assert!(parts.disk.ready(&mut parts.patience).is_ok());
+    parts.refuse_after(0);
+    assert_eq!(parts.disk.ready().unwrap_err(), failure);
+    assert!(parts.disk.ready().is_ok());
+    // For the blocks. What the server has got already is still in use.
     let computer = parts.into_computer();
-    // One was refused, and what the server had got already is still in use.
-    assert_eq!(computer.count_device_pages(), 6);
+    let _buffer = computer.open_buffer(CLIENT).unwrap();
+    assert_eq!(computer.count_device_pages(), 2);
+    computer.refuse_after(3);
+    assert_eq!(computer.ask(read(0, 1)), error(DISK_FAILED));
+    assert_eq!(computer.world.get().reports, [failure]);
+    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
+    assert_eq!(computer.count_device_pages(), 2 + 5);
 }
 
 #[test]
 fn the_time_out_is_five_seconds() {
     for is_steady in [true, false] {
         let mut parts = Parts::new(8, is_steady, |_| {});
-        assert!(parts.disk.ready(&mut parts.patience).is_ok());
-        parts.patience.end();
+        assert!(parts.disk.ready().is_ok());
         let computer = parts.into_computer();
         let _buffer = computer.open_buffer(CLIENT).unwrap();
         for has_false_alarms in [false, true] {
@@ -468,7 +515,7 @@ fn the_time_out_is_five_seconds() {
             // Not too early.
             let slow = Act::Work(4_990_000);
             computer.world.get().disk.acts.push_back(slow);
-            assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+            assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
             computer.world.get().disk.acts.push_back(Act::Never);
             let before = computer.world.get().now;
             assert_eq!(computer.ask(read(0, 1)), error(DISK_FAILED));
@@ -489,7 +536,7 @@ fn the_time_out_is_five_seconds() {
 fn an_interrupt_that_gets_lost_costs_only_time() {
     let computer = with_act(Act::Silent);
     let _buffer = computer.open_buffer(CLIENT).unwrap();
-    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
     assert_eq!(computer.world.get().disk.resets, 1);
 }
 
@@ -505,7 +552,7 @@ fn an_answer_after_the_time_out_does_no_harm() {
     // leaves this RAM alone until the reset is done.
     let started = computer.world.get().now;
     buffer.write(0, &[0x11; 4_096]).unwrap();
-    assert_eq!(computer.ask(write(1, 1)), Ok(Answer::Write));
+    assert_eq!(computer.ask(write(1, 1)), Ok(Answer::Finish));
     assert!(computer.world.get().now >= started + SECOND);
     let world = computer.world.get();
     assert!(world.disk.blocks[4_096..8_192] == [0x11; 4_096]);
@@ -524,7 +571,7 @@ fn without_the_end_of_a_reset_nothing_works_any_more() {
     assert!((5_000_000..5_100_000).contains(&(after - before)));
     // It would be ready now, but nobody uses it any more.
     computer.world.get().now += SECOND;
-    for request in [read(0, 1), write(0, 1), Request::Flush, Request::Size] {
+    for request in [read(0, 1), write(0, 1), FLUSH, SIZE] {
         let before = computer.world.get().now;
         assert_eq!(computer.ask(request), error(DISK_FAILED));
         assert_eq!(computer.world.get().now, before, "it does not wait again");
@@ -537,7 +584,7 @@ fn without_the_end_of_a_reset_nothing_works_any_more() {
 fn a_new_clock_gives_the_full_time_again() {
     for is_steady in [true, false] {
         let mut parts = Parts::new(8, is_steady, |_| {});
-        assert!(parts.disk.ready(&mut parts.patience).is_ok());
+        assert!(parts.disk.ready().is_ok());
         let computer = parts.into_computer();
         let _buffer = computer.open_buffer(CLIENT).unwrap();
         let start = computer.world.get().now;
@@ -550,7 +597,7 @@ fn a_new_clock_gives_the_full_time_again() {
             .disk
             .acts
             .push_back(Act::Work(9_500_000));
-        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
         computer.world.get().disk.acts.push_back(Act::Never);
         assert_eq!(computer.ask(read(0, 1)), error(DISK_FAILED));
     }
@@ -561,7 +608,7 @@ fn without_a_clock_the_counter_counts() {
     for is_steady in [true, false] {
         let mut parts = Parts::new(8, is_steady, |_| {});
         parts.world.end_clock();
-        assert!(parts.disk.ready(&mut parts.patience).is_ok());
+        assert!(parts.disk.ready().is_ok());
         let computer = parts.into_computer();
         let _buffer = computer.open_buffer(CLIENT).unwrap();
         computer
@@ -570,7 +617,7 @@ fn without_a_clock_the_counter_counts() {
             .disk
             .acts
             .push_back(Act::Work(4 * SECOND));
-        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
         computer.world.get().disk.acts.push_back(Act::Never);
         let before = computer.world.get().now;
         assert_eq!(computer.ask(read(0, 1)), error(DISK_FAILED));
@@ -579,7 +626,7 @@ fn without_a_clock_the_counter_counts() {
         assert!(computer.world.get().alarms.is_empty());
         // As soon as there is one again, it sleeps.
         computer.world.start_clock();
-        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
         assert!(!computer.world.get().alarms.is_empty());
     }
 }
@@ -589,12 +636,12 @@ fn a_clock_that_ends_between_two_requests_is_replaced() {
     let computer = Computer::new(8);
     let _buffer = computer.open_buffer(CLIENT).unwrap();
     for _ in 0..90 {
-        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+        assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
         computer.world.end_clock();
         computer.world.start_clock();
     }
     // The server forgets the old ones: the client and the last clock are left.
-    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
     assert_eq!(computer.watched().len(), 2);
 }
 
@@ -610,7 +657,7 @@ fn a_disk_that_interrupts_all_the_time_cannot_outlast_a_broken_clock() {
 fn an_alarm_ends_with_its_request() {
     let computer = Computer::new(8);
     let _buffer = computer.open_buffer(CLIENT).unwrap();
-    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Read));
+    assert_eq!(computer.ask(read(0, 1)), Ok(Answer::Finish));
     let world = computer.world.get();
     assert_eq!((world.alarm(), world.alarms.last()), (None, Some(&0)));
 }
@@ -620,7 +667,7 @@ fn it_can_only_reset_the_disk() {
     for takes in [0, SECOND, 4_900_000] {
         let mut parts = Parts::new(8, true, |world| world.disk.reset_takes = takes);
         parts.listen();
-        assert_eq!(parts.disk.reset(&mut parts.patience), Ok(()));
+        assert_eq!(parts.disk.reset(), Ok(()));
         let world = parts.world.get();
         assert_eq!((world.disk.resets, world.disk.is_on), (1, false));
         assert_eq!(world.mapped.len(), 1, "only the common structure");
@@ -634,11 +681,11 @@ fn it_can_only_reset_the_disk() {
         world.disk.settings[0x98] = 0;
     });
     parts.listen();
-    assert_eq!(parts.disk.reset(&mut parts.patience), Ok(()));
+    assert_eq!(parts.disk.reset(), Ok(()));
 
     let mut parts = Parts::new(8, true, |world| world.disk.reset_takes = 6 * SECOND);
     parts.listen();
-    let result = parts.disk.reset(&mut parts.patience);
+    let result = parts.disk.reset();
     assert_eq!(result, Err(Trouble::NoReset));
     assert_eq!(parts.world.get().reports, [Trouble::NoReset]);
 }

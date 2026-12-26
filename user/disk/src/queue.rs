@@ -1,57 +1,56 @@
-//! The memory that the driver shares with the device: the queue with its three parts, the header
-//! and the result of the one request, and the blocks.
+//! The queue: the RAM through which the driver and the device talk about requests. The blocks lie
+//! elsewhere, in the [`Memory`] of each request.
 //!
 //! The specification describes the queue in section 2.7 ("Split Virtqueues"), and the request of
 //! a disk in section 5.2.6.
 //!
 //! **The device can write anything here, at any time.** So the driver never uses a number from
-//! this memory as a place or a length. It reads four of them, compares each with the only one
-//! that is right, and refuses everything else. What it needs itself, it keeps in its own memory.
+//! this RAM as a place or a length. It reads four of them for each request, compares each with
+//! what it remembers itself, and refuses everything else.
 //!
-//! One Page holds everything but the blocks:
+//! One Page holds everything:
 //!
 //! | From | Holds | Written by |
 //! |---|---|---|
-//! | 0 | The descriptors: up to 32 pieces of memory, each with address, size and direction | Driver |
-//! | 512 | The available ring: which requests there are | Driver |
-//! | 1,024 | The used ring: which of them are finished | Device |
-//! | 2,048 | The header: read or write, and from where | Driver |
-//! | 2,064 | The result, 1 byte | Device |
+//! | 0 | The descriptors: up to 64 pieces of RAM, each with address, size and direction | Driver |
+//! | 1,024 | The available ring: which requests there are | Driver |
+//! | 2,048 | The used ring: which of them are finished | Device |
+//! | 3,072 | A header for each tag, with 16 bytes: read or write, and from where | Driver |
+//! | 3,584 | A result for each tag, 1 byte | Device |
 
+use block_server::{Memory, PIECE_BLOCKS, TAGS, Tag};
 use protocol::Failure;
 use protocol::disk::BLOCK_SIZE;
 use protocol::memory::Pages;
 use runtime::buffer::OutsideBuffer;
-use runtime::root::{DevicePages, Mapping, Root, RootCalls};
+use runtime::root::{DevicePages, Root, RootCalls};
 
 use crate::trouble::Trouble;
 
-/// The most descriptors that the driver uses, a power of 2.
-pub const MOST_DESCRIPTORS: u16 = 32;
+/// The most descriptors that the driver uses, a power of 2. Eight reads of 16 blocks and a flush
+/// need 50, if one descriptor can name 16 KiB.
+pub const MOST_DESCRIPTORS: u16 = 64;
 
 /// How many descriptors a request has besides those for blocks: for the header and the result.
 pub const OTHER_DESCRIPTORS: u16 = 2;
 
-/// How many bytes lie in one piece for the device: 4 Pages, the most that the root program gives.
-pub const PIECE_SIZE: u64 = 4 * BLOCK_SIZE;
-
-/// How many such pieces there are for blocks. Together, they hold 16.
-const PIECES: usize = 4;
+/// How many bytes of blocks lie next to each other for the device.
+pub const PIECE_SIZE: u64 = PIECE_BLOCKS * BLOCK_SIZE;
 
 /// Where the descriptors start.
 const DESCRIPTORS: u64 = 0;
 /// Where the available ring starts.
-const AVAILABLE: u64 = 512;
+const AVAILABLE: u64 = 1_024;
 /// Where the used ring starts.
-const USED: u64 = 1_024;
-/// Where the header starts.
-const HEADER: u64 = 2_048;
-/// Where the result is.
-const RESULT: u64 = 2_064;
+const USED: u64 = 2_048;
+/// Where the headers start.
+const HEADERS: u64 = 3_072;
+/// Where the results start.
+const RESULTS: u64 = 3_584;
 
 /// How many bytes a descriptor has.
 const DESCRIPTOR_SIZE: u64 = 16;
-/// How many bytes the header has.
+/// How many bytes a header has.
 const HEADER_SIZE: u32 = 16;
 
 /// In a descriptor: another one follows.
@@ -59,7 +58,7 @@ const NEXT: u16 = 1 << 0;
 /// In a descriptor: the device writes there.
 const DEVICE_WRITES: u16 = 1 << 1;
 
-/// What the result holds until the device has written it. It is no result.
+/// What a result holds until the device has written it. It is no result.
 const NO_RESULT: u8 = 0xff;
 
 /// What the disk should do.
@@ -84,67 +83,50 @@ impl Kind {
     }
 }
 
-/// A request to the disk.
+/// A request to the device.
 #[derive(Clone, Copy, Debug)]
-pub struct Order {
+pub struct Request {
     /// What to do.
     pub kind: Kind,
     /// The first sector. A sector has 512 bytes. 0 for a flush.
     pub sector: u64,
+    /// The RAM for the blocks, and which of its bytes is the first. `None` for a flush.
+    pub memory: Option<(Memory, u64)>,
     /// How many bytes of blocks there are. 0 for a flush.
     pub size: u32,
-    /// How many bytes one descriptor may name, a power of 2 from 512 to [`PIECE_SIZE`]. `size` is
-    /// so small that there are enough descriptors.
+    /// How many bytes one descriptor may name, a power of 2 from 512 to [`PIECE_SIZE`]. The first
+    /// byte is a multiple of it, or of a block. `size` is so small that there are enough
+    /// descriptors in an empty queue.
     pub step: u32,
 }
 
-/// How far a request is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Progress {
-    /// The device has not finished it.
-    Working,
-    /// It has succeeded.
-    Done,
-    /// It has failed, and the device can go on.
-    Failed,
-    /// The device has written something that no working device writes. Whether it has finished
-    /// the request is not certain.
-    Nonsense,
+/// What the driver remembers of a request on which the device works.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    /// Its first descriptor.
+    head: u16,
+    /// All its descriptors, with one bit for each.
+    descriptors: u64,
+    /// How many bytes the device should write, apart from the result.
+    expected: u32,
 }
 
-/// What the driver does wrong once, for the test of the whole system.
-#[cfg(feature = "testing")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mischief {
-    /// It crashes while the device works on a request.
-    Crash,
-    /// It tells the device to write to an address that does not belong to it.
-    WrongAddress,
-}
-
-#[cfg(feature = "testing")]
-impl Mischief {
-    /// An address that the root program has not given to the driver. If nothing limits the
-    /// device, this can be the RAM of anybody.
-    pub const ADDRESS: u64 = 0x0060_0000;
-}
-
-/// All memory of the queue.
+/// The queue.
 #[derive(Debug)]
 pub struct Queue {
-    /// The Page with everything but the blocks.
-    control: DevicePages,
-    /// The blocks.
-    blocks: [DevicePages; PIECES],
+    /// The Page with everything.
+    page: DevicePages,
     /// How many descriptors there are, a power of 2 up to [`MOST_DESCRIPTORS`].
     size: u16,
-    /// How many requests there have been since the last [`Queue::clear`].
-    count: u16,
-    /// The request that is running.
-    order: Option<Order>,
-    /// What to do wrong with the next request.
-    #[cfg(feature = "testing")]
-    pub mischief: Option<Mischief>,
+    /// How many requests the driver has sent since the last [`Queue::clear`]. It begins again at
+    /// 0 after 65,535, and so does the next one.
+    sent: u16,
+    /// How many of them have been finished.
+    finished: u16,
+    /// The descriptors in use, with one bit for each.
+    used: u64,
+    /// The requests in progress, by their tags.
+    requests: [Option<Sent>; TAGS],
 }
 
 /// Where the device finds the parts of the queue.
@@ -158,60 +140,6 @@ pub struct Addresses {
     pub used: u64,
 }
 
-/// Memory that has been asked for, piece by piece. If one is refused, the others stay here for
-/// the next time: the root program does not use such Pages again for anybody else, so giving
-/// them back would waste them.
-#[derive(Debug, Default)]
-pub struct Pieces {
-    /// The Page with everything but the blocks.
-    control: Option<DevicePages>,
-    /// Those for the blocks.
-    blocks: [Option<DevicePages>; PIECES],
-}
-
-impl Pieces {
-    /// Gets what is missing, and makes a queue out of all of it.
-    ///
-    /// # Errors
-    /// [`Trouble::NoMemory`].
-    pub fn complete(&mut self, root: &Root<impl RootCalls>) -> Result<Queue, Trouble> {
-        fill(&mut self.control, root, 1)?;
-        for piece in &mut self.blocks {
-            fill(piece, root, PIECE_SIZE / BLOCK_SIZE)?;
-        }
-        let [a, b, c, d] = &mut self.blocks;
-        let taken = (self.control.take(), a.take(), b.take(), c.take(), d.take());
-        let (Some(control), Some(a), Some(b), Some(c), Some(d)) = taken else {
-            return Err(Trouble::NoMemory(Failure::Malformed));
-        };
-        Ok(Queue {
-            control,
-            blocks: [a, b, c, d],
-            size: MOST_DESCRIPTORS,
-            count: 0,
-            order: None,
-            #[cfg(feature = "testing")]
-            mischief: None,
-        })
-    }
-}
-
-/// Gets memory for one place, if it is empty.
-///
-/// # Errors
-/// [`Trouble::NoMemory`].
-fn fill(
-    place: &mut Option<DevicePages>,
-    root: &Root<impl RootCalls>,
-    pages: u64,
-) -> Result<(), Trouble> {
-    if place.is_none() {
-        let pages = Pages::new(pages).ok_or(Trouble::NoMemory(Failure::Malformed))?;
-        *place = Some(root.device_pages(pages).map_err(Trouble::NoMemory)?);
-    }
-    Ok(())
-}
-
 /// The driver itself has computed a wrong place, which cannot happen. The request fails then.
 impl From<OutsideBuffer> for Trouble {
     fn from(OutsideBuffer: OutsideBuffer) -> Self {
@@ -219,7 +147,29 @@ impl From<OutsideBuffer> for Trouble {
     }
 }
 
+/// Returns the place of a tag in a list whose entries have `size` bytes.
+fn place(list: u64, tag: Tag, size: u32) -> Result<u64, Trouble> {
+    let tag = u64::try_from(tag).map_err(|_| Trouble::Nonsense)?;
+    Ok(list + tag * u64::from(size))
+}
+
 impl Queue {
+    /// Gets the RAM for a queue, which is empty.
+    ///
+    /// # Errors
+    /// [`Trouble::NoMemory`].
+    pub fn new(root: &Root<impl RootCalls>) -> Result<Self, Trouble> {
+        let page = Pages::new(1).ok_or(Trouble::NoMemory(Failure::Malformed))?;
+        Ok(Self {
+            page: root.device_pages(page).map_err(Trouble::NoMemory)?,
+            size: MOST_DESCRIPTORS,
+            sent: 0,
+            finished: 0,
+            used: 0,
+            requests: [None; TAGS],
+        })
+    }
+
     /// Forgets everything, and starts with so many descriptors, a power of 2 up to
     /// [`MOST_DESCRIPTORS`]. **Only after the device has finished its reset.** Before that, it
     /// can still write here.
@@ -227,16 +177,18 @@ impl Queue {
     /// # Errors
     /// None in practice.
     pub fn clear(&mut self, size: u16) -> Result<(), Trouble> {
-        self.control.write(0, &[0; 4_096])?;
+        self.page.write(0, &[0; 4_096])?;
         self.size = size;
-        self.count = 0;
-        self.order = None;
+        self.sent = 0;
+        self.finished = 0;
+        self.used = 0;
+        self.requests = [None; TAGS];
         Ok(())
     }
 
     /// Returns where the device finds the parts of the queue.
     pub const fn addresses(&self) -> Addresses {
-        let start = self.control.device().get();
+        let start = self.page.device().get();
         // All lie in this Page.
         Addresses {
             descriptors: start + DESCRIPTORS,
@@ -245,141 +197,120 @@ impl Queue {
         }
     }
 
-    /// Puts a request into the queue. The one before is finished. The caller must notify the
-    /// device afterwards.
+    /// Puts a request into the queue. No request with this tag is in progress. Returns `false` if
+    /// there are not enough descriptors now. Otherwise, the caller must notify the device.
     ///
     /// # Errors
     /// None in practice.
-    pub fn send(&mut self, order: Order) -> Result<(), Trouble> {
-        self.control.write_word(HEADER, order.kind.number())?;
-        self.control.write_word(HEADER + 4, 0_u32)?;
-        self.control.write_word(HEADER + 8, order.sector)?;
-        self.control.write_word(RESULT, NO_RESULT)?;
+    pub fn send(&mut self, tag: Tag, request: Request) -> Result<bool, Trouble> {
+        let count = request.size.div_ceil(request.step);
+        let free = u32::from(self.size).saturating_sub(self.used.count_ones());
+        if count + u32::from(OTHER_DESCRIPTORS) > free {
+            return Ok(false);
+        }
+        let header = place(HEADERS, tag, HEADER_SIZE)?;
+        let result = place(RESULTS, tag, 1)?;
+        self.page.write_word(header, request.kind.number())?;
+        self.page.write_word(header + 4, 0_u32)?;
+        self.page.write_word(header + 8, request.sector)?;
+        self.page.write_word(result, NO_RESULT)?;
 
-        let start = self.control.device().get();
-        let mut number = 0;
-        self.describe(&mut number, start + HEADER, HEADER_SIZE, NEXT)?;
-        let direction = match order.kind {
+        // From the last to the first, because each one names the next.
+        let start = self.page.device().get();
+        let before = self.used;
+        let mut next = self.describe(start + result, 1, DEVICE_WRITES, None)?;
+        let direction = match request.kind {
             Kind::Read => DEVICE_WRITES,
             Kind::Write | Kind::Flush => 0,
         };
-        let mut done = 0;
-        while done < order.size {
+        for number in (0..count).rev() {
+            let done = number * request.step;
+            let size = request.step.min(request.size - done);
+            let (memory, first) = request.memory.ok_or(Trouble::Nonsense)?;
+            let byte = first + u64::from(done);
             // No step reaches over the end of a piece, because both are powers of 2.
-            let (piece, place) = self.piece(done.into()).ok_or(Trouble::Nonsense)?;
-            let address = piece.device().get() + place;
-            #[cfg(feature = "testing")]
-            let address = match self.mischief {
-                Some(Mischief::WrongAddress) => Mischief::ADDRESS,
-                _ => address,
-            };
-            let size = order.step.min(order.size - done);
-            self.describe(&mut number, address, size, direction | NEXT)?;
-            done += size;
+            let block = memory.block(byte / BLOCK_SIZE).ok_or(Trouble::Nonsense)?;
+            next = self.describe(block + byte % BLOCK_SIZE, size, direction, Some(next))?;
         }
-        self.describe(&mut number, start + RESULT, 1, DEVICE_WRITES)?;
+        let head = self.describe(start + header, HEADER_SIZE, 0, Some(next))?;
 
-        // The request always starts with descriptor 0.
-        let entry = u64::from(self.count % self.size);
-        self.control.write_word(AVAILABLE + 4 + 2 * entry, 0_u16)?;
-        self.count = self.count.wrapping_add(1);
-        self.order = Some(order);
+        let sent = self.requests.get_mut(tag).ok_or(Trouble::Nonsense)?;
+        *sent = Some(Sent {
+            head,
+            descriptors: self.used & !before,
+            expected: match request.kind {
+                Kind::Read => request.size,
+                Kind::Write | Kind::Flush => 0,
+            },
+        });
+        let entry = u64::from(self.sent % self.size);
+        self.page.write_word(AVAILABLE + 4 + 2 * entry, head)?;
+        self.sent = self.sent.wrapping_add(1);
         // The device may look at everything above as soon as it sees the new number.
-        self.control.keep_order();
-        self.control.write_word(AVAILABLE + 2, self.count)?;
-        self.control.keep_order();
-        Ok(())
+        self.page.keep_order();
+        self.page.write_word(AVAILABLE + 2, self.sent)?;
+        self.page.keep_order();
+        Ok(true)
     }
 
-    /// Writes the next descriptor.
+    /// Writes a descriptor that is free, and returns its number.
     ///
     /// # Errors
-    /// [`Trouble::Nonsense`] if there are too many, which cannot happen.
+    /// [`Trouble::Nonsense`] if there is none, which cannot happen.
     fn describe(
-        &self,
-        number: &mut u16,
+        &mut self,
         address: u64,
         size: u32,
         flags: u16,
-    ) -> Result<(), Trouble> {
-        if *number >= self.size {
+        next: Option<u16>,
+    ) -> Result<u16, Trouble> {
+        let number = u16::try_from(self.used.trailing_ones()).map_err(|_| Trouble::Nonsense)?;
+        if number >= self.size {
             return Err(Trouble::Nonsense);
         }
-        let place = DESCRIPTORS + DESCRIPTOR_SIZE * u64::from(*number);
-        *number += 1;
-        let next = if flags & NEXT == 0 { 0 } else { *number };
-        self.control.write_word(place, address)?;
-        self.control.write_word(place + 8, size)?;
-        self.control.write_word(place + 12, flags)?;
-        self.control.write_word(place + 14, next)?;
-        Ok(())
+        self.used |= 1 << number;
+        let place = DESCRIPTORS + DESCRIPTOR_SIZE * u64::from(number);
+        let flags = if next.is_some() { flags | NEXT } else { flags };
+        self.page.write_word(place, address)?;
+        self.page.write_word(place + 8, size)?;
+        self.page.write_word(place + 12, flags)?;
+        self.page.write_word(place + 14, next.unwrap_or(0))?;
+        Ok(number)
     }
 
-    /// Looks whether the device has finished the request.
+    /// Returns a request that the device has finished since the last call, and whether it has
+    /// worked. `None` if there is no other.
     ///
     /// # Errors
-    /// None in practice.
-    pub fn look(&mut self) -> Result<Progress, Trouble> {
-        let Some(order) = self.order else {
-            return Ok(Progress::Nonsense);
-        };
-        let finished = self.control.read_word::<u16>(USED + 2)?;
-        if finished == self.count.wrapping_sub(1) {
-            return Ok(Progress::Working);
+    /// [`Trouble::Nonsense`] if the device has written something that no working device writes.
+    /// Which requests it has finished is not certain then.
+    pub fn next_finished(&mut self) -> Result<Option<(Tag, bool)>, Trouble> {
+        let new = self.page.read_word::<u16>(USED + 2)?;
+        let new = usize::from(new.wrapping_sub(self.finished));
+        if new == 0 {
+            return Ok(None);
         }
-        if finished != self.count {
-            return Ok(Progress::Nonsense);
+        if new > self.requests.iter().flatten().count() {
+            return Err(Trouble::Nonsense);
         }
         // What the device has written before that number is there now.
-        self.control.keep_order();
-        let entry = USED + 4 + 8 * u64::from(finished.wrapping_sub(1) % self.size);
-        let first = self.control.read_word::<u32>(entry)?;
-        let written = self.control.read_word::<u32>(entry + 4)?;
-        let result = self.control.read_word::<u8>(RESULT)?;
-        let expected = match order.kind {
-            Kind::Read => order.size,
-            Kind::Write | Kind::Flush => 0,
-        };
+        self.page.keep_order();
+        let entry = USED + 4 + 8 * u64::from(self.finished % self.size);
+        let head = self.page.read_word::<u32>(entry)?;
+        let written = self.page.read_word::<u32>(entry + 4)?;
+        let mut requests = self.requests.iter_mut().enumerate();
+        let (tag, request) = requests
+            .find(|(_, sent)| sent.is_some_and(|sent| u32::from(sent.head) == head))
+            .ok_or(Trouble::Nonsense)?;
+        let sent = request.take().ok_or(Trouble::Nonsense)?;
+        let result = self.page.read_word::<u8>(place(RESULTS, tag, 1)?)?;
+        self.finished = self.finished.wrapping_add(1);
+        self.used &= !sent.descriptors;
         // The result is one byte more.
-        if first != 0 || written > expected + 1 {
-            return Ok(Progress::Nonsense);
+        if written > sent.expected + 1 || result > 2 {
+            return Err(Trouble::Nonsense);
         }
-        self.order = None;
-        Ok(match result {
-            // The device may name fewer bytes than it has written. Then the others can be old.
-            0 if written >= expected => Progress::Done,
-            0..=2 => Progress::Failed,
-            _ => Progress::Nonsense,
-        })
-    }
-
-    /// Copies a block from the buffer of a client. `from` and `to` count blocks.
-    ///
-    /// # Errors
-    /// None in practice.
-    pub fn take_in(&self, buffer: &Mapping, from: u64, to: u64) -> Result<(), Trouble> {
-        let mut block = [0; 4_096];
-        buffer.read(from * BLOCK_SIZE, &mut block)?;
-        let (piece, place) = self.piece(to * BLOCK_SIZE).ok_or(Trouble::Nonsense)?;
-        piece.write(place, &block)?;
-        Ok(())
-    }
-
-    /// Copies a block to the buffer of a client. `from` and `to` count blocks.
-    ///
-    /// # Errors
-    /// None in practice.
-    pub fn hand_out(&self, buffer: &Mapping, from: u64, to: u64) -> Result<(), Trouble> {
-        let mut block = [0; 4_096];
-        let (piece, place) = self.piece(from * BLOCK_SIZE).ok_or(Trouble::Nonsense)?;
-        piece.read(place, &mut block)?;
-        buffer.write(to * BLOCK_SIZE, &block)?;
-        Ok(())
-    }
-
-    /// Returns the piece of memory with this byte of the blocks, and the place in it.
-    fn piece(&self, place: u64) -> Option<(&DevicePages, u64)> {
-        let index = usize::try_from(place / PIECE_SIZE).ok()?;
-        Some((self.blocks.get(index)?, place % PIECE_SIZE))
+        // The device may name fewer bytes than it has written. Then the others can be old.
+        Ok(Some((tag, result == 0 && written >= sent.expected)))
     }
 }

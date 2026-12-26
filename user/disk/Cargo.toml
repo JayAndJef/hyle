@@ -8,10 +8,10 @@ build = "../runtime/link.rs"
 
 [features]
 # For the program. Without it, there is only the library, and its tests run on any system.
-program = ["runtime/program", "runtime/panic-handler"]
+program = ["block-server/program", "runtime/program", "runtime/panic-handler"]
 # For the test of the whole system: writing certain texts makes the driver do something wrong. See
-# `Mischief`.
-testing = []
+# `user/block-server/src/mischief.rs`.
+testing = ["block-server/testing"]
 
 [[bin]]
 name = "disk-server"
@@ -21,6 +21,7 @@ test = false
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+block-server = { path = "../block-server" }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
 

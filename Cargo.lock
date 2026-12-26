@@ -136,6 +136,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-server"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "protocol",
+ "runtime",
+]
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -274,6 +283,7 @@ name = "disk"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "block-server",
  "proptest",
  "protocol",
  "runtime",
