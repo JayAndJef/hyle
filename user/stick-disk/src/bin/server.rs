@@ -24,7 +24,7 @@ runtime::command!(main);
 /// Serves until the program has to end, and returns the code for that.
 fn main(command: &'static Command, words: Words<'static>) -> u64 {
     let report = |mistake| runtime::println!("WARN stick-disk: {mistake}");
-    let settings = match Settings::read(words, report) {
+    let settings = match Settings::read(words.skip(1), report) {
         Ok(settings) => settings,
         Err(useless) => {
             runtime::println!("ERROR stick-disk: {useless}");

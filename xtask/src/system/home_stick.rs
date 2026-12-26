@@ -64,10 +64,13 @@ fn started_from_the_stick() -> Result<usize> {
 
     let first: [(&str, Part); 6] = [
         ("four terminals", four_terminals),
-        ("the log", |person| wait_for_log(person, FOUND, 1)),
+        ("the log", what_the_log_says),
         ("files", files),
         ("another stick", beside_another_stick),
-        ("restart", restart_with_x),
+        ("restart", |person| {
+            person.expect(&format!("echo {KEPT} > kept"), &[])?;
+            restart_with_x(person)
+        }),
         ("editing", editing),
     ];
     let sticks = [
@@ -86,6 +89,18 @@ fn started_from_the_stick() -> Result<usize> {
     stick.extract(&path.with_extension("home"))?;
     check_from_outside(&path.with_extension("home"))?;
     Ok(2)
+}
+
+/// The log says where `/home` is, and `stick-disk` has nothing to complain about.
+fn what_the_log_says(person: &mut Person) -> Result {
+    wait_for_log(person, FOUND, 1)?;
+    let serial = person.machine.serial()?;
+    let is_quiet = !serial.contains("WARN stick-disk") && !serial.contains("ERROR stick-disk");
+    check(
+        is_quiet,
+        "there is a warning about a usual stick",
+        &[serial],
+    )
 }
 
 /// Both sticks work at the same time.
@@ -149,21 +164,41 @@ fn pulled_out(person: &mut Person) -> Result {
     person.wait_for("the prompt again", COMMAND, is_waiting)?;
     has_failed(person, "cat kept")?;
     has_failed(person, "echo x > x")?;
-    person.expect("ls /bin | grep shell", &["shell"])?;
+    // In a folder that is gone, no program can begin. Everywhere else, all goes on.
+    let printed = run_in_the_root(person, "cd /; ls /bin | grep shell")?;
+    check(
+        printed == ["shell"],
+        "programs do not run any more",
+        &printed,
+    )?;
 
     person.control.plug_stick("disk0", "usb", "1", 4_096)?;
     // Long enough for the driver and for `stick`, which find nothing for them on it.
     thread::sleep(Duration::from_secs(3));
-    has_failed(person, "echo x > x")?;
+    let printed = run_in_the_root(person, "echo x > /home/x; echo $?")?;
+    let is_failed = printed.last().is_some_and(|row| row == "1");
+    check(is_failed, "this works without the stick", &printed)?;
     let serial = person.machine.serial()?;
     let found = serial.matches(FOUND).count();
     check(found == 1, "a stick came back as /home", &[serial])
 }
 
+/// Runs a line after which the shell is in `/`, and returns what it prints.
+fn run_in_the_root(person: &mut Person, line: &str) -> Result<Vec<String>> {
+    person.type_line(line)?;
+    let typed = person.look()?.len();
+    person.control.press(&["ret"])?;
+    let rows = person.wait_for("the prompt in `/`", COMMAND, |rows| {
+        rows.len() > typed && rows.last().is_some_and(|row| row == "/$")
+    })?;
+    Ok(rows[typed..rows.len() - 1].to_vec())
+}
+
 /// Checks that a line fails, whatever it prints.
 fn has_failed(person: &mut Person, line: &str) -> Result {
     let printed = person.run(&format!("{line}; echo $?"))?;
-    let is_failed = printed.last().is_some_and(|row| row == "1");
+    // 1 if the command itself fails, and 126 if it cannot begin in a folder that is gone.
+    let is_failed = printed.last().is_some_and(|row| row == "1" || row == "126");
     check(is_failed, "this works without the stick", &printed)
 }
 
