@@ -197,7 +197,7 @@ If the kernel uses an IOMMU, it [limits the device](#devices-that-the-kernel-lim
 
 **The physical address** follows from the number of the chunk. At the start, the root program cuts each Untyped of RAM into chunks. It notes for each Untyped the number of its first chunk and the address where that one lies. The kernel says where an Untyped begins, but not how much of it is used. So the root program counts that itself, and stops with a message if the last chunk does not end where the Untyped does.
 
-**Without an IOMMU, a device can go on writing after its driver has ended.** So the chunk is not free when the range is gone. A list with 16 entries knows the drivers, each with its number, its device and up to 63 chunks. This is how one goes through its life:
+**Without an IOMMU, a device can go on writing after its driver has ended.** So the chunk is not free when the range is gone. A list with 32 entries knows the drivers, each with its number, its device and up to 63 chunks. This is how one goes through its life:
 
 | Step | The range | The chunk | Counts for the driver |
 |---|---|---|---|
@@ -238,7 +238,7 @@ Then it connects the device. At first, the device reaches nothing.
 2. Clear the table with the copies. All mappings for the device disappear with them.
 3. Clear the three PageTables, from the lowest level to the highest, and then the DeviceSpace.
 
-The entry of the driver stays until `device_is_off` here too, which then frees nothing and answers 0. So the limit of 16 programs is the same on every computer.
+The entry of the driver stays until `device_is_off` here too, which then frees nothing and answers 0. So the limit of 32 programs is the same on every computer.
 
 **If the kernel cannot limit a device** although it uses an IOMMU, `give_device` refuses it. The library asks for that before it makes anything. The kernel looks at the device before it looks at the DeviceSpace, so a `connect_device` with an empty slot gives the answer and changes nothing.
 

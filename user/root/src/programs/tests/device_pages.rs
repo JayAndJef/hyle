@@ -191,12 +191,12 @@ fn give_device_has_its_errors_in_order() {
     );
     world.ok(1, begin(enough));
     assert_eq!(world.usage(enough), (COST, 0));
-    for _ in 0..14 {
+    for _ in 0..30 {
         let driver = world.child_with(1, COST);
         world.ok(1, give_device(driver));
     }
     let cases = [
-        // What is taken counts before the limit of 16.
+        // What is taken counts before the limit of 32.
         (first, 1, Error::AlreadyExists),
         (first, 0x100, Error::AlreadyExists),
         (own, 0x100, Error::AlreadyExists),
@@ -494,10 +494,10 @@ fn the_pages_count_for_the_driver_and_afterwards_for_nobody() {
 }
 
 #[test]
-fn sixteen_programs_have_or_had_a_device() {
+fn at_most_32_programs_have_or_had_a_device() {
     let mut world = World::new();
     let mut drivers = Vec::new();
-    for index in 0..16 {
+    for index in 0..32 {
         let driver = world.child_with(1, COST);
         world.ok(1, give_device(driver));
         // Some have ended, with and without a result, and some have never run.

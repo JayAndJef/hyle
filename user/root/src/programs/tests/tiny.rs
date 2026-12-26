@@ -271,9 +271,9 @@ pub(super) enum Mistake {
     PhysicalForLimited,
     /// What limits a device takes no RAM.
     DeviceNeedsNoRam,
-    /// 17 programs can have a device.
+    /// 33 programs can have a device.
     OneDriverTooMany,
-    /// A program that has ended does not count towards the 16.
+    /// A program that has ended does not count towards the 32.
     DriversAreForgotten,
     /// Everybody can say that a device is off.
     OffForEverybody,
@@ -1809,7 +1809,7 @@ impl Tiny {
                 let forgets = self.does(Mistake::DriversAreForgotten);
                 let numbers = self.drivers.keys();
                 let counts = |number: &&u64| !forgets || self.programs.contains_key(number);
-                let most = 16 + usize::from(self.does(Mistake::OneDriverTooMany));
+                let most = 32 + usize::from(self.does(Mistake::OneDriverTooMany));
                 if numbers.filter(counts).count() >= most {
                     return Err(Error::LimitReached);
                 }

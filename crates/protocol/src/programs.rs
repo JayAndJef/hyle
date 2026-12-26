@@ -165,7 +165,7 @@ pub const MAX_GIVEN_SHARES: usize = 62;
 
 /// How many programs can have a device from [`Request::GiveDevice`], together with those that
 /// have ended and wait for [`Request::DeviceIsOff`].
-pub const MAX_DEVICE_PROGRAMS: usize = 16;
+pub const MAX_DEVICE_PROGRAMS: usize = 32;
 
 /// How many Pages count towards the limit of a program for its device.
 pub const DEVICE_COST: u64 = 12;

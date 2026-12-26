@@ -249,36 +249,36 @@ fn a_device_that_cannot_be_limited_is_given_to_nobody() {
 
 #[test]
 fn the_errors_of_give_device_come_in_order() {
-    with_iommu(600, &[7], |world| {
-        for index in 0..16 {
+    with_iommu(1_200, &[7], |world| {
+        for index in 0..32 {
             world.create(index, PLENTY).unwrap();
         }
         // Enough for the program, but not for a device.
-        world.create(20, 91).unwrap();
-        world.create(21, 92).unwrap();
-        world.create(22, PLENTY).unwrap();
+        world.create(40, 91).unwrap();
+        world.create(41, 92).unwrap();
+        world.create(42, PLENTY).unwrap();
         // The program has a device already, before a device that is not possible.
         world.give_device(0).unwrap();
         assert_eq!(world.give_device_at(0, 7), Err(Error::AlreadyExists));
         // The limit, before that too.
-        assert_eq!(world.give_device_at(20, 7), Err(Error::LimitReached));
-        assert_eq!(world.give_device_at(21, 7), Err(Error::NotAllowed));
+        assert_eq!(world.give_device_at(40, 7), Err(Error::LimitReached));
+        assert_eq!(world.give_device_at(41, 7), Err(Error::NotAllowed));
         // All of these come before the RAM.
-        while world.map(22, 0, 1, RW).is_ok() {}
+        while world.map(42, 0, 1, RW).is_ok() {}
         assert_eq!(world.give_device_at(0, 7), Err(Error::AlreadyExists));
-        assert_eq!(world.give_device_at(21, 0x100), Err(Error::AlreadyExists));
-        assert_eq!(world.give_device_at(20, 1), Err(Error::LimitReached));
-        assert_eq!(world.give_device_at(21, 7), Err(Error::NotAllowed));
-        assert_eq!(world.give_device_at(21, 1), Err(Error::OutOfMemory));
-        world.end(22);
-        // Sixteen programs, before a device that is not possible.
-        for index in 1..16 {
+        assert_eq!(world.give_device_at(41, 0x100), Err(Error::AlreadyExists));
+        assert_eq!(world.give_device_at(40, 1), Err(Error::LimitReached));
+        assert_eq!(world.give_device_at(41, 7), Err(Error::NotAllowed));
+        assert_eq!(world.give_device_at(41, 1), Err(Error::OutOfMemory));
+        world.end(42);
+        // 32 programs, before a device that is not possible.
+        for index in 1..32 {
             world.give_device(index).unwrap();
         }
-        assert_eq!(world.give_device_at(21, 7), Err(Error::LimitReached));
+        assert_eq!(world.give_device_at(41, 7), Err(Error::LimitReached));
         // Notes of programs that are gone count until the device is off.
         world.end(3);
-        assert_eq!(world.give_device_at(21, 1), Err(Error::LimitReached));
+        assert_eq!(world.give_device_at(41, 1), Err(Error::LimitReached));
     });
 }
 
