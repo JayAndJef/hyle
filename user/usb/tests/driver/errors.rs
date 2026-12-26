@@ -311,6 +311,23 @@ fn a_change_without_an_event_is_noticed_before_the_reset() {
 }
 
 #[test]
+fn the_address_of_a_device_that_is_gone_is_awaited() {
+    let mut computer = computer();
+    computer.world.get().paper.command_tricks = vec![(SET_ADDRESS, 0, CommandTrick::Hangs)];
+    computer.plug(&[6], Device::keyboard());
+    computer.wait(10);
+    computer.plug(&[5], Device::keyboard());
+    computer.wait(300);
+    computer.pull(&[6]);
+    // The controller could still send the address, and the next device would take it.
+    computer.wait(500);
+    let resets = computer.world.get().paper.device(&[5]).unwrap().resets;
+    assert_eq!(resets, 0);
+    computer.wait(1_500);
+    computer.try_keyboard(&[5]);
+}
+
+#[test]
 fn a_change_right_before_the_reset_is_not_lost() {
     let try_it = |time: Option<u64>| {
         let mut computer = computer();
