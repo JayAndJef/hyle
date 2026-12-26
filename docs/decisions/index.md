@@ -878,22 +878,29 @@ The rules for the partition are [those for all disks](#104-hyle-uses-a-partition
 
 **Tried before we chose it,** on Linux, with two of them connected by a queue in RAM and all checks for overflow switched on:
 
-- 100 MiB arrive without a mistake in 0.2 seconds.
-- 4 MiB arrive with 1 % and with 5 % of the packets lost.
-- 226,965 connections in which 30 % of the packets were damaged, half of these with a correct checksum. None led to a panic.
+- 100 MiB arrive without a mistake in 0.2 seconds, and 4 MiB arrive with 5 % of the packets lost.
+- 226,965 TCP connections in which 30 % of the packets were damaged, half of these with a correct checksum. None led to a panic.
+- 303,747 short runs with TCP, DHCP, DNS and `ping`. **One kind of packet led to a panic:** an answer of DHCP with the sender 0.0.0.0. `net` drops it before the library sees it.
 
-**Its random numbers are not made for secrets:** whoever sees a few can work out the next. It uses them for the first number of a TCP connection, and for questions to name servers. So `net` hands it a new start from [`random`](../spec/random.md) for each of those. For connections from outside, that is not possible without changing the library.
+**What it does not do for us,** and `net` does itself:
+
+| The library | `net` |
+|---|---|
+| Uses random numbers for connections that can be worked out after a few | Hands it a new start from [`random`](../spec/random.md) for each connection. For that, it processes the first packet with a second, short-lived interface of the library |
+| Takes answers for names from everybody who sends from port 5353, and asks a second name server only after 10 seconds | Asks and checks by itself, and uses only the library's functions for the format |
+| Begins with the first connection again when the card has no room, so that later ones can starve | Lets it begin a round only if there is room for one packet of each connection |
+| Has no limit for connections that are only half open, and one limit for all others that also counts when nothing is to be sent | Counts all times itself |
 
 **TCP is in a program and not in the kernel,** unlike in Linux. If somebody takes it over from outside, they get what goes over the network, and no files. `net` also starts again after a crash, but all connections are gone then.
 
 *Added in M14.*
 
-## 110. Permissions for the network come from the creator
+## 110. Permissions for the network are names of services
 
-Opening connections and accepting them are two permissions. A program gets them from the one that starts it, through [`permit`](../spec/network.md#permit) at `net`, as it gets its files at `files`.
+Opening connections and accepting them are two permissions, and each one is a name: `network` and `network-listen`. A program gets them from the one that starts it, as for every other service. `net` asks the root program with [`may_connect`](../spec/process-server.md#may_connect).
 
-- **The root program need not know what a connection is.** Being allowed to reach the service `network` would not be enough: a program must also reach `net` to use a connection that somebody has handed to it.
-- **There is room for more:** two words of `permit` are free, for a list of addresses.
+- **Why not at `net` itself,** as `files` does it with folders: `init` and the shells would have to call `net` then. It reads packets from strangers, so it is the server that is most likely to hang one day, and they would hang with it. A crash would also forget the permissions of programs that run already.
+- **There is room for more:** a creator could later give a program a list of addresses in addition to the name.
 - **On Linux, every program may use the network.** There, a program that shall only sort a file can send it away.
 - **`allow` in the shell** says it in the line itself, for one command. A list of trusted files would be forgotten, and somebody could replace a file in it.
 
