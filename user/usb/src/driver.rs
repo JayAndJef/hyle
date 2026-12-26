@@ -21,6 +21,7 @@ use crate::device::{Device, Preparing, State};
 use crate::hardware::{Hardware, Signals};
 use crate::keys::{Keys, REPORT, modifier_bit};
 use crate::layout::Layout;
+use crate::links::Links;
 use crate::log::Log;
 use crate::outcome::End;
 use crate::path::{LAST_PORT, Path};
@@ -169,6 +170,8 @@ pub struct Usb<H: Hardware, C = SystemCalls> {
     pub(crate) devices: Vec<Device>,
     /// Makes the order of the devices.
     count: u64,
+    /// The ports of USB 3.
+    pub(crate) links: Links,
     /// The connection to the keyboard server.
     typing: Typing,
     /// Whether there is a clock, as far as the driver knows. Without one, no time is ever over.
@@ -229,6 +232,8 @@ pub fn start<H: Hardware, C: RootCalls>(
     } = ready.ok_or(End::Done)?;
     let frames = FIRST_PLACE..FIRST_OWN;
     let places = frames.map(|frame| Place::new(&ram, Frame::new(frame)));
+    let ports = controller.all_ports().into_iter();
+    let links = Links::new(ports.filter(|port| controller.is_usb3(*port)));
     let mut usb = Usb {
         hardware,
         controller,
@@ -242,6 +247,7 @@ pub fn start<H: Hardware, C: RootCalls>(
         next_place: 0,
         devices: Vec::new(),
         count: 0,
+        links,
         typing: Typing::new(),
         has_clock: true,
         alarm: None,
@@ -463,6 +469,7 @@ impl<H: Hardware, C> Usb<H, C> {
             COMMAND => self.read_command_event(event, slot),
             PORT => {
                 let [_, _, _, port, ..] = event.pointer.to_le_bytes();
+                self.look_at_links_later();
                 self.look_at_port(port)
             }
             // After the ring was full, nobody knows what is missing.
@@ -648,6 +655,7 @@ impl<H: Hardware, C> Usb<H, C> {
     fn advance_once(&mut self) -> Result<bool, Trouble> {
         let now = self.hardware.now();
         let mut has_changed = self.watch_command(now)?;
+        has_changed |= self.tend_links(now)?;
         for number in 0..self.places.len() {
             has_changed |= self.tend_place(number, now);
         }
@@ -925,17 +933,20 @@ impl<H: Hardware, C> Usb<H, C> {
         })
     }
 
-    /// Looks at a port of the controller, if it speaks USB 2.
+    /// Looks at a port of the controller, if that has said which protocol it speaks.
     pub(crate) fn look_at_port(&mut self, port: u8) -> Result<(), Trouble> {
         if self.controller.ports_with(port).is_some() {
             let look = self.controller.look(port)?;
-            self.see(Path::new(port), look);
+            if !self.see_link(port, look.is_connected) {
+                self.see(Path::new(port), look);
+            }
         }
         Ok(())
     }
 
-    /// Looks at all ports of the controller that speak USB 2.
+    /// Looks at all ports of the controller.
     fn look_at_all_ports(&mut self) -> Result<(), Trouble> {
+        self.look_at_links_later();
         for port in self.controller.all_ports() {
             self.look_at_port(port)?;
         }
@@ -953,6 +964,7 @@ impl<H: Hardware, C> Usb<H, C> {
         let Some(device) = self.device(path) else {
             let order = self.next_order();
             let timer = self.begin(STAY_TIME);
+            let is_usb3 = self.controller.is_usb3(path.root());
             self.devices.push(Device {
                 path,
                 order,
@@ -961,7 +973,8 @@ impl<H: Hardware, C> Usb<H, C> {
                 place: None,
                 speed: Speed::Full,
                 names: Names::default(),
-                is_on: look.is_enabled,
+                is_on: look.is_enabled && !is_usb3,
+                is_fresh: true,
                 is_known: false,
             });
             return;
@@ -971,7 +984,7 @@ impl<H: Hardware, C> Usb<H, C> {
             state,
             State::Preparing(_) | State::Keyboard(_) | State::Hub(_)
         );
-        if look.is_enabled && !is_used {
+        if look.is_enabled && !is_used && !self.controller.is_usb3(path.root()) {
             self.change(path, |device| device.is_on = true);
         }
         match state {
@@ -1017,11 +1030,18 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Forgets a device that was pulled out, and all behind it.
-    fn forget(&mut self, path: Path) {
+    pub(crate) fn forget(&mut self, path: Path) {
         while let Some(device) = self.last_behind(path) {
             self.let_go(device.path);
             self.leave_place(device.path);
             self.devices.retain(|other| other.path != device.path);
+            let is_at_controller = device.path.hub().is_none();
+            if is_at_controller
+                && device.names.can_be_hub()
+                && !self.controller.is_usb3(device.path.root())
+            {
+                self.switch_links_on();
+            }
             if device.is_known {
                 self.write(device.path, false, format_args!("gone"));
             }
@@ -1163,6 +1183,14 @@ impl<H: Hardware, C> Usb<H, C> {
         }
     }
 
+    /// Calls this for each time after which the driver only looks at something. Nobody waits for
+    /// that, so these times have no alarm of their own while another one is running.
+    fn each_quiet_timer(&mut self, mut change: impl FnMut(&mut Timer)) {
+        if let Some(timer) = &mut self.links.timer {
+            change(timer);
+        }
+    }
+
     /// Returns when the next time is over.
     fn next_time(&mut self) -> Option<u64> {
         let mut next: Option<u64> = None;
@@ -1178,6 +1206,7 @@ impl<H: Hardware, C> Usb<H, C> {
     fn look_for_clock(&mut self) {
         let now = self.hardware.now();
         self.each_timer(|timer| timer.restart(now));
+        self.each_quiet_timer(|timer| timer.restart(now));
         self.has_clock = true;
         self.alarm = None;
         self.set_alarm(true);
@@ -1204,10 +1233,15 @@ impl<H: Hardware, C> Usb<H, C> {
                 State::Keyboard(_) | State::Hub(_) | State::Waiting
             )
         });
-        let next = match next {
-            Some(next) => next.min(after(STEP)),
-            None if is_watching => after(WATCH_TIME),
-            None => {
+        let mut look = is_watching.then(|| after(WATCH_TIME));
+        self.each_quiet_timer(|timer| {
+            let end = timer.end();
+            look = Some(look.map_or(end, |look| look.min(end)));
+        });
+        let next = match (next, look) {
+            (Some(next), _) => next.min(after(STEP)),
+            (None, Some(look)) => look,
+            (None, None) => {
                 // Nothing needs a clock.
                 self.has_clock = true;
                 if let Some(alarm) = &mut self.alarm {

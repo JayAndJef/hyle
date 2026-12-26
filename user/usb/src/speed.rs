@@ -9,7 +9,7 @@
     )
 )]
 
-/// The speeds of USB 2.0.
+/// The speeds of devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Speed {
     /// 1.5 MBit/s, as most keyboards.
@@ -18,10 +18,13 @@ pub(crate) enum Speed {
     Full,
     /// 480 MBit/s.
     High,
+    /// A speed of USB 3, by the number that the controller has for it. Nothing here depends on how
+    /// fast it is.
+    Super(u8),
 }
 
 impl Speed {
-    /// All of them.
+    /// Those of USB 2.0.
     const ALL: [Self; 3] = [Self::Low, Self::Full, Self::High];
 
     /// Returns how many bits a second has.
@@ -30,6 +33,7 @@ impl Speed {
             Self::Low => 1_500_000,
             Self::Full => 12_000_000,
             Self::High => 480_000_000,
+            Self::Super(_) => 5_000_000_000,
         }
     }
 
@@ -40,6 +44,7 @@ impl Speed {
             Self::Full => 1,
             Self::Low => 2,
             Self::High => 3,
+            Self::Super(number) => number,
         }
     }
 }

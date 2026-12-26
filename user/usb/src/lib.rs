@@ -9,6 +9,7 @@
 //! | `src/device.rs`, `src/path.rs` | The states of a device, and where it is |
 //! | `src/place.rs`, `src/pipe.rs`, `src/ring.rs` | The RAM for a device, its endpoints, and their queues |
 //! | `src/controller.rs`, `src/registers.rs` | The registers: getting the controller ready, and its ports |
+//! | `src/links.rs` | The ports of USB 3, whose connections can fail without a word |
 //! | `src/layout.rs` | Finding the registers, from the settings of the device |
 //! | `src/ram.rs` | The RAM that the controller can use too |
 //! | `src/request.rs`, `src/descriptors.rs` | What the driver asks a device, and what that says about itself, checked |
@@ -41,6 +42,7 @@ mod hardware;
 mod hub;
 mod keys;
 mod layout;
+mod links;
 mod log;
 mod outcome;
 mod path;

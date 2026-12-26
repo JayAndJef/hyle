@@ -15,6 +15,29 @@ pub enum Speed {
     Low,
     Full,
     High,
+    /// 5 Gbit/s, and one that the controller does not list.
+    Super,
+    SuperPlus,
+}
+
+impl Speed {
+    /// Returns whether it needs a port of USB 3.
+    pub fn is_usb3(self) -> bool {
+        matches!(self, Self::Super | Self::SuperPlus)
+    }
+}
+
+/// How a port of USB 3 trains its connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Training {
+    /// It ends in "compliance mode", and there is no event.
+    Compliance,
+    /// It ends in "inactive".
+    Inactive,
+    /// The device is connected, but the port is off.
+    Half,
+    /// It takes 300 ms.
+    Slow,
 }
 
 /// What a device does with a request.
@@ -75,12 +98,16 @@ pub struct Device {
     pub always: Option<Trick>,
     /// The next resets of its port.
     pub port_tricks: VecDeque<PortTrick>,
+    /// How the next trainings go wrong at a port of USB 3.
+    pub trainings: VecDeque<Training>,
     /// What the controller reports instead of the next reports. `None` is no error.
     pub errors: VecDeque<Option<u8>>,
     /// Its descriptions do not fit to the rest here. So the driver can ask for strange things.
     pub is_vague: bool,
     /// Since when it is there.
     pub plugged_at: u64,
+    /// Since when a port of USB 3 says that it is there.
+    pub connected_at: u64,
     /// How many requests it has got.
     pub asked: usize,
     /// How often it was reset.
@@ -170,6 +197,7 @@ impl Device {
         Self {
             id: 0,
             plugged_at: 0,
+            connected_at: 0,
             speed,
             packet,
             description,
@@ -180,6 +208,7 @@ impl Device {
             tricks: BTreeMap::new(),
             always: None,
             port_tricks: VecDeque::new(),
+            trainings: VecDeque::new(),
             errors: VecDeque::new(),
             is_vague: false,
             asked: 0,
@@ -256,6 +285,31 @@ impl Device {
             hub: Some(hub),
             ..Self::new(speed, 64, describe(9, 64, 0x05e3, 0x0608), configuration)
         }
+    }
+
+    /// Returns how long its packets at endpoint 0 really are.
+    pub fn control_packet(&self) -> u16 {
+        if self.speed.is_usb3() {
+            1 << self.packet
+        } else {
+            self.packet.into()
+        }
+    }
+
+    /// A camera with USB 3, which Hyle cannot use.
+    pub fn camera(speed: Speed) -> Self {
+        let configuration = configure(&[&[9, 4, 0, 0, 0, 6, 1, 1, 0]]);
+        Self::new(speed, 9, describe(0, 9, 0x04a9, 0x32b4), configuration)
+    }
+
+    /// The half for USB 3 of a hub. Nobody may use it.
+    pub fn fast_hub() -> Self {
+        Self::new(
+            Speed::Super,
+            9,
+            describe(9, 9, 0x05e3, 0x0626),
+            configure(&[]),
+        )
     }
 
     /// Forgets everything, as after a reset. From `ready_at` on, it answers.
@@ -604,6 +658,7 @@ impl Port {
     /// Table 11-21.
     fn status(&self) -> u16 {
         let speed = match self.device.as_ref().map(|device| device.speed) {
+            Some(Speed::Super | Speed::SuperPlus) => panic!("it needs another port"),
             Some(_) if self.trick == Some(PortTrick::Speed) => 0b11 << 9,
             Some(Speed::Low) => 1 << 9,
             Some(Speed::High) => 1 << 10,

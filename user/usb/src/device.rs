@@ -25,7 +25,13 @@ pub(crate) struct Device {
     pub(crate) names: Names,
     /// Whether its port is on. While nobody uses it, it must be off, because the device could
     /// answer in the place of another one.
+    ///
+    /// Always `false` at a port of USB 3. There, each packet goes only to its port, so nobody can
+    /// answer in the place of another one. And such a port says that nothing is connected while it
+    /// is off, so nobody would hear when the device is pulled out.
     pub(crate) is_on: bool,
+    /// Whether nobody has used it since it was connected. Then a port of USB 3 needs no reset.
+    pub(crate) is_fresh: bool,
     /// Whether the log says that it works.
     pub(crate) is_known: bool,
 }
@@ -55,7 +61,7 @@ pub(crate) struct Preparing {
     /// What comes next, or is in progress.
     pub(crate) step: Step,
     /// How long a packet of endpoint 0 can be.
-    pub(crate) packet: u8,
+    pub(crate) packet: u16,
     /// How it will be used, once the driver knows.
     pub(crate) plan: Option<Plan>,
 }
@@ -90,6 +96,8 @@ pub(crate) struct Plan {
 pub(crate) enum Step {
     /// The driver looks at its port once more: is it still there?
     LookAgain,
+    /// Its port trains the connection by itself (only USB 3).
+    Train(Timer),
     /// Its port must be reset.
     ResetPort,
     /// Its port is being reset.
@@ -131,7 +139,8 @@ impl Step {
     /// elsewhere.
     pub(crate) const fn timer(&mut self) -> Option<&mut Timer> {
         match self {
-            Self::PortReset(timer)
+            Self::Train(timer)
+            | Self::PortReset(timer)
             | Self::RestAfterReset(timer)
             | Self::RestAfterAddress(timer) => Some(timer),
             _ => None,
