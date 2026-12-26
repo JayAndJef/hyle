@@ -60,11 +60,13 @@ The card can write into the RAM that it shares with the driver at any time. Beca
 | Which place it is | One that the card has now | The card is broken |
 | How many bytes it has written | From 12 to 1,526 | The card is broken. From 12 to 25, only this packet is dropped |
 
-For the queue to send, the third number means nothing, because the card writes no packets there. The driver ignores it.
+For the queue to send, the last number means nothing, because the card writes no packets there. The driver ignores it.
 
 If the card is broken, the driver resets it, waits until that is done, and ends with the code 1. `init` starts a new one.
 
 **`net` gets the same mistrust.** It can change its buffer while the driver reads there. So the driver copies the whole place first, and looks for the length only in the copy. After an answer that breaks the protocol, it forgets the server, and connects again a second later. If it is still the same server, that says that it has the card already. Then the driver takes it back with `gone`, and offers it anew.
+
+**A packet from `net` can be too large for the network,** if the card has named a size. The driver drops it, because a card may rely on that.
 
 **Nobody gets old bytes.** The driver always writes a whole place of 2,048 bytes, with zeros around the packet. So a card that says it has written 1,526 bytes, but has written only 100, leaves zeros in the rest, and not a part of an older packet.
 
@@ -76,7 +78,11 @@ If the card is broken, the driver resets it, waits until that is done, and ends 
 | All places for sending are full, the cable is plugged in, and none gets free | 5 seconds | The card is broken |
 | There is no `net`, or it does not want the card | 1 second | The driver tries again |
 
-If nothing of this runs, the driver sets no alarm and sleeps. Without a clock, it looks again every 20 ms. After 10 seconds without a clock and without `net`, it sleeps until something else wakes it, such as a packet.
+**Before the driver calls the card broken, it looks at it once more.** `net` can take long for an answer, and the card can have sent something meanwhile, or lost its cable. When the cable comes back, the 5 seconds begin anew.
+
+If nothing of this runs, the driver sets no alarm and sleeps, also without a clock.
+
+**Without a clock, nobody would wake the driver when something is due.** So it does not sleep then. It counts with the counter of the processor, and looks every 20 ms whether there is a clock again. That lasts as long as there is neither a clock nor a `net` that wants the card. It costs processor time, but at most [the share of this program](../spec/init.md#what-it-starts), which is a hundredth. Between two looks, it lets others with its priority run.
 
 ## Memory
 

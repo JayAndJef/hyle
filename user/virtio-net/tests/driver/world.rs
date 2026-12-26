@@ -22,6 +22,9 @@ use crate::net::PaperNet;
 pub const SECOND: u64 = 1_000_000;
 pub const MS: u64 = 1_000;
 
+/// Something that the card does.
+pub type Act = fn(&mut PaperCard);
+
 pub struct World {
     pub root: &'static StandIn<RootStandIn>,
     /// The time, in microseconds.
@@ -44,6 +47,8 @@ pub struct World {
     pub switch_on: Result<(), Failure>,
     pub is_limited: bool,
     pub log: Vec<String>,
+    /// How long the next `exchange` takes, and what the card does meanwhile.
+    pub slow_exchange: Option<(u64, Act)>,
 }
 
 #[derive(Clone)]
@@ -69,6 +74,7 @@ impl Shared {
             switch_on: Ok(()),
             is_limited: false,
             log: Vec::new(),
+            slow_exchange: None,
         })))
     }
 
@@ -184,6 +190,12 @@ impl Hardware for Shared {
 
     fn ask_net(&mut self, request: Request) -> Result<Answer, Failure> {
         let mut world = self.get();
+        if matches!(request, Request::Exchange { .. })
+            && let Some((takes, act)) = world.slow_exchange.take()
+        {
+            world.now += takes;
+            act(&mut world.card);
+        }
         let connection = world.connection;
         let net = world.net.as_mut();
         let net = net.filter(|net| connection == Some(net.number));

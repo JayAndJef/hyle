@@ -81,6 +81,8 @@ pub struct PaperCard {
     pub is_slow: bool,
     /// Whether it has said something wrong. Then it does not know itself what it has.
     pub has_lied: bool,
+    /// What it reports as the length of each packet that it has sent.
+    pub sent_length: u32,
     /// What it has sent.
     pub sent: Vec<Vec<u8>>,
     /// Whether it has interrupted since somebody asked.
@@ -120,6 +122,7 @@ impl PaperCard {
             is_gone: false,
             is_slow: false,
             has_lied: false,
+            sent_length: 0,
             sent: Vec::new(),
             interrupts: false,
             accepted: 0,
@@ -231,7 +234,7 @@ impl PaperCard {
             };
             let bytes = self.load(piece.address, piece.length);
             self.sent.push(bytes[12..].to_vec());
-            self.finish(SEND, piece.head.into(), 0);
+            self.finish(SEND, piece.head.into(), self.sent_length);
             count += 1;
         }
         count
