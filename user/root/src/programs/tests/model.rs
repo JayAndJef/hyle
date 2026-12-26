@@ -749,7 +749,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 8, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 9, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -1129,6 +1129,19 @@ impl Model {
                 let expected = client.map_or(fails(Error::NotFound), |client| {
                     Some(Ok(([client.creator, 0, 0, 0], None)))
                 });
+                Self::check(reply, &[expected]);
+            }
+            Request::MayConnect { program, name } => {
+                let client = self.programs.get(&program);
+                let client = client.filter(|own| own.is_running() && own.servers.contains(&who));
+                let expected = if !self.may_offer(who, name.as_str()) {
+                    fails(Error::NotAllowed)
+                } else if client.is_none() {
+                    fails(Error::NotFound)
+                } else {
+                    let is_allowed = self.may_connect(program, name.as_str());
+                    Some(Ok(([is_allowed.into(), 0, 0, 0], None)))
+                };
                 Self::check(reply, &[expected]);
             }
         }

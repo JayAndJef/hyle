@@ -100,6 +100,8 @@ enum What {
     /// `next_program`, `name_of`, `time_of`, `is_untrusted` and `memory`.
     Look,
     Creator,
+    /// `may_connect`, mostly from a server for one of its clients, with up to four names.
+    MayConnect,
     /// `screen`, `clock_rate`, `pci_area`, `power_off`, `boot_disk` and `kernel_text`.
     Hardware,
     Share,
@@ -183,6 +185,7 @@ pub(super) fn steps(
         2 => Just(What::Compute),
         6 => Just(What::Look),
         3 => Just(What::Creator),
+        4 => Just(What::MayConnect),
         1 => Just(What::Hardware),
     ];
     let ending = prop_oneof![5 => Just(What::Step), 1 => Just(What::Settle)];
@@ -1044,6 +1047,33 @@ impl<'a> Run<'a> {
                     self.words(server, 0x2_002a, [client, 0, 0, 0]);
                 }
             }
+            What::MayConnect => {
+                let running = self.model.running();
+                let pairs: Vec<_> = running
+                    .iter()
+                    .flat_map(|client| {
+                        let servers = &self.model.programs[client].servers;
+                        servers.iter().map(|server| (*server, *client))
+                    })
+                    .filter(|(server, _)| running.contains(server))
+                    .collect();
+                let pair = usize::from(second).checked_rem(pairs.len());
+                let (server, client) = match pair {
+                    Some(index) if !first.is_multiple_of(4) => pairs[index],
+                    _ => (who, self.any_program(second)),
+                };
+                // Names that the server may offer, and any others.
+                for dice in [third, fourth] {
+                    // `who` may be nobody.
+                    let is_there = self.model.programs.contains_key(&server);
+                    let may_offer = |name: &str| is_there && self.model.may_offer(server, name);
+                    let own = self.good_name(dice, may_offer);
+                    for name in [own, self.name(dice)] {
+                        let program = client;
+                        self.ask(server, &Request::MayConnect { program, name });
+                    }
+                }
+            }
             What::Hardware => {
                 self.words(who, 0x2_0022, [0; 4]);
                 self.words(who, 0x2_0029, [0; 4]);
@@ -1141,7 +1171,7 @@ impl<'a> Run<'a> {
             What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
-                let label = protocol << 16 | u64::from(second % 55);
+                let label = protocol << 16 | u64::from(second % 57);
                 let words = [first, second, third, fourth].map(|dice| match dice % 4 {
                     0 | 1 => 0,
                     2 => u64::from(dice / 16),

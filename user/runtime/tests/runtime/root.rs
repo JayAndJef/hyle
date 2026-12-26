@@ -294,7 +294,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 8)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 9)));
 }
 
 #[test]
@@ -1052,4 +1052,59 @@ fn memory_can_be_used_by_the_next_stand_in() {
         stand_in.server().give_memory_back();
     }
     assert_eq!(places, [places[0]; 3]);
+}
+
+/// The page of `may_connect`, as far as the stand-in knows programs.
+#[test]
+fn a_server_asks_which_names_a_client_may_use() {
+    let stand_in = StandIn::root();
+    let [open, closed] = ["network", "network-listen"].map(name);
+    let connect = |name| (name, Permission::Connect);
+    let offer = |name| (name, Permission::Offer);
+    let not_allowed = Err(failure(Error::NotAllowed));
+    let not_found = Err(failure(Error::NotFound));
+    stand_in
+        .server()
+        .allow_only(number(7), &[offer(open), offer(closed)]);
+    stand_in
+        .server()
+        .allow_only(number(12), &[connect(open), offer(closed)]);
+    let server = Root::with_calls(stand_in.client(7));
+    let client = Root::with_calls(stand_in.client(12));
+    for _ in 0..2 {
+        assert_eq!(server.may_connect(number(12), open), Ok(true));
+        // Offering a name is not connecting to it.
+        assert_eq!(server.may_connect(number(12), closed), Ok(false));
+    }
+    // `init`, and a program about which nobody has said anything.
+    assert_eq!(server.may_connect(ProgramNumber::INIT, closed), Ok(true));
+    assert_eq!(server.may_connect(number(13), closed), Ok(true));
+    // The name counts before the program.
+    assert_eq!(server.may_connect(number(12), name("log")), not_allowed);
+    assert_eq!(client.may_connect(number(13), open), not_allowed);
+    assert_eq!(client.may_connect(number(13), name("12/a")), Ok(true));
+    assert_eq!(server.may_connect(number(12), name("7/a")), Ok(false));
+    assert_eq!(client.may_connect(number(13), name("7/a")), not_allowed);
+
+    // A program that `create` has made.
+    let init = Root::with_calls(stand_in.client(1));
+    let (limit, priority) = (Limit::new(100).unwrap(), Priority::new(5).unwrap());
+    let program = init.create(limit, priority, false).unwrap();
+    init.allow(program, Permission::Connect, closed).unwrap();
+    assert_eq!(server.may_connect(program, closed), not_found);
+    let start = StartAddress::new(0x40_0000).unwrap();
+    init.begin(program, start, 0).unwrap();
+    assert_eq!(server.may_connect(program, closed), Ok(true));
+    assert_eq!(server.may_connect(program, open), Ok(false));
+    stand_in.end(12);
+    assert_eq!(server.may_connect(number(12), open), not_found);
+    assert_eq!(server.may_connect(number(12), name("log")), not_allowed);
+
+    // The same limits hold for the services themselves.
+    let request = programs::Request::Offer { name: name("log") };
+    let refused = stand_in.client(7).ask(request);
+    assert_eq!(refused, Err(failure(Error::NotAllowed)));
+    let request = programs::Request::Connect { name: open };
+    let refused = stand_in.client(7).ask(request);
+    assert_eq!(refused, Err(failure(Error::NotAllowed)));
 }

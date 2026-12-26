@@ -55,8 +55,9 @@ const POWER_OFF: u64 = 0x2_0034;
 const KERNEL_TEXT: u64 = 0x2_0035;
 const GIVE_MORE_PORTS: u64 = 0x2_0036;
 const BOOT_DISK: u64 = 0x2_0037;
+const MAY_CONNECT: u64 = 0x2_0038;
 
-const LABELS: [u64; 39] = [
+const LABELS: [u64; 40] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -96,6 +97,7 @@ const LABELS: [u64; 39] = [
     KERNEL_TEXT,
     GIVE_MORE_PORTS,
     BOOT_DISK,
+    MAY_CONNECT,
 ];
 
 /// The part that is free for `map`.
@@ -241,7 +243,7 @@ fn expected_error(message: &Message) -> Option<Error> {
         GIVE_MORE_PORTS => 3,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
         GIVE_INTERRUPT | GIVE_SHARE | GIVE_DEVICE => 2,
-        FILL | ALLOW | SET_NAME => 4,
+        FILL | ALLOW | SET_NAME | MAY_CONNECT => 4,
         _ => return Some(Error::UnknownOperation),
     };
     if words[used..].iter().any(|word| *word != 0) {
@@ -285,7 +287,7 @@ fn expected_error(message: &Message) -> Option<Error> {
                 third > 0 && third <= DEVICE_END.saturating_sub(second) / 4096,
             ),
         ]),
-        SET_NAME => first_wrong(&[(2, is_name(&words[1..]))]),
+        SET_NAME | MAY_CONNECT => first_wrong(&[(2, is_name(&words[1..]))]),
         _ => None,
     };
     argument.map(wrong)
@@ -365,7 +367,7 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
             (3, words[..3] == [0; 3] || (is_place && ends))
         }
         DEVICE_IS_OFF => (1, true),
-        GIVE_DEVICE | IS_UNTRUSTED => (1, first <= 1),
+        GIVE_DEVICE | IS_UNTRUSTED | MAY_CONNECT => (1, first <= 1),
         POWER_OFF => {
             // A port with 16 bits is never the last one, and no port has no number.
             let is_control = |word: u64| word % 65_536 != 65_535 && word / 65_536 <= 7;
@@ -434,6 +436,11 @@ fn fill(program: u64, there: u64, here: u64, pages: u64, access: Access) -> Requ
         source: SourceAddress::new(here).unwrap(),
         access,
     }
+}
+
+fn may_connect(program: u64, text: &str) -> Request {
+    let name = name(text);
+    Request::MayConnect { program, name }
 }
 
 fn allow(program: u64, permission: Permission, name: Name) -> Request {
@@ -749,6 +756,22 @@ fn requests() -> Vec<(Request, Message)> {
             GIVE_MORE_PORTS,
             [u64::MAX, 0, 0x1_0000, 0],
         ),
+        (
+            Request::MayConnect {
+                program: 2,
+                name: echo,
+            },
+            MAY_CONNECT,
+            [2, ECHO, 0, 0],
+        ),
+        (
+            Request::MayConnect {
+                program: u64::MAX,
+                name: longest,
+            },
+            MAY_CONNECT,
+            [u64::MAX, first, second, third],
+        ),
         (Request::BootDisk, BOOT_DISK, [0; 4]),
     ]
     .into_iter()
@@ -782,7 +805,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 8));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 9));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -822,9 +845,10 @@ fn the_constants_are_those_of_the_page() {
         programs::KERNEL_TEXT,
         programs::GIVE_MORE_PORTS,
         programs::BOOT_DISK,
+        programs::MAY_CONNECT,
     ];
     // There are no operations 30 and 44.
-    let numbers = (16..=29).chain(31..=43).chain(45..=55);
+    let numbers = (16..=29).chain(31..=43).chain(45..=56);
     assert!(operations.into_iter().eq(numbers));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
@@ -967,9 +991,11 @@ fn every_wrong_value_gives_its_number() {
     check_word(GIVE_MEMORY, valid_memory, 1, &addresses, 2);
     check_word(GIVE_MEMORY, valid_memory, 2, &too_many, 3);
     let valid_set_name = [2, ECHO, 0, 0];
-    check_word(SET_NAME, valid_set_name, 1, &names, 2);
-    check_word(SET_NAME, valid_set_name, 2, &[0x61, u64::MAX], 2);
-    check_word(SET_NAME, valid_set_name, 3, &[0x61, u64::MAX], 2);
+    for label in [SET_NAME, MAY_CONNECT] {
+        check_word(label, valid_set_name, 1, &names, 2);
+        check_word(label, valid_set_name, 2, &[0x61, u64::MAX], 2);
+        check_word(label, valid_set_name, 3, &[0x61, u64::MAX], 2);
+    }
 
     for (label, valid, unused) in [
         (DESCRIBE, [0; 4], 0..4),
@@ -1191,7 +1217,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 8, 0, 0]),
+            without([2, 9, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1481,6 +1507,16 @@ fn every_answer_of_the_page_has_its_numbers() {
             Answer::GiveMorePorts,
             without([0; 4]),
         ),
+        (
+            may_connect(30, "network"),
+            Answer::MayConnect { is_allowed: true },
+            without([1, 0, 0, 0]),
+        ),
+        (
+            may_connect(30, "network-listen"),
+            Answer::MayConnect { is_allowed: false },
+            without([0; 4]),
+        ),
         // The number `5d1c0a2e-…` begins with the bytes `2e 0a 1c 5d`.
         (
             Request::BootDisk,
@@ -1693,7 +1729,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_0038_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_0039_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),
@@ -1705,6 +1741,7 @@ proptest! {
         check(label, [first, 0, 0, 0]);
         check(FILL, [first, second, third, fourth]);
         check(SET_NAME, [first, second, third, fourth]);
+        check(MAY_CONNECT, [first, second, third, fourth]);
         check(GIVE_MEMORY, [first, second, third, 0]);
     }
 

@@ -766,6 +766,27 @@ impl<C: RootCalls> Root<C> {
         }
     }
 
+    /// Returns whether a client of this program may connect to a name that this program may
+    /// offer. It never changes, so a server has to ask only once for each client.
+    ///
+    /// So a server can offer several names as permissions: a client that came through one of
+    /// them may have the others too, or not.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotAllowed`] if this program may not offer the name.
+    /// - [`Error::NotFound`] if the program does not run, or is no client of this one.
+    pub fn may_connect(&self, client: ProgramNumber, name: Name) -> Result<bool, Failure> {
+        let program = client.get();
+        match self
+            .connection
+            .ask(&Request::MayConnect { program, name })?
+        {
+            Answer::MayConnect { is_allowed } => Ok(is_allowed),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
     /// Returns where the settings of the PCI devices are, or `None` if the firmware does not
     /// say it.
     ///

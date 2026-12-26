@@ -34,7 +34,7 @@ use crate::pci;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(8).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(9).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -149,6 +149,9 @@ pub const GIVE_MORE_PORTS: u16 = 54;
 
 /// The number of [`Request::BootDisk`].
 pub const BOOT_DISK: u16 = 55;
+
+/// The number of [`Request::MayConnect`].
+pub const MAY_CONNECT: u16 = 56;
 
 /// How much of the processor's time the root program has for itself.
 pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
@@ -474,6 +477,13 @@ pub enum Request {
     },
     /// Asks from which disk Hyle has started.
     BootDisk,
+    /// Asks whether a client of the caller may connect to a name that the caller may offer.
+    MayConnect {
+        /// The number of the client.
+        program: u64,
+        /// The name.
+        name: Name,
+    },
 }
 
 /// Reads the arguments of [`Request::GivePorts`] and [`Request::GiveMorePorts`].
@@ -513,6 +523,16 @@ fn decode_fill([program, there, here, size]: [u64; 4]) -> Result<Request, Error>
 /// Reads a name that starts in word 1.
 fn decode_name(message: &Message) -> Result<Name, Error> {
     Name::from_words(message.arguments()?).ok_or(Error::InvalidArgument(Argument::Word1))
+}
+
+/// Reads the number of a program from word 1, and a name that starts in word 2.
+fn decode_program_and_name(message: &Message) -> Result<(u64, Name), Error> {
+    let [program, first, second, third] = message.arguments()?;
+    let name = Name::from_words([first, second, third]);
+    Ok((
+        program,
+        name.ok_or(Error::InvalidArgument(Argument::Word2))?,
+    ))
 }
 
 /// Puts a name into the first three words.
@@ -617,6 +637,10 @@ impl TypedRequest for Request {
                 (GIVE_MORE_PORTS, words)
             }
             Self::BootDisk => (BOOT_DISK, [0; 4]),
+            Self::MayConnect { program, name } => {
+                let [first, second, third] = name.words();
+                (MAY_CONNECT, [*program, first, second, third])
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -731,9 +755,7 @@ impl TypedRequest for Request {
                 Ok(Self::GiveMemory { program, range })
             }
             SET_NAME => {
-                let [program, first, second, third] = message.arguments()?;
-                let name = Name::from_words([first, second, third])
-                    .ok_or(Error::InvalidArgument(Argument::Word2))?;
+                let (program, name) = decode_program_and_name(message)?;
                 Ok(Self::SetName { program, name })
             }
             ALLOW_INSPECT => {
@@ -815,6 +837,10 @@ impl TypedRequest for Request {
             BOOT_DISK => {
                 let [] = message.arguments()?;
                 Ok(Self::BootDisk)
+            }
+            MAY_CONNECT => {
+                let (program, name) = decode_program_and_name(message)?;
+                Ok(Self::MayConnect { program, name })
             }
             _ => Err(Error::UnknownOperation),
         }
@@ -994,6 +1020,11 @@ pub enum Answer {
         /// words are 0 if nobody knows it.
         id: [u64; 2],
     },
+    /// Whether the client may connect to the name.
+    MayConnect {
+        /// The answer. It never changes for this client.
+        is_allowed: bool,
+    },
 }
 
 /// Puts a part of the kernel's text into the words behind its length.
@@ -1104,6 +1135,7 @@ impl TypedAnswer for Answer {
             Self::BootDisk {
                 id: [first, second],
             } => Message::success([*first, *second, 0, 0]),
+            Self::MayConnect { is_allowed } => Message::success([u64::from(*is_allowed), 0, 0, 0]),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -1289,6 +1321,10 @@ impl TypedAnswer for Answer {
             Request::BootDisk => {
                 let id = message.results()?;
                 Ok(Self::BootDisk { id })
+            }
+            Request::MayConnect { .. } => {
+                let is_allowed = decode_flag(message)?;
+                Ok(Self::MayConnect { is_allowed })
             }
         }
     }
