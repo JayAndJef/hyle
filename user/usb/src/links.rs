@@ -16,8 +16,11 @@ use crate::trouble::Trouble;
 
 /// How long after an event the driver looks at the connections, in thousandths of a second.
 const LOOK_TIME: u32 = 1_000;
-/// How often a port is reset until something is connected there.
-const MOST_RESETS: u8 = 3;
+/// How often a port is reset at once, if nothing is connected there afterwards.
+const QUICK_RESETS: u8 = 3;
+/// How many looks the driver leaves out before each further reset. With the one that comes next,
+/// that is 10 seconds.
+const LOOKS_BETWEEN: u8 = 9;
 
 /// What the driver knows about the port of USB 2 at the same hole in the case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +45,8 @@ struct Link {
     /// How often it was reset because its connection has failed, since something was connected the
     /// last time.
     resets: u8,
+    /// How many looks the driver leaves out before the next reset.
+    rest: u8,
     /// Whether the driver has switched it off, because a hub is there.
     is_off: bool,
 }
@@ -66,6 +71,7 @@ impl Links {
             other,
             half: OtherHalf::Empty,
             resets: 0,
+            rest: 0,
             is_off: false,
         });
         Self {
@@ -110,14 +116,26 @@ impl<H: Hardware, C> Usb<H, C> {
             if link.is_off && link.other.is_some() && link.half != OtherHalf::There {
                 self.switch_link_on(link.port);
             }
-            if link.is_off || link.resets >= MOST_RESETS || !self.controller.has_failed(link.port) {
+            if link.is_off || !self.controller.has_failed(link.port) {
                 continue;
             }
-            self.controller.reset_link(link.port);
-            if let Some(link) = self.links.find(link.port) {
-                link.resets += 1;
-            }
             self.links.is_due_again = true;
+            let is_resting = link.rest > 0;
+            if !is_resting {
+                self.controller.reset_link(link.port);
+            }
+            if let Some(link) = self.links.find(link.port) {
+                if is_resting {
+                    link.rest -= 1;
+                } else {
+                    link.resets = link.resets.saturating_add(1);
+                    link.rest = if link.resets < QUICK_RESETS {
+                        0
+                    } else {
+                        LOOKS_BETWEEN
+                    };
+                }
+            }
         }
         if core::mem::take(&mut self.links.is_due_again) {
             self.look_at_links_later();
@@ -138,6 +156,7 @@ impl<H: Hardware, C> Usb<H, C> {
         }
         if look.is_connected {
             link.resets = 0;
+            link.rest = 0;
             // It is on again, such as after it has lost its power.
             link.is_off = false;
         }

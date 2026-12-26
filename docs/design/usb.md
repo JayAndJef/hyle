@@ -95,7 +95,7 @@ A port of USB 3 finds out by itself how to talk to a device, which is called tra
 |---|---|
 | Connected, and on | Nothing. The device needs no reset, because nobody has talked to it yet |
 | Connected, and off | Waits for 1 second, and then resets the port |
-| Nothing connected, and the link is "inactive" or in "compliance mode" | Looks again 1 second after every event, and does a "warm reset", which also begins the training anew. At most 3 times |
+| Nothing connected, and the link is "inactive" or in "compliance mode" | Looks again 1 second after every event, and does a "warm reset", which also begins the training anew. After 3 of them, only every 10 seconds, until something is connected |
 | A hub | Switches off the power of the port. The hub has another half for USB 2 |
 
 **A port without power says nothing,** also not that its hub is gone. So the driver listens to the other half, which is a port of USB 2. The first port of each kind belong together, then the second ones, and so on:

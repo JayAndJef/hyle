@@ -107,16 +107,19 @@ fn each_event_has_its_own_look() {
     assert_eq!(computer.world.get().paper.link_resets.len(), 1);
 }
 
-/// "3 times at most until something is connected there"
+/// "After three of them, it gets another one only every 10 seconds, until something is connected
+/// there."
 #[test]
-fn a_connection_is_reset_3_times_at_most() {
+fn a_connection_that_has_failed_3_times_gets_a_pause() {
     let mut computer = computer();
     computer.plug(&[2], camera(&[Training::Inactive; 9]));
-    computer.wait(30_000);
+    computer.wait(11_000);
     assert_eq!(resets(&computer), (3, 0));
+    computer.wait(19_000);
+    assert_eq!(resets(&computer), (5, 0));
     computer.plug(&[1], Device::camera(Speed::Super));
-    computer.wait(5_000);
-    assert_eq!(resets(&computer), (3, 0));
+    computer.wait(1_500);
+    assert_eq!(resets(&computer), (5, 0));
     computer.pull(&[2]);
     computer.wait(2_000);
     // Something is connected, so everything begins anew.
@@ -125,7 +128,7 @@ fn a_connection_is_reset_3_times_at_most() {
     computer.pull(&[2]);
     computer.plug(&[2], camera(&[Training::Inactive, Training::Compliance]));
     computer.wait(10_000);
-    assert_eq!(resets(&computer), (5, 0));
+    assert_eq!(resets(&computer), (7, 0));
     assert_eq!(computer.log().len(), 3);
     // After that, nothing wakes the driver often.
     computer.calls = 0;
