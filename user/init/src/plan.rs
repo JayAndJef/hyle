@@ -346,7 +346,7 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
             // At least 1 for each.
             lowest_time: 8,
             interrupts: Interrupts::range(USB_INTERRUPTS.0, USB_INTERRUPTS.1).unwrap_or_default(),
-            ..entry(Program::Usb(UsbNumber::FIRST), 55, 20, Memory::Pages(1_600))
+            ..entry(Program::Usb(UsbNumber::FIRST), 54, 20, Memory::Pages(1_600))
         },
         entry(Program::Files, 52, 70, Memory::Share(FILES_SHARE)),
         entry(Program::Pipes, 51, 20, Memory::Pages(2_000)),

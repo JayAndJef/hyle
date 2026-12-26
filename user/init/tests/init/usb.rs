@@ -292,7 +292,7 @@ fn each_controller_gets_a_driver_between_the_disk_and_files() {
         _ => None,
     });
     let priorities: Vec<_> = priorities.take(7).collect();
-    assert_eq!(priorities, [58, 56, 57, 54, 55, 55, 52]);
+    assert_eq!(priorities, [58, 56, 57, 54, 54, 54, 52]);
 
     let running = world.running();
     for (number, interrupt) in [(1, 129), (2, 130)] {
@@ -398,7 +398,7 @@ fn only_controllers_with_xhci_count() {
 
 #[test]
 fn the_settings_say_how_many_are_used() {
-    let text = "usb.interrupts = 140-141\nusb.time = 9\nusb.memory = 500\nusb.priority = 54\n\
+    let text = "usb.interrupts = 140-141\nusb.time = 9\nusb.memory = 500\nusb.priority = 53\n\
                 shell.time = 100\n";
     let (world, _init) = start_with_file(3, text);
     let line = "USB controllers without a driver, because usb.interrupts has no number for them: 1";
@@ -409,10 +409,10 @@ fn the_settings_say_how_many_are_used() {
     assert_eq!(times(&world)["shell/1"], 100);
     assert_eq!(limits(&world)["usb/1"], 250);
     let created = world.requests().into_iter().filter(|request| {
-        matches!(request, programs::Request::Create { priority, .. } if priority.get() == 54)
+        matches!(request, programs::Request::Create { priority, .. } if priority.get() == 53)
     });
-    // The disk and the screen have it too.
-    assert_eq!(created.count(), 4);
+    // `power` has it too.
+    assert_eq!(created.count(), 3);
 }
 
 /// The firmware goes on imitating a PS/2 keyboard then, so `init` must not touch them.
@@ -700,6 +700,12 @@ fn a_reset_works_also_without_a_disk() {
     let mut init = start_with(&world, archive(""));
     end_driver(&world, &mut init, "usb/1", 1);
     assert_eq!(story(&world, 1), "serve, back, reset, back, serve");
+
+    // If `pci` ends meanwhile, that is no failed reset.
+    world.notes.borrow_mut().ends_at_usb_reset = Some("pci");
+    end_driver(&world, &mut init, "usb/1", 1);
+    assert_eq!(drivers(&world), ["usb/1"]);
+    assert!(!world.notes.borrow().log.contains("cannot be reset"));
 }
 
 #[test]
