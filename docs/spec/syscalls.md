@@ -177,7 +177,7 @@ Check: `slot` holds a Page or a PageTable: `EmptySlot`, `WrongKind`.
 
 `attach(thread, index, source)` gives a Thread the capability it needs to run. It puts a copy of `source` into slot `index` of the Thread. If that slot held something, it is deleted first. The copy is a child of `source`, so revoking `source` takes it away again.
 
-This works in every state of the Thread. If it is the caller, the change applies when the call returns.
+This works in every state of the Thread. If it is the caller, the change applies when the call returns. If the caller is [marked as untrusted](untrusted-programs.md#the-mark), the Thread is marked too, because it can now run what the caller has prepared.
 
 Checks, in order:
 
