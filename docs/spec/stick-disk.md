@@ -12,7 +12,7 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 
 **Why it is not a part of [`stick`](stick.md):** that one reads whatever somebody plugs in, and can crash on a damaged stick. Then only `/usb` is gone. If it served `/home` too, a second stick could take the files of the user away.
 
-**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, card readers with several slots, of which only the first one is looked at, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, or from a stick at [a USB controller of an older kind](init.md#usb-controllers), of which another stick is a complete copy. It then uses the copy.
+**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, card readers with several slots, of which only the first one is looked at, noticing that somebody has changed the card for an exact copy if the message about it is lost on the line, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, or from a stick at [a USB controller of an older kind](init.md#usb-controllers), of which another stick is a complete copy. It then uses the copy.
 
 ## Which stick
 
