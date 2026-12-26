@@ -16,14 +16,6 @@ use crate::world::World;
 /// The number of the file server.
 pub const FILES: u64 = 52;
 
-/// What a job has returned: its three values, and what it has left in the buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Done {
-    pub values: [u64; 3],
-    pub path: String,
-    pub data: Vec<u8>,
-}
-
 /// What is at a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -126,14 +118,6 @@ impl Files {
 
     pub fn world(&self) -> &World {
         &self.0.world
-    }
-
-    pub fn number(&self) -> u64 {
-        self.0.number
-    }
-
-    pub fn buffer(&self) -> &Mapping {
-        &self.0.buffer
     }
 
     /// The number of the stick in the next jobs.

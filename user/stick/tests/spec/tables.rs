@@ -15,9 +15,10 @@ use crate::start::{all_are_refused, check_later, with_stick};
 /// How many sectors a small file system with FAT16 has.
 const SIZE: u32 = 8_192;
 
-/// Puts file systems of 4 MiB into a stick of 16 MiB. Everything else there is junk.
+/// Puts file systems of 4 MiB into a stick of 15 MiB. Everything else there is junk.
+/// (From 16 MiB on, the allocator would touch every Page of the imitated kernel.)
 fn stick_with(volumes: &[(u32, Vec<u8>)]) -> Vec<u8> {
-    let mut bytes = pattern(16 << 20, 9);
+    let mut bytes = pattern(15 << 20, 9);
     // No table yet, and nothing that looks like one.
     bytes[..34 * 512].fill(0);
     let end = bytes.len() - 33 * 512;
@@ -362,7 +363,7 @@ fn damage_outside_of_the_file_system() {
     };
     write_mbr(&mut bytes, &[entry]);
     let mut stick = with_area(bytes, 2_048);
-    stick.bad_sectors = 20_000..32_768;
+    stick.bad_sectors = 20_000..30_720;
     with_stick(stick, |files, _, _| async move {
         assert_eq!(files.read_all("long name.text").await, Ok(pattern(5_000, 3)));
         assert_eq!(files.look_up("nothing").await, Err(Error::NotFound));

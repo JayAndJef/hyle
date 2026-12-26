@@ -149,8 +149,7 @@ impl Driver {
                 self.0.last_device.set(number);
                 let (maker, model) = {
                     let mut stick = stick.borrow_mut();
-                    stick.is_gone = false;
-                    stick.is_forgotten = false;
+                    stick.power_on();
                     (stick.maker, stick.model)
                 };
                 let request = Request::Arrived {
