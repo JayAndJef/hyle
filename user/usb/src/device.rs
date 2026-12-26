@@ -1,0 +1,211 @@
+//! The devices that the driver knows, and in which state each one is.
+
+use crate::descriptors::{Endpoint, HubFacts, Names};
+use crate::keys::Keys;
+use crate::path::Path;
+use crate::speed::Speed;
+use crate::timer::Timer;
+
+/// A device at a port. It is in the list as long as it is connected.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Device {
+    /// Where it is.
+    pub(crate) path: Path,
+    /// When it came, or when it failed the last time. The lowest number is next.
+    pub(crate) order: u64,
+    /// How many attempts have failed.
+    pub(crate) failures: u8,
+    /// What happens with it.
+    pub(crate) state: State,
+    /// The number of its place, while it has one.
+    pub(crate) place: Option<usize>,
+    /// How fast it is. Only right after a reset of its port.
+    pub(crate) speed: Speed,
+    /// Which device it is, once it has said so.
+    pub(crate) names: Names,
+    /// Whether its port is on. While nobody uses it, it must be off, because the device could
+    /// answer in the place of another one.
+    pub(crate) is_on: bool,
+    /// Whether the log says that it works.
+    pub(crate) is_known: bool,
+}
+
+/// What happens with a device.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum State {
+    /// It has just come, and must stay for a while.
+    New(Timer),
+    /// It has stayed. The driver has asked its hub whether that is really so.
+    Checked,
+    /// It waits for its turn.
+    Waiting,
+    /// It is being made ready.
+    Preparing(Preparing),
+    /// It is a keyboard that works.
+    Keyboard(Keyboard),
+    /// It is a hub that works.
+    Hub(Hub),
+    /// It is left alone until it is pulled out, or until there is room if the flag is set.
+    Ignored(bool),
+}
+
+/// A device that is being made ready.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Preparing {
+    /// The time for all of it.
+    pub(crate) timer: Timer,
+    /// What comes next, or is in progress.
+    pub(crate) step: Step,
+    /// How long a packet of endpoint 0 can be.
+    pub(crate) packet: u8,
+    /// How it will be used, once the driver knows.
+    pub(crate) plan: Option<Plan>,
+}
+
+/// How long an attempt may take, in thousandths of a second.
+const ATTEMPT_TIME: u32 = 5_000;
+
+impl Preparing {
+    /// Begins an attempt.
+    pub(crate) fn new(now: u64) -> Self {
+        Self {
+            timer: Timer::new(now, ATTEMPT_TIME),
+            step: Step::ResetPort,
+            packet: 0,
+            plan: None,
+        }
+    }
+}
+
+/// How a device will be used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plan {
+    /// The number of its configuration.
+    pub(crate) configuration: u8,
+    /// Where the reports come from.
+    pub(crate) endpoint: Endpoint,
+    /// The number of the interface if it is a keyboard. Otherwise it is a hub.
+    pub(crate) interface: Option<u8>,
+    /// What the hub says about itself.
+    pub(crate) hub: Option<HubFacts>,
+}
+
+/// The steps in which a device gets ready, in this order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Step {
+    /// Its port must be reset.
+    ResetPort,
+    /// Its port is being reset.
+    PortReset(Timer),
+    /// It rests after that.
+    RestAfterReset(Timer),
+    /// The controller gives it a slot.
+    TakeSlot,
+    /// The controller gives it an address.
+    SetAddress,
+    /// It rests after that.
+    RestAfterAddress(Timer),
+    /// It sends the start of its description.
+    ReadStart,
+    /// The controller hears how long the packets can be.
+    SetPacketSize,
+    /// It sends the whole description.
+    ReadDevice,
+    /// It sends the start of its configuration.
+    ReadHead,
+    /// It sends this many bytes of its configuration.
+    ReadConfiguration(u16),
+    /// The controller begins to use the endpoint for reports of a keyboard.
+    AddKeyboard,
+    /// The device begins to use its configuration.
+    Choose,
+    /// A hub describes itself.
+    ReadHub,
+    /// The controller begins to use the endpoint for reports of a hub.
+    AddHub,
+    /// A keyboard chooses the "boot" protocol.
+    BootProtocol,
+    /// A keyboard reports only changes from now on.
+    OnlyChanges,
+}
+
+impl Step {
+    /// Returns the time of this step, if it has one of its own. Commands and requests have theirs
+    /// elsewhere.
+    pub(crate) const fn timer(&mut self) -> Option<&mut Timer> {
+        match self {
+            Self::PortReset(timer)
+            | Self::RestAfterReset(timer)
+            | Self::RestAfterAddress(timer) => Some(timer),
+            _ => None,
+        }
+    }
+}
+
+/// A keyboard that works.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Keyboard {
+    /// Where the reports come from.
+    pub(crate) endpoint: Endpoint,
+    /// The keys that are held down.
+    pub(crate) keys: Keys,
+    /// How many reports in a row have failed.
+    pub(crate) errors: u8,
+}
+
+/// A hub that works.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hub {
+    /// Where the reports come from.
+    pub(crate) endpoint: Endpoint,
+    /// How long its ports need until their power is there, in thousandths of a second.
+    pub(crate) power_time: u16,
+    /// All ports that count. Bit 1 stands for port 1.
+    pub(crate) ports: u16,
+    /// The ports that need power.
+    pub(crate) without_power: u16,
+    /// The ports that are waiting for it.
+    pub(crate) powered: u16,
+    /// Until when they wait.
+    pub(crate) power_timer: Option<Timer>,
+    /// The ports to look at. Bit 0 stands for the hub itself.
+    pub(crate) unseen: u16,
+    /// What was seen last, while the hub hears that the driver knows of the changes.
+    pub(crate) seen: Option<Seen>,
+    /// The request that the hub has.
+    pub(crate) question: Option<Question>,
+    /// How many reports in a row have failed.
+    pub(crate) errors: u8,
+    /// How many requests in a row have failed.
+    pub(crate) failures: u8,
+}
+
+/// How a port of a hub is, or the hub itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    /// The port, or 0 for the hub.
+    pub(crate) port: u8,
+    /// How it is.
+    pub(crate) status: u16,
+    /// What has changed since the last look.
+    pub(crate) changes: u16,
+    /// Those changes of which the hub has not heard yet that the driver knows them.
+    pub(crate) to_clear: u16,
+}
+
+/// A request to a hub that works.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Question {
+    /// Forgets a request to the slow device with this place.
+    Forget(usize),
+    /// Switches a port off.
+    Disable(u8),
+    /// Resets a port.
+    Reset(u8),
+    /// Gives a port power.
+    Power(u8),
+    /// Says how a port is, or with 0 how the hub is.
+    Look(u8),
+    /// Hears that the driver knows of the change with this bit.
+    Clear(u8),
+}

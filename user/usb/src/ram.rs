@@ -1,0 +1,139 @@
+//! The RAM that the controller can use too.
+//!
+//! The driver gets it in pieces of 4 Pages, because it can have only 63 pieces, and never gives any
+//! back. It names each Page by a number.
+
+use alloc::vec::Vec;
+
+use protocol::Failure;
+use protocol::memory::Pages;
+use runtime::root::{DevicePages, Root, RootCalls};
+
+/// How many Pages a piece has.
+const PIECE: u16 = 4;
+/// The same as a type.
+const PAGES: Pages = match Pages::new(4) {
+    Some(pages) => pages,
+    None => panic!("4 Pages are allowed"),
+};
+/// How many bytes a Page has.
+pub(crate) const PAGE: u16 = 4_096;
+
+/// One Page, by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Frame(u16);
+
+impl Frame {
+    /// Returns the Page with this number. The first one is 0.
+    pub(crate) const fn new(number: u16) -> Self {
+        Self(number)
+    }
+}
+
+/// All RAM of the controller.
+///
+/// The driver names only places that exist. So a read outside returns 0, and a write there does
+/// nothing.
+#[derive(Debug)]
+pub(crate) struct Ram {
+    /// The pieces, in the order in which the driver has got them.
+    pieces: Vec<DevicePages>,
+}
+
+impl Ram {
+    /// Gets at least so many Pages. They are full of zeros.
+    ///
+    /// # Errors
+    /// Those of [`Root::device_pages`].
+    pub(crate) fn new(root: &Root<impl RootCalls>, pages: u16) -> Result<Self, Failure> {
+        let pieces = (0..pages.div_ceil(PIECE)).map(|_| root.device_pages(PAGES));
+        let pieces = pieces.collect::<Result<_, _>>()?;
+        Ok(Self { pieces })
+    }
+
+    /// Returns whether all of it lies below 4 GiB for the controller.
+    pub(crate) fn is_low(&self) -> bool {
+        let size = u64::from(PIECE) * u64::from(PAGE);
+        let mut pieces = self.pieces.iter();
+        pieces.all(|piece| piece.device().get().saturating_add(size) <= 1 << 32)
+    }
+
+    /// Returns the piece of a Page, and the place of a byte of the Page there.
+    fn find(&self, frame: Frame, place: u16) -> Option<(&DevicePages, u64)> {
+        let piece = self.pieces.get(usize::from(frame.0 / PIECE))?;
+        let start = u64::from(frame.0 % PIECE) * u64::from(PAGE);
+        Some((piece, start + u64::from(place)))
+    }
+
+    /// Returns the address of a byte for the controller.
+    pub(crate) fn address(&self, frame: Frame, place: u16) -> u64 {
+        let found = self.find(frame, place);
+        found.map_or(0, |(piece, place)| piece.device().get() + place)
+    }
+
+    /// Reads 32 bits in one step. `place` is a multiple of 4.
+    pub(crate) fn read(&self, frame: Frame, place: u16) -> u32 {
+        let word = self
+            .find(frame, place)
+            .and_then(|(piece, place)| piece.read_word(place).ok());
+        word.unwrap_or_default()
+    }
+
+    /// Writes 32 bits in one step. `place` is a multiple of 4.
+    pub(crate) fn write(&self, frame: Frame, place: u16, value: u32) {
+        if let Some((piece, place)) = self.find(frame, place) {
+            // Every place exists.
+            let _ = piece.write_word(place, value);
+        }
+    }
+
+    /// Writes several times 32 bits, one behind the other.
+    pub(crate) fn write_all(&self, frame: Frame, place: u16, values: &[u32]) {
+        for (place, value) in (place..PAGE).step_by(4).zip(values) {
+            self.write(frame, place, *value);
+        }
+    }
+
+    /// Writes 64 bits, as two halves.
+    pub(crate) fn write_long(&self, frame: Frame, place: u16, value: u64) {
+        self.write_all(frame, place, &halves(value));
+    }
+
+    /// Fills `count` times 32 bits with zeros.
+    pub(crate) fn clear(&self, frame: Frame, place: u16, count: usize) {
+        for place in (place..PAGE).step_by(4).take(count) {
+            self.write(frame, place, 0);
+        }
+    }
+
+    /// Copies bytes out.
+    pub(crate) fn copy(&self, frame: Frame, place: u16, bytes: &mut [u8]) {
+        if let Some((piece, place)) = self.find(frame, place) {
+            // Every place exists.
+            let _ = piece.read(place, bytes);
+        }
+    }
+
+    /// Keeps the order of what comes before and after, for the controller too.
+    pub(crate) fn keep_order(&self) {
+        if let Some(piece) = self.pieces.first() {
+            piece.keep_order();
+        }
+    }
+}
+
+/// Returns the lower and the higher 32 bits.
+pub(crate) const fn halves(value: u64) -> [u32; 2] {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    [
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g, h]),
+    ]
+}
+
+/// Puts the lower and the higher 32 bits together.
+pub(crate) const fn long(low: u32, high: u32) -> u64 {
+    let [a, b, c, d] = low.to_le_bytes();
+    let [e, f, g, h] = high.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
