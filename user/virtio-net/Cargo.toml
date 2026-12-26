@@ -1,0 +1,31 @@
+[package]
+name = "virtio-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["dep:driver-clock", "runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "virtio-net-driver"
+path = "src/bin/driver.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+driver-clock = { path = "../driver-clock", optional = true }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime" }
+virtio = { path = "../virtio" }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+
+[lints]
+workspace = true

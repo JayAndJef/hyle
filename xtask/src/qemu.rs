@@ -1463,7 +1463,7 @@ const TEST_FILES: [(&str, &str); 5] = [
 ];
 
 /// The programs that `init` starts, and `init` itself.
-const FILES: [(&str, &str); 18] = [
+const FILES: [(&str, &str); 19] = [
     ("init", "init"),
     ("log", "log-server"),
     ("clock", "clock-server"),
@@ -1473,6 +1473,7 @@ const FILES: [(&str, &str); 18] = [
     ("stick", "stick-server"),
     ("stick-disk", "stick-disk-server"),
     ("usb", "usb-server"),
+    ("virtio-net", "virtio-net-driver"),
     ("files", "files-server"),
     ("pipes", "pipes-server"),
     ("power", "power-server"),

@@ -37,6 +37,7 @@ members = [
     "user/tools",
     "user/usb",
     "user/virtio",
+    "user/virtio-net",
     "xtask",
 ]
 
