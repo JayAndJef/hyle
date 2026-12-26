@@ -130,7 +130,10 @@ fn the_length_of_a_list_takes_1_to_4_bytes() {
         assert_eq!(kinds_of(&definition), Some((5, 6)), "{width} bytes");
     }
     // Lists that need so many bytes. The two numbers come first, then a long text.
-    for (width, length) in [(1, 40), (2, 100), (2, 4_000), (3, 5_000), (4, 1_100_000)] {
+    // Miri takes more than half an hour for the longest one, and no unsafe code runs here.
+    let lists = [(1, 40), (2, 100), (2, 4_000), (3, 5_000), (4, 1_100_000)];
+    let count = if cfg!(miri) { 4 } else { 5 };
+    for &(width, length) in &lists[..count] {
         let text = [&[0x0d][..], &vec![b'a'; length], &[0]].concat();
         let definition = Definition {
             width,

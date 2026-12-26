@@ -837,10 +837,16 @@ mod tests {
 
     #[test]
     fn the_start_looks_the_same_whenever_it_is_drawn() {
-        for (columns, rows) in [(40, 12), (7, 3), (240, 75)] {
+        // Miri is slow, and no unsafe code runs here.
+        let (sizes, lines) = if cfg!(miri) {
+            (&[(40, 12), (7, 3)][..], 60)
+        } else {
+            (&[(40, 12), (7, 3), (240, 75)][..], 400)
+        };
+        for &(columns, rows) in sizes {
             let mut often = Paper::new(columns, rows);
             let mut record = Record::new();
-            for number in 0..400 {
+            for number in 0..lines {
                 record.write(&"ab c".repeat(number % 23));
                 record.end();
                 record.draw_start(columns, rows, &mut often);
