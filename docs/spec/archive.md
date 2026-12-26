@@ -12,7 +12,7 @@ All numbers have 64 bits, with the lowest byte first.
 
 | Bytes | Hold |
 |---|---|
-| 0 to 7 | `0x6c6f_634f_5341_0001`: "locOSA" and the version of this format |
+| 0 to 7 | `0x6879_6c65_4100_0001`: "hyleA" and the version of this format |
 | 8 to 15 | How many files there are, from 0 to 256 |
 | 16 and up | One entry of 40 bytes for each file |
 

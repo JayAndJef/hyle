@@ -1,6 +1,6 @@
 # Terminals
 
-A terminal is the place where a person and programs exchange text. Programs print into it, and read what is typed. locOS has four, and each one fills the whole [screen](screen.md) when it is visible.
+A terminal is the place where a person and programs exchange text. Programs print into it, and read what is typed. Hyle has four, and each one fills the whole [screen](screen.md) when it is visible.
 
 Each terminal is a program of its own, so if one crashes, the others go on. They offer the services `terminal/1` to `terminal/4`, and speak protocol 7, version 1, together with [streams](streams.md). What holds for all servers is in [The protocol for servers](protocol.md).
 

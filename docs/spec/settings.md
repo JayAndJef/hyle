@@ -1,6 +1,6 @@
 # Settings
 
-Settings are lines of text in two files. [`init`](init.md) reads both when locOS starts, and hands each server and shell [its part](start-page.md#settings-for-servers). A change counts from the next start.
+Settings are lines of text in two files. [`init`](init.md) reads both when Hyle starts, and hands each server and shell [its part](start-page.md#settings-for-servers). A change counts from the next start.
 
 | File | For | Where it is |
 |---|---|---|
@@ -25,7 +25,7 @@ prompt = "> "
 - If a name comes twice, the last one with a right value counts.
 - A value that is a single `"` is this character.
 
-**A mistake never keeps locOS from starting.** For a line that is no setting, a name that nobody knows, or a value that makes no sense, `init` writes the file, the number of the line and the reason to the log. The value that is built in counts then. If the file is too long or not UTF-8, all of it is ignored.
+**A mistake never keeps Hyle from starting.** For a line that is no setting, a name that nobody knows, or a value that makes no sense, `init` writes the file, the number of the line and the reason to the log. The value that is built in counts then. If the file is too long or not UTF-8, all of it is ignored.
 
 ## Settings of the user
 

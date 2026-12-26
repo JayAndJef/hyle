@@ -1,6 +1,6 @@
 # The shell
 
-The shell reads commands from a [terminal](terminal.md) and starts programs. locOS has one for each terminal. It offers no service.
+The shell reads commands from a [terminal](terminal.md) and starts programs. Hyle has one for each terminal. It offers no service.
 
 **The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash, with [three exceptions](#where-it-differs-from-bash). Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
 
