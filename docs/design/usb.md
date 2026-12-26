@@ -67,6 +67,24 @@ After a reset, each device answers at the address 0. Two of them would answer to
 
 **Right before the reset, the driver looks at the port once more.** The device can have waited for its turn for seconds, and somebody can have exchanged it. The port remembers that something has changed, and then the new device must stay for 100 ms first.
 
+**An address is free only when nobody answers there any more.** When the driver stops using a device, that one keeps its address as long as it hears everything. If the controller forgot it at once, the next device could get the same address, and both would answer. So the order is:
+
+| Step | Who | Does |
+|---|---|---|
+| 1 | Driver | Takes the place from the device, and stops its endpoints |
+| 2 | Hub, or the controller at a port of its own | Switches the port off. A hub may be busy, and do that later |
+| 3 | Controller | Forgets the device. Now the address is free, and so is the place |
+
+Step 3 waits only for step 2, and that always ends:
+
+| What happens | The place then waits for |
+|---|---|
+| The device, or a hub before it, is pulled out | Nothing |
+| The hub before it does not do its work, so the driver drops the hub too | The port of this hub. A port of the controller comes at the end of each such chain |
+| A port of the controller is still on after the driver has written that it should be off | That port, for 1 second at most. The driver looks every 10 ms, because there is no event for it |
+
+If the command that gives an address has failed, the device can have the address all the same. So the driver treats it like one that has it. Only a device for which this command was never given waits for nothing.
+
 **A port of USB 3 is different.** There, each packet goes only to the port for which it is, so nobody can answer in the place of another device. And a port that is switched off says that nothing is connected. If the driver switched off the port of a device that it does not use, it would never hear that somebody has pulled it out. So such a port stays on.
 
 ## Ports of USB 3
@@ -220,6 +238,7 @@ Both controllers are stricter than a real one. At least one of them fails the te
 - gives a command with a wrong field, or one that the device cannot take in its state,
 - resets a port with a device that has not been there for 100 ms,
 - lets two devices answer at the address 0,
+- lets the controller forget a device that still answers at its address,
 - calls `done` while the controller can still use the RAM,
 - goes on after an error although the two sides count differently.
 

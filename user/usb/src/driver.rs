@@ -99,6 +99,8 @@ const HAS_NO_ADDRESS: u32 = 1 << 2;
 const STAY_TIME: u32 = 100;
 /// How long the controller may take for a command.
 const COMMAND_TIME: u32 = 1_000;
+/// How long a port of the controller may take to go off.
+const PORT_TIME: u32 = 1_000;
 /// How long it may take to give a command up.
 const ABORT_TIME: u32 = 5_000;
 /// How often the command to forget a device may be given up.
@@ -836,9 +838,7 @@ impl<H: Hardware, C> Usb<H, C> {
             }
             State::New(_) | State::Waiting | State::Ignored(_) => {
                 if device.is_on && path.hub().is_none() {
-                    self.controller.disable_port(path.root());
-                    self.change(path, |device| device.is_on = false);
-                    return Ok(true);
+                    return Ok(self.switch_root_port_off(device, now));
                 }
             }
             State::Preparing(_) | State::Keyboard(_) | State::Hub(_) | State::Stick(_)
@@ -863,6 +863,47 @@ impl<H: Hardware, C> Usb<H, C> {
             State::Hub(hub) => return Ok(self.tend_hub(device, hub, now)),
         }
         Ok(false)
+    }
+
+    /// Switches off the port of the controller where an unused device is. Returns whether something
+    /// has changed.
+    fn switch_root_port_off(&mut self, device: Device, now: u64) -> bool {
+        let (path, port) = (device.path, device.path.root());
+        if device.switching.is_none() {
+            self.controller.disable_port(port);
+        }
+        // If the port never goes off, waiting for ever would keep all others from their turn.
+        let is_late = |timer| self.is_over(timer, now);
+        if !self.controller.is_on(port) || device.switching.is_some_and(is_late) {
+            self.note_port_off(path);
+            return true;
+        }
+        if device.switching.is_some() {
+            return false;
+        }
+        // While this time is running, the driver looks every 10 ms.
+        let timer = self.begin(PORT_TIME);
+        self.change(path, |device| device.switching = Some(timer));
+        true
+    }
+
+    /// Notes that a port is off, so nobody there answers any more. The controller can forget the
+    /// device now.
+    pub(crate) fn note_port_off(&mut self, path: Path) {
+        self.change(path, |device| {
+            device.is_on = false;
+            device.switching = None;
+        });
+        self.move_open_ports(|port| port == path, None);
+    }
+
+    /// Lets the places that wait for one of these ports wait for another one, or for none.
+    fn move_open_ports(&mut self, is_meant: impl Fn(Path) -> bool, new: Option<Path>) {
+        for place in &mut self.places {
+            if place.open_port.is_some_and(&is_meant) {
+                place.open_port = new;
+            }
+        }
     }
 
     /// Asks a device for its next report, if its endpoint has nothing to do.
@@ -926,6 +967,11 @@ impl<H: Hardware, C> Usb<H, C> {
         let timer = self.begin(COMMAND_TIME);
         let [entry] = self.commands.push(&self.ram, [entry]);
         self.controller.ring(0, 0);
+        if order == Order::SetAddress
+            && let Some(place) = self.places.get_mut(number)
+        {
+            place.may_have_address = true;
+        }
         self.command = Some(Command {
             place: number,
             order,
@@ -1030,6 +1076,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 speed: Speed::Full,
                 names: Names::default(),
                 is_on: look.is_enabled && !is_usb3,
+                switching: None,
                 is_fresh: true,
                 is_known: false,
                 server_ends: 0,
@@ -1079,17 +1126,28 @@ impl<H: Hardware, C> Usb<H, C> {
         device.place.and_then(|number| self.places.get(number))
     }
 
-    /// Takes the place from a device. The controller forgets the device as soon as possible.
+    /// Takes the place from a device. The controller forgets the device as soon as its port is off.
     fn leave_place(&mut self, path: Path) {
         let mut number = None;
-        self.change(path, |device| number = device.place.take());
+        let mut is_on = false;
+        self.change(path, |device| {
+            number = device.place.take();
+            is_on = device.is_on;
+        });
         if let Some(place) = number.and_then(|number| self.places.get_mut(number)) {
-            place.leave();
+            place.leave(is_on.then_some(path));
         }
     }
 
     /// Forgets a device that was pulled out, and all behind it.
     pub(crate) fn forget(&mut self, path: Path) {
+        self.drop_devices(path);
+        // Nobody is there who could answer.
+        self.move_open_ports(|port| port.is_at_or_behind(path), None);
+    }
+
+    /// Takes a device and all behind it from the list.
+    fn drop_devices(&mut self, path: Path) {
         while let Some(device) = self.last_behind(path) {
             self.let_go(device.path);
             self.part_with(device.path);
@@ -1133,12 +1191,18 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Ends all that others do with a device, and forgets what is behind it.
+    ///
+    /// If it is a hub, whatever is behind it is still there and hears everything, until the port of
+    /// the hub itself is off. Nobody can switch off the ports behind it one by one any more.
     fn stop_using(&mut self, path: Path) {
         for port in 1..=LAST_PORT {
             if let Some(path) = path.behind(port) {
-                self.forget(path);
+                self.drop_devices(path);
             }
         }
+        let is_on = self.device(path).is_some_and(|device| device.is_on);
+        let is_behind = |port: Path| port != path && port.is_at_or_behind(path);
+        self.move_open_ports(is_behind, is_on.then_some(path));
         self.let_go(path);
         self.part_with(path);
     }
@@ -1220,6 +1284,9 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Calls this for each time that is running.
     fn each_timer(&mut self, mut change: impl FnMut(&mut Timer)) {
         for device in &mut self.devices {
+            if let Some(timer) = &mut device.switching {
+                change(timer);
+            }
             match &mut device.state {
                 State::New(timer) => change(timer),
                 State::Preparing(preparing) => {
@@ -1366,7 +1433,12 @@ impl<H: Hardware, C> Usb<H, C> {
         let is_addressing = self
             .command
             .is_some_and(|command| command.order == Order::SetAddress && !command.is_over);
-        let has_place = self.places.iter().any(|place| place.usage == Use::Free);
+        // A place whose device is not forgotten yet is worth waiting for. Otherwise the attempt could
+        // fail because the controller has no room.
+        let used = self.places.iter().filter(|place| place.usage != Use::Free);
+        let is_full = used.count() >= usize::from(self.controller.slots.min(PLACES));
+        let has_place = self.places.iter().any(|place| place.usage == Use::Free)
+            && !(is_full && self.places.iter().any(Place::is_leaving));
         if !self.has_clock || !has_place || is_addressing || self.devices.iter().any(is_in_the_way)
         {
             return false;

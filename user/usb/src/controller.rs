@@ -708,9 +708,15 @@ impl<P: Page> Controller<P> {
 
     /// Switches a port off, so that its device hears nothing any more.
     pub(crate) fn disable_port(&self, port: u8) {
-        if self.port(port) & IS_ENABLED != 0 {
+        if self.is_on(port) {
             self.write_port(port, IS_ENABLED);
         }
+    }
+
+    /// Returns whether a port is on. After [`disable_port`](Self::disable_port), that can take a
+    /// while to change, and there is no event for it (section 5.4.8, bit PED).
+    pub(crate) fn is_on(&self, port: u8) -> bool {
+        self.port(port) & IS_ENABLED != 0
     }
 }
 

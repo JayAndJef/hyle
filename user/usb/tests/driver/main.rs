@@ -8,6 +8,7 @@
 //! | `world` | Everything around the driver: time, the clock, the keyboard server and the log |
 //! | `getting_ready` | The controller at the start, and all reasons for an end |
 //! | `devices` | New devices, hubs, and pulling something out at each moment |
+//! | `addresses` | When the controller may forget a device whose port is still on |
 //! | `errors` | Requests, reports and commands that fail or hang |
 //! | `ports` | Ports of USB 3, whose connections can fail |
 //! | `sticks` | Orders for sticks, and everything that can go wrong with them |
@@ -23,6 +24,7 @@
     reason = "a test fails by panicking"
 )]
 
+mod addresses;
 mod bus;
 mod devices;
 mod errors;

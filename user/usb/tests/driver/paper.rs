@@ -70,6 +70,8 @@ pub struct Build {
     pub slot_type: u8,
     /// Whether a hub is in the controller behind its ports of USB 2.
     pub has_inner_hub: bool,
+    /// How long a port of USB 2 needs to go off, in microseconds.
+    pub off_time: u64,
     pub switches_power: bool,
     /// Whether it can send messages with a table (MSI-X), and with its settings (MSI).
     pub has_table: bool,
@@ -108,6 +110,7 @@ impl Default for Build {
             speeds: None,
             slot_type: 0,
             has_inner_hub: false,
+            off_time: 0,
             switches_power: true,
             has_table: true,
             has_message: true,
@@ -195,6 +198,8 @@ enum Action {
     HasStarted,
     FirmwareGivesAway,
     PortIsReset(u8, u64),
+    /// This port goes off, if no other device has come since.
+    PortIsOff(u8, u64),
     /// The training of a connection is over, or the reset of one.
     Trained(u8, u64),
     LinkIsReset(u8, u64),
@@ -247,6 +252,9 @@ struct Slot {
     way: Way,
     /// Which device has got the address.
     device: u64,
+    /// The device that the controller has tried to give an address. It can have it, whatever the
+    /// controller knows.
+    tried: Option<u64>,
     address: u8,
     is_addressed: bool,
     is_hub: bool,
@@ -484,6 +492,12 @@ impl Paper {
             Action::HasStarted => self.status &= !HALTED,
             Action::FirmwareGivesAway => self.firmware[0] &= !(1 << 16),
             Action::PortIsReset(port, number) => self.finish_port_reset(port, number),
+            Action::PortIsOff(port, number) => {
+                let port = &mut self.ports[usize::from(port)];
+                if port.reset == number {
+                    port.bits &= !ENABLED;
+                }
+            }
             Action::Trained(port, number) => self.finish_training(port, number),
             Action::LinkIsReset(port, number) => self.finish_link_reset(port, number),
             Action::Command(number) => {
@@ -1259,7 +1273,13 @@ impl Paper {
         bits |= value & POWER;
         if value & ENABLED != 0 {
             assert_eq!(value & RESETS, 0);
-            bits &= !ENABLED;
+            if self.build.off_time == 0 {
+                bits &= !ENABLED;
+            } else {
+                // Section 5.4.8: nothing tells when this has happened.
+                let reset = self.ports[number].reset;
+                self.later(self.build.off_time, Action::PortIsOff(number as u8, reset));
+            }
         }
         if value & RESETS != 0 {
             assert_ne!(old & POWER, 0);
@@ -1383,6 +1403,15 @@ impl Paper {
                 device.each_reachable(&vec![number], visit);
             }
         }
+    }
+
+    /// Returns whether one of these devices of USB 2 hears what is said on the bus.
+    fn reaches_slow(&self, is_meant: impl Fn(&Device) -> bool) -> bool {
+        let mut is_there = false;
+        self.each_reachable(&mut |_, device| {
+            is_there |= !device.speed.is_usb3() && is_meant(device);
+        });
+        is_there
     }
 
     /// Returns whether this device hears what is said on the bus, at this address.
@@ -1610,6 +1639,7 @@ impl Paper {
                 kind,
                 way: Vec::new(),
                 device: 0,
+                tried: None,
                 address: 0,
                 is_addressed: false,
                 is_hub: false,
@@ -1668,6 +1698,14 @@ impl Paper {
                 "the hub still has a job of this device"
             );
         }
+        // The address is free now, and the next device can get it.
+        let tried = self.slots[&slot].tried;
+        let is_meant = |device: &Device| Some(device.id) == tried && device.address == slot + 20;
+        let is_deaf = !self.reaches_slow(is_meant);
+        assert!(
+            is_deaf || self.has_lying_hub,
+            "the device of the slot {slot} still answers at its address"
+        );
         self.slots.remove(&slot);
         self.disown(What::Context(slot));
         self.disown(What::Entry(slot));
@@ -1834,6 +1872,9 @@ impl Paper {
             return Some(4);
         };
         assert_eq!(found, way, "another device answers");
+        let is_taken = self.reaches_slow(|device| device.address == slot + 20);
+        assert!(!is_taken || self.has_lying_hub, "two devices, one address");
+        self.slots.get_mut(&slot).unwrap().tried = Some(id);
         let device = self.device(&way).unwrap();
         let expected: &[u16] = match device.speed {
             Speed::Low => &[8],
