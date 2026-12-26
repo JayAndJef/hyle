@@ -222,7 +222,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 }
             }
             Question::Power(port) => {
-                self.note_power();
+                self.look_anew();
                 let timer = self.begin(hub.power_time.into());
                 self.change_hub(path, |hub| {
                     hub.without_power &= !(1 << port);
