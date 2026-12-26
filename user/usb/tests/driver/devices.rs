@@ -184,6 +184,25 @@ fn each_device_gets_a_ring_that_begins_anew() {
     }
 }
 
+/// A keyboard goes, and another one comes after the driver has looked at the port, and before it
+/// tells the hub that it knows of the change. The hub never reports the second one.
+#[test]
+fn a_change_behind_a_hub_can_hide_another_one() {
+    let mut computer = Computer::new(Build::default());
+    computer.plug(&[5], Device::hub(Speed::High, 4));
+    computer.plug(&[5, 2], Device::keyboard());
+    computer.wait(1_500);
+    computer.try_keyboard(&[5, 2]);
+    {
+        let mut world = computer.world.get();
+        let port = world.paper.device(&[5]).unwrap().port(2).unwrap();
+        port.early = Some(Box::new(Device::keyboard()));
+    }
+    computer.pull(&[5, 2]);
+    computer.wait(500);
+    computer.try_keyboard(&[5, 2]);
+}
+
 #[test]
 fn many_devices_at_once() {
     let mut computer = Computer::new(Build::default());

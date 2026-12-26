@@ -260,6 +260,8 @@ pub struct Hub {
 #[derive(Clone, Debug, Default)]
 pub struct Port {
     pub device: Option<Box<Device>>,
+    /// This one comes right before the hub hears that the driver knows of the last change.
+    pub early: Option<Box<Device>>,
     /// Since when it has power.
     pub powered_at: Option<u64>,
     /// Whether the hub has noticed the device.
@@ -839,7 +841,17 @@ impl Hub {
             }
             // ClearPortFeature: the port itself, and its five changes.
             (0x23, 1, 1) => port.is_enabled = false,
-            (0x23, 1, 16..=20) => port.changes &= !(1 << (value - 16)),
+            (0x23, 1, 16..=20) => {
+                if value == 16
+                    && let Some(mut device) = port.early.take()
+                {
+                    assert!(port.device.is_none());
+                    device.plugged_at = now;
+                    port.device = Some(device);
+                    port.is_connected = true;
+                }
+                port.changes &= !(1 << (value - 16));
+            }
             _ => panic!("nobody needs this request"),
         }
         done
