@@ -106,17 +106,17 @@ fn a_damaged_line_with_this_name_is_a_mistake() {
     }
 }
 
-/// "If the file is too long or not UTF-8, all of it is ignored."
+/// Nobody knows whether it names a partition.
 #[test]
-fn a_file_that_is_ignored_sets_nothing() {
+fn a_file_that_is_ignored_is_not_the_same_as_none() {
     let line = format!("disk.partition = {ONE}\n");
     let broken = [line.as_bytes(), b"\xff"].concat();
-    assert_eq!(disk_partition(&broken), DiskPartition::NotSet);
+    assert_eq!(disk_partition(&broken), DiskPartition::Unknown);
     let mut long = line.into_bytes();
     long.resize(65_536, b'\n');
     assert_eq!(disk_partition(&long), one());
     long.push(b'\n');
-    assert_eq!(disk_partition(&long), DiskPartition::NotSet);
+    assert_eq!(disk_partition(&long), DiskPartition::Unknown);
 }
 
 proptest! {

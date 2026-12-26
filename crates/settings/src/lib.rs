@@ -10,7 +10,8 @@
 //! **A mistake never stops anything.** The first two functions always return a value for every setting,
 //! and it is the one that is built in where the file has none or a wrong one. They pass each
 //! [`Mistake`] to a function of the caller, which writes it to the log. Only a mistake in
-//! `disk.partition` has a value of its own: [`DiskPartition::Wrong`].
+//! `disk.partition` has a value of its own: [`DiskPartition::Wrong`]. The same goes for a file that
+//! is ignored as a whole: [`DiskPartition::Unknown`].
 //!
 //! **No input can make this crate panic.** It asks for no memory at all: what it returns points
 //! into the file. The number of mistakes has no other limit than the number of lines, 65,536, so
