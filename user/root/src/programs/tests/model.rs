@@ -30,7 +30,7 @@ use protocol::memory::{ARCHIVE_START, DeviceAccess, MAP_END, PAGE_SIZE, PIECE_PA
 use protocol::memory::{DEVICE_END, MAX_DEVICE_PAGES, MAX_DEVICE_PAGES_RANGES, MAX_DEVICE_RANGES};
 use protocol::memory::{MAX_PIECES, MAX_RANGES, Request as MemoryRequest};
 use protocol::programs::{
-    DEVICE_COST, Ending, MAX_DEVICE_PROGRAMS, ObjectKind, Permission, PowerOff, Request,
+    DEVICE_COST, Ending, MAX_DEVICE_PROGRAMS, ObjectKind, Permission, Request,
 };
 use protocol::{Argument, Error, Message, Name, TypedRequest};
 
@@ -127,7 +127,7 @@ pub(super) struct Program {
     pub(super) servers: BTreeSet<u64>,
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
-    /// The other ranges, in the order in which `init` has given them.
+    /// In the order in which `init` has given them.
     more_ports: Vec<(u64, u64)>,
     /// In the order in which `init` has given them.
     pub(super) interrupts: Vec<u64>,
@@ -749,7 +749,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 6, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 7, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -815,23 +815,18 @@ impl Model {
                 }
             }
             Request::GiveMorePorts { program, ports } => {
+                let ports = (ports.first(), ports.count());
                 let expected = match self.new_child(who, program) {
                     Err(error) => fails(error),
                     Ok(()) if who != 1 => fails(Error::NotAllowed),
-                    Ok(()) => {
-                        let own = &self.programs[&program];
-                        if own.ports.is_none() {
-                            fails(Error::NotFound)
-                        } else if own.more_ports.len() == 3 {
-                            fails(Error::LimitReached)
-                        } else {
-                            done
-                        }
+                    Ok(()) if self.programs[&program].ports.is_none() => fails(Error::NotFound),
+                    Ok(()) if self.programs[&program].more_ports.len() == 3 => {
+                        fails(Error::LimitReached)
                     }
+                    Ok(()) => done,
                 };
                 Self::check(reply, &[expected]);
                 if reply == done {
-                    let ports = (ports.first(), ports.count());
                     self.program(program).more_ports.push(ports);
                 }
             }
@@ -1052,21 +1047,22 @@ impl Model {
                 Self::check(reply, &[Some(expected)]);
             }
             Request::PowerOff => {
-                let words = self.computer.power_off.map_or([0; 4], PowerOff::words);
+                let own = self.computer.power_off;
                 let expected = match who {
-                    1 => Ok((words, None)),
+                    1 => Ok((own.map_or([0; 4], |own| own.words()), None)),
                     _ => Err(Error::NotAllowed),
                 };
                 Self::check(reply, &[Some(expected)]);
             }
             Request::KernelText { place } => {
-                let text = self.computer.kernel_text.iter().copied();
-                let part: Vec<u8> = text.skip(place as usize).take(24).collect();
-                let word = |from: usize| {
-                    let bytes = part.iter().skip(from).take(8).rev();
-                    bytes.fold(0, |word, byte| word << 8 | u64::from(*byte))
-                };
-                let words = [part.len() as u64, word(0), word(8), word(16)];
+                let place = usize::try_from(place).unwrap();
+                assert!(place <= 2_048, "this counts before everything else");
+                let rest = self.computer.kernel_text.iter().skip(place).take(24);
+                let mut words = [0; 4];
+                for (index, byte) in rest.enumerate() {
+                    words[0] += 1;
+                    words[1 + index / 8] |= u64::from(*byte) << (index % 8 * 8);
+                }
                 let expected = match who {
                     1 => Ok((words, None)),
                     _ => Err(Error::NotAllowed),
@@ -2108,9 +2104,8 @@ impl Model {
             let objects = seen.objects.get(number);
             assert_eq!(objects.map_or(&[][..], |objects| objects), program.objects);
             assert_eq!(seen.ports.get(number), program.ports.as_ref());
-            let more_ports = seen.more_ports.get(number);
-            let more_ports = more_ports.map_or(&[][..], |ranges| ranges);
-            assert_eq!(more_ports, program.more_ports);
+            let more = seen.more_ports.get(number);
+            assert_eq!(more.map_or(&[][..], |more| more), program.more_ports);
             let interrupts = seen.interrupts.get(number);
             let interrupts = interrupts.map_or(&[][..], |interrupts| interrupts);
             assert_eq!(interrupts, program.interrupts);

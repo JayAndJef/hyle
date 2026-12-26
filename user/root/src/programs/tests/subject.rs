@@ -35,7 +35,7 @@ pub(super) struct Computer {
     pub(super) clock: ClockRate,
     pub(super) pci: Option<PciArea>,
     pub(super) power_off: Option<PowerOff>,
-    /// What the kernel has written.
+    /// What the kernel has written before the first program ran.
     pub(super) kernel_text: &'static [u8],
     /// The PCI places of the devices that its IOMMU cannot limit, if it has one.
     pub(super) iommu: Option<&'static [u16]>,
@@ -139,7 +139,7 @@ pub(super) struct Seen {
     pub(super) kept: BTreeMap<u64, u64>,
     /// The first port and how many there are.
     pub(super) ports: BTreeMap<u64, (u64, u64)>,
-    /// The same for the other ranges, from slot 7 on.
+    /// The same for the slots from 7 on.
     pub(super) more_ports: BTreeMap<u64, Vec<(u64, u64)>>,
     /// The numbers of the interrupts, from slot 3 on.
     pub(super) interrupts: BTreeMap<u64, Vec<u64>>,
