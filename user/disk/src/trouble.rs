@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use block_server::Trouble as Common;
 use protocol::Failure;
 
 /// Why a request to the disk has failed. The client only hears `DiskFailed`, and the log the
@@ -41,10 +42,21 @@ pub enum Trouble {
     Stopped,
     /// The disk has answered something that no working disk answers.
     Nonsense,
-    /// A reset has come between a `write` and its `flush`.
+    /// A reset has come between a write and its `flush`.
     CacheLost,
     /// The disk has not finished its reset in time. It is never used again.
     NoReset,
+}
+
+impl From<Common> for Trouble {
+    fn from(trouble: Common) -> Self {
+        match trouble {
+            Common::TimeOut => Self::TimeOut,
+            Common::CacheLost => Self::CacheLost,
+            Common::NoReset => Self::NoReset,
+            Common::NoMemory(failure) => Self::NoMemory(failure),
+        }
+    }
 }
 
 impl fmt::Display for Trouble {

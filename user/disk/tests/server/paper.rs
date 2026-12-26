@@ -1,7 +1,7 @@
 //! A virtio disk on paper, which can also lie. It checks everything that a driver must do.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use protocol::pci::Width;
 use runtime::stand_in::StandIn;
@@ -47,7 +47,7 @@ pub enum Act {
     Written(u32),
     /// It carries it out, and adds this to the number of finished requests.
     Index(u16),
-    /// It carries it out, and says that this was the first descriptor.
+    /// It carries it out, and adds this to the number of its first descriptor.
     First(u32),
     /// It never finishes.
     Never,
@@ -73,6 +73,12 @@ struct Running {
     act: Act,
     /// When something happens.
     due: u64,
+    /// What the RAM of a write holds. It must not change before the end.
+    bytes: Vec<u8>,
+    /// Its first descriptor.
+    head: u32,
+    /// All RAM that belongs to it.
+    ranges: Vec<(u64, u32)>,
 }
 
 pub struct PaperDisk {
@@ -105,6 +111,8 @@ pub struct PaperDisk {
     /// Whether it may use RAM.
     pub is_on: bool,
     pub is_gone: bool,
+    /// Whether it has forgotten everything by itself, so that the driver cannot know it.
+    has_forgotten: bool,
 
     /// The registers.
     generation: u8,
@@ -116,9 +124,14 @@ pub struct PaperDisk {
     addresses: [u64; 3],
     is_enabled: bool,
     table: [u32; 4],
-    /// How many requests it has seen since the last reset.
+    /// How many requests it has seen since the last reset, and how many it has finished.
     count: u16,
-    running: Option<Running>,
+    finished: u16,
+    running: Vec<Running>,
+    /// The most requests that were running at once.
+    pub most_running: usize,
+    /// The Pages of RAM that it has ever used.
+    known: BTreeSet<u64>,
     /// When the reset ends, and what the RAM must still hold then.
     reset: Option<(u64, Vec<u8>)>,
 }
@@ -149,6 +162,7 @@ impl PaperDisk {
             resets: 0,
             is_on: false,
             is_gone: false,
+            has_forgotten: false,
             generation: 0,
             // The firmware has used it.
             status: 0xf,
@@ -160,7 +174,10 @@ impl PaperDisk {
             is_enabled: false,
             table: [0, 0, 0, 1],
             count: 0,
-            running: None,
+            finished: 0,
+            running: Vec::new(),
+            most_running: 0,
+            known: BTreeSet::new(),
             reset: None,
         }
     }
@@ -178,20 +195,27 @@ impl PaperDisk {
 
     /// When something happens next.
     pub fn due(&self) -> Option<u64> {
-        let running = self.running.as_ref().map(|running| running.due);
-        let reset = self.reset.as_ref().map(|(due, _)| *due);
-        running.into_iter().chain(reset).min()
+        let running = self.running.iter().map(|running| running.due);
+        running
+            .chain(self.reset.as_ref().map(|(due, _)| *due))
+            .min()
+    }
+
+    /// How many writes are running.
+    pub fn count_writes(&self) -> usize {
+        let running = self.running.iter();
+        running.filter(|running| running.kind == 1).count()
     }
 
     /// Lets happen what is due. Returns whether it interrupts.
     pub fn run(&mut self, now: u64) -> bool {
         let mut interrupts = false;
-        if self
-            .running
-            .as_ref()
-            .is_some_and(|running| running.due <= now)
+        // The one that is due first, also if it has begun later.
+        while let Some(next) = (0..self.running.len())
+            .filter(|index| self.running[*index].due <= now)
+            .min_by_key(|index| self.running[*index].due)
         {
-            interrupts = self.finish();
+            interrupts |= self.finish(next, now);
         }
         if self.reset.as_ref().is_some_and(|(due, _)| *due <= now) {
             let (_, before) = self.reset.take().unwrap();
@@ -205,6 +229,7 @@ impl PaperDisk {
     }
 
     fn forget(&mut self) {
+        self.has_forgotten = false;
         self.status = 0;
         self.selects = [0; 2];
         self.accepted = 0;
@@ -213,18 +238,14 @@ impl PaperDisk {
         self.addresses = [0; 3];
         self.is_enabled = false;
         self.count = 0;
-        self.running = None;
+        self.finished = 0;
+        self.running.clear();
     }
 
     /// Everything that the driver has shared with it.
     fn ram(&self) -> Vec<u8> {
-        let start = self.addresses[0] & !0xfff;
-        if start == 0 {
-            return Vec::new();
-        }
-        (0..17)
-            .flat_map(|page| self.load(start + page * 4_096, 4_096))
-            .collect()
+        let pages = self.known.iter();
+        pages.flat_map(|page| self.load(*page, 4_096)).collect()
     }
 
     fn find(&self, address: u64, count: usize) -> &'static [Cell<u8>] {
@@ -252,25 +273,37 @@ impl PaperDisk {
         }
     }
 
+    /// Takes all new requests out of the queue.
+    fn start_all(&mut self, now: u64) {
+        if self.has_forgotten {
+            return;
+        }
+        assert!(self.is_on && self.is_enabled && self.status & READY != 0);
+        let available = self.addresses[1];
+        assert_eq!(self.load_number(available, 2), 0, "it wants interrupts");
+        let index = u16::try_from(self.load_number(available + 2, 2)).unwrap();
+        let new = index.wrapping_sub(self.count);
+        assert!(new > 0 && new <= self.used_size, "{new} new requests");
+        while self.count != index {
+            self.start(now);
+        }
+    }
+
     /// Takes the next request out of the queue, and checks it.
     fn start(&mut self, now: u64) {
-        assert!(self.is_on && self.is_enabled && self.status & READY != 0);
         let [descriptors, available, _] = self.addresses;
         let size = u64::from(self.used_size);
-        let index = self.load_number(available + 2, 2);
-        assert_eq!(
-            index,
-            u64::from(self.count.wrapping_add(1)),
-            "one at a time"
-        );
-        assert_eq!(self.load_number(available, 2), 0, "it wants interrupts");
         let entry = u64::from(self.count) % size;
         let mut next = self.load_number(available + 4 + 2 * entry, 2);
         self.count = self.count.wrapping_add(1);
 
+        let head = u32::try_from(next).unwrap();
+        let mut places = Vec::new();
         let mut chain = Vec::new();
         loop {
             assert!(next < size && chain.len() < self.used_size.into());
+            assert!(!places.contains(&next), "a circle");
+            places.push(next);
             let place = descriptors + 16 * next;
             let address = self.load_number(place, 8);
             let length = u32::try_from(self.load_number(place + 8, 4)).unwrap();
@@ -320,6 +353,30 @@ impl PaperDisk {
             4 => assert!(chain.is_empty() && sector == 0 && self.accepted & FLUSH != 0),
             _ => panic!("a request of kind {kind}"),
         }
+        // Nothing of it may belong to another request.
+        let ranges = |header, result, places: &[u64], pieces: &[(u64, u32)]| {
+            let places = places.iter().map(|place| (descriptors + 16 * place, 16));
+            let all = [(header, 16), (result, 1)].into_iter().chain(places);
+            all.chain(pieces.iter().copied()).collect::<Vec<_>>()
+        };
+        let pieces: Vec<_> = chain
+            .iter()
+            .map(|(address, length, _)| (*address, *length))
+            .collect();
+        let mine = ranges(header, result, &places, &pieces);
+        for (start, length) in &mine {
+            self.known.insert(start & !0xfff);
+            self.known.extend(
+                (*start..start + u64::from(*length))
+                    .step_by(512)
+                    .map(|a| a & !0xfff),
+            );
+            let overlaps = |(other, size): &(u64, u32)| {
+                start < &(other + u64::from(*size)) && *other < start + u64::from(*length)
+            };
+            let others = self.running.iter().flat_map(|running| &running.ranges);
+            assert!(!others.into_iter().any(overlaps), "two requests share RAM");
+        }
         let start = usize::try_from(sector * 512).unwrap();
         assert!(start + usize::try_from(bytes).unwrap() <= self.blocks.len());
 
@@ -329,23 +386,42 @@ impl PaperDisk {
             Act::Never => u64::MAX / 2,
             _ => 100,
         };
-        self.running = Some(Running {
+        let bytes = if kind == 1 {
+            self.gather(&pieces)
+        } else {
+            Vec::new()
+        };
+        self.running.push(Running {
             kind,
             start,
-            pieces: chain
-                .into_iter()
-                .map(|(address, length, _)| (address, length))
-                .collect(),
+            pieces,
             result,
             act,
             due: now + takes,
+            bytes,
+            head,
+            ranges: mine,
         });
+        self.most_running = self.most_running.max(self.running.len());
     }
 
-    /// Does what it wants with the request. Returns whether it interrupts.
-    fn finish(&mut self) -> bool {
-        let mut running = self.running.take().unwrap();
-        let (mut result, mut index, mut first) = (0, self.count, 0);
+    /// Returns what lies in these pieces of RAM.
+    fn gather(&self, pieces: &[(u64, u32)]) -> Vec<u8> {
+        let pieces = pieces.iter();
+        pieces
+            .flat_map(|(address, length)| self.load(*address, usize::try_from(*length).unwrap()))
+            .collect()
+    }
+
+    /// Does what it wants with a request. Returns whether it interrupts.
+    fn finish(&mut self, number: usize, now: u64) -> bool {
+        let mut running = self.running.remove(number);
+        let (mut result, mut first) = (0, running.head);
+        let mut index = self.finished.wrapping_add(1);
+        if running.kind == 1 {
+            let is_same = self.gather(&running.pieces) == running.bytes;
+            assert!(is_same, "the driver has changed the RAM of a write");
+        }
         let bytes: u32 = running.pieces.iter().map(|(_, length)| length).sum();
         let mut written = if running.kind == 0 { bytes + 1 } else { 1 };
         match running.act {
@@ -357,10 +433,10 @@ impl PaperDisk {
             }
             Act::Written(other) => written = other,
             Act::Index(more) => index = index.wrapping_add(more),
-            Act::First(other) => first = other,
+            Act::First(other) => first = first.wrapping_add(other),
             Act::Noise => {
-                running.due += 5_000;
-                self.running = Some(running);
+                running.due = now + 5_000;
+                self.running.push(running);
                 return true;
             }
             Act::Stop => {
@@ -373,6 +449,7 @@ impl PaperDisk {
             }
             Act::Forget => {
                 self.forget();
+                self.has_forgotten = true;
                 return false;
             }
             Act::Vanish => {
@@ -383,10 +460,11 @@ impl PaperDisk {
         self.move_blocks(&running);
         self.store(running.result, &[result]);
         let used = self.addresses[2];
-        let entry = u64::from(self.count.wrapping_sub(1) % self.used_size);
+        let entry = u64::from(self.finished % self.used_size);
         self.store(used + 4 + 8 * entry, &first.to_le_bytes());
         self.store(used + 8 + 8 * entry, &written.to_le_bytes());
         self.store(used + 2, &index.to_le_bytes());
+        self.finished = self.finished.wrapping_add(1);
         self.keep_ram();
         running.act != Act::Silent && self.table[3] & 1 == 0
     }
@@ -491,7 +569,7 @@ impl PaperDisk {
                 let (number, distance) = self.notify;
                 assert_eq!(place, u64::from(number) * u64::from(distance));
                 assert_eq!(value, 0, "the first queue");
-                self.start(now);
+                self.start_all(now);
             }
             (TABLE, 0 | 4 | 8 | 12, Width::Four) => {
                 let index = usize::try_from(place / 4).unwrap();
@@ -504,6 +582,9 @@ impl PaperDisk {
     fn set_status(&mut self, status: u8, now: u64) {
         if status == 0 {
             if self.reset.is_none() {
+                if self.is_enabled {
+                    self.known.insert(self.addresses[0] & !0xfff);
+                }
                 self.resets += 1;
                 self.reset = Some((now.saturating_add(self.reset_takes), self.ram()));
             }

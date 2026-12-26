@@ -1,0 +1,21 @@
+[package]
+name = "block-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# What the programs have in common. It makes system calls, so tests do without it.
+program = []
+# For the test of the whole system: writing certain texts makes the server do something wrong. See
+# `src/mischief.rs`.
+testing = []
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime" }
+
+[lints]
+workspace = true

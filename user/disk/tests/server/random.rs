@@ -1,5 +1,6 @@
-//! Long random sequences: reads, writes and flushes, while the disk fails, stops and lies, and
-//! while clocks and clients end. The model knows what may be in each block.
+//! Long random sequences: reads, writes and flushes, one after another, while the disk fails, stops
+//! and lies, and while clocks and clients end. The model knows what may be in each block, and
+//! mostly also whether a request must succeed.
 
 use proptest::prelude::*;
 use protocol::Failure;
@@ -7,7 +8,7 @@ use protocol::disk::{Answer, DISK_FAILED, Request};
 use runtime::root::Mapping;
 
 use crate::paper::Act;
-use crate::world::{CLIENT, Computer, Parts, SECOND};
+use crate::world::{CLIENT, Computer, Job, Parts, SECOND};
 
 /// How many blocks the disk has.
 const BLOCKS: u64 = 24;
@@ -34,7 +35,7 @@ enum Step {
     NewClient,
 }
 
-fn act() -> impl Strategy<Value = Act> {
+pub fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         3 => (0..3 * SECOND).prop_map(Act::Work),
         // Too late, perhaps while the reset is running.
@@ -97,6 +98,8 @@ struct Model {
     blocks: Vec<Block>,
     /// How many resets had begun when the first block was written after the last `flush`.
     unstored: Option<u32>,
+    /// Whether a write has failed since the last `flush`.
+    has_failed: bool,
 }
 
 impl Model {
@@ -118,11 +121,12 @@ impl Model {
             buffer,
             blocks,
             unstored: None,
+            has_failed: false,
         }
     }
 
     /// Carries out a request, and returns whether it has succeeded.
-    fn ask(&self, request: Request, bytes: u32) -> bool {
+    fn ask(&self, request: Job, bytes: u32) -> bool {
         let act = self.computer.world.get().disk.acts.front().copied();
         let result = self.computer.ask_as(self.client, request);
         let is_right = match act.map_or(Expected::Success, |act| expected(act, bytes)) {
@@ -133,7 +137,7 @@ impl Model {
         assert!(is_right, "{act:?} {request:?} {result:?}");
         assert!(self.computer.world.get().disk.acts.is_empty());
         match result {
-            Ok(Answer::Read | Answer::Write | Answer::Flush) => true,
+            Ok(Answer::Finish | Answer::Flush) => true,
             Err(Failure::Error(error)) if error == DISK_FAILED => false,
             other => panic!("{other:?}"),
         }
@@ -148,7 +152,7 @@ impl Model {
                 let count_here = usize::try_from(count).unwrap();
                 let act = world.get().disk.acts.front().copied();
                 let bytes = u32::try_from(count_here * BLOCK).unwrap();
-                if !self.ask(Request::Read { first, count }, bytes) || act == Some(Act::Result(0)) {
+                if !self.ask(Job::Read(first, count), bytes) || act == Some(Act::Result(0)) {
                     // It says that it has read, but has not. Nobody can notice that.
                     return;
                 }
@@ -171,7 +175,8 @@ impl Model {
                     .map(|block| vec![seed ^ block as u8; BLOCK])
                     .collect();
                 self.buffer.write(0, &new.concat()).unwrap();
-                let has_worked = self.ask(Request::Write { first, count }, 0);
+                let has_worked = self.ask(Job::Write(first, count), 0);
+                self.has_failed |= !has_worked;
                 if has_worked {
                     let resets = self.computer.world.get().disk.resets;
                     self.unstored.get_or_insert(resets);
@@ -186,13 +191,14 @@ impl Model {
             }
             Step::Flush => {
                 let resets = world.get().disk.resets;
-                if self.unstored.take().is_some_and(|before| before != resets) {
+                let is_lost = self.unstored.take().is_some_and(|before| before != resets);
+                if std::mem::take(&mut self.has_failed) || is_lost {
                     // The cache can be lost, also if the disk works again.
                     let result = self.computer.ask_as(self.client, Request::Flush);
                     assert_eq!(result, Err(DISK_FAILED.into()));
                     world.get().disk.acts.clear();
                 } else {
-                    self.ask(Request::Flush, 0);
+                    self.ask(Request::Flush.into(), 0);
                 }
             }
             Step::Act(act) => world.get().disk.acts = [act].into(),
@@ -247,7 +253,7 @@ proptest! {
         });
         let _buffer = computer.open_buffer(CLIENT).unwrap();
         for _ in 0..3 {
-            let _ = computer.ask(Request::Read { first: 0, count: 1 });
+            let _ = computer.ask(Job::Read(0, 1));
             let _ = computer.ask(Request::Flush);
         }
     }

@@ -5,19 +5,19 @@ use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use abi::SlotName;
-use disk::{ALARM, Disk, DiskServer, GONE, Hardware, INTERRUPT, Page, Patience, Signals, Trouble};
+use block_server::{ALARM, Disk, GONE, INTERRUPT, Patience, Signals};
+use disk::{DiskServer, Hardware, Page, Trouble, Virtio};
 use protocol::clock::{self, Moment};
-use protocol::disk::{Answer, NUMBER, Request};
+use protocol::disk::{Answer, Request};
 use protocol::memory::{self, DeviceAddress, Limit};
 use protocol::pci::{NO_MESSAGES, Place, Setting, Width};
 use protocol::programs::{ClockRate, Priority, StartAddress};
 use protocol::{Error, Failure, Name, ProgramNumber};
-use runtime::client::Connection;
 use runtime::either::Either;
 use runtime::root::{Mapping, Root};
 use runtime::server::{Call, Outcome, Server};
 use runtime::stand_in::root::RootStandIn;
-use runtime::stand_in::{Client, Network, Node, StandIn};
+use runtime::stand_in::{Network, Node, Pending, StandIn};
 
 use crate::paper::{MESSAGE, PaperDisk};
 
@@ -33,7 +33,28 @@ const FIRST_CLOCK: u64 = 20;
 pub const CLIENT: u64 = 9;
 
 type Calls = Node<'static, 'static>;
-type DiskStandIn = StandIn<DiskServer<Shared, Shared, Calls>>;
+/// As many Replies as the program has.
+const REPLIES: usize = 2;
+type DiskStandIn = StandIn<DiskServer<Shared, Shared, Calls>, REPLIES>;
+/// A request that waits for its answer.
+pub type Waiting<'a> = Pending<'a, DiskServer<Shared, Shared, Calls>, Request, REPLIES>;
+
+/// What a test wants from the server.
+#[derive(Clone, Copy, Debug)]
+pub enum Job {
+    /// `begin_read` at place 0, and `finish`.
+    Read(u64, u64),
+    /// `begin_write` at place 0, and `finish`.
+    Write(u64, u64),
+    /// Any single request.
+    Ask(Request),
+}
+
+impl From<Request> for Job {
+    fn from(request: Request) -> Self {
+        Self::Ask(request)
+    }
+}
 
 pub struct World {
     root: &'static StandIn<RootStandIn>,
@@ -387,8 +408,7 @@ impl World {
 /// What the server consists of, without the server.
 pub struct Parts {
     pub world: Shared,
-    pub disk: Disk<Shared, Calls>,
-    pub patience: Patience<Shared, Calls>,
+    pub disk: Disk<Virtio<Shared, Calls>, Shared, Calls>,
     root: &'static StandIn<RootStandIn>,
     driver: ProgramNumber,
     calls: Root<Calls>,
@@ -443,8 +463,10 @@ impl Parts {
         };
         let slot = SlotName::own(50);
         Self {
-            disk: Disk::new(calls, world.clone()),
-            patience: Patience::new(calls, world.clone(), rate, slot, alarm_slot()),
+            disk: Disk::new(
+                Virtio::new(calls, world.clone()),
+                Patience::new(calls, world.clone(), rate, slot, alarm_slot()),
+            ),
             world,
             root,
             driver,
@@ -465,10 +487,10 @@ impl Parts {
 
     pub fn into_computer(self) -> Computer {
         let notification = self.root.notification();
-        let server = DiskServer::new(self.calls, notification, self.disk, self.patience);
+        let server = DiskServer::new(self.calls, notification, self.disk);
         Computer {
             world: self.world,
-            server: StandIn::new(server.unwrap()),
+            server: StandIn::with_replies(server.unwrap()),
             root: self.root,
             driver: self.driver,
         }
@@ -476,6 +498,12 @@ impl Parts {
 }
 
 impl Computer {
+    /// Lets the root program refuse one request, after so many others.
+    pub fn refuse_after(&self, count: usize) {
+        let mut root = self.root.server();
+        root.refuse_after(count, Error::OutOfMemory);
+    }
+
     pub fn new(blocks: usize) -> Self {
         Self::with(blocks, |_| {})
     }
@@ -485,31 +513,109 @@ impl Computer {
         Parts::new(blocks, true, change).into_computer()
     }
 
-    /// Asks the server as the usual client.
-    pub fn ask(&self, request: Request) -> Result<Answer, Failure> {
-        self.ask_as(CLIENT, request)
+    /// Asks the server as the usual client, and waits for the answer.
+    pub fn ask(&self, job: impl Into<Job>) -> Result<Answer, Failure> {
+        self.ask_as(CLIENT, job)
     }
 
-    pub fn ask_as(&self, client: u64, request: Request) -> Result<Answer, Failure> {
+    pub fn ask_as(&self, client: u64, job: impl Into<Job>) -> Result<Answer, Failure> {
+        let place = 0;
+        let begin = match job.into() {
+            Job::Ask(request) => return self.wait(&self.begin_as(client, request)),
+            Job::Read(first, count) => Request::BeginRead {
+                first,
+                count,
+                place,
+            },
+            Job::Write(first, count) => Request::BeginWrite {
+                first,
+                count,
+                place,
+            },
+        };
+        self.wait(&self.begin_as(client, begin))?;
+        self.wait(&self.begin_as(client, Request::Finish { place }))
+    }
+
+    /// Sends a request, whose answer may come later.
+    pub fn begin(&self, request: Request) -> Waiting<'_> {
+        self.begin_as(CLIENT, request)
+    }
+
+    pub fn begin_as(&self, client: u64, request: Request) -> Waiting<'_> {
+        self.give_time();
+        // Signals come before the next request.
+        self.deliver();
+        self.server.client(client).begin(request)
+    }
+
+    /// Lets time pass until there is an answer.
+    pub fn wait(&self, waiting: &Waiting<'_>) -> Result<Answer, Failure> {
+        self.give_time();
+        loop {
+            if let Some(result) = waiting.result() {
+                return result;
+            }
+            self.step();
+        }
+    }
+
+    /// Lets time pass, while the server sleeps in its loop.
+    pub fn pass(&self, time: u64) {
+        self.give_time();
+        let end = self.world.get().now + time;
+        self.deliver();
+        while let Some((due, _)) = self.world.next()
+            && due <= end
+        {
+            self.step();
+        }
+        let mut world = self.world.get();
+        world.now = world.now.max(end);
+    }
+
+    /// Lets the next thing happen, and tells the server.
+    pub fn step(&self) {
+        if self.world.get().bits == 0 {
+            let (due, event) = self.world.next().expect("the server would wait for ever");
+            self.world.happen(due, &event);
+        }
+        self.deliver();
+        let world = self.world.get();
+        assert!(world.now <= world.deadline, "the request takes too long");
+    }
+
+    /// From now on, a request has the full time again.
+    fn give_time(&self) {
         let mut world = self.world.get();
         world.deadline = world.now + MOST;
-        let bits = std::mem::take(&mut world.bits);
-        drop(world);
-        // Signals come before the next request.
+    }
+
+    /// Gives the server its signals.
+    fn deliver(&self) {
+        let bits = std::mem::take(&mut self.world.get().bits);
         self.server.signal(bits);
-        self.server.client(client).ask(request)
     }
 
     /// Ends a client.
     pub fn end(&self, client: u64) {
+        self.server.client(client).end();
         self.root.end(client);
         self.world.get().bits |= GONE;
     }
 
     pub fn open_buffer(&self, client: u64) -> Result<Mapping, Failure> {
-        let calls: Client<'_, _> = self.server.client(client);
-        let connection = Connection::with_calls(calls, SlotName::own(2), None);
-        connection.open_buffer(&Root::with_calls(self.root.client(client)), NUMBER)
+        let answer = self.ask_as(client, Request::Buffer)?;
+        self.map_buffer(client, answer)
+    }
+
+    /// Maps the buffer that this answer names.
+    pub fn map_buffer(&self, client: u64, answer: Answer) -> Result<Mapping, Failure> {
+        let Answer::Buffer(buffer) = answer else {
+            panic!("{answer:?} is no buffer");
+        };
+        let root = Root::with_calls(self.root.client(client));
+        root.map_shared(buffer.number, None)
     }
 
     /// How often the server has asked for RAM for the disk.
