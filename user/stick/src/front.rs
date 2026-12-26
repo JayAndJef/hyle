@@ -480,6 +480,16 @@ impl<C: RootCalls> Front<C> {
                 self.signal_if_unwanted(client, call);
                 Ok(Answer::Done)
             }
+            // That is for the server that looks for a stick with `/home`.
+            Request::Looked => {
+                let driver = self.drivers.find(client);
+                let listens = driver.is_some_and(|driver| driver.listener.is_some());
+                Err(if listens {
+                    Error::AlreadyExists
+                } else {
+                    Error::NotAllowed
+                })
+            }
         }
     }
 

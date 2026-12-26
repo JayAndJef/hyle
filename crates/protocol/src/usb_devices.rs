@@ -1,5 +1,6 @@
 //! Protocol 15: a driver for USB hands a device to another program, which gives it orders. The
-//! server for [sticks](crate::stick) serves it, and the drivers `usb` are its clients.
+//! server for [sticks](crate::stick) serves it, and so does the one for a stick with `/home`. The
+//! drivers `usb` are the clients of both.
 //!
 //! `docs/spec/usb-devices.md` specifies it.
 
@@ -15,10 +16,13 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(15).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::MIN;
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
-/// The name of the service.
+/// The name of the service for `/usb`.
 pub const SERVICE: &str = "usb-devices";
+
+/// The name of the service that looks for a stick with `/home`.
+pub const DISKS_SERVICE: &str = "usb-disks";
 
 /// The number of [`Request::Listen`].
 pub const LISTEN: u16 = 16;
@@ -34,6 +38,9 @@ pub const NEXT: u16 = 19;
 
 /// The number of [`Request::Done`].
 pub const DONE: u16 = 20;
+
+/// The number of [`Request::Looked`].
+pub const LOOKED: u16 = 21;
 
 /// How many Pages the buffer has.
 pub const BUFFER_PAGES: u64 = 16;
@@ -72,6 +79,9 @@ pub enum Task {
     /// Ignores the device until somebody pulls it out. This order needs no
     /// [`Request::Done`].
     Forget,
+    /// Gets the device ready anew, and offers it to [`SERVICE`]. From that service itself, it means
+    /// the same as [`Task::Forget`]. It needs no [`Request::Done`] either.
+    PassOn,
 }
 
 impl Task {
@@ -80,7 +90,11 @@ impl Task {
     pub const fn bytes(self) -> u64 {
         match self {
             Self::Send { bytes } | Self::Receive { bytes } => bytes,
-            Self::Reset | Self::ClearSending | Self::ClearReceiving | Self::Forget => 0,
+            Self::Reset
+            | Self::ClearSending
+            | Self::ClearReceiving
+            | Self::Forget
+            | Self::PassOn => 0,
         }
     }
 
@@ -94,6 +108,7 @@ impl Task {
             Self::ClearSending => 4,
             Self::ClearReceiving => 5,
             Self::Forget => 6,
+            Self::PassOn => 7,
         };
         kind | (self.bytes() << KIND_BITS)
     }
@@ -110,6 +125,7 @@ impl Task {
             4 if bytes == 0 => Some(Self::ClearSending),
             5 if bytes == 0 => Some(Self::ClearReceiving),
             6 if bytes == 0 => Some(Self::Forget),
+            7 if bytes == 0 => Some(Self::PassOn),
             _ => None,
         }
     }
@@ -218,6 +234,9 @@ pub enum Request {
         /// How many bytes have moved. The server has to check that there are not too many.
         bytes: u64,
     },
+    /// Says that everything that was there at the start has been offered. Only for
+    /// [`DISKS_SERVICE`].
+    Looked,
 }
 
 /// What the server answers on success, with one variant for each [`Request`].
@@ -234,7 +253,8 @@ pub enum Answer {
     Listen,
     /// The server has looked at the device.
     Arrived {
-        /// Whether the server wants it. If not, the driver ignores the device.
+        /// Whether the server wants it. If not, the driver offers the device to [`SERVICE`], or
+        /// ignores it if this is that service.
         is_wanted: bool,
     },
     /// The server has forgotten the device.
@@ -243,6 +263,8 @@ pub enum Answer {
     Next(Option<Order>),
     /// The order is over.
     Done,
+    /// The server knows that the driver has looked at everything.
+    Looked,
 }
 
 impl TypedRequest for Request {
@@ -270,6 +292,7 @@ impl TypedRequest for Request {
                 ending,
                 bytes,
             } => (DONE, [order, ending.number(), bytes, 0]),
+            Self::Looked => (LOOKED, [0; 4]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -309,6 +332,7 @@ impl TypedRequest for Request {
                     bytes,
                 })
             }
+            LOOKED => none(Self::Looked),
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -334,7 +358,7 @@ impl TypedAnswer for Answer {
                 order.task.number(),
                 order.milliseconds.into(),
             ],
-            Self::Listen | Self::Gone | Self::Next(None) | Self::Done => [0; 4],
+            Self::Listen | Self::Gone | Self::Next(None) | Self::Done | Self::Looked => [0; 4],
         };
         Message::success(words)
     }
@@ -374,6 +398,7 @@ impl TypedAnswer for Answer {
                 })))
             }
             Request::Done { .. } => done(Self::Done),
+            Request::Looked => done(Self::Looked),
         }
     }
 }
