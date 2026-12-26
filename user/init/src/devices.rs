@@ -55,6 +55,8 @@ pub(crate) struct Devices {
     drivers: Vec<Past>,
     /// The driver that runs only for a while.
     trial: Option<Trial>,
+    /// Whether the last one of these was stopped early, so that the disk comes first.
+    is_interrupted: bool,
 }
 
 impl Devices {
@@ -252,6 +254,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         if let Some(state) = self.state_mut(program) {
             state.number = Some(number);
         }
+        self.devices.is_interrupted = false;
         self.devices.trial = Some(Trial {
             program,
             ending: None,
@@ -290,6 +293,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             if is_late || self.must_wait_for_disk(program) {
                 self.stop(number);
                 self.forget(program, number);
+                self.devices.is_interrupted = !is_late;
                 if is_late {
                     let name = self.name_of(program);
                     self.note(&alloc::format!(
@@ -335,8 +339,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     ) -> Result<Option<bool>, Problem> {
         self.take_back(place)?;
         let is_reset = self.try_driver(program, settings, false, patience)? == End::Ended(0);
-        let is_interrupted = !is_reset && self.must_wait_for_disk(program);
-        if is_interrupted || self.number(Program::Pci).is_none() {
+        if self.devices.is_interrupted || self.number(Program::Pci).is_none() {
             return Ok(None);
         }
         // Otherwise their RAM stays unused, until a later reset works.

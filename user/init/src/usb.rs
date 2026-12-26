@@ -116,6 +116,11 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             self.give_up(program);
             return Ok(());
         }
+        if self.has_lost {
+            // Somebody has ended during a reset that has worked all the same. The disk comes
+            // first, and this driver follows without another reset.
+            return Ok(());
+        }
 
         if let Some(controller) = self.usb.controller(number)
             && controller.areas.is_none()
