@@ -2287,6 +2287,8 @@ impl Controller {
         };
         assert_eq!(trb[2] >> 22, 0, "there is only one interrupter");
         if self.slots[&number].endpoints[&index].bulk.is_some() {
+            // An endpoint that is still awake finds a new transfer before the doorbell.
+            self.claim(number, index);
             self.move_bulk(number, index, now);
             return;
         }

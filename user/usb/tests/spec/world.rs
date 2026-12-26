@@ -66,6 +66,9 @@ pub struct World {
     is_asleep: bool,
     /// When the alarm comes, and what the counter must show then.
     alarm: Option<(u64, u64)>,
+    /// What the counter must show once the driver has heard the alarm. Its time never jumps while it
+    /// works, and a new alarm drops the signal of the old one.
+    heard: Option<u64>,
     pub has_clock: bool,
     /// How much later the program wakes up than it should.
     pub lag: u64,
@@ -122,7 +125,7 @@ impl World {
             && due <= now
         {
             self.alarm = None;
-            self.counter = self.counter.max(counter);
+            self.heard = Some(counter);
             self.signals.alarm = true;
         }
     }
@@ -339,6 +342,7 @@ impl Hardware for Shared {
     fn set_alarm(&mut self, milliseconds: u32) -> bool {
         let mut world = self.get();
         world.alarm = None;
+        world.heard = None;
         world.signals.alarm = false;
         if world.has_clock && milliseconds != 0 {
             let time = u64::from(milliseconds) * MS;
@@ -515,6 +519,7 @@ impl Computer {
             counter: 1_000,
             is_asleep: false,
             alarm: None,
+            heard: None,
             has_clock: true,
             lag: 0,
             lines: Vec::new(),
@@ -634,6 +639,11 @@ impl Computer {
         let signals = std::mem::take(&mut self.get().signals);
         let begin = self.get().now;
         self.get().is_asleep = false;
+        if signals.alarm {
+            let mut world = self.get();
+            let heard = world.heard.take().unwrap_or_default();
+            world.counter = world.counter.max(heard);
+        }
         let result = self.driver.as_mut().unwrap().handle(signals);
         self.get().is_asleep = true;
         let time = self.get().now - begin;
