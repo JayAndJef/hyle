@@ -4,7 +4,7 @@ A real disk usually belongs to other systems too. A table at its start divides i
 
 **The rule behind all others: in doubt, Hyle leaves the disk alone.** It then keeps files in RAM, and the log says why.
 
-[`nvme`](disk.md#nvme) follows this page. The program `disk` does not: a virtio disk belongs to a virtual computer that was made for Hyle, so `disk` uses all of it.
+[`nvme`](disk.md#nvme) and [`stick-disk`](stick-disk.md) follow this page. The program `disk` does not: a virtio disk belongs to a virtual computer that was made for Hyle, so `disk` uses all of it.
 
 **Not done:** making, moving or deleting partitions, repairing a damaged table, and the older kind of table (MBR) alone. Only the newer kind, GPT, is read.
 
@@ -24,9 +24,9 @@ Each partition and each disk also has a random number of its own. `lsblk -o NAME
 
 ## Which partition is used
 
-A mark alone is not enough, because somebody could plug in a disk that belongs to another computer with Hyle. So [`init`](init.md#the-disk) gives `nvme` one of two numbers:
+A mark alone is not enough, because somebody could plug in a disk that belongs to another computer with Hyle. So [`init`](init.md#the-disk) gives the driver one of two numbers:
 
-| Setting of `nvme` | Where the number comes from | Which partition is used |
+| Setting of the driver | Where the number comes from | Which partition is used |
 |---|---|---|
 | `partition` | `disk.partition` in [`system.conf`](settings.md#settings-of-the-system) | The one with this number, if it is marked |
 | `boot-disk` | [The bootloader](process-server.md#boot_disk), which knows from which disk Hyle has started | The marked one, if the disk has this number and exactly one marked partition |
@@ -35,7 +35,7 @@ A mark alone is not enough, because somebody could plug in a disk that belongs t
 
 If the boot disk has several marked partitions, none is used until `disk.partition` names one. If two partitions of one disk have the number that it names, none is used either.
 
-**Two disks can have the same numbers,** if one is a copy of the other, such as a backup. Nobody knows then which one is meant. So [`init`](init.md#the-disk) looks at all NVMe disks first, and uses one only if it fits and all others certainly do not. A disk that cannot be read could be the original, and the other one its backup. The first look writes nothing.
+**Two disks can have the same numbers,** if one is a copy of the other, such as a backup. Nobody knows then which one is meant. So [`init`](init.md#the-disk) looks at all NVMe disks first, and uses one only if it fits and all others certainly do not. A disk that cannot be read could be the original, and the other one its backup. The first look writes nothing. [Sticks](stick-disk.md#which-stick) are looked at only if no NVMe disk fits for certain.
 
 ## When the table counts
 
@@ -67,7 +67,7 @@ A marked partition that breaks one of these rules still counts as marked. So if 
 - **It never writes to the table,** and never to a disk of which it uses no partition.
 - `flush` is a command for the whole disk. It stores what is in the disk's cache, and changes nothing else.
 
-An [IOMMU](device-spaces.md) does not help here: it limits what the disk reaches in RAM, and not what the driver reaches on the disk. So whoever wants to be sure that Hyle cannot damage other systems has to trust `nvme`.
+An [IOMMU](device-spaces.md) does not help here: it limits what the disk reaches in RAM, and not what the driver reaches on the disk. So whoever wants to be sure that Hyle cannot damage other systems has to trust `nvme` and `stick-disk`.
 
 ## Example
 

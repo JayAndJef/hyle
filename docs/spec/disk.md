@@ -2,14 +2,15 @@
 
 A disk server reads and writes the blocks of one disk, or of one [partition](partitions.md). It is an ordinary program, offers the service `disk`, and speaks protocol 13, version 2. It knows nothing about files: [the file server](files.md) makes them out of the blocks.
 
-There are two, and [`init`](init.md#the-disk) starts the one that fits:
+There are three, and [`init`](init.md#the-disk) starts the one that fits:
 
 | Program | For | What it serves |
 |---|---|---|
 | `disk` | Virtio disks, which only virtual computers have | The whole disk |
 | [`nvme`](#nvme) | NVMe disks, which most computers have today | One partition, and never anything outside of it |
+| [`stick-disk`](stick-disk.md) | USB sticks | The same. It has no device of its own, so what this page says about resets, interrupts and RAM is not for it. Its page lists the other differences |
 
-This page says "the server" for both. What holds for all servers is in [The protocol for servers](protocol.md).
+This page says "the server" for all. What holds for all servers is in [The protocol for servers](protocol.md).
 
 **Not done:** other kinds of disks, several disks at the same time, and telling the disk which blocks are free.
 

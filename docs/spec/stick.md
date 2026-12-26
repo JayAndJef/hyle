@@ -12,9 +12,11 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 
 **Why it is a program of its own:** what is on a stick can come from anywhere, and can be damaged or made to do harm. If reading it crashes something, only `stick` ends, and the files in `/home` are not touched.
 
-**Not done:** several sticks at once, sticks for [`/home`](init.md#the-disk), a reader into which a card is put later than the reader is plugged in, other file systems such as exFAT and NTFS, more than 2 TiB, making a new file system, and repairing one.
+**Not done:** several sticks at once, a reader into which a card is put later than the reader is plugged in, other file systems such as exFAT and NTFS, more than 2 TiB, making a new file system, and repairing one.
 
 ## Which stick
+
+**A stick that holds `/home`** never comes here: [`stick-disk`](stick-disk.md) keeps it.
 
 **One stick at a time.** While there is one, another one is ignored until it is pulled out and plugged in again. The log says so.
 

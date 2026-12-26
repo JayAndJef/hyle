@@ -16,8 +16,9 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`clock`](clock.md) | 56 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
 | [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
 | [`disk`](disk.md) or [`nvme`](disk.md#nvme) | 54 | 60 | `log`, `clock`, `pci` | The registers of [one disk](#the-disk), interrupt 128, [the disk itself](process-server.md#give_device) |
+| [`stick-disk`](stick-disk.md), instead of `disk`, only [for `/home` on a stick](#a-stick-for-home) | 54 | 60 | `log`, `clock` | |
 | [`stick`](stick.md), if there is a USB controller | 55 | 12 | `log`, `clock` | |
-| [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
+| [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices`, `usb-disks` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk`, `stick` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
@@ -55,6 +56,8 @@ The first of these rules that fits decides:
 | The bootloader [knows the disk](process-server.md#boot_disk) from which Hyle has started | All NVMe disks, with `boot-disk=` and its number |
 | None of these | Nothing |
 
+If this leads to no disk, `init` can still look for [a stick](#a-stick-for-home).
+
 If `system.conf` cannot be read [as a whole](settings.md#the-format), nobody knows whether it names a partition. Then only the rule for the virtio disk counts.
 
 **If there are several NVMe disks, `init` looks at all of them first,** one after another in the order of their places. It starts `nvme` with [`look=yes`](disk.md#settings) for each. If the code is 0 for exactly one and 2 for all others, `init` starts the driver for this disk. Otherwise it uses none, and writes the reason to the log: if two fit, one can be a copy of the other, and nobody knows what is on a disk that has not answered. With only one disk, it starts the driver at once.
@@ -83,13 +86,35 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 
 **`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for `nvme` for 30 seconds. If `disk` still runs then, `init` writes to the log that it does not answer, and starts `files` all the same: `files` finds out itself. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
+### A stick for /home
+
+`init` looks for `/home` on a stick if all of this is so:
+
+- `system.conf` could be read, and `disk.partition` in it names a partition or is not set. In the second case, the bootloader must know the disk from which Hyle has started. After [a mistake there](settings.md#settings-of-the-system), Hyle uses no stick either.
+- There is no virtio disk, or `system.conf` names a partition.
+- There is no NVMe disk, or every one of them has ended with the code 2 after a look or a start. One that has not answered could be the right one.
+- There is a [USB controller](#usb-controllers) that Hyle uses, and the archive has the file `stick-disk`.
+
+Then it does the following:
+
+1. It starts `stick-disk` with `partition=` or `boot-disk=`, as it would start `nvme`, and waits until that offers `usb-disks`.
+2. It starts the drivers for USB with [`disks=yes`](usb.md#settings).
+3. It waits for the service `disk`, for 10 seconds at most, counted from the last of these drivers. A line in the log says so: `init: looking for /home on a USB stick`.
+4. If `disk` comes, it starts `files`, as with every other disk. Otherwise it stops `stick-disk`, writes the reason to the log, and tells `files` to use RAM.
+
+**After step 4, `init` never looks again.** A stick that is plugged in later is only `/usb`.
+
+If `pci` or `stick-disk` ends before step 4, it counts as "not found", and `files` uses RAM. If `stick-disk` ends later, `init` leaves it stopped: nobody knows whether somebody has changed the stick in between. `files` then goes on with `/bin` alone, as if `disk` were [left stopped](#when-a-program-ends).
+
+In all other cases, `usb` gets `disks=no`, and nobody waits for USB.
+
 ### USB controllers
 
 `init` asks [`pci`](pci.md#next_device) for every device of the class `0x0c_0330`, which is a USB controller with xHCI. It uses the first ones in the order of their places, as many as `usb.interrupts` has numbers. That is 8 if nothing is set, and never more. The log says if there are others.
 
 - **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`. It tells the driver both numbers with [`number` and `interrupt`](usb.md#settings).
 - **They share time and memory.** Each driver gets the same part of `usb.time` and of `usb.memory`, rounded down, and at most 400 Pages.
-- **Nobody waits for them, and nobody waits for `stick`.** `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
+- **Nobody waits for them, and nobody waits for `stick`,** apart from [the search for `/home`](#a-stick-for-home). `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
 - **If one cannot be started,** the log says why, and everything else goes on. That includes a part of `usb.memory` that is too small: these drivers have no other minimum. If the archive has no file `usb`, `init` leaves all controllers to the firmware, writes that to the log once, and uses no controller: there is no `stick` either, and each shell has 125.
 
 ## When a program ends
@@ -100,8 +125,9 @@ Whatever depends on it is stopped first, together with all that it has started. 
 |---|---|
 | `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
 | `pci` | `disk` and all `usb`, because nobody can switch their devices off otherwise |
-| `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go, and its sticks as pulled out |
+| `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go, and its sticks as pulled out, also [the one with `/home`](stick-disk.md#when-the-stick-is-gone) |
 | `stick` | Nobody. `usb` and `files` connect again |
+| `stick-disk` | Nobody. It is [left stopped](#a-stick-for-home) |
 | `disk` | Nobody. `files` [connects again](files.md#where-files-are-kept) at its next request |
 | `files` | All shells. The files on the disk stay, and those in RAM are gone. `/bin` is filled again |
 | `pipes` | All shells. If it is left stopped, see below, they start again without it |
