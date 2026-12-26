@@ -251,8 +251,16 @@ fn a_card_that_changes_at_the_start_does_not_matter() {
 
 #[test]
 fn a_stick_can_be_protected() {
-    let mut stick = image::plain(FAT16);
+    let mut table = Table::new(image::plain(FAT16));
+    table.job(make("b"));
+    assert!(table.run_one().is_ok());
+    let mut stick = table.used.pop().unwrap().plugged_in_again();
     stick.is_protected = true;
+    let mut table = Table::new(stick);
+    // This comes before everything that the position could do wrong.
+    table.write("b", Some(9_000_000), b"x");
+    assert_eq!(values(&table.run_one()), Err(protocol::Error::NotAllowed));
+    let stick = table.used.pop().unwrap().plugged_in_again();
     let mut table = Table::new(stick);
     table.job(make("a")).job(list(""));
     let results = table.run();
