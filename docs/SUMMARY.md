@@ -2,7 +2,7 @@
 
 # Start here
 
-- [What locOS is](index.md)
+- [What Hyle is](index.md)
 - [Try it out](try-it.md)
 - [The big picture](how/index.md)
 - [Status](status.md)

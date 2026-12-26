@@ -153,7 +153,7 @@ impl State {
                         self.io_apics.mask(interrupt);
                     }
                 } else if cfg!(debug_assertions) {
-                    report!("locOS: unexpected interrupt {vector}");
+                    report!("hyle: unexpected interrupt {vector}");
                 }
             }
         }

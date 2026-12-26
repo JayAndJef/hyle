@@ -1,6 +1,6 @@
 # The big picture
 
-On Linux, the kernel does nearly everything: it knows files, keyboards, terminals, pipes and the network. In locOS, the kernel knows none of them. It only does five things:
+On Linux, the kernel does nearly everything: it knows files, keyboards, terminals, pipes and the network. In Hyle, the kernel knows none of them. It only does five things:
 
 - It keeps the memory of programs apart.
 - It divides the time of the processor.

@@ -1,6 +1,6 @@
 # Try it out
 
-locOS runs in a window, in the virtual computer QEMU. The file `README.md` in the main folder lists what has to be installed. Then, in this folder:
+Hyle runs in a window, in the virtual computer QEMU. The file `README.md` in the main folder lists what has to be installed. Then, in this folder:
 
 ```sh
 cargo xtask run
@@ -14,7 +14,7 @@ After some building, a window opens with a shell. It looks like bash, and [what 
 
 | Type | What it shows |
 |---|---|
-| `help`, then `ls -l /bin` | The commands of the shell, and the programs that locOS brings along |
+| `help`, then `ls -l /bin` | The commands of the shell, and the programs that Hyle brings along |
 | `edit notes`, Ctrl+S, Ctrl+Q, then `cat notes \| wc` | An editor, a file on the disk, and [a pipe](how/pipes.md) between two programs |
 | `ps` | The programs that run. The [servers](how/programs.md) are among them, because they are ordinary programs too |
 | `spin`, then Alt+2 | The first terminal computes without end. The second one works as before, because each has [its own share](how/processor.md) of the processor. Alt+1 goes back, and Ctrl+C ends `spin` |

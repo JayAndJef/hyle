@@ -22,8 +22,8 @@ mod writer;
 pub use reader::{Archive, Damaged};
 pub use writer::{WriteError, size, write};
 
-/// The first number of every archive: "locOSA" and the version of the format.
-pub const FORMAT: u64 = 0x6c6f_634f_5341_0001;
+/// The first number of every archive: "hyleA" and the version of the format.
+pub const FORMAT: u64 = 0x6879_6c65_4100_0001;
 
 /// The most files that an archive can hold.
 pub const MAX_FILES: usize = 256;

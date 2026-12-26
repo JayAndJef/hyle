@@ -20,7 +20,7 @@ pub const WRONG_PAGE: u64 = 256 + 102;
 /// A value that only one Thread uses.
 struct OneThread<T>(T);
 
-// SAFETY: a program for locOS has one Thread. On another system, nobody calls `begin`, which
+// SAFETY: a program for Hyle has one Thread. On another system, nobody calls `begin`, which
 // alone changes `COMMAND`, so all Threads of a test only see that it is empty.
 unsafe impl<T> Sync for OneThread<T> {}
 

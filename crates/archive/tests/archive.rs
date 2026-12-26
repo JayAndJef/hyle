@@ -48,7 +48,7 @@ impl Entry {
 
 /// Makes an archive of `size` bytes by hand. All files are full of zeros.
 fn by_hand(entries: &[Entry], size: usize) -> Vec<u8> {
-    let mut bytes = 0x6c6f_634f_5341_0001_u64.to_le_bytes().to_vec();
+    let mut bytes = 0x6879_6c65_4100_0001_u64.to_le_bytes().to_vec();
     bytes.extend(u64::try_from(entries.len()).unwrap().to_le_bytes());
     for entry in entries {
         bytes.extend(entry.name);
@@ -68,7 +68,7 @@ fn number(bytes: &[u8], at: usize) -> u64 {
 /// Decides in another way than the crate whether `bytes` follow the
 /// specification. The sums have 128 bits, so none of them overflows.
 fn follows_the_rules(bytes: &[u8]) -> bool {
-    if bytes.len() < HEADER || bytes[..8] != *b"\x01\x00ASOcol" {
+    if bytes.len() < HEADER || bytes[..8] != *b"\x01\x00\x00Aelyh" {
         return false;
     }
     let count = number(bytes, 8);
@@ -150,7 +150,7 @@ fn the_example_of_the_specification() {
     let (init, echo) = ([0x11; 9000], [0x22; 100]);
     let bytes = written(&[("init", &init), ("echo", &echo)]);
     let mut expected = vec![0; 16_484];
-    expected[0..8].copy_from_slice(&[0x01, 0x00, 0x41, 0x53, 0x4f, 0x63, 0x6f, 0x6c]);
+    expected[0..8].copy_from_slice(&[0x01, 0x00, 0x00, 0x41, 0x65, 0x6c, 0x79, 0x68]);
     expected[8] = 2;
     expected[16..20].copy_from_slice(b"init");
     expected[40..42].copy_from_slice(&[0x00, 0x10]); // 4,096
@@ -198,7 +198,7 @@ fn each_broken_rule_is_reported() {
     };
     let cases = [
         (header(0, 0), Damaged::Format),
-        (header(0, 0x6c6f_634f_5341_0002), Damaged::Format),
+        (header(0, 0x6879_6c65_4100_0002), Damaged::Format),
         (header(8, 257), Damaged::TooManyFiles),
         (header(8, u64::MAX), Damaged::TooManyFiles),
         // The bytes of the first file become entries, but not names.

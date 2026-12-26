@@ -58,7 +58,7 @@ impl Helper {
         let root = self.root;
         let (server, buffer) = self.open_example();
         let convert = Request::Convert { length: 5 };
-        buffer.write(0, b"locOS").unwrap();
+        buffer.write(0, b"Hyle!").unwrap();
         assert_eq!(server.ask(&convert), Ok(Answer::Convert { changed: 3 }));
         let old = server.server().unwrap();
         let notification = root.make_notification(&mut self.slots).unwrap();

@@ -56,7 +56,7 @@ For `ls -l > a.txt`, only the row `stdout` differs: it names a stream of `files`
 
 ## The difference to `fork` and `exec`
 
-| | Linux | locOS |
+| | Linux | Hyle |
 |---|---|---|
 | How | `fork` copies the shell. Then `exec` replaces the program in the copy | The shell makes an empty program and fills it |
 | Who reads the file | The kernel | The shell |

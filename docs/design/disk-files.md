@@ -122,4 +122,4 @@ The tests keep the files on a disk on paper, in `user/files/tests/on_disk`. All 
 
 - **Power cuts:** programs send random requests. After each single write, the power can fail. Then each write since the last `flush` is lost, stored or torn into pieces of 512 bytes. A new server must open what is left, and find everything that was answered. A checker goes through the tree and makes sure that each block belongs to one thing only.
 - **Failures:** the same with writes and flushes that fail, with crashes of the server, and with a disk that is nearly full.
-- **More of it:** `LOCOS_CUTS=100 cargo test -p files --release --test on_disk cuts` runs 100 sequences of each kind instead of 12.
+- **More of it:** `HYLE_CUTS=100 cargo test -p files --release --test on_disk cuts` runs 100 sequences of each kind instead of 12.

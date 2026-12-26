@@ -472,7 +472,7 @@ What is left halves each time: the next early interrupts come after 4 ms, 2 ms a
 
 **A timer that is a little too fast** fires before the deadline, because its speed is measured. The kernel then sets it for what is left, which is less each time. The number is rounded up, because otherwise it would fire a tick too early again and again. A timer that is too slow makes a turn longer by the same part.
 
-The kernel does not use the way in which the timer waits for a value of the counter ("TSC deadline"): the laptop on which locOS is developed has a processor of AMD, which does not offer it.
+The kernel does not use the way in which the timer waits for a value of the counter ("TSC deadline"): the laptop on which Hyle is developed has a processor of AMD, which does not offer it.
 
 **Measuring the speeds.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the middle result. If something outside the kernel holds up the processor, a result can be too large or too small. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
 

@@ -324,7 +324,7 @@ impl Folders for Real {
             let entry = entry.ok()?;
             Some(Item {
                 name: entry.file_name().into_string().ok()?,
-                // Follows links, as bash does. locOS has none.
+                // Follows links, as bash does. Hyle has none.
                 is_folder: entry.path().is_dir(),
             })
         };

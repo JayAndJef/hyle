@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M11 are finished.** locOS starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [22 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
+**M0 to M11 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [22 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again.
 
@@ -36,7 +36,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | Call and answer between two programs | 60,250 cycles | 12,519 cycles, or 2.7 µs | 25,280 cycles, or 5.3 µs |
 | A call that returns at once | 7,375 cycles | 2,523 cycles | 6,666 cycles |
 
-Most of the time before went into trips to the host, for the timer and for AVX-512. seL4 needs [about 1,450 cycles](https://sel4.systems/performance.html) for call and answer on a real processor of Intel, because it has a short way for the most common messages. locOS has none yet.
+Most of the time before went into trips to the host, for the timer and for AVX-512. seL4 needs [about 1,450 cycles](https://sel4.systems/performance.html) for call and answer on a real processor of Intel, because it has a short way for the most common messages. Hyle has none yet.
 
 `user/runtime` is the library on which programs are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. [Write your first server](guide/first-server.md) shows how to use it.
 
@@ -45,8 +45,8 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, and `init` says so in the log. The kernel writes to the serial port why it uses no IOMMU.
 - With an IOMMU too, [a device can lie about its place](spec/device-spaces.md#what-a-device-can-reach).
 - The only kind of disk is virtio, which virtual computers have. It gets one request at a time.
-- locOS cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
-- If a disk of the same size takes the place of another one while locOS runs, nobody notices.
+- Hyle cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
+- If a disk of the same size takes the place of another one while Hyle runs, nobody notices.
 - Some computers have devices on interrupts 0 to 15 that work in another way than the kernel assumes. Their drivers may never hear of them.
 - If an interrupt is connected but every Thread that could wait for it is gone, the kernel sleeps for ever and reports nothing.
 - A Thread cannot send without waiting, or stop waiting after some time.
@@ -59,7 +59,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - A program has one Thread, and cannot learn its own number.
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
 - If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
-- locOS needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
+- Hyle needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
 - A shell that ends at once without a crash is started again without limit.
 - The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.

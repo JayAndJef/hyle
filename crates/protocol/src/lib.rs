@@ -7,7 +7,7 @@
 //!
 //! # Examples
 //! A server and a client of the protocol [`example`]. Here the client hands its message
-//! to the server directly. In locOS, both go through the kernel.
+//! to the server directly. In Hyle, both go through the kernel.
 //! ```
 //! use protocol::example::{Answer, Request, SUM_TOO_LARGE, VERSION};
 //! use protocol::{Error, Failure, Message, ProgramNumber, TypedAnswer, TypedRequest, serve};

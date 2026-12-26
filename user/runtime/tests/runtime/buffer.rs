@@ -28,12 +28,12 @@ fn with_buffer(test: impl FnOnce(&Buffer)) -> Box<Pages> {
 fn it_copies_in_and_out() {
     let pages = with_buffer(|buffer| {
         assert_eq!(buffer.size(), 8192);
-        assert_eq!(buffer.write(4094, b"locOS"), Ok(()));
+        assert_eq!(buffer.write(4094, b"Hyle!"), Ok(()));
         let mut copy = [1; 7];
         assert_eq!(buffer.read(4093, &mut copy), Ok(()));
-        assert_eq!(&copy, b"\0locOS\0");
+        assert_eq!(&copy, b"\0Hyle!\0");
     });
-    assert_eq!(&pages.0[PAGE + 4094..][..5], b"locOS");
+    assert_eq!(&pages.0[PAGE + 4094..][..5], b"Hyle!");
 }
 
 #[test]

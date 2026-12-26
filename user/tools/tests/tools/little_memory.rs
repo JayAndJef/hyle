@@ -12,7 +12,7 @@ const MEMORY: &str = "81920";
 const PIECES: usize = 1_600;
 
 /// Says to the test that it runs in the other process.
-const VARIABLE: &str = "LOCOS_LITTLE_MEMORY";
+const VARIABLE: &str = "HYLE_LITTLE_MEMORY";
 
 /// Runs `test`, which has this name, in another process with little memory.
 #[track_caller]

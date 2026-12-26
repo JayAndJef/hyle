@@ -133,10 +133,10 @@ impl Image {
     /// Returns the start of the names of its files, so that no boot uses another image.
     const fn name(self) -> &'static str {
         match self {
-            Self::Ktest(_) => "locos-ktest",
-            Self::SystemTest => "locos-system-test",
-            Self::System => "locos",
-            Self::SystemWithProbe => "locos-probe",
+            Self::Ktest(_) => "hyle-ktest",
+            Self::SystemTest => "hyle-system-test",
+            Self::System => "hyle",
+            Self::SystemWithProbe => "hyle-probe",
         }
     }
 
@@ -196,20 +196,20 @@ impl Image {
 }
 
 /// How the kernel's line about the vector registers starts.
-const REPORT: &str = "locOS: programs can use ";
+const REPORT: &str = "hyle: programs can use ";
 
 /// How the kernel's line about the speed of the clock starts.
-const CLOCK: &str = "locOS: the clock counts ";
+const CLOCK: &str = "hyle: the clock counts ";
 
 /// What the line about the registers ends with if programs can use AVX-512.
 const AVX_512: &str = "AVX and AVX-512";
 
 /// How the kernel's line starts if it can protect others from untrusted programs. It goes on with
 /// whether the buffers must be cleared.
-pub const PROTECTED: &str = "locOS: untrusted programs are kept apart, and ";
+pub const PROTECTED: &str = "hyle: untrusted programs are kept apart, and ";
 
 /// How the kernel's line starts if it cannot. The reason follows.
-pub const NOT_PROTECTED: &str = "locOS: no protection from untrusted programs: ";
+pub const NOT_PROTECTED: &str = "hyle: no protection from untrusted programs: ";
 
 /// How a line of `ktest` starts that says whether the buffers were cleared.
 const TESTED: &str = "ktest: untrusted programs tested, and ";
@@ -302,8 +302,8 @@ impl Iommu {
     pub const fn report(self) -> Option<&'static str> {
         match self {
             Self::None => None,
-            Self::Amd => Some("locOS: 1 IOMMU of AMD limits devices"),
-            Self::Intel | Self::IntelWithoutSnoop => Some("locOS: 1 IOMMU of Intel limits devices"),
+            Self::Amd => Some("hyle: 1 IOMMU of AMD limits devices"),
+            Self::Intel | Self::IntelWithoutSnoop => Some("hyle: 1 IOMMU of Intel limits devices"),
         }
     }
 
@@ -687,13 +687,14 @@ fn missing_for_avx_512() -> Option<&'static str> {
 /// Several at once can overload the computer.
 ///
 /// The file lies outside the repository, because each git worktree has a target
-/// folder of its own.
+/// folder of its own. It keeps the old name of the system, because worktrees from
+/// before the change of the name use it too.
 fn lock() -> Result<File> {
     let folder = env::var_os("XDG_RUNTIME_DIR").map_or_else(env::temp_dir, PathBuf::from);
     let path = folder.join("locos-qemu.lock");
     let lock = File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     lock.try_lock()
-        .map_err(|_| "another locOS VM is running; only one may run at a time".to_owned())?;
+        .map_err(|_| "another Hyle VM is running; only one may run at a time".to_owned())?;
     Ok(lock)
 }
 
@@ -845,7 +846,7 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<
         .args(cpu.arguments())
         .args(iommu.arguments())
         .args(["-m", Image::System.ram(cpu)])
-        .args(["-name", "locOS"])
+        .args(["-name", "Hyle"])
         .args(["-serial", "stdio"])
         .arg("-cdrom")
         .arg(&iso);
@@ -1089,7 +1090,7 @@ fn check_lines(text: &str) -> Result {
             Some((_, text)) if has_number(text) => return Err(format!("mixed lines: {line}")),
             Some(line) => printed.push(line),
             None if line.is_empty() => empty += 1,
-            None if line.starts_with("locOS: ") || line.starts_with("root: ") => {}
+            None if line.starts_with("hyle: ") || line.starts_with("root: ") => {}
             None => return Err(format!("not a whole line of anybody: {line}")),
         }
     }
@@ -1205,7 +1206,7 @@ fn memory_limited(program: &str) -> Command {
 fn files_for_ktest() -> Result<Vec<u8>> {
     // 251 does not divide 4,096, so no two Pages of this file are the same.
     let numbers: Vec<u8> = (0..251).cycle().take(10_000).collect();
-    write_archive(&[("hello", b"Hello, locOS!"), ("numbers", &numbers)])
+    write_archive(&[("hello", b"Hello, Hyle!"), ("numbers", &numbers)])
 }
 
 /// The files in the archive of the system test: their names there, and those of the programs.
@@ -1480,7 +1481,7 @@ mod tests {
         let device = "blocked: device 00:04.0 access 0x";
         let flood: String = (0..10).map(|n| format!("{device}1000000{n}\n")).collect();
         format!(
-            "bootloader\nlocOS: 1 IOMMU of AMD limits devices\nktest: started\n\
+            "bootloader\nhyle: 1 IOMMU of AMD limits devices\nktest: started\n\
              ktest: expect {device}1f37000\nktest: edu{device}1f37000\r\n reaches\n\
              ktest: many blocked accesses\n{flood}blocked: at least 190 more\n\
              ktest: end of the blocked accesses\nktest: passed with an IOMMU of AMD\n"
@@ -1493,7 +1494,7 @@ mod tests {
         let device = "blocked: device 00:04.0 write 0x10000000\n";
         let printed = |flood: &str| {
             format!(
-                "locOS: 1 IOMMU of Intel limits devices\nktest: expect {device}{device}\
+                "hyle: 1 IOMMU of Intel limits devices\nktest: expect {device}{device}\
                  ktest: many blocked accesses\n{flood}ktest: end of the blocked accesses\n"
             )
         };
@@ -1614,14 +1615,14 @@ mod tests {
         let bytes = files_for_ktest().unwrap();
         let files: Vec<_> = Archive::new(&bytes).unwrap().files().collect();
         assert_eq!(files.len(), 2);
-        assert_eq!(files[0], ("hello", &b"Hello, locOS!"[..]));
+        assert_eq!(files[0], ("hello", &b"Hello, Hyle!"[..]));
         let (name, numbers) = files[1];
         assert_eq!((name, numbers.len()), ("numbers", 10_000));
         assert!((0..10_000).all(|i| usize::from(numbers[i]) == i % 251));
     }
 
     /// What the serial port prints if all is well.
-    const PRINTED: &str = "bootloader\nlocOS: booted\nroot: 9 Pages of RAM are free\n\n\
+    const PRINTED: &str = "bootloader\nhyle: booted\nroot: 9 Pages of RAM are free\n\n\
         [1] init: ok: a\n[9] lines: hello\n[8] lines: one, two\n[10] lines: bye\n\
         [1] init: ok: b\n[20] restart: before\n\n[20] restart: after\r\n\
         [1] init: NOT TESTED: c\n[1] init: ok: d\n\n[1] init: ok: e\n\
@@ -1633,7 +1634,7 @@ mod tests {
         // With AVX-512, everything can be tested. A whole line of the kernel does no harm.
         for (from, to) in [
             ("[1] init: NOT TESTED: c\n", ""),
-            ("[9] lines", "locOS: something\n[9] lines"),
+            ("[9] lines", "hyle: something\n[9] lines"),
         ] {
             assert!(PRINTED.contains(from), "{from}");
             assert_eq!(check_lines(&PRINTED.replace(from, to)), Ok(()), "{to}");
@@ -1651,7 +1652,7 @@ mod tests {
                 "[1] init: ok: a\n[9] lines: hello",
                 "[1] init: ok: a[9] lines: hello\n",
             ),
-            ("[1] init: ok: b", "[1] init: olocOS: something\nk: b"),
+            ("[1] init: ok: b", "[1] init: ohyle: something\nk: b"),
             // In the wrong order.
             (
                 "[9] lines: hello\n[8] lines: one, two",

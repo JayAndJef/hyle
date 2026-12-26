@@ -58,7 +58,7 @@ unsafe impl PageSource for RootPages {
 /// and `alloc` takes the first one that is large enough. Neighbours in the list that touch
 /// each other become one block. So each call can take as many steps as there are free blocks.
 ///
-/// With the feature `heap`, every program for locOS has one, and can use `Box` and `Vec` after
+/// With the feature `heap`, every program for Hyle has one, and can use `Box` and `Vec` after
 /// `extern crate alloc`.
 #[derive(Debug)]
 pub struct Heap<S = RootPages> {

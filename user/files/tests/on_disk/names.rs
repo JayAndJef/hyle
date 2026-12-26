@@ -153,7 +153,7 @@ fn many_names() {
 }
 
 /// The library writes a block of a folder as the compiler has laid out its struct, for which Rust
-/// promises nothing. If this fails after an update of the compiler, **the new locOS cannot read old
+/// promises nothing. If this fails after an update of the compiler, **the new Hyle cannot read old
 /// disks,** and must not be used with them.
 #[test]
 fn the_layout_of_a_folder_stays() {

@@ -180,7 +180,7 @@ fn read_archive(info: &BootInfo) {
         Err(rule) => panic!("the archive is damaged: {rule:?}"),
     };
     assert_eq!(archive.files().count(), 2);
-    assert_eq!(archive.file("hello"), Some(&b"Hello, locOS!"[..]));
+    assert_eq!(archive.file("hello"), Some(&b"Hello, Hyle!"[..]));
     let numbers = archive.file("numbers").unwrap_or_default();
     assert_eq!(numbers.len(), 10_000);
     // No two Pages of this file are the same, so a wrong one would be noticed.

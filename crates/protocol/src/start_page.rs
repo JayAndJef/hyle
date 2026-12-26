@@ -8,7 +8,7 @@ use core::num::NonZeroU64;
 use crate::name::Name;
 
 /// The first bytes of every start page.
-const MAGIC: [u8; 8] = *b"locOSrun";
+const MAGIC: [u8; 8] = *b"hyle-run";
 
 /// The version of the format.
 pub const VERSION: u32 = 1;

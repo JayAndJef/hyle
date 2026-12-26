@@ -6,7 +6,7 @@ You need to know what a [stream](../spec/streams.md) is. A tool is a client of s
 
 **What a tool gets from whoever starts it:** its words, a current folder, and the three streams `stdin`, `stdout` and `stderr`. They are in its [start page](../spec/start-page.md), and the library reads them.
 
-**Not done:** nothing builds a tool outside this repository, and locOS cannot compile one itself.
+**Not done:** nothing builds a tool outside this repository, and Hyle cannot compile one itself.
 
 ## 1. Write what it does
 
@@ -84,7 +84,7 @@ What the parts do:
 
 **After a mistake, it goes on with the next file,** but the result is 1 in the end. All tools do that.
 
-`C` is what sends the requests. In locOS that is the kernel, and in a test a stand-in.
+`C` is what sends the requests. In Hyle that is the kernel, and in a test a stand-in.
 
 In `user/tools/src/lib.rs`, add `mod lines;` and `pub use lines::lines;`.
 
@@ -112,7 +112,7 @@ required-features = ["program"]
 test = false
 ```
 
-## 4. Test it without locOS
+## 4. Test it without Hyle
 
 The tests run on your own system, with the real file server and a small shell. **`user/tools/tests/tools/lines.rs`**
 
@@ -147,9 +147,9 @@ Add `mod lines;` to `main.rs` beside it, and the tool to the function `start` in
 
 Then run `cargo test -p tools lines`.
 
-## 5. Put it into locOS
+## 5. Put it into Hyle
 
-`TOOLS` in `xtask/src/qemu.rs` lists all files for `/bin`. Add `"lines"`, and raise the number in its type by one. Then start locOS with `cargo xtask run`:
+`TOOLS` in `xtask/src/qemu.rs` lists all files for `/bin`. Add `"lines"`, and raise the number in its type by one. Then start Hyle with `cargo xtask run`:
 
 ```text
 /home$ echo one > poem; echo two >> poem

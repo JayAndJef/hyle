@@ -74,8 +74,8 @@ pub fn start() -> Result<Speeds, &'static str> {
     } else {
         "maybe not steady, so the kernel uses the timer"
     };
-    report!("locOS: the timer counts {timer} times per second, {source}");
-    report!("locOS: the clock counts {counter} times per second, {source}, {promise}");
+    report!("hyle: the timer counts {timer} times per second, {source}");
+    report!("hyle: the clock counts {counter} times per second, {source}, {promise}");
     // SAFETY: fires once each time it is started. The interrupt has a handler.
     unsafe { write(Msr::LvtTimer, TIMER) };
     Ok(speeds)

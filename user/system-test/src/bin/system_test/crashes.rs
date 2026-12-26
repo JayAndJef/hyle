@@ -59,7 +59,7 @@ impl Init {
             (Order::OverflowStack, BELOW_STACK, 4096),
         ] {
             self.expect_forbidden(self.start(order), address..address + length);
-            buffer.write(0, b"locOS").unwrap();
+            buffer.write(0, b"Hyle!").unwrap();
             let converted = example.ask(&capitals::Request::Convert { length: 5 });
             let changed = 3;
             assert_eq!(converted, Ok(capitals::Answer::Convert { changed }));

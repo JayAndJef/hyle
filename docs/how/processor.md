@@ -1,6 +1,6 @@
 # Who gets the processor
 
-locOS uses one processor, so only one program runs at a time. The kernel divides the time into **periods** of 100 ms. Each server and each shell has a **share:** a part of every period on which it can count.
+Hyle uses one processor, so only one program runs at a time. The kernel divides the time into **periods** of 100 ms. Each server and each shell has a **share:** a part of every period on which it can count.
 
 In the picture, the upper bar shows the shares that are built in. The lower one shows an example, worked out from the rules and not measured: three programs compute without end in terminal 1, and one in terminal 2. Look at the first 25 ms of it. The "7 others" are `log`, `clock`, `keyboard`, `pipes`, `init`, `pci` and `power`.
 

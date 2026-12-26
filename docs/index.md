@@ -1,6 +1,8 @@
-# What locOS is
+# What Hyle is
 
-locOS is an operating system kernel for 64-bit x86 computers, written in Rust. It is a **microkernel**: only the parts that need the CPU's full privileges run in the kernel. Memory management, drivers and file systems are ordinary programs, called servers.
+Hyle is an operating system kernel for 64-bit x86 computers, written in Rust. It is a **microkernel**: only the parts that need the CPU's full privileges run in the kernel. Memory management, drivers and file systems are ordinary programs, called servers.
+
+**The name** is pronounced HY-lee. It is Aristotle's word for matter that has not taken a form yet. The free RAM that the kernel hands out is like that, until a program turns it into an object.
 
 **Not done:** most of it. [Status](status.md) says what exists today.
 
@@ -46,7 +48,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
 | `cargo xtask qemu --iommu amd` | The same on a computer with an IOMMU of AMD, where it also tests what a hostile device cannot do. `--iommu intel` has one of Intel, and `--iommu intel-without-snoop` one behind which nobody can connect a device |
-| `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
+| `cargo xtask run` | Opens Hyle in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
 | `cargo xtask run --new-disk` | The same with a new disk. It asks before it deletes the files on the old one. `--no-disk` runs without one |
 | `cargo xtask run --iommu none` | The same without an IOMMU. Usually, one of AMD keeps the disk from writing to the RAM of others. `--iommu intel` has one of Intel |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |

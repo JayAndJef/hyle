@@ -555,7 +555,7 @@ fn an_admission_ends_with_the_one_who_has_given_it() {
     let creator = world.child(20, &init, ("/", "/"), READ_WRITE);
     let used = world.child(31, &creator, ("/", "/home"), READ_WRITE);
     creator.let_into(32, "/", "/", READ_WRITE).unwrap();
-    // The stand-in lets the programs 31 and 32 go on. In locOS, they would end too.
+    // The stand-in lets the programs 31 and 32 go on. In Hyle, they would end too.
     world.end(20);
     let late = world.program(32, 20);
     assert_eq!(late.folder(), Err(Error::NotAllowed));

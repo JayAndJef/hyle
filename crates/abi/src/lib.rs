@@ -284,8 +284,8 @@ pub struct BootInfo {
 }
 
 impl BootInfo {
-    /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0007;
+    /// "hyle" and the version of this layout.
+    pub const MAGIC: u64 = 0x6879_6c65_0000_0007;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(offset_of!(BootInfo, untyped), 200);
         assert_eq!(offset_of!(BootInfo, devices), 200 + 200 * 16);
         assert_eq!(size_of::<BootInfo>(), 5800);
-        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0007);
+        assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0007);
     }
 
     #[test]

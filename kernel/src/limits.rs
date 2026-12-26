@@ -138,11 +138,11 @@ impl Plan {
         let reason = match started {
             Ok((iommus, format, areas)) => {
                 for area in areas.iter().flatten() {
-                    report!("locOS: the firmware needs {area}");
+                    report!("hyle: the firmware needs {area}");
                 }
                 match iommus.count() {
-                    (1, maker) => report!("locOS: 1 IOMMU of {maker} limits devices"),
-                    (count, maker) => report!("locOS: {count} IOMMUs of {maker} limit devices"),
+                    (1, maker) => report!("hyle: 1 IOMMU of {maker} limits devices"),
+                    (count, maker) => report!("hyle: {count} IOMMUs of {maker} limit devices"),
                 }
                 return Some((iommus, format));
             }
@@ -151,10 +151,10 @@ impl Plan {
         // The firmware can have left one on, or the kernel has switched on only some.
         for registers in self.registers.iter().flatten() {
             if let Err(reason) = registers.stop(clock) {
-                report!("locOS: an IOMMU stays on: {reason}");
+                report!("hyle: an IOMMU stays on: {reason}");
             }
         }
-        report!("locOS: devices are not limited: {reason}");
+        report!("hyle: devices are not limited: {reason}");
         None
     }
 }
@@ -241,7 +241,7 @@ impl Tools<'_, '_> {
             if let Some(area) = place
                 && self.is_kept(|start, len| area.overlaps(start, len))
             {
-                report!("locOS: the firmware needs {area}, but this RAM is in use");
+                report!("hyle: the firmware needs {area}, but this RAM is in use");
                 *place = None;
             }
         }

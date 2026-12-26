@@ -36,7 +36,7 @@
 //! let stand_in = StandIn::root();
 //! let root = Root::with_calls(stand_in.client(12));
 //! let memory = root.map(300, Access::ReadWrite)?;
-//! assert_eq!(memory.write(1_000_000, b"locOS"), Ok(()));
+//! assert_eq!(memory.write(1_000_000, b"Hyle!"), Ok(()));
 //! assert_eq!(root.usage()?.used, 80 + 300);
 //! // 300 Pages take two requests.
 //! assert_eq!(stand_in.server().requests().len(), 3);

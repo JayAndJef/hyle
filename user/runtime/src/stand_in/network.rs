@@ -52,7 +52,7 @@ impl<S: Server, const REPLIES: usize> Reachable for StandIn<S, REPLIES> {
 }
 
 /// The root program and other servers. Each program reaches a server through the slot into
-/// which `connect` has put the capability, as in locOS.
+/// which `connect` has put the capability, as in Hyle.
 ///
 /// A server that keeps a request makes the test fail, because everything happens in one
 /// Thread.

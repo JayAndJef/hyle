@@ -1,4 +1,4 @@
-//! Tells the linker how to build a program for locOS.
+//! Tells the linker how to build a program for Hyle.
 //!
 //! This is the build script of every program, and not of the runtime itself: only the
 //! package of a program can say how its files are linked. So each program lies in a folder

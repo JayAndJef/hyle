@@ -77,11 +77,11 @@ fn a_new_disk_gets_a_folder_for_the_user() {
 }
 
 /// An image that `FileSystem::create` of the library has made, and not [`format`]. Give its path
-/// in `LOCOS_IMAGE`. This changes only a copy in memory.
+/// in `HYLE_IMAGE`. This changes only a copy in memory.
 #[test]
 #[ignore = "it needs an image from outside, because the feature `std` of the library is missing"]
 fn a_disk_that_the_library_has_made() {
-    let path = std::env::var("LOCOS_IMAGE").unwrap();
+    let path = std::env::var("HYLE_IMAGE").unwrap();
     let bytes = std::fs::read(path).unwrap();
     let blocks = bytes.as_chunks::<BLOCK>().0.iter();
     let disk = Paper::with(blocks.map(|block| Rc::new(*block)).collect());
