@@ -164,7 +164,7 @@ impl<H: Hardware, C> Usb<H, C> {
         device: &Device,
         hub: Hub,
         question: Question,
-        result: Result<u16, Fault>,
+        result: Result<u32, Fault>,
     ) {
         let path = device.path;
         let mut answer = [0; 4];
@@ -185,7 +185,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 if let Some(place) = self.places.get_mut(number)
                     && matches!(place.control.flow, Flow::Forget)
                 {
-                    place.control.flow = Flow::Move;
+                    place.control.has_forgotten();
                 }
             }
             Question::Reset(port) if result.is_err() => {

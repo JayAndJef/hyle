@@ -91,6 +91,8 @@ pub struct Device {
     pub is_simple: bool,
     /// The endpoint for reports refuses until it hears that the halt is over.
     pub is_halted: bool,
+    /// The bit of the next packet of the endpoint for reports (section 8.6 of USB 2.0).
+    pub toggle: bool,
     /// Before this time, nobody may ask it for anything.
     pub ready_at: u64,
     /// Reports that nobody has asked for yet.
@@ -186,6 +188,7 @@ impl Device {
             is_configured: false,
             is_simple: false,
             is_halted: false,
+            toggle: false,
             ready_at: 0,
             reports: VecDeque::new(),
         }
@@ -267,6 +270,7 @@ impl Device {
         self.is_configured = false;
         self.is_simple = false;
         self.is_halted = false;
+        self.toggle = false;
         self.reports.clear();
         if let Some(hub) = &mut self.hub {
             hub.lose_power();
@@ -374,6 +378,7 @@ impl Device {
                 assert_eq!(value, self.configuration[5], "the wrong configuration");
                 self.is_configured = true;
                 self.is_halted = false;
+                self.toggle = false;
                 done
             }
             // ClearFeature(ENDPOINT_HALT)
@@ -382,6 +387,7 @@ impl Device {
                 assert_eq!((value, value_high, index_high), (0, 0, 0));
                 assert_eq!(index, self.endpoint.0 | 0x80, "the wrong endpoint");
                 self.is_halted = false;
+                self.toggle = false;
                 done
             }
             // SetProtocol and SetIdle (sections 7.2.4 and 7.2.6 of HID 1.11).
@@ -430,6 +436,7 @@ impl Device {
         if let Some(Some(code)) = self.errors.pop_front() {
             // Both sides count the packets, and do not agree any more (section 5.8.5).
             self.is_halted = true;
+            self.toggle = !self.toggle;
             return Some(match code {
                 6 => Answer::Stall,
                 code => Answer::Error(code),

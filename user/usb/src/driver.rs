@@ -24,7 +24,7 @@ use crate::layout::Layout;
 use crate::log::Log;
 use crate::outcome::End;
 use crate::path::{LAST_PORT, Path};
-use crate::pipe::{Flow, check, code};
+use crate::pipe::{Flow, Halt, check, code};
 use crate::place::{Input, Order, Place, Side, Use, Work};
 use crate::ram::{Frame, Ram};
 use crate::request::Request;
@@ -478,19 +478,20 @@ impl<H: Hardware, C> Usb<H, C> {
         else {
             return;
         };
-        if place.control.index == endpoint {
-            if let Some(result) = place.control.finish(event) {
-                end_request(place, result);
-            }
-        } else if place.reports.index == endpoint
-            && let Some(result) = place.reports.finish(event)
-        {
-            self.read_report(number, result);
+        let Some(side) = place.side(endpoint) else {
+            return;
+        };
+        let Some(result) = place.pipe_mut(side).finish(event) else {
+            return;
+        };
+        match side {
+            Side::Control => end_request(place, result),
+            Side::Reports => self.read_report(number, result),
         }
     }
 
     /// Reads a report, or the error that came instead.
-    fn read_report(&mut self, number: usize, result: Result<u16, Fault>) {
+    fn read_report(&mut self, number: usize, result: Result<u32, Fault>) {
         let Some(place) = self.places.get(number) else {
             return;
         };
@@ -513,7 +514,7 @@ impl<H: Hardware, C> Usb<H, C> {
         };
         *errors = 0;
         match &mut device.state {
-            State::Keyboard(keyboard) if usize::from(length) >= REPORT => {
+            State::Keyboard(keyboard) if length as usize >= REPORT => {
                 let mut report = [0; REPORT];
                 place.report(&self.ram, &mut report);
                 let keys = keyboard.keys.after(report);
@@ -524,7 +525,7 @@ impl<H: Hardware, C> Usb<H, C> {
             State::Hub(hub) => {
                 // Section 11.12.4 of USB 2.0: one bit for each port, and bit 0 for the hub.
                 let mut bits = [0; 2];
-                let length = usize::from(length).min(bits.len());
+                let length = (length as usize).min(bits.len());
                 place.report(&self.ram, bits.split_at_mut(length).0);
                 hub.unseen |= u16::from_le_bytes(bits) & (hub.ports | 1);
             }
@@ -606,31 +607,25 @@ impl<H: Hardware, C> Usb<H, C> {
                 return Ok(());
             }
             Order::SetAddress => {
-                place.control.flow = match (result, place.translator) {
-                    (Ok(()), _) => Flow::Idle,
-                    // Section 4.6.5 wants it for this command too.
-                    (Err(_), Some(_)) => Flow::Forget,
-                    (Err(_), None) => Flow::Off,
-                };
+                if result.is_ok() {
+                    place.control.flow = Flow::Idle;
+                } else if place.translator.is_some() {
+                    // Section 4.6.5 wants the hub to forget this command too.
+                    place.control.stand_still(Halt::Stopped);
+                }
             }
             Order::AddReports if result.is_ok() => place.reports.flow = Flow::Idle,
             Order::TakeSlot | Order::SetPacketSize | Order::AddReports => {}
             // If the endpoint does not stop, nobody knows which RAM it still uses. So the
             // controller forgets the whole device next.
             Order::Reset(side) | Order::Stop(side) => {
-                let next = place.after_stop(side);
-                if !place.pipe(side).has_stopped(result, next) {
-                    place.is_broken = true;
-                    // The hub must forget the request in any case. The rest is of no use any more.
-                    place.pipe(side).flow = match next {
-                        Flow::Forget => next,
-                        _ => Flow::Move,
-                    };
+                if !place.pipe_mut(side).has_stopped(result) {
+                    place.give_up_pipe(side);
                 }
                 return Ok(());
             }
-            Order::Move(side) => {
-                place.pipe(side).flow = Flow::Idle;
+            Order::Renew(side) | Order::Move(side) => {
+                place.pipe_mut(side).flow = Flow::Idle;
                 place.is_broken |= result.is_err();
                 return Ok(());
             }
@@ -755,24 +750,36 @@ impl<H: Hardware, C> Usb<H, C> {
             end_request(place, Err(Fault::Late));
             return true;
         }
-        if matches!(place.control.flow, Flow::Forget) && !has_hub {
-            place.control.flow = Flow::Move;
-            return true;
+        for side in Side::ALL {
+            let next = place.next_flow(side);
+            let pipe = place.pipe_mut(side);
+            if let Some(flow) = next {
+                pipe.flow = flow;
+                return true;
+            }
+            if matches!(pipe.flow, Flow::Forget) && !has_hub {
+                pipe.has_forgotten();
+                return true;
+            }
         }
         let is_waiting_for_hub = matches!(place.control.flow, Flow::Forget);
         if place.is_leaving() && place.slot == 0 && !has_command && !is_waiting_for_hub {
             place.usage = Use::Free;
             return true;
         }
-        if place.usage == Use::Taken
-            && matches!(place.reports.flow, Flow::Resume)
+        let mut sides = Side::ALL.into_iter();
+        let to_resume = sides.find(|side| matches!(place.pipe(*side).flow, Flow::Resume));
+        if let Some(side) = to_resume
+            && place.usage == Use::Taken
             && place.control.is_idle()
             && place.work == Work::None
+            && place.resuming.is_none()
         {
-            // Bit 7 is the direction (section 9.3.4 of USB 2.0).
-            let request = Request::clear_halt(place.reports.index >> 1 | 0x80);
-            place.is_resuming = true;
-            self.send_request(number, request);
+            // Bit 7 is the direction (section 9.3.4 of USB 2.0). The number for the controller has
+            // it in bit 0.
+            let index = place.pipe(side).index;
+            place.resuming = Some(side);
+            self.send_request(number, Request::clear_halt(index.rotate_right(1)));
             return true;
         }
         false
@@ -831,7 +838,7 @@ impl<H: Hardware, C> Usb<H, C> {
         };
         let buffer = place.answers(&self.ram);
         place.control.ask(&self.ram, request, buffer, timer);
-        if !place.is_resuming {
+        if place.resuming.is_none() {
             place.work = Work::Request;
         }
         self.controller.ring(place.slot, place.control.index);
@@ -882,11 +889,7 @@ impl<H: Hardware, C> Usb<H, C> {
         let place = self.places.get(number)?;
         let to_slot = u32::from(place.slot) << 24;
         let with_input = |kind| entry(self.ram.address(INPUT, 0), 0, kind | to_slot);
-        let pipe = |side| match side {
-            Side::Control => &place.control,
-            Side::Reports => &place.reports,
-        };
-        let to_pipe = |side| u32::from(pipe(side).index) << 16 | to_slot;
+        let to_pipe = |side| u32::from(place.pipe(side).index) << 16 | to_slot;
         Some(match order {
             Order::TakeSlot => {
                 let ports = self.controller.ports_with(device?.path.root());
@@ -907,19 +910,16 @@ impl<H: Hardware, C> Usb<H, C> {
                 input.describe_packets(&self.ram, place, facts.packet);
                 with_input(CHANGE_DEVICE)
             }
-            Order::AddReports => {
-                let State::Preparing(preparing) = device?.state else {
-                    return None;
-                };
-                let plan = preparing.plan?;
+            Order::AddReports | Order::Renew(_) => {
                 let facts = self.facts(device?);
-                input.describe_reports(&self.ram, place, facts, plan.endpoint, plan.hub);
+                let is_new = order == Order::AddReports;
+                input.describe_reports(&self.ram, place, facts, place.reporter?, is_new);
                 with_input(ADD_ENDPOINT)
             }
             Order::Reset(side) => [0, 0, 0, RESET_ENDPOINT | to_pipe(side)],
             Order::Stop(side) => [0, 0, 0, STOP_ENDPOINT | to_pipe(side)],
             Order::Move(side) => {
-                let position = pipe(side).ring.position(&self.ram);
+                let position = place.pipe(side).ring.position(&self.ram);
                 entry(position, 0, MOVE_ENDPOINT | to_pipe(side))
             }
         })
@@ -1278,11 +1278,12 @@ impl<H: Hardware, C> Usb<H, C> {
 }
 
 /// Notes that a request is over.
-fn end_request(place: &mut Place, result: Result<u16, Fault>) {
-    if place.is_resuming {
+fn end_request(place: &mut Place, result: Result<u32, Fault>) {
+    if let Some(side) = place.resuming.take() {
         // If the device has refused, the next report fails too, and that counts.
-        place.is_resuming = false;
-        place.reports.flow = Flow::Move;
+        let pipe = place.pipe_mut(side);
+        pipe.progress.is_resumed = true;
+        pipe.flow = Flow::Still;
     } else if place.work == Work::Request {
         place.work = Work::Done(result);
     }

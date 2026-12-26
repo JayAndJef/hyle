@@ -209,7 +209,14 @@ impl<H: Hardware, C> Usb<H, C> {
             Step::TakeSlot => return self.take_place(&device),
             Step::SetAddress => return self.order(&device, Order::SetAddress),
             Step::SetPacketSize => return self.order(&device, Order::SetPacketSize),
-            Step::AddKeyboard | Step::AddHub => return self.order(&device, Order::AddReports),
+            Step::AddKeyboard | Step::AddHub => {
+                let reporter = preparing.plan.map(|plan| (plan.endpoint, plan.hub));
+                let place = device.place.and_then(|number| self.places.get_mut(number));
+                if let Some(place) = place {
+                    place.reporter = reporter;
+                }
+                return self.order(&device, Order::AddReports);
+            }
             Step::ReadStart => Request::describe(DEVICE, START_SIZE),
             Step::ReadDevice => Request::describe(DEVICE, DEVICE_SIZE),
             Step::ReadHead => Request::describe(CONFIGURATION, HEAD_SIZE),
@@ -273,7 +280,7 @@ impl<H: Hardware, C> Usb<H, C> {
         device: Device,
         preparing: Preparing,
         step: Step,
-        result: Result<u16, Fault>,
+        result: Result<u32, Fault>,
     ) {
         let length = match (step, result) {
             // A keyboard may refuse that.
@@ -297,11 +304,11 @@ impl<H: Hardware, C> Usb<H, C> {
         device: Device,
         preparing: Preparing,
         step: Step,
-        length: u16,
+        length: u32,
     ) -> Option<Next> {
         let path = device.path;
         let mut answer = [0; MOST as usize];
-        let (answer, _) = answer.split_at_mut_checked(length.into())?;
+        let (answer, _) = answer.split_at_mut_checked(length as usize)?;
         self.place_of(&device)?.answer(&self.ram, answer);
         Some(Next::Step(match step {
             Step::LookAgain | Step::ResetPort | Step::PortReset(_) | Step::RestAfterReset(_) => {
