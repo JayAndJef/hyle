@@ -1,7 +1,7 @@
-//! Everything around the driver: the time, the clock, the log, the keyboard server and the root
-//! program.
+//! Everything around the driver: the time, the clock, the log, the keyboard server, the server for
+//! devices and the root program.
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
@@ -9,6 +9,7 @@ use std::rc::Rc;
 use protocol::memory::{self, DeviceAddress, Limit};
 use protocol::pci::Setting;
 use protocol::programs::{Priority, StartAddress};
+use protocol::usb_devices::{self, Task};
 use protocol::{Error, Failure, pci};
 use runtime::either::Either;
 use runtime::root::Root;
@@ -16,8 +17,9 @@ use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, StandIn};
 use usb::{End, Hardware, Page, Settings, Signals, Usb, start};
 
-use crate::bus::{Device, MS, Port};
+use crate::bus::{Device, MS, Place, Port};
 use crate::controller::{Controller, Shape};
+use crate::server::{Done, News, Server};
 
 /// The interrupt of the driver.
 pub const INTERRUPT: u64 = 131;
@@ -76,11 +78,24 @@ pub struct World {
     /// What the server answers to each key.
     pub key_error: Option<Error>,
     pub keys: Vec<Key>,
+    /// The server for devices.
+    pub server: Server,
     plans: Vec<Plan>,
 }
 
 impl World {
     fn pass(&mut self, time: u64) {
+        // Everything happens at its own time, also while the driver is late.
+        let end = self.now + time;
+        while time > 1
+            && let Some(due) = self.due().filter(|due| (self.now + 1..end).contains(due))
+        {
+            self.step(due - self.now);
+        }
+        self.step(end - self.now);
+    }
+
+    fn step(&mut self, time: u64) {
         self.now += time;
         if self.is_steady || !self.is_asleep {
             self.counter += time;
@@ -96,6 +111,9 @@ impl World {
         }
         let now = self.now;
         self.controller.run(now);
+        self.server.run(now);
+        self.signals.has_order |= std::mem::take(&mut self.server.has_signalled);
+        self.signals.devices_ended |= std::mem::take(&mut self.server.has_ended);
         if std::mem::take(&mut self.controller.interrupts) {
             // Before the driver has connected its interrupt, nobody hears it.
             self.signals.interrupt |= self.controller.is_connected;
@@ -112,7 +130,7 @@ impl World {
     fn due(&self) -> Option<u64> {
         let plan = self.plans.iter().map(|(due, _)| *due).min();
         let alarm = self.alarm.map(|(due, _)| due);
-        let all = [plan, alarm, self.controller.due()];
+        let all = [plan, alarm, self.controller.due(), self.server.due()];
         all.into_iter().flatten().min()
     }
 
@@ -120,6 +138,50 @@ impl World {
     pub fn at(&mut self, time: u64, plan: impl FnOnce(&mut Self) + 'static) {
         self.plans.push((time, Box::new(plan)));
         self.plans.sort_by_key(|(due, _)| *due);
+    }
+
+    /// Lets a stick begin with its script, or checks that everything has gone as it says.
+    fn follow(&mut self, request: &usb_devices::Request) {
+        let Some((script, data, is_fetched, place, model)) = self.server.script() else {
+            return;
+        };
+        let devices = &mut self.controller.bus.devices;
+        // Perhaps somebody has pulled it out, and the driver does not know that yet.
+        let device = devices.get_mut(&place);
+        let device = device.filter(|device| device.description[10..12] == model.to_le_bytes());
+        match request {
+            usb_devices::Request::Next if !is_fetched => {
+                let Some(device) = device else {
+                    return;
+                };
+                let stick = device.as_stick();
+                stick.calm();
+                stick.take();
+                stick.give(&script.gives, script.is_ended);
+                if let Some((way, after, upset)) = script.upset {
+                    stick.upset(way, after, upset);
+                }
+            }
+            usb_devices::Request::Done { ending, bytes, .. } => {
+                let Some(device) = device else {
+                    // Then it can also end with an error.
+                    return;
+                };
+                let stick = device.as_stick();
+                assert_eq!(
+                    (*ending, *bytes),
+                    script.result,
+                    "{} bytes have arrived at {place:?}, and this was to happen: {:?}",
+                    stick.taken.len(),
+                    script.upset
+                );
+                let moved = usize::try_from(*bytes).unwrap();
+                let sent = data.get(..moved).unwrap_or_default();
+                assert!(stick.taken == sent, "what has arrived at {place:?}");
+                assert_eq!(stick.dropped, 0, "both sides must count alike");
+            }
+            _ => {}
+        }
     }
 
     pub fn end_clock(&mut self) {
@@ -314,10 +376,60 @@ impl Hardware for Shared {
         world.keys.push(Key { at, usage, is_down });
         world.key_error.map_or(Ok(()), |error| Err(error.into()))
     }
+
+    fn connect_devices(&mut self) -> Result<(), Failure> {
+        let mut world = self.get();
+        let now = world.now;
+        world.server.connect(now)
+    }
+
+    fn ask_devices(
+        &mut self,
+        request: usb_devices::Request,
+    ) -> Result<usb_devices::Answer, Failure> {
+        let world = &mut *self.get();
+        world.follow(&request);
+        let uses = &world.controller.uses;
+        let is_used = |place: Option<&Place>| {
+            let mut uses = uses.iter();
+            uses.any(|one| place.is_none_or(|place| one.place == *place))
+        };
+        let bus = &world.controller.bus;
+        let answer = world.server.ask(request, world.now, bus, is_used);
+        world.happen();
+        answer
+    }
+
+    fn read_buffer(&mut self, place: usize, copy: &mut [u8]) {
+        self.get().server.read(place, copy);
+    }
+
+    fn write_buffer(&mut self, place: usize, bytes: &[u8]) {
+        self.get().server.write(place, bytes);
+    }
 }
 
-/// The driver, and everything around it. Nothing is freed after a test, which keeps the types
-/// simple.
+/// A root program with a program for the driver.
+#[derive(Clone, Copy)]
+struct Home {
+    root: &'static StandIn<RootStandIn>,
+    calls: Root<Calls>,
+}
+
+/// How many Pages a driver can have.
+const LIMIT: u64 = 400;
+
+/// How many computers use the same root program one after the other. It keeps a list of all
+/// requests, which gets long.
+const REUSES: usize = 40;
+
+thread_local! {
+    /// The root programs of the computers that are gone. The memory of a program is never freed, so
+    /// thousands of computers would need several GiB otherwise.
+    static SPARE: RefCell<Vec<(Home, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The driver, and everything around it.
 pub struct Computer {
     pub world: Shared,
     root: &'static StandIn<RootStandIn>,
@@ -325,26 +437,61 @@ pub struct Computer {
     driver: Option<Usb<Shared, Calls>>,
     /// How many requests for RAM there were when the driver had started.
     requests: usize,
+    /// How often this root program can be used again.
+    reuses: Cell<usize>,
 }
 
-impl Computer {
-    /// Makes a computer, whose driver does not run yet.
-    pub fn new(shape: Shape) -> Self {
-        Self::with_limit(shape, 400)
-    }
-
-    pub fn with_limit(shape: Shape, limit: u64) -> Self {
+impl Home {
+    fn new() -> Self {
         let root: &'static _ = Box::leak(Box::new(StandIn::root()));
         root.server().limit_devices(true);
         let network: &'static _ = Box::leak(Box::new(Network::new(root)));
         let init = Root::with_calls(root.client(1));
-        let limit = Limit::new(limit).unwrap();
+        let limit = Limit::new(LIMIT).unwrap();
         let driver = init
             .create(limit, Priority::new(5).unwrap(), false)
             .unwrap();
         init.give_device(driver, pci::Place(0x00a0)).unwrap();
         init.begin(driver, StartAddress::new(0x40_0000).unwrap(), 0)
             .unwrap();
+        let calls = network.root(driver.get());
+        Self { root, calls }
+    }
+}
+
+impl Drop for Computer {
+    /// Gives back the RAM of the driver, so that the next computer can use it.
+    fn drop(&mut self) {
+        if self.reuses.get() == 0 || std::thread::panicking() {
+            return;
+        }
+        self.driver = None;
+        // One request can name 256 Pages.
+        for part in 0..LIMIT.div_ceil(256) {
+            let start = memory::CHOICE_START + part * 256 * 4_096;
+            let start = memory::Address::new(start).unwrap();
+            let range = memory::Range::new(start, memory::Pages::new(256).unwrap()).unwrap();
+            let request = memory::Request::Unmap { range };
+            self.calls.connection().ask(&request).unwrap();
+        }
+        let home = Home {
+            root: self.root,
+            calls: self.calls,
+        };
+        SPARE.with_borrow_mut(|spare| spare.push((home, self.reuses.get() - 1)));
+    }
+}
+
+impl Computer {
+    /// Makes a computer, whose driver does not run yet.
+    pub fn new(shape: Shape) -> Self {
+        let spare = SPARE.with_borrow_mut(Vec::pop);
+        let (home, reuses) = spare.unwrap_or_else(|| (Home::new(), REUSES));
+        Self::at(home, reuses, shape)
+    }
+
+    fn at(home: Home, reuses: usize, shape: Shape) -> Self {
+        let Home { root, calls } = home;
         let mut controller = Controller::new(shape, root);
         controller.expected = (0xfee0_1004, 0x4083);
         let world = World {
@@ -376,14 +523,16 @@ impl Computer {
             connections: 0,
             key_error: None,
             keys: Vec::new(),
+            server: Server::new(),
             plans: Vec::new(),
         };
         Self {
             world: Shared(Rc::new(RefCell::new(world))),
             root,
-            calls: network.root(driver.get()),
+            calls,
             driver: None,
             requests: 0,
+            reuses: Cell::new(reuses),
         }
     }
 
@@ -405,12 +554,14 @@ impl Computer {
 
     /// Lets the root program refuse one request, after so many others.
     pub fn refuse_after(&self, count: usize) {
+        self.reuses.set(0);
         let mut root = self.root.server();
         root.refuse_after(count, Error::OutOfMemory);
     }
 
     /// Uses up so many addresses for devices that the driver gets only those above 4 GiB.
     pub fn use_low_addresses(&self) {
+        self.reuses.set(0);
         let other = Root::with_calls(self.root.client(2));
         // The addresses begin at 256 MiB, and each piece has 4 Pages.
         for _ in 0..(1 << 20) / 4 {
@@ -492,7 +643,16 @@ impl Computer {
             self.requests,
             "all RAM is there from the start on, and stays"
         );
-        self.get().controller.check();
+        let world = self.get();
+        world.controller.check();
+        for one in &world.controller.uses {
+            assert!(
+                !world.server.is_idle_at(&one.place),
+                "nobody has ordered the transfer at {:?}",
+                one.place
+            );
+        }
+        drop(world);
         if let Err(end) = result {
             assert_eq!(end, End::Broken);
             self.check_error(end);
@@ -504,6 +664,7 @@ impl Computer {
     /// Lets so many milliseconds pass. The driver sleeps, and wakes up when something signals.
     pub fn try_run(&mut self, milliseconds: u64) -> Result<(), End> {
         let end = self.get().now + milliseconds * MS;
+        self.get().happen();
         loop {
             let has_signal = self.get().signals != Signals::default();
             if has_signal {
@@ -569,6 +730,76 @@ impl Computer {
     /// Whether this device is configured, and a keyboard sends simple reports.
     pub fn is_in_use(&self, place: &[u8]) -> bool {
         self.get().controller.bus.device(place).is_in_use()
+    }
+
+    /// Runs until something is so. Fails after so many milliseconds.
+    pub fn run_until(&mut self, limit: u64, mut is_so: impl FnMut(&mut World) -> bool) {
+        let begin = self.get().now;
+        while !is_so(&mut self.get()) {
+            self.run(1);
+            let time = self.get().now - begin;
+            if time > limit * MS {
+                let world = self.get();
+                panic!(
+                    "nothing has happened for {limit} ms: {:?}, {:?}",
+                    world.server.news, world.lines
+                );
+            }
+        }
+    }
+
+    /// Plugs in a stick, and waits until the server has it.
+    pub fn plug_stick(&mut self, place: &[u8], stick: Device) {
+        let [low, high] = [stick.description[10], stick.description[11]];
+        let model = u16::from_le_bytes([low, high]);
+        self.plug(place, stick);
+        self.wait_for(model);
+    }
+
+    /// Waits until the server has the device with this model.
+    pub fn wait_for(&mut self, model: u16) {
+        self.run_until(5_000, |world| world.server.number(model).is_some());
+    }
+
+    /// Gives an order for this model, and waits for its end.
+    pub fn order(&mut self, model: u16, task: Task, data: &[u8], milliseconds: u32) -> Done {
+        assert!(self.get().server.is_idle(), "one after the other");
+        self.get().server.news.clear();
+        self.get().server.order(model, task, data, milliseconds);
+        self.finish_order(milliseconds)
+    }
+
+    /// Waits for the end of an order that was given before.
+    pub fn finish_order(&mut self, milliseconds: u32) -> Done {
+        let mut done = None;
+        // "Never more than twice that", and the times for giving up.
+        let limit = 2 * u64::from(milliseconds) + 4_000;
+        self.run_until(limit, |world| {
+            let news = world.server.news.iter();
+            done = news.rev().find_map(|(_, news)| match news {
+                News::Done(done) => Some(done.clone()),
+                _ => None,
+            });
+            done.is_some()
+        });
+        done.unwrap()
+    }
+
+    pub fn send(&mut self, model: u16, bytes: &[u8]) -> Done {
+        let task = Task::Send {
+            bytes: bytes.len() as u64,
+        };
+        self.order(model, task, bytes, 5_000)
+    }
+
+    pub fn receive(&mut self, model: u16, bytes: u64) -> Done {
+        self.order(model, Task::Receive { bytes }, &[], 5_000)
+    }
+
+    /// Takes everything that the driver has told the server so far.
+    pub fn news(&self) -> Vec<News> {
+        let news = std::mem::take(&mut self.get().server.news);
+        news.into_iter().map(|(_, news)| news).collect()
     }
 
     /// Checks that the keyboard at this place works, by pressing `a` and letting it go.

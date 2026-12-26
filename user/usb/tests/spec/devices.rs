@@ -15,7 +15,7 @@ use crate::world::Computer;
 const BROKEN: &str = "WARN usb/1: port 3: the device does not work: ";
 
 /// A computer whose keyboard at port 1 works already.
-fn with_keyboard() -> Computer {
+pub fn with_keyboard() -> Computer {
     with_keyboard_at(Shape::default())
 }
 
@@ -31,7 +31,7 @@ fn with_keyboard_at(shape: Shape) -> Computer {
 
 /// Lets time pass while somebody types on the keyboard at port 1. "Meanwhile it goes on with all
 /// others, so no device can make another one wait for its keys."
-fn type_for(computer: &mut Computer, milliseconds: u64) {
+pub fn type_for(computer: &mut Computer, milliseconds: u64) {
     for _ in 0..milliseconds / 100 {
         computer.keys();
         let pressed = computer.get().now;
@@ -337,9 +337,8 @@ fn commands_that_fail_or_hang() {
 }
 
 /// The commands that are needed after an error can fail and hang too. "That is a command too, with
-/// the same limits." At least all others must go on.
-///
-/// Disable Slot is left out, because the page does not say what happens if it fails.
+/// the same limits." And "if it only refuses to stop an endpoint, or does not answer that in time,
+/// `usb` lets it forget the whole device, and all others go on."
 #[test]
 fn commands_after_an_error() {
     for command in [STOP_ENDPOINT, RESET_ENDPOINT, SET_DEQUEUE] {
@@ -396,6 +395,36 @@ fn a_command_that_cannot_be_given_up() {
         }
         type_for(&mut computer, 5_500);
         assert_eq!(computer.try_run(1_500), Err(usb::End::Broken), "{command}");
+    }
+}
+
+/// "The same goes if the controller refuses to forget a device, because nobody knows then which RAM
+/// it still uses."
+#[test]
+fn a_controller_that_forgets_no_device() {
+    for code in [5, 17] {
+        for new in [
+            Device::keyboard(),
+            Device::stick(Speed::High, 7),
+            // One that nobody can use, and one that does not work.
+            Device::new(Speed::High, [255, 0, 0], 64, (1, 2)),
+            Device::keyboard().fails(Step::Description, 1, Reply::Stall),
+        ] {
+            let mut computer = with_keyboard();
+            computer.get().controller.trouble.wrong = vec![Wrong {
+                command: DISABLE_SLOT,
+                skip: 0,
+                count: 1,
+                code: Some(code),
+            }];
+            computer.plug(&[3], new);
+            let mut result = computer.try_run(1_500);
+            if result.is_ok() {
+                computer.pull(&[3]);
+                result = computer.try_run(1_500);
+            }
+            assert_eq!(result, Err(usb::End::Broken), "code {code}");
+        }
     }
 }
 
