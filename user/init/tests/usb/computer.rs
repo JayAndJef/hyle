@@ -890,7 +890,7 @@ fn priority_of(name: &str) -> u64 {
         "log" => 58,
         "pci" => 57,
         "clock" | "keyboard" => 56,
-        "usb" => 55,
+        "usb" => 54,
         "disk" | "screen" => 54,
         "power" => 53,
         "files" => 52,
