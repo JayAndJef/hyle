@@ -12,7 +12,7 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 
 **Why it is not a part of [`stick`](stick.md):** that one reads whatever somebody plugs in, and can crash on a damaged stick. Then only `/usb` is gone. If it served `/home` too, a second stick could take the files of the user away.
 
-**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, of which a stick is a complete copy. It then uses the copy.
+**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, card readers with several slots, of which only the first one is looked at, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, of which a stick is a complete copy. It then uses the copy.
 
 ## Which stick
 
@@ -26,7 +26,7 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 |---|---|
 | Fits | [All rules](partitions.md) are true, and the number is the right one |
 | Does not fit | Everything that was needed could be read, and a rule is broken or the number is another one. Also a device that is no disk, sectors of another size, and a reader that still says after 2 seconds that it has no card (sense key 2 with `0x3a`) |
-| Unknown | An error, or the 5 seconds are over |
+| Unknown | An error, an answer without what was asked for, or the 5 seconds are over |
 
 A stick with more than 2 TiB says only that it is larger than READ CAPACITY (10) can tell. Its table is read all the same. It does not fit, whatever the number is, because Hyle cannot use all of it.
 
@@ -42,7 +42,17 @@ A stick with more than 2 TiB says only that it is larger than READ CAPACITY (10)
 
 A stick that is pulled out before the decision, or whose driver ends after it has looked, keeps its result if that is "does not fit". Otherwise it counts as unknown.
 
-**Before it offers `disk`,** it sends the chosen stick one SYNCHRONIZE CACHE, for 3 seconds at most, and recovers if the stick does not answer. So it knows from the start whether [this command works](#reading-and-writing). Otherwise the first `flush` with a write before it would fail on every stick that hangs there. If less than 10 of the 20 seconds are left, it leaves this out.
+**Before it offers `disk`,** it finds out whether the chosen stick knows SYNCHRONIZE CACHE, the command that stores everything. Nothing has been written yet, so nothing can be lost here:
+
+| The stick | Then |
+|---|---|
+| Carries it out | It knows the command |
+| Says that it does not know it, or refuses it in a way that needs a reset | It does not know it, and never gets it again |
+| Does not answer within 3 seconds | `stick-disk` recovers, reads the table again, and tries once more. A stick that is only busy does not answer to reading either, and then counts as unknown. If the second attempt ends in the same way, the stick does not know the command |
+| Says with [the sense key 6](#reading-and-writing) that it has started again, or that something else has changed | The same, once |
+| Says something else | It counts as unknown, and no stick is used |
+
+This has 10 seconds in addition to the 20, and is never left out. If they are over, no stick is used. If the stick does not know the command, the log says so.
 
 **After the decision, it never looks at another stick.** It answers 0 to every `arrived`, so all others belong to `stick`. When it ends, `usb` offers all sticks to `stick`.
 
@@ -55,10 +65,10 @@ The protocol is that of [the disk](disk.md), with the same buffer, places and er
 - **It carries out one request after another,** in the order in which they began. A client must not rely on that.
 - **Nobody waits for longer than 20 seconds.** That is the time from the moment at which a request of the client begins to wait until its answer, for everything that has to happen before. When it is over, `stick-disk` gives the stick up. One order for the device has 10 seconds, or what is left of the 20 if that is less.
 - **After an error on the line or a time limit, it [recovers](stick.md#commands-for-the-stick),** looks at the table again as below, and tries the command once more. If the second attempt fails in the same way, or the recovery itself, it gives the stick up. An error that only concerns a sector, such as one that cannot be read, fails only this request.
-- **`flush` sends SYNCHRONIZE CACHE.** If the stick has never carried out this command and says that it does not know it, `flush` succeeds as soon as all writes have ended. If the stick does not answer it in time, or refuses it in a way that needs a reset, once is enough here: `stick-disk` recovers, never sends it again, and does not give the stick up for this. That holds only as long as the stick has never carried it out.
+- **`flush` sends SYNCHRONIZE CACHE,** if the stick [knows it](#which-stick). Otherwise it succeeds as soon as all writes have ended. Nobody can say then whether they survive a power cut. Whether the stick knows the command never changes later: if it fails, that is an error like any other.
 - **Every write is checked right before it becomes a command:** its first and its last sector must lie in the partition.
 
-**After each recovery, and after each sense key 6,** two things hold before the next command that reads, writes or stores blocks, also if that is a repeated one:
+**After each recovery, after each sense key 6, and after each error that is about an earlier command** ("deferred", with the code `0x71` or `0x73`), two things hold before the next command that reads, writes or stores blocks, also if that is a repeated one:
 
 1. `stick-disk` reads the table again. The number of the disk must be the same, and also the number, the type, the first and the last sector of the partition. If they differ, or cannot be read, the stick is gone. Otherwise a write could land on a card that somebody has changed.
 2. The stick may have lost its cache. So if a write has succeeded that no `flush` has covered yet, the `flush` in progress fails, or otherwise the next one, even if everything works again. A SYNCHRONIZE CACHE that is repeated after such an event proves nothing: the cache can be empty by then. This is [the same rule as for other disks](disk.md#flush).
@@ -70,6 +80,7 @@ The protocol is that of [the disk](disk.md), with the same buffer, places and er
 | Its card may have been changed (6 with `0x28`), or there is none (2 with `0x3a`) | [The stick is gone](#when-the-stick-is-gone), also with the same table: another computer could have changed what is on it |
 | It has started again (6 with `0x29`) | The command is repeated, after the two steps above |
 | Anything else with 6 | This request fails. The two steps above come before the next one |
+| Any error about an earlier command | The command was not carried out, and is repeated after the two steps above. A write that had succeeded is lost, so step 2 is what matters here |
 
 **It takes messages while it waits for a device.** `describe`, `buffer` and the operations for `usb` never wait for the stick, apart from what [an earlier client](disk.md#who-may-use-it) has begun. For its times, it uses `clock` as [every disk server](disk.md#operations) does, and counts with the counter of the processor if there is none. **Without a clock, nothing wakes it.** It then notices that a time is over only at its next message or signal, so an answer can take longer than 20 seconds. `init` starts the clock again at once, so this lasts only if it crashes again and again.
 
@@ -104,12 +115,14 @@ It ends with 2 only before it has offered `disk`. After that, it does not end by
 | When | Text |
 |---|---|
 | It has found the partition | `stick-disk: /home is on the stick 0781:5567, 4,096 MiB` |
-| It can only be read | The same with `, only for reading` at the end |
+| It can only be read | The same with `, only for reading` at the end. `size` says so too, whenever `stick-disk` learns it |
+| It does not know the command for its cache | `WARN stick-disk: the stick does not say when files are stored, so a power cut can damage them` |
 | A stick has the right number, but breaks a rule | `WARN stick-disk: Hyle does not use the stick 0781:5567 for /home: ` and the reason |
 | No stick fits | `stick-disk: no stick has a partition for /home` |
 | Two fit | `WARN stick-disk: two sticks fit, so Hyle uses none of them for /home` |
 | One is unknown | `WARN stick-disk: the stick 0781:5567 cannot be read, so Hyle uses none for /home` |
 | A driver is missing or has ended | `WARN stick-disk: a driver for USB does not answer, so Hyle uses no stick for /home` |
+| It cannot use its settings | `ERROR stick-disk: ` or `WARN stick-disk: ` and what is wrong |
 | The stick is gone | `ERROR stick-disk: the stick with /home is gone. Its files come back after a restart` |
 
 It never writes a text that comes from a stick, and at most 20 lines within a minute.
