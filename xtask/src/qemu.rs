@@ -789,7 +789,7 @@ impl Machine {
         Self::turn_on(lock, sockets, iommu, image.ram(Cpu::Host), true, &boot)
     }
 
-    /// Turns on a computer that starts from this disc.
+    /// Turns on a computer that starts from this disc. `devices` are more arguments for QEMU.
     ///
     /// # Errors
     /// Fails if QEMU does not start.
@@ -798,10 +798,12 @@ impl Machine {
         socket: &Path,
         iommu: Iommu,
         disks: &[Disk],
+        devices: &[&str],
     ) -> Result<Self> {
         let lock = lock()?;
         let mut boot = vec!["-cdrom".to_owned(), iso.display().to_string()];
         boot.extend(disk_arguments(disks, iommu));
+        boot.extend(devices.iter().map(|&argument| argument.to_owned()));
         boot.extend(["-boot", "d"].map(str::to_owned));
         Self::turn_on(lock, &[socket], iommu, "2G", true, &boot)
     }
@@ -1573,7 +1575,10 @@ pub fn system_iso() -> Result<PathBuf> {
 }
 
 /// Builds the kernel, the programs, and a disc image that boots through BIOS or UEFI.
-fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
+///
+/// # Errors
+/// Fails if something cannot be built.
+pub fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     let files = build_files(image, build)?;
     make_iso(&format!("{}-{}", image.name(), build.name()), &files, "")
 }
