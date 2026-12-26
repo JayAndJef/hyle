@@ -1,6 +1,6 @@
 # USB
 
-The program `usb` drives one USB controller and the keyboards that are connected to it, directly or behind a hub. It is an ordinary program. It offers no service, and is only a client: it tells [the keyboard server](keyboard.md#key) which keys are pressed, and moves bytes to and from sticks for [`stick`](usb-devices.md).
+The program `usb` drives one USB controller and the keyboards that are connected to it, directly or behind a hub. It is an ordinary program. It offers no service, and is only a client: it tells [the keyboard server](keyboard.md#key) which keys are pressed, and moves bytes to and from sticks for [`stick` and `stick-disk`](usb-devices.md).
 
 Every controller has a driver of its own, called `usb/1` to `usb/8`. [`init`](init.md#usb-controllers) starts them. If one crashes, the others go on.
 
@@ -127,6 +127,7 @@ The server expects a [start page](start-page.md#settings-for-servers) with these
 | `interrupt` | The number of its interrupt, from 128 to 175 | None, so it ends with the code 3 |
 | `number` | Its own number, from 1 to 8, for the log | 1 |
 | `reset` | `yes`: only take the controller from the firmware, stop and reset it, and end. `no`: serve | `no` |
+| `disks` | `yes`: offer each stick to [`usb-disks`](usb-devices.md) first. `no`: never connect to that | `no` |
 
 It also gets its device, this interrupt, and the areas with the registers, as [the driver of a disk](init.md#the-disk) does.
 

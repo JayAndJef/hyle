@@ -1,6 +1,13 @@
 # Devices on USB for other programs
 
-[`usb`](usb.md) moves bytes between the computer and a device, and does not know what they mean. Some devices need much more than that, such as [a stick](stick.md) with files. For them there is a program of their own, and this page specifies how it works together with `usb`: protocol 15, version 1. The service has the name `usb-devices`, and `stick` offers it. Only `usb` may connect to it.
+[`usb`](usb.md) moves bytes between the computer and a device, and does not know what they mean. Some devices need much more than that, such as [a stick](stick.md) with files. For them there is a program of their own, and this page specifies how it works together with `usb`: protocol 15, version 2. Two programs offer it, under different names, and only `usb` may connect to them:
+
+| Name | Offered by | Asked |
+|---|---|---|
+| `usb-disks` | [`stick-disk`](stick-disk.md), for `/home` | First, but only if `usb` has the setting [`disks=yes`](usb.md#settings) |
+| `usb-devices` | [`stick`](stick.md), for `/usb` | Second, or alone |
+
+**A device belongs to one server at a time.** `usb` offers it to the first one. If that does not want it, passes it on, or ends, `usb` offers it to the second one. It never goes back. The rest of this page says "the server" for each of them.
 
 **The program for the devices is the server, and `usb` is its client.** The server gives out **orders**, such as "send these 31 bytes". `usb` fetches them, carries them out, and says how each one has ended. So a driver that hangs holds up nobody, for [the same reason as with keyboards](../decisions/index.md#105-the-driver-for-usb-is-a-client-of-the-keyboard-server).
 
@@ -16,9 +23,11 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 4. When an order has ended, `usb` calls [`done`](#done).
 5. When the device is pulled out, `usb` calls [`gone`](#gone).
 
-**One order at a time for each driver.** The next one comes only after `done`, also for another device. So a stick that hangs can hold up a second one, but no keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
+**One order at a time for each driver and server.** The next one of the same server comes only after `done`, also for another device. If both servers have an order, `usb` carries them out at the same time, or one after the other in turns. So a slow stick at one server never stops the other one for longer than one order. So a stick that hangs can hold up a second one, but no keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
 
-**If there is no server, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing. So before `usb` calls `arrived` for a device again, it gives up the order in progress, resets the port of the device, and gets it ready like a new one, under a new number. Otherwise a device that still waits for the data of a write would take the next command for this data, and store it.
+**If `usb-disks` is not there or ends,** `usb` does not ask for it again, and offers its devices to `usb-devices` from then on. `init` starts `stick-disk` before `usb`, so it cannot be late.
+
+**If there is no `usb-devices`, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing. So before `usb` calls `arrived` for a device again, it gives up the order in progress, resets the port of the device, and gets it ready like a new one, under a new number. Otherwise a device that still waits for the data of a write would take the next command for this data, and store it.
 
 **If the server ends twice while it has the same device,** also while it answers `arrived`, `usb` ignores this device until somebody pulls it out, and the log says so. What is on it is probably what makes the server crash, and other devices should still work.
 
@@ -56,7 +65,7 @@ Errors, in order: no capability has arrived, or it cannot be signalled: `Invalid
 | Request | The number of the device | The maker, and the model in bits 16 to 31 | 0 | 0 |
 | Answer | 1 if the server wants it, otherwise 0 | 0 | 0 | 0 |
 
-The driver chooses the number, from 1 on, and never uses one twice. If the answer is 0, it lets the controller forget the device, and ignores it until somebody pulls it out.
+The driver chooses the number, from 1 on, and never uses one twice, also not at the other server. If the answer of `usb-disks` is 0, it offers the device to `usb-devices` at once, under a new number. If the answer of `usb-devices` is 0, it lets the controller forget the device, and ignores it until somebody pulls it out.
 
 Errors, in order: the number is 0 or 2^48 or more: `InvalidArgument` with 1. Word 2 is 2^32 or more: 2. The caller has not called `listen` or has no buffer: `NotAllowed`. The server has a device of this caller with this number: `AlreadyExists`.
 
@@ -67,7 +76,7 @@ Errors, in order: the number is 0 or 2^48 or more: `InvalidArgument` with 1. Wor
 | Request | The number of the device | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-`usb` does not call it for a device that the server did not want or has ordered to forget. An order for this device has ended with that too, and needs no `done`. Error: the server has no such device of this caller: `NotFound`.
+`usb` does not call it for a device that the server did not want, has ordered to forget, or has passed on. An order for this device has ended with that too, and needs no `done`. Error: the server has no such device of this caller: `NotFound`.
 
 ## next
 
@@ -84,8 +93,9 @@ Errors, in order: the number is 0 or 2^48 or more: `InvalidArgument` with 1. Wor
 | 4 | Clear sending | [Clears](#clearing-an-endpoint) the endpoint for sending. 0 bytes |
 | 5 | Clear receiving | The same for the one for receiving. 0 bytes |
 | 6 | Forget | Lets the controller forget the device, and ignores it until somebody pulls it out. 0 bytes. The order is over as soon as it is fetched, and needs no `done` |
+| 7 | Pass on | Only from `usb-disks`. `usb` resets the port of the device, gets it ready like a new one, and offers it to `usb-devices`, under a new number. 0 bytes. The order is over as soon as it is fetched, and needs no `done`. From `usb-devices`, it means the same as 6 |
 
-The numbers of the orders grow. Until `done`, `next` returns the same order again, apart from "forget". The server leaves the buffer alone in that time.
+The numbers of the orders grow. Until `done`, `next` returns the same order again, apart from "forget" and "pass on". The server leaves the buffer alone in that time.
 
 Error: the caller has no buffer: `NotAllowed`.
 

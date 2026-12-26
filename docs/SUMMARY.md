@@ -68,6 +68,7 @@
 - [USB](spec/usb.md)
 - [Devices on USB for other programs](spec/usb-devices.md)
 - [USB sticks](spec/stick.md)
+- [A stick for `/home`](spec/stick-disk.md)
 - [The disk](spec/disk.md)
 - [Partitions](spec/partitions.md)
 
