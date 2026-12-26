@@ -775,3 +775,30 @@ The cost is that some computers stay on, because the definition looks different 
 The kernel reads these tables because only it can: they lie in RAM of the firmware. It never uses the numbers itself. [The power server](../spec/power.md) gets exactly the ports that it needs.
 
 *Added in M12.*
+
+## 103. A client begins requests and finishes them later
+
+Until M12, `files` asked the disk for up to 16 blocks and slept until they were there. Real disks work on many requests at once, so most of the disk's speed was lost. Three ways to change that:
+
+| Way | Cost |
+|---|---|
+| Several Threads in `files` | Every structure in there needs locks, and RedoxFS allows only one user at a time |
+| A ring in shared memory, as in `io_uring` of Linux | No message for each request. But both sides then read numbers that the other one can change at any time |
+| [Two messages for each request](../spec/disk.md#several-requests-at-the-same-time): one begins it, one waits for its end | One more call for up to 64 KiB |
+
+Hyle does the third. The client says which of 8 parts of the buffer a request uses, and so never has more in progress than there is room for. No Notification is needed, because the client asks for the end of one request at a time. `flush` covers all writes that have begun, so a client with many writes looks at one answer.
+
+The blocks are still copied between the RAM for the device and the buffer. [The design page](../design/disk.md) says why.
+
+*Added in M13.*
+
+## 104. Hyle uses a partition only if two things say so
+
+A mistake here can destroy somebody's other system, and nothing brings the files back. So [the rules](../spec/partitions.md) need the mark of Hyle on the partition, and in addition either its number in `system.conf` or that Hyle has started from this disk. In doubt, files stay in RAM.
+
+- **The driver decides, and not `init` or `files`.** So there is one place that knows the borders, and it is the last one before the disk. A server between `files` and the driver could do it for all kinds of disks, but then the driver would still reach everything.
+- **Hyle never writes a table,** and has no tool that makes partitions. Linux has good ones.
+- **Only the first copy of the table counts,** and only if everything in it is right. Linux also takes the second one, which helps with a damaged disk. Hyle leaves that to the user.
+- **A virtio disk needs no mark,** because somebody has made it for this virtual computer.
+
+*Added in M13.*
