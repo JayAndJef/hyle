@@ -105,7 +105,7 @@ impl World {
     }
 
     /// Lets time pass until then.
-    fn pass_to(&mut self, end: u64) {
+    pub fn pass_to(&mut self, end: u64) {
         while let Some(due) = self.due()
             && due <= end
         {

@@ -391,7 +391,8 @@ fn take_changes(keys: &[(u64, u8, bool)], starts: &[usize], has_crash: bool) -> 
                 // The first time can begin with the end of an alarm, and so up to 10 ms later than
                 // the key arrives. Then the driver expects each repetition later than this test.
                 next if time - next < 12_000 => time - 100,
-                _ if has_crash => time + 1_000,
+                // It can be right after this one, so only the order is certain.
+                _ if has_crash => time - 100,
                 _ => time + 39_000,
             };
             last = Some((key, next));
@@ -479,6 +480,31 @@ fn a_driver_can_sleep_until_the_next_repetition() {
             Step::Sleep(time),
         ];
         run(Build::default(), true, &steps);
+    }
+}
+
+/// The same, after a crash of the clock. The next time can come right after a late repetition, because
+/// each one is measured from when the last one should have come.
+#[test]
+fn a_late_repetition_can_come_right_before_the_next_one() {
+    // The gap can be shorter than 1 ms, so the steps are shorter too.
+    for time in (20_000..100_000).step_by(170) {
+        let mut computer = Computer::with(Build::default(), |world| world.is_steady = true);
+        act(&mut computer, &Step::Plug(1, Kind::Keyboard));
+        computer.wait(500);
+        act(&mut computer, &Step::Press(1, 1, false));
+        computer.wait(700);
+        act(&mut computer, &Step::ClockEnds(100));
+        computer.wait(500);
+        {
+            let mut world = computer.world.get();
+            let end = world.now + time;
+            world.pass_to(end);
+        }
+        computer.wait(300);
+        computer.pull(&[6]);
+        computer.wait(500);
+        compare(&computer, true);
     }
 }
 
