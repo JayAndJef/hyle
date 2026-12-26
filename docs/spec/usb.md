@@ -65,7 +65,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 - **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
 - **There is room for 16 keyboards, hubs and sticks together.** Further ones are ignored until another one is gone, and the log says so.
 
-**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1. The same goes if the controller refuses to forget a device or to stop an endpoint, because nobody knows then which RAM it still uses.
+**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1. The same goes if the controller refuses to forget a device, because nobody knows then which RAM it still uses. If it only refuses to stop an endpoint, or does not answer that in time, `usb` lets it forget the whole device, and all others go on.
 
 **A request that takes too long can still write to RAM.** So `usb` stops this endpoint of the device, and uses the RAM again only when the controller says that it has stopped. That is a command too, with the same limits.
 
