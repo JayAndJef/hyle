@@ -87,6 +87,7 @@
 - [The runtime](design/runtime.md)
 - [From a key to the screen](design/terminal.md)
 - [From the disk into a program](design/disk.md)
+- [From an NVMe disk into a program](design/nvme.md)
 - [How a file gets to the disk](design/disk-files.md)
 - [Pipes](design/pipes.md)
 - [Decisions](decisions/index.md)

@@ -13,7 +13,7 @@
 //! | `src/registers.rs` | Reaching the registers, Page by Page |
 //! | `src/trouble.rs` | [`Trouble`]: what can go wrong, for the log |
 //! | `src/settings.rs` | The words of the start page |
-//! | `src/start.rs` | [`start`]: what the program does first, and its code for the end |
+//! | `src/outcome.rs` | [`start`]: what the program does first, and its code for the end |
 //! | `src/bin/server.rs` | The program, with the real device |
 //! | `tests/server/` | Tests of the driver and of the whole server, for any system |
 //!
@@ -32,16 +32,17 @@ mod driver;
 mod hardware;
 mod identify;
 mod layout;
+mod outcome;
 mod queue;
 mod registers;
 mod settings;
-mod start;
+
 mod trouble;
 
 pub use driver::Nvme;
 pub use hardware::{Hardware, Page};
+pub use outcome::{Outcome, start};
 pub use settings::{Mistake, Number, Settings};
-pub use start::{Outcome, start};
 pub use trouble::{Trouble, Unreadable};
 
 /// The whole server for an NVMe disk. `H` is the device, `S` are the signals, and `C` is the
