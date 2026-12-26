@@ -160,7 +160,8 @@ impl Device {
     /// Checks that its port may be reset now.
     pub fn check_stay(&self, now: u64) {
         let time = now - self.plugged_at;
-        assert!(time >= STAY || time < TOO_LATE, "a reset after {time} us");
+        let is_too_early = (TOO_LATE..STAY).contains(&time);
+        assert!(!is_too_early, "a reset after {time} us");
     }
 
     fn new(speed: Speed, packet: u8, description: Vec<u8>, configuration: Vec<u8>) -> Self {
