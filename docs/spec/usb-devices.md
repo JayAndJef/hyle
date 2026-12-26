@@ -16,11 +16,11 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 4. When an order has ended, `usb` calls [`done`](#done).
 5. When the device is pulled out, `usb` calls [`gone`](#gone).
 
-**One order at a time for each driver.** The next one comes only after `done`. Up to 8 drivers can be clients at once, and each can have several devices.
+**One order at a time for each driver.** The next one comes only after `done`, also for another device. So a stick that hangs can hold up a second one, but no keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
 
 **If there is no server, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing. So before `usb` calls `arrived` for a device again, it gives up the order in progress, resets the port of the device, and gets it ready like a new one, under a new number. Otherwise a device that still waits for the data of a write would take the next command for this data, and store it.
 
-**If the server ends twice while it has the same device,** `usb` ignores this device until somebody pulls it out, and the log says so. What is on it is probably what makes the server crash, and other devices should still work.
+**If the server ends twice while it has the same device,** also while it answers `arrived`, `usb` ignores this device until somebody pulls it out, and the log says so. What is on it is probably what makes the server crash, and other devices should still work.
 
 **If the driver ends,** all its devices are gone for the server.
 
@@ -67,7 +67,7 @@ Errors, in order: the number is 0 or 2^48 or more: `InvalidArgument` with 1. Wor
 | Request | The number of the device | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-An order for this device has ended with that too, and needs no `done`. Error: the server has no such device of this caller: `NotFound`.
+`usb` does not call it for a device that the server did not want or has ordered to forget. An order for this device has ended with that too, and needs no `done`. Error: the server has no such device of this caller: `NotFound`.
 
 ## next
 
@@ -100,8 +100,10 @@ Error: the caller has no buffer: `NotAllowed`.
 |---|---|
 | 0 | It has worked. When receiving, there can be fewer bytes than ordered |
 | 1 | The device has refused it: the endpoint stands still |
-| 2 | There were errors on the line, even after the controller has tried it again |
+| 2 | There were errors on the line, even after the controller has tried it again, or the device has sent more than ordered |
 | 3 | It has taken too long, and `usb` has given it up |
+
+**In the orders 3 to 5, each request to the device may take 1 second,** as every other one, and all together the time of the order.
 
 **After the results 1, 2 and 3 of an order to send or receive, the endpoint stands still.** The server clears it with the orders 3, 4 or 5 before it uses it again.
 

@@ -60,16 +60,16 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
 - **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out. An attempt has also failed if the controller has no room for the device, or not enough time on the bus.
-- **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one.
+- **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one. That holds only for ports of USB 2. One of USB 3 stays on, because it does not notice any more that the device is pulled out when it is disabled (section 4.19.1.2.1 of xHCI 1.2).
 - **[A stick](usb-devices.md#from-a-device-to-its-orders) is offered to `stick`,** and gets no attempt beyond the three if that does not want it.
 - **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
 - **There is room for 16 keyboards, hubs and sticks together.** Further ones are ignored until another one is gone, and the log says so.
 
-**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1. The same goes if the controller refuses to forget a device, because nobody knows then which RAM it still uses. If it only refuses to stop an endpoint, or does not answer that in time, `usb` lets it forget the whole device, and all others go on.
+**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1. The same goes if the controller refuses to forget a device, because nobody knows then which RAM it still uses. If it only refuses to stop an endpoint, or does not answer that in time, `usb` lets it forget the whole device, ignores it until somebody pulls it out, and all others go on.
 
 **A request that takes too long can still write to RAM.** So `usb` stops this endpoint of the device, and uses the RAM again only when the controller says that it has stopped. That is a command too, with the same limits.
 
-**After an error, an endpoint of the device stands still.** Before `usb` uses it again, it tells the controller to reset it and where to go on. The endpoint for reports is [cleared](usb-devices.md#clearing-an-endpoint) on both sides. If a slow device is behind a fast hub, the hub gets the request `CLEAR_TT_BUFFER` after an error in a control request.
+**After an error, an endpoint of the device stands still.** Before `usb` uses it again, it tells the controller to reset it and where to go on. The endpoint for reports is [cleared](usb-devices.md#clearing-an-endpoint) on both sides. If a slow device is behind a fast hub, the hub gets the request `CLEAR_TT_BUFFER` after an error in a control request or at a bulk endpoint.
 
 ## Hubs
 
@@ -89,7 +89,7 @@ A blue port is two ports for the controller: one of USB 2 and one of USB 3. A de
 - **If that has failed, the port says that nothing is connected.** Only the state of its link shows it ("compliance mode" or "inactive"), and for the first of these there is not even an event. So `usb` looks at the link of every such port 1 second after the start, and 1 second after each event of a port. If it has failed, the port gets a "warm reset", 3 times at most until something is connected there.
 - **Every speed is accepted,** also those above 5 Gbit/s, which have numbers above 4.
 - The largest packet at the start has 512 bytes. The description gives it as an exponent: 9 means 512. A bulk endpoint can send several packets in a row, and its additional descriptor says how many.
-- **If a hub is at the half for USB 3, `usb` switches this port off.** The hub then works through its other half, and what is behind it should connect there too, at the speed of USB 2. Nobody has tried that with a real hub. The port is switched on again when its other half says that the hub is gone.
+- **If a hub is at the half for USB 3, `usb` switches this port off.** The hub then works through its other half, and what is behind it should connect there too, at the speed of USB 2. Nobody has tried that with a real hub. The port is switched on again when its other half says that the hub is gone, or at once if that has happened already. Section 4.24.2.2 of xHCI 1.2 says which two ports belong together.
 - In the log, the port has the number that the controller gives it. So the same hole in the case has two numbers.
 
 ## Sticks
@@ -157,7 +157,8 @@ A device is named by its port. `3.2` is port 2 of the hub at port 3. The two num
 | Another device | `usb/1: port 3: Hyle cannot use this device, 0781:5567, class 6` |
 | All attempts have failed | `WARN usb/1: port 3: the device does not work: ` and the reason |
 | No room | `WARN usb/1: port 3: there are 16 keyboards and hubs already` |
-| A keyboard or hub is gone | `usb/1: port 3: gone` |
+| A keyboard, hub or stick is gone | `usb/1: port 3: gone` |
+| [The server has ended twice with this device](usb-devices.md#from-a-device-to-its-orders) | `WARN usb/1: port 3: ignored, the server for sticks has ended twice with it` |
 | It ends | `ERROR usb/1: ` and the reason |
 
 The class is that of the device, or that of its first interface if the device names none.
