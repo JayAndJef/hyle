@@ -115,6 +115,31 @@ fn writes_that_follow_each_other_are_joined() {
     assert_eq!(results[3].as_ref().unwrap().1, vec![8; 65_536]);
 }
 
+#[test]
+fn a_failed_write_leaves_no_wrong_number_in_ram() {
+    let mut table = Table::new(image::plain(FAT32));
+    table.job(make("a"));
+    table.change(|stick| {
+        // The second command is the first write: it gives the file its cluster.
+        let next = stick.commands.len();
+        stick.reasons_at.insert(next + 1, (3, 0x0c));
+    });
+    table.write("a", None, b"x").job(make("b")).quiet();
+    let results = table.run();
+    assert_eq!(values(&results[1]), Err(DISK_FAILED));
+    assert!(results[2].is_ok());
+    let bytes = &table.used[0].bytes;
+    // The library had counted this cluster as used.
+    let (text, _) = image::check(bytes);
+    assert!(
+        !text.contains("summary") && !text.contains("chain"),
+        "{text}"
+    );
+    // A part of a write can be there. So it does not say any more that all is clean.
+    let (place, bit) = mark(FAT32);
+    assert_eq!(bytes[place] & bit, bit);
+}
+
 /// `docs/design/stick.md` has these commands as its example.
 #[test]
 fn the_example_of_the_design_page_is_true() {

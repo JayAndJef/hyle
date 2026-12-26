@@ -391,6 +391,20 @@ fn a_full_stick_says_so() {
 }
 
 #[test]
+fn a_full_top_folder_costs_no_cluster() {
+    // It has room for 224 entries.
+    let mut table = Table::new(image::plain(FAT12));
+    for number in 0..224 {
+        table.job(make(&format!("{number}")));
+    }
+    table.job(make_folder("folder")).quiet();
+    let results = table.run();
+    assert_eq!(values(&results[223]), Err(FULL));
+    assert_eq!(values(&results[224]), Err(FULL));
+    image::assert_clean(&table.used[0].bytes);
+}
+
+#[test]
 fn a_file_ends_before_four_gibibytes() {
     // The size in the entry is a lie, which only a check would notice.
     let mut table = Table::new(image::plain(FAT32));

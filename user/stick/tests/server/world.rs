@@ -136,6 +136,8 @@ pub struct World {
     turn: usize,
     /// Whether an act of a program has changed something.
     has_changed: bool,
+    /// How often the server has asked for a message.
+    rounds: usize,
 }
 
 impl World {
@@ -161,6 +163,7 @@ impl World {
                 log: Vec::new(),
                 turn: 0,
                 has_changed: false,
+                rounds: 0,
             })
         });
         let mut borrowed = world.borrow_mut();
@@ -252,6 +255,8 @@ impl World {
 
     /// Returns the next message for the server.
     fn next_message(&mut self) -> Option<(u64, Message)> {
+        self.rounds += 1;
+        assert!(self.rounds < 1_000_000, "the server goes round in circles");
         for _ in 0..self.programs.len() {
             self.turn = (self.turn + 1) % self.programs.len();
             while self.programs[self.turn].is_free(self.now) {

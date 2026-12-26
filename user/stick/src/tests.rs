@@ -185,6 +185,9 @@ fn reading_in_a_row_needs_few_commands() {
 #[test]
 fn a_failure_stays() {
     let mut volume = volume(512, 100);
+    let mut old = [0; 10];
+    // So the first sector is in RAM too, and gets the new bytes there.
+    volume.read(0, &mut old).unwrap();
     volume.write(0, &[1; 512]).unwrap();
     volume.line().stick.bad.insert(50 + 10);
     let mut room = [0; 10];
@@ -196,7 +199,7 @@ fn a_failure_stays() {
     assert_eq!(volume.line().stick.count(0x2a), 0);
     volume.forget_failure();
     assert_eq!(volume.read(0, &mut room), Ok(10));
-    assert_ne!(room, [1; 10]);
+    assert_eq!(room, old);
 }
 
 #[test]

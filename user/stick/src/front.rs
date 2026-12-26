@@ -80,9 +80,6 @@ struct Driver {
     listener: Option<SlotName>,
     /// The order in progress.
     order: Option<Current>,
-    /// Whether it has left an order without an answer. Then it gets no more, until it offers
-    /// another device.
-    is_ignored: bool,
 }
 
 /// An order in progress.
@@ -309,7 +306,6 @@ impl<C: RootCalls> Front<C> {
             return;
         };
         if let Some(driver) = self.drivers.find(known.driver) {
-            driver.is_ignored = true;
             driver.order = None;
         }
         // It would not fetch an order for another device either.
@@ -520,8 +516,9 @@ impl<C: RootCalls> Front<C> {
     ) -> Result<bool, Error> {
         self.drivers.buffer(client)?;
         let driver = self.drivers.find(client);
-        let driver = driver.filter(|driver| driver.listener.is_some());
-        let driver = driver.ok_or(Error::NotAllowed)?;
+        if driver.is_none_or(|driver| driver.listener.is_none()) {
+            return Err(Error::NotAllowed);
+        }
         let mut devices = self.devices.iter();
         if devices.any(|known| known.driver == client && known.number == number) {
             return Err(Error::AlreadyExists);
@@ -536,7 +533,6 @@ impl<C: RootCalls> Front<C> {
         if self.devices.len() >= MOST_DEVICES {
             return Ok(false);
         }
-        driver.is_ignored = false;
         self.devices.push(Known {
             driver: client,
             number,
@@ -565,9 +561,6 @@ impl<C: RootCalls> Front<C> {
     /// Returns the order for a driver.
     fn next(&mut self, client: ProgramNumber) -> Option<usb_devices::Order> {
         let driver = self.drivers.find(client)?;
-        if driver.is_ignored {
-            return None;
-        }
         if let Some(current) = driver.order {
             return Some(current.order);
         }

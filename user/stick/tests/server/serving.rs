@@ -440,6 +440,44 @@ fn a_file_server_can_end_during_a_job() {
 }
 
 #[test]
+fn a_result_that_nobody_fetches_blocks_nobody() {
+    let world = with(image::plain(FAT12));
+    {
+        let mut world = world.borrow_mut();
+        world.add(OTHER);
+        world.later(1_500, |world| world.end(FILES));
+    }
+    let begun = Act::Ask(Request::LookUp { stick: 1, path: 0 });
+    act(&world, FILES, vec![begun]);
+    let look = Act::Job(Request::LookUp { stick: 1, path: 0 });
+    let acts = vec![
+        Act::Sleep(2_000),
+        Act::Ask(Request::Buffer),
+        Act::Ask(listen()),
+        look,
+    ];
+    act(&world, OTHER, acts);
+    run(&world);
+    let got = world.borrow_mut().program(OTHER).got.clone();
+    assert!(matches!(got[0], Got::Files(Ok(_))), "{got:?}");
+    assert_eq!(outcome(&got[2]), [2, 0, 0]);
+}
+
+#[test]
+fn a_path_ends_with_a_0() {
+    let world = with(image::plain(FAT12));
+    act(&world, FILES, open("a.txt").into());
+    let look = Act::Job(Request::LookUp { stick: 1, path: 5 });
+    act(&world, FILES, vec![put("A.TXTandmore"), look]);
+    run(&world);
+    let got = got(&world, FILES);
+    let Got::Job(Ok(_), buffer) = &got[1] else {
+        panic!("{got:?}")
+    };
+    assert!(buffer.starts_with(b"a.txt\0ndmore"));
+}
+
+#[test]
 fn a_second_file_server_is_refused() {
     let world = with(image::plain(FAT12));
     world.borrow_mut().add(OTHER);
@@ -844,6 +882,23 @@ fn clocks_can_come_and_go() {
             world.borrow().now
         );
     }
+}
+
+#[test]
+fn an_alarm_is_lost_with_its_clock() {
+    let world = with(image::plain(FAT12));
+    {
+        let mut world = world.borrow_mut();
+        world.later(1_000, |world| {
+            world.end_clock();
+            world.start_clock();
+        });
+        world.driver().hangs_after = Some(10);
+    }
+    run(&world);
+    let log = log(&world);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].ends_with("its driver does not answer"), "{log:?}");
 }
 
 #[test]
