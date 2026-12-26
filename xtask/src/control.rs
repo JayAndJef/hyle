@@ -117,7 +117,10 @@ impl Control {
     }
 
     /// Presses a key, or lets it go.
-    fn send_key(&mut self, key: &str, is_down: bool) -> Result {
+    ///
+    /// # Errors
+    /// As for [`Control::press`].
+    pub fn send_key(&mut self, key: &str, is_down: bool) -> Result {
         self.execute(&format!(
             r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"key","data":{{"down":{is_down},"key":{{"type":"qcode","data":"{key}"}}}}}}]}}}}"#
         ))

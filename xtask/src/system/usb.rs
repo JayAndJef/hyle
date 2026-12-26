@@ -185,13 +185,19 @@ fn unplugged(person: &mut Person) -> Result {
     person.expect("echo ready", &["ready"])?;
     let gone = &format!("{}: gone", in_log("1")?);
     let before = count(person, gone)?;
-    // Shift is still down when the keyboard is gone.
-    person.control.press(&["shift", "a"])?;
-    person.control.press(&["ctrl", "c"])?;
+    // Both keys are still down when the keyboard is gone. So the letter would go on to come, and all
+    // others would be large ones.
+    for key in ["shift", "a"] {
+        person.control.send_key(key, true)?;
+    }
     pull_out(person, "first", "1")?;
+    for key in ["a", "shift"] {
+        person.control.send_key(key, false)?;
+    }
     check(count(person, gone)? == before + 1, "gone twice", &[])?;
     for (name, port) in [("second", "1"), ("third", "3")] {
         plug_keyboard(person, name, port)?;
+        person.control.press(&["ctrl", "c"])?;
         person.expect(&format!("echo {name}"), &[name])?;
         pull_out(person, name, port)?;
     }
