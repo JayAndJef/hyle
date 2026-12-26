@@ -15,7 +15,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`log`](log-server.md) | 58 | 30 | | Ports 0x3f8 to 0x3ff |
 | [`clock`](clock.md) | 55 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
 | [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
-| [`disk`](disk.md) | 54 | 60 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [RAM for devices](process-server.md#allow_device_pages) |
+| [`disk`](disk.md) | 54 | 60 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [the disk itself](process-server.md#give_device) |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9 |
@@ -27,6 +27,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 - **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
+- **If nothing limits a device,** `init` writes to the log that its driver must be trusted like the kernel.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
 - `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
@@ -63,11 +64,11 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 `init` writes to the log what has ended and why.
 
-**After the end of `disk`,** its RAM can be used again only when the device is certain to write no more:
+**After the end of `disk`,** the device must first forget what the old driver has told it. Without an [IOMMU](device-spaces.md), the RAM of the driver can also be used again only then:
 
 1. `init` calls [`take_back`](pci.md#take_back) at `pci`. If `pci` has ended too, it does so as soon as the new one runs.
 2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end.
-3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for the old driver and for this one. Otherwise it does not, and their RAM stays unused until the computer restarts.
+3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for the old driver and for this one. Otherwise it does not. Without an IOMMU, their RAM then stays unused until the computer restarts.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.

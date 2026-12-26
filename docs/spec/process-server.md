@@ -1,6 +1,6 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 4.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 5.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
@@ -168,14 +168,15 @@ A server does this for its clients, and a client that waits for signals for its 
 | 41 | `0x2_0029` | [`clock_rate`](#clock_rate) | Says how fast the processor's counter runs |
 | 42 | `0x2_002a` | [`creator`](#creator) | Says who has created a client |
 | 43 | `0x2_002b` | [`pci_area`](#pci_area) | Says where the settings of the PCI devices are |
-| 44 | `0x2_002c` | [`allow_device_pages`](#allow_device_pages) | Lets a new program have RAM that a device can use |
 | 45 | `0x2_002d` | [`device_is_off`](#device_is_off) | Frees the RAM that a device has used |
 | 46 | `0x2_002e` | [`give_share`](#give_share) | Gives a new program a share of the processor's time |
 | 47 | `0x2_002f` | [`time_of`](#time_of) | Says how much time a program has used |
+| 48 | `0x2_0030` | [`give_device`](#give_device) | Makes a new program the driver of a PCI device |
+| 49 | `0x2_0031` | [`interrupt_message`](#interrupt_message) | Says how a device sends an interrupt as a message |
 
-There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
+There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `allow_device_pages`, `give_share`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `give_device`, `give_share`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -519,19 +520,6 @@ If the firmware does not say it, all words are 0. `init` permits [`pci`](pci.md)
 
 Error: the caller is not `init`: `NotAllowed`.
 
-## allow_device_pages
-
-| | Word 1 | Word 2 | Word 3 | Word 4 |
-|---|---|---|---|---|
-| Request | The program | 0 | 0 | 0 |
-| Answer | 0 | 0 | 0 | 0 |
-
-The new program can use [`device_pages`](memory-server.md#device_pages) from now on. Doing it twice changes nothing.
-
-**Only `init` can do this,** and it cannot pass on this permission. Whoever knows the physical address of a Page and controls a device can make that device write to any RAM.
-
-Errors, in order: the program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`. The caller is not `init`: `NotAllowed`. 16 other programs have or had the permission, and nobody has called `device_is_off` for them: `LimitReached`.
-
 ## device_is_off
 
 | | Word 1 | Word 2 | Word 3 | Word 4 |
@@ -541,7 +529,9 @@ Errors, in order: the program is not one of the caller: `NotFound`. It is not ne
 
 `init` promises that the device of this program writes to no RAM any more. Then the root program can use the Pages from [`device_pages`](memory-server.md#device_pages) for others. The program has ended, and `wait` can have returned its result already.
 
-Errors, in order: the caller is not `init`: `NotAllowed`. The program had no permission for such Pages, or somebody has called this for it before: `NotFound`. It has not ended yet, with all that belongs to it: `NotAllowed`.
+If the device [was limited](#give_device), these Pages have been free since the end of the program, so the answer is 0. `init` should call this all the same, because the root program remembers the program until then.
+
+Errors, in order: the caller is not `init`: `NotAllowed`. The program had no device, or somebody has called this for it before: `NotFound`. It has not ended yet, with all that belongs to it: `NotAllowed`.
 
 ## give_share
 
@@ -572,6 +562,44 @@ Errors, in order:
 The time includes what servers have done for these programs, and spare time. A new program that has not begun yet already names the share that it will use. For a program that has Ended, or that is Ending and has given back all of its memory, all words are 0, because it uses no share any more.
 
 Errors, in order: the caller does not have `inspect`: `NotAllowed`. There is no such program: `NotFound`.
+
+## give_device
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | [The place](pci.md#places) of the device | 0 | 0 |
+| Answer | 1 if the device is limited, otherwise 0 | 0 | 0 | 0 |
+
+The new program is the driver of this PCI device from now on. It can use [`device_pages`](memory-server.md#device_pages) and [`interrupt_message`](#interrupt_message).
+
+**If the computer has an [IOMMU](device-spaces.md) that the kernel uses, the device is limited.** It reaches only the Pages from `device_pages` of this program, and sends only the interrupts of this program. The root program makes a DeviceSpace for it. When the program ends, the root program first ends the connection, and then takes the Pages back. So the device reaches nothing any more, and the Pages can be used again at once.
+
+**Otherwise it can write to all RAM,** and its driver must be trusted like the kernel. `init` writes that to the log.
+
+The device costs 12 Pages of the program's limit: 8 for the DeviceSpace and its PageTables, and 4 for slots of the root program. That is so without an IOMMU too, so that a limit that is enough on one computer is enough on all.
+
+**Only `init` can do this,** and it cannot pass on this permission. This says nothing to [`pci`](pci.md), which also has to know the driver.
+
+Errors, in order:
+
+1. The place is above 65,535: `InvalidArgument` with 2.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller is not `init`: `NotAllowed`.
+4. The program has a device already, or a program that has not ended completely has this one: `AlreadyExists`.
+5. 16 other programs have or had a device, and nobody has called `device_is_off` for them, or the program would have more than its limit: `LimitReached`.
+6. The kernel [cannot limit this device](device-spaces.md#what-a-device-can-reach), although it limits others, or needs it itself: `NotAllowed`.
+7. There is not enough free RAM: `OutOfMemory`.
+
+## interrupt_message
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The number of the interrupt | 0 | 0 | 0 |
+| Answer | The address | The value | 0 | 0 |
+
+Returns what the device of the caller must write, and where, to send this interrupt [as a message](devices.md#interrupts). The driver writes both into its device. The kernel gives them only to somebody with the permission [Devices](device-spaces.md#connecting-a-device), which a driver does not have. So the root program asks for it.
+
+Errors, in order: the number is not from 128 to 175: `InvalidArgument` with 1. The caller has no device, or has not got this interrupt from [`give_interrupt`](#give_interrupt): `NotAllowed`.
 
 ## Example
 

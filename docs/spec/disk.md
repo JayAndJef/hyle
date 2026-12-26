@@ -10,9 +10,9 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 Whoever may connect to the name `disk`, which is only `files`. The server has room for one client. For another one, `buffer` fails with `LimitReached` until the first has ended. Before the server answers that, it asks [`next_gone`](process-server.md#next_gone), so a new `files` gets the place of a crashed one at once.
 
-`init` gives the server all areas with registers of the disk, one [interrupt](devices.md#interrupts) from 128 on, and [the right to RAM for devices](process-server.md#allow_device_pages). [`pci`](pci.md) gives it the device.
+`init` gives the server all areas with registers of the disk, and one [interrupt](devices.md#interrupts) from 128 on. It makes it [the driver of the device](process-server.md#give_device), also at [`pci`](pci.md).
 
-**The driver must be trusted like the kernel,** because the disk writes wherever the driver says. It writes that to the log at its start.
+**Without an [IOMMU](device-spaces.md), the driver must be trusted like the kernel,** because the disk writes wherever the driver says. With one, a mistake in the driver can damage only its own RAM and what is on the disk.
 
 ## Blocks
 
@@ -92,14 +92,19 @@ The server expects a [start page](start-page.md#settings-for-servers) with these
 |---|---|---|
 | `interrupt` | The number of its interrupt, from 128 to 175 | 128 |
 | `reset` | `yes`: only reset the disk, and end. `no`: serve | `no` |
+| `limited` | `yes`: an [IOMMU](device-spaces.md) translates every address that the disk uses. `no`: the disk uses physical addresses | `no` |
 
 It finds out from [the settings of its device](pci.md#read_setting) where the registers are.
+
+**A virtual disk can go around the IOMMU.** Then it takes each address as a physical one, and would write into the RAM of somebody else. A disk that does not do this offers the feature `VIRTIO_F_ACCESS_PLATFORM`. With `limited=yes`, the server uses only such a disk. It never switches another one on, and every request that needs it fails with `DiskFailed`.
 
 ## After a crash
 
 If the driver crashes, the disk can still be writing into its RAM. Switching the device off keeps it from beginning something new, but not every device says when it has finished the rest. A reset ends everything: the driver writes 0 to the status of the device, and the device answers with 0 when nothing is on its way any more.
 
-So `init` starts the program `disk` once with `reset=yes`, before the real one. It does nothing but this reset, never switches the device on, and ends with the code 0. If the device does not answer within 5 seconds, the code is 1. Then the RAM of the old driver [stays unused](init.md#when-a-program-ends).
+So `init` starts the program `disk` once with `reset=yes`, before the real one. It does nothing but this reset, never switches the device on, and ends with the code 0. If the device does not answer within 5 seconds, the code is 1. Then the RAM of the old driver [stays unused](init.md#when-a-program-ends), if the device is not limited.
+
+**An IOMMU does not make this reset superfluous.** The new driver has the same device. A command from the old one that is still in the device would write to an address that means something else for the new one.
 
 ## Example
 

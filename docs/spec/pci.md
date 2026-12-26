@@ -12,7 +12,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 `init` starts the server, permits it to use [the area with the settings](process-server.md#pci_area), and decides which program gets which device. A driver may only read the settings of its own device, and switch it on. For everybody else, every operation apart from `describe` is `NotAllowed`.
 
-**A device that is switched on can write to all RAM.** Nothing stops it yet, so its driver must be trusted like the kernel. When a driver ends, the server switches its device off.
+**A device that is switched on reads and writes RAM by itself.** Only an [IOMMU](device-spaces.md) limits that, and `init` sets it up with [`give_device`](process-server.md#give_device). Without one, the driver must be trusted like the kernel. When a driver ends, the server switches its device off.
 
 **Switched off** means that the device may begin nothing new: it may not use RAM, and sends no interrupts. Its registers still answer. What it had begun before can still arrive in RAM afterwards, and only [a reset](disk.md#after-a-crash) by its own driver ends that for certain.
 
@@ -129,11 +129,11 @@ The server expects a [start page](start-page.md#settings-for-servers) with this 
 | 1 | 1 | `pci` | `next_device(0)` | 1, `00:00.0`, a bridge to the processor |
 | 2 | 1 | `pci` | `next_device(1)` | 1, `00:03.0`, `0x1042_1af4`, `0x01_0000`: a virtio disk |
 | 3 | 1 | `pci` | `area(00:03.0, 0)` to `area(00:03.0, 5)` | Area 1: `0xfebd_1000`, 4,096. Area 4: `0xc000_0000`, 16,384. All others have the size 0 |
-| 4 | 1 | Root program | `create(…)`, `give_memory(7, 0xfebd_1000, 1)`, `give_memory(7, 0xc000_0000, 4)`, `allow_device_pages(7)` | Program 7 |
+| 4 | 1 | Root program | `create(…)`, `give_memory(7, 0xfebd_1000, 1)`, `give_memory(7, 0xc000_0000, 4)`, `give_device(7, 00:03.0)` | Program 7. The device is limited |
 | 5 | 1 | `pci` | `hand_over(00:03.0, 7)` | Success |
 | 6 | 7 | `pci` | `read_setting(0, 2)` | `0x1af4` |
 | 7 | 7 | `pci` | `switch_on()` | Success |
 | 8 | 7 | | Crashes | `pci` hears of it, and switches the device off |
 | 9 | 1 | `pci` | `take_back(00:03.0)` | Success |
 | 10 | 1 | | Starts `disk` as program 8, [only to reset the device](disk.md#after-a-crash), and hands it over | Program 8 ends with the code 0 |
-| 11 | 1 | Root program | `device_is_off(7)`, `device_is_off(8)` | 17 and 0: so many Pages are free again |
+| 11 | 1 | Root program | `device_is_off(7)`, `device_is_off(8)` | 0 and 0. The Pages were free since the end of the programs |
