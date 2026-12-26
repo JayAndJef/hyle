@@ -125,9 +125,19 @@ impl<'a> Network<'a> {
     }
 
     /// Ends a program, and lets all servers find out. If it is a server, nobody reaches it any
-    /// more.
+    /// more, and the slots of its clients become empty.
     pub fn end(&self, number: u64) {
         self.root.end(number);
+        self.connections
+            .borrow_mut()
+            .retain(|(client, slot), server| {
+                let stays = server.get() != number;
+                if !stays {
+                    let mut client = self.root.client(client.get());
+                    client.delete(SlotName::from_raw(*slot));
+                }
+                stays
+            });
         self.servers
             .borrow_mut()
             .retain(|server, _| server.get() != number);

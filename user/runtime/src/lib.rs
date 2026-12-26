@@ -8,6 +8,8 @@
 //! | [`command`](mod@command) | Words and streams from the creator of a program, and printing: [`println!`] |
 //! | [`links`] | One connection to each server that a program needs |
 //! | [`streams`], [`terminal`], `files` | What a client does with these servers |
+//! | [`network`] | Connections to other computers |
+//! | [`random`] | Numbers that nobody can guess |
 //! | [`log`] | Text for the log server |
 //! | [`client`] | Asking a server: a typed request in, a typed answer or a failure out |
 //! | [`server`] | What a server is, and the loop that connects it with the kernel |
@@ -60,9 +62,11 @@ pub mod links;
 pub mod log;
 #[cfg(feature = "program")]
 mod memory;
+pub mod network;
 mod output;
 #[cfg(feature = "panic-handler")]
 mod panic;
+pub mod random;
 #[cfg(feature = "heap")]
 pub mod reserve;
 pub mod root;

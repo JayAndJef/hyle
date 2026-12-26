@@ -4,12 +4,12 @@ use core::fmt;
 
 use protocol::pipes::NO_READER;
 use protocol::streams::{self, Answer, Direction, Kind, Request};
-use protocol::{Failure, ProgramNumber};
+use protocol::{Failure, ProgramNumber, TypedRequest};
 
 use crate::calls::SystemCalls;
 use crate::links::Link;
 use crate::log::Log;
-use crate::root::RootCalls;
+use crate::root::{Mapping, RootCalls};
 
 /// A stream at a server, of which this program is a user.
 ///
@@ -21,6 +21,8 @@ pub struct Stream<'a, C = SystemCalls> {
     link: &'a Link<C>,
     /// The number of the stream there.
     number: u64,
+    /// The server, if it is known. Without it, the stream is at the first server of the link.
+    server: Option<ProgramNumber>,
 }
 
 impl<C> Clone for Stream<'_, C> {
@@ -35,7 +37,21 @@ impl<'a, C> Stream<'a, C> {
     /// Names a stream.
     #[must_use]
     pub const fn new(link: &'a Link<C>, number: u64) -> Self {
-        Self { link, number }
+        Self {
+            link,
+            number,
+            server: None,
+        }
+    }
+
+    /// Names a stream that this server has opened. If the link leads to another one later, all
+    /// requests fail with `Gone`.
+    pub(crate) const fn at(link: &'a Link<C>, server: ProgramNumber, number: u64) -> Self {
+        Self {
+            link,
+            number,
+            server: Some(server),
+        }
     }
 
     /// Returns its number.
@@ -55,8 +71,8 @@ impl<C: RootCalls> Stream<'_, C> {
     /// - Those of `read` in `docs/spec/streams.md`.
     /// - Those of [`Link::buffer`].
     pub fn read(&self, bytes: &mut [u8]) -> Result<usize, Failure> {
-        let buffer = self.link.buffer(streams::NUMBER)?;
-        let most = bytes.len().min(buffer.size());
+        let size = self.link.with_buffer(streams::NUMBER, Mapping::size)?;
+        let most = bytes.len().min(size);
         let Some(place) = bytes.get_mut(..most).filter(|place| !place.is_empty()) else {
             return Ok(0);
         };
@@ -64,14 +80,22 @@ impl<C: RootCalls> Stream<'_, C> {
             stream: self.number,
             most: u64::try_from(most).unwrap_or(u64::MAX),
         };
-        let Answer::Read { count } = self.link.ask(&request)? else {
+        let Answer::Read { count } = self.ask(&request)? else {
             return Err(Failure::Malformed);
         };
         // Decoding has checked that there are not more than `most`.
         let count = usize::try_from(count).unwrap_or(most);
         let place = place.get_mut(..count).ok_or(Failure::Malformed)?;
-        buffer.read(0, place).map_err(|_| Failure::Malformed)?;
+        let copied = self
+            .link
+            .with_buffer(streams::NUMBER, |buffer| buffer.read(0, place))?;
+        copied.map_err(|_| Failure::Malformed)?;
         Ok(count)
+    }
+
+    /// Sends a request about this stream.
+    pub(crate) fn ask<R: TypedRequest>(&self, request: &R) -> Result<R::Answer, Failure> {
+        self.link.ask_at(self.server, request)
     }
 
     /// Writes all of `bytes`, with as many requests as that takes.
@@ -81,15 +105,18 @@ impl<C: RootCalls> Stream<'_, C> {
     /// A part of the bytes may be written then.
     pub fn write(&self, mut bytes: &[u8]) -> Result<(), Failure> {
         while !bytes.is_empty() {
-            let buffer = self.link.buffer(streams::NUMBER)?;
-            let count = bytes.len().min(buffer.size());
-            let part = bytes.get(..count).unwrap_or(bytes);
-            buffer.write(0, part).map_err(|_| Failure::Malformed)?;
+            let copied = self.link.with_buffer(streams::NUMBER, |buffer| {
+                let count = bytes.len().min(buffer.size());
+                buffer
+                    .write(0, bytes.get(..count).unwrap_or(bytes))
+                    .map(|()| count)
+            })?;
+            let count = copied.map_err(|_| Failure::Malformed)?;
             let request = Request::Write {
                 stream: self.number,
                 count: u64::try_from(count).unwrap_or(u64::MAX),
             };
-            let Answer::Write { count } = self.link.ask(&request)? else {
+            let Answer::Write { count } = self.ask(&request)? else {
                 return Err(Failure::Malformed);
             };
             // At least 1, and not more than there were.
@@ -105,7 +132,7 @@ impl<C: RootCalls> Stream<'_, C> {
     /// Those of [`Link::ask`], and `NotFound` if this program does not use the stream.
     pub fn close(self) -> Result<(), Failure> {
         let stream = self.number;
-        self.link.ask(&Request::Close { stream }).map(drop)
+        self.ask(&Request::Close { stream }).map(drop)
     }
 
     /// Lets another program use the stream. It must have been created by this one.
@@ -115,7 +142,7 @@ impl<C: RootCalls> Stream<'_, C> {
     pub fn let_in(&self, program: ProgramNumber) -> Result<(), Failure> {
         let stream = self.number;
         let request = Request::Admit { stream, program };
-        self.link.ask(&request).map(drop)
+        self.ask(&request).map(drop)
     }
 
     /// Returns what is behind the stream, and what it is for.
@@ -124,7 +151,7 @@ impl<C: RootCalls> Stream<'_, C> {
     /// Those of [`Link::ask`], and `NotFound` if this program does not use the stream.
     pub fn kind(&self) -> Result<(Kind, Direction), Failure> {
         let stream = self.number;
-        match self.link.ask(&Request::Kind { stream })? {
+        match self.ask(&Request::Kind { stream })? {
             Answer::Kind { kind, direction } => Ok((kind, direction)),
             _ => Err(Failure::Malformed),
         }
