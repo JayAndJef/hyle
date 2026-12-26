@@ -170,7 +170,7 @@ fn nvme(disk: &RealDisk, slot: Slot) -> Disk<'_> {
 }
 
 /// Makes a disc from which Hyle starts, whose settings name the partition or not.
-fn disc(build: Build, is_named: bool) -> Result<std::path::PathBuf> {
+pub fn disc(build: Build, is_named: bool) -> Result<std::path::PathBuf> {
     let (name, line) = if is_named {
         ("named", format!("disk.partition = {PARTITION}\n"))
     } else {
@@ -201,13 +201,13 @@ fn use_computer(
 }
 
 /// The part [`restart`] expects a file `x`, which the parts for tools leave behind elsewhere.
-fn restart_with_x(person: &mut Person) -> Result {
+pub fn restart_with_x(person: &mut Person) -> Result {
     person.expect("echo 1 > x", &[])?;
     restart(person)
 }
 
 /// Copies a long file again and again. The computer is turned off in the middle.
-fn cut_while_copying(person: &mut Person) -> Result {
+pub fn cut_while_copying(person: &mut Person) -> Result {
     person.type_line(&["cp long copy"; 20].join("; "))?;
     person.control.press(&["ret"])?;
     thread::sleep(COPYING);
@@ -220,7 +220,7 @@ fn cut_while_copying(person: &mut Person) -> Result {
 }
 
 /// What was there before is there. The copy may have any length.
-fn after_copying(person: &mut Person) -> Result {
+pub fn after_copying(person: &mut Person) -> Result {
     person.wait_for_start()?;
     person.expect("cat kept", &[KEPT])?;
     person.wait_for("the prompt", COMMAND, is_waiting)?;

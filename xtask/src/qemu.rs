@@ -1071,6 +1071,11 @@ pub enum Kind {
         /// How many bytes a sector has: 512 or 4,096.
         sector: u64,
     },
+    /// As a stick on USB. The first one makes the controller `usb` too.
+    Usb {
+        /// How many bytes a sector has.
+        sector: u64,
+    },
 }
 
 /// Where the disk is in the virtual computer.
@@ -1088,6 +1093,26 @@ fn disk_arguments(disks: &[Disk], iommu: Iommu) -> Vec<String> {
     for (index, disk) in disks.iter().enumerate() {
         // A comma would end the name of the file.
         let file = disk.path.display().to_string().replace(',', ",,");
+        if let Kind::Usb { sector } = disk.kind {
+            if !disks[..index]
+                .iter()
+                .any(|disk| matches!(disk.kind, Kind::Usb { .. }))
+            {
+                arguments.extend(["-device", "qemu-xhci,id=usb"].map(str::to_owned));
+            }
+            // A node stays when the stick is pulled out, so that it can come back.
+            arguments.extend([
+                "-blockdev".to_owned(),
+                format!("driver=raw,node-name=disk{index},file.driver=file,file.filename={file}"),
+                "-device".to_owned(),
+                format!(
+                    "usb-storage,id=disk{index}-stick,bus=usb.0,port={},drive=disk{index},\
+                     logical_block_size={sector},physical_block_size={sector}",
+                    index + 1
+                ),
+            ]);
+            continue;
+        }
         arguments.push("-drive".to_owned());
         arguments.push(format!("if=none,id=disk{index},format=raw,file={file}"));
         let bus = match disk.slot {
@@ -1104,6 +1129,8 @@ fn disk_arguments(disks: &[Disk], iommu: Iommu) -> Vec<String> {
             Kind::Nvme { sector } => format!(
                 "nvme,serial=disk{index},logical_block_size={sector},physical_block_size={sector}"
             ),
+            // That is above.
+            Kind::Usb { .. } => continue,
         };
         arguments.push("-device".to_owned());
         arguments.push(format!("{device},drive=disk{index}{bus}"));
