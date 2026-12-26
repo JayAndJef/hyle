@@ -9,7 +9,33 @@ use runtime::calls::SystemCalls;
 use runtime::client::Connection;
 use runtime::root::{Mapping, Root, RootCalls};
 
-use crate::blocks::{BLOCK, Blocks, Broken, DiskSize};
+use crate::blocks::{BLOCK, Blocks, Broken, DiskSize, MOST, PLACES};
+
+/// A request that has begun, and has not been finished.
+#[derive(Clone, Copy, Debug)]
+struct Begun {
+    /// What it does.
+    kind: Kind,
+    /// Whether the server of now knows it. A new one does not know what the old one had begun.
+    is_known: bool,
+}
+
+/// What a request does.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// Reads blocks.
+    Read {
+        /// The first one.
+        first: u64,
+        /// How many there are.
+        count: u64,
+    },
+    /// Writes blocks.
+    Write {
+        /// Whether a flush has stored them.
+        is_stored: bool,
+    },
+}
 
 /// Asks the server `disk`. If that ends, this connects to the next one by itself.
 ///
@@ -20,8 +46,11 @@ use crate::blocks::{BLOCK, Blocks, Broken, DiskSize};
 /// # A new server between two calls
 /// The new one resets the device. Nobody promises that the device still stores what the old
 /// server has written, if no [`flush`](Blocks::flush) came after it. So the call that notices the
-/// new server fails if anything was written since the last flush. Otherwise it is asked again
+/// new server fails if a write has begun since the last flush. Otherwise it is asked again
 /// at once, and nobody notices.
+///
+/// What was in progress is lost with the old server. A read begins once more at the new one, when
+/// somebody finishes it. A write has failed, unless a flush has stored it before.
 pub struct DiskService<C: RootCalls = SystemCalls> {
     /// Finds the server, and maps the buffer.
     root: Root<C>,
@@ -33,6 +62,10 @@ pub struct DiskService<C: RootCalls = SystemCalls> {
     size: Option<DiskSize>,
     /// Whether something was written since the last flush.
     has_written: bool,
+    /// Whether that was lost, and nobody has asked for it yet.
+    has_lost: bool,
+    /// What has begun at each place.
+    places: [Option<Begun>; PLACES],
 }
 
 impl<C: RootCalls> fmt::Debug for DiskService<C> {
@@ -42,6 +75,8 @@ impl<C: RootCalls> fmt::Debug for DiskService<C> {
             .field("buffer", &self.buffer)
             .field("size", &self.size)
             .field("has_written", &self.has_written)
+            .field("has_lost", &self.has_lost)
+            .field("places", &self.places)
             .finish_non_exhaustive()
     }
 }
@@ -56,6 +91,8 @@ impl<C: RootCalls> DiskService<C> {
             buffer: None,
             size: None,
             has_written: false,
+            has_lost: false,
+            places: [None; PLACES],
         }
     }
 
@@ -94,6 +131,9 @@ impl<C: RootCalls> DiskService<C> {
             // It fails only if the server has taken the Pages with it. They are gone then.
             let _ = self.root.unmap(buffer);
         }
+        for begun in self.places.iter_mut().flatten() {
+            begun.is_known = false;
+        }
     }
 
     /// Asks how large the disk is.
@@ -114,17 +154,14 @@ impl<C: RootCalls> DiskService<C> {
     /// with the next one, unless something could be lost.
     fn with_server<T>(
         &mut self,
-        mut act: impl FnMut(&Self, &Mapping) -> Result<T, Failure>,
+        mut act: impl FnMut(&mut Self) -> Result<T, Failure>,
     ) -> Result<T, Broken> {
         for _ in 0..2 {
             // If something was written, there was a connection. Without it, that can be lost.
             if self.connect().is_err() {
                 break;
             }
-            let Some(buffer) = &self.buffer else {
-                break;
-            };
-            match act(self, buffer) {
+            match act(self) {
                 Err(Failure::Error(Error::Gone)) => self.disconnect(),
                 result => return result.map_err(|_| Broken),
             }
@@ -133,8 +170,35 @@ impl<C: RootCalls> DiskService<C> {
             }
         }
         // The caller hears of it now. What it writes from here on does not depend on the past.
+        self.has_lost |= self.has_written;
         self.has_written = false;
         Err(Broken)
+    }
+
+    /// Lets the server begin to read at a place.
+    fn tell_to_read(&self, place: usize, first: u64, count: u64) -> Result<(), Failure> {
+        let place = word(place)?;
+        self.tell(&Request::BeginRead {
+            first,
+            count,
+            place,
+        })
+    }
+
+    /// Notes that the server of now has begun a request.
+    fn note(&mut self, place: usize, kind: Kind) {
+        if let Some(entry) = self.places.get_mut(place) {
+            *entry = Some(Begun {
+                kind,
+                is_known: true,
+            });
+        }
+    }
+
+    /// Returns whether the server of now has begun the request at a place.
+    fn is_known(&self, place: usize) -> bool {
+        let begun = self.places.get(place).copied().flatten();
+        begun.is_some_and(|begun| begun.is_known)
     }
 
     /// Sends a request whose answer has no results.
@@ -144,39 +208,94 @@ impl<C: RootCalls> DiskService<C> {
     }
 }
 
-/// Returns how many blocks these bytes are.
-fn count(bytes: &[u8]) -> Result<u64, Broken> {
-    u64::try_from(bytes.len() / BLOCK).map_err(|_| Broken)
+/// Returns where a place begins in the buffer.
+fn start_of(place: usize) -> Result<u64, Failure> {
+    word(place.saturating_mul(MOST).saturating_mul(BLOCK))
+}
+
+/// Returns a number for a message.
+fn word(number: usize) -> Result<u64, Failure> {
+    u64::try_from(number).map_err(|_| Failure::Malformed)
 }
 
 impl<C: RootCalls> Blocks for DiskService<C> {
     fn size(&mut self) -> Result<DiskSize, Broken> {
-        let size = self.with_server(|this, _| this.ask_size())?;
+        let size = self.with_server(|this| this.ask_size())?;
         self.size = Some(size);
         Ok(size)
     }
 
-    fn read(&mut self, first: u64, bytes: &mut [u8]) -> Result<(), Broken> {
-        let count = count(bytes)?;
-        self.with_server(|this, buffer| {
-            this.tell(&Request::Read { first, count })?;
-            buffer.read(0, bytes).map_err(|_| Failure::Malformed)
-        })
+    fn begin_read(&mut self, place: usize, first: u64, count: usize) -> Result<(), Broken> {
+        let count = word(count).map_err(|_| Broken)?;
+        self.with_server(|this| this.tell_to_read(place, first, count))?;
+        self.note(place, Kind::Read { first, count });
+        Ok(())
     }
 
-    fn write(&mut self, first: u64, bytes: &[u8]) -> Result<(), Broken> {
-        let count = count(bytes)?;
-        self.with_server(|this, buffer| {
-            buffer.write(0, bytes).map_err(|_| Failure::Malformed)?;
-            this.tell(&Request::Write { first, count })
+    fn begin_write(&mut self, place: usize, first: u64, bytes: &[u8]) -> Result<(), Broken> {
+        self.with_server(|this| {
+            let buffer = this.buffer.as_ref().ok_or(Failure::Malformed)?;
+            let written = buffer.write(start_of(place)?, bytes);
+            written.map_err(|_| Failure::Malformed)?;
+            let count = word(bytes.len() / BLOCK)?;
+            let place = word(place)?;
+            this.tell(&Request::BeginWrite {
+                first,
+                count,
+                place,
+            })
         })?;
         self.has_written = true;
+        self.note(place, Kind::Write { is_stored: false });
         Ok(())
+    }
+
+    fn finish(&mut self, place: usize, bytes: &mut [u8]) -> Result<(), Broken> {
+        let entry = self.places.get(place).copied().flatten();
+        let result = match entry.ok_or(Broken)?.kind {
+            Kind::Read { first, count } => self.with_server(|this| {
+                if !this.is_known(place) {
+                    this.tell_to_read(place, first, count)?;
+                }
+                let request = Request::Finish {
+                    place: word(place)?,
+                };
+                this.tell(&request)?;
+                let buffer = this.buffer.as_ref().ok_or(Failure::Malformed)?;
+                let read = buffer.read(start_of(place)?, bytes);
+                read.map_err(|_| Failure::Malformed)
+            }),
+            Kind::Write { is_stored } => self.with_server(|this| {
+                if this.is_known(place) {
+                    let request = Request::Finish {
+                        place: word(place)?,
+                    };
+                    this.tell(&request)
+                } else if is_stored {
+                    Ok(())
+                } else {
+                    Err(Failure::Error(disk::DISK_FAILED))
+                }
+            }),
+        };
+        if let Some(entry) = self.places.get_mut(place) {
+            *entry = None;
+        }
+        result
     }
 
     fn flush(&mut self) -> Result<(), Broken> {
-        self.with_server(|this, _| this.tell(&Request::Flush))?;
+        self.with_server(|this| this.tell(&Request::Flush))?;
         self.has_written = false;
+        for begun in self.places.iter_mut().flatten() {
+            if let Kind::Write { is_stored } = &mut begun.kind {
+                *is_stored = begun.is_known;
+            }
+        }
         Ok(())
+    }
+
+    fn has_lost(&mut self) -> bool {
+        core::mem::take(&mut self.has_lost)
     }
 }

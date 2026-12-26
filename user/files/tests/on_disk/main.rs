@@ -8,6 +8,7 @@
 //! | `names` | Names that the library would lose, and how it stores them |
 //! | `failures` | A disk that fails, ends and comes back, and one that is full |
 //! | `cuts` | Power cuts at any moment, also after failures |
+//! | `several` | Several requests to the disk at the same time: how much waiting that saves, and that nothing gets mixed up |
 //! | `service` | The way to the server `disk`, with an imitation of that server |
 //! | `stack` | How much stack the server needs |
 //! | `speed` | Nothing. It prints how long requests take, if somebody asks for it |
@@ -50,5 +51,6 @@ mod opening;
 mod paper;
 mod place;
 mod service;
+mod several;
 mod speed;
 mod stack;

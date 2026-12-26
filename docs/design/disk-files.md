@@ -21,7 +21,7 @@ A disk can lose its power at any moment. This page says how [the file server](..
 |---|---|
 | `Joined` | Whether a file is in RAM or on the disk. Bit 63 of its number says it |
 | `DiskFiles` | What is one change, and what happens after a failure |
-| `CachedDisk` | When to flush. It keeps blocks that it has read or written |
+| `CachedDisk` | When to flush, and what is begun at the same time. It keeps blocks that it has read or written |
 | `DiskService` | Which requests go to [`disk`](../spec/disk.md), and connects again after its end |
 
 ## Nothing is overwritten
@@ -38,8 +38,8 @@ So a change has happened when its header is stored, and not before.
 
 A disk stores writes in any order, unless somebody calls `flush`. If the header came first and the power failed then, it would lead to blocks that are not there yet. So `CachedDisk` surrounds each header:
 
-1. All new blocks are written, in any order.
-2. `flush`: they are stored now.
+1. All new blocks are written, in any order. The server only begins these writes, up to 8 at the same time, and does not look at their results.
+2. `flush`: it waits for all of them, and they are stored now. If one has failed, `flush` fails, and no header is written.
 3. The header is written.
 4. `flush`: it is stored now. Only then does the client get its answer.
 
@@ -73,7 +73,27 @@ The server also does this at its start. If it has crashed before, what it reads 
 
 **Nothing from before may still be on its way.** So after any failure, `files` first calls [`finish`](../spec/disk.md#finish) for every place that is taken, and only then writes again. An old write that came later could otherwise replace a block of the new change.
 
+`finish` for a failed write says so, but only `flush` ends the matter for `disk`: the next `flush` after a failed write [always fails](../spec/disk.md#flush). So `files` calls it once right after such a failure, and ignores the answer. Otherwise the repair would fail for a reason from before.
+
+For the same reason, the first `flush` of a new `files` can fail: the old one can have lost a write. So at its start, `files` tries the repair twice. If the second try fails too, the files can be read, and the next change tries again.
+
 **After a failed read, nothing is written** in the same change. Some functions of the library take it for a name that does not exist, and would go on.
+
+## Reading
+
+**A long read is begun in pieces.** The contents of a file lie in records of up to 128 KiB. That is two places in the buffer of `disk`, so both halves are on their way at the same time.
+
+**Who reads from front to back gets the next records early.** The server remembers the last four files that somebody has read, and where each read has ended. If the next one goes on there, or begins at the start of the file, it begins to read the records up to 256 KiB behind it, and does not wait for them. **Example:** a program reads a file of 1 MiB in pieces of 64 KiB.
+
+| It reads | The server waits for | On their way afterwards, the records at |
+|---|---|---|
+| 0 to 64 KiB | The record at 0 | 128 and 256 KiB |
+| 64 to 128 KiB | Nothing, because the whole record is in the cache | The same |
+| 128 to 192 KiB | The record at 128 KiB, if it has not come yet | 256 and 384 KiB |
+
+If such a read fails, nobody hears of it. When a program wants these blocks, the server reads them once more.
+
+**What is on its way must not mix with writes.** The disk carries out requests in any order. So before the server writes a block, it finishes every read of the same block, and the other way round. A read that was begun before a write is therefore in the cache before it, and never replaces the new bytes there.
 
 ## What else can go wrong
 
@@ -81,7 +101,7 @@ The server also does this at its start. If it has crashed before, what it reads 
 |---|---|
 | The disk is full | Keeps 1 of 64 blocks back, and at least 256, because removing needs new blocks too. A `write` that would need them takes a smaller part |
 | A removed file is still open | It stays without a name, and is freed when the last stream closes. If the computer stops before that, the next start frees it. At most 1,020 files can be in this state, because the library damages its list of them beyond that. The next `remove` fails with `Full` then |
-| `disk` has ended | Each request fails with `DiskFailed` until it is back. If something was written before the end and not flushed, the next request fails too, and the change is repaired as above |
+| `disk` has ended | Each request fails with `DiskFailed` until it is back. If a write had begun before the end and was not flushed, the next request fails too, and the change is repaired as above. Reads that were on their way begin once more at the new server |
 | Another disk is there afterwards | If its size differs, everything fails until the server starts again. The server does not notice another disk of the same size |
 | The file system is damaged | A wrong checksum gives `DiskFailed`. At the start, the server also checks all headers and the list of free blocks. If something is wrong, it does not use the disk and changes nothing on it |
 | More names with the same checksum than a block can hold | The library would lose one of them, new or old. The server counts the names when a block of a folder is split, and refuses the new one with `Full` |
@@ -94,6 +114,18 @@ The reference of the module `redox` lists each mistake of the library with the f
 ## What it costs
 
 Each change writes about 8 blocks and a header, and flushes twice, also if it changes one byte. So a program writes a long file with large requests, of up to 64 KiB.
+
+**How much waiting several requests save:** in this table, the disk needs one unit of time for each request and for storing everything in a `flush`, and works on all requests at once. The server itself takes no time. A test measures it on a disk on paper, so a real disk gives other numbers.
+
+| What | One request at a time | Now |
+|---|---|---|
+| Writing 8 MiB, 64 KiB at once | 1,361 | 505 |
+| Making 100 files with 10,000 bytes | 2,115 | 781 |
+| Reading 8 MiB, 64 KiB at once | 164 | 35 |
+| The same, if the program works for one unit after each piece | 137 | 8 |
+| Reading 100 files with 10,000 bytes | 204 | 204 |
+
+Small files gain nothing when they are read, because each block says where the next one is.
 
 These times come from a laptop, with an imitation of a disk that answers at once. So they show the work of the server alone.
 
@@ -123,5 +155,6 @@ Whoever asks `files` for something waits meanwhile. The others go on, but slowly
 The tests keep the files on a disk on paper, in `user/files/tests/on_disk`. All tests of the file server also run there.
 
 - **Power cuts:** programs send random requests. After each single write, the power can fail. Then each write since the last `flush` is lost, stored or torn into pieces of 512 bytes. A new server must open what is left, and find everything that was answered. A checker goes through the tree and makes sure that each block belongs to one thing only.
+- **Several requests:** the disk carries them out in any order, also long after their begin. It notices if something else happens to a block while it is written, and if something from before a failure is still in progress when the server writes again.
 - **Failures:** the same with writes and flushes that fail, with crashes of the server, and with a disk that is nearly full.
 - **More of it:** `HYLE_CUTS=100 cargo test -p files --release --test on_disk cuts` runs 100 sequences of each kind instead of 12.

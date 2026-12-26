@@ -1,11 +1,19 @@
 //! A disk on paper, which does everything that a real one can do wrong.
+//!
+//! It carries out requests at any moment between their begin and their end, in any order. It also
+//! makes sure that the server keeps its promises to [`Blocks`], such as that nothing else happens
+//! to a block while it is written.
+//!
+//! **Its time** says how long the server waits. Each request takes one unit, and so does storing
+//! everything in a `flush`. The disk works on all requests at once, and the server itself takes no
+//! time. So reading four places one after another takes 4, and all at once 1.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use files::{BLOCK, Blocks, Broken, DiskSize, MOST};
+use files::{BLOCK, Blocks, Broken, DiskSize, MOST, PLACES};
 use redoxfs::{
     AllocEntry, AllocList, BLOCK_SIZE, BlockAddr, BlockData, BlockLevel, BlockMeta, BlockTrait,
     Header, Node, SIGNATURE, TreeList, VERSION,
@@ -98,6 +106,29 @@ pub struct Faults {
     pub reads: u64,
     pub writes: u64,
     pub flushes: u64,
+    /// How often the server between the disk and the file server ends, before any request.
+    pub ends: u64,
+}
+
+/// A request that has begun.
+struct Job {
+    first: u64,
+    count: u64,
+    /// What it writes. `None` for a read.
+    new: Option<Vec<Bytes>>,
+    /// What it has read.
+    read: Vec<Bytes>,
+    /// Whether the disk has carried it out.
+    is_done: bool,
+    /// Whether it fails, or has failed.
+    fails: bool,
+    /// Whether a flush has stored it.
+    is_stored: bool,
+    /// Whether the server has heard of a failure since it has begun, while a write could be lost.
+    /// It must be finished before anything is written again.
+    is_old: bool,
+    /// When it ends.
+    end: u64,
 }
 
 /// What a [`Paper`] knows.
@@ -116,6 +147,17 @@ struct State {
     writes: u64,
     flushes: u64,
     reads: u64,
+    /// What has begun at each place.
+    jobs: [Option<Job>; PLACES],
+    /// Decides when the disk does what.
+    order: Dice,
+    /// Whether something was written since the last flush.
+    has_written: bool,
+    /// Whether some of that has failed.
+    has_lost: bool,
+    /// Whether the server between has ended, and has taken writes with it.
+    has_ended: bool,
+    now: u64,
     /// The first block and the number of blocks of each write, and `None` for each flush.
     log: Vec<Option<(u64, u64)>>,
     /// The disk at each moment at which the power could fail. `None` if nobody asks for them.
@@ -221,6 +263,12 @@ impl Paper {
             writes: 0,
             flushes: 0,
             reads: 0,
+            jobs: Default::default(),
+            order: Dice::new(3),
+            has_written: false,
+            has_lost: false,
+            has_ended: false,
+            now: 0,
             log: Vec::new(),
             moments: None,
         })))
@@ -231,9 +279,41 @@ impl Paper {
         Self::with(self.blocks())
     }
 
-    /// Returns what a read returns now.
+    /// Returns what a read returns now. No write may be in progress. So this also checks that none
+    /// outlasts a request of a program.
     pub fn blocks(&self) -> Vec<Bytes> {
+        assert!(!self.is_writing(), "a write is still in progress");
         self.0.borrow().seen.clone()
+    }
+
+    /// Returns whether a write has begun that is not finished.
+    pub fn is_writing(&self) -> bool {
+        let state = self.0.borrow();
+        state.jobs.iter().flatten().any(|job| job.new.is_some())
+    }
+
+    /// Returns how many places are taken.
+    pub fn taken(&self) -> usize {
+        self.0.borrow().jobs.iter().flatten().count()
+    }
+
+    /// Returns how much time has passed.
+    pub fn time(&self) -> u64 {
+        self.0.borrow().now
+    }
+
+    /// Lets so much time pass.
+    pub fn wait(&self, time: u64) {
+        self.0.borrow_mut().now += time;
+    }
+
+    /// The server between the disk and the file server has ended, and forgets every request. The
+    /// disk has carried out some of them.
+    pub fn forget_requests(&self) {
+        let mut state = self.0.borrow_mut();
+        state.end_writes();
+        state.jobs = Default::default();
+        state.has_lost = false;
     }
 
     /// Changes a block behind the back of the server.
@@ -264,6 +344,21 @@ impl Paper {
         let mut state = self.0.borrow_mut();
         let failing = state.failing_read.take();
         failing.is_some_and(|failing| state.reads > failing)
+    }
+
+    /// Returns how large it is, unless it is gone.
+    pub fn how_large(&self) -> Result<DiskSize, Broken> {
+        let state = self.0.borrow();
+        (!state.is_gone).then_some(()).ok_or(Broken)?;
+        Ok(DiskSize {
+            blocks: state.seen.len() as u64,
+            is_writable: state.is_writable,
+        })
+    }
+
+    /// Lets the next flush fail, as if a write before it had failed.
+    pub fn lose_a_write(&self) {
+        self.0.borrow_mut().has_lost = true;
     }
 
     pub fn set_faults(&self, faults: Faults, dice: Dice) {
@@ -303,97 +398,292 @@ impl State {
         self.is_gone || (times > 0 && self.dice.one_in(times))
     }
 
-    fn check(&self, first: u64, bytes: usize) {
-        assert!(bytes > 0 && bytes.is_multiple_of(BLOCK) && bytes <= MOST * BLOCK);
-        assert!(first + (bytes / BLOCK) as u64 <= self.seen.len() as u64);
-    }
-}
-
-impl Blocks for Paper {
-    fn size(&mut self) -> Result<DiskSize, Broken> {
-        let state = self.0.borrow();
-        if state.is_gone {
-            return Err(Broken);
+    /// Checks a request that is about to begin.
+    fn check(&self, place: usize, first: u64, count: usize, writes: bool) {
+        assert!((1..=MOST).contains(&count));
+        let end = first + count as u64;
+        assert!(end <= self.seen.len() as u64);
+        assert!(self.jobs[place].is_none(), "place {place} is taken");
+        for job in self.jobs.iter().flatten().filter(|job| !job.is_stored) {
+            let is_apart = end <= job.first || job.first + job.count <= first;
+            assert!(
+                is_apart || !(writes || job.new.is_some()),
+                "a block is written, and something else happens to it at the same time"
+            );
         }
-        Ok(DiskSize {
-            blocks: state.seen.len() as u64,
-            is_writable: state.is_writable,
-        })
     }
 
-    fn read(&mut self, first: u64, bytes: &mut [u8]) -> Result<(), Broken> {
-        let mut state = self.0.borrow_mut();
-        state.check(first, bytes.len());
-        let is_chosen = state.failing_read == Some(state.reads);
-        state.reads += 1;
-        let times = state.faults.reads;
-        if state.fails(times) || is_chosen {
-            bytes.fill(0xee);
-            return Err(Broken);
+    /// Carries out a request.
+    fn carry_out(&mut self, place: usize) {
+        let mut job = self.jobs[place].take().unwrap();
+        if !job.is_done {
+            job.is_done = true;
+            let blocks = job.first as usize..(job.first + job.count) as usize;
+            if let Some(new) = &job.new {
+                for (block, bytes) in blocks.zip(new) {
+                    self.write_block(block, bytes, job.fails);
+                }
+                self.has_lost |= job.fails;
+            } else {
+                job.read = self.seen[blocks].to_vec();
+            }
         }
-        let blocks = &state.seen[usize::try_from(first).unwrap()..];
-        for (copy, block) in bytes.as_chunks_mut::<BLOCK>().0.iter_mut().zip(blocks) {
-            copy.copy_from_slice(&block[..]);
+        self.jobs[place] = Some(job);
+    }
+
+    fn write_block(&mut self, block: usize, bytes: &Bytes, fails: bool) {
+        if fails && (self.is_gone || self.dice.one_in(2)) {
+            return;
+        }
+        let mut bytes = Rc::clone(bytes);
+        if fails && self.dice.one_in(2) {
+            // The block is a mixture then, also without a power cut.
+            let mut mixture = *bytes;
+            let old = Rc::clone(&self.seen[block]);
+            let parts = mixture.chunks_mut(SECTOR).zip(old.chunks(SECTOR));
+            for (part, old) in parts {
+                if self.dice.one_in(2) {
+                    part.copy_from_slice(old);
+                }
+            }
+            bytes = Rc::new(mixture);
+        }
+        self.seen[block] = Rc::clone(&bytes);
+        self.image.waiting.push((block, bytes));
+        // The power can also fail between two blocks of one write.
+        self.note();
+    }
+
+    /// Carries out some requests, in any order.
+    fn work(&mut self) {
+        while self.order.one_in(2) {
+            let place = self.order.below(PLACES as u64) as usize;
+            if self.jobs[place].is_some() {
+                self.carry_out(place);
+            }
+        }
+    }
+
+    /// Some writes that nobody has flushed are lost, also those that had ended.
+    fn lose(&mut self) {
+        let mut dice = self.dice.clone();
+        self.dice.next();
+        self.image.settle(&mut dice);
+        self.seen = self.image.stored.clone();
+        self.note();
+    }
+
+    /// The server between has ended. Some writes in progress are carried out, and the others never.
+    fn end_writes(&mut self) {
+        for place in 0..PLACES {
+            let Some(job) = &mut self.jobs[place] else {
+                continue;
+            };
+            if job.new.is_some() && !job.is_stored {
+                job.fails = true;
+                if self.order.one_in(2) {
+                    self.carry_out(place);
+                }
+                self.jobs[place].as_mut().unwrap().is_done = true;
+            } else if job.new.is_none() {
+                // The next server reads it once more.
+                job.is_done = false;
+            }
+        }
+        self.lose();
+        self.has_written = false;
+    }
+
+    /// What happens before each call. An error is for this call.
+    fn before(&mut self) -> Result<(), Broken> {
+        self.work();
+        let times = self.faults.ends;
+        if times == 0 || !self.dice.one_in(times) {
+            return Ok(());
+        }
+        let is_lost = self.has_written;
+        self.end_writes();
+        // The next server knows nothing about the past. Only this call fails.
+        self.has_lost = false;
+        if is_lost {
+            self.has_ended = true;
+            self.make_old();
+            return Err(Broken);
         }
         Ok(())
     }
 
-    fn write(&mut self, first: u64, bytes: &[u8]) -> Result<(), Broken> {
+    /// Notes that everything in progress is from before a failure.
+    fn make_old(&mut self) {
+        for job in self.jobs.iter_mut().flatten() {
+            job.is_old = true;
+        }
+    }
+
+    /// Returns the error of a request. That of a read says nothing about the writes.
+    fn fail(&mut self, is_write: bool) -> Result<(), Broken> {
+        if is_write {
+            self.make_old();
+        }
+        Err(Broken)
+    }
+
+    /// Begins something. Returns an error if that fails at once.
+    fn begin(&mut self, place: usize, mut job: Job) -> Result<(), Broken> {
+        job.end = self.now + 1;
+        let is_at_once = job.fails && (self.is_gone || self.order.one_in(4));
+        self.jobs[place] = Some(job);
+        if is_at_once {
+            self.carry_out(place);
+            let is_write = self.jobs[place].take().unwrap().new.is_some();
+            return self.fail(is_write);
+        }
+        Ok(())
+    }
+}
+
+impl Blocks for Paper {
+    /// Only a new file server asks. For it, all places are free, and nothing of the old one is in
+    /// progress any more. But its first flush reports what the old one has lost.
+    fn size(&mut self) -> Result<DiskSize, Broken> {
+        let size = self.how_large()?;
         let mut state = self.0.borrow_mut();
-        state.check(first, bytes.len());
+        for place in 0..PLACES {
+            if state.jobs[place].is_some() {
+                state.carry_out(place);
+            }
+        }
+        state.jobs = Default::default();
+        Ok(size)
+    }
+
+    fn begin_read(&mut self, place: usize, first: u64, count: usize) -> Result<(), Broken> {
+        let mut state = self.0.borrow_mut();
+        state.check(place, first, count, false);
+        let is_chosen = state.failing_read == Some(state.reads);
+        state.reads += 1;
+        state.before()?;
+        let times = state.faults.reads;
+        let job = Job {
+            first,
+            count: count as u64,
+            new: None,
+            read: Vec::new(),
+            is_done: false,
+            fails: state.fails(times) || is_chosen,
+            is_stored: false,
+            is_old: false,
+            end: 0,
+        };
+        state.begin(place, job)
+    }
+
+    fn begin_write(&mut self, place: usize, first: u64, bytes: &[u8]) -> Result<(), Broken> {
+        let mut state = self.0.borrow_mut();
+        assert!(bytes.len().is_multiple_of(BLOCK));
+        let count = bytes.len() / BLOCK;
+        state.check(place, first, count, true);
         assert!(
             state.is_writable,
             "the server writes to a disk that it may only read"
         );
+        assert!(
+            !state.jobs.iter().flatten().any(|job| job.is_old),
+            "after a failure, something from before is still in progress"
+        );
         state.writes += 1;
-        state.log.push(Some((first, (bytes.len() / BLOCK) as u64)));
+        state.log.push(Some((first, count as u64)));
+        state.before()?;
+        state.has_written = true;
         let times = state.faults.writes;
-        let fails = state.fails(times);
-        for (block, bytes) in (first as usize..).zip(bytes.as_chunks::<BLOCK>().0) {
-            if fails && (state.is_gone || state.dice.one_in(2)) {
-                continue;
-            }
-            let mut bytes = *bytes;
-            if fails && state.dice.one_in(2) {
-                // The block is a mixture then, also without a power cut.
-                let old = Rc::clone(&state.seen[block]);
-                let parts = bytes.chunks_mut(SECTOR).zip(old.chunks(SECTOR));
-                for (part, old) in parts {
-                    if state.dice.one_in(2) {
-                        part.copy_from_slice(old);
-                    }
-                }
-            }
-            let bytes: Bytes = Rc::new(bytes);
-            state.seen[block] = Rc::clone(&bytes);
-            state.image.waiting.push((block, bytes));
-            // The power can also fail between two blocks of one write.
-            state.note();
+        let blocks = bytes.as_chunks::<BLOCK>().0.iter();
+        let job = Job {
+            first,
+            count: count as u64,
+            new: Some(blocks.map(|bytes| Rc::new(*bytes)).collect()),
+            read: Vec::new(),
+            is_done: false,
+            fails: state.fails(times),
+            is_stored: false,
+            is_old: false,
+            end: 0,
+        };
+        state.begin(place, job)
+    }
+
+    fn finish(&mut self, place: usize, bytes: &mut [u8]) -> Result<(), Broken> {
+        let mut state = self.0.borrow_mut();
+        assert!(state.jobs[place].is_some(), "place {place} is free");
+        bytes.fill(0xee);
+        if let Err(Broken) = state.before() {
+            state.jobs[place] = None;
+            return Err(Broken);
         }
-        if fails { Err(Broken) } else { Ok(()) }
+        state.carry_out(place);
+        let job = state.jobs[place].take().unwrap();
+        state.now = state.now.max(job.end);
+        assert_eq!(bytes.len(), job.read.len() * BLOCK);
+        let is_gone = state.is_gone && !job.is_stored;
+        if job.fails || is_gone {
+            // Otherwise the disk has noted that already, when it carried the write out.
+            state.has_lost |= job.new.is_some() && !job.fails;
+            return state.fail(job.new.is_some());
+        }
+        for (copy, block) in bytes.as_chunks_mut::<BLOCK>().0.iter_mut().zip(&job.read) {
+            copy.copy_from_slice(&block[..]);
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), Broken> {
         let mut state = self.0.borrow_mut();
         state.flushes += 1;
         state.log.push(None);
+        state.before()?;
+        // In any order.
+        while let Some(place) = state.unfinished_write() {
+            state.carry_out(place);
+            let end = state.jobs[place].as_ref().unwrap().end;
+            state.now = state.now.max(end);
+        }
+        state.now += 1;
         let times = state.faults.flushes;
-        if state.fails(times) {
+        let has_lost = std::mem::take(&mut state.has_lost);
+        if state.fails(times) || has_lost {
             if state.dice.one_in(2) {
                 // It has given up, and a later flush does not store them any more. What it has
                 // lost, it does not return either.
-                let mut dice = state.dice.clone();
-                state.dice.next();
-                state.image.settle(&mut dice);
-                state.seen = state.image.stored.clone();
-                state.note();
+                state.lose();
             }
-            return Err(Broken);
+            state.has_written = false;
+            return state.fail(true);
         }
         for (block, bytes) in std::mem::take(&mut state.image.waiting) {
             state.image.stored[block] = bytes;
         }
+        for job in state.jobs.iter_mut().flatten() {
+            job.is_stored = job.new.is_some();
+        }
+        state.has_written = false;
         state.note();
         Ok(())
+    }
+
+    fn has_lost(&mut self) -> bool {
+        std::mem::take(&mut self.0.borrow_mut().has_ended)
+    }
+}
+
+impl State {
+    /// Returns any place with a write that the disk has not carried out.
+    fn unfinished_write(&mut self) -> Option<usize> {
+        let jobs = self.jobs.iter().enumerate();
+        let writes = jobs.filter(|(_, job)| {
+            job.as_ref()
+                .is_some_and(|job| job.new.is_some() && !job.is_done)
+        });
+        let places: Vec<_> = writes.map(|(place, _)| place).collect();
+        let index = self.order.below(places.len().max(1) as u64);
+        places.get(index as usize).copied()
     }
 }
