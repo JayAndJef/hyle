@@ -90,7 +90,7 @@ Errors, in order: word 1 is above 64: `InvalidArgument` with 1. Word 2: 2. `net`
 
 ## If one of them ends
 
-**If `net` ends,** the driver stays, and drops what arrives. It asks to be told when the server ends, tries to connect again every second, and then offers its card again.
+**If `net` ends,** the driver stays, and drops what arrives. It asks to be told when the server ends, tries to connect again every second, and then offers its card again. Without a clock, it counts with the counter of the processor and never stops trying, because nobody would wake it.
 
 **If the driver ends,** the card can still write into its RAM. So `init` resets it first, [as after the end of `disk`](init.md#when-a-program-ends).
 
@@ -102,9 +102,9 @@ The program `virtio-net` drives the network card of virtual computers, as "Virtu
 - **Before each packet stand 12 bytes** (`virtio_net_hdr`), in both directions. The driver sends them as zeros, and passes them on to nobody. The length that the card reports includes them.
 - Both queues and changes of the settings of the card, such as the cable, lead to the same interrupt. After each one, the driver looks at all three.
 - It asks for the features `VIRTIO_F_VERSION_1`, `VIRTIO_NET_F_MAC`, `VIRTIO_NET_F_STATUS` and `VIRTIO_F_ACCESS_PLATFORM`. Without the first two, it cannot use the card. Without the third, the cable counts as plugged in, and changes never come. Without the fourth, the card goes around the IOMMU, so the driver cannot use it with `limited=yes`. If the card offers the fourth, the driver always takes it, because section 6.1 allows the card to refuse it otherwise. Apart from the next point, it takes no other feature, so each packet stands alone and has complete checksums.
-- **The largest packet** has 1,514 bytes. If the card offers `VIRTIO_NET_F_MTU` and names a size from 576 to 1,500, the driver takes this feature too, and the largest packet has 14 bytes more than this size. Below 576, it cannot use the card. Above 1,500, it leaves the feature out, because whoever takes it must also have room for packets of that size.
-- **It believes nothing that the card writes into RAM.** A place that does not belong to the card at this moment, or a length below 12 or above 1,526 bytes, means that the card is broken. From 12 to 25, only this packet is dropped: another computer can have sent it. Then the driver resets it, and ends with the code 1.
-- If the card asks for a reset, or all places for sending are full and none gets free within 5 seconds while the cable is plugged in, it does the same.
+- **The largest packet** has 1,514 bytes. If the card offers `VIRTIO_NET_F_MTU` and names a size from 576 to 1,500, the driver takes this feature too, and the largest packet has 14 bytes more than this size. A larger one from `net` is dropped, because the card forbids it. One that arrives is passed on up to 1,514 bytes. Below 576, it cannot use the card. Above 1,500, it leaves the feature out, because whoever takes it must also have room for packets of that size.
+- **It believes nothing that the card writes into RAM.** A place that does not belong to the card at this moment, or a length below 12 or above 1,526 bytes, means that the card is broken. Then the driver resets it, and ends with the code 1. From 12 to 25, only this packet is dropped: another computer can have sent it. What the card reports as the length of a packet that it has sent means nothing.
+- If the card asks for a reset, or all places for sending are full and none gets free within 5 seconds while the cable is plugged in, it does the same. The 5 seconds begin anew when the cable comes back, and only what the card has done until the last look at it counts.
 
 | Setting | Means | Built in |
 |---|---|---|
@@ -116,7 +116,7 @@ The program `virtio-net` drives the network card of virtual computers, as "Virtu
 |---|---|---|
 | 0 | `reset=yes` has succeeded | No |
 | 1 | The card is broken, or has not answered within 5 seconds | Perhaps |
-| 2 | The driver cannot use this card | No |
+| 2 | The driver cannot use this card, also because its number is impossible: 0, all bits set, or that of a group | No, unless an earlier driver has crashed |
 | 3 | The program cannot start, such as when it does not get its interrupt | Perhaps, if an earlier driver has crashed |
 
 ## Example
