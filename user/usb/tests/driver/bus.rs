@@ -257,6 +257,8 @@ pub struct Hub {
     /// Endpoints of slow devices whose last job has failed, as [`buffer`] writes them. The hub
     /// keeps what it has of them until it is told to forget it.
     pub buffers: BTreeSet<u16>,
+    /// Whether it has given a wrong answer, perhaps about how many ports it has.
+    pub has_lied: bool,
 }
 
 /// A port of a hub.
@@ -465,6 +467,7 @@ impl Device {
             status: 0,
             changes: 0,
             buffers: BTreeSet::new(),
+            has_lied: false,
         };
         Self {
             endpoint: (1, size, interval),
@@ -578,7 +581,12 @@ impl Device {
                 .remove(&u16::from_le_bytes([request[2], request[3]]));
         }
         let answer = match self.next_trick() {
-            Some(Trick::Lie(bytes)) if length != 0 => Answer::Bytes(bytes),
+            Some(Trick::Lie(bytes)) if length != 0 => {
+                if let Some(hub) = &mut self.hub {
+                    hub.has_lied = true;
+                }
+                Answer::Bytes(bytes)
+            }
             None | Some(Trick::Lie(_)) if self.is_vague => self.answer_vaguely(request, now),
             None | Some(Trick::Lie(_)) => self.answer(request, now),
             Some(trick) => return trick.answer(),
@@ -827,7 +835,10 @@ impl Hub {
         let port = usize::from(index)
             .checked_sub(1)
             .and_then(|port| self.ports.get_mut(port));
-        let port = port.expect("there is no such port");
+        let Some(port) = port else {
+            assert!(self.has_lied, "there is no such port");
+            return Answer::Stall;
+        };
         match (kind, number, value) {
             (0xa3, 0, 0) => return status(port.status(), port.changes),
             // SetPortFeature: the reset and the power.
