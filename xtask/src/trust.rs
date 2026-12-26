@@ -20,7 +20,7 @@ const ASSUMPTIONS: [&str; 6] = ["assume", "any_where", "admit", "stub", "externa
 const ATTRIBUTES: [&str; 3] = ["expect", "ignore", "exec_allows_no_decreases_clause"];
 
 /// Files whose changes decide what "correct" means.
-const GUARDED: [&str; 28] = [
+const GUARDED: [&str; 29] = [
     "docs/spec",
     "crates/archive/tests",
     "crates/kcore/src/invariants.rs",
@@ -45,6 +45,7 @@ const GUARDED: [&str; 28] = [
     "user/disk/tests",
     "user/nvme/tests",
     "user/stick/tests",
+    "user/usb/tests",
     "user/keyboard/tests",
     "user/power/tests",
     "user/screen/tests",
@@ -53,7 +54,7 @@ const GUARDED: [&str; 28] = [
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
 /// that end with one of the others may contain it. If there are no others, none may.
-const UNSAFE: [(&str, &[&str]); 21] = [
+const UNSAFE: [(&str, &[&str]); 22] = [
     ("crates", &["mem.rs"]),
     ("user/root", &["window.rs"]),
     (
@@ -85,6 +86,7 @@ const UNSAFE: [(&str, &[&str]); 21] = [
     ("user/disk", &[]),
     ("user/nvme", &[]),
     ("user/stick", &[]),
+    ("user/usb", &[]),
     ("user/keyboard", &[]),
     ("user/power", &[]),
     ("user/screen", &[]),
