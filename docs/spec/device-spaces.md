@@ -98,7 +98,7 @@ It looks for such reports when programs have run for 10 ms, and before the proce
 
 Some devices are used by the firmware also while the system runs, such as a keyboard at USB that looks like an old one, or a graphics chip that shows its picture from ordinary RAM. The firmware's tables then name the areas of RAM that this device must reach.
 
-**Until somebody connects such a device, it reaches exactly these areas.** They are never part of an Untyped, neither of RAM nor of device memory. If an area overlaps RAM that is free or that the kernel uses, the kernel does not allow it, and writes that to the serial port. After the first `connect_device` for this place, only the connection counts. So with 0, it takes these areas away, also if there was no connection.
+**Until somebody connects such a device, it reaches exactly these areas.** If an area for AMD's IOMMU has only a part of a Page, the device reaches the whole Page. AMD's manual allows that, and Intel's says that such a table is wrong. They are never part of an Untyped, neither of RAM nor of device memory. If an area overlaps RAM that is free or that the kernel uses, the kernel does not allow it, and writes that to the serial port. After the first `connect_device` for this place, only the connection counts. So with 0, it takes these areas away, also if there was no connection.
 
 ## Limits
 
