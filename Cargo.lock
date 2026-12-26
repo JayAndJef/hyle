@@ -356,6 +356,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-clock"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "protocol",
+ "runtime",
+]
+
+[[package]]
 name = "edit"
 version = "0.1.0"
 dependencies = [
@@ -1233,6 +1242,7 @@ name = "usb"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "driver-clock",
  "proptest",
  "protocol",
  "runtime",

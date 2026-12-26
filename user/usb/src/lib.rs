@@ -18,7 +18,7 @@
 //! | `src/speed.rs` | The speeds of devices, and the numbers that a controller has for them |
 //! | `src/keys.rs`, `src/typing.rs` | What has changed between two reports, and telling the keyboard server |
 //! | `src/hardware.rs` | The traits [`Hardware`] and [`Page`]: what a test imitates of the outside |
-//! | [`clock`], `src/timer.rs` | The time of the program, and how long something may take |
+//! | [`clock`], `src/timer.rs` | The time of the program, from the crate `driver-clock`, and how long something may take |
 //! | `src/log.rs`, `src/trouble.rs` | The lines of the log, and what can go wrong |
 //! | `src/settings.rs`, `src/outcome.rs` | The words of the start page, and the codes for the end |
 //! | `src/bin/server.rs` | The program, with the real controller |
@@ -38,7 +38,6 @@
 
 extern crate alloc;
 
-pub mod clock;
 mod controller;
 mod descriptors;
 mod device;
@@ -67,6 +66,7 @@ mod trouble;
 mod typing;
 
 pub use driver::{Usb, start};
+pub use driver_clock as clock;
 pub use hardware::{Hardware, Page, ServerSignals, Service, Signals};
 pub use outcome::End;
 pub use settings::{Mistake, Settings};

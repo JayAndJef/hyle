@@ -45,6 +45,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/stick-disk` | [The server for `/home` on a USB stick](spec/stick-disk.md). It serves [the blocks of one partition](design/stick-disk.md) |
 | `user/stick-common` | What `user/stick` and `user/stick-disk` have in common: commands for a stick, orders for `usb`, and waiting for both |
 | `user/usb` | [The driver for USB controllers](spec/usb.md) and the keyboards and sticks behind them. [From a USB keyboard to a key](design/usb.md) explains how it works |
+| `user/driver-clock` | How a driver measures time and wakes itself, also while there is no clock |
 | `user/files` | [The file server](spec/files.md) |
 | `user/pipes` | [The server for pipes](spec/pipes.md) |
 | `user/shell`, `user/tools`, `user/edit` | [The shell](spec/shell.md), [the programs in `/bin`](spec/tools.md) and [the editor](spec/tools.md#edit) |
