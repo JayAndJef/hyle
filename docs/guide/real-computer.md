@@ -33,11 +33,11 @@ Then start the computer with the stick in it, and choose it in the menu of the f
 - **Leave the stick in.** Your files are on it. If you pull it out, `/home` is gone until you restart, also if you plug it in again. The shell goes on after `cd /`.
 - What a finished command has written is on the stick, and survives pulling it out or a power cut. A few sticks cannot promise that. The log then has a line with `the stick does not say when files are stored`.
 - **It works at another computer too,** with the same files.
-- **Do not plug in a copy of the stick at the start.** Hyle cannot know which one you mean, and uses neither. Two sticks with the same image are copies too, so build a new image for each one.
+- **Do not plug in a copy of the stick at the start.** Hyle cannot know which one you mean, and uses neither. Two sticks with the same image are copies too, so build a new image for each one. **On a computer from before about 2015, this matters most:** it can have ports that Hyle cannot see. If you start from a stick there and a copy is at another port, Hyle takes the copy for the original, and writes to it.
 - A second stick with FAT appears as [`/usb`](#a-usb-stick).
 - Building the image again makes an empty `/home`, and there is no way yet to put a newer Hyle on the stick without that. To keep your files, copy them to another stick before.
 
-If `/home` is empty although it should not be, type `log`. The lines that begin with `stick-disk:` say why.
+**Before you keep files there for the first time, type `log`,** and look for a line with `stick-disk: /home is on the stick`. Without it, `/home` is in RAM, and everything in it is lost when you switch off. The reason is in the lines that begin with `init:`, `stick-disk:` or `usb/`. Often it is another USB device that Hyle cannot read, such as a dock, a card reader or a disk case. Pull it out, and restart.
 
 ## Install it
 
