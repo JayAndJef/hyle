@@ -460,7 +460,7 @@ fn a_full_computer() {
     computer.run(2_000);
     assert_eq!(
         computer.lines(),
-        ["WARN usb/1: port 1.7: there are 16 keyboards and hubs already"]
+        ["WARN usb/1: port 1.7: there are 16 keyboards, hubs and sticks already"]
     );
     computer.pull(&[2]);
     computer.run(3_000);
