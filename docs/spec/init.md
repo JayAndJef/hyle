@@ -18,7 +18,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`disk`](disk.md) | 54 | 60 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [the disk itself](process-server.md#give_device) |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
-| [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9 |
+| [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
 | [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
@@ -27,6 +27,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 - **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
+- **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
 - **If nothing limits a device,** `init` writes to the log that its driver must be trusted like the kernel.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).

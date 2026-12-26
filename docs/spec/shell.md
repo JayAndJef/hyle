@@ -117,13 +117,14 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | Files | All that the shell sees, with the same current folder |
 | Services | `files`, `clock`, `pipes` and the terminal of the shell |
 | `inspect` | Only `/bin/ps` and `/bin/free` |
-| The service `power` | Only `/bin/reboot` |
+| The service `power` | Only `/bin/reboot` and `/bin/shutdown` |
+| The service `log` | Only `/bin/log` |
 | Priority | 20 |
 | Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
 | Trust | If its file is not in `/bin`, it is [untrusted](untrusted-programs.md) |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
-Trust, `inspect` and `power` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
+Trust, `inspect`, `power` and `log` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
 
 **On a processor on which the kernel [cannot protect others](untrusted-programs.md#if-the-processor-cannot-do-this),** the shell does not start untrusted programs. It prints `untrusted, and this processor offers no protection` after the name, and the result is 126. If the file is no program, that counts first.
 

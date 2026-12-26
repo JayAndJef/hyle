@@ -27,7 +27,9 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 | `free` | Says how much RAM there is, in KiB |
 | `date` | Prints date and time, in [the time zone of the user](clock.md#zone). `ls -l` uses it too |
 | `sleep seconds` | Waits. Parts of a second are allowed, such as `0.5` |
+| `log [-n number]` | [Prints what the servers have reported](#log) |
 | `reboot` | Restarts the computer |
+| `shutdown` | [Switches the computer off](#shutdown) |
 | `crash` | Reads memory that it does not have, to show what happens then |
 | `spin` | Computes for ever, to be ended with Ctrl+C |
 
@@ -56,6 +58,22 @@ One row for each program, with these columns:
 | `SHARE` | Its [share of the processor's time](process-server.md#processor-time) in percent, such as `12.5`. A program without one of its own shows whose share it uses, such as `of 14` |
 | `SECONDS` | How long the programs with this share have run together, such as `3.041`. Empty for a program without one of its own. `SHARE` and `SECONDS` are both empty for a program that has ended |
 | `NAME` | Its name |
+
+## log
+
+Prints [the old lines of the log server](log-server.md#read), the oldest first, up to the end that the first answer names. If lines are dropped meanwhile, it ends the line that it has begun, prints `log: some lines are missing` to `stderr`, and goes on.
+
+`-n number` prints only that many lines from the end, as for `tail`. Each line starts with the number of the program that has written it. `ps` shows which one that is, if it still runs.
+
+**Example:** `log | grep disk` shows what the servers said about the disk, and `log -n 5` the last five lines.
+
+## shutdown
+
+Asks [`power`](power.md) to switch the computer off. Unlike on Linux, it takes no time and no options, and acts at once.
+
+If the computer does not switch off, it prints `shutdown: this computer does not switch off by itself. Hold the power button.`, and the result is 1. That can take 8 seconds. If it cannot reach `power`, or gets any other answer, it prints `shutdown: the power server: ` with the reason and `. Hold the power button.`, and the result is 1 too.
+
+**What a finished tool has written to the disk survives.** Text in `edit` that is not saved is lost, and a tool that still runs in another terminal is cut off. Without a disk that Hyle can use, all files are in RAM, and are lost too.
 
 ## edit
 

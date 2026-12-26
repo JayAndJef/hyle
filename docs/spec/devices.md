@@ -91,7 +91,7 @@ The first program gets Untypeds of **device memory** for the physical addresses 
 | The firmware's tables and its own RAM otherwise | Yes. The kernel does not need them after boot |
 | Everything else that the processor can address, up to 2^47 | Yes |
 
-- The kernel never reads, writes or clears device memory.
+- The kernel never reads, writes or clears device memory, with one exception: [it writes text](kernel-text.md) into the memory of the screen, before the first program runs and when the computer stops. It uses `Combine` for that, as described below.
 - Pages of it are mapped without caching, so that every access reaches the device, in order.
 - **For the memory of a screen,** a program can map them with [Combine](address-spaces.md#access) instead. The processor then still caches nothing, but it collects writes. Reading is as slow as before. Writes that must have arrived need the instruction `sfence` after them.
 - One Page should not be mapped in both ways at once. The kernel does not check that, because it happens only through two capabilities for the same Page. Makers of processors advise against it.

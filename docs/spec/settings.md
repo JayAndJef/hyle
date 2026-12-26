@@ -48,7 +48,7 @@ The first part of a name says which program is meant, by its name in [the list](
 | `….priority` | From 1 to 61. For `shell` from 21, because tools have 20 | `files.priority = 52` |
 | `….memory` | A number of Pages, or a share of what is left after those, such as `2/6` | `shell.memory = 1/6` |
 | `….time` | Thousandths of [the processor's time](process-server.md#processor-time), from 1 to 1,000. For `terminal` and `shell`, each of the four gets so much | `shell.time = 125` |
-| `….ports` | First and last port | `keyboard.ports = 0x60-0x64` |
+| `….ports` | First and last port. `power` also gets [those for switching off](power.md#who-may-use-it), whatever stands here | `keyboard.ports = 0x60-0x64` |
 | `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 176` |
 
 Numbers are decimal, or start with `0x`. Four checks look at several settings together:

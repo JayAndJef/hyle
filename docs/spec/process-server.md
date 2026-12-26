@@ -1,6 +1,6 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 6.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 7.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
@@ -71,7 +71,8 @@ The share of a program ends with it, when its family is stopped and it is cleane
 | Slot 1 | The Endpoint of the root program, for both of its protocols, with the rights Write and Extra and the program's number as the badge |
 | Slot 2 | The ports from [`give_ports`](#give_ports), or nothing. The runtime uses this slot for nothing else |
 | Slots 3 to 6 | The interrupts from [`give_interrupt`](#give_interrupt), in the order in which `init` has given them, or nothing. The runtime uses these slots for nothing else |
-| Slots 7 to 255 | Nothing |
+| Slots 7 to 9 | The ports from [`give_more_ports`](#give_more_ports), in the order in which `init` has given them, or nothing. The runtime uses these slots for nothing else |
+| Slots 10 to 255 | Nothing |
 
 A program has no capability for its own Thread, CapTable, AddressSpace or Pages. So it can use its slots with `copy`, `move` and `delete`, but cannot make kernel objects or Threads.
 
@@ -175,6 +176,9 @@ A server does this for its clients, and a client that waits for signals for its 
 | 49 | `0x2_0031` | [`interrupt_message`](#interrupt_message) | Says how a device sends an interrupt as a message |
 | 50 | `0x2_0032` | [`mark_untrusted`](#mark_untrusted) | Marks a new program as untrusted |
 | 51 | `0x2_0033` | [`is_untrusted`](#is_untrusted) | Says whether a program is untrusted |
+| 52 | `0x2_0034` | [`power_off`](#power_off) | Says how to switch the computer off |
+| 53 | `0x2_0035` | [`kernel_text`](#kernel_text) | Returns a part of what the kernel has written at the start |
+| 54 | `0x2_0036` | [`give_more_ports`](#give_more_ports) | Hands another range of I/O ports to a new program |
 
 There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
@@ -384,6 +388,12 @@ Errors, in order:
 3. The caller is not `init`: `NotAllowed`.
 4. The program has ports already: `AlreadyExists`.
 
+## give_more_ports
+
+The words are those of [`give_ports`](#give_ports), and so is who may call it. The new program gets a capability for another range, in the first of its slots 7 to 9 that is empty. So a driver whose ports lie apart, such as [`power`](power.md), gets none that belong to other devices.
+
+Errors, in order: 1 to 3 as for `give_ports`. Then: the program has no ports in slot 2 yet: `NotFound`. It has three more ranges already: `LimitReached`.
+
 ## give_interrupt
 
 | | Word 1 | Word 2 | Word 3 | Word 4 |
@@ -521,6 +531,28 @@ Error: the program does not run, or is not a client of the caller: `NotFound`. A
 If the firmware does not say it, all words are 0. `init` permits [`pci`](pci.md) to use this area with [`give_memory`](#give_memory), which fails if the firmware has named a place that is no device memory.
 
 Error: the caller is not `init`: `NotAllowed`.
+
+## power_off
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | The first port, plus 65,536 times its number for "off" | The same for the second port, or 0 | The command port, plus 65,536 times the number for it, or 0 | 0 |
+
+These are the numbers from [the boot information](abi.md#switching-off). If the kernel does not know them, all words are 0.
+
+Error: the caller is not `init`: `NotAllowed`.
+
+## kernel_text
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The place of the first byte | 0 | 0 | 0 |
+| Answer | How many bytes follow, 0 to 24 | Bytes 1 to 8 | Bytes 9 to 16 | Bytes 17 to 24 |
+
+Returns [the last lines of the kernel](kernel-text.md#the-text) from before the first program ran, with the first byte in the lowest byte of word 2. What is not used is 0. At the end of the text and after it, the answer is 0 bytes.
+
+Errors, in order: the place is above 2,048: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`.
 
 ## device_is_off
 

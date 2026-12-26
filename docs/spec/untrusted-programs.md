@@ -83,7 +83,7 @@ The boot information says in [`protection`](abi.md#boot-information) whether the
 
 Then `distrust` fails with `NoProtection`, and whoever wants to start an untrusted program must not start it. In a virtual computer, the kernel believes what that one says about its processor. If that is wrong, the protection does not hold. Nothing here protects from the host or from its other virtual computers.
 
-The kernel writes one line to the serial port at boot:
+The kernel [writes one line](kernel-text.md) at boot:
 
 - `hyle: untrusted programs are kept apart, and buffers are cleared`
 - `hyle: untrusted programs are kept apart, and buffers need no clearing`
