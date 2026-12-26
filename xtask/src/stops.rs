@@ -1,5 +1,5 @@
 //! Makes the kernel stop at five places of the boot, and once because there is no `init`. Reads
-//! on the screen what it says.
+//! on the screen what it says. Reads the text of the start too, while the kernel sleeps.
 //!
 //! `docs/spec/kernel-text.md` says what must be there, and `kernel/src/places.rs` has the places.
 
@@ -81,12 +81,21 @@ const NO_INIT: Place = Place {
     before: "hyle: starting the first program",
 };
 
+/// The kernel sleeps after its last line, so the text of the start stays.
+const STILL: Place = Place {
+    name: "still",
+    reason: &[],
+    before: "hyle: starting the first program",
+};
+
 /// What is on the screen of a computer that has stopped.
 struct Seen {
     /// The rows of text, without empty ones at the end.
     rows: Vec<String>,
     /// The size of the screen in pixels.
     size: (usize, usize),
+    /// Whether there is anything but white characters on black, and where.
+    colours: Result,
 }
 
 /// Stops the kernel at each place, once with BIOS and a serial port, and once with UEFI, without
@@ -101,13 +110,19 @@ pub fn test() -> Result<String> {
     let system = qemu::build_files(Image::System, Build::Release)?.without_init()?;
     let mut cases: Vec<(&Built, &Place)> = PLACES.iter().map(|place| (&files, place)).collect();
     cases.push((&system, &NO_INIT));
+    cases.push((&files, &STILL));
     for (files, place) in cases {
         for (firmware, look) in [
             (Firmware::Bios, Look::Usual),
             (Firmware::Uefi, Look::Laptop),
         ] {
             let (seen, serial) = stop(files, place, firmware, look, &font)?;
-            check(place, look, &seen, &serial).map_err(|reason| {
+            let result = if place.name == STILL.name {
+                check_start(place, look, &seen, &serial)
+            } else {
+                check(place, look, &seen, &serial)
+            };
+            result.map_err(|reason| {
                 let screen = seen.rows.join("\n");
                 format!(
                     "{}, {look:?}: {reason}. On the screen:\n{screen}",
@@ -116,7 +131,7 @@ pub fn test() -> Result<String> {
             })?;
         }
     }
-    Ok("5 places and no init, each with BIOS, and with UEFI as on a laptop".to_owned())
+    Ok("5 places, no init, and the text of the start, each with BIOS, and with UEFI as on a laptop".to_owned())
 }
 
 /// Turns on a computer and waits until it has stopped. Returns what is on its screen, and what
@@ -134,10 +149,15 @@ fn stop(
     let start = Instant::now();
     loop {
         // A kernel for tests ends QEMU after the picture is complete, so nothing changes any more.
-        // The user's kernel only halts, and its last row is drawn last.
+        // The others only halt, and their last row is drawn last.
         let has_stopped = control.has_stopped()?;
         let seen = look_at(&mut control, font)?;
-        let is_complete = seen.rows.last().is_some_and(|row| row == LAST);
+        let last = if place.name == STILL.name {
+            STILL.before
+        } else {
+            LAST
+        };
+        let is_complete = seen.rows.last().is_some_and(|row| row == last);
         if has_stopped || is_complete {
             return Ok((seen, machine.serial()?));
         }
@@ -162,15 +182,37 @@ fn look_at(control: &mut Control, font: &Font) -> Result<Seen> {
         rows.pop();
     }
     let size = Font::size_of(&picture)?;
-    Ok(Seen { rows, size })
+    // The firmware and the bootloader may use other colours, so this only counts at the end.
+    let colours = font.check_white_on_black(&picture);
+    Ok(Seen {
+        rows,
+        size,
+        colours,
+    })
+}
+
+/// Checks the size and the colours of the screen. Returns how many characters a row has.
+fn check_screen(look: Look, seen: &Seen) -> Result<usize> {
+    if look == Look::Laptop && seen.size != (1920, 1200) {
+        return Err(format!("the screen has {:?} pixels", seen.size));
+    }
+    seen.colours.clone()?;
+    Ok(seen.size.0 / CHARACTER.0)
+}
+
+/// Compares the text of the start with the specification: all lines, from the top down.
+fn check_start(place: &Place, look: Look, seen: &Seen, serial: &str) -> Result {
+    let columns = check_screen(look, seen)?;
+    let rows: Vec<&str> = seen.rows.iter().map(String::as_str).collect();
+    if rows.first() != Some(&FIRST_LINE) || rows.last() != Some(&place.before) {
+        return Err("the first or the last line is missing".to_owned());
+    }
+    check_port(look, serial, columns, &rows)
 }
 
 /// Compares the screen with the specification.
 fn check(place: &Place, look: Look, seen: &Seen, serial: &str) -> Result {
-    if look == Look::Laptop && seen.size != (1920, 1200) {
-        return Err(format!("the screen has {:?} pixels", seen.size));
-    }
-    let columns = seen.size.0 / CHARACTER.0;
+    let columns = check_screen(look, seen)?;
     let rows: Vec<&str> = seen.rows.iter().map(String::as_str).collect();
     let [TITLE, "", middle @ .., "", LAST] = &rows[..] else {
         return Err("the first or the last rows are wrong".to_owned());
@@ -200,8 +242,13 @@ fn check(place: &Place, look: Look, seen: &Seen, serial: &str) -> Result {
     if !last.is_some_and(|row| row.starts_with(place.before)) {
         return Err(format!("the last line before is not {:?}", place.before));
     }
+    check_port(look, serial, columns, &[old, reason].concat())
+}
+
+/// Checks that the serial port has printed what is `shown`, or that there is none.
+fn check_port(look: Look, serial: &str, columns: usize, shown: &[&str]) -> Result {
     match look {
-        Look::Usual => check_serial(serial, columns, reason, old),
+        Look::Usual => check_serial(serial, columns, shown),
         Look::Laptop if serial.is_empty() => Ok(()),
         Look::Laptop => Err("there is a serial port".to_owned()),
     }
@@ -209,7 +256,7 @@ fn check(place: &Place, look: Look, seen: &Seen, serial: &str) -> Result {
 
 /// Checks that the serial port has printed the same lines as the screen shows. Those of the root
 /// program are only there.
-fn check_serial(serial: &str, columns: usize, reason: &[&str], old: &[&str]) -> Result {
+fn check_serial(serial: &str, columns: usize, shown: &[&str]) -> Result {
     let start = serial
         .find(FIRST_LINE)
         .ok_or("nothing on the serial port")?;
@@ -218,7 +265,6 @@ fn check_serial(serial: &str, columns: usize, reason: &[&str], old: &[&str]) -> 
         .filter(|line| !line.starts_with("root: ") && !line.starts_with("ERROR root: "))
         .flat_map(|line| rows_of(line, columns))
         .collect();
-    let shown = [old, reason].concat();
     if printed == shown {
         Ok(())
     } else {
@@ -261,7 +307,13 @@ mod tests {
         );
         let rows = rows.map(str::to_owned).to_vec();
         let size = (1280, 800);
-        (Seen { rows, size }, serial)
+        let colours = Ok(());
+        let seen = Seen {
+            rows,
+            size,
+            colours,
+        };
+        (seen, serial)
     }
 
     #[test]
@@ -289,6 +341,28 @@ mod tests {
         seen.size = (1920, 1200);
         check(&PLACES[4], Look::Laptop, &seen, "").unwrap();
         assert!(check(&PLACES[4], Look::Laptop, &seen, &serial).is_err());
+    }
+
+    #[test]
+    fn a_wrong_colour_is_noticed() {
+        let (mut seen, serial) = example();
+        seen.colours = Err("red".to_owned());
+        assert!(check(&PLACES[4], Look::Usual, &seen, &serial).is_err());
+        assert!(check_start(&STILL, Look::Usual, &seen, &serial).is_err());
+    }
+
+    #[test]
+    fn the_text_of_the_start_must_be_complete() {
+        let (mut seen, _) = example();
+        let lines = [FIRST_LINE, "hyle: b", STILL.before];
+        let serial = lines.join("\n");
+        for missing in 0..=3 {
+            let rows = lines.iter().enumerate();
+            let rows = rows.filter(|(index, _)| *index != missing);
+            seen.rows = rows.map(|(_, row)| (*row).to_owned()).collect();
+            let result = check_start(&STILL, Look::Usual, &seen, &serial);
+            assert_eq!(result.is_ok(), missing == 3, "{missing}");
+        }
     }
 
     #[test]

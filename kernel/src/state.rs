@@ -80,6 +80,7 @@ pub fn start(booted: Booted) -> Registers {
         report!("hyle: boot has used {used} KiB of its stack");
     }
     report!("hyle: starting the first program");
+    Place::Still.reached();
     Place::End.reached();
     booted.info.add_text();
     text::leave_screen();

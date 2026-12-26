@@ -42,7 +42,7 @@ The limit of 512 MiB comes from the layout below. The page tables for so much ta
 | When | Where the kernel draws |
 |---|---|
 | Before the end of step 4 | Nowhere. It remembers the lines, and they appear then |
-| Up to the switch in step 7 | In Limine's mapping of the screen |
+| Up to the switch in step 7 | In Limine's mapping of the screen. Nowhere if Limine's list of memory does not name the whole screen, because then it may not be mapped |
 | A few instructions around the switch | Nowhere. A fault there is only on the serial port |
 | Up to step 12 | In its own mapping |
 | Afterwards | Nowhere, until the computer stops |
@@ -51,7 +51,7 @@ The limit of 512 MiB comes from the layout below. The page tables for so much ta
 
 **The kernel never reads from the screen,** because that is slow. If the text has to move up, it draws all of it again. A large screen has room for more than the 2,048 bytes that the kernel remembers. So it keeps up to 8 KiB of text from the start a second time, for the screen alone. It writes about 50 lines there at most, so that is enough.
 
-**One variable says that the kernel is writing or drawing.** If a fault or a panic finds it set, the kernel sends the fixed line `ERROR fault or panic while reporting` to the serial port and stops.
+**One variable says that the kernel is writing or drawing.** If a fault, a panic or an interrupt that nothing can hold back finds it set, the kernel sends the fixed line `ERROR fault or panic while reporting` to the serial port and stops.
 
 **If the tables of the firmware are damaged,** the kernel does not know where the registers of the interrupt controllers and the IOMMUs are. It cannot check then that the screen is somewhere else, and draws its reason all the same.
 
@@ -135,7 +135,8 @@ The feature `testing` of the `kernel` crate adds what only tests may do: the thr
 | `switched` | Directly after the switch in step 7 | The same |
 | `panic` | After step 8 | A panic |
 | `fault` | After step 11 | A page fault at `0xffff_ffff_cfff_f000`, which is never mapped |
-| `end` | After the last line of the start | The kernel gives up |
+| `still` | After the last line of the start | The kernel sleeps for ever and says nothing. So a test can look at the text of the start |
+| `end` | The same | The kernel gives up |
 
 With any other name, the kernel does not start. Without the feature, it does not look at its command line.
 

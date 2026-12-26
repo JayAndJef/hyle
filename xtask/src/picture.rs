@@ -135,6 +135,27 @@ impl Font {
         Ok((picture.width, picture.height))
     }
 
+    /// Checks that a picture has only white characters on black, also where no character fits.
+    /// [`Font::read_picture`] accepts any two colours for each character, and also exchanged.
+    ///
+    /// # Errors
+    /// Fails if it has another colour, or a character on white.
+    pub fn check_white_on_black(&self, picture: &[u8]) -> Result {
+        let picture = Picture::read(picture).ok_or("QEMU's picture cannot be read")?;
+        for (index, colour) in picture.pixels.iter().enumerate() {
+            let (y, x) = (index / picture.width, index % picture.width);
+            let is_black = *colour == [0; 3];
+            let is_outside = y >= picture.height / self.height * self.height
+                || x >= picture.width / self.width * self.width;
+            // No character that the kernel uses has its first dot set.
+            let is_first = y % self.height == 0 && x % self.width == 0;
+            if !is_black && (is_outside || is_first || *colour != [0xff; 3]) {
+                return Err(format!("the pixel at {x}, {y} has the colour {colour:?}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the rows of text in a picture, without the spaces at their ends. `picture` is a
     /// file in the format PPM, as QEMU writes it.
     ///
@@ -208,6 +229,40 @@ mod tests {
     /// The size of a character of the screen server.
     const WIDTH: usize = 12;
     const HEIGHT: usize = 24;
+
+    #[test]
+    fn only_white_on_black_is_accepted() {
+        let font = Font::of_kernel().unwrap();
+        // Two cells of 8 × 16, and an edge of 1 pixel at the right and below.
+        let check = |(x, y): (usize, usize), colour| {
+            let mut pixels = vec![[0_u8; 3]; 17 * 17];
+            pixels[y * 17 + x] = colour;
+            let mut file = b"P6\n17 17\n255\n".to_vec();
+            file.extend(pixels.as_flattened());
+            font.check_white_on_black(&file)
+        };
+        let white = [0xff; 3];
+        check((3, 3), white).unwrap();
+        for (place, colour) in [
+            ((3, 3), [0xfe; 3]),
+            ((3, 3), [0xff, 0, 0]),
+            // The first dot of the second character, and both edges.
+            ((8, 0), white),
+            ((16, 3), white),
+            ((3, 16), white),
+        ] {
+            assert!(check(place, colour).is_err(), "{place:?}, {colour:?}");
+        }
+    }
+
+    /// The first dot tells which colour is behind a character.
+    #[test]
+    fn no_character_of_the_kernel_has_its_first_dot_set() {
+        let font = Font::of_kernel().unwrap();
+        for (shape, character) in &font.characters {
+            assert!(!shape[0] || !(' '..='~').contains(character), "{character}");
+        }
+    }
 
     /// Draws text, with the colours exchanged at one place.
     fn draw(font: &Font, rows: &[&str], width: usize, cursor: (usize, usize)) -> Vec<u8> {
