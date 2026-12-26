@@ -36,6 +36,12 @@ const LOOK_LIMIT: u64 = 5_000;
 /// How long a reader may say that it has no card.
 const CARD_LIMIT: u64 = 2_000;
 
+/// How long the chosen stick may take to store its cache for the first time.
+const CACHE_LIMIT: u64 = 3_000;
+
+/// How much time must be left for that. A driver that hangs can hold it up for longer.
+const CACHE_ROOM: u64 = 10_000;
+
 /// How the program ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -155,6 +161,17 @@ where
             self.pump.signal(Some(listener));
         }
         self.pump.begin_device();
+        let home = self.test_cache(home, end).map_err(|failure| {
+            if let Failure::Stopped(error) = failure {
+                return End::Stopped(error);
+            }
+            self.report_none(&NoStick {
+                unknown: Vec::from([device]),
+                ..NoStick::default()
+            });
+            End::NoStick
+        })?;
+        let is_writable = home.is_writable();
         let size = Thousands(blocks.saturating_mul(BLOCK_SIZE) >> 20);
         let limit = if is_writable {
             ""
@@ -204,6 +221,25 @@ where
             return Err(NotFound::TooLarge);
         }
         Ok(home.with_line(()))
+    }
+
+    /// Finds out whether the chosen stick can store its cache, unless there is too little time before
+    /// `end`. Otherwise the first `flush` would have to fail on a stick that hangs there.
+    fn test_cache(&mut self, home: Home<()>, end: u64) -> Result<Home<()>, Failure> {
+        let now = self.pump.time().now();
+        if end.saturating_sub(now) < CACHE_ROOM {
+            return Ok(home);
+        }
+        self.pump.set_limit(Some(end));
+        self.pump
+            .set_order_limit(Some(now.saturating_add(CACHE_LIMIT)));
+        let mut home = home.with_line(&mut *self.pump);
+        let result = home.test_cache();
+        // The reset has more time.
+        home.line().set_order_limit(None);
+        let learned = home.learn(result);
+        home.line().set_limit(None);
+        learned.map(|()| home.with_line(()))
     }
 
     /// Writes to the log why a stick does not fit, if somebody could expect that it does.

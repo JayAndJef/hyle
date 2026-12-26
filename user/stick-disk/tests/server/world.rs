@@ -22,7 +22,7 @@ use stick_common::Order;
 use stick_disk::{ALARM, End, Front, GONE, Patient, Pump, Settings, Watch, work};
 
 use super::gpt::{DISK, Gpt};
-use super::paper::Stick;
+use super::paper::{Cache, Stick};
 
 const SERVER: u64 = 7;
 pub const FILES: u64 = 12;
@@ -225,6 +225,10 @@ impl World {
         programs.find(|program| program.number == number).unwrap()
     }
 
+    fn has_program(&self, number: u64) -> bool {
+        self.programs.iter().any(|program| program.number == number)
+    }
+
     pub fn driver(&mut self) -> &mut Driver {
         self.program(DRIVER).driver.as_mut().unwrap()
     }
@@ -381,14 +385,17 @@ impl World {
         Ok(())
     }
 
-    /// Checks that no stick has got a write, apart from the one that the server uses.
+    /// Checks that no stick has got a write, apart from the one that the server uses. Before it
+    /// serves, that one has got at most a single command for the cache.
     fn check_untouched(&self, may_serve: bool) {
         for program in &self.programs {
             let devices = program.driver.iter().flat_map(|driver| &driver.devices);
             for device in devices {
                 let writes = device.stick.count(0x2a) + device.stick.count(0x35);
                 let is_used = may_serve && device.is_wanted && !passed_on(device);
-                assert!(is_used || writes == 0, "a write to a stick not chosen");
+                let is_tested = device.is_wanted && !passed_on(device);
+                let only_cache = is_tested && device.stick.count(0x2a) == 0 && writes <= 1;
+                assert!(is_used || only_cache || writes == 0, "a write too early");
             }
         }
     }
@@ -615,11 +622,20 @@ impl Program {
             Task::Forget | Task::PassOn => panic!("this order needs no end"),
         };
         let request = match done {
-            Some(done) => devices::Request::Done {
-                order: order.number.get(),
-                ending: done.ending,
-                bytes: done.bytes as u64,
-            },
+            Some(done) => {
+                let request = devices::Request::Done {
+                    order: order.number.get(),
+                    ending: done.ending,
+                    bytes: done.bytes as u64,
+                };
+                if done.ending == Ending::TookTooLong {
+                    // The driver waits for the whole time of the order.
+                    self.sleeps_until = now + u64::from(order.milliseconds);
+                    driver.requests.push_back(request);
+                    return Next::Again;
+                }
+                request
+            }
             None => {
                 device.is_gone = true;
                 devices::Request::Gone {
@@ -833,6 +849,13 @@ pub fn run(world: &Rc<RefCell<World>>) -> End {
     let end = work(&mut pump, move || {
         let mut world = offering.borrow_mut();
         world.check_untouched(false);
+        if world.has_program(DRIVER) && !world.driver().devices.is_empty() {
+            let stick = world.stick();
+            let (commands, resets) = (stick.count(0x35), stick.resets);
+            let has_stored = commands == 1 && resets == 0 && stick.cache == Cache::Stores;
+            world.stored_at = [commands, resets];
+            world.has_stored = has_stored;
+        }
         if world.refuses_offer {
             return Err(Error::NotAllowed.into());
         }

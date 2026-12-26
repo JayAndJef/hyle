@@ -94,6 +94,44 @@ impl<L: Line> Home<L> {
         self.disk.line()
     }
 
+    /// Tells the stick once to store its cache, to find out whether it can do that. Nothing was
+    /// written yet. The caller passes the result to [`learn`](Self::learn).
+    pub(crate) fn test_cache(&mut self) -> Result<(), NotDone> {
+        self.check_table().map_err(|failure| {
+            NotDone::Failed(match failure {
+                Failure::Stopped(error) => Failed::Lost(Lost::Stopped(error)),
+                Failure::Gone | Failure::Request => Failed::Changed,
+            })
+        })?;
+        self.disk.store_cache()
+    }
+
+    /// Notes what [`test_cache`](Self::test_cache) has shown, and resets the stick if that is
+    /// necessary. If the result says nothing about the command, the first `flush` finds it out.
+    /// Fails only if the stick cannot be used any more.
+    pub(crate) fn learn(&mut self, result: Result<(), NotDone>) -> Result<(), Failure> {
+        let failed = match result {
+            Ok(()) => {
+                self.cache = Cache::Stores;
+                return Ok(());
+            }
+            Err(NotDone::Reset | NotDone::GettingReady) => return Ok(()),
+            Err(NotDone::Failed(failed)) => failed,
+        };
+        if let Failed::Broken(_) = failed {
+            self.disk.recover()?;
+        }
+        if is_no_command(failed) {
+            self.cache = Cache::Unknown;
+            return Ok(());
+        }
+        match failed.into() {
+            Failure::Gone if !matches!(failed, Failed::Broken(_)) => Err(Failure::Gone),
+            Failure::Stopped(error) => Err(Failure::Stopped(error)),
+            Failure::Gone | Failure::Request => Ok(()),
+        }
+    }
+
     /// Reads blocks. `bytes` has exactly their size.
     pub(crate) fn read(&mut self, first: u64, bytes: &mut [u8], count: u64) -> Result<(), Failure> {
         let span = self.borders.span(first, count).ok_or(Failure::Request)?;
@@ -172,18 +210,8 @@ impl<L: Line> Home<L> {
                 Err(NotDone::Failed(failed)) => failed,
             };
             match failed {
-                Failed::Unknown if is_test => {
-                    self.cache = Cache::Unknown;
-                    return Ok(());
-                }
-                // Some sticks never answer this command, and others refuse it like something that
-                // is no command at all.
-                Failed::Broken(trouble)
-                    if is_test && (trouble == Trouble::NoAnswer || trouble.is_refusal()) =>
-                {
-                    self.disk.recover()?;
-                    self.cache = Cache::Unknown;
-                    return Ok(());
+                failed if is_test && is_no_command(failed) => {
+                    return self.learn(Err(NotDone::Failed(failed)));
                 }
                 Failed::Broken(_) if !has_recovered => {
                     self.disk.recover()?;
@@ -192,6 +220,16 @@ impl<L: Line> Home<L> {
                 failed => return Err(failed.into()),
             }
         }
+    }
+}
+
+/// Returns whether a stick that has never stored its cache cannot do that at all. Some say so,
+/// some never answer this command, and others refuse it like something that is no command.
+fn is_no_command(failed: Failed) -> bool {
+    match failed {
+        Failed::Unknown => true,
+        Failed::Broken(trouble) => trouble == Trouble::NoAnswer || trouble.is_refusal(),
+        _ => false,
     }
 }
 

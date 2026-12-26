@@ -111,6 +111,8 @@ pub struct Pump<D, K, T, W, const REPLIES: usize> {
     lost: Option<Lost>,
     /// Until when the work has to be done.
     until: Option<u64>,
+    /// Until when orders may run.
+    orders_until: Option<u64>,
 }
 
 impl<D, K, T, W, const REPLIES: usize> Pump<D, K, T, W, REPLIES>
@@ -131,6 +133,7 @@ where
             lines: VecDeque::new(),
             lost: None,
             until: None,
+            orders_until: None,
         }
     }
 
@@ -240,6 +243,12 @@ where
         self.until = until;
     }
 
+    /// Says until when the next orders may run. An order that needs longer fails with a time limit,
+    /// and the device stays. After [`set_limit`](Self::set_limit), it would be lost.
+    pub const fn set_order_limit(&mut self, until: Option<u64>) {
+        self.orders_until = until;
+    }
+
     /// Waits for some time, and also for the end of the device.
     fn pass(&mut self, milliseconds: u32) -> Result<(), Lost> {
         self.check()?;
@@ -263,7 +272,8 @@ where
             }
         }
         let now = self.time.now();
-        let left = self.limit().map(|until| until.saturating_sub(now));
+        let end = earlier(self.orders_until, self.limit());
+        let left = end.map(|until| until.saturating_sub(now));
         let time = self.desk.order_time(left);
         let until = now.saturating_add(time.saturating_add(DRIVER_LIMIT).into());
         let Some(listener) = self.desk.drivers().give(task, bytes, time, until) else {

@@ -4,7 +4,7 @@
 
 **Not tested:** no real stick has been used yet, and neither has the program in the whole system. The tests use a stick, a clock, drivers and a file server on paper. **Known limits:**
 
-- **Without the server `clock`, a driver that hangs can hold up `files` for more than 20 seconds.** A program with one Thread cannot wait for messages and watch a counter at the same time. So the server looks for a new clock for 2 seconds, and takes no messages meanwhile. After that, only the next message or signal wakes it, and then it looks at the time.
+- **Without the server `clock`, a driver that hangs can hold up `files` for [more than 20 seconds](../spec/stick-disk.md#reading-and-writing).** A program with one Thread cannot wait for messages and watch a counter at the same time. So the server looks for a new clock for 2 seconds, and takes no messages meanwhile. After that, only the next message or signal wakes it.
 - A stick can keep the last writes in its cache, and lose them, without ever saying so. If it also does not know the command for the cache, nobody notices.
 - If somebody changes the card and the reader does not say so, nobody notices.
 
@@ -58,7 +58,7 @@ So no code after an error has to remember both rules. If the table is read and t
 | Rule | What keeps it |
 |---|---|
 | No write leaves the partition | Only `stick-common` can build a command. To build a write, it needs a value with the borders, and compares both sectors with them. Only `Borders::find` makes such a value, from a table that it has read |
-| Nothing is written before the decision | During the search, `home` gets no request. Clients cannot connect to `disk` yet, and `front` refuses requests for blocks |
+| Nothing is written before the decision | During the search, `home` gets no request. The command for the cache has nothing to store. Clients cannot connect to `disk` yet, and `front` refuses requests for blocks |
 | Nothing is written to another stick | Each stick has a `home` of its own. All but the chosen one are dropped at the decision |
 | A stick that is gone stays gone | `serve` uses up the only `home` that is left, and nothing can make a new one. `front` has no way out of the state "gone" either |
 | Nobody waits for longer than 20 seconds | `front` notes since when somebody waits. The one function that waits for the stick asks for this limit in each round |
@@ -72,6 +72,8 @@ At most one request waits at a time, because `files` has one Thread, and a new `
 ## The search
 
 Each stick gets its result as soon as it has arrived. A stick that fits is kept as a `home` until all drivers have looked. The decision is a function without side effects in `search`. It gets all results, and returns the stick or every reason against it.
+
+**The chosen stick then stores its cache once.** The command and its status share 3 seconds. The reset after it does not count, because a stick that hangs here is still a good one. If the stick itself is gone by then, or its driver hangs, the server treats it like an unknown one, and ends with the code 2.
 
 **A stick that has disappeared counts as unknown,** unless it is certain that it was the wrong one. It could have been a copy of the right one.
 

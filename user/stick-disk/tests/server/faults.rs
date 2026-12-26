@@ -1,5 +1,8 @@
 //! Every order goes wrong once, and somebody changes the card at every command.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use protocol::disk::{Answer, DISK_FAILED, Request};
 
 use super::gpt::{DISK, LINUX, OWN};
@@ -186,17 +189,41 @@ fn forbid_writes(world: &mut World) {
 
 #[test]
 fn sticks_without_the_command_for_the_cache() {
-    let (flushes, lines) = check_cache(Cache::Unknown);
-    assert_eq!((flushes, lines), ([true, true], 1));
-    // These need a reset, so the first `flush` fails. It is never sent again.
-    for cache in [Cache::Hangs, Cache::Refuses, Cache::LosesStep(2)] {
+    // The stick shows before the first request what it can do. So no `flush` fails.
+    for cache in [
+        Cache::Unknown,
+        Cache::Hangs,
+        Cache::Refuses,
+        Cache::LosesStep(2),
+    ] {
         let (flushes, lines) = check_cache(cache);
-        assert_eq!((flushes, lines), ([false, true], 1), "{cache:?}");
+        assert_eq!((flushes, lines), ([true, true], 1), "{cache:?}");
     }
 }
 
-fn check_cache(cache: Cache) -> ([bool; 2], usize) {
+#[test]
+fn a_late_search_leaves_the_first_command_for_the_cache_to_flush() {
     let world = World::with(home());
+    {
+        let mut world = world.borrow_mut();
+        world.driver().never_looks = true;
+        world.later(10_500, |world| {
+            assert_eq!(world.stick().count(0x35), 0);
+            world.driver().never_looks = false;
+        });
+    }
+    let (flushes, lines) = check_flushes(&world, Cache::Hangs);
+    // The stick needs a reset after the first write.
+    assert_eq!((flushes, lines), ([false, true], 1));
+}
+
+fn check_cache(cache: Cache) -> ([bool; 2], usize) {
+    check_flushes(&World::with(home()), cache)
+}
+
+/// Writes and stores the same block twice. Returns whether each `flush` has worked, and how many
+/// lines are in the log. The stick gets only one command for the cache.
+fn check_flushes(world: &Rc<RefCell<World>>, cache: Cache) -> ([bool; 2], usize) {
     {
         let mut world = world.borrow_mut();
         world.stick().cache = cache;
@@ -207,7 +234,7 @@ fn check_cache(cache: Cache) -> ([bool; 2], usize) {
             files.finish(0);
         }
     }
-    assert_eq!(run(&world), SERVED);
+    assert_eq!(run(world), SERVED);
     let mut world = world.borrow_mut();
     assert_eq!(world.stick().count(0x35), 1);
     let answers = world.files().answers();
@@ -237,7 +264,7 @@ fn a_cache_that_has_worked_must_go_on_working() {
         world.files().answers(),
         [Ok(Answer::Flush), Err(DISK_FAILED), Err(DISK_FAILED)]
     );
-    assert_eq!(world.stick().count(0x35), 3);
+    assert_eq!(world.stick().count(0x35), 4);
 }
 
 /// `docs/design/stick-disk.md` shows these commands and answers.
