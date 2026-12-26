@@ -205,6 +205,18 @@ pub(super) enum Mistake {
     CreatorForStrangers,
     /// `creator` answers with the program of `init` at the top of the family.
     CreatorIsFirst,
+    /// `may_connect` answers for programs that are no clients.
+    NamesOfStrangers,
+    /// `may_connect` answers for names that the caller may not offer.
+    NamesOfOthers,
+    /// `may_connect` looks for the client before it looks at the name.
+    NameCountsLast,
+    /// `may_connect` also says yes if the client may only offer the name.
+    OfferIsConnect,
+    /// `may_connect` says no as long as nobody offers the name.
+    NameNeedsServer,
+    /// `may_connect` answers with what the caller may do itself.
+    NamesOfTheCaller,
     /// RAM for a device does not count for its program.
     LentIsFree,
     /// RAM for a device goes on counting after `unmap`.
@@ -342,7 +354,7 @@ pub(super) enum Mistake {
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 159] = [
+    pub(super) const ALL: [Self; 165] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -435,6 +447,12 @@ impl Mistake {
         Self::CountsOnlyRunning,
         Self::CreatorForStrangers,
         Self::CreatorIsFirst,
+        Self::NamesOfStrangers,
+        Self::NamesOfOthers,
+        Self::NameCountsLast,
+        Self::OfferIsConnect,
+        Self::NameNeedsServer,
+        Self::NamesOfTheCaller,
         Self::LentIsFree,
         Self::LentCountsForEver,
         Self::LentComesBack,
@@ -1358,7 +1376,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 8, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 9, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1726,6 +1744,33 @@ impl Tiny {
                     creator = self.programs[&creator].creator;
                 }
                 Ok(Some(([creator, 0, 0, 0], None)))
+            }
+            Request::MayConnect {
+                program: client,
+                name,
+            } => {
+                let name = name.as_str();
+                let may_ask = self.may_offer(who, name) || self.does(Mistake::NamesOfOthers);
+                let program = self.programs.get(&client);
+                let is_client = program.is_some_and(|program| {
+                    program.state == State::Running
+                        && (program.servers.contains(&who) || self.does(Mistake::NamesOfStrangers))
+                });
+                if !is_client && (may_ask || self.does(Mistake::NameCountsLast)) {
+                    return Err(Error::NotFound);
+                }
+                if !may_ask {
+                    return Err(Error::NotAllowed);
+                }
+                let asked = if self.does(Mistake::NamesOfTheCaller) {
+                    who
+                } else {
+                    client
+                };
+                let offers = self.does(Mistake::OfferIsConnect) && self.may_offer(client, name);
+                let is_hidden = self.does(Mistake::NameNeedsServer) && self.server(name).is_none();
+                let is_allowed = (self.may_connect(asked, name) || offers) && !is_hidden;
+                Ok(Some(([is_allowed.into(), 0, 0, 0], None)))
             }
             Request::PciArea => {
                 if who != 1 && !self.does(Mistake::PciForEverybody) {

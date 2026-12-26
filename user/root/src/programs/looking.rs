@@ -1,16 +1,15 @@
 //! What programs can find out about the computer and about each other.
 
-use protocol::Error;
-use protocol::ProgramNumber;
 use protocol::memory::PROGRAM_PAGES;
 use protocol::programs::{
     Answer, ClockRate, KERNEL_TEXT_PIECE, Overview, PciArea, PowerOff, ProgramNote, ProgramState,
     Screen,
 };
+use protocol::{Error, Name, ProgramNumber};
 
 use super::Programs;
 use super::memory::MemoryServer;
-use super::table::State;
+use super::table::{Program, State};
 use crate::machine::Place;
 
 /// What the kernel has said about the computer, as far as programs can ask for it.
@@ -154,12 +153,39 @@ impl Programs<'_> {
         caller: Place,
         program: u64,
     ) -> Result<Option<ProgramNumber>, Error> {
+        let client = self.client_of(caller, program)?;
+        Ok(self.number_at(client.creator))
+    }
+
+    /// Carries out `may_connect`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAllowed`] if the caller may not offer this name.
+    /// - [`Error::NotFound`] if the program does not run, or is not connected to the caller.
+    pub(super) fn client_may_connect(
+        &self,
+        caller: Place,
+        program: u64,
+        name: &Name,
+    ) -> Result<bool, Error> {
+        if !self.table.caller(caller)?.may_offer(name) {
+            return Err(Error::NotAllowed);
+        }
+        Ok(self.client_of(caller, program)?.may_connect(name))
+    }
+
+    /// Finds a program that runs and is connected to the caller.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if there is no such program.
+    fn client_of(&self, caller: Place, program: u64) -> Result<&Program, Error> {
         let place = self.table.running(program).ok_or(Error::NotFound)?;
         let client = self.table.get(place).ok_or(Error::NotFound)?;
-        if !client.is_connected_to(caller) {
-            return Err(Error::NotFound);
+        if client.is_connected_to(caller) {
+            Ok(client)
+        } else {
+            Err(Error::NotFound)
         }
-        Ok(self.number_at(client.creator))
     }
 
     /// Returns the number of the program at a place.
@@ -173,14 +199,14 @@ mod tests {
     use std::vec;
 
     use protocol::memory::Limit;
-    use protocol::programs::{MAX_DEVICE_PROGRAMS, Priority};
+    use protocol::programs::{MAX_DEVICE_PROGRAMS, Permission, Priority};
 
     use super::*;
     use crate::frames::ChunkNote;
     use crate::memory::{self, FrameNote, Memory};
     use crate::program_machine::Connection;
     use crate::programs::table::Phase;
-    use crate::programs::{Program, Sizes, Storage};
+    use crate::programs::{Sizes, Storage};
 
     fn number(number: u64) -> ProgramNumber {
         ProgramNumber::new(number).unwrap()
@@ -304,6 +330,50 @@ mod tests {
             }
             programs.table.caller_mut(place(2)).unwrap().state = State::Ending(Phase::Children);
             assert_eq!(of(programs, 1, 3), Err(Error::NotFound));
+        });
+    }
+
+    #[test]
+    fn a_server_learns_which_of_its_names_a_client_may_use() {
+        with(&[2, 3], |programs, _| {
+            let connection = Connection {
+                client: place(2),
+                index: 0,
+            };
+            let table = &mut programs.table;
+            table.add_connection(connection, place(1)).unwrap();
+            for index in 0..3 {
+                table.caller_mut(place(index)).unwrap().state = State::Running;
+            }
+            let [open, closed, foreign] =
+                ["open", "closed", "foreign"].map(|name| Name::new(name).unwrap());
+            for (index, permission, name) in [
+                (1, Permission::Offer, open),
+                (1, Permission::ConnectAndOffer, closed),
+                (2, Permission::Connect, open),
+                // Offering a name is not connecting to it.
+                (2, Permission::Offer, closed),
+                (2, Permission::Connect, foreign),
+            ] {
+                let program = table.caller_mut(place(index)).unwrap();
+                program.allow(permission, name).unwrap();
+            }
+            let of = |programs: &Programs, caller, program, name| {
+                programs.client_may_connect(place(caller), program, &name)
+            };
+            assert_eq!(of(programs, 1, 3, open), Ok(true));
+            assert_eq!(of(programs, 1, 3, closed), Ok(false));
+            // The name counts before the program.
+            for program in [3, 2, 1, 4, 0] {
+                let answer = of(programs, 1, program, foreign);
+                assert_eq!(answer, Err(Error::NotAllowed));
+            }
+            for (caller, program) in [(0, 3), (1, 1), (1, 2), (1, 4), (1, 0)] {
+                let answer = of(programs, caller, program, open);
+                assert_eq!(answer, Err(Error::NotFound));
+            }
+            programs.table.caller_mut(place(2)).unwrap().state = State::Ending(Phase::Children);
+            assert_eq!(of(programs, 1, 3, open), Err(Error::NotFound));
         });
     }
 }

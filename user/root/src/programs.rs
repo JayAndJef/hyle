@@ -559,6 +559,9 @@ impl<'a> Programs<'a> {
             Request::Creator { program } => Answer::Creator {
                 creator: self.creator_of(caller, program)?,
             },
+            Request::MayConnect { program, name } => Answer::MayConnect {
+                is_allowed: self.client_may_connect(caller, program, &name)?,
+            },
             Request::PciArea => {
                 self.table.needs_init(caller)?;
                 Answer::PciArea {

@@ -1,4 +1,4 @@
-//! `set_name`, `allow_inspect`, `next_program`, `name_of`, `memory` and `creator`.
+//! `set_name`, `allow_inspect`, `next_program`, `name_of`, `memory`, `creator` and `may_connect`.
 
 use std::vec;
 
@@ -12,6 +12,7 @@ const NEXT_PROGRAM: u64 = 0x2_0026;
 const NAME_OF: u64 = 0x2_0027;
 const MEMORY: u64 = 0x2_0028;
 const CREATOR: u64 = 0x2_002a;
+const MAY_CONNECT: u64 = 0x2_0038;
 
 const NEW: u64 = 1;
 const RUNNING: u64 = 2;
@@ -558,6 +559,124 @@ fn creator_answers_as_long_as_the_client_runs() {
             break;
         }
     }
+}
+
+/// Asks whether a client may connect to a name.
+fn may_connect(world: &mut World, server: u64, client: u64, text: &str) -> Result<bool, Error> {
+    let [first, second, third] = name(text).words();
+    let answer = reply(world, server, MAY_CONNECT, [client, first, second, third])?;
+    assert!(answer == [0; 4] || answer == [1, 0, 0, 0], "{answer:?}");
+    Ok(answer[0] == 1)
+}
+
+/// A server with the names `network` and `network-listen`, as `docs/spec/network.md` wants it.
+fn network(world: &mut World) -> u64 {
+    let names = ["network", "network-listen"].map(|name| (Permission::Offer, name));
+    world.spawn(1, &names)
+}
+
+#[test]
+fn a_server_can_use_names_as_permissions() {
+    let mut world = World::new();
+    let server = network(&mut world);
+    world.ok(server, offer("network"));
+    let connects = (Permission::Connect, "network");
+    let listens = (Permission::Connect, "network-listen");
+    // `init` gives both names, and its child can only pass on what it has.
+    let creator = world.spawn_large(1, 300, &[connects, (Permission::Connect, "other")]);
+    let both = world.spawn(1, &[listens, connects]);
+    let one = world.spawn(creator, &[connects]);
+    for client in [creator, both, one, 1] {
+        world.ok(client, connect("network"));
+    }
+    let answers = |world: &mut World, client| {
+        ["network", "network-listen"].map(|name| may_connect(world, server, client, name))
+    };
+    // Nobody offers the second name at first, and that does not matter.
+    for is_offered in [false, true] {
+        if is_offered {
+            world.ok(server, offer("network-listen"));
+        }
+        assert_eq!(answers(&mut world, creator), [Ok(true), Ok(false)]);
+        assert_eq!(answers(&mut world, both), [Ok(true), Ok(true)]);
+        assert_eq!(answers(&mut world, one), [Ok(true), Ok(false)]);
+        // `init` may do everything.
+        assert_eq!(answers(&mut world, 1), [Ok(true), Ok(true)]);
+    }
+    // A program that came through the second name only.
+    let only = world.spawn(1, &[listens]);
+    world.ok(only, connect("network-listen"));
+    assert_eq!(answers(&mut world, only), [Ok(false), Ok(true)]);
+    // What else a client may do is a secret.
+    let answer = may_connect(&mut world, server, creator, "other");
+    assert_eq!(answer, Err(Error::NotAllowed));
+}
+
+#[test]
+fn may_connect_knows_only_permissions_to_connect() {
+    let mut world = World::new();
+    let server = world.spawn(
+        1,
+        &[
+            (Permission::ConnectAndOffer, "echo"),
+            (Permission::Offer, "log"),
+        ],
+    );
+    world.ok(server, offer("echo"));
+    let client = world.spawn(
+        1,
+        &[(Permission::Connect, "echo"), (Permission::Offer, "log")],
+    );
+    world.ok(client, connect("echo"));
+    // It may offer `log`, and not connect to it.
+    let answer = may_connect(&mut world, server, client, "log");
+    assert_eq!(answer, Ok(false));
+    // The names that begin with the own number belong to a program without a permission.
+    let own = std::format!("{server}/window");
+    assert_eq!(may_connect(&mut world, server, client, &own), Ok(false));
+    let others = std::format!("{client}/window");
+    let answer = may_connect(&mut world, server, client, &others);
+    assert_eq!(answer, Err(Error::NotAllowed));
+}
+
+/// "Errors, in order: the name is not valid: `InvalidArgument` with 2. The caller may not offer
+/// this name: `NotAllowed`. The program does not run, or is no client of the caller:
+/// `NotFound`."
+#[test]
+fn may_connect_fails_in_the_order_of_the_page() {
+    let mut world = World::new();
+    let server = world.server("echo");
+    let other = world.server("other");
+    let client = world.client("echo");
+    let new = world.child(1);
+    let programs = [client, server, other, new, 1, 0, 99, u64::MAX];
+    for number in programs {
+        // No name at all, and ones with a space and with a hole.
+        for words in [[0; 3], [0x20, 0, 0], [0x61, 0, 0x61]] {
+            let [first, second, third] = words;
+            let words = [number, first, second, third];
+            let answer = reply(&mut world, other, MAY_CONNECT, words);
+            assert_eq!(answer, Err(Error::InvalidArgument(Argument::Word2)));
+        }
+        // A client may not offer the name, and neither may another server.
+        for program in [client, other] {
+            let answer = may_connect(&mut world, program, number, "echo");
+            assert_eq!(answer, Err(Error::NotAllowed), "{program} {number}");
+        }
+        // `init` may offer everything, but nobody is its client.
+        let answer = may_connect(&mut world, 1, number, "echo");
+        assert_eq!(answer, Err(Error::NotFound), "{number}");
+        let expected = if number == client {
+            Ok(true)
+        } else {
+            Err(Error::NotFound)
+        };
+        let answer = may_connect(&mut world, server, number, "echo");
+        assert_eq!(answer, expected, "{number}");
+    }
+    world.ok(1, stop(client));
+    let answer = may_connect(&mut world, server, client, "echo");
+    assert_eq!(answer, Err(Error::NotFound));
 }
 
 const POWER_OFF: u64 = 0x2_0034;

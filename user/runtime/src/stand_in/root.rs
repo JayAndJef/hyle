@@ -9,6 +9,9 @@
 //! - Every program with a number runs until it ends, also without `create`. It has the limit
 //!   [`LIMIT`], may connect to and offer everything, look at all others, and use all memory of
 //!   devices. Its creator is `init`, unless [`RootStandIn::set_creator`] says otherwise.
+//! - [`RootStandIn::allow_only`] limits to which names such a program may connect, and which
+//!   ones it may offer. For a program that `create` has made, only `may_connect` looks at what
+//!   `allow` has given it.
 //! - Every program counts as a client of every other one. So nobody is a stranger.
 //! - PageTables and shared ranges do not count towards the limit, and there is no limit for
 //!   the number of ranges, programs, services and connections.
@@ -175,6 +178,8 @@ struct Program {
     contents: BTreeMap<u64, Vec<u8>>,
     /// What it may use.
     names: Vec<(Name, Permission)>,
+    /// Whether it may connect to and offer nothing else.
+    is_limited: bool,
     /// Its I/O ports.
     ports: Option<PortRange>,
     /// Its other ranges of ports, in the order of their slots.
@@ -220,6 +225,7 @@ impl Program {
             pages: BTreeMap::new(),
             contents: BTreeMap::new(),
             names: Vec::new(),
+            is_limited: false,
             ports: None,
             more_ports: Vec::new(),
             interrupts: Vec::new(),
@@ -277,6 +283,18 @@ impl Program {
         })
     }
 
+    /// Returns whether `allow` has given it a name, to connect to it or to offer it.
+    fn has_name(&self, name: Name, offers: bool) -> bool {
+        self.names.iter().any(|(own, permission)| {
+            *own == name
+                && match permission {
+                    Permission::Connect => !offers,
+                    Permission::Offer => offers,
+                    Permission::ConnectAndOffer => true,
+                }
+        })
+    }
+
     /// Returns the lowest free range.
     fn choose(&self, pages: Pages) -> Result<Range, Error> {
         let mut start = CHOICE_START;
@@ -290,6 +308,13 @@ impl Program {
             }
         }
     }
+}
+
+/// Returns whether a program may do this without a permission: `init` may do everything, and
+/// everybody may offer names that begin with the own number.
+fn owns(program: ProgramNumber, name: Name, offers: bool) -> bool {
+    let begins = |(number, _): (&str, &str)| *number == std::format!("{}", program.get());
+    program == ProgramNumber::INIT || offers && name.as_str().split_once('/').is_some_and(begins)
 }
 
 /// RAM that a device can use.
@@ -481,6 +506,15 @@ impl RootStandIn {
         }
     }
 
+    /// Limits a program that nobody has created to these names, as if its creator had allowed
+    /// it nothing else. It must happen before the program connects to anything.
+    pub fn allow_only(&mut self, program: ProgramNumber, names: &[(Name, Permission)]) {
+        if let Ok(program) = self.running(program) {
+            program.names = names.to_vec();
+            program.is_limited = true;
+        }
+    }
+
     /// Sets how many Pages a program can have that nobody has created. At first, that is
     /// [`LIMIT`].
     pub fn set_limit(&mut self, program: ProgramNumber, limit: Limit) {
@@ -604,6 +638,35 @@ impl RootStandIn {
         } else {
             Err(Error::NotFound)
         }
+    }
+
+    /// Checks that a program may connect to a name, or offer it.
+    fn check_name(&mut self, client: ProgramNumber, name: Name, offers: bool) -> Result<(), Error> {
+        let program = self.running(client)?;
+        if program.is_limited && !program.has_name(name, offers) && !owns(client, name, offers) {
+            Err(Error::NotAllowed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Carries out `may_connect`.
+    fn may_connect(
+        &mut self,
+        client: ProgramNumber,
+        program: u64,
+        name: Name,
+    ) -> Result<bool, Error> {
+        let mut may = |number: ProgramNumber, offers| {
+            let program = self.running(number)?;
+            // Nobody has given these anything, so they may do everything.
+            let is_free = program.creator.is_none() && !program.is_limited;
+            Ok(is_free || program.has_name(name, offers) || owns(number, name, offers))
+        };
+        if !may(client, true)? {
+            return Err(Error::NotAllowed);
+        }
+        may(ProgramNumber::new(program).ok_or(Error::NotFound)?, false)
     }
 
     /// Returns a program that `client` has created.
@@ -1016,6 +1079,7 @@ impl RootStandIn {
                 programs::Answer::Make { capability }
             }
             programs::Request::Offer { name } => {
+                self.check_name(client, name, true)?;
                 if self.services.iter().any(|(service, _)| *service == name) {
                     return Err(Error::AlreadyExists);
                 }
@@ -1217,6 +1281,9 @@ impl RootStandIn {
                     creator: (number != ProgramNumber::INIT).then_some(parent),
                 }
             }
+            programs::Request::MayConnect { program, name } => programs::Answer::MayConnect {
+                is_allowed: self.may_connect(client, program, name)?,
+            },
             programs::Request::PciArea => {
                 if client != ProgramNumber::INIT {
                     return Err(Error::NotAllowed);
@@ -1349,6 +1416,7 @@ impl RootStandIn {
         client: ProgramNumber,
         name: Name,
     ) -> Result<(ProgramNumber, SlotName), Error> {
+        self.check_name(client, name, false)?;
         let mut services = self.services.iter();
         let service = services.find(|(service, _)| *service == name);
         let (_, server) = *service.ok_or(Error::NotFound)?;

@@ -5,6 +5,7 @@ use core::num::NonZeroU16;
 
 use protocol::common::{self, BUFFER, FIRST_OWN};
 use protocol::memory::{self, Pages};
+use protocol::programs::Permission;
 use protocol::{Error, Failure, Message, TypedAnswer, TypedRequest};
 use runtime::client::Connection;
 use runtime::clients::Clients;
@@ -13,6 +14,8 @@ use runtime::root::{Root, RootCalls};
 use runtime::server::{Call, Context, Outcome, Server};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
+
+use crate::common::{name, number};
 
 const NUMBER: NonZeroU16 = NonZeroU16::new(40_000).unwrap();
 /// The number of the server as a program.
@@ -351,4 +354,23 @@ fn a_place_can_be_free_again_before_the_client_ends() {
     clients.open_buffer(second, PAGES).unwrap();
     assert_eq!(clients.forget(second), None);
     assert_eq!(clients.find(second), Some(&mut 6));
+}
+
+#[test]
+fn a_server_learns_which_names_a_client_may_use() {
+    let root = StandIn::root();
+    let [open, closed] = ["network", "network-listen"].map(name);
+    let offers = [open, closed].map(|name| (name, Permission::Offer));
+    root.server().allow_only(number(SERVER), &offers);
+    let connects = [(open, Permission::Connect)];
+    root.server().allow_only(number(12), &connects);
+    let clients = Root::with_calls(root.client(SERVER));
+    let clients = Clients::<(), 4, _>::new(clients, root.notification()).unwrap();
+    assert_eq!(clients.may_connect(number(12), open), Ok(true));
+    assert_eq!(clients.may_connect(number(12), closed), Ok(false));
+    let answer = clients.may_connect(number(12), name("log"));
+    assert_eq!(answer, Err(Error::NotAllowed));
+    root.end(12);
+    let answer = clients.may_connect(number(12), open);
+    assert_eq!(answer, Err(Error::Gone));
 }

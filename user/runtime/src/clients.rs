@@ -3,7 +3,7 @@
 use abi::SlotName;
 use protocol::common::Buffer;
 use protocol::memory::{Access, Pages, SharedAccess};
-use protocol::{Error, Failure, ProgramNumber};
+use protocol::{Error, Failure, Name, ProgramNumber};
 
 use crate::calls::SystemCalls;
 use crate::root::{Mapping, Root, RootCalls};
@@ -151,6 +151,21 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
     /// [`Error::Gone`] if the client has ended.
     pub fn creator(&self, client: ProgramNumber) -> Result<Option<ProgramNumber>, Error> {
         self.root.creator(client).map_err(|_| Error::Gone)
+    }
+
+    /// Returns whether a client may connect to a name that this server may offer. See
+    /// [`Root::may_connect`]. It never changes, so keep it with the client.
+    ///
+    /// # Errors
+    /// - [`Error::NotAllowed`] if this server may not offer the name.
+    /// - [`Error::Gone`] if the client has ended.
+    pub fn may_connect(&self, client: ProgramNumber, name: Name) -> Result<bool, Error> {
+        self.root
+            .may_connect(client, name)
+            .map_err(|failure| match failure {
+                Failure::Error(Error::NotAllowed) => Error::NotAllowed,
+                _ => Error::Gone,
+            })
     }
 
     /// Returns the answer to a client that asks for its [buffer](crate::client::Connection::open_buffer).
