@@ -1,7 +1,7 @@
 //! Which slots of a program are empty.
 
 use abi::SlotName;
-use protocol::programs::INTERRUPT_SLOTS;
+use protocol::programs::MORE_PORTS_SLOTS;
 
 use crate::calls::SlotCalls;
 use crate::links::{LINK_SLOTS, MAX_LINKS};
@@ -11,7 +11,7 @@ const SLOTS: usize = 256;
 
 /// The last slot before those that a program can use as it likes.
 const LAST_KEPT: SlotName = {
-    let [.., last] = INTERRUPT_SLOTS;
+    let [.., last] = MORE_PORTS_SLOTS;
     last
 };
 
@@ -21,9 +21,10 @@ const FIRST_LINK: SlotName = {
     first
 };
 
-/// Hands out the empty slots of a program, from 7 to 242. Slot 1 is that of the root program,
+/// Hands out the empty slots of a program, from 10 to 242. Slot 1 is that of the root program,
 /// slot 2 is kept for [I/O ports](protocol::programs::PORTS_SLOT), slots 3 to 6 for
-/// [interrupts](INTERRUPT_SLOTS), slots 243 to 254 for [links](LINK_SLOTS), and slot 255 for
+/// [interrupts](protocol::programs::INTERRUPT_SLOTS), slots 7 to 9 for
+/// [more ports](MORE_PORTS_SLOTS), slots 243 to 254 for [links](LINK_SLOTS), and slot 255 for
 /// [the log](crate::log::LOG_SLOT).
 ///
 /// It only counts. If a program makes a second one, or uses slots without asking, two
@@ -36,11 +37,11 @@ const FIRST_LINK: SlotName = {
 /// use runtime::slots::FreeSlots;
 ///
 /// let mut slots = FreeSlots::new();
-/// assert_eq!(slots.take(), Some(SlotName::own(7)));
-/// assert_eq!(slots.take(), Some(SlotName::own(8)));
+/// assert_eq!(slots.take(), Some(SlotName::own(10)));
+/// assert_eq!(slots.take(), Some(SlotName::own(11)));
 ///
-/// slots.give_back(SlotName::own(7));
-/// assert_eq!(slots.take(), Some(SlotName::own(7)));
+/// slots.give_back(SlotName::own(10));
+/// assert_eq!(slots.take(), Some(SlotName::own(10)));
 /// ```
 #[derive(Debug)]
 pub struct FreeSlots {
@@ -54,8 +55,8 @@ impl FreeSlots {
     pub const fn new() -> Self {
         let mut free = [true; SLOTS];
         // Slot 0, that of the root program, and those for ports and interrupts.
-        if let Some(first) = free.first_chunk_mut::<7>() {
-            *first = [false; 7];
+        if let Some(first) = free.first_chunk_mut::<10>() {
+            *first = [false; 10];
         }
         // Those for links, and that for the log server.
         if let Some(last) = free.last_chunk_mut::<{ MAX_LINKS + 1 }>() {

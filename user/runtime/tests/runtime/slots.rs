@@ -7,11 +7,11 @@ use proptest::prelude::*;
 use runtime::slots::FreeSlots;
 
 #[test]
-fn every_slot_from_7_to_242_comes_once() {
+fn every_slot_from_10_to_242_comes_once() {
     let mut slots = FreeSlots::new();
-    assert_eq!(slots.count(), 236);
+    assert_eq!(slots.count(), 233);
     let all: Vec<_> = std::iter::from_fn(|| slots.take()).collect();
-    assert!(all.into_iter().eq((7..=242).map(SlotName::own)));
+    assert!(all.into_iter().eq((10..=242).map(SlotName::own)));
     assert_eq!((slots.count(), slots.take()), (0, None));
 }
 
@@ -19,8 +19,8 @@ fn every_slot_from_7_to_242_comes_once() {
 fn a_slot_with_a_purpose_never_comes() {
     let mut slots = FreeSlots::new();
     while slots.take().is_some() {}
-    // Slot 0, the root program's, that for ports, those for interrupts, those for links, that for the log, one
-    // behind the last, and one of another CapTable.
+    // Slot 0, the root program's, that for ports, those for interrupts, those for more ports, those for links,
+    // that for the log, one behind the last, and one of another CapTable.
     for slot in [
         SlotName::own(0),
         SlotName::own(1),
@@ -29,11 +29,14 @@ fn a_slot_with_a_purpose_never_comes() {
         SlotName::own(4),
         SlotName::own(5),
         SlotName::own(6),
+        SlotName::own(7),
+        SlotName::own(8),
+        SlotName::own(9),
         SlotName::own(243),
         SlotName::own(254),
         SlotName::own(255),
         SlotName::own(256),
-        SlotName::new(1, 7),
+        SlotName::new(1, 10),
     ] {
         slots.give_back(slot);
         assert_eq!(slots.take(), None, "{slot:?}");
@@ -49,7 +52,7 @@ proptest! {
     #[test]
     fn it_behaves_like_a_set(steps in prop::collection::vec(prop::option::of(0_usize..300), 0..600)) {
         let mut slots = FreeSlots::new();
-        let mut free: BTreeSet<u32> = (7..=242).collect();
+        let mut free: BTreeSet<u32> = (10..=242).collect();
         let mut taken = Vec::new();
         for step in steps {
             match step {

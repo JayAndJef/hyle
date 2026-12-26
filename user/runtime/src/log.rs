@@ -101,7 +101,7 @@ impl<C: ClientCalls + Copy> Log<C> {
         let server = Connection::with_calls(self.calls, LOG_SLOT, None);
         let write = || match server.ask(&Request::Write { text })? {
             Answer::Write => Ok(()),
-            Answer::Describe { .. } => Err(Failure::Malformed),
+            _ => Err(Failure::Malformed),
         };
         match write() {
             // The slot is empty, or the server has ended.
