@@ -6,7 +6,7 @@ Hyle is an operating system kernel for 64-bit x86 computers, written in Rust. It
 
 **Not done:** most of it. [Status](status.md) says what exists today.
 
-**New here?** [Try it out](try-it.md) starts it in a window. [The big picture](how/index.md) then shows how it works, in short pages with pictures, and says which page answers which question.
+**New here?** [Try it out](try-it.md) starts it in your browser or in a window. [The big picture](how/index.md) then shows how it works, in short pages with pictures, and says which page answers which question.
 
 The design follows [seL4](https://sel4.systems), a microkernel whose behaviour has been formally proven. Two ideas shape everything:
 
@@ -36,6 +36,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/shell`, `user/tools`, `user/edit` | [The shell](spec/shell.md), [the programs in `/bin`](spec/tools.md) and [the editor](spec/tools.md#edit) |
 | `user/system-test` | A test of the whole system: a first program that takes the place of `init`, and its helper |
 | `user/ktest` | The program that tests the kernel in QEMU |
+| `web` | The page on which Hyle [runs in a browser](try-it.md), its test, and the changes to QEMU for it |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
 
 The split matters for finding bugs. A mistake in `kcore` can be caught by a test in milliseconds. A mistake in `kernel` shows up only when the system boots, so that part stays small.
@@ -56,6 +57,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask measure` | Measures how long system calls, messages, signals and mappings take, in a release build, also for an [untrusted](spec/untrusted-programs.md) program. The numbers come from a virtual computer, where some steps take longer than on a real one. It needs hardware virtualisation, and a computer that does nothing else |
 | `cargo xtask measure --programs` | Measures how much of the processor's time each program of the whole system uses, at rest and during six activities. It asks QEMU several hundred times per second which program runs, and takes about two minutes |
 | `cargo xtask docs` | Builds this site into `target/site` |
+| `cargo xtask web` | Builds the page on which Hyle runs in a browser, into `target/site/try`. `cargo xtask docs` deletes it, so that one comes first. The first time, it builds QEMU too, which takes some minutes and 3 GB of room. `node web/test.mjs` then tries the page in Chrome |
 | `cargo xtask trust` | Lists what the checks accept without proof: assumptions, skipped tests and silenced warnings |
 
 ## API reference
