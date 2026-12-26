@@ -24,6 +24,8 @@ A disk can lose its power at any moment. This page says how [the file server](..
 | `CachedDisk` | When to flush, and what is begun at the same time. It keeps blocks that it has read or written |
 | `DiskService` | Which requests go to [`disk`](../spec/disk.md), and connects again after its end |
 
+Files in [`/usb`](../spec/files.md#usb) take none of these ways. The server asks the program `stick` for them, and what follows here does not hold for a stick. The comment at the top of `user/files/src/lib.rs` shows how such a request waits.
+
 ## Nothing is overwritten
 
 **A change never writes into a block that is in use.** It writes a new version into free blocks. That is called *copy-on-write*.

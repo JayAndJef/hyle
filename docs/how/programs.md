@@ -39,7 +39,7 @@ flowchart TB
 | `clock` | Knows date and time, and wakes others after a pause |
 | `pci` | Finds the devices of the computer |
 | `disk` | Reads and writes blocks of 4,096 bytes. It knows nothing of files |
-| `files` | Makes files and folders out of blocks. `/bin` is in its own RAM |
+| `files` | Makes files and folders out of blocks. `/bin` is in its own RAM. For `/usb`, it asks the program `stick`, and serves others until the answer comes |
 | `pipes` | Keeps what one program writes until another one reads it |
 | `power` | Restarts the computer, and switches it off |
 | `usb/1` to `usb/8` | Hear from USB keyboards which keys are pressed, and tell `keyboard`. Each one drives one controller |
