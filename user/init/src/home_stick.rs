@@ -11,6 +11,10 @@
 //! before files: wait for `disk` ──► Serves, or no disk at all
 //! ```
 //!
+//! **A driver for USB that ends meanwhile has to wait** until everything else runs, also if the
+//! search is over by then. Its controller must be reset first, and that can take 10 seconds. It would
+//! hold up `files` and the shells, which do not need this driver any more.
+//!
 //! **There is one search, and it is never repeated.** If anything goes wrong, `init` gives
 //! [`Program::Disk`] up. So whatever happens later, `files` cannot get a stick.
 
@@ -105,6 +109,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     fn start_stick_disk(&mut self, setting: String) {
         let program = Program::Disk;
         self.disk.stick = HomeStick::Looking { setting, end: 0 };
+        self.disk.is_stick_first = true;
         if let Err(problem) = self.start(program) {
             self.note(&format!("ERROR cannot start stick-disk: {problem}"));
             self.use_no_stick();

@@ -3,7 +3,8 @@
 //!
 //! **Nothing waits for these drivers,** and none of them can keep the others or the shells from
 //! starting. Only a reset holds `init` up, for 10 seconds at most. If the driver of the disk ends
-//! meanwhile, `init` stops the reset, and begins with it again later.
+//! meanwhile, `init` stops the reset, and begins with it again later. While `init` looks for `/home`
+//! on a stick, it resets nothing, see [`home_stick`](crate::home_stick).
 //!
 //! **The list of controllers never changes** after `pci` has named all of them. So each driver
 //! keeps its number and its interrupt.
@@ -138,6 +139,24 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         self.start(program)
     }
 
+    /// Returns whether this driver must wait until everything else runs, because `init` looks for a
+    /// stick or did so a moment ago.
+    ///
+    /// During the search, no driver is started a second time. After it, `files` comes before every
+    /// reset. A driver that has never begun needs none.
+    pub(crate) fn postpones(&self, program: Program) -> bool {
+        let Program::Usb(number) = program else {
+            return false;
+        };
+        let controllers = self.usb.controllers.as_deref().unwrap_or_default();
+        let Some(controller) = controllers.get(number.index()) else {
+            return false;
+        };
+        let needs_reset = self.devices.drivers_of(controller.place) > 0;
+        let is_looking = self.disk.stick.is_looking();
+        (is_looking && controller.had_driver) || (self.disk.is_stick_first && needs_reset)
+    }
+
     /// Starts the driver of a USB controller. If there was one before, the controller is reset
     /// first. Without a controller for this number, it only notes that.
     ///
@@ -155,10 +174,6 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         controller.asks_stick_disk = is_looking && !controller.had_driver;
         controller.had_driver = true;
         let (place, is_useless) = (controller.place, controller.is_useless);
-        if self.usb.asks_stick_disk(number) {
-            let now = self.system.milliseconds();
-            self.disk.stick.wait_from(now);
-        }
         let name = self.name_of(program);
         let drivers = self.devices.drivers_of(place);
         if is_useless && drivers == 1 {
@@ -192,6 +207,11 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         }
         let settings = self.settings(program)?;
         let driver = self.launch_driver(program, &settings)?;
+        if self.usb.asks_stick_disk(number) {
+            // Giving it the device can have taken a while.
+            let now = self.system.milliseconds();
+            self.disk.stick.wait_from(now);
+        }
         if let Some(state) = self.state_mut(program) {
             state.number = Some(driver);
         }

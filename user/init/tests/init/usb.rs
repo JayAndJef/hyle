@@ -259,6 +259,12 @@ pub fn end_driver(world: &World, init: &mut InitOnPaper, name: &str, code: u64) 
     react(world, init);
 }
 
+/// Lets each reset of this controller do nothing, for ever.
+pub fn let_resets_hang(world: &World, number: u16) {
+    let reset = Act::Run;
+    behave(world, number, Behaviour { reset, ..GOOD });
+}
+
 pub fn behave(world: &World, number: u16, behaviour: Behaviour) {
     let mut notes = world.notes.borrow_mut();
     notes.usb.insert(place(number), behaviour);

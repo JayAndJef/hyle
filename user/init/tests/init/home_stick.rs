@@ -642,7 +642,7 @@ fn servers_that_end_again_and_again_do_not_prolong_the_search() {
         decision: Decision::Hang,
         ..Behaviour::default()
     };
-    for names in [["log", "clock"], ["stick", "usb/1"]] {
+    for names in [["log", "clock"], ["stick", "log"]] {
         let world = computer(1, hangs.clone());
         world.notes.borrow_mut().ends_in_search = (1..=8)
             .map(|step| {
@@ -660,6 +660,67 @@ fn servers_that_end_again_and_again_do_not_prolong_the_search() {
             assert_eq!(count(&world, &line), 4, "{name}");
         }
     }
+}
+
+/// When `files` was started for the first time.
+fn files_began(world: &World) -> u64 {
+    world.notes.borrow().files_began.unwrap()
+}
+
+/// "Only after step 5 does `init` reset the controller". The reset hangs here, for 10 seconds. It
+/// holds up neither the search nor `files`, whatever the search has found, and no shell either.
+#[test]
+fn a_slow_reset_comes_after_the_search() {
+    let decides = |after, decision: &Decision| Behaviour {
+        decides_after: after,
+        decision: decision.clone(),
+        ..Behaviour::default()
+    };
+    let home = holds_home().decision;
+    for (behaviour, ends, files) in [
+        (decides(4_000, &home), "usb/1", 4_000),
+        (decides(4_000, &Decision::End(2)), "usb/1", 4_000),
+        (decides(0, &Decision::Hang), "usb/1", 25_000),
+        // The drivers have ended with it.
+        (decides(4_000, &home), "pci", 2_000),
+    ] {
+        let world = computer(2, behaviour.clone());
+        super::usb::let_resets_hang(&world, 1);
+        let end = (2_000, ends.to_owned(), PANICKED);
+        world.notes.borrow_mut().ends_in_search = vec![end];
+        let _init = start_with(&world, archive(""));
+        let began = files_began(&world);
+        assert!(
+            (files..=files + 200).contains(&began),
+            "{began} {behaviour:?}"
+        );
+        let is_found = ends != "pci" && behaviour.decision == home;
+        if is_found {
+            check_found(&world);
+        } else {
+            check_not_found(&world);
+        }
+        // Then comes the reset. It fails, so this driver stays stopped, and the other one runs.
+        assert_eq!(world.time.get(), began + 10_000);
+        assert_eq!(drivers(&world), ["usb/2"]);
+        let order = order(&world);
+        let last = |name: &str| order.iter().rposition(|one| one == name).unwrap();
+        assert!(last("shell/4") < last("usb/1"), "{order:?}");
+    }
+}
+
+/// The 25 seconds begin when the last driver does, and not when `init` begins to prepare it.
+#[test]
+fn the_time_counts_from_the_last_driver() {
+    let hangs = Behaviour {
+        decision: Decision::Hang,
+        ..Behaviour::default()
+    };
+    let world = computer(3, hangs);
+    world.notes.borrow_mut().hand_over_takes = 2_000;
+    let _init = start_with(&world, archive(""));
+    check_not_found(&world);
+    assert_eq!(files_began(&world), 6_000 + 25_000);
 }
 
 /// `stick-disk` misses a driver that has never run, and gives up after 20 seconds.
