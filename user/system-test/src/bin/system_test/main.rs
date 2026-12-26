@@ -32,6 +32,7 @@ mod memory;
 mod services;
 mod starting;
 mod time;
+mod trust;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -113,7 +114,7 @@ fn main(archive_size: u64) -> u64 {
     let Some(log) = init.start_log() else {
         return NO_LOG;
     };
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 5)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 6)));
     passed!(
         "archive with {} files, protocols 1 and 2",
         archive.files().count()
@@ -147,6 +148,7 @@ fn main(archive_size: u64) -> u64 {
     init.lend_endpoint();
     init.share();
     init.give_time();
+    init.distrust();
     let example = init.end_server(example);
     // `init` itself, the log server, the post and the example server.
     init.reach_count_of_programs(4);

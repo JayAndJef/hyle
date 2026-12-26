@@ -11,6 +11,7 @@ use abi::Error;
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Range};
 use crate::clock::nanoseconds;
+use crate::mem::limit;
 use crate::ops::{Budget, Core, Progress};
 use crate::queue::Queues;
 use crate::slot::{SlotAddr, store_cap};
@@ -34,9 +35,10 @@ pub(crate) struct Number(u64);
 
 impl Number {
     /// Wraps the number of a share. Returns `None` if it is above 63.
-    pub(crate) const fn new(number: u64) -> Option<Self> {
+    pub(crate) fn new(number: u64) -> Option<Self> {
         if number < SHARES {
-            Some(Self(number))
+            // `Number::index` chooses a place in a table with it.
+            Some(Self(limit(number, SHARES)))
         } else {
             None
         }
@@ -930,7 +932,7 @@ mod tests {
                 (number::USE_SHARE, [10, 50, 99], EmptySlot),
                 (number::USE_SHARE, [10, 10, 99], WrongKind),
                 (number::USE_SHARE, [10, 20, 3], OutOfRange),
-                (number::CONNECT_DEVICE + 1, [ALL, 0, 0], InvalidCall),
+                (number::DISTRUST + 1, [ALL, 0, 0], InvalidCall),
             ] {
                 let (result, value) = make(&mut program, call, &arguments);
                 assert_eq!(result, Err(error), "call {call} with {arguments:?}");

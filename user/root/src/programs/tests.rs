@@ -27,6 +27,7 @@ mod steps;
 mod subject;
 mod time;
 mod tiny;
+mod trust;
 
 use std::boxed::Box;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,6 +129,7 @@ const fn computer(pages: u64, given: u64) -> Computer {
         given,
         places,
         avx512: false,
+        protects: true,
         devices: DEVICES,
         screen: Some(SCREEN),
         clock: CLOCK,

@@ -61,7 +61,7 @@ const HLT_LENGTH: u64 = 1;
 /// [`WAIT`] must be `Open`.
 #[unsafe(naked)]
 unsafe extern "C" fn sleep() {
-    naked_asm!("sti", "hlt", "cli", "ret")
+    naked_asm!("sti", "hlt", "cli", "ret", "int3")
 }
 
 /// Lets the CPU sleep until an interrupt comes, and returns its number.

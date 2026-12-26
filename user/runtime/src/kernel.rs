@@ -407,6 +407,15 @@ pub fn message_of(
     returning_call(number::MESSAGE_OF, arguments)
 }
 
+/// Marks a Stopped Thread as untrusted. The processor then forgets its guesses whenever that
+/// Thread could use those of others, or others those of it. Nothing takes the mark away.
+///
+/// # Errors
+/// As the specification of `distrust` says.
+pub fn distrust(thread: SlotName) -> Result<(), Error> {
+    call(number::DISTRUST, [thread.raw(), 0, 0, 0, 0])
+}
+
 /// Lets the device at a place use a DeviceSpace, instead of the one that it used before. With 0,
 /// it ends the connection.
 ///
@@ -522,6 +531,15 @@ fn returning_call(number: u64, arguments: [u64; 4]) -> Result<(u64, u64), Error>
 /// `InvalidCall` in a kernel without the feature `testing`.
 pub fn debug_write(byte: u8) -> Result<(), Error> {
     call(number::DEBUG_WRITE, [u64::from(byte), 0, 0, 0, 0])
+}
+
+/// Returns how often the processor has forgotten its guesses since boot, and how often its
+/// buffers have been cleared, both for untrusted programs.
+///
+/// # Errors
+/// `InvalidCall` in a kernel without the feature `testing`.
+pub fn debug_forgotten() -> Result<(u64, u64), Error> {
+    returning_call(number::DEBUG_FORGOTTEN, [0; 4])
 }
 
 /// Ends QEMU and reports whether the test passed.

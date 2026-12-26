@@ -263,7 +263,10 @@ fn run_many(spaces: Spaces, subject: Subject, count: u64) {
     let mut seeds = Dice(RandomState::new().build_hasher().finish());
     for _ in 0..number("KCORE_CASES").unwrap_or(if cfg!(miri) { 1 } else { count }) {
         let seed = seeds.below(u64::MAX);
-        sequence(seed, spaces, subject, None).unwrap_or_else(|problem| panic!("{problem}"));
+        // Some checks panic in the middle. Without the seed, nobody could repeat that.
+        let result = std::panic::catch_unwind(|| sequence(seed, spaces, subject, None));
+        let result = result.unwrap_or_else(|_| Err(format!("KCORE_SEED={seed} {spaces:?}")));
+        result.unwrap_or_else(|problem| panic!("{problem}"));
     }
 }
 

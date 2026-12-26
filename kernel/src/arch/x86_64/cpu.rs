@@ -4,6 +4,7 @@ use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 
 use kcore::mem::Window;
+use kcore::processor::{Facts, Settings};
 
 use crate::cell::KernelCell;
 
@@ -13,6 +14,14 @@ use crate::cell::KernelCell;
 pub enum Msr {
     /// Whether the interrupt controller of this CPU is on.
     ApicBase = 0x1b,
+    /// Which guesses count. Only processors with [`Settings::enhanced_ibrs`] get a value here.
+    SpeculationControl = 0x48,
+    /// The version of the microcode of a processor of AMD.
+    MicrocodeVersion = 0x8b,
+    /// Which flaws a processor of Intel does not have.
+    Capabilities = 0x10a,
+    /// Which protections of a processor of Intel are switched off.
+    Switches = 0x123,
     /// Which kinds of caching page tables can choose from.
     Pat = 0x277,
     /// Whether RAM is encrypted, and how many address bits choose the key.
@@ -63,6 +72,8 @@ pub enum Msr {
     FsBase = 0xc000_0100,
     /// The same for `gs`.
     GsBase = 0xc000_0101,
+    /// How a processor of AMD decodes instructions.
+    DecodeControl = 0xc001_1029,
 }
 
 /// Whether the CPU has the instructions for the bases of `fs` and `gs`, and
@@ -319,6 +330,63 @@ pub fn features() -> Features {
         cmpxchg16b: basic.ecx & 1 << 13 != 0,
         // The number stands for 8 bytes each.
         clflush: basic.edx & 1 << 19 != 0 && (basic.ebx >> 8 & 0xff) * 8 == CACHE_LINE as u32,
+    }
+}
+
+/// Asks the CPU what `kcore` must know to decide whether untrusted programs are possible.
+pub fn facts() -> Facts {
+    let first = __cpuid(0);
+    let basic = __cpuid(1);
+    let last_of_amd = __cpuid(0x8000_0000).eax;
+    let mut facts = Facts {
+        maker: [first.ebx, first.edx, first.ecx],
+        signature: basic.eax,
+        leaf_1_ecx: basic.ecx,
+        ..Facts::default()
+    };
+    // Some processors answer with another leaf if one does not exist.
+    if first.eax >= 7 {
+        let leaf = __cpuid_count(7, 0);
+        facts.leaf_7_ebx = leaf.ebx;
+        facts.leaf_7_edx = leaf.edx;
+    }
+    if last_of_amd >= 0x8000_0008 {
+        facts.amd_8_ebx = __cpuid(0x8000_0008).ebx;
+    }
+    if last_of_amd >= 0x8000_0021 {
+        let leaf = __cpuid(0x8000_0021);
+        facts.amd_21_eax = leaf.eax;
+        facts.amd_21_ecx = leaf.ecx;
+    }
+    if facts.has_capabilities() {
+        facts.capabilities = read_msr(Msr::Capabilities);
+    }
+    if facts.has_switches() {
+        facts.switches = read_msr(Msr::Switches);
+    }
+    if facts.has_version() {
+        facts.version = (read_msr(Msr::MicrocodeVersion) & 0xffff_ffff) as u32;
+    }
+    facts
+}
+
+/// Turns on what keeps programs from choosing the kernel's guesses. It stays on for all
+/// programs.
+pub fn limit_guesses(settings: Settings) {
+    if settings.automatic_ibrs {
+        let value = read_msr(Msr::Efer) | 1 << 21;
+        // SAFETY: `kcore` has found that the CPU has this bit. It only changes guesses.
+        unsafe { write_msr(Msr::Efer, value) };
+    }
+    if settings.enhanced_ibrs {
+        // SAFETY: as above. All other bits are off, as after a reset.
+        unsafe { write_msr(Msr::SpeculationControl, 1) };
+    }
+    if settings.waiting_lfence {
+        let value = read_msr(Msr::DecodeControl) | 1 << 1;
+        // SAFETY: `kcore` has found that this is a real processor of a family that has this
+        // register. The bit only makes `lfence` wait.
+        unsafe { write_msr(Msr::DecodeControl, value) };
     }
 }
 

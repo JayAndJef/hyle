@@ -7,7 +7,8 @@ use core::cell::UnsafeCell;
 /// It needs none: there is one CPU, and interrupts are off while the kernel
 /// runs, so nothing can interrupt one use of it with another. The one exception is
 /// the time while the kernel sleeps. An interrupt then uses only the variable of
-/// `halt`, which says how that stays apart.
+/// `halt`, which says how that stays apart, and reads those of `protection`, which do not change
+/// while the kernel sleeps.
 pub struct KernelCell<T>(UnsafeCell<T>);
 
 // SAFETY: only one thing runs in the kernel at a time, so two uses never

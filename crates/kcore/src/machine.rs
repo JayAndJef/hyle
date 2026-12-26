@@ -53,6 +53,9 @@ pub struct Machine {
     /// The value that it would write for interrupt 0. That of interrupt `n` is `n`
     /// more.
     pub first_vector: u64,
+    /// Whether the kernel can protect others from untrusted programs on this processor. See
+    /// [`Facts::protection`](crate::processor::Facts::protection).
+    pub can_protect: bool,
 }
 
 /// The bits of page table entries besides the address, which uses bits 12 to 51.

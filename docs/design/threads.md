@@ -8,14 +8,14 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 
 ## Every entry into the kernel
 
-1. The assembly code saves the program's registers on the kernel stack.
+1. The assembly code saves the program's registers on the kernel stack, and clears them. If the Thread is [untrusted](#entry-and-return), the processor forgets its guesses.
 2. The kernel copies them into the current Thread: `save_registers`. If the instruction address is not one that programs can have, it stores one that is never mapped instead. `iretq` would fault in the kernel otherwise.
 3. It reads [the clock](#the-clock), once for the whole entry, and tells `kcore` what time it is: `advance`. The current Thread pays for the time since the last entry. This only takes the time from its turn and its [share](processor-time.md#counting), and can begin a period. It comes before the next step, because a Thread that starts to wait there would get its time for nothing. If the time is over that a program has [asked for](devices.md#the-timer), it also gets its signal here.
 4. It handles the cause, as the table below says. If a whole turn of 10 ms has passed since it last did so, it then calls `sweep` for one budget of steps, and looks for [accesses of devices that were blocked](iommu.md#reports-about-blocked-accesses). This cannot be left to the end of a turn: there is none if every Thread gives up its turn early.
 5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it [waits for an interrupt](devices.md#waiting-for-interrupts), or stops if none is connected that can come.
 6. It exchanges the [vector registers](#vector-registers), if another Thread runs now than the one they belong to. Then it [tells the IOMMUs](iommu.md#when-the-kernel-tells-them-and-how-it-waits) what has changed, if there are any. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
 7. It asks for the `deadline`, which is [the end of the Thread's turn, a moment of its share](processor-time.md#counting), or the end of the time that a program has asked for. It sets [the timer](#the-timer) only if that would fire later. The time that the kernel has taken since step 3 is charged at the next entry, to the Thread that runs now. Otherwise two Threads that only wake each other would get most of their time for nothing.
-8. It clears `ds`, `es`, `fs` and `gs`, sets the bases of the last two to those of the Thread, copies the Thread's registers to the stack, and returns to the program.
+8. It clears `ds`, `es`, `fs` and `gs`, sets the bases of the last two to those of the Thread, copies the Thread's registers to the stack, and asks `protect_next` what the next Thread needs. Then it [returns to the program](#entry-and-return).
 
 | Cause | From a program | From the kernel |
 |---|---|---|
@@ -27,7 +27,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 | Spurious interrupt of the controller | Acknowledge only if it was a real one | The same |
 | Any other interrupt | Acknowledge, and report in debug builds | The same |
 
-An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The two debug calls do not reach step 2 either: they answer at once and return. Before that, they put back the bases of `fs` and `gs`, which some processors clear together with the segments.
+An entry from the kernel itself never saves registers into a Thread and never touches `Core`, which may be in use. The three debug calls do not reach step 2 either: they answer at once and return. Before that, they put back the bases of `fs` and `gs`, which some processors clear together with the segments.
 
 Between steps 2 and 8 the Thread's object holds the truth. So stopping, killing or restarting the current Thread needs no special case. The cost is copying 192 bytes twice.
 
@@ -54,7 +54,8 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 568 to 599 | The [request](processor-time.md#requests) that it works on |
 | 600 | Its [ticket](#queues) while it is Ready, otherwise 0 |
 | 608 | The number of its [group](#queues) plus 1 while it is Ready, otherwise 0 |
-| 616 to 639 | Not used, all zero |
+| 616 | Its [mark](#untrusted-programs): 1 if it is untrusted, otherwise 0 |
+| 624 to 639 | Not used, all zero |
 | 640 to the end | The [vector registers](#vector-registers), and zeros after them. The end is 2,048 or 4,096 |
 
 A Thread made by retype starts as zeros, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write its size, and the initial registers from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
@@ -130,7 +131,7 @@ The kernel never waits for the first use of such a register to exchange them. Pr
 1. `vectors_to_save` names the size of the owner, if it is not the current Thread. The kernel saves the registers into the buffer with `xsave`, and `save_vectors` copies them into the owner.
 2. `load_vectors` copies those of the current Thread into the buffer, and returns its size. The kernel loads them with `xrstor`, and then sets `XCR0` to what this size allows.
 
-`XCR0` is the register that says which of these registers exist for a program. Setting it is slow in a virtual machine, so the kernel does it only if the value changes. **While loading, `XCR0` allows everything.** The saved values of a small Thread say nothing about AVX-512, and `xrstor` then clears those registers. So nothing is left of the Thread before.
+`XCR0` is the register that says which of these registers exist for a program. Setting it is slow in a virtual machine, so the kernel does it only if the value changes. **After a Thread of 4,096 bytes, `XCR0` allows everything while the next one is loaded.** The saved values of a small Thread say nothing about AVX-512, and `xrstor` then clears those registers. So nothing is left of the Thread before. From then on, no small Thread can change them. So between two small Threads, `XCR0` stays as it is.
 
 | Processor | Saves with | `XCR0` for 2,048 bytes | For 4,096 bytes |
 |---|---|---|---|
@@ -149,6 +150,86 @@ Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` fo
 **Setting it up,** in `cpu.rs`: `cr0` keeps `MP` and `NE`, and loses `TS`, which made every use a fault. `cr4` gets `OSFXSR`, `OSXMMEXCPT`, and where it exists `FSGSBASE`. It gets `OSXSAVE` only if the processor has both XSAVE and AVX, so that `cpuid` tells programs the truth. `EFER` loses `FFXSR`, a setting of AMD with which `fxsave` leaves out the registers of SSE. The bases of `fs` and `gs` become 0, whatever the firmware has left there. `vectors.rs` then asks for the positions and sets `XCR0`, and the kernel reports what programs can use.
 
 **Programs** are built for `x86_64-unknown-linux-gnu`, without the standard library and with a linker script of their own. The target `x86_64-unknown-none`, which the kernel stays on, cannot use SSE.
+
+## Untrusted programs
+
+[Untrusted programs](../spec/untrusted-programs.md) says what the processor must forget, and when. This section says which part of the code decides that.
+
+**`kcore` keeps the mark** in the Thread. `distrust` writes it, and `start` and `attach` copy it from the current Thread. Nothing else writes there, and retype clears the RAM of a new Thread. So a new one at the same address has no mark.
+
+**`kcore` also remembers which Thread ran last.** The kernel calls `protect_next` once after `schedule` has chosen, and gets two answers:
+
+| Field | True if | What the kernel does |
+|---|---|---|
+| `forget` | The Thread is marked, and it was not the last one that ran | Lets the processor forget its guesses before the program runs |
+| `is_marked` | The Thread is marked | Notes it for the next entry, and for each return |
+
+`start_dying` forgets the last Thread if that is the one that dies, like the owner of the vector registers. Otherwise a new Thread at the same address would count as the same one. While the processor sleeps, no Thread is current. Then `protect_next` changes nothing.
+
+**Example:** Threads 20 and 21 are marked, and 5 is not. They run in the order 5, 20, 20, 5, 20, 21. `forget` is true for the first 20, for the one after 5, and for 21.
+
+### Entry and return
+
+The assembly code in `entry.rs` does the work. It reads the first four of these variables, which are in `protection.rs`. It never looks at the Thread: that can be stopped or dead when the kernel is entered next.
+
+| Variable | Set | Says |
+|---|---|---|
+| `IS_MARKED` | In `choose` | A marked Thread runs |
+| `FORGETS` | In `choose`, cleared after use | The processor must forget before this return |
+| `CLEARS` | In `choose` | Each return to this Thread clears the buffers |
+| `NEEDS_CALLS` | At boot | 32 calls follow each forgetting |
+| `HAS_BUFFERS` | At boot | `choose` sets `CLEARS` for a marked Thread |
+
+**At every entry:**
+
+1. Save the registers, and clear the flags and all general registers.
+2. If `IS_MARKED`: write 1 to MSR 49H, then make the 32 calls if this processor needs them.
+3. `lfence`, for all programs. The processor can guess wrongly that step 2 is not needed, and work ahead without it. Nothing after `lfence` starts before that guess has been checked.
+4. The first `call` to Rust code. Before this, there is no `ret`, and no jump to an address from a register or from RAM.
+
+**At every return:**
+
+1. If `FORGETS`: clear it, and forget in the same way. This is not done in Rust, because its returns and jumps would come after it, and the processor would learn them.
+2. Load the program's registers.
+3. If `CLEARS`: `verw` with a selector in RAM that nobody can write to.
+4. `iretq`. It waits for all jumps before it, so no `lfence` is needed for a wrong guess in steps 1 and 3.
+
+`verw` changes the flags, and `iretq` loads those of the program. The test in step 3 compares a byte in RAM with 0, because no register is free any more.
+
+**`choose` clears `IS_MARKED` and `CLEARS` first.** An interrupt that wakes the kernel uses the same code. Then it does not forget: no program has run since the last entry. The debug calls and that interrupt return without `choose`, so the variables stay right for the Thread that goes on.
+
+An `int3` stands after each jump that ends a piece of this code, so that the processor does not work ahead into what follows.
+
+**Example:** program 20 is marked and calls the file server, which is not.
+
+| Step | `IS_MARKED` before | What happens | `FORGETS` | `CLEARS` |
+|---|---|---|---|---|
+| 20 calls | Yes | Forget at the entry. `choose` takes the server | No | No |
+| The server answers | No | Nothing at the entry. `choose` takes 20 | Yes | Yes |
+| Return to 20 | | Forget, load the registers, clear the buffers | Cleared | Stays |
+
+In kernels for tests, the same code counts both for `debug_forgotten`.
+
+### Which processors are good enough
+
+`processor.rs` decides whether `distrust` can succeed at all, from the numbers that the kernel reads at boot. `Facts` holds them as they are. `protection` returns either what the kernel must do, or the first reason why it cannot protect others:
+
+| Field of `Protection` | True on |
+|---|---|
+| `clears_buffers` | Every processor that does not say that it has none of the flaws TSA (AMD), MDS, TAA, RFDS and "MMIO stale data" (Intel) |
+| `needs_calls` | Processors of AMD before Zen 4, where forgetting leaves the guesses about returns. Also those of Intel that do not say that they never use an old one (`PBRSB_NO`) |
+
+`settings` returns what the kernel switches on for all programs. `has_capabilities` and `has_version` say which registers it may read for `Facts`: reading one that is missing would stop the kernel.
+
+**The rule is strict.** A processor of Intel that has no flaw, but was made before Intel gave that flaw a bit, is refused until newer microcode sets the bit. One flaw is left out, because no bit says that a processor is free of it: SRBDS, with which a program can learn random numbers that another one got from `rdrand`.
+
+### Numbers that choose a place
+
+A program names calls, slots, shares and interrupts by number. The kernel checks each number, but the processor can guess that the check succeeds, and read behind the end of a table meanwhile. So `limit` in `mem.rs` turns a number that is too large into 0, without a jump. It comes after the check, in the functions that make a checked number: `Interrupt::new`, `Priority::new`, `slot_in` for slots, `Number::new` for shares, `carry_out` for the number of the call, and `ObjectType::new` for the `type` of `retype`.
+
+**One gap is left:** the compiler can make several tables of places in the code from the numbers of the calls. After a wrong guess, a call can then take a place up to 33 entries beside one of them. These are constants of the kernel, so the program can choose among a few of them, but never what is in them.
+
+It is written in assembly. The compiler knows that the number is small enough after the check, and would remove the same steps in Rust. The place of a device needs no `limit`: the core compares it with those of the connected devices, and the tables of the IOMMUs have an entry for each of the 65,536 places.
 
 ## Types and signatures
 
@@ -230,7 +311,7 @@ pub enum Reader { Processor, Iommu }
 
 // kcore::thread
 pub struct Priority(/* 0 to 63 */);
-impl Priority { pub const HIGHEST: Self; pub const fn new(raw: u64) -> Result<Self, Error>; pub const fn get(self) -> u64; }
+impl Priority { pub const HIGHEST: Self; pub fn new(raw: u64) -> Result<Self, Error>; pub const fn get(self) -> u64; }
 pub enum State { Stopped, Ready, Running }
 
 // kcore::ops
@@ -254,11 +335,15 @@ impl Core {
     pub fn set_priority(&mut self, thread: SlotAddr, priority: Priority) -> Result<(), Error>;
     pub fn start(&mut self, thread: SlotAddr) -> Result<(), Error>;
     pub fn stop(&mut self, thread: SlotAddr) -> Result<(), Error>;
+    /// Marks a Stopped Thread as untrusted.
+    pub fn distrust(&mut self, thread: SlotAddr) -> Result<(), Error>;
     pub fn yield_now(&mut self);
 
     // For the kernel, on every entry.
     /// Stores the registers in the current Thread. Does nothing without one.
     pub fn save_registers(&mut self, registers: &[u64; REGISTERS]);
+    /// Says what the kernel must do to protect others from the current Thread.
+    pub fn protect_next(&mut self) -> Protect;
     /// It is `now`, in ticks since boot. The current Thread pays for the time since the
     /// last call, and at least 1. Without one, nobody pays. Only subtracts. Then signals
     /// for a time that is over, see "The timer" in "Devices".

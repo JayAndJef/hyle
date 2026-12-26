@@ -143,6 +143,9 @@ pub enum Order {
     Settle,
     /// Uses AVX-512, and ends with 0 if the registers hold what was put there.
     UseAvx512,
+    /// Exchanges the buffer with the example server, creates a program that never begins, and
+    /// waits for the post.
+    HaveChild,
 }
 
 /// Where the parameter starts in the argument.
@@ -192,6 +195,7 @@ impl Order {
             Self::ReadPci(address) => (37, address),
             Self::Compute => (38, 0),
             Self::Settle => (39, 0),
+            Self::HaveChild => (40, 0),
         };
         number | (parameter << PARAMETER)
     }
@@ -240,6 +244,7 @@ impl Order {
             37 => Self::ReadPci(parameter),
             38 => Self::Compute,
             39 => Self::Settle,
+            40 => Self::HaveChild,
             _ => return None,
         })
     }

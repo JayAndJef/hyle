@@ -16,7 +16,7 @@ use protocol::programs::{
 use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::buffer::OutsideBuffer;
 use runtime::either::Either;
-use runtime::root::{Root, RootCalls};
+use runtime::root::{MarkError, Root, RootCalls};
 use runtime::slots::FreeSlots;
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::{LIMIT, RootStandIn};
@@ -293,7 +293,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 5)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 6)));
 }
 
 #[test]
@@ -496,6 +496,72 @@ fn only_init_gives_shares_and_a_family_uses_the_same_one() {
     assert_eq!(time(first), None);
     assert_eq!(init.give_share(next, amount(920)), Ok(()));
     assert_eq!(stand_in.server().time(next), Some(amount(920)));
+}
+
+#[test]
+fn programs_of_an_untrusted_one_are_untrusted_too() {
+    let stand_in = StandIn::root();
+    let [init, other] = [1, 7].map(|n| Root::with_calls(stand_in.client(n)));
+    let small = Limit::new(100).unwrap();
+    let start = StartAddress::new(0x40_0000).unwrap();
+    let create = |root: &Root<_>, limit: u64| {
+        let limit = Limit::new(limit).unwrap();
+        root.create(limit, Priority::new(5).unwrap(), false)
+            .unwrap()
+    };
+    let refused = |error| Err(MarkError::Failed(failure(error)));
+    let (first, second) = (create(&init, 1000), create(&init, 100));
+    assert_eq!(init.is_untrusted(first), Ok(false));
+    assert_eq!(other.mark_untrusted(first), refused(Error::NotFound));
+    assert_eq!(init.mark_untrusted(first), Ok(()));
+    assert_eq!(init.mark_untrusted(first), Ok(()));
+    init.begin(first, start, 0).unwrap();
+    init.begin(second, start, 0).unwrap();
+    assert_eq!(init.mark_untrusted(second), refused(Error::NotAllowed));
+
+    let shell = Root::with_calls(stand_in.client(first.get()));
+    let below = shell.create(small, Priority::new(5).unwrap(), false);
+    let below = below.unwrap();
+    let marks = [first, below, second, ProgramNumber::INIT];
+    let marks = marks.map(|program| init.is_untrusted(program).unwrap());
+    assert_eq!(marks, [true, true, false, false]);
+    assert!(stand_in.server().is_untrusted(below));
+    assert!(!stand_in.server().is_untrusted(second));
+    let blind = shell.is_untrusted(below);
+    assert_eq!(blind, Err(failure(Error::NotAllowed)));
+    let missing = init.is_untrusted(number(77));
+    assert_eq!(missing, Err(failure(Error::NotFound)));
+
+    // It has its mark as long as somebody can ask for its result.
+    init.stop(first).unwrap();
+    assert_eq!(init.is_untrusted(first), Ok(true));
+    init.wait(first).unwrap();
+    let gone = init.is_untrusted(first);
+    assert_eq!(gone, Err(failure(Error::NotFound)));
+}
+
+/// The root program answers `NotFound` in both cases, but the caller can tell them apart.
+#[test]
+fn missing_protection_is_an_error_of_its_own() {
+    let stand_in = StandIn::root();
+    stand_in.server().lack_protection();
+    let [init, other] = [1, 7].map(|n| Root::with_calls(stand_in.client(n)));
+    let create = |root: &Root<_>| {
+        let limit = Limit::new(100).unwrap();
+        root.create(limit, Priority::new(5).unwrap(), false)
+            .unwrap()
+    };
+    let (own, foreign) = (create(&init), create(&other));
+    let not_found = Err(MarkError::Failed(failure(Error::NotFound)));
+    assert_eq!(init.mark_untrusted(own), Err(MarkError::NoProtection));
+    assert_eq!(init.mark_untrusted(foreign), not_found);
+    assert_eq!(init.mark_untrusted(number(77)), not_found);
+    assert_eq!(init.is_untrusted(own), Ok(false));
+    // It is still new, and nobody waits for it.
+    let start = StartAddress::new(0x40_0000).unwrap();
+    init.begin(own, start, 0).unwrap();
+    let late = init.mark_untrusted(own);
+    assert_eq!(late, Err(MarkError::Failed(failure(Error::NotAllowed))));
 }
 
 /// The example about limits in `docs/spec/process-server.md`.

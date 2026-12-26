@@ -12,7 +12,7 @@ use crate::kit::{HIGHEST, Kit, MAIN, is_stopped};
 pub fn run(info: &BootInfo) {
     priorities();
     taking_turns();
-    registers_survive();
+    registers_survive(false);
     segments_are_cleared();
     computing_ends_with_the_turn(info.clock_rate);
     unfair_yielding();
@@ -140,11 +140,14 @@ extern "C" fn guard_registers(seed: u64) -> ! {
 }
 
 /// The timer interrupts Threads between any two instructions, and they keep all
-/// their registers.
-fn registers_survive() {
+/// their registers. The same goes for untrusted ones.
+pub fn registers_survive(untrusted: bool) {
     let mut kit = Kit::new();
     let threads = [0x1000, 0x2000_0000, 0x3000_0000_0000].map(|seed| {
         let thread = kit.thread(HIGHEST, guard_registers, seed);
+        if untrusted {
+            assert_eq!(kernel::distrust(thread), Ok(()));
+        }
         assert_eq!(kernel::start(thread), Ok(()));
         thread
     });

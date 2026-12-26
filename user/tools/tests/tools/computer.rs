@@ -26,6 +26,9 @@ fn ps_lists_all_programs() {
     init.give_share(new, amount(1)).unwrap();
     init.give_share(running, amount(125)).unwrap();
     init.give_share(ended, amount(794)).unwrap();
+    // The program that `a-long-name` creates is untrusted too.
+    init.mark_untrusted(running).unwrap();
+    init.mark_untrusted(ended).unwrap();
     let start = StartAddress::new(0x40_0000).unwrap();
     init.begin(running, start, 0).unwrap();
     init.begin(ended, start, 0).unwrap();
@@ -45,22 +48,40 @@ fn ps_lists_all_programs() {
     let pages = init.next_program(0).unwrap().unwrap().pages;
     let table = format!(
         "\
-NUMBER  CREATOR  STATE     KIB    SHARE  SECONDS  NAME
-     1        0  running  {:>4}      2.0   61.002  init
-     2        1  running   384     of 1           -
-     3        1  running   320     of 1           -
-     4        1  running   320     of 1           -
-     5        1  running   320     of 1           -
-   100        1  running   320     of 1           -
-  1000        1  new       320      0.1    0.000  new-one
-  1001        1  running   640     12.5    3.041  a-long-name
-  1002        1  ended     320                    ended
-  1003     1001  new       320  of 1001           -
+NUMBER  CREATOR  STATE      KIB    SHARE  SECONDS  NAME
+     1        0  running   {:>4}      2.0   61.002  init
+     2        1  running    384     of 1           -
+     3        1  running    320     of 1           -
+     4        1  running    320     of 1           -
+     5        1  running    320     of 1           -
+   100        1  running    320     of 1           -
+  1000        1  new        320      0.1    0.000  new-one
+  1001        1  running!   640     12.5    3.041  a-long-name
+  1002        1  ended!     320                    ended
+  1003     1001  new!       320  of 1001           -
 ",
         pages * 4
     );
     assert_eq!(ran.out, table);
     assert_eq!((ran.result, ran.errors.as_str()), (0, ""));
+}
+
+/// A program can end while `ps` asks for it. Its row then lacks something, but is there.
+#[test]
+fn ps_goes_on_if_a_program_disappears() {
+    for after in 1..=3 {
+        let world = World::new();
+        let streams = Streams {
+            stdin: None,
+            stdout: stream_at("terminal/1", OUTPUT),
+            stderr: stream_at("terminal/1", ERRORS),
+        };
+        world.root.server().refuse_after(after, Error::NotFound);
+        let ran = world.run_with_streams(&["ps"], streams);
+        assert_eq!((ran.result, ran.errors.as_str()), (0, ""), "{after}");
+        // The names of the columns, four servers and `ps`.
+        assert_eq!(ran.out.lines().count(), 6, "{}", ran.out);
+    }
 }
 
 #[test]
@@ -97,12 +118,13 @@ fn an_error_of_the_root_program_is_no_empty_table() {
         stdout: stream_at("terminal/1", OUTPUT),
         stderr: stream_at("terminal/1", ERRORS),
     };
-    // `ps` has asked for the first program, its name and its time when the second one fails.
+    // For each program, `ps` asks for its number, its name, its time and its mark.
     for (tool, after, what) in [
         ("ps", 0, "the list of programs"),
         ("ps", 1, "the list of programs"),
         ("ps", 2, "the list of programs"),
         ("ps", 3, "the list of programs"),
+        ("ps", 4, "the list of programs"),
         ("free", 0, "the RAM"),
     ] {
         world.root.server().refuse_after(after, Error::NotAllowed);

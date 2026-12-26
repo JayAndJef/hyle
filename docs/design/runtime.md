@@ -125,6 +125,7 @@ No call only looks at a slot. The runtime moves the capability to its own slot i
 | `unmap` | It goes from front to back. Only the first piece can be refused, because a range is split in two only there. So a failure still means that nothing has changed |
 | `fill` | More than 64 Pages take several requests. No request undoes a `fill`, so after a failure the new program must be stopped |
 | `map_device` | More than 256 Pages take several requests. The first piece can be anywhere, and the others must come right behind it. If one fails, those before it are undone. `unmap_device` gives all of it back |
+| `mark_untrusted` | The root program answers `NotFound` if the processor offers no protection, and also if the program is not one of the caller's. Then `wait` tells the two apart: for a new program of the caller, it fails at once with `NotAllowed`. The result is a `MarkError`, with `NoProtection` as an error of its own |
 | `make_notification`, `make_reply`, `offer`, `connect` | They take an empty slot from `FreeSlots`, and give it back if the request fails |
 
 **`share` is never split.** Each request gives a share of its own with its own number, and a share cannot be ended alone. So more than 256 Pages are an `InvalidArgument`.
@@ -304,6 +305,7 @@ fn a_program_finds_its_number_again() {
 | What the root program was asked | `root.server().requests()` |
 | Which programs a server watches | `root.server().watched(number)` |
 | Who has created a program, for a server that asks | `root.server().set_creator(program, creator)` |
+| A processor without protection from untrusted programs | `root.server().lack_protection()` |
 | A program that talks to several servers | `Network` |
 
 `user/example/tests/server.rs` has a complete example. `user/log/tests/server.rs` shows how to test a server that drives a device: the device is behind a trait.

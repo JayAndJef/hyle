@@ -18,7 +18,7 @@ use crate::arch::x86_64::io_apic::IoApics;
 use crate::arch::x86_64::iommu::Iommus;
 use crate::arch::x86_64::serial::{Serial, report};
 use crate::arch::x86_64::vectors::VectorRegisters;
-use crate::arch::x86_64::{apic, cpu, halt, port};
+use crate::arch::x86_64::{apic, cpu, halt, port, protection};
 use crate::boot::Booted;
 use crate::cell::KernelCell;
 
@@ -215,7 +215,13 @@ impl State {
 
     /// Chooses which Thread runs now, and prepares the CPU for it. Returns its
     /// registers.
+    ///
+    /// Only this decides what the assembly code does for an untrusted program at the next
+    /// return, and at the next entry. A call that is answered without it, such as a debug
+    /// call, returns to the same Thread, so everything stays as it is.
     fn choose(&mut self) -> Registers {
+        // The kernel may sleep now.
+        protection::leave_program();
         let words = loop {
             // `registers` finds the Thread that `schedule` has chosen.
             if self.core.schedule().is_some()
@@ -234,6 +240,9 @@ impl State {
         let (registers, bases) = Registers::from_words(&words);
         cpu::clear_segments();
         cpu::set_bases(bases);
+        // The processor forgets its guesses only in `resume`. Code of the compiler comes
+        // before that, and its returns and jumps would fill them again.
+        protection::set_next(self.core.protect_next());
         registers
     }
 
@@ -317,22 +326,33 @@ fn stop_computer(registers: &Registers) -> ! {
     exit(debug_exit::Outcome::Failure);
 }
 
-/// Handles the two debug calls, which exist only with the feature `testing`. Returns
-/// `false` if this is another call.
+/// Handles the debug calls, which exist only with the feature `testing`. Returns `false` if
+/// this is another call.
 fn debug_call(registers: &mut Registers) -> bool {
     let argument = registers.rdi;
     match registers.rax {
         number::DEBUG_WRITE => {
             Serial::send(argument.to_le_bytes()[0]);
-            registers.rax = 0;
-            // As for every other call, so that tests find what is specified.
-            let bases = cpu::bases();
-            cpu::clear_segments();
-            cpu::set_bases(bases);
+            answer_debug_call(registers);
+            true
+        }
+        #[cfg(feature = "testing")]
+        number::DEBUG_FORGOTTEN => {
+            [registers.rdi, registers.rsi] = protection::counts();
+            answer_debug_call(registers);
             true
         }
         number::DEBUG_EXIT if argument == 0 => exit(debug_exit::Outcome::Success),
         number::DEBUG_EXIT => exit(debug_exit::Outcome::Failure),
         _ => false,
     }
+}
+
+/// Says that a debug call has succeeded, and changes what every other call changes too, so that
+/// tests find what is specified.
+fn answer_debug_call(registers: &mut Registers) {
+    registers.rax = 0;
+    let bases = cpu::bases();
+    cpu::clear_segments();
+    cpu::set_bases(bases);
 }

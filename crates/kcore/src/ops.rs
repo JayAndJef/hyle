@@ -13,7 +13,7 @@ use crate::device::Devices;
 use crate::iommu::connections::Connections;
 use crate::iommu::is_refused;
 use crate::machine::{Machine, REGISTERS, VECTOR_BYTES};
-use crate::mem::Window;
+use crate::mem::{Window, limit};
 use crate::paging::{self, ENTRIES, Place};
 use crate::slot::{Links, SlotAddr, clear_slot, load_cap, load_links, store_cap, store_used};
 use crate::thread::{self, Priority, Scheduler, State};
@@ -158,6 +158,27 @@ pub enum BootObject {
     Thread,
     /// An AddressSpace whose entries for programs the kernel has already filled.
     AddressSpace,
+}
+
+/// What the kernel must do to protect others from the Thread that runs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct Protect {
+    /// Let the processor forget its guesses before the Thread runs. Another one has run since
+    /// it last did, or it has never run.
+    pub forget: bool,
+    /// The Thread is untrusted. When the kernel is entered next, the processor must forget
+    /// its guesses before the first jump that depends on them. Its buffers must be cleared
+    /// before each return to the Thread, if this processor needs that.
+    pub is_marked: bool,
+}
+
+impl Protect {
+    /// For a Thread without a mark.
+    const NOTHING: Self = Self {
+        forget: false,
+        is_marked: false,
+    };
 }
 
 /// All kernel objects and the capabilities for them.
@@ -423,15 +444,19 @@ impl Core {
     /// # Errors
     /// As [`Core::slot`], for each of the slots.
     pub fn slots(&self, table: SlotAddr, first: u64, count: Count) -> Result<Slots, Error> {
-        let slots = Slots {
-            first: self.slot(table, first)?,
-            count,
-        };
+        let start = self.slot(table, first)?;
         // `count` is at least 1. If the last slot exists, so do all before it.
         let others = count.get().saturating_sub(1);
         let last = first.checked_add(others).ok_or(Error::InvalidSlot)?;
-        self.slot(table, last)?;
-        Ok(slots)
+        let last = self.slot(table, last)?;
+        // The number of the last one is limited now, also in a wrong guess. It is 0 then, so
+        // nothing is left between both, and only one slot counts.
+        let bytes = last.address().raw().saturating_sub(start.address().raw());
+        let count = Count((bytes / SlotAddr::SIZE).saturating_add(1));
+        Ok(Slots {
+            first: start,
+            count,
+        })
     }
 
     /// Finds slot 1, 2 or 3 of the Thread that the capability in `thread` names.
@@ -887,7 +912,8 @@ impl Core {
     }
 
     /// Puts a copy of the capability in `source` into slot `index` of a Thread.
-    /// Deletes what the slot held before.
+    /// Deletes what the slot held before. If the current Thread is untrusted, so is this one
+    /// from now on.
     ///
     /// # Errors
     /// In this order: `InvalidSlot` if `index` is not 1, 2 or 3, `EmptySlot` or
@@ -900,6 +926,7 @@ impl Core {
     pub fn attach(&mut self, thread: SlotAddr, index: u64, source: SlotAddr) -> Result<(), Error> {
         check_attach_index(index)?;
         let target = self.thread_slot(thread, index)?;
+        let changed = self.thread(thread)?;
         let is_right_kind = match self.cap(source) {
             Cap::Empty => return Err(Error::EmptySlot),
             Cap::CapTable { .. } => index == 1,
@@ -920,7 +947,19 @@ impl Core {
         // This can make an object dying, but it empties no other slot. So
         // `source` still holds its capability afterwards.
         self.delete(target);
-        self.copy(source, target, Rights::ALL, 0)
+        self.copy(source, target, Rights::ALL, 0)?;
+        // It can now run what the current Thread has prepared.
+        self.pass_mark_on(changed);
+        Ok(())
+    }
+
+    /// Marks a Thread as untrusted if the current one is. No other one than the current one can run
+    /// now, so the mark counts from its next turn on.
+    fn pass_mark_on(&mut self, thread: PhysAddr) {
+        let is_marked = |current| thread::is_marked(&self.mem, current);
+        if self.current().is_some_and(is_marked) {
+            thread::mark(&mut self.mem, thread);
+        }
     }
 
     /// Prepares a Stopped Thread to run from the address `entry`, with `stack` as
@@ -952,6 +991,24 @@ impl Core {
         Ok(())
     }
 
+    /// Marks a Stopped Thread as untrusted. Nothing takes the mark away. Changes nothing if
+    /// it has one already.
+    ///
+    /// # Errors
+    /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread, then `NotStopped`, then
+    /// `NoProtection` if this processor cannot protect others from the Thread.
+    pub fn distrust(&mut self, thread: SlotAddr) -> Result<(), Error> {
+        let thread = self.thread(thread)?;
+        if thread::load_state(&self.mem, thread) != State::Stopped {
+            return Err(Error::NotStopped);
+        }
+        if !self.machine.can_protect {
+            return Err(Error::NoProtection);
+        }
+        thread::mark(&mut self.mem, thread);
+        Ok(())
+    }
+
     /// Changes the priority of a Thread. A Ready one goes to the back of its new
     /// queue. Does not compare with the caller's priority: `calls` does that.
     ///
@@ -965,8 +1022,8 @@ impl Core {
     }
 
     /// Makes a Stopped Thread Ready, at the back of its queue and with a new turn. If it
-    /// uses no share, it gets the one that the current Thread uses itself. Does nothing
-    /// for any other Thread.
+    /// uses no share, it gets the one that the current Thread uses itself. If the current
+    /// one is untrusted, it gets that mark too. Does nothing for any other Thread.
     ///
     /// # Errors
     /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread, then
@@ -1132,6 +1189,25 @@ impl Core {
         thread::load_vectors(&self.mem, thread, &self.machine.vectors, buffer);
         self.watched.owner = Some(thread);
         Some(thread::load_size(&self.mem, thread))
+    }
+
+    /// Says what the kernel must do to protect others from the current Thread, and notes that
+    /// it runs now. The kernel calls this once after [`Core::schedule`] has chosen a Thread,
+    /// and does what the answer says before a program runs.
+    ///
+    /// Without a current Thread, there is nothing to do, and the last Thread that ran stays
+    /// the last one: the processor learns nothing from programs while it sleeps.
+    pub fn protect_next(&mut self) -> Protect {
+        let Some(thread) = self.current() else {
+            return Protect::NOTHING;
+        };
+        let is_marked = thread::is_marked(&self.mem, thread);
+        let is_same = self.watched.last == Some(thread);
+        self.watched.last = Some(thread);
+        Protect {
+            forget: is_marked && !is_same,
+            is_marked,
+        }
     }
 
     /// Returns the Thread whose vector registers the processor holds.
@@ -1391,8 +1467,11 @@ pub(crate) const fn check_attach_index(index: u64) -> Result<(), Error> {
 }
 
 /// Returns slot `index` of a container, or `InvalidSlot` if there is none.
-const fn slot_in(object: PhysAddr, container: Container, index: u64) -> Result<SlotAddr, Error> {
-    if index >= 1 && index <= container.last_slot() {
+fn slot_in(object: PhysAddr, container: Container, index: u64) -> Result<SlotAddr, Error> {
+    let last = container.last_slot();
+    if index >= 1 && index <= last {
+        // A wrong guess leads to the header, which belongs to the same container.
+        let index = limit(index, last.saturating_add(1));
         Ok(SlotAddr::in_container(object, index))
     } else {
         Err(Error::InvalidSlot)
@@ -1405,7 +1484,7 @@ mod tests {
     use crate::invariants::check_all;
     use crate::mem::testing::{with_blocks, with_window};
     use crate::testing::{
-        Charge, DEVICES, INTERRUPTS, MACHINE, PORTS, Program, steps, with_program,
+        Charge, DEVICES, INTERRUPTS, MACHINE, PORTS, Program, steps, with_program, with_program_on,
     };
 
     /// Where the window starts in most tests: a multiple of 64 KiB.
@@ -1990,6 +2069,215 @@ mod tests {
             program.core.load_vectors(&mut [0; VECTOR_BYTES]);
             run(&mut program, 10);
             program.core.load_vectors(&mut [0; VECTOR_BYTES]);
+        });
+    }
+
+    /// What the kernel must do for the Thread that runs next.
+    const fn protect(forget: bool, is_marked: bool) -> Protect {
+        Protect { forget, is_marked }
+    }
+
+    /// Stops the Threads in the slots 2 and 10 to 12, lets the one in this slot run, and
+    /// returns what the kernel must do for it. Nobody passes a mark on, because none runs
+    /// when it is started.
+    fn switch_to(program: &mut Program, index: u64) -> Protect {
+        for other in [2, 10, 11, 12] {
+            let _ = program.core.stop(program.slot(other));
+        }
+        run(program, index);
+        program.core.protect_next()
+    }
+
+    #[test]
+    fn only_a_stopped_thread_can_be_marked() {
+        with_program(|mut program| {
+            program.make_thread(10, 40);
+            let distrust = |program: &mut Program, index| {
+                let slot = program.slot(index);
+                program.core.distrust(slot)
+            };
+            assert_eq!(distrust(&mut program, 50), Err(Error::EmptySlot));
+            assert_eq!(distrust(&mut program, 1), Err(Error::WrongKind));
+            assert_eq!(distrust(&mut program, 2), Err(Error::NotStopped));
+            assert_eq!(distrust(&mut program, 10), Ok(()));
+            // It can be marked twice.
+            assert_eq!(distrust(&mut program, 10), Ok(()));
+            program.core.start(program.slot(10)).unwrap();
+            assert_eq!(distrust(&mut program, 10), Err(Error::NotStopped));
+            program.check_rules();
+        });
+        let machine = Machine {
+            can_protect: false,
+            ..MACHINE
+        };
+        with_program_on(machine, |mut program| {
+            let thread = program.make_thread(10, 40);
+            for (index, error) in [
+                (50, Error::EmptySlot),
+                (1, Error::WrongKind),
+                (2, Error::NotStopped),
+                (10, Error::NoProtection),
+            ] {
+                let slot = program.slot(index);
+                assert_eq!(program.core.distrust(slot), Err(error));
+            }
+            assert!(!thread::is_marked(program.core.mem(), thread));
+        });
+    }
+
+    #[test]
+    fn a_mark_stays_and_is_passed_on() {
+        with_program(|mut program| {
+            // Each has a higher priority than the one that starts it, so it runs at once.
+            let threads = [10, 11, 12].map(|index| program.make_thread(index, 31 + index));
+            let slots = [10, 11, 12].map(|index| program.slot(index));
+            let marks = |program: &Program| {
+                threads.map(|thread| thread::is_marked(program.core.mem(), thread))
+            };
+            program.core.distrust(slots[0]).unwrap();
+            // The first program has no mark to pass on, and takes none away.
+            program.core.start(slots[0]).unwrap();
+            program.core.stop(slots[0]).unwrap();
+            let entry = ProgramAddr::new(0x1000).unwrap();
+            program.core.set_registers(slots[0], entry, 0, 0).unwrap();
+            program.core.attach(slots[0], 1, program.table).unwrap();
+            assert_eq!(marks(&program), [true, false, false]);
+            // The one that is started by a marked one marks the next.
+            run(&mut program, 10);
+            program.core.start(slots[1]).unwrap();
+            assert_eq!(marks(&program), [true, true, false]);
+            run(&mut program, 11);
+            program.core.start(slots[2]).unwrap();
+            assert_eq!(marks(&program), [true, true, true]);
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn attach_passes_the_mark_on_in_every_state() {
+        with_program(|mut program| {
+            program.make_thread(10, 41);
+            let others = [11, 12].map(|index| program.make_thread(index, 40));
+            let slots = [10, 11, 12].map(|index| program.slot(index));
+            let marks = |program: &Program| {
+                others.map(|thread| thread::is_marked(program.core.mem(), thread))
+            };
+            program.core.start(slots[2]).unwrap();
+            // The first program has no mark.
+            program.core.attach(slots[2], 1, program.table).unwrap();
+            assert_eq!(marks(&program), [false, false]);
+            program.core.distrust(slots[0]).unwrap();
+            run(&mut program, 10);
+            // One that fails passes nothing on. This is no AddressSpace.
+            let wrong = program.core.attach(slots[1], 2, program.table);
+            assert_eq!(wrong, Err(Error::WrongKind));
+            assert_eq!(marks(&program), [false, false]);
+            // The first one is Stopped, and the second one Ready.
+            program.core.attach(slots[1], 1, program.table).unwrap();
+            assert_eq!(marks(&program), [true, false]);
+            program.core.attach(slots[2], 1, program.table).unwrap();
+            assert_eq!(marks(&program), [true, true]);
+            program.check_rules();
+        });
+    }
+
+    #[test]
+    fn starting_a_thread_that_is_not_stopped_marks_nothing() {
+        with_program(|mut program| {
+            program.make_thread(10, 41);
+            let other = program.make_thread(11, 40);
+            let [marked, slot] = [10, 11].map(|index| program.slot(index));
+            program.core.distrust(marked).unwrap();
+            program.core.start(slot).unwrap();
+            run(&mut program, 10);
+            program.core.start(slot).unwrap();
+            assert!(!thread::is_marked(program.core.mem(), other));
+            // One that cannot start gets no mark either.
+            program.core.stop(slot).unwrap();
+            let own_table = program.core.thread_slot(slot, 1).unwrap();
+            program.core.delete(own_table);
+            assert_eq!(program.core.start(slot), Err(Error::NotConfigured));
+            assert!(!thread::is_marked(program.core.mem(), other));
+        });
+    }
+
+    #[test]
+    fn the_processor_forgets_only_before_a_marked_thread_after_another() {
+        with_program(|mut program| {
+            for index in [10, 11, 12] {
+                program.make_thread(index, 40);
+            }
+            for index in [10, 11] {
+                program.core.distrust(program.slot(index)).unwrap();
+            }
+            assert_eq!(program.core.protect_next(), protect(false, false));
+            // Threads 10 and 11 are marked, and 2 and 12 are not.
+            for (index, expected) in [
+                (10, protect(true, true)),
+                (10, protect(false, true)),
+                (12, protect(false, false)),
+                (2, protect(false, false)),
+                (10, protect(true, true)),
+                (11, protect(true, true)),
+                (10, protect(true, true)),
+                (10, protect(false, true)),
+            ] {
+                assert_eq!(switch_to(&mut program, index), expected, "{index}");
+                // Nobody else has run if the kernel asks again.
+                let again = protect(false, expected.is_marked);
+                assert_eq!(program.core.protect_next(), again);
+            }
+            // While the processor sleeps, it learns nothing from programs.
+            program.core.stop(program.slot(10)).unwrap();
+            assert_eq!(program.core.current(), None);
+            assert_eq!(program.core.protect_next(), protect(false, false));
+            assert_eq!(switch_to(&mut program, 10), protect(false, true));
+        });
+    }
+
+    #[test]
+    fn a_thread_that_ran_without_a_mark_can_get_one() {
+        with_program(|mut program| {
+            program.make_thread(10, 40);
+            assert_eq!(switch_to(&mut program, 10), protect(false, false));
+            program.core.stop(program.slot(10)).unwrap();
+            program.core.distrust(program.slot(10)).unwrap();
+            // Nobody else has run in between.
+            assert_eq!(switch_to(&mut program, 10), protect(false, true));
+            assert_eq!(switch_to(&mut program, 2), protect(false, false));
+            assert_eq!(switch_to(&mut program, 10), protect(true, true));
+        });
+    }
+
+    #[test]
+    fn the_death_of_another_thread_changes_nothing() {
+        with_program(|mut program| {
+            program.make_thread(10, 40);
+            program.make_thread(11, 40);
+            program.core.distrust(program.slot(10)).unwrap();
+            assert_eq!(switch_to(&mut program, 10), protect(true, true));
+            program.core.delete(program.slot(11));
+            assert_eq!(program.core.sweep(&mut steps(100)), Progress::Done);
+            assert_eq!(program.core.protect_next(), protect(false, true));
+        });
+    }
+
+    #[test]
+    fn a_new_thread_at_the_same_address_is_another_one() {
+        with_program(|mut program| {
+            let old = program.make_thread(10, 40);
+            program.core.distrust(program.slot(10)).unwrap();
+            assert_eq!(switch_to(&mut program, 10), protect(true, true));
+            program.core.delete(program.slot(10));
+            // Nobody else runs before the new one does.
+            while program.core.sweep(&mut steps(100)) != Progress::Done {}
+            let revoked = program.core.revoke(program.slot(4), &mut steps(100));
+            assert_eq!(revoked, Ok(Progress::Done));
+            assert_eq!(program.make_thread(10, 40), old);
+            assert!(!thread::is_marked(program.core.mem(), old));
+            program.core.distrust(program.slot(10)).unwrap();
+            assert_eq!(switch_to(&mut program, 10), protect(true, true));
+            program.check_rules();
         });
     }
 

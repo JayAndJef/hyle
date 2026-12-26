@@ -325,6 +325,7 @@ One list has an entry of 4,440 bytes for each place, and never grows.
 | Its name for people, if it has one | The name of `init` is `init`, and nothing else follows from a name |
 | The number of the share of the processor's time that it uses | It is copied from the creator when the program is made. See [below](#shares-of-the-processors-time) |
 | Whether it may look at others | Only `init` can do that at first. `allow_inspect` passes it on, before the program runs |
+| Whether it is untrusted | It is copied from the creator, or comes from `mark_untrusted`. See [below](#untrusted-programs) |
 | Whether it has ports, and up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
 | Up to 8 ranges of device memory that it may use | All programs with such ranges are linked in one list, so that `give_memory` finds out whether a Page belongs to somebody already. Only `init` can make this list longer |
 | Up to 32 places of servers | Each is linked with the other connections to the same server, so its clients are found too |
@@ -366,6 +367,33 @@ Example: `shell/1` has crashed. `init` gives the next one 125 thousandths, and t
 | `init` lets it begin | `use_share(thread of 30, 14)`, `start` | 920 |
 | 30 creates 31 and lets it begin | `use_share(thread of 31, 14)`, `start` | 920 |
 | 30 crashes. 31 is stopped and cleaned up, and then 30 | `set_share(14, 0)` | 795 |
+
+## Untrusted programs
+
+[Untrusted programs](../spec/untrusted-programs.md) have a mark in the kernel, at their Thread. `programs` notes who has one, and `ProgramMachine::distrust` sets it. **A Thread gets its mark as soon as it is known that its program is untrusted, and not only when it starts:**
+
+| Who is marked | When |
+|---|---|
+| A program of an untrusted one | In `create`, right after its Thread is made |
+| A program that its creator marks with `mark_untrusted` | When this request comes. Only a new program can be marked |
+
+So `begin` does not have to think of it. If anything fails before `begin`, the Thread has its mark all the same, and never runs. If the kernel refuses `distrust`, the root program stops, as for every action.
+
+**No mark stays at a place.** The end of a program destroys its Thread, and the next one at this place gets a new Thread and a new note. `init` is not marked, because nobody has created it. A program that `init` starts again after a crash is a new one, so it has no mark either.
+
+**`mark_untrusted` never has to look further down in the family,** because only a new program can be marked, and it has created nobody yet.
+
+Whether the kernel can protect others is in the boot information, and `can_protect` returns it. If it cannot, nobody ever has a mark, and `distrust` is never called.
+
+Example: the shell (8) starts `/home/game`, and that starts `ls`.
+
+| Step | Calls to the kernel | Untrusted |
+|---|---|---|
+| 8 creates program 20 | None about marks | |
+| 8 calls `mark_untrusted(20)` | `distrust(thread of 20)` | 20 |
+| 8 lets it begin | `use_share`, `start` | 20 |
+| 20 creates program 21, for `ls` | `distrust(thread of 21)` | 20 and 21 |
+| 20 lets it begin | `use_share`, `start` | 20 and 21 |
 
 ## Between `programs` and the loop
 

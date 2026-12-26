@@ -2,7 +2,8 @@
 //!
 //! **A computer that is busy must not fail these tests.** The computer that runs QEMU can stop
 //! it for a moment at any time. That makes signals late, but never early. So "too early" fails
-//! at once, and "too late" only if every try was late.
+//! at once, and "too late" only if every try was late. With a steady counter, as with KVM, the best
+//! try must be [exact to 2 ms](Clock::latest).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -135,6 +136,16 @@ impl Clock {
         assert_eq!(kernel::wait(self.bell), Ok(OTHER));
     }
 
+    /// Returns when the best of all tries must be over, if the timer is set for `wanted`. Without
+    /// KVM, QEMU imitates the processor and is slow, so `without_kvm` counts.
+    const fn latest(&self, wanted: u64, without_kvm: u64) -> u64 {
+        if self.is_steady {
+            wanted + 2 * MILLISECOND
+        } else {
+            without_kvm
+        }
+    }
+
     /// Nobody can run while this Thread waits, so the processor sleeps. The timer wakes it.
     fn wakes_a_sleeping_processor(&self) {
         let mut best = u64::MAX;
@@ -147,7 +158,8 @@ impl Clock {
             best = best.min(passed);
         }
         say!("ktest: the timer signals after 3 ms, at best {best} ns after the call");
-        assert!(best < 10 * MILLISECOND, "always far too late: {best} ns");
+        let latest = self.latest(3 * MILLISECOND, 10 * MILLISECOND);
+        assert!(best < latest, "always too late: {best} ns");
     }
 
     /// Each signal belongs to one `set_timer`. The second one comes as exactly as the first.
@@ -300,7 +312,9 @@ impl Clock {
         }
         say!("ktest: next to a Thread that computes, 2 ms take {best} ns at best");
         assert!(has_computed, "the other Thread never ran");
-        assert!(best < 7 * MILLISECOND, "only the end of a turn helps");
+        // At 7 ms, only the end of a turn would help.
+        let latest = self.latest(2 * MILLISECOND, 7 * MILLISECOND);
+        assert!(best < latest, "always too late: {best} ns");
         assert_eq!(kernel::stop(other), Ok(()));
     }
 }

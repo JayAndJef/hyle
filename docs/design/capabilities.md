@@ -99,7 +99,7 @@ For a PageTable, AddressSpace or DeviceSpace, the mark goes into the second half
 | File | Holds | Unsafe code |
 |---|---|---|
 | `addr.rs` | `PhysAddr`, `ProgramAddr`, `SizeBits` | No |
-| `mem.rs` | `Window` | Yes, only here |
+| `mem.rs` | `Window`, and [`limit`](threads.md#numbers-that-choose-a-place) | Yes, only here |
 | `cap.rs` | `Cap`, `Rights`, `ObjectType`, and how a capability is stored | No |
 | `slot.rs` | `SlotAddr`, loading and storing slots | No |
 | `tree.rs` | Inserting, removing and moving slots in the tree | No |
@@ -110,6 +110,7 @@ For a PageTable, AddressSpace or DeviceSpace, the mark goes into the second half
 | `boot.rs` | Which RAM becomes what at boot: arithmetic only | No |
 | `elf.rs` | Reading the file of the first program | No |
 | `machine.rs`, `thread.rs`, `queue.rs`, `ring.rs`, `paging.rs`, `clock.rs` | [Threads and address spaces](threads.md) | No |
+| `processor.rs` | [Whether untrusted programs are possible](threads.md#which-processors-are-good-enough) | No |
 | `share.rs`, `request.rs` | [Processor time](processor-time.md) | No |
 | `message.rs` | [Messages](messages.md) | No |
 | `device.rs`, `acpi.rs`, `bytes.rs` | [Devices](devices.md) | No |
@@ -254,6 +255,7 @@ It needs no extra memory. It is slow, because step 2 takes time that grows with 
 **What it cannot see:**
 
 - What the IOMMUs remember, and what is in their tables. It only knows what `kcore` has asked for (rule 31).
+- What the processor has forgotten (rule 32). It only sees that the last Thread that ran is live.
 - Rule 2 is about a change, not a state.
 - A capability for an object without slots, such as an Endpoint, still looks valid if the object was finished too early.
 - A copy that became a sibling of its source instead of a child looks like an ordinary tree.

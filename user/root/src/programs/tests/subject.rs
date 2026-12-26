@@ -26,6 +26,8 @@ pub(super) struct Computer {
     /// 4,096. The limits then nearly always run out first, so some tests have fewer.
     pub(super) places: u64,
     pub(super) avx512: bool,
+    /// Whether the kernel can protect others from untrusted programs.
+    pub(super) protects: bool,
     /// The Untypeds of device memory, by their addresses: the start, and the size as a power
     /// of two.
     pub(super) devices: &'static [(u64, u64)],
@@ -113,6 +115,8 @@ pub(super) struct Thread {
     pub(super) started: Option<(u64, u64, u64)>,
     /// The number of its share of the processor's time.
     pub(super) share: Option<u64>,
+    /// Whether the kernel protects others from it.
+    pub(super) is_untrusted: bool,
 }
 
 /// What the kernel has at the moment. Programs are named by their numbers.

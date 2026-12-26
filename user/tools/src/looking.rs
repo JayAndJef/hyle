@@ -65,6 +65,12 @@ fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 7]>, Failure> {
             Err(Failure::Error(Error::NotFound)) => None,
             Err(failure) => return Err(failure),
         };
+        let is_untrusted = match root.is_untrusted(note.program) {
+            Ok(is_untrusted) => is_untrusted,
+            Err(Failure::Error(Error::NotFound)) => false,
+            Err(failure) => return Err(failure),
+        };
+        let mark = if is_untrusted { "!" } else { "" };
         let (share, seconds) = share(note.program, time);
         let state = match note.state {
             ProgramState::New => "new",
@@ -75,7 +81,7 @@ fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 7]>, Failure> {
         rows.push([
             number.to_string(),
             note.creator.map_or(0, ProgramNumber::get).to_string(),
-            state.into(),
+            format!("{state}{mark}"),
             kib(note.pages),
             share,
             seconds,

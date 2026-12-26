@@ -22,6 +22,7 @@ use crate::arch::x86_64::entry::register_format;
 use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::iommu::Iommus;
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
+use crate::arch::x86_64::protection;
 use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
@@ -201,6 +202,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         }
     }
     cpu::allow_no_execute();
+    let can_protect = prepare_protection();
 
     let mut ram = FreeRam::new();
     let mut all_blocks = [const {
@@ -292,6 +294,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         turn: clock.ticks_per_second() / TURNS_PER_SECOND,
         message_address: MESSAGES | u64::from(processor) << 12,
         first_vector: apic::FIRST_DEVICE,
+        can_protect,
     };
     let wiring = io_apics.wiring();
     Ok(Booted {
@@ -303,6 +306,29 @@ pub fn prepare() -> Result<Booted, Failure> {
         turn: machine.turn,
         clock,
     })
+}
+
+/// Lets the CPU guess as little as possible for the kernel, and finds out whether others can be
+/// protected from untrusted programs. Writes a line about it.
+fn prepare_protection() -> bool {
+    let facts = cpu::facts();
+    cpu::limit_guesses(facts.settings());
+    match facts.protection() {
+        Ok(protection) => {
+            protection::prepare(protection);
+            let buffers = if protection.clears_buffers {
+                "are cleared"
+            } else {
+                "need no clearing"
+            };
+            report!("locOS: untrusted programs are kept apart, and buffers {buffers}");
+            true
+        }
+        Err(reason) => {
+            report!("locOS: no protection from untrusted programs: {reason}");
+            false
+        }
+    }
 }
 
 /// Finds the addresses that belong to devices, and that programs may use. The registers
@@ -583,7 +609,7 @@ fn build_core(
             Some(Kind::Amd) => 1,
             Some(Kind::Intel { .. }) => 2,
         },
-        protection: 0,
+        protection: u64::from(machine.can_protect),
         pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],

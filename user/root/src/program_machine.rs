@@ -115,10 +115,17 @@ pub trait ProgramMachine: Machine {
     /// Says whether the processor has AVX-512.
     fn has_avx512(&self) -> bool;
 
+    /// Says whether the kernel can protect others from untrusted programs on this processor.
+    fn can_protect(&self) -> bool;
+
     /// Makes the Thread of a program in this frame, with the CapTable and the AddressSpace
     /// that `Memory` has made for the same place. Its faults go to the Endpoint of the root
     /// program, with [`Badge::Fault`](protocol::Badge::Fault). It does not run yet.
     fn make_thread(&mut self, frame: Frame, place: Place, thread: NewThread);
+
+    /// Marks the Thread of a new program as untrusted. This comes at most once, before
+    /// [`start`](Self::start), and only if the kernel [can protect](Self::can_protect) others.
+    fn distrust(&mut self, place: Place);
 
     /// Puts a capability for the Endpoint of the root program into slot 1 of a new program,
     /// with the rights Write and Extra and this number as the badge.

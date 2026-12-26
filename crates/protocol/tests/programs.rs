@@ -49,8 +49,10 @@ const GIVE_SHARE: u64 = 0x2_002e;
 const TIME_OF: u64 = 0x2_002f;
 const GIVE_DEVICE: u64 = 0x2_0030;
 const INTERRUPT_MESSAGE: u64 = 0x2_0031;
+const MARK_UNTRUSTED: u64 = 0x2_0032;
+const IS_UNTRUSTED: u64 = 0x2_0033;
 
-const LABELS: [u64; 33] = [
+const LABELS: [u64; 35] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -84,6 +86,8 @@ const LABELS: [u64; 33] = [
     TIME_OF,
     GIVE_DEVICE,
     INTERRUPT_MESSAGE,
+    MARK_UNTRUSTED,
+    IS_UNTRUSTED,
 ];
 
 /// The part that is free for `map`.
@@ -224,6 +228,7 @@ fn expected_error(message: &Message) -> Option<Error> {
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
         DEVICE_IS_OFF | TIME_OF | INTERRUPT_MESSAGE => 1,
+        MARK_UNTRUSTED | IS_UNTRUSTED => 1,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
         GIVE_INTERRUPT | GIVE_SHARE | GIVE_DEVICE => 2,
         FILL | ALLOW | SET_NAME => 4,
@@ -349,7 +354,7 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
             (3, words[..3] == [0; 3] || (is_place && ends))
         }
         DEVICE_IS_OFF => (1, true),
-        GIVE_DEVICE => (1, first <= 1),
+        GIVE_DEVICE | IS_UNTRUSTED => (1, first <= 1),
         INTERRUPT_MESSAGE => (2, true),
         TIME_OF => {
             let is_share = (1..=HIGHEST).contains(&first) && (1..=1000).contains(&second);
@@ -669,6 +674,26 @@ fn requests() -> Vec<(Request, Message)> {
         ),
         (interrupt_message(128), INTERRUPT_MESSAGE, [128, 0, 0, 0]),
         (interrupt_message(175), INTERRUPT_MESSAGE, [175, 0, 0, 0]),
+        (
+            Request::MarkUntrusted { program: 0 },
+            MARK_UNTRUSTED,
+            [0; 4],
+        ),
+        (
+            Request::MarkUntrusted { program: u64::MAX },
+            MARK_UNTRUSTED,
+            [u64::MAX, 0, 0, 0],
+        ),
+        (
+            Request::IsUntrusted { program: 2 },
+            IS_UNTRUSTED,
+            [2, 0, 0, 0],
+        ),
+        (
+            Request::IsUntrusted { program: u64::MAX },
+            IS_UNTRUSTED,
+            [u64::MAX, 0, 0, 0],
+        ),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -701,7 +726,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 5));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 6));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -735,9 +760,11 @@ fn the_constants_are_those_of_the_page() {
         programs::TIME_OF,
         programs::GIVE_DEVICE,
         programs::INTERRUPT_MESSAGE,
+        programs::MARK_UNTRUSTED,
+        programs::IS_UNTRUSTED,
     ];
     // There are no operations 30 and 44.
-    let numbers = (16..=29).chain(31..=43).chain(45..=49);
+    let numbers = (16..=29).chain(31..=43).chain(45..=51);
     assert!(operations.into_iter().eq(numbers));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
@@ -896,6 +923,8 @@ fn every_wrong_value_gives_its_number() {
         (TIME_OF, [2, 0, 0, 0], 1..4),
         (GIVE_DEVICE, valid_device, 2..4),
         (INTERRUPT_MESSAGE, valid_message, 1..4),
+        (MARK_UNTRUSTED, [2, 0, 0, 0], 1..4),
+        (IS_UNTRUSTED, [2, 0, 0, 0], 1..4),
         (NEXT_GONE, [0; 4], 0..4),
         (SCREEN, [0; 4], 0..4),
         (GIVE_MEMORY, valid_memory, 3..4),
@@ -1086,7 +1115,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 5, 0, 0]),
+            without([2, 6, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1317,6 +1346,23 @@ fn every_answer_of_the_page_has_its_numbers() {
                 value: u64::MAX,
             },
             without([0xfee0_0000, u64::MAX, 0, 0]),
+        ),
+        (
+            Request::MarkUntrusted { program: 2 },
+            Answer::MarkUntrusted,
+            without([0; 4]),
+        ),
+        (
+            Request::IsUntrusted { program: 2 },
+            Answer::IsUntrusted { is_untrusted: true },
+            without([1, 0, 0, 0]),
+        ),
+        (
+            Request::IsUntrusted { program: 2 },
+            Answer::IsUntrusted {
+                is_untrusted: false,
+            },
+            without([0; 4]),
         ),
     ] {
         assert_eq!(answer.encode(), sent);

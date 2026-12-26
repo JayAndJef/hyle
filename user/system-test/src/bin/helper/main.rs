@@ -92,6 +92,7 @@ fn main(argument: u64) -> u64 {
         },
         Order::Settle => helper.settle(),
         Order::UseAvx512 => forbidden::use_avx512(),
+        Order::HaveChild => helper.have_child(),
     }
     0
 }

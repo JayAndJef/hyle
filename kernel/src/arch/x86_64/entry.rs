@@ -8,7 +8,7 @@ use core::arch::naked_asm;
 use kcore::machine::{REGISTERS, RegisterFormat};
 
 use super::tables::{USER_CODE, USER_DATA};
-use super::{cpu, stacks};
+use super::{cpu, protection, stacks};
 use crate::cell::KernelCell;
 
 /// The registers of what ran before the kernel was entered. The order is that of
@@ -137,7 +137,59 @@ impl Registers {
 /// before the kernel has a stack.
 static PROGRAM_STACK: KernelCell<u64> = KernelCell::new(0);
 
+/// The instructions that let the processor forget its guesses, as text for `naked_asm`. They
+/// change `rax`, `rcx`, `rdx` and the flags, and write below the stack pointer.
+///
+/// The first write is to MSR 49H (IBPB). On some processors, the targets of returns stay. Then
+/// 32 calls replace them: each goes past an `int3`, because a call to the next instruction does
+/// not count. The code that uses this puts `lfence` after it.
+macro_rules! forget {
+    () => {
+        concat!(
+            "mov ecx, 0x49\n",
+            "mov eax, 1\n",
+            "xor edx, edx\n",
+            "wrmsr\n",
+            count!("forgotten"),
+            "cmp byte ptr [rip + {needs_calls}], 0\n",
+            "je 5f\n",
+            ".rept 32\n",
+            "call 4f\n",
+            "int3\n",
+            "4:\n",
+            ".endr\n",
+            "add rsp, 32 * 8\n",
+            "5:\n",
+        )
+    };
+}
+
+/// The instruction that counts something for `debug_forgotten`. It exists only in kernels for
+/// tests.
+#[cfg(feature = "testing")]
+macro_rules! count {
+    ($count:literal) => {
+        concat!("inc qword ptr [rip + {", $count, "}]\n")
+    };
+}
+
+/// As above, but there is nothing to count.
+#[cfg(not(feature = "testing"))]
+macro_rules! count {
+    ($count:literal) => {
+        ""
+    };
+}
+
 /// Saves the other registers, calls the kernel and returns to the program.
+///
+/// If a marked Thread was running, the processor forgets its guesses here: before the first
+/// `call` and `ret`, and before the first jump to an address from a register or from RAM.
+///
+/// The processor can also guess wrongly whether a jump over the forgetting is taken, and then
+/// work ahead with the guesses that it should have forgotten. So `lfence` stands where both
+/// ways meet: nothing after it starts before the jump is decided. That is why programs
+/// without a mark come past it too.
 ///
 /// The stack pointer must be a multiple of 16 here once the registers are saved,
 /// as Rust code expects. The CPU aligns it before it saves anything.
@@ -164,25 +216,67 @@ extern "C" fn save_and_enter() -> ! {
         // turn off SMAP.
         "push 2",
         "popfq",
+        // No number from the program stays in a register, where a wrong guess in the
+        // kernel could use it.
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor esi, esi",
+        "xor edi, edi",
         "xor ebp, ebp",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
+        "cmp byte ptr [rip + {is_marked}], 0",
+        "je 2f",
+        forget!(),
+        "2:",
+        "lfence",
         "mov rdi, rsp",
         "call {enter}",
         "mov rdi, rsp",
         "jmp {resume}",
+        "int3",
+        is_marked = sym protection::IS_MARKED,
+        needs_calls = sym protection::NEEDS_CALLS,
+        #[cfg(feature = "testing")]
+        forgotten = sym protection::FORGOTTEN,
         enter = sym crate::state::enter,
         resume = sym resume,
     )
 }
 
-/// Continues a program with the given registers.
+/// Continues a program with the given registers. After an interrupt that came while the kernel
+/// slept, continues the kernel.
+///
+/// If the Thread is marked and another one has run, the processor first forgets its guesses.
+/// No `call`, `ret` or other such jump comes after that. If a wrong guess skips it, nothing is
+/// lost: `iretq` waits until every jump before it is decided.
+///
+/// `verw` clears the buffers for a marked Thread, if this processor needs that. It is the last
+/// instruction before `iretq`, because everything that the kernel reads or writes can fill
+/// them again. All registers have the program's values by then. So the test before it uses
+/// none, and `iretq` loads the flags that it changes.
 ///
 /// # Safety
-/// The registers must be those of a program and not of the kernel, and the
-/// current address space must be the program's.
+/// The registers must be those of a program, and the current address space the program's.
+/// Or they are those of the kernel as an interrupt has found them while it slept.
 #[unsafe(naked)]
 pub unsafe extern "C" fn resume(registers: *const Registers) -> ! {
     naked_asm!(
         "mov rsp, rdi",
+        "cmp byte ptr [rip + {forgets}], 0",
+        "je 2f",
+        "mov byte ptr [rip + {forgets}], 0",
+        forget!(),
+        "lfence",
+        "2:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -200,7 +294,22 @@ pub unsafe extern "C" fn resume(registers: *const Registers) -> ! {
         "pop rax",
         // The cause and the error code.
         "add rsp, 16",
+        "cmp byte ptr [rip + {clears}], 0",
+        "je 3f",
+        count!("cleared"),
+        "verw word ptr [rip + {selector}]",
+        "3:",
         "iretq",
+        // The processor must not guess that anything follows.
+        "int3",
+        forgets = sym protection::FORGETS,
+        clears = sym protection::CLEARS,
+        needs_calls = sym protection::NEEDS_CALLS,
+        selector = sym protection::SELECTOR,
+        #[cfg(feature = "testing")]
+        forgotten = sym protection::FORGOTTEN,
+        #[cfg(feature = "testing")]
+        cleared = sym protection::CLEARED,
     )
 }
 
@@ -220,6 +329,7 @@ extern "C" fn syscall() -> ! {
         "push 0",
         "push {cause}",
         "jmp {save}",
+        "int3",
         program_stack = sym PROGRAM_STACK,
         stack = sym stacks::MAIN,
         top = const stacks::MAIN_TOP,
@@ -237,6 +347,7 @@ extern "C" fn fault<const VECTOR: i32>() -> ! {
         "push 0",
         "push {vector}",
         "jmp {save}",
+        "int3",
         vector = const VECTOR,
         save = sym save_and_enter,
     )
@@ -248,6 +359,7 @@ extern "C" fn fault_with_code<const VECTOR: i32>() -> ! {
     naked_asm!(
         "push {vector}",
         "jmp {save}",
+        "int3",
         vector = const VECTOR,
         save = sym save_and_enter,
     )
@@ -270,6 +382,8 @@ extern "C" fn interrupts() -> ! {
         ".byte 0x68",
         ".long number",
         "jmp {save}",
+        // `.balign` puts more of them up to the next handler.
+        "int3",
         ".set number, number + 1",
         ".endr",
         first = const FAULT_COUNT,

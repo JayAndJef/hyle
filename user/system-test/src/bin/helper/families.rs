@@ -80,6 +80,18 @@ impl Helper {
         assert_eq!(usage(), before);
     }
 
+    /// Creates a program, and lets `init` look at it.
+    pub fn have_child(&mut self) {
+        self.exchange(5);
+        let limit = Limit::new(PROGRAM_PAGES).unwrap();
+        let child = self.root.create(limit, Priority::new(0).unwrap(), false);
+        let child = child.unwrap();
+        // Only `init` may ask, and not even its creator.
+        let refused = Err(failure(Error::NotAllowed));
+        assert_eq!(self.root.is_untrusted(child), refused);
+        self.fetch();
+    }
+
     /// Is the first program of a family of three generations. Returns the numbers of its
     /// children, as [`Order::Lead`] says.
     pub fn lead(&mut self, priority: u64) -> u64 {

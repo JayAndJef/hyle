@@ -14,7 +14,8 @@
 //! | 560 | The share that it uses, as a [`Stored`] |
 //! | 568 to 599 | The request that it works on. `request` describes them |
 //! | 600, 608 | Its place in the queue while it is Ready: see `queue` |
-//! | 616 to 639 | Not used, all zero |
+//! | 616 | Its mark: 1 if it is untrusted, otherwise 0 |
+//! | 624 to 639 | Not used, all zero |
 //! | 640 to the end | The vector registers, and zeros after them |
 //!
 //! `docs/spec/threads.md` specifies the order in which Threads run. The functions
@@ -27,7 +28,7 @@ use abi::Error;
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::ThreadSize;
 use crate::machine::{Machine, REGISTERS, RegisterFormat, VectorFormat};
-use crate::mem::Window;
+use crate::mem::{Window, limit};
 use crate::message;
 use crate::ops::{Budget, Progress};
 use crate::queue::{self, End, Group, Groups, Queues};
@@ -59,8 +60,13 @@ const MOVES_PER_SECOND: u64 = 20_000;
 
 /// Where the share is that it uses.
 const OWN: u64 = 560;
+/// Where its mark is. It is untrusted if this is not 0.
+const MARK: u64 = 616;
 /// Where the vector registers start.
 const FIRST_VECTOR: u64 = 640;
+
+/// How many priorities there are.
+const PRIORITIES: u64 = 64;
 
 /// How urgent a Thread is: from 0 to 63. The highest one runs first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,9 +80,10 @@ impl Priority {
     ///
     /// # Errors
     /// `InvalidPriority` if it is above 63.
-    pub const fn new(raw: u64) -> Result<Self, Error> {
+    pub fn new(raw: u64) -> Result<Self, Error> {
         if raw <= Self::HIGHEST.0 {
-            Ok(Self(raw))
+            // `Priority::index` chooses a queue with it.
+            Ok(Self(limit(raw, PRIORITIES)))
         } else {
             Err(Error::InvalidPriority)
         }
@@ -299,6 +306,22 @@ fn store_own_share(mem: &mut Window, thread: PhysAddr, share: Stored) {
     mem.write_word(thread.plus(OWN), share.raw());
 }
 
+/// Reports whether a Thread is marked as untrusted. Any number but 0 counts as the mark, so
+/// that a wrong value costs time and not protection.
+pub(crate) fn is_marked(mem: &Window, thread: PhysAddr) -> bool {
+    load_raw_mark(mem, thread) != 0
+}
+
+/// Reads the mark as it is stored. For `check_all`, which must not trust it.
+pub(crate) fn load_raw_mark(mem: &Window, thread: PhysAddr) -> u64 {
+    mem.read_word(thread.plus(MARK))
+}
+
+/// Marks a Thread as untrusted. Nothing takes that away.
+pub(crate) fn mark(mem: &mut Window, thread: PhysAddr) {
+    mem.write_word(thread.plus(MARK), 1);
+}
+
 /// Copies the vector registers of a Thread to the start of `buffer`.
 pub(crate) fn load_vectors(
     mem: &Window,
@@ -415,7 +438,8 @@ impl Scheduler {
     }
 
     /// Makes a Stopped Thread Ready, with a new turn. If it uses no share, it gets the one
-    /// that the current Thread uses itself. Leaves any other Thread as it is.
+    /// that the current Thread uses itself. If the current one is untrusted, so is this one
+    /// from now on. Leaves any other Thread as it is.
     pub(crate) fn start(&mut self, mem: &mut Window, thread: PhysAddr) {
         if load_state(mem, thread) != State::Stopped {
             return;
@@ -426,6 +450,11 @@ impl Scheduler {
         {
             let share = load_own_share(mem, caller);
             store_own_share(mem, thread, share);
+        }
+        if let Some(caller) = self.current
+            && is_marked(mem, caller)
+        {
+            mark(mem, thread);
         }
         self.join_with_new_turn(mem, thread);
     }

@@ -139,6 +139,7 @@ pub(super) struct Program {
     /// Its name from `set_name`, as the words of an answer.
     name: [u64; 3],
     inspects: bool,
+    is_untrusted: bool,
     /// Its own share of the processor's time: the amount, and how long it was used.
     time: Option<(u64, u64)>,
     /// Its ranges of device memory.
@@ -296,6 +297,8 @@ impl Model {
     fn add(&mut self, creator: u64, limit: u64, priority: u64) -> u64 {
         let number = self.next;
         self.next += 1;
+        let above = self.programs.get(&creator);
+        let is_untrusted = above.is_some_and(|above| above.is_untrusted);
         let program = Program {
             creator,
             limit,
@@ -322,6 +325,7 @@ impl Model {
             waits: None,
             name: [0; 3],
             inspects: false,
+            is_untrusted,
             time: None,
             devices: Vec::new(),
             ranges: 0,
@@ -742,7 +746,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 4, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 6, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -948,7 +952,21 @@ impl Model {
                     self.program(program).inspects = true;
                 }
             }
-            Request::NextProgram { .. } | Request::NameOf { .. } | Request::Memory
+            Request::MarkUntrusted { program } => {
+                let expected = match self.new_child(who, program) {
+                    Err(error) => fails(error),
+                    Ok(()) if !self.computer.protects => fails(Error::NotFound),
+                    Ok(()) => done,
+                };
+                Self::check(reply, &[expected]);
+                if reply == done {
+                    self.program(program).is_untrusted = true;
+                }
+            }
+            Request::NextProgram { .. }
+            | Request::NameOf { .. }
+            | Request::IsUntrusted { .. }
+            | Request::Memory
                 if !self.programs[&who].inspects =>
             {
                 Self::check(reply, &[fails(Error::NotAllowed)]);
@@ -965,6 +983,17 @@ impl Model {
                     Some(Ok(([first, second, third, 0], None)))
                 });
                 let mut allowed = Vec::from([name.unwrap_or(fails(Error::NotFound))]);
+                if !self.is_certain(program) {
+                    allowed.push(fails(Error::NotFound));
+                }
+                Self::check(reply, &allowed);
+            }
+            Request::IsUntrusted { program } => {
+                let mark = self.programs.get(&program).map(|program| {
+                    let words = [program.is_untrusted.into(), 0, 0, 0];
+                    Some(Ok((words, None)))
+                });
+                let mut allowed = Vec::from([mark.unwrap_or(fails(Error::NotFound))]);
                 if !self.is_certain(program) {
                     allowed.push(fails(Error::NotFound));
                 }
@@ -1259,8 +1288,12 @@ impl Model {
                     there
                 };
                 assert!(physical + pages * PAGE_SIZE <= DEVICE_END);
-                let others = self.drivers.values().flat_map(|driver| &driver.ranges);
-                for other in others {
+                // A limited device that is gone reaches nothing, so its RAM is free already.
+                let is_gone = |driver: &&Driver| {
+                    self.has_iommu() && !self.reached.contains_key(&driver.device)
+                };
+                let others = self.drivers.values().filter(|driver| !is_gone(driver));
+                for other in others.flat_map(|driver| &driver.ranges) {
                     let is_apart = !overlap((other.physical, other.pages), (physical, pages));
                     assert!(is_apart, "a device can still use {physical:#x}: {other:?}");
                 }
@@ -2021,6 +2054,8 @@ impl Model {
             let thread = &seen.threads[number];
             assert_eq!(thread.priority, program.priority);
             assert_eq!(thread.started.is_some(), program.has_begun);
+            let mark = (thread.is_untrusted, program.is_untrusted);
+            assert_eq!(mark.0, mark.1, "the mark of {number}");
             let objects = seen.objects.get(number);
             assert_eq!(objects.map_or(&[][..], |objects| objects), program.objects);
             assert_eq!(seen.ports.get(number), program.ports.as_ref());

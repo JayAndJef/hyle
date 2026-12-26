@@ -84,6 +84,8 @@ pub enum Problem {
     NoFile,
     /// The path leads to something that is no program.
     NoProgram(&'static str),
+    /// It is untrusted, and the kernel cannot protect others from it on this processor.
+    NoProtection,
     /// A request has failed.
     Failed(&'static str, Failure),
 }
@@ -93,7 +95,7 @@ impl Problem {
     pub const fn result(&self) -> u8 {
         match self {
             Self::NoCommand | Self::NoFile => 127,
-            Self::NoProgram(_) | Self::Failed(..) => NOT_STARTED,
+            Self::NoProgram(_) | Self::NoProtection | Self::Failed(..) => NOT_STARTED,
         }
     }
 }
@@ -104,6 +106,7 @@ impl fmt::Display for Problem {
             Self::NoCommand => f.write_str("there is no such command"),
             Self::NoFile => f.write_str("not found"),
             Self::NoProgram(why) => f.write_str(why),
+            Self::NoProtection => f.write_str("untrusted, and this processor offers no protection"),
             Self::Failed(step, failure) => write!(f, "{step}: {}", reason(*failure)),
         }
     }

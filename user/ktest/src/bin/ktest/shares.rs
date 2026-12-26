@@ -4,7 +4,9 @@
 //! arrives at the right Threads. The tests measure with the counter of the processor. If that
 //! one is steady, as with KVM, the kernel does so too. Then all times grow together if the host
 //! is busy, and a test sees that only if the host stops QEMU for a large part of a period. The
-//! limits leave room for that. They are far away from what would happen without shares.
+//! limits leave room for that. They are far away from what would happen without shares. Two tests
+//! also check the exact part with a steady counter: one of [`TRIES`] measurements must be
+//! [within 2 %](Stage::measure_exactly).
 //!
 //! **Without KVM, these tests need a host that is not busy.** The timer is the kernel's clock
 //! then. It stands still once it has reached 0, so the kernel loses the time for which the host
@@ -12,7 +14,7 @@
 
 use core::arch::naked_asm;
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::{BootInfo, SlotName, number, object};
 use ktest::kernel::{self, Message, read_counter};
@@ -23,6 +25,8 @@ use crate::kit::{HIGHEST, Kit, MAIN, SPACE, TABLE, UNTYPED};
 /// Runs all tests of this module.
 pub fn run(info: &BootInfo) {
     RATE.store(info.clock_rate, Ordering::Relaxed);
+    IS_STEADY.store(info.clock_is_steady == 1, Ordering::Relaxed);
+    one_thread_gets_the_spare_time();
     a_hundred_threads_against_one();
     a_client_pays_for_the_terminal();
     a_server_hangs();
@@ -48,10 +52,15 @@ const LOW: u64 = 5;
 
 /// How often the counter of the processor counts in one second.
 static RATE: AtomicU64 = AtomicU64::new(0);
+/// Whether that speed never changes.
+static IS_STEADY: AtomicBool = AtomicBool::new(false);
 /// When the measurement ends, as a value of the counter.
 static END: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The slot of the Notification that gets a signal then.
 static DONE: AtomicU64 = AtomicU64::new(0);
+
+/// How often a test measures again if the host may have disturbed it.
+const TRIES: u32 = 5;
 
 /// Returns how much the counter counts in so many thousandths of a second.
 fn ticks(milliseconds: u64) -> u64 {
@@ -138,6 +147,34 @@ impl Stage {
         parts
     }
 
+    /// Measures until the part of the share with this number is in the range `exact`, but at most
+    /// [`TRIES`] times. Without a steady counter, `rough` counts instead. Returns the last result.
+    ///
+    /// Each measurement takes 2 s. It can catch the time of one more period than it lasts, which is
+    /// then a twentieth too much.
+    fn measure_exactly(
+        &self,
+        number: usize,
+        exact: RangeInclusive<u64>,
+        rough: RangeInclusive<u64>,
+    ) -> [u64; USED] {
+        let is_steady = IS_STEADY.load(Ordering::Relaxed);
+        let (range, milliseconds) = if is_steady {
+            (exact, 2000)
+        } else {
+            (rough, 1000)
+        };
+        let mut parts = self.measure(milliseconds);
+        for _ in 1..TRIES {
+            if range.contains(&parts[number - 1]) {
+                break;
+            }
+            parts = self.measure(milliseconds);
+        }
+        expect("a share that is measured", parts[number - 1], range);
+        parts
+    }
+
     /// Ends all Threads, and takes the shares back.
     fn finish(self) {
         for number in (1..).take(USED) {
@@ -210,6 +247,15 @@ fn unpack(argument: u64) -> [SlotName; 4] {
 /// The slot that is always empty.
 const NONE: SlotName = SlotName::own(0);
 
+/// A program that computes alone gets nearly all of the time, however small its share is.
+fn one_thread_gets_the_spare_time() {
+    let mut stage = Stage::new([100, 0, 0, 0]);
+    stage.thread(1, TOOL, compute, 0);
+    let [one, ..] = stage.measure_exactly(1, 900..=1000, 600..=1000);
+    say!("ktest: one Thread with a tenth had {one} thousandths of the time alone");
+    stage.finish();
+}
+
 /// The first example of the specification: a terminal with one program keeps its share, however
 /// many programs compute in the other one.
 fn a_hundred_threads_against_one() {
@@ -217,10 +263,9 @@ fn a_hundred_threads_against_one() {
     stage.crowd(100, 1, TOOL);
     // It is the last one in the queue.
     stage.thread(2, TOOL, compute, 0);
-    let [many, one, ..] = stage.measure(1000);
+    // Its amount is 200. Without shares, it would have about 10.
+    let [many, one, ..] = stage.measure_exactly(2, 180..=220, A_FIFTH);
     say!("ktest: 100 Threads had {many} thousandths of the time, and one had {one}");
-    // Without shares, it would have about 10.
-    expect("one Thread against 100", one, A_FIFTH);
     expect("100 Threads against one", many, 600..=900);
     stage.finish();
 }

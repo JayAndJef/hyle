@@ -62,7 +62,17 @@ Two processor features back this up. **SMEP** stops the kernel from executing a 
 
 The kernel sets the control registers `cr0` and `cr4` completely, clears the register for extra segments (LDT), and turns `sysenter` off. What the firmware left in them could otherwise open a way into the kernel.
 
-**No defence:** the kernel maps all RAM in every address space. On processors with the Meltdown flaw, a program can read it. Newer ones do not have this flaw.
+**No defence:** the kernel maps all RAM in every address space. On processors with the Meltdown flaw, a program can read it. Newer ones do not have this flaw. The kernel [accepts no untrusted programs](../spec/untrusted-programs.md#if-the-processor-cannot-do-this) on those that have it.
+
+**Guesses of the processor** can lead the kernel to places that a program has chosen. `limit_guesses` switches on what the processor has against that for all programs. `kcore` says [what that is](threads.md#which-processors-are-good-enough), from the answers of `cpuid`:
+
+| Processor | Setting |
+|---|---|
+| AMD with automatic IBRS (Zen 4 and later) | Bit 21 of `EFER` |
+| Intel with enhanced IBRS | Bit 0 of MSR 48H |
+| AMD where `lfence` does not always wait, unless it is a virtual computer | Bit 1 of MSR C001_1029H |
+
+All else is done only [for untrusted programs](threads.md#untrusted-programs). A line at boot says whether the kernel can do it, or why not.
 
 ## RAM with holes
 
@@ -92,7 +102,7 @@ If the processor promises that this counter is steady, it is also [the clock of 
 
 ## Kernels for tests
 
-The feature `testing` of the `kernel` crate adds what only tests may do: the two debug calls, and the write to QEMU's exit port when the kernel stops. Without it, the kernel only halts then, because on a real computer another device could be at that port. The feature does not depend on the kind of build, so the tests run on a debug and on a release kernel.
+The feature `testing` of the `kernel` crate adds what only tests may do: the three debug calls, and the write to QEMU's exit port when the kernel stops. Without it, the kernel only halts then, because on a real computer another device could be at that port. The feature does not depend on the kind of build, so the tests run on a debug and on a release kernel.
 
 Release builds check arithmetic for overflow too. `kcore` has none that could overflow, because a lint forbids it. The `kernel` crate has no such lint.
 
@@ -132,7 +142,7 @@ pub fn call(core: &mut Core, budget: &mut Budget) -> Outcome;
 
 **The current Thread can die** during any call, also through the background emptying. `Core` therefore remembers its address and forgets it in the step that deletes its last capability. After every entry the kernel asks which Thread runs next.
 
-`call` handles the five calls on capabilities. The `kernel` crate handles the two debug calls itself, because they are about hardware.
+`call` handles the five calls on capabilities. The `kernel` crate handles the three debug calls itself, because they are about hardware.
 
 ## Planning the use of RAM
 

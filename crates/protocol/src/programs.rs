@@ -34,7 +34,7 @@ use crate::pci;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(5).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(6).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -131,6 +131,12 @@ pub const GIVE_DEVICE: u16 = 48;
 
 /// The number of [`Request::InterruptMessage`].
 pub const INTERRUPT_MESSAGE: u16 = 49;
+
+/// The number of [`Request::MarkUntrusted`].
+pub const MARK_UNTRUSTED: u16 = 50;
+
+/// The number of [`Request::IsUntrusted`].
+pub const IS_UNTRUSTED: u16 = 51;
 
 /// How much of the processor's time the root program has for itself.
 pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
@@ -418,6 +424,16 @@ pub enum Request {
         /// The interrupt.
         interrupt: MessageInterrupt,
     },
+    /// Marks a new program as untrusted, and with it each program that it will create.
+    MarkUntrusted {
+        /// The number of the new program.
+        program: u64,
+    },
+    /// Asks whether a program is untrusted.
+    IsUntrusted {
+        /// The number of the program.
+        program: u64,
+    },
 }
 
 /// Reads the arguments of [`Request::Fill`].
@@ -542,6 +558,8 @@ impl TypedRequest for Request {
             Self::InterruptMessage { interrupt } => {
                 (INTERRUPT_MESSAGE, [interrupt.get().get(), 0, 0, 0])
             }
+            Self::MarkUntrusted { program } => (MARK_UNTRUSTED, [*program, 0, 0, 0]),
+            Self::IsUntrusted { program } => (IS_UNTRUSTED, [*program, 0, 0, 0]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -719,6 +737,14 @@ impl TypedRequest for Request {
                 let interrupt = interrupt.ok_or(Error::InvalidArgument(Argument::Word1))?;
                 Ok(Self::InterruptMessage { interrupt })
             }
+            MARK_UNTRUSTED => {
+                let [program] = message.arguments()?;
+                Ok(Self::MarkUntrusted { program })
+            }
+            IS_UNTRUSTED => {
+                let [program] = message.arguments()?;
+                Ok(Self::IsUntrusted { program })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -873,6 +899,22 @@ pub enum Answer {
         /// What it writes there.
         value: u64,
     },
+    /// The new program is untrusted.
+    MarkUntrusted,
+    /// Whether the program is untrusted.
+    IsUntrusted {
+        /// The answer.
+        is_untrusted: bool,
+    },
+}
+
+/// Reads an answer that is 1 for yes and 0 for no.
+fn decode_flag(message: &Message) -> Result<bool, Failure> {
+    match message.results()? {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        [_] => Err(Failure::Malformed),
+    }
 }
 
 /// Reads the number of a program that can end while others go on. That is never `init`.
@@ -938,6 +980,9 @@ impl TypedAnswer for Answer {
             Self::TimeOf { time } => Message::success(time.map_or([0; 4], |time| time.words())),
             Self::GiveDevice { is_limited } => Message::success([u64::from(*is_limited), 0, 0, 0]),
             Self::InterruptMessage { address, value } => Message::success([*address, *value, 0, 0]),
+            Self::IsUntrusted { is_untrusted } => {
+                Message::success([u64::from(*is_untrusted), 0, 0, 0])
+            }
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -950,7 +995,8 @@ impl TypedAnswer for Answer {
             | Self::GiveMemory
             | Self::SetName
             | Self::AllowInspect
-            | Self::GiveShare => Message::success([0; 4]),
+            | Self::GiveShare
+            | Self::MarkUntrusted => Message::success([0; 4]),
         }
     }
 
@@ -1094,16 +1140,17 @@ impl TypedAnswer for Answer {
                 Ok(Self::TimeOf { time })
             }
             Request::GiveDevice { .. } => {
-                let is_limited = match message.results()? {
-                    [0] => false,
-                    [1] => true,
-                    [_] => return Err(Failure::Malformed),
-                };
+                let is_limited = decode_flag(message)?;
                 Ok(Self::GiveDevice { is_limited })
             }
             Request::InterruptMessage { .. } => {
                 let [address, value] = message.results()?;
                 Ok(Self::InterruptMessage { address, value })
+            }
+            Request::MarkUntrusted { .. } => done(Self::MarkUntrusted),
+            Request::IsUntrusted { .. } => {
+                let is_untrusted = decode_flag(message)?;
+                Ok(Self::IsUntrusted { is_untrusted })
             }
         }
     }

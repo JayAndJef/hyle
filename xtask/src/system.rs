@@ -14,7 +14,7 @@ use crate::Result;
 use crate::control::Control;
 use crate::disk;
 use crate::picture::Font;
-use crate::qemu::{Build, Image, Iommu, Machine, Slot};
+use crate::qemu::{self, Build, Image, Iommu, Machine, Slot};
 use crate::run::work_dir;
 
 /// How long the system may take to start.
@@ -155,8 +155,23 @@ impl Person {
         let typed = self.look()?.len();
         self.control.press(&["ret"])?;
         let is_done = |rows: &[String]| rows.len() > typed && is_waiting(rows);
-        let rows = self.wait_for(&format!("the end of {line:?}"), limit, is_done)?;
-        Ok(rows[typed..rows.len() - 1].to_vec())
+        let mut rows = self.wait_for(&format!("the end of {line:?}"), limit, is_done)?;
+        // The prompt can be there while the rows above it are still being drawn. If two pictures
+        // are the same, nothing is being drawn any more.
+        let start = Instant::now();
+        loop {
+            thread::sleep(PAUSE);
+            let next = self.look()?;
+            if next == rows {
+                return Ok(rows[typed..rows.len() - 1].to_vec());
+            }
+            if start.elapsed() > COMMAND {
+                return Err(format!(
+                    "the screen changes all the time after {line:?}: {next:?}"
+                ));
+            }
+            rows = next;
+        }
     }
 
     /// Runs a line that must print exactly these rows.
@@ -212,7 +227,7 @@ pub fn test(build: Build) -> Result<String> {
         Build::Debug => (Iommu::None, Iommu::Amd),
         Build::Release => (Iommu::Amd, Iommu::None),
     };
-    let first: [(&str, Part); 16] = [
+    let first: [(&str, Part); 17] = [
         ("four terminals", four_terminals),
         ("typing", typing),
         ("files", files),
@@ -220,6 +235,7 @@ pub fn test(build: Build) -> Result<String> {
         ("a crash", a_crash),
         ("the crash of a terminal", crash_of_a_terminal),
         ("permissions", permissions),
+        ("untrusted programs", untrusted),
         ("tools", tools),
         ("pipelines", pipelines),
         ("programs that compute", busy_terminals),
@@ -231,7 +247,12 @@ pub fn test(build: Build) -> Result<String> {
         ("restart", restart),
         ("editing", editing),
     ];
-    use_computer(build, often, Some((&path, Slot::FirstBus)), &first)?;
+    let serial = use_computer(build, often, Some((&path, Slot::FirstBus)), &first)?;
+    let untested = if serial.contains(qemu::PROTECTED) {
+        ""
+    } else {
+        ", but no untrusted program could run (no protection)"
+    };
     // The computer was turned off without a warning. Now the disk is in another place.
     let second: [(&str, Part); 2] = [
         ("after the power was cut", after_a_cut),
@@ -263,21 +284,22 @@ pub fn test(build: Build) -> Result<String> {
 
     let others = other_disks(build, seldom)?;
     let parts = first.len() + second.len() + third.len() + fourth.len() + others;
-    Ok(format!("{} build, {parts} parts", build.name()))
+    Ok(format!("{} build, {parts} parts{untested}", build.name()))
 }
 
-/// Turns on a computer, goes through parts of the test, and turns it off without a warning.
+/// Turns on a computer, goes through parts of the test, and turns it off without a warning. Returns
+/// what the computer has written to its serial port.
 fn use_computer(
     build: Build,
     iommu: Iommu,
     disk: Option<(&Path, Slot)>,
     parts: &[(&str, Part)],
-) -> Result {
+) -> Result<String> {
     let mut person = Person::new(Image::SystemWithProbe, build, None, iommu, disk)?;
     for (name, part) in parts {
         part(&mut person).map_err(|reason| format!("{name}: {reason}"))?;
     }
-    Ok(())
+    person.machine.serial()
 }
 
 /// Starts the system with no disk, and with disks that are not as they should be. There must be
@@ -494,6 +516,48 @@ fn permissions(person: &mut Person) -> Result {
     person.expect("probe files", &["everything outside was refused"])
 }
 
+/// A program that does not come from `/bin` is untrusted. It runs only if the kernel can protect
+/// others from it.
+fn untrusted(person: &mut Person) -> Result {
+    person.expect("mkdir u; cp /bin/ls /bin/ps /bin/spin u", &[])?;
+    let serial = person.machine.serial()?;
+    if serial.contains(qemu::PROTECTED) {
+        person.expect("u/ls u; echo $?", &["ls  ps  spin", "0"])?;
+        person.expect("u/ls u | wc -l", &["3"])?;
+        // The copy may not see other programs, although `ps` in `/bin` may.
+        let printed = person.run("u/ps")?;
+        let is_refused = matches!(&printed[..], [row] if row.starts_with("ps: "));
+        check(is_refused, "a copy of `ps` was not refused", &printed)?;
+
+        person.switch("2")?;
+        person.wait_for("terminal 2", COMMAND, is_waiting)?;
+        person.type_line("u/spin")?;
+        person.control.press(&["ret"])?;
+        person.switch("1")?;
+        person.wait_for("terminal 1", COMMAND, is_waiting)?;
+        let printed = person.run("ps")?;
+        let marked: Vec<&String> = printed.iter().filter(|row| row.contains('!')).collect();
+        let is_right = matches!(marked[..], [row] if row.ends_with(" spin"));
+        check(is_right, "`ps` does not mark `spin` alone", &printed)?;
+        person.switch("2")?;
+        person.control.press(&["ctrl", "c"])?;
+        person.wait_for("the prompt after Ctrl+C", REACTION, is_waiting)?;
+        person.switch("1")?;
+        person.wait_for("terminal 1 again", COMMAND, is_waiting)?;
+    } else {
+        check(
+            serial.contains(qemu::NOT_PROTECTED),
+            "the kernel says nothing about untrusted programs",
+            &[serial],
+        )?;
+        let why = "u/ls: untrusted, and this processor offers no protection";
+        person.expect("u/ls; echo $?", &[why, "126"])?;
+    }
+    // The path does not matter, only the file.
+    person.expect("/bin/../bin/ls u", &["ls  ps  spin"])?;
+    person.expect("rm -r u", &[])
+}
+
 /// `ps`, `free`, `date` and `sleep`, and no memory is lost by 200 programs.
 fn tools(person: &mut Person) -> Result {
     let printed = person.run("ps")?;
@@ -517,7 +581,7 @@ fn tools(person: &mut Person) -> Result {
     person.wait_for("the end of `sleep 2`", COMMAND, is_waiting)?;
     let slept = start.elapsed();
     check(
-        slept >= Duration::from_secs(2),
+        (Duration::from_secs(2)..Duration::from_secs(3)).contains(&slept),
         &format!("`sleep 2` took {slept:?}"),
         &[],
     )?;
@@ -684,7 +748,8 @@ fn hanging_server(person: &mut Person) -> Result {
     person.wait_for("terminal 1", COMMAND, is_waiting)?;
     // Nobody but the shell and its tools has to wait for the time of terminal 1.
     for number in ["one", "two", "three"] {
-        person.expect(&format!("echo {number} | cat"), &[number])?;
+        let printed = person.run_within(&format!("echo {number} | cat"), REACTION)?;
+        check(printed == [number], "`cat` prints something else", &printed)?;
     }
     let printed = person.run("ps | grep terminal/2")?;
     let is_running = matches!(&printed[..], [row] if row.contains("running"));

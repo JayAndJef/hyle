@@ -9,7 +9,7 @@ use shell::language::{Pipeline, parse};
 use shell::replace::replace_name;
 
 use crate::bash::{Outcome, run_lines, with_marks};
-use crate::stand_ins::{Refusal, SHELL, Schedule, TestShell, World, number, with_shell};
+use crate::stand_ins::{Refusal, SHELL, Schedule, TestShell, World, number, program, with_shell};
 
 /// Runs a line. Returns what it prints, and the result.
 fn run(world: &World<'_, '_>, shell: &mut TestShell<'_, '_>, line: &str) -> (String, u8) {
@@ -125,6 +125,68 @@ fn the_others_run_if_one_cannot() {
             0,
         ),
     ]);
+}
+
+/// Runs lines with a copy of `cat` in `/home`. Returns which programs have run, and which of
+/// them were untrusted.
+fn check_with_copy(protects: bool, lines: &[(&str, &str, u8)]) -> Vec<(String, bool)> {
+    let mut all = Vec::new();
+    with_shell(|world, shell| {
+        world
+            .files
+            .server()
+            .tree
+            .insert("home/cat".into(), Some(program()));
+        if !protects {
+            world.root.server().lack_protection();
+        }
+        for (line, printed, result) in lines {
+            let expected = ((*printed).to_owned(), *result);
+            assert_eq!(run(world, shell, line), expected, "{line}");
+        }
+        let ran = world.ran.borrow();
+        all.extend(
+            ran.iter()
+                .map(|ran| (ran.words[0].clone(), ran.is_untrusted)),
+        );
+    });
+    all
+}
+
+#[test]
+fn each_part_of_a_pipeline_is_trusted_or_not_for_itself() {
+    let lines = [
+        ("echo a | cat | ./cat | /bin/../bin/cat", "a\n", 0),
+        ("./cat a.txt | lines", "1\n", 0),
+    ];
+    let ran = check_with_copy(true, &lines);
+    let expected = [
+        ("cat", false),
+        ("./cat", true),
+        ("/bin/../bin/cat", false),
+        ("./cat", true),
+        ("lines", false),
+    ];
+    let expected = expected.map(|(name, is_untrusted)| (name.to_owned(), is_untrusted));
+    // A built-in command in a pipeline can run as a program of its own.
+    let ran: Vec<_> = ran.into_iter().filter(|(name, _)| name != "echo").collect();
+    assert_eq!(ran, expected);
+}
+
+#[test]
+fn the_others_run_if_an_untrusted_one_gets_no_protection() {
+    let why = "./cat: untrusted, and this processor offers no protection\n";
+    let nothing = format!("{why}0\n");
+    let twice = format!("{why}{why}7\n");
+    let lines = [
+        ("echo a | ./cat | lines", nothing.as_str(), 0),
+        ("./cat a.txt | lines", nothing.as_str(), 0),
+        ("echo a | ./cat", why, 126),
+        ("flood | ./cat", why, 126),
+        ("./cat a.txt | ./cat | code 7 || echo $?", twice.as_str(), 0),
+    ];
+    let ran = check_with_copy(false, &lines);
+    assert!(ran.iter().all(|(name, mark)| name != "./cat" && !mark));
 }
 
 #[test]
