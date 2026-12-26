@@ -74,6 +74,14 @@ jobs:
       - name: Show why it has failed
         if: failure()
         run: tail -n 40 target/xtask/*.log
+      # The last screen of Hyle, if the page was the reason.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: web-test
+          path: target/xtask/web-test.png
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-pages-artifact@v5
         with:
           path: target/site
