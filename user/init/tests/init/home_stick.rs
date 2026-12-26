@@ -531,13 +531,26 @@ fn a_late_answer_counts_for_25_seconds() {
         decides_after: decides,
         ..holds_home()
     };
-    for (offers, decides) in [(0, 0), (0, 19_990), (500, 10_000), (10_000, 9_000)] {
+    for (offers, decides) in [
+        (0, 0),
+        (0, 19_990),
+        (500, 10_000),
+        (4_990, 9_000),
+        (5_000, 0),
+    ] {
         let world = computer(2, late(offers, decides));
         let _init = start_with(&world, archive(""));
         check_found(&world);
         assert_eq!(world.time.get(), offers + decides);
         assert!(!world.notes.borrow().log.contains("ERROR"));
     }
+    // It begins too late, so the drivers do not hear of it.
+    let world = computer(2, late(5_010, 0));
+    let _init = start_with(&world, archive(""));
+    check_not_found(&world);
+    assert_eq!(world.time.get(), 5_000);
+    assert_eq!(count(&world, TOO_LATE), 1);
+    assert!(!asks_first(&world, "usb/1") && !asks_first(&world, "usb/2"));
     // Its own 20 seconds.
     let world = computer(2, late(0, 24_000));
     let _init = start_with(&world, archive(""));
@@ -556,7 +569,7 @@ fn a_stick_disk_that_never_answers_is_stopped() {
         offers_after: None,
         ..hangs.clone()
     };
-    for (behaviour, time) in [(hangs, 25_000), (silent, 30_000)] {
+    for (behaviour, time) in [(hangs, 25_000), (silent, 5_000)] {
         let is_silent = behaviour.offers_after.is_none();
         let world = computer(2, behaviour);
         let _init = start_with(&world, archive(""));

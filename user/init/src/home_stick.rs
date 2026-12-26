@@ -23,9 +23,13 @@ use runtime::root::RootCalls;
 
 use crate::plan::{Driver, Program, UsbNumber};
 use crate::search::{Reason, stick_setting};
-use crate::{Init, PATIENCE, PAUSE, System};
+use crate::{Init, PAUSE, System};
 
-/// How many thousandths of a second `init` waits for `stick-disk`, from the start of the last
+/// How many thousandths of a second `init` waits until `stick-disk` offers `usb-disks`. It does so
+/// before it does anything else.
+const BEGIN_PATIENCE: u64 = 5_000;
+
+/// How many thousandths of a second `init` waits for `disk` from `stick-disk`, from the start of the last
 /// driver for USB on. It decides after 20 seconds itself.
 const SEARCH_PATIENCE: u64 = 25_000;
 
@@ -96,7 +100,8 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         true
     }
 
-    /// Starts `stick-disk`, and waits until the drivers for USB can connect to it.
+    /// Starts `stick-disk`, and waits until the drivers for USB can connect to it. If that takes too
+    /// long, the search is over, and the drivers never hear of it.
     fn start_stick_disk(&mut self, setting: String) {
         let program = Program::Disk;
         self.disk.stick = HomeStick::Looking { setting, end: 0 };
@@ -105,7 +110,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             self.use_no_stick();
             return;
         }
-        let is_ready = self.wait_until(program, PATIENCE, Self::offers_usb_disks);
+        let is_ready = self.wait_until(program, BEGIN_PATIENCE, Self::offers_usb_disks);
         // Only the drivers are its clients.
         self.reset_usb_disks();
         if is_ready {
