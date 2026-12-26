@@ -391,8 +391,6 @@ impl<H: Hardware, C> Usb<H, C> {
                 Kind::Hub(..) => Step::ReadHub,
                 Kind::Stick(_) => {
                     self.finish(&device, State::Stick(Stick { number: None }));
-                    // Whatever happens with it later, the server for sticks tells.
-                    self.change(path, |device| device.is_known = false);
                     let names = device.names;
                     self.write(
                         path,

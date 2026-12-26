@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use crate::controller::Look;
 use crate::driver::Usb;
 use crate::hardware::Hardware;
 use crate::path::Path;
@@ -18,11 +19,26 @@ const LOOK_TIME: u32 = 1_000;
 /// How often a port is reset until something is connected there.
 const MOST_RESETS: u8 = 3;
 
+/// What the driver knows about the port of USB 2 at the same hole in the case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtherHalf {
+    /// Nothing was connected there since something came to this port.
+    Empty,
+    /// Something is connected there.
+    There,
+    /// It was there, and is gone.
+    Gone,
+}
+
 /// A port of USB 3.
 #[derive(Clone, Copy, Debug)]
 struct Link {
     /// The number of the port.
     port: u8,
+    /// The number of the port of USB 2 at the same hole, if that is known.
+    other: Option<u8>,
+    /// What is there.
+    half: OtherHalf,
     /// How often it was reset because its connection has failed, since something was connected the
     /// last time.
     resets: u8,
@@ -43,10 +59,12 @@ pub(crate) struct Links {
 }
 
 impl Links {
-    /// Makes them from the numbers of the ports.
-    pub(crate) fn new(ports: impl Iterator<Item = u8>) -> Self {
-        let links = ports.map(|port| Link {
+    /// Makes them from the numbers of the ports. Each comes with the port of USB 2 at the same hole.
+    pub(crate) fn new(ports: impl Iterator<Item = (u8, Option<u8>)>) -> Self {
+        let links = ports.map(|(port, other)| Link {
             port,
+            other,
+            half: OtherHalf::Empty,
             resets: 0,
             is_off: false,
         });
@@ -88,6 +106,10 @@ impl<H: Hardware, C> Usb<H, C> {
                 break;
             };
             self.look_at_port(link.port)?;
+            // The hub had 1 second to connect with its other half.
+            if link.is_off && link.other.is_some() && link.half != OtherHalf::There {
+                self.switch_link_on(link.port);
+            }
             if link.is_off || link.resets >= MOST_RESETS || !self.controller.has_failed(link.port) {
                 continue;
             }
@@ -103,13 +125,18 @@ impl<H: Hardware, C> Usb<H, C> {
         Ok(true)
     }
 
-    /// Notes whether something is connected to a port. Returns whether the driver has switched it
-    /// off, and it still is.
-    pub(crate) fn see_link(&mut self, port: u8, is_connected: bool) -> bool {
+    /// Notes whether something is connected to a port of USB 3 or USB 2. Returns whether the driver
+    /// has switched it off, and it still is.
+    pub(crate) fn see_link(&mut self, port: u8, look: &Look) -> bool {
+        self.see_other_half(port, look);
         let Some(link) = self.links.find(port) else {
             return false;
         };
-        if is_connected {
+        let is_new = !look.is_connected || look.has_changed;
+        if is_new && !link.is_off && link.half == OtherHalf::Gone {
+            link.half = OtherHalf::Empty;
+        }
+        if look.is_connected {
             link.resets = 0;
             // It is on again, such as after it has lost its power.
             link.is_off = false;
@@ -117,30 +144,61 @@ impl<H: Hardware, C> Usb<H, C> {
         link.is_off
     }
 
-    /// Switches a port off to which a hub is connected. The hub then works with USB 2.
-    pub(crate) fn switch_link_off(&mut self, port: u8) {
-        self.forget(Path::new(port));
-        self.controller.disable_port(port);
-        if let Some(link) = self.links.find(port) {
-            link.is_off = true;
+    /// If this is a port of USB 2, notes what is there for the port of USB 3 at the same hole. If
+    /// that is off because of a hub, and the hub is gone, it is switched on again.
+    fn see_other_half(&mut self, port: u8, look: &Look) {
+        let mut links = self.links.links.iter_mut();
+        let Some(link) = links.find(|link| link.other == Some(port)) else {
+            return;
+        };
+        let was_there = link.half == OtherHalf::There;
+        let is_gone = was_there && (look.has_changed || !look.is_connected);
+        link.half = match (look.is_connected, is_gone) {
+            (true, _) => OtherHalf::There,
+            (false, true) => OtherHalf::Gone,
+            (false, false) => link.half,
+        };
+        if is_gone && link.is_off {
+            let port = link.port;
+            self.switch_link_on(port);
         }
     }
 
-    /// Switches on again what [`switch_link_off`](Self::switch_link_off) has switched off, after a
-    /// hub of USB 2 is gone.
+    /// Switches a port off to which a hub is connected. The hub then works with USB 2.
     ///
-    /// The controller does not say which two ports belong together. So all of them get another
-    /// attempt. If a hub is still there, it is found again, and its port is switched off again.
-    pub(crate) fn switch_links_on(&mut self) {
-        let mut has_changed = false;
-        for link in &mut self.links.links {
-            if core::mem::take(&mut link.is_off) {
-                self.controller.switch_link_on(link.port);
-                has_changed = true;
-            }
+    /// If its other half is gone already, no event would tell that again. So the port is switched on
+    /// again at once. If the other half has not come yet, it has 1 second for that.
+    pub(crate) fn switch_link_off(&mut self, port: u8) {
+        self.forget(Path::new(port));
+        self.controller.switch_power_off(port);
+        self.look_at_links_later();
+        let Some(link) = self.links.find(port) else {
+            return;
+        };
+        link.is_off = true;
+        if link.half == OtherHalf::Gone {
+            self.switch_link_on(port);
         }
-        if has_changed {
-            self.look_at_links_later();
+    }
+
+    /// Switches a port on again. If the controller is not ready for that, the driver tries it again
+    /// at the next look.
+    fn switch_link_on(&mut self, port: u8) {
+        let is_on = self.controller.switch_power_on(port);
+        if let Some(link) = self.links.find(port) {
+            link.is_off = !is_on;
+            link.half = OtherHalf::Empty;
+        }
+        self.look_at_links_later();
+    }
+
+    /// Switches on all ports that are off and whose other half is not known, after a hub of USB 2 is
+    /// gone. If a hub is still there, it is found again, and its port is switched off again.
+    pub(crate) fn switch_lone_links_on(&mut self) {
+        let links = self.links.links.iter();
+        let lone = links.filter(|link| link.is_off && link.other.is_none());
+        for port in lone.map(|link| link.port).collect::<Vec<_>>() {
+            self.switch_link_on(port);
         }
     }
 }

@@ -82,7 +82,8 @@ pub(crate) struct Sticks {
     pub(crate) retry: Option<Timer>,
     /// The number of the last device that it has offered.
     last: u64,
-    /// Whether the server can have an order that the driver has not fetched.
+    /// Whether the server can have an order that the driver has not fetched. Its signal sets this,
+    /// and only an answer without an order ends it.
     has_order: bool,
     /// How often the driver may still ask for an order in this call.
     fetches: u8,
@@ -173,8 +174,6 @@ impl<H: Hardware, C> Usb<H, C> {
         if self.hardware.connect_devices().is_ok() {
             self.sticks.is_connected = true;
             self.sticks.retry = None;
-            // Whether there is an order already, the server only says if somebody asks.
-            self.sticks.has_order = true;
         } else {
             self.sticks.retry = Some(self.begin(RETRY_TIME));
         }
@@ -262,8 +261,6 @@ impl<H: Hardware, C> Usb<H, C> {
         self.set_number(path, None);
         if self.sticks.current.is_some_and(|order| order.path == path) {
             self.sticks.current = None;
-            // There can be another one for another stick.
-            self.sticks.has_order = true;
         }
         // If the server has ended, or does not know the stick, nothing is left to do.
         let _ = self.ask_server(Request::Gone { device: number });
@@ -294,7 +291,6 @@ impl<H: Hardware, C> Usb<H, C> {
     fn begin_order(&mut self, order: Order, path: Path, number: usize) {
         let stage = match order.task {
             Task::Forget => {
-                self.set_number(path, None);
                 self.put_away(path, State::Ignored(false));
                 return;
             }
@@ -411,7 +407,7 @@ impl<H: Hardware, C> Usb<H, C> {
                     }
                 }
             }
-            // The request has the same time as the order.
+            // The request ends with the order at the latest.
             Stage::Reset(true) => {
                 let Work::Done(result) = place.work else {
                     return false;
@@ -426,11 +422,11 @@ impl<H: Hardware, C> Usb<H, C> {
                 let interface = place.pair.map_or(0, |pair| pair.interface);
                 let can_ask = place.can_ask();
                 match current.timer {
-                    Some(timer) if can_ask && !is_late => {
+                    Some(_) if can_ask && !is_late => {
                         if let Some(current) = &mut self.sticks.current {
                             current.stage = Stage::Reset(true);
                         }
-                        self.send_request_until(number, ToDevice::reset_stick(interface), timer);
+                        self.send_request_of_order(number, ToDevice::reset_stick(interface));
                     }
                     _ if is_late => self.end_order(Err(Fault::Late)),
                     _ => return false,
@@ -494,8 +490,6 @@ impl<H: Hardware, C> Usb<H, C> {
             ending,
             bytes: bytes.into(),
         });
-        // Perhaps it has signalled the next one already.
-        self.sticks.has_order = true;
     }
 
     /// Copies the data for a stick to the RAM of the controller.

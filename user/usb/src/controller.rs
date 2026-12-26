@@ -111,6 +111,9 @@ const FIRMWARE_EVENTS: u32 = 1 << 29 | 1 << 30 | 1 << 31;
 const PROTOCOL: u32 = 2;
 /// The name in it: `USB `.
 const NAME: u32 = u32::from_le_bytes(*b"USB ");
+/// In the 4 bytes that say which ports are meant, for USB 2: a hub is in the controller
+/// ("Integrated Hub Implemented", section 7.2.2.1.3.2).
+const HAS_INNER_HUB: u32 = 1 << 18;
 /// How many capabilities the driver looks at.
 const MOST_CAPABILITIES: usize = 64;
 
@@ -132,15 +135,12 @@ const IS_ENABLED: u32 = 1 << 1;
 const IS_IN_RESET: u32 = 1 << 4;
 /// PORTSC.PLS: the state of the connection, in 4 bits from here on.
 const LINK: u32 = 5;
-/// PORTSC.LWS: the write counts for the state of the connection too.
-const WRITES_LINK: u32 = 1 << 16;
 /// PORTSC.WPR: resets the connection too. Only for USB 3 (section 4.19.5.1).
 const RESETS_LINK: u32 = 1 << 31;
-/// The states of a connection: the port looks for a device, "inactive", and "compliance mode".
-const LOOKS_FOR_DEVICE: u32 = 5;
-/// After an error, or if the training has ended in a wrong way.
+/// The state "inactive" of a connection: after an error, or if the training has ended in a wrong
+/// way.
 const IS_INACTIVE: u32 = 6;
-/// For measuring. A port gets there if nobody answers at the training.
+/// "Compliance mode", which is for measuring. A port gets there if nobody answers at the training.
 const IS_IN_COMPLIANCE: u32 = 10;
 /// PORTSC.PP: it has power.
 const HAS_POWER: u32 = 1 << 9;
@@ -169,6 +169,9 @@ pub(crate) struct Ports {
     pub(crate) speeds: SpeedNumbers,
     /// Whether they speak USB 3, and not USB 2.
     pub(crate) is_usb3: bool,
+    /// Whether there is a hub in the controller behind them, so that they are not the ports that
+    /// one can see from outside.
+    has_inner_hub: bool,
 }
 
 /// What can be seen at a port, of the controller or of a hub.
@@ -308,6 +311,7 @@ impl<P: Page> Controller<P> {
         let [first, count, ..] = read(2).to_le_bytes();
         let listed = u64::from(read(2).wrapping_shr(28));
         let slot_type = read(3) & 0b1_1111;
+        let has_inner_hub = major == 2 && read(2) & HAS_INNER_HUB != 0;
         let last = first.saturating_add(count.saturating_sub(1)).min(last_port);
         let list = place.saturating_add(16);
         self.registers
@@ -324,6 +328,7 @@ impl<P: Page> Controller<P> {
                 slot_type,
                 speeds,
                 is_usb3: major == 3,
+                has_inner_hub,
             });
         }
         Ok(())
@@ -669,10 +674,36 @@ impl<P: Page> Controller<P> {
         self.write_port(port, RESETS_LINK);
     }
 
-    /// Switches on a port of USB 3 again that was disabled. It then looks for a device (section
-    /// 4.19.1.2.1).
-    pub(crate) fn switch_link_on(&self, port: u8) {
-        self.write_port(port, WRITES_LINK | LOOKS_FOR_DEVICE.wrapping_shl(LINK));
+    /// Returns the port of USB 2 that belongs to the same hole in the case as this one of USB 3, if
+    /// that is known. The first ones of both kinds belong together, and so on (section 4.24.2.2).
+    pub(crate) fn other_half(&self, port: u8) -> Option<u8> {
+        let ports = |is_usb3: bool| {
+            let mut all: Vec<u8> = self.all_ports();
+            all.retain(|port| self.is_usb3(*port) == is_usb3);
+            all.sort_unstable();
+            all
+        };
+        if self.ports.iter().any(|ports| ports.has_inner_hub) {
+            return None;
+        }
+        let index = ports(true).iter().position(|other| *other == port)?;
+        ports(false).get(index).copied()
+    }
+
+    /// Switches off the power of a port of USB 3. At the hole in the case, it stays on as long as
+    /// the port of USB 2 there has power (section 4.19.4).
+    pub(crate) fn switch_power_off(&self, port: u8) {
+        self.write(port_place(port), self.port(port) & KEPT & !HAS_POWER);
+    }
+
+    /// Switches it on again, and the port looks for a device. Returns `false` if the port still has
+    /// power: section 5.4.8 allows the next change only after the last one can be seen.
+    pub(crate) fn switch_power_on(&self, port: u8) -> bool {
+        let is_off = self.port(port) & HAS_POWER == 0;
+        if is_off {
+            self.write_port(port, HAS_POWER);
+        }
+        is_off
     }
 
     /// Switches a port off, so that its device hears nothing any more.

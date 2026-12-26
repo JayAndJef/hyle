@@ -240,7 +240,8 @@ pub fn start<H: Hardware, C: RootCalls>(
     let frames = FIRST_PLACE..FIRST_DATA;
     let places = frames.map(|frame| Place::new(&ram, Frame::new(frame)));
     let ports = controller.all_ports().into_iter();
-    let links = Links::new(ports.filter(|port| controller.is_usb3(*port)));
+    let ports = ports.filter(|port| controller.is_usb3(*port));
+    let links = Links::new(ports.map(|port| (port, controller.other_half(port))));
     let mut usb = Usb {
         hardware,
         controller,
@@ -803,7 +804,6 @@ impl<H: Hardware, C> Usb<H, C> {
         }
         let mut sides = Side::ALL.into_iter();
         let to_resume = sides.find(|side| matches!(place.pipe(*side).flow, Flow::Resume));
-        let order_timer = self.sticks.order_timer();
         let place = self.places.get_mut(number);
         if let (Some(side), Some(place)) = (to_resume, place)
             && place.usage == Use::Taken
@@ -814,10 +814,11 @@ impl<H: Hardware, C> Usb<H, C> {
             let index = place.pipe(side).index;
             place.resuming = Some(side);
             let request = Request::clear_halt(index.rotate_right(1));
-            // The time of an order counts for all that it needs.
-            let timer = order_timer.filter(|_| side.is_bulk());
-            let timer = timer.unwrap_or_else(|| self.begin(COMMAND_TIME));
-            self.send_request_until(number, request, timer);
+            if side.is_bulk() {
+                self.send_request_of_order(number, request);
+            } else {
+                self.send_request(number, request);
+            }
             return true;
         }
         false
@@ -827,6 +828,7 @@ impl<H: Hardware, C> Usb<H, C> {
     fn tend_device(&mut self, device: Device, now: u64) -> Result<bool, Trouble> {
         let path = device.path;
         let is_broken = self.place_of(&device).is_some_and(|place| place.is_broken);
+        let is_stuck = self.place_of(&device).is_some_and(|place| place.is_stuck);
         match device.state {
             State::New(timer) if self.is_over(timer, now) => {
                 self.change(path, |device| device.state = State::Waiting);
@@ -838,6 +840,12 @@ impl<H: Hardware, C> Usb<H, C> {
                     self.change(path, |device| device.is_on = false);
                     return Ok(true);
                 }
+            }
+            State::Preparing(_) | State::Keyboard(_) | State::Hub(_) | State::Stick(_)
+                if is_stuck =>
+            {
+                self.ignore(path, Fault::Stuck);
+                return Ok(true);
             }
             State::Preparing(_) if is_broken => {
                 self.fail(path, Fault::Stuck);
@@ -886,6 +894,15 @@ impl<H: Hardware, C> Usb<H, C> {
             place.work = Work::Request;
         }
         self.controller.ring(place.slot, place.control.index);
+    }
+
+    /// Sends a request that belongs to the order in progress. It has as much time as every other
+    /// one, but not more than the order.
+    pub(crate) fn send_request_of_order(&mut self, number: usize, request: Request) {
+        let timer = self.begin(COMMAND_TIME);
+        let order = self.sticks.order_timer();
+        let order = order.filter(|order| order.end() < timer.end());
+        self.send_request_until(number, request, order.unwrap_or(timer));
     }
 
     /// Gives the controller the next command, if it has none. All places take turns.
@@ -976,7 +993,7 @@ impl<H: Hardware, C> Usb<H, C> {
     pub(crate) fn look_at_port(&mut self, port: u8) -> Result<(), Trouble> {
         if self.controller.ports_with(port).is_some() {
             let look = self.controller.look(port)?;
-            if !self.see_link(port, look.is_connected) {
+            if !self.see_link(port, &look) {
                 self.see(Path::new(port), look);
             }
         }
@@ -1078,12 +1095,8 @@ impl<H: Hardware, C> Usb<H, C> {
             self.part_with(device.path);
             self.leave_place(device.path);
             self.devices.retain(|other| other.path != device.path);
-            let is_at_controller = device.path.hub().is_none();
-            if is_at_controller
-                && device.names.can_be_hub()
-                && !self.controller.is_usb3(device.path.root())
-            {
-                self.switch_links_on();
+            if device.names.can_be_hub() && !self.controller.is_usb3(device.path.root()) {
+                self.switch_lone_links_on();
             }
             if device.is_known {
                 self.write(device.path, false, format_args!("gone"));
@@ -1105,6 +1118,22 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Begins with a device that did work as if it were new. It goes to the end of the row.
     pub(crate) fn begin_anew(&mut self, path: Path) {
+        self.stop_using(path);
+        self.put_away(path, State::Waiting);
+        self.change(path, |device| device.failures = 0);
+    }
+
+    /// Ignores a device until somebody pulls it out, and says why.
+    fn ignore(&mut self, path: Path, fault: Fault) {
+        self.stop_using(path);
+        self.put_away(path, State::Ignored(false));
+        self.change(path, |device| device.is_known = false);
+        let text = format_args!("the device does not work: {fault}");
+        self.write(path, true, text);
+    }
+
+    /// Ends all that others do with a device, and forgets what is behind it.
+    fn stop_using(&mut self, path: Path) {
         for port in 1..=LAST_PORT {
             if let Some(path) = path.behind(port) {
                 self.forget(path);
@@ -1112,8 +1141,6 @@ impl<H: Hardware, C> Usb<H, C> {
         }
         self.let_go(path);
         self.part_with(path);
-        self.put_away(path, State::Waiting);
-        self.change(path, |device| device.failures = 0);
     }
 
     /// Ends an attempt that has failed. After too many, the device is ignored.
@@ -1125,12 +1152,9 @@ impl<H: Hardware, C> Usb<H, C> {
         });
         if failures < MOST_FAILURES {
             self.put_away(path, State::Waiting);
-            return;
+        } else {
+            self.ignore(path, fault);
         }
-        self.put_away(path, State::Ignored(false));
-        self.change(path, |device| device.is_known = false);
-        let text = format_args!("the device does not work: {fault}");
-        self.write(path, true, text);
     }
 
     /// Takes the place from a device, and gives it another state, at the end of the row.

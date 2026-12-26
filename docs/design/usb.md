@@ -78,9 +78,20 @@ A port of USB 3 finds out by itself how to talk to a device, which is called tra
 | Connected, and on | Nothing. The device needs no reset, because nobody has talked to it yet |
 | Connected, and off | Waits for 1 second, and then resets the port |
 | Nothing connected, and the link is "inactive" or in "compliance mode" | Looks again 1 second after every event, and does a "warm reset", which also begins the training anew. At most 3 times |
-| A hub | Switches the port off. The hub has another half for USB 2 |
+| A hub | Switches off the power of the port. The hub has another half for USB 2 |
 
-**The controller does not say which port of USB 2 belongs to which port of USB 3.** So nobody knows where the other half of a hub is. If a hub at any port of USB 2 is gone, the driver switches on every port that it has switched off. Where a hub is still connected, it finds it again after about 200 ms, and switches the port off once more.
+**A port without power says nothing,** also not that its hub is gone. So the driver listens to the other half, which is a port of USB 2. The first port of each kind belong together, then the second ones, and so on:
+
+| The other half | What the driver does |
+|---|---|
+| Is there | Leaves the port off, until the other half is gone |
+| Was there, and is gone already | Switches the port on again at once |
+| Has not come | Switches the port on again after 1 second. If the hub is still there, everything begins anew |
+| Is not known | Switches the port on again when any hub of USB 2 is gone |
+
+The last row is for controllers with a hub inside, because there the numbers of the ports do not say which ones belong together.
+
+**The hub keeps its electricity.** A controller must join the power of both ports at a hole in the case, so it is on as long as one of them wants it.
 
 ## Example: the key `a`
 
@@ -146,6 +157,8 @@ A stick for USB 2 is the only device. It has the first place, the number 1 from 
 
 If the time ends during step 4, the driver does not call `done` yet, because the controller can still write. It first tells the controller to stop the endpoint. The event for that also says how many bytes have come.
 
+A request to the stick, such as the one that clears an endpoint, has 1 second like every other one, but never more than the order.
+
 ### When the server ends
 
 A stick can be in the middle of a command then, and wait for data. The next command would become a part of this data, and the stick would store it. So the driver resets the port of the stick, and makes it ready like a new one. It counts that for each stick, and after the second time it leaves this one alone.
@@ -171,6 +184,8 @@ At every other endpoint, both sides count the packets with one bit, and must beg
 | 4 | Controller | Goes on behind the entry that has failed | After a reset. When it adds an endpoint, it learns that at the same time |
 
 The driver begins with that at once for the reports of a keyboard or a hub. An endpoint of a stick waits after step 1 until `stick` gives the order for it.
+
+**If the controller does not stop an endpoint, nobody knows which RAM it still uses.** Then the driver lets it forget the whole device, and ignores this one until somebody pulls it out.
 
 `Place::next_flow` in `src/place.rs` chooses the next step. A device can be pulled out at each of them. Then only the job that the controller still has and the hub matter, and after that the controller forgets the device.
 
