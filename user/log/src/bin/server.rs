@@ -1,5 +1,5 @@
 //! The program around the [log server](log). It needs the permission to offer `log`, and the
-//! ports of the serial port in slot 2. It ends only if something goes wrong.
+//! ports of the serial port in slot 2. The old lines take 16 Pages, and each buffer one more. It ends only if something goes wrong.
 //!
 //! It cannot print what that was, because it is the one that prints. Only its code tells:
 //! 1 if the root program has refused something, 2 if it has no ports, and 101 for a panic.

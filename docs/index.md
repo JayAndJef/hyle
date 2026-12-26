@@ -31,7 +31,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/runtime` | The library on which every program is built: its start, the system calls, [the requests to the root program, and the loop of a server](design/runtime.md) |
 | `user/root` | The root program, the first one that the kernel starts. It holds [the memory server and the process server](design/root.md) |
 | `user/example` | A small server with a client and tests, to copy. [Write your first server](guide/first-server.md) explains how |
-| `user/log` | [The log server](spec/log-server.md), which writes the text of all programs to the serial port |
+| `user/log` | [The log server](spec/log-server.md), which writes the text of all programs to the serial port and keeps the last lines |
 | `user/init` | [The first program](spec/init.md), which starts all others |
 | `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting](spec/power.md) |
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
