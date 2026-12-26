@@ -4,12 +4,12 @@
 //! several parts of it can need the same server. For example, `cat` reads a file from `files`,
 //! and prints into another one there. So all of them ask here.
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell, RefCell};
 use core::num::NonZeroU16;
 
 use abi::SlotName;
 use protocol::programs::{self, LAST_SLOT};
-use protocol::{Error, Failure, Name, TypedRequest};
+use protocol::{Error, Failure, Name, ProgramNumber, TypedRequest};
 
 use crate::calls::SystemCalls;
 use crate::client::Connection;
@@ -72,7 +72,10 @@ impl<C: RootCalls> Links<C> {
                 root: self.root,
                 service,
                 slot,
+                server: Cell::new(None),
+                first: Cell::new(None),
                 buffer: OnceCell::new(),
+                spare: RefCell::new(None),
             });
             if link.service == service {
                 return Ok(link);
@@ -91,9 +94,10 @@ impl<C: RootCalls> Links<C> {
             return;
         };
         { link.root.calls() }.delete(link.slot);
-        if let Some(buffer) = link.buffer.take() {
-            // It fails only if the server has taken the Pages with it. They are gone then.
-            let _ = link.root.unmap(buffer);
+        link.server.set(None);
+        link.first.set(None);
+        for buffer in [link.buffer.take(), link.spare.take()] {
+            link.give_up(buffer);
         }
     }
 }
@@ -102,7 +106,9 @@ impl<C: RootCalls> Links<C> {
 ///
 /// It connects by itself, and connects again if the server has ended and there is a new one.
 /// But once it has a buffer, it stays with its server: a new one would know nothing of what
-/// the program has opened there. Every request returns [`Error::Gone`] then.
+/// the program has opened there. Every request returns [`Error::Gone`] then. Only
+/// [`Network`](crate::network::Network) goes on with the next server, because it knows which
+/// streams were at the last one.
 #[derive(Debug)]
 pub struct Link<C = SystemCalls> {
     /// Finds the server, and maps the buffer.
@@ -111,8 +117,15 @@ pub struct Link<C = SystemCalls> {
     service: Name,
     /// The slot for its capability.
     slot: SlotName,
-    /// The buffer, if somebody has needed it.
+    /// The server to which it was connected last.
+    server: Cell<Option<ProgramNumber>>,
+    /// The first server, if [`reach`](Self::reach) has been used.
+    first: Cell<Option<ProgramNumber>>,
+    /// The buffer, if somebody has got a reference to it. It stays until the end.
     buffer: OnceCell<Mapping>,
+    /// The buffer, as long as only [`with_buffer`](Self::with_buffer) has needed it. So the link
+    /// can give it up.
+    spare: RefCell<Option<Mapping>>,
 }
 
 impl<C: RootCalls> Link<C> {
@@ -126,7 +139,7 @@ impl<C: RootCalls> Link<C> {
         let connection = Connection::with_calls(self.root.calls(), self.slot, None);
         match connection.ask(request) {
             // The slot is empty, or the server has ended.
-            Err(Failure::Error(Error::Gone)) if self.buffer.get().is_none() => {
+            Err(Failure::Error(Error::Gone)) if !self.has_buffer() => {
                 self.connect()?;
                 connection.ask(request)
             }
@@ -143,15 +156,105 @@ impl<C: RootCalls> Link<C> {
         if let Some(buffer) = self.buffer.get() {
             return Ok(buffer);
         }
-        let connection = Connection::with_calls(self.root.calls(), self.slot, None);
-        let buffer = match connection.open_buffer(&self.root, protocol) {
-            Err(Failure::Error(Error::Gone)) => {
-                self.connect()?;
-                connection.open_buffer(&self.root, protocol)?
-            }
-            result => result?,
+        let buffer = match self.spare.take() {
+            Some(buffer) => buffer,
+            None => self.open_buffer(protocol)?,
         };
         Ok(self.buffer.get_or_init(|| buffer))
+    }
+
+    /// Does something with the buffer, and asks for it the first time. In contrast to
+    /// [`buffer`](Self::buffer), nobody keeps a reference to it. So
+    /// [`reach`](Self::reach) can still go on with another server.
+    ///
+    /// # Errors
+    /// Those of [`buffer`](Self::buffer).
+    pub(crate) fn with_buffer<T>(
+        &self,
+        protocol: NonZeroU16,
+        work: impl FnOnce(&Mapping) -> T,
+    ) -> Result<T, Failure> {
+        if let Some(buffer) = self.buffer.get() {
+            return Ok(work(buffer));
+        }
+        let buffer = match self.spare.take() {
+            Some(buffer) => buffer,
+            None => self.open_buffer(protocol)?,
+        };
+        let result = work(&buffer);
+        self.spare.replace(Some(buffer));
+        Ok(result)
+    }
+
+    /// Returns whether there is a buffer.
+    fn has_buffer(&self) -> bool {
+        self.buffer.get().is_some() || self.spare.borrow().is_some()
+    }
+
+    /// Asks the server for the buffer.
+    fn open_buffer(&self, protocol: NonZeroU16) -> Result<Mapping, Failure> {
+        let connection = Connection::with_calls(self.root.calls(), self.slot, None);
+        match connection.open_buffer(&self.root, protocol) {
+            Err(Failure::Error(Error::Gone)) => {
+                self.connect()?;
+                connection.open_buffer(&self.root, protocol)
+            }
+            result => result,
+        }
+    }
+
+    /// Unmaps a buffer that nobody uses any more.
+    fn give_up(&self, buffer: Option<Mapping>) {
+        if let Some(buffer) = buffer {
+            // It fails only if the server has taken the Pages with it. They are gone then.
+            let _ = self.root.unmap(buffer);
+        }
+    }
+
+    /// Makes sure that there is a connection, and returns the server. If the last one has
+    /// ended, this gives up its buffer and connects to the next one.
+    ///
+    /// # Errors
+    /// - [`Error::Gone`] if the server has ended, and somebody has a reference to its buffer.
+    /// - [`Error::NotAllowed`] if this program may not connect to the service.
+    /// - [`Error::NotFound`] if there is no such service.
+    pub(crate) fn reach(&self) -> Result<ProgramNumber, Failure> {
+        let last = self.server.get();
+        self.first.set(self.first.get().or(last));
+        // The slot becomes empty when the server ends.
+        if let Some(server) = last
+            && !{ self.root.calls() }.is_empty(self.slot)
+        {
+            return Ok(server);
+        }
+        if self.buffer.get().is_some() {
+            return Err(Error::Gone.into());
+        }
+        self.give_up(self.spare.take());
+        let server = self.connect()?;
+        self.first.set(self.first.get().or(Some(server)));
+        Ok(server)
+    }
+
+    /// Sends a request about something that belongs to a server, such as a stream. With `None`,
+    /// that is the first server of this link.
+    ///
+    /// # Errors
+    /// Those of [`ask`](Self::ask), and [`Error::Gone`] if the link leads to another server now.
+    /// The number would mean something else there.
+    pub(crate) fn ask_at<R: TypedRequest>(
+        &self,
+        server: Option<ProgramNumber>,
+        request: &R,
+    ) -> Result<R::Answer, Failure> {
+        let Some(server) = server.or(self.first.get()) else {
+            // Only `reach` goes on with another server.
+            return self.ask(request);
+        };
+        if self.server.get() != Some(server) {
+            return Err(Error::Gone.into());
+        }
+        Connection::with_calls(self.root.calls(), self.slot, None).ask(request)
     }
 
     /// Connects once more, to find out whether the service can be reached at all. The errors
@@ -163,18 +266,23 @@ impl<C: RootCalls> Link<C> {
     /// - [`Error::NotAllowed`] if this program may not connect to the service.
     /// - [`Error::NotFound`] if there is no such service.
     pub fn connect_again(&self) -> Result<(), Failure> {
-        if self.buffer.get().is_some() {
+        if self.has_buffer() {
             return Err(Error::Gone.into());
         }
-        self.connect()
+        self.connect().map(drop)
     }
 
-    /// Puts a capability for the service into the slot.
-    fn connect(&self) -> Result<(), Failure> {
+    /// Puts a capability for the service into the slot. Returns the server.
+    fn connect(&self) -> Result<ProgramNumber, Failure> {
         // After the end of a server, the slot is empty already.
         { self.root.calls() }.delete(self.slot);
         let request = programs::Request::Connect { name: self.service };
         let root = self.root.connection();
-        root.ask_for_capability(&request, self.slot).map(drop)
+        let answer = root.ask_for_capability(&request, self.slot)?;
+        let programs::Answer::Connect { server, .. } = answer else {
+            return Err(Failure::Malformed);
+        };
+        self.server.set(Some(server));
+        Ok(server)
     }
 }

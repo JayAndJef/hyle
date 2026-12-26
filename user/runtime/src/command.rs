@@ -58,9 +58,15 @@ impl<C: RootCalls> Command<C> {
     /// Returns the link to a service.
     ///
     /// # Errors
-    /// `LimitReached` if the program uses 8 other services.
+    /// `LimitReached` if the program uses 12 other services.
     pub fn link(&self, service: Name) -> Result<&Link<C>, Failure> {
         self.links.get(service)
+    }
+
+    /// Returns all links, for [`Network::new`](crate::network::Network::new).
+    #[must_use]
+    pub const fn links(&self) -> &Links<C> {
+        &self.links
     }
 
     /// Returns the stream that a [start page](protocol::start_page) names. `None` if it names

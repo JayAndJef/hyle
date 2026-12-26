@@ -18,6 +18,8 @@
 | `command` | Holds [the streams of a program](#words-and-streams), and has the macros for printing | On the host |
 | `streams` | Reads, writes and passes on [streams](../spec/streams.md), for a client | On the host |
 | `files`, `terminal` | Have a function for each request to [the file server](../spec/files.md) and to [a terminal](../spec/terminal.md) | |
+| `network` | Opens and accepts [connections](../spec/network.md), and [goes on after a crash](#one-link-for-each-server) of `net` | On the host |
+| `random` | Gets [numbers that nobody can guess](../spec/random.md) | On the host |
 | `log` | [Prints](#printing-to-the-log) through the log server | On the host |
 | `clients` | Keeps something for each client of a server, with its buffer, until the client ends | On the host |
 | `users` | Knows [who uses which stream](#the-users-of-streams) of a server | On the host |
@@ -167,6 +169,7 @@ A program can have only one connection to a server, because a second `connect` e
 
 - **A `Link` connects at its first request.** So a program can hold links to servers that do not run.
 - **It connects again** if the server has ended and there is a new one, but only as long as it has no buffer. With a buffer, the program probably has streams there, and the new server knows nothing of them. Every request then returns `Gone`. A program that outlives its servers, such as `init`, gives up the link with `Links::reset`. `Link::connect_again` tells whether an error such as `NotFound` came from the server or from the root program.
+- **`Network` goes on with the next server,** also with a buffer. It gives the old buffer back, and every `Stream` and `Listener` that it returns remembers the number of its server. If the link leads to another one now, their requests fail with `Gone` and are not sent. The new server gives out the same small numbers again, so an old one would mean another connection there. A buffer from `Link::buffer` cannot be given back, because somebody has a reference to it. So this works only if nobody has called that.
 - **The buffer is the same for all users of the link.** So nobody may rely on its contents after another request. `Files::list` copies the names out before it returns them, because printing them can use the same buffer.
 
 ## Words and streams

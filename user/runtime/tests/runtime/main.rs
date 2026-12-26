@@ -12,6 +12,7 @@ mod heap;
 mod links;
 mod load;
 mod log;
+mod network;
 mod random;
 mod root;
 mod rules;
