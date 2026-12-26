@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use protocol::files::{
-    self, DISK_FAILED, FULL, IS_A_FOLDER, NOT_A_FOLDER, NOT_EMPTY, PATH_TOO_LONG, TOO_FAR,
+    self, DISK_FAILED, FULL, IS_A_FOLDER, NOT_A_FOLDER, NOT_EMPTY, OTHER_PLACE, PATH_TOO_LONG,
+    TOO_FAR,
 };
 use protocol::pipes::NO_READER_CODE;
 use protocol::{Error, Failure, Name};
@@ -257,6 +258,7 @@ pub fn reason(failure: Failure) -> &'static str {
         TOO_FAR => "too far behind the end of the file",
         PATH_TOO_LONG => "the path is too long",
         DISK_FAILED => "the disk does not work",
+        OTHER_PLACE => "it is at another place, and must be copied",
         Error::Other(_) => "an unknown error",
     }
 }

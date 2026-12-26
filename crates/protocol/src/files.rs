@@ -81,6 +81,10 @@ pub const PATH_TOO_LONG: Error = own_error(105);
 /// The disk does not work.
 pub const DISK_FAILED: Error = own_error(106);
 
+/// The old and the new path are at places between which nothing can be renamed, such as a stick
+/// and the disk.
+pub const OTHER_PLACE: Error = own_error(107);
+
 /// How many Pages the buffer has.
 pub const BUFFER_PAGES: u64 = 16;
 
