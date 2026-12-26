@@ -338,7 +338,8 @@ proptest! {
             model.act(act, &mut computer);
         }
         computer.run_until(120_000, |world| world.server.is_done() && world.controller.uses.is_empty());
-        computer.run(12_000);
+        // A port whose connection has failed three times gets its next chance after 10 seconds.
+        computer.run(60_000);
         computer.run_until(120_000, |world| world.server.is_done());
         computer.get().server.drop_plans();
         computer.keys();

@@ -673,6 +673,8 @@ impl Port {
 /// The devices and all ports.
 #[derive(Debug, Default)]
 pub struct Bus {
+    /// How much later the program wakes up than it should.
+    pub lag: u64,
     pub devices: BTreeMap<Place, Device>,
     pub ports: BTreeMap<Place, Port>,
     /// How long a port needs for a reset, and whether it never ends.
@@ -753,10 +755,16 @@ impl Bus {
         }
     }
 
+    /// Whether something came to this port or went, and the driver has not confirmed it yet.
+    pub fn has_news(&self, place: &[u8]) -> bool {
+        self.ports[place].changes & CONNECTION != 0
+    }
+
     /// Begins to reset the device at a port.
     pub fn reset(&mut self, place: &[u8], now: u64) {
         let is_stuck = self.is_reset_stuck;
         let time = self.reset_time;
+        let between = 4 * MS + self.lag;
         let port = self.ports.get_mut(place).unwrap();
         if port.reset.is_some() {
             return;
@@ -766,7 +774,7 @@ impl Bus {
         // somebody exchanges the device in between.
         let was_exchanged = port
             .shown
-            .is_some_and(|(at, since)| now >= since + 100 * MS && now < at + 4 * MS);
+            .is_some_and(|(at, since)| now >= since + 100 * MS && now < at + between);
         // The driver may not know yet that nobody is there any more.
         assert!(
             !port.is_connected

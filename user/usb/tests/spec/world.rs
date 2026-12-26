@@ -99,6 +99,7 @@ impl World {
     }
 
     fn step(&mut self, time: u64) {
+        self.controller.bus.lag = self.lag;
         self.now += time;
         if self.is_steady || !self.is_asleep {
             self.counter += time;
@@ -760,10 +761,15 @@ impl Computer {
 
     /// Plugs in a stick, and waits until the server has it.
     pub fn plug_stick(&mut self, place: &[u8], stick: Device) {
+        self.plug_stick_within(place, stick, 5_000);
+    }
+
+    /// The same, but it may take so many milliseconds.
+    pub fn plug_stick_within(&mut self, place: &[u8], stick: Device, limit: u64) {
         let [low, high] = [stick.description[10], stick.description[11]];
         let model = u16::from_le_bytes([low, high]);
         self.plug(place, stick);
-        self.wait_for(model);
+        self.run_until(limit, |world| world.server.number(model).is_some());
     }
 
     /// Waits until the server has the device with this model.
