@@ -127,6 +127,18 @@ If the processor promises that this counter is steady, it is also [the clock of 
 
 The feature `testing` of the `kernel` crate adds what only tests may do: the three debug calls, and the write to QEMU's exit port when the kernel stops. Without it, the kernel only halts then, because on a real computer another device could be at that port. The feature does not depend on the kind of build, so the tests run on a debug and on a release kernel.
 
+**A test can make the kernel stop during the boot,** to see what it says then. A line `cmdline: stop=early` in `limine.conf` chooses the place:
+
+| Name | Where | What happens |
+|---|---|---|
+| `early` | After step 4, with Limine's page tables | The kernel gives up |
+| `switched` | Directly after the switch in step 7 | The same |
+| `panic` | After step 8 | A panic |
+| `fault` | After step 11 | A page fault at `0xffff_ffff_cfff_f000`, which is never mapped |
+| `end` | After the last line of the start | The kernel gives up |
+
+With any other name, the kernel does not start. Without the feature, it does not look at its command line.
+
 Release builds check arithmetic for overflow too. `kcore` has none that could overflow, because a lint forbids it. The `kernel` crate has no such lint.
 
 ## Handling a call

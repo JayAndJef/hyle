@@ -22,6 +22,7 @@ use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, halt, port, protection, stacks};
 use crate::boot::Booted;
 use crate::cell::KernelCell;
+use crate::places::Place;
 use crate::text::{self, report, stop};
 
 /// How many steps a call takes before the kernel lets interrupts in. A step
@@ -73,11 +74,13 @@ pub fn start(booted: Booted) -> Registers {
         iommus: booted.iommus,
         vectors: booted.vectors,
     });
+    Place::Fault.reached();
     if cfg!(debug_assertions) {
         let used = stacks::MAIN.most_used() / 1024;
         report!("hyle: boot has used {used} KiB of its stack");
     }
     report!("hyle: starting the first program");
+    Place::End.reached();
     booted.info.add_text();
     text::leave_screen();
     // Boot took a while. The first Thread does not pay for that.

@@ -61,6 +61,13 @@ static FIRMWARE: RsdpRequest = RsdpRequest::new();
 #[unsafe(link_section = ".requests")]
 static SCREENS: FramebufferRequest = FramebufferRequest::new();
 
+/// Asks for the kernel's command line. Only tests write one.
+#[cfg(feature = "testing")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static COMMAND_LINE: limine::request::ExecutableCmdlineRequest =
+    limine::request::ExecutableCmdlineRequest::new();
+
 /// The largest archive, 512 MiB. The layout in `docs/design/boot.md` has no room for
 /// more.
 const MOST_ARCHIVE: u64 = 512 * 1024 * 1024;
@@ -216,6 +223,10 @@ pub const fn overlap((first, first_len): (u64, u64), (second, second_len): (u64,
 pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
     if !REVISION.is_supported() {
         return Err("the bootloader is too old for this kernel");
+    }
+    #[cfg(feature = "testing")]
+    if let Some(answer) = COMMAND_LINE.get_response() {
+        crate::places::choose(answer.cmdline().to_bytes())?;
     }
     let mapping = RAM_MAPPING.get_response();
     let ram = RAM.get_response();
