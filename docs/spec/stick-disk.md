@@ -12,7 +12,7 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 
 **Why it is not a part of [`stick`](stick.md):** that one reads whatever somebody plugs in, and can crash on a damaged stick. Then only `/usb` is gone. If it served `/home` too, a second stick could take the files of the user away.
 
-**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, card readers with several slots, of which only the first one is looked at, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, of which a stick is a complete copy. It then uses the copy.
+**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, card readers with several slots, of which only the first one is looked at, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, or from a stick at [a USB controller of an older kind](init.md#usb-controllers), of which another stick is a complete copy. It then uses the copy.
 
 ## Which stick
 
@@ -48,9 +48,11 @@ A stick that is pulled out before the decision, or whose driver ends after it ha
 |---|---|
 | Carries it out | It knows the command |
 | Says that it is protected against writing | It knows the command, and can only be read |
-| Says that it does not know it, or refuses it in a way that needs a reset | It does not know it, and never gets it again |
-| Does not answer within 3 seconds | `stick-disk` recovers, reads the table again, and tries once more. A stick that is only busy does not answer to reading either, and then counts as unknown. If the second attempt ends in the same way, the stick does not know the command |
-| Says with [the sense key 6](#reading-and-writing) that it has started again, or that something else has changed. Or the answer is about an earlier command, or was damaged on the way | The same. Each of these reasons has a second attempt of its own |
+| Says that it does not know it | It does not know it, and never gets it again |
+| Refuses it in a way that needs a reset, without saying why | `stick-disk` recovers, reads the table again, and tries once more. If the second attempt ends in the same way, the stick does not know the command |
+| Does not answer within 3 seconds | The same. A stick that is only busy does not answer to reading either, and then counts as unknown |
+| Says with [the sense key 6](#reading-and-writing) that it has started again, or that something else has changed. Or the answer is about an earlier command, or was damaged on the way | It tries once more. Each of these reasons has a second attempt of its own. If the same comes again, the stick counts as unknown |
+| Reports a failure, and then does not say what it was | The same: this shows nothing about the command |
 | Says something else | It counts as unknown, and no stick is used |
 
 This has 10 seconds in addition to the 20, and is never left out. If they are over, no stick is used. If the stick does not know the command, the log says so.
@@ -72,7 +74,7 @@ The protocol is that of [the disk](disk.md), with the same buffer, places and er
 **After each recovery, after each sense key 6, and after each error that is about an earlier command** ("deferred", with the code `0x71` or `0x73`), two things hold before the next command that reads, writes or stores blocks, also if that is a repeated one:
 
 1. `stick-disk` reads the table again. The number of the disk must be the same, and also the number, the type, the first and the last sector of the partition. If they differ, or cannot be read, the stick is gone. Otherwise a write could land on a card that somebody has changed.
-2. The stick may have lost its cache. So if a write has succeeded that no `flush` has covered yet, the `flush` in progress fails, or otherwise the next one, even if everything works again. A SYNCHRONIZE CACHE that is repeated after such an event proves nothing: the cache can be empty by then. This is [the same rule as for other disks](disk.md#flush).
+2. The stick may have lost its cache. So if a write has succeeded that no SYNCHRONIZE CACHE has covered yet, the `flush` in progress fails, or otherwise the next one, even if everything works again. With a stick that does not know this command, that holds for every write since the last such failure. **After an error about an earlier command, the `flush` fails in any case,** because the stick itself says that it has lost something. A SYNCHRONIZE CACHE that is repeated after such an event proves nothing: the cache can be empty by then. This is [the same rule as for other disks](disk.md#flush).
 
 **What the stick says with the sense key 6, or that it has no card,** decides how the command goes on:
 

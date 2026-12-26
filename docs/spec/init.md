@@ -121,6 +121,8 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 
 `init` asks [`pci`](pci.md#next_device) for every device of the class `0x0c_0330`, which is a USB controller with xHCI. It uses the first ones in the order of their places, as many as `usb.interrupts` has numbers. That is 8 if nothing is set, and never more. The log says if there are others.
 
+**Controllers of an older kind stay unused:** those with the classes `0x0c_0300`, `0x0c_0310` and `0x0c_0320` (UHCI, OHCI and EHCI). Many computers have one next to an xHCI, so this does not end the search for `/home` on a stick. But if Hyle has started from a stick there, it does not see this stick, and would use a copy at an xHCI. So before a search, the log says `init: Hyle cannot see sticks at the older USB controllers of this computer: ` and their number.
+
 - **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`. It tells the driver both numbers with [`number` and `interrupt`](usb.md#settings).
 - **They share time and memory.** Each driver gets the same part of `usb.time` and of `usb.memory`, rounded down, and at most 400 Pages.
 - **Nobody waits for them, and nobody waits for `stick`,** apart from [the search for `/home`](#a-stick-for-home). `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
