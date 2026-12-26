@@ -11,8 +11,8 @@ use protocol::memory::{Access, Address, DeviceAddress, DeviceRange, Limit, Pages
 use protocol::pci::Place;
 use protocol::programs::{
     self, Amount, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, MessageInterrupt,
-    ObjectKind, Overview, Permission, PortRange, Priority, ProgramNote, ProgramState, Request,
-    Screen, SourceAddress, StartAddress, TimeNote, VERSION,
+    ObjectKind, Overview, Permission, PortRange, PowerOff, Priority, ProgramNote, ProgramState,
+    Request, Screen, SourceAddress, StartAddress, TimeNote, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -51,8 +51,11 @@ const GIVE_DEVICE: u64 = 0x2_0030;
 const INTERRUPT_MESSAGE: u64 = 0x2_0031;
 const MARK_UNTRUSTED: u64 = 0x2_0032;
 const IS_UNTRUSTED: u64 = 0x2_0033;
+const POWER_OFF: u64 = 0x2_0034;
+const KERNEL_TEXT: u64 = 0x2_0035;
+const GIVE_MORE_PORTS: u64 = 0x2_0036;
 
-const LABELS: [u64; 35] = [
+const LABELS: [u64; 38] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -88,6 +91,9 @@ const LABELS: [u64; 35] = [
     INTERRUPT_MESSAGE,
     MARK_UNTRUSTED,
     IS_UNTRUSTED,
+    POWER_OFF,
+    KERNEL_TEXT,
+    GIVE_MORE_PORTS,
 ];
 
 /// The part that is free for `map`.
@@ -225,10 +231,12 @@ fn expected_error(message: &Message) -> Option<Error> {
     let words = message.words;
     let used = match message.label {
         DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE | PCI_AREA => 0,
+        POWER_OFF => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
         DEVICE_IS_OFF | TIME_OF | INTERRUPT_MESSAGE => 1,
-        MARK_UNTRUSTED | IS_UNTRUSTED => 1,
+        MARK_UNTRUSTED | IS_UNTRUSTED | KERNEL_TEXT => 1,
+        GIVE_MORE_PORTS => 3,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
         GIVE_INTERRUPT | GIVE_SHARE | GIVE_DEVICE => 2,
         FILL | ALLOW | SET_NAME => 4,
@@ -259,7 +267,8 @@ fn expected_error(message: &Message) -> Option<Error> {
         MAKE => first_wrong(&[(1, first == 2 || first == 3)]),
         OFFER | CONNECT | CONNECT_LATER => first_wrong(&[(1, is_name(&words[..3]))]),
         LISTEN => first_wrong(&[(5, message.capability.is_some())]),
-        GIVE_PORTS => first_wrong(&[
+        KERNEL_TEXT => first_wrong(&[(1, first <= 2048)]),
+        GIVE_PORTS | GIVE_MORE_PORTS => first_wrong(&[
             (2, second <= 0xffff),
             (3, third > 0 && third <= 0x1_0000 - second.min(0xffff)),
         ]),
@@ -355,6 +364,24 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
         }
         DEVICE_IS_OFF => (1, true),
         GIVE_DEVICE | IS_UNTRUSTED => (1, first <= 1),
+        POWER_OFF => {
+            // A port with 16 bits is never the last one, and no port has no number.
+            let is_control = |word: u64| word % 65_536 != 65_535 && word / 65_536 <= 7;
+            let is_there = |word: u64| !word.is_multiple_of(65_536);
+            let is_known = is_there(first)
+                && is_control(first)
+                && (second == 0 || (is_there(second) && is_control(second)))
+                && (third == 0 || (is_there(third) && third / 65_536 <= 255));
+            (3, words[..3] == [0; 3] || is_known)
+        }
+        KERNEL_TEXT => {
+            let bytes: Vec<u8> = words[1..]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            let mut unused = bytes.iter().skip(first.min(24) as usize);
+            (4, first <= 24 && unused.all(|byte| *byte == 0))
+        }
         INTERRUPT_MESSAGE => (2, true),
         TIME_OF => {
             let is_share = (1..=HIGHEST).contains(&first) && (1..=1000).contains(&second);
@@ -431,6 +458,13 @@ fn wait(program: u64) -> Request {
 
 fn give_ports(program: u64, first: u64, count: u64) -> Request {
     Request::GivePorts {
+        program,
+        ports: PortRange::new(first, count).unwrap(),
+    }
+}
+
+fn give_more_ports(program: u64, first: u64, count: u64) -> Request {
+    Request::GiveMorePorts {
         program,
         ports: PortRange::new(first, count).unwrap(),
     }
@@ -694,6 +728,24 @@ fn requests() -> Vec<(Request, Message)> {
             IS_UNTRUSTED,
             [u64::MAX, 0, 0, 0],
         ),
+        (Request::PowerOff, POWER_OFF, [0; 4]),
+        (Request::KernelText { place: 0 }, KERNEL_TEXT, [0; 4]),
+        (
+            Request::KernelText { place: 2048 },
+            KERNEL_TEXT,
+            [2048, 0, 0, 0],
+        ),
+        // The first port of QEMU, for `power`.
+        (
+            give_more_ports(11, 0x604, 2),
+            GIVE_MORE_PORTS,
+            [11, 0x604, 2, 0],
+        ),
+        (
+            give_more_ports(u64::MAX, 0, 0x1_0000),
+            GIVE_MORE_PORTS,
+            [u64::MAX, 0, 0x1_0000, 0],
+        ),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -726,7 +778,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 6));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 7));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -762,16 +814,23 @@ fn the_constants_are_those_of_the_page() {
         programs::INTERRUPT_MESSAGE,
         programs::MARK_UNTRUSTED,
         programs::IS_UNTRUSTED,
+        programs::POWER_OFF,
+        programs::KERNEL_TEXT,
+        programs::GIVE_MORE_PORTS,
     ];
     // There are no operations 30 and 44.
-    let numbers = (16..=29).chain(31..=43).chain(45..=51);
+    let numbers = (16..=29).chain(31..=43).chain(45..=54);
     assert!(operations.into_iter().eq(numbers));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
     let interrupts = programs::INTERRUPT_SLOTS.map(SlotName::raw);
     assert_eq!(interrupts, [3, 4, 5, 6]);
     assert_eq!((programs::MAX_INTERRUPTS, Interrupt::LAST), (4, 176));
+    let more_ports = programs::MORE_PORTS_SLOTS.map(SlotName::raw);
+    assert_eq!(more_ports, [7, 8, 9]);
     assert_eq!(programs::LAST_SLOT.raw(), 255);
+    let text = (programs::MAX_KERNEL_TEXT, programs::KERNEL_TEXT_PIECE);
+    assert_eq!(text, (2048, 24));
     assert_eq!(programs::ROOT_PRIORITY, 63);
     assert_eq!((Priority::MAX, Priority::INIT.get()), (62, 62));
     assert_eq!(programs::MAX_PROGRAMS, 4096);
@@ -869,6 +928,10 @@ fn every_wrong_value_gives_its_number() {
     let too_many = [0, 0x1_0000 - 0x3f8 + 1, 0x1_0000, u64::MAX];
     check_word(GIVE_PORTS, valid_ports, 1, &[0x1_0000, u64::MAX], 2);
     check_word(GIVE_PORTS, valid_ports, 2, &too_many, 3);
+    check_word(GIVE_MORE_PORTS, valid_ports, 1, &[0x1_0000, u64::MAX], 2);
+    check_word(GIVE_MORE_PORTS, valid_ports, 2, &too_many, 3);
+    let after_the_text = [2049, 4096, 1 << 32, u64::MAX];
+    check_word(KERNEL_TEXT, [2048, 0, 0, 0], 0, &after_the_text, 1);
     let valid_interrupt = [4, 12, 0, 0];
     // The third one would be fine with 8 bits, and the fourth one with 32.
     let too_high = [177, 255, 256 + 12, (1 << 32) + 12, u64::MAX];
@@ -925,6 +988,9 @@ fn every_wrong_value_gives_its_number() {
         (INTERRUPT_MESSAGE, valid_message, 1..4),
         (MARK_UNTRUSTED, [2, 0, 0, 0], 1..4),
         (IS_UNTRUSTED, [2, 0, 0, 0], 1..4),
+        (POWER_OFF, [0; 4], 0..4),
+        (KERNEL_TEXT, [0; 4], 1..4),
+        (GIVE_MORE_PORTS, valid_ports, 3..4),
         (NEXT_GONE, [0; 4], 0..4),
         (SCREEN, [0; 4], 0..4),
         (GIVE_MEMORY, valid_memory, 3..4),
@@ -1012,6 +1078,9 @@ fn the_first_of_two_errors_counts() {
         (CONNECT_LATER, [0, 0, 0, 1], 0),
         (GIVE_PORTS, [2, 0x1_0000, 0, 0], 2),
         (GIVE_PORTS, [2, 0x1_0000, 0, 1], 0),
+        (GIVE_MORE_PORTS, [2, 0x1_0000, 0, 0], 2),
+        (GIVE_MORE_PORTS, [2, 0x1_0000, 0, 1], 0),
+        (KERNEL_TEXT, [2049, 1, 0, 0], 0),
         (GIVE_INTERRUPT, [2, 177, 1, 0], 0),
         (GIVE_INTERRUPT, [2, 177, 0, 1], 0),
         (GIVE_SHARE, [2, 0, 1, 0], 0),
@@ -1115,7 +1184,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 6, 0, 0]),
+            without([2, 7, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1364,6 +1433,34 @@ fn every_answer_of_the_page_has_its_numbers() {
             },
             without([0; 4]),
         ),
+        (Request::PowerOff, Answer::PowerOff(None), without([0; 4])),
+        // The example of the page, which is QEMU.
+        (
+            Request::PowerOff,
+            Answer::PowerOff(Some(QEMU)),
+            without([0x604, 0, 0x2_00b2, 0]),
+        ),
+        (
+            Request::KernelText { place: 0 },
+            Answer::KernelText {
+                length: 24,
+                bytes: *b"abcdefghijklmnopqrstuvwx",
+            },
+            without([24, LONGEST[0], LONGEST[1], LONGEST[2]]),
+        ),
+        (
+            Request::KernelText { place: 2048 },
+            Answer::KernelText {
+                length: 0,
+                bytes: [0; 24],
+            },
+            without([0; 4]),
+        ),
+        (
+            give_more_ports(4, 0x604, 2),
+            Answer::GiveMorePorts,
+            without([0; 4]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));
@@ -1461,6 +1558,55 @@ fn a_number_of_the_screen_that_does_not_fit_means_no_screen() {
     assert_eq!(Screen::from_boot(&screen).unwrap().address, u64::MAX);
 }
 
+/// What QEMU needs to switch off.
+const QEMU: PowerOff = PowerOff {
+    control_a: 0x604,
+    kind_a: 0,
+    control_b: 0,
+    kind_b: 0,
+    command: 0xb2,
+    enable: 2,
+};
+
+#[test]
+fn a_number_that_does_not_fit_means_that_nobody_knows_how_to_switch_off() {
+    let qemu = abi::PowerOff {
+        control_a: 0x604,
+        command: 0xb2,
+        enable: 2,
+        ..abi::PowerOff::default()
+    };
+    assert_eq!(PowerOff::from_boot(&qemu), Some(QEMU));
+    assert_eq!(PowerOff::from_boot(&abi::PowerOff::default()), None);
+    let two = abi::PowerOff {
+        control_b: 0x704,
+        ..qemu
+    };
+    type Field = fn(&mut abi::PowerOff) -> &mut u64;
+    let fields: [(Field, u64); 6] = [
+        (|power_off| &mut power_off.control_a, 65_534),
+        (|power_off| &mut power_off.kind_a, 7),
+        (|power_off| &mut power_off.control_b, 65_534),
+        (|power_off| &mut power_off.kind_b, 7),
+        (|power_off| &mut power_off.command, 65_535),
+        (|power_off| &mut power_off.enable, 255),
+    ];
+    for (field, most) in fields {
+        for (value, fits) in [(most, true), (most + 1, false), (u64::MAX, false)] {
+            let mut power_off = two;
+            *field(&mut power_off) = value;
+            let found = PowerOff::from_boot(&power_off);
+            assert_eq!(found.is_some(), fits, "{power_off:?}");
+            if let Some(found) = found {
+                assert_eq!(PowerOff::from_words(found.words()), Some(found));
+            }
+        }
+    }
+    // The firmware can name a port and the number 0 for it.
+    let zero = abi::PowerOff { enable: 0, ..qemu };
+    assert_eq!(PowerOff::from_boot(&zero).unwrap().words()[2], 0xb2);
+}
+
 #[test]
 fn nothing_reports_that_exit_has_succeeded() {
     let exit = Request::Exit { code: 0 };
@@ -1475,7 +1621,14 @@ fn an_answer_that_breaks_the_protocol_is_malformed() {
     let hows = [0, 1, 2, 3, 0x102, 0xe02, 0xff02, 0x1_0002, u64::MAX];
     let requests = requests();
     // These use the words 3 and 4 too. Their answers depend little on the request.
-    let long = [SCREEN, NEXT_PROGRAM, NAME_OF, MEMORY];
+    let long = [
+        SCREEN,
+        NEXT_PROGRAM,
+        NAME_OF,
+        MEMORY,
+        POWER_OFF,
+        KERNEL_TEXT,
+    ];
     let of_long = requests
         .iter()
         .filter(|(_, request)| long.contains(&request.label));
@@ -1507,7 +1660,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_0033_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_0037_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),

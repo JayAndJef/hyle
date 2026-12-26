@@ -1,4 +1,4 @@
-//! Protocol 11: restarts the computer. The power server serves it.
+//! Protocol 11: restarts the computer and switches it off. The power server serves it.
 //!
 //! `docs/spec/power.md` specifies it.
 
@@ -12,7 +12,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(11).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The name of the service.
 pub const SERVICE: &str = "power";
@@ -20,7 +20,11 @@ pub const SERVICE: &str = "power";
 /// The number of [`Request::Restart`].
 pub const RESTART: u16 = 16;
 
-/// The port that the server needs.
+/// The number of [`Request::SwitchOff`].
+pub const SWITCH_OFF: u16 = 17;
+
+/// The port with which the server restarts the computer. Those for switching off depend on the
+/// computer.
 pub const PORT: u64 = 0xcf9;
 
 /// Everything that a client can ask.
@@ -39,6 +43,8 @@ pub enum Request {
     Describe,
     /// Restarts the computer.
     Restart,
+    /// Switches the computer off.
+    SwitchOff,
 }
 
 /// What the server answers on success.
@@ -58,6 +64,7 @@ impl TypedRequest for Request {
         let operation = match self {
             Self::Describe => DESCRIBE,
             Self::Restart => RESTART,
+            Self::SwitchOff => SWITCH_OFF,
         };
         Message::request(NUMBER, operation, [0; 4])
     }
@@ -66,6 +73,7 @@ impl TypedRequest for Request {
         let request = match message.operation(NUMBER)? {
             DESCRIBE => Self::Describe,
             RESTART => Self::Restart,
+            SWITCH_OFF => Self::SwitchOff,
             _ => return Err(Error::UnknownOperation),
         };
         let [] = message.arguments()?;
@@ -85,15 +93,15 @@ impl TypedAnswer for Answer {
         .encode()
     }
 
-    /// [`Request::Restart`] never succeeds with an answer, so each one that reports success is
-    /// [`Failure::Malformed`].
+    /// [`Request::Restart`] and [`Request::SwitchOff`] never succeed with an answer, so each one
+    /// that reports success is [`Failure::Malformed`].
     fn decode(request: &Request, message: &Message) -> Result<Self, Failure> {
         match request {
             Request::Describe => {
                 let Description { version, .. } = Description::decode(NUMBER, message)?;
                 Ok(Self::Describe { version })
             }
-            Request::Restart => {
+            Request::Restart | Request::SwitchOff => {
                 let [] = message.results()?;
                 Err(Failure::Malformed)
             }

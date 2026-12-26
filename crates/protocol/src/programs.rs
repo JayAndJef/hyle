@@ -17,7 +17,7 @@ pub use arguments::{
 };
 pub use ending::{Crash, Ending};
 pub use looking::{
-    ClockRate, Colour, Overview, PciArea, ProgramNote, ProgramState, Screen, TimeNote,
+    ClockRate, Colour, Overview, PciArea, PowerOff, ProgramNote, ProgramState, Screen, TimeNote,
 };
 
 use crate::badge::ProgramNumber;
@@ -34,7 +34,7 @@ use crate::pci;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(6).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(7).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -138,6 +138,15 @@ pub const MARK_UNTRUSTED: u16 = 50;
 /// The number of [`Request::IsUntrusted`].
 pub const IS_UNTRUSTED: u16 = 51;
 
+/// The number of [`Request::PowerOff`].
+pub const POWER_OFF: u16 = 52;
+
+/// The number of [`Request::KernelText`].
+pub const KERNEL_TEXT: u16 = 53;
+
+/// The number of [`Request::GiveMorePorts`].
+pub const GIVE_MORE_PORTS: u16 = 54;
+
 /// How much of the processor's time the root program has for itself.
 pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
 
@@ -176,7 +185,11 @@ pub const INTERRUPT_SLOTS: [SlotName; 4] = [
     SlotName::own(6),
 ];
 
-/// The last slot of every program. Those after [`INTERRUPT_SLOTS`] are empty when it starts.
+/// The slots in which a program finds the ports from [`Request::GiveMorePorts`], in the order in
+/// which they were given. Those that hold none are empty, and are used for nothing else.
+pub const MORE_PORTS_SLOTS: [SlotName; 3] = [SlotName::own(7), SlotName::own(8), SlotName::own(9)];
+
+/// The last slot of every program. Those after [`MORE_PORTS_SLOTS`] are empty when it starts.
 pub const LAST_SLOT: SlotName = SlotName::own(255);
 
 /// The priority of the root program, which is above those of all others.
@@ -211,6 +224,13 @@ pub const MAX_WATCHED: u64 = 128;
 
 /// The most interrupts that a program can have: one for each of [`INTERRUPT_SLOTS`].
 pub const MAX_INTERRUPTS: u64 = 4;
+
+/// The most bytes of text that the kernel leaves, and so the last place that
+/// [`Request::KernelText`] can name.
+pub const MAX_KERNEL_TEXT: u64 = 2048;
+
+/// The most bytes in one answer to [`Request::KernelText`].
+pub const KERNEL_TEXT_PIECE: usize = 24;
 
 /// The most ranges of device memory that a program can have from [`Request::GiveMemory`].
 pub const MAX_DEVICE_GRANTS: u64 = 8;
@@ -434,6 +454,31 @@ pub enum Request {
         /// The number of the program.
         program: u64,
     },
+    /// Asks how to switch the computer off.
+    PowerOff,
+    /// Asks for a part of what the kernel has written at the start.
+    KernelText {
+        /// The place of the first byte, at most [`MAX_KERNEL_TEXT`].
+        place: u64,
+    },
+    /// Hands another range of I/O ports to a new program that has some from
+    /// [`GivePorts`](Self::GivePorts).
+    GiveMorePorts {
+        /// The number of the new program.
+        program: u64,
+        /// The ports.
+        ports: PortRange,
+    },
+}
+
+/// Reads the arguments of [`Request::GivePorts`] and [`Request::GiveMorePorts`].
+fn decode_ports(message: &Message) -> Result<(u64, PortRange), Error> {
+    let [program, first, count] = message.arguments()?;
+    if first > PortRange::LAST {
+        return Err(Error::InvalidArgument(Argument::Word2));
+    }
+    let ports = PortRange::new(first, count).ok_or(Error::InvalidArgument(Argument::Word3))?;
+    Ok((program, ports))
 }
 
 /// Reads the arguments of [`Request::Fill`].
@@ -560,6 +605,12 @@ impl TypedRequest for Request {
             }
             Self::MarkUntrusted { program } => (MARK_UNTRUSTED, [*program, 0, 0, 0]),
             Self::IsUntrusted { program } => (IS_UNTRUSTED, [*program, 0, 0, 0]),
+            Self::PowerOff => (POWER_OFF, [0; 4]),
+            Self::KernelText { place } => (KERNEL_TEXT, [*place, 0, 0, 0]),
+            Self::GiveMorePorts { program, ports } => {
+                let words = [*program, ports.first(), ports.count(), 0];
+                (GIVE_MORE_PORTS, words)
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -648,12 +699,7 @@ impl TypedRequest for Request {
                 Ok(Self::NextGone)
             }
             GIVE_PORTS => {
-                let [program, first, count] = message.arguments()?;
-                if first > PortRange::LAST {
-                    return Err(Error::InvalidArgument(Argument::Word2));
-                }
-                let ports =
-                    PortRange::new(first, count).ok_or(Error::InvalidArgument(Argument::Word3))?;
+                let (program, ports) = decode_ports(message)?;
                 Ok(Self::GivePorts { program, ports })
             }
             UNWATCH => {
@@ -744,6 +790,21 @@ impl TypedRequest for Request {
             IS_UNTRUSTED => {
                 let [program] = message.arguments()?;
                 Ok(Self::IsUntrusted { program })
+            }
+            POWER_OFF => {
+                let [] = message.arguments()?;
+                Ok(Self::PowerOff)
+            }
+            KERNEL_TEXT => {
+                let [place] = message.arguments()?;
+                if place > MAX_KERNEL_TEXT {
+                    return Err(Error::InvalidArgument(Argument::Word1));
+                }
+                Ok(Self::KernelText { place })
+            }
+            GIVE_MORE_PORTS => {
+                let (program, ports) = decode_ports(message)?;
+                Ok(Self::GiveMorePorts { program, ports })
             }
             _ => Err(Error::UnknownOperation),
         }
@@ -906,6 +967,43 @@ pub enum Answer {
         /// The answer.
         is_untrusted: bool,
     },
+    /// How to switch the computer off. `None` if the kernel does not know it.
+    PowerOff(Option<PowerOff>),
+    /// A part of what the kernel has written at the start.
+    KernelText {
+        /// How many bytes there are, 0 at the end of the text and after it.
+        length: usize,
+        /// The bytes. Those not used are 0.
+        bytes: [u8; KERNEL_TEXT_PIECE],
+    },
+    /// The new program has the ports.
+    GiveMorePorts,
+}
+
+/// Puts a part of the kernel's text into the words behind its length.
+fn text_words(length: usize, bytes: &[u8; KERNEL_TEXT_PIECE]) -> [u64; 4] {
+    let mut words = [u64::try_from(length).unwrap_or(u64::MAX), 0, 0, 0];
+    let (parts, _) = bytes.as_chunks();
+    for (word, part) in words.iter_mut().skip(1).zip(parts) {
+        *word = u64::from_le_bytes(*part);
+    }
+    words
+}
+
+/// Undoes [`text_words`].
+fn decode_text(message: &Message) -> Result<Answer, Failure> {
+    let [length, words @ ..]: [u64; 4] = message.results()?;
+    let mut bytes = [0; KERNEL_TEXT_PIECE];
+    let (parts, _) = bytes.as_chunks_mut();
+    for (part, word) in parts.iter_mut().zip(words) {
+        *part = word.to_le_bytes();
+    }
+    let length = usize::try_from(length).map_err(|_| Failure::Malformed)?;
+    let unused = bytes.get(length..).ok_or(Failure::Malformed)?;
+    if unused.iter().any(|byte| *byte != 0) {
+        return Err(Failure::Malformed);
+    }
+    Ok(Answer::KernelText { length, bytes })
 }
 
 /// Reads an answer that is 1 for yes and 0 for no.
@@ -983,6 +1081,10 @@ impl TypedAnswer for Answer {
             Self::IsUntrusted { is_untrusted } => {
                 Message::success([u64::from(*is_untrusted), 0, 0, 0])
             }
+            Self::PowerOff(power_off) => {
+                Message::success(power_off.map_or([0; 4], PowerOff::words))
+            }
+            Self::KernelText { length, bytes } => Message::success(text_words(*length, bytes)),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -996,7 +1098,8 @@ impl TypedAnswer for Answer {
             | Self::SetName
             | Self::AllowInspect
             | Self::GiveShare
-            | Self::MarkUntrusted => Message::success([0; 4]),
+            | Self::MarkUntrusted
+            | Self::GiveMorePorts => Message::success([0; 4]),
         }
     }
 
@@ -1152,6 +1255,18 @@ impl TypedAnswer for Answer {
                 let is_untrusted = decode_flag(message)?;
                 Ok(Self::IsUntrusted { is_untrusted })
             }
+            Request::PowerOff => {
+                let power_off = match message.results()? {
+                    [0, 0, 0] => None,
+                    [first, second, command] => Some(
+                        PowerOff::from_words([first, second, command, 0])
+                            .ok_or(Failure::Malformed)?,
+                    ),
+                };
+                Ok(Self::PowerOff(power_off))
+            }
+            Request::KernelText { .. } => decode_text(message),
+            Request::GiveMorePorts { .. } => done(Self::GiveMorePorts),
         }
     }
 }
