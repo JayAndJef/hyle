@@ -1,4 +1,5 @@
-//! The time of the driver: the counter of the processor, and an alarm at the clock.
+//! The time of a driver that is a client of another server: the counter of the processor, and an
+//! alarm at the clock. `usb` and `virtio-net` use it. The tests are in `user/usb/tests/clock.rs`.
 //!
 //! The program can have one alarm at `clock`, which signals once. If the clock ends, the root
 //! program signals instead, because the program watches it.
@@ -6,6 +7,8 @@
 //! **On some computers, the counter stands still while the processor sleeps.** Then only the
 //! signal of an alarm says how much time has passed. So the program must know which alarm it was.
 //! Before it sets a new one there, it ends the old one, and drops a signal that has come already.
+#![no_std]
+#![forbid(unsafe_code)]
 
 use abi::SlotName;
 use protocol::clock::{Answer, Request, SERVICE};

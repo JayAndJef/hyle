@@ -11,6 +11,7 @@ members = [
     "user/block-server",
     "user/clock",
     "user/disk",
+    "user/driver-clock",
     "user/edit",
     "user/example",
     "user/files",

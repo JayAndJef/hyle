@@ -20,6 +20,7 @@ test = false
 
 [dependencies]
 abi = { path = "../../crates/abi" }
+driver-clock = { path = "../driver-clock" }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
 
