@@ -932,7 +932,7 @@ fn sticks_need_room_too() {
     computer.log();
     computer.plug(&[8], Device::stick());
     computer.wait(1_000);
-    let line = "WARN usb/1: port 8: there are 16 keyboards and hubs already";
+    let line = "WARN usb/1: port 8: there are 16 keyboards, hubs and sticks already";
     assert_eq!(computer.log(), [line]);
     computer.pull(&[6, 3]);
     computer.wait(1_000);

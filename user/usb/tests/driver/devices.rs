@@ -226,7 +226,7 @@ fn many_devices_at_once() {
     // There are 16 now. The next one waits until there is room.
     computer.plug(&[8], Device::keyboard());
     computer.wait(1_000);
-    let expected = "WARN usb/1: port 8: there are 16 keyboards and hubs already";
+    let expected = "WARN usb/1: port 8: there are 16 keyboards, hubs and sticks already";
     assert_eq!(computer.log(), [expected]);
     computer.wait(5_000);
     assert_eq!(computer.world.get().paper.device(&[8]).unwrap().resets, 1);
