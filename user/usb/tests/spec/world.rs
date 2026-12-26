@@ -556,8 +556,11 @@ impl Computer {
     /// Checks that the keyboard at this place works, by pressing `a` and letting it go.
     pub fn check_keyboard(&mut self, place: &[u8]) {
         self.keys();
-        self.report(place, &[0, 0, 4, 0, 0, 0, 0, 0]);
-        self.report(place, &[0; 8]);
+        for report in [[0, 0, 4, 0, 0, 0, 0, 0], [0; 8]] {
+            // The slowest one in these tests is asked every 256 ms.
+            self.get().report(place, &report);
+            self.run(270);
+        }
         assert_eq!(
             self.keys(),
             [(4, true), (4, false)],

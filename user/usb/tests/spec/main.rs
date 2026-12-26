@@ -16,6 +16,7 @@
 
 mod bus;
 mod controller;
+mod devices;
 mod keyboards;
 mod start;
 mod world;
