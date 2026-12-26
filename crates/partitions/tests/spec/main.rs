@@ -7,6 +7,7 @@
 //! | `disk.rs` | A disk on paper, which counts what is read |
 //! | `numbers.rs` | Numbers of 128 bits as text and as bytes |
 //! | `which.rs` | "Which partition is used" |
+//! | `unnamed.rs` | Empty entries, and bytes that the page does not name |
 //! | `table_counts.rs` | "When the table counts" |
 //! | `partition_counts.rs` | "When a partition counts" |
 //! | `reading.rs` | Disks that fail, lie or change, and how much is read |
@@ -28,6 +29,7 @@ mod reading;
 mod sfdisk;
 mod table;
 mod table_counts;
+mod unnamed;
 mod which;
 
 use partitions::{Id, Partition, Wanted};
@@ -100,7 +102,8 @@ fn check_unused(table: &Table, wanted: Wanted) {
 /// Checks that the partition of Hyle is used, however somebody asks for it.
 #[track_caller]
 fn check_ours(table: &Table) {
-    let ours = table.entries.iter().find(|entry| entry.id == OURS);
+    let mut marked = table.entries.iter().filter(|entry| entry.kind == MARK);
+    let ours = marked.find(|entry| entry.id == OURS);
     let ours = ours.expect("the test has a partition of Hyle");
     for wanted in BOTH {
         check_used(table, wanted, ours);

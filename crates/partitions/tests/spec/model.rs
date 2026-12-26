@@ -128,6 +128,11 @@ pub fn read(disk: &Disk) -> Option<Whole> {
 
 /// "Which partition is used" and "When a partition counts", for a table that counts.
 pub fn answer(table: &Whole, question: Question) -> Option<Row> {
+    // The number 0 names nothing.
+    let (Question::Partition(asked) | Question::BootDisk(asked)) = question;
+    if asked == [0; 16] {
+        return None;
+    }
     let fits: Vec<usize> = (0..table.rows.len())
         .filter(|place| match question {
             Question::Partition(id) => table.rows[*place].id == id,
