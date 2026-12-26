@@ -6,11 +6,12 @@
 //! | `src/lib.rs` | Starting, stopping and starting again |
 //! | `src/plan.rs` | Which programs there are, and who depends on whom |
 //! | `src/config.rs` | Reading the settings of the system and of the user |
-//! | `src/disk.rs` | Finding the disk, and starting its driver again after a crash |
+//! | `src/search.rs` | Which disk is used: only the decisions, without a system call |
+//! | `src/disk.rs` | Carrying them out, and starting the driver again after a crash |
 //! | `src/kernel_text.rs` | What the kernel has written, as lines for the log |
 //! | `src/crashes.rs` | Counting crashes, to give up at some point |
 //! | `src/bin/init.rs` | The program itself |
-//! | `tests/init.rs` | Its tests, for any system, with real servers |
+//! | `tests/init` | Its tests, for any system, with real servers |
 //!
 //! **[`Init::step`] does everything that there is to do,** and the program calls it after each
 //! signal. It has two parts that repeat until nothing changes: it looks who has ended, and
@@ -37,6 +38,7 @@ mod crashes;
 mod disk;
 mod kernel_text;
 pub mod plan;
+pub mod search;
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -46,6 +48,7 @@ use core::fmt;
 
 use abi::SlotName;
 use archive::Archive;
+use partitions::Id;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::memory::{DeviceRange, Limit};
 use protocol::programs::{
@@ -68,7 +71,7 @@ use runtime::terminal::Terminal;
 use config::{Resources, SYSTEM_FILE, User};
 use crashes::Crashes;
 use disk::Disk;
-use plan::{COUNT, Program};
+use plan::{COUNT, Driver, Program};
 
 /// What the start of a name in the archive must be, so that the file goes to `/bin`.
 const TOOLS: &str = "bin/";
@@ -127,12 +130,12 @@ pub trait System {
     fn pause(&mut self, milliseconds: u64, priority: u64);
 }
 
-/// How many thousandths of a second `init` waits for the driver of the disk. It offers its
+/// How many thousandths of a second `init` waits for the driver of a virtio disk. It offers its
 /// service before it does anything else.
 const DISK_PATIENCE: u64 = 5_000;
 
 /// The same for every other server. `files` looks through the disk first, which can also be
-/// broken.
+/// broken, and `nvme` gets it ready.
 const PATIENCE: u64 = 30_000;
 
 /// How many thousandths of a second pass between two tries.
@@ -250,7 +253,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     ///
     /// # Errors
     /// As for [`Root::listen`], [`Root::usage`], [`Root::screen`], [`Root::pci_area`],
-    /// [`Root::power_off`] and [`Root::kernel_text`].
+    /// [`Root::power_off`], [`Root::boot_disk`] and [`Root::kernel_text`].
     pub fn new(
         root: Root<C>,
         notification: SlotName,
@@ -263,10 +266,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let screen = root.screen()?;
         let pci_area = root.pci_area()?;
         let power_off = root.power_off()?;
+        let boot_disk = boot_disk(root.boot_disk()?);
         let kernel_lines = kernel_text::lines(&kernel_text::fetch(&root)?);
         let width = screen.map_or(0, |screen| screen.width);
         let file = archive.file(SYSTEM_FILE);
         let (resources, mistakes) = Resources::read(file, width, free.saturating_sub(OWN_PAGES));
+        let partition = settings::disk_partition(file.unwrap_or_default());
         let mut init = Self {
             root,
             system,
@@ -279,7 +284,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             power_off,
             kernel_lines,
             log_has_kernel_lines: false,
-            disk: Disk::default(),
+            disk: Disk::new(partition, boot_disk),
             files: FilesState::default(),
             user: None,
             clock_has_zone: false,
@@ -399,6 +404,20 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         entries.find(|entry| entry.name == program.file())
     }
 
+    /// Returns the name of the file of a program in the archive.
+    fn file_of(&self, program: Program) -> &'static str {
+        match program {
+            Program::Disk => self.disk.driver().file(),
+            _ => program.file(),
+        }
+    }
+
+    /// Returns the name of a program for lists and messages.
+    fn name_of(&self, program: Program) -> String {
+        let name = program.name().filter(|_| program != Program::Disk);
+        name.map_or_else(|| self.file_of(program).into(), |name| name.as_str().into())
+    }
+
     /// Returns the priority of a program.
     fn priority(&self, program: Program) -> u64 {
         // Every program has an entry.
@@ -430,9 +449,21 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 continue;
             };
             self.forget(program, number);
+            if program == Program::Disk && self.disk.trial.is_some() {
+                // `run_driver` waits for this, and it is no crash.
+                self.disk.trial = Some(Some(ending));
+                continue;
+            }
             self.has_lost = true;
-            self.note(&format!("{} has {}", name_of(program), describe(ending)));
-            if is_crash(program, ending) {
+            self.note(&format!(
+                "{} has {}",
+                self.name_of(program),
+                describe(ending)
+            ));
+            if program == Program::Disk && self.has_disk_changed(ending) {
+                self.note("ERROR the disk has changed, so nvme is not started again");
+                self.give_up(program);
+            } else if is_crash(program, ending) {
                 self.count_crash(program);
             }
             self.stop_dependents(program);
@@ -486,7 +517,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             };
             self.stop(number);
             self.forget(program, number);
-            let (name, ended) = (name_of(program), name_of(ended));
+            let (name, ended) = (self.name_of(program), self.name_of(ended));
             self.note(&format!("{name} was stopped, because it needs {ended}"));
         }
     }
@@ -523,7 +554,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         }
         if is_too_often && let Some(state) = self.state_mut(program) {
             state.is_given_up = true;
-            let name = name_of(program);
+            let name = self.name_of(program);
             self.note(&format!(
                 "ERROR {name} crashes too often, and is not started again"
             ));
@@ -556,7 +587,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 _ => self.start(program),
             };
             if let Err(problem) = result {
-                let name = name_of(program);
+                let name = self.name_of(program);
                 self.note(&format!("ERROR cannot start {name}: {problem}"));
                 // If one of its servers has ended, that is the reason, and no crash of this one.
                 self.look_who_has_ended();
@@ -625,7 +656,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Lets a new program begin, with these settings on its start page. After an error, nothing
     /// is left of it.
     fn launch(&mut self, program: Program, settings: &[String]) -> Result<ProgramNumber, Problem> {
-        let file = self.archive.file(program.file()).ok_or(Problem::NoFile)?;
+        let own_file = self.file_of(program);
+        let file = self.archive.file(own_file).ok_or(Problem::NoFile)?;
         let mut services = Vec::new();
         program.services(|name, permission| services.push((name, permission)));
         let pages = self.pages(program);
@@ -642,9 +674,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let result = self.prepare(program, number).and_then(|streams| {
             let words = settings.iter().map(String::as_str);
             // Only `prepare` has found this out.
-            let is_limited = program == Program::Disk && self.disk.is_limited == Some(true);
+            let is_limited =
+                own_file == Driver::Virtio.file() && self.disk.is_limited == Some(true);
             let limited = is_limited.then_some("limited=yes");
-            let words = [program.file()].into_iter().chain(words).chain(limited);
+            let words = [own_file].into_iter().chain(words).chain(limited);
             let argument = self.root.give_words(&loaded, &streams, words)?;
             self.root.begin(number, loaded.start, argument)
         });
@@ -690,7 +723,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 let interrupts = self.resources(program).map(|entry| entry.interrupts);
                 let first = interrupts.and_then(|all| all.numbers().next());
                 let first = first.map(|number| format!("interrupt={number}"));
-                first.into_iter().collect()
+                let partition = self.disk.setting().map(String::from);
+                first.into_iter().chain(partition).collect()
             }
             Program::Files => {
                 let pages = self.pages(program);
@@ -716,7 +750,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Returns its streams.
     fn prepare(&mut self, program: Program, number: ProgramNumber) -> Result<Streams, Failure> {
         let root = self.root;
-        if let Some(name) = program.name() {
+        if let Some(name) = Name::new(&self.name_of(program)) {
             root.set_name(number, name)?;
         }
         if let Some(entry) = self.resources(program) {
@@ -851,7 +885,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 if self.number(*server).is_none() {
                     return false;
                 }
-                let name = name_of(*server);
+                let name = self.name_of(*server);
                 self.note(&format!("ERROR {name} does not answer"));
             } else if *server == Program::Log {
                 self.write_kernel_lines();
@@ -972,10 +1006,11 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     }
 }
 
-/// Returns the name of a program, for a message.
-fn name_of(program: Program) -> String {
-    let name: Option<Name> = program.name();
-    name.map_or_else(|| program.file().into(), |name| name.as_str().into())
+/// Returns the number of the disk from which Hyle has started, or `None` if nobody knows it. The
+/// first byte of each word is the lowest one.
+fn boot_disk([first, second]: [u64; 2]) -> Option<Id> {
+    let bytes = u128::from(second) << 64 | u128::from(first);
+    (bytes != 0).then(|| Id::from_bytes(bytes.to_le_bytes()))
 }
 
 /// Returns whether an ending counts as a crash. No server is meant to end. A shell ends if

@@ -19,6 +19,7 @@ test = false
 [dependencies]
 abi = { path = "../../crates/abi" }
 archive = { path = "../../crates/archive" }
+partitions = { path = "../../crates/partitions" }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
 settings = { path = "../../crates/settings" }
