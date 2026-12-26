@@ -33,6 +33,7 @@ struct Device {
 struct Current {
     order: Order,
     stick: Handle,
+    /// When the server has given it out. Its time begins then.
     since: u64,
     due: u64,
     sent: Vec<u8>,
@@ -335,7 +336,9 @@ impl Driver {
             let had_clock = |since| world.had_clock_since(since);
             let time = order.milliseconds;
             world.judge().check_time(given, time, had_clock);
-            return Some(self.carry_out(order, stick, buffer));
+            let mut current = self.carry_out(order, stick, buffer);
+            current.since = given;
+            return Some(current);
         }
     }
 
