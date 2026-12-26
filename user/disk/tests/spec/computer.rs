@@ -411,7 +411,7 @@ impl Server for PaperClock {
                     return Err(Error::NotAllowed);
                 }
                 let now = state.now;
-                // It is never early, and exact to about 8 ms.
+                // It is never early, but late if something more urgent runs.
                 let time = u64::from(milliseconds) * MS + 7 * MS;
                 state.times.alarm = (milliseconds > 0).then_some(now + time);
                 if milliseconds > 0 {

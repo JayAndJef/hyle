@@ -14,7 +14,7 @@ use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Range, Rights};
-use crate::clock::ticks_for;
+use crate::clock::{self, ticks_for};
 use crate::ops::Core;
 use crate::slot::{SlotAddr, store_cap};
 use crate::tree;
@@ -527,6 +527,8 @@ impl Core {
     /// The time starts at [`Core::now`], which is when the kernel was entered. It passes
     /// whether or not anybody is connected with the timer.
     ///
+    /// Returns this moment in billionths of a second since boot, rounded down.
+    ///
     /// # Errors
     /// As [`Core::acknowledge`], but `InvalidInterrupt` if it is not the timer.
     pub fn set_timer(
@@ -534,14 +536,14 @@ impl Core {
         interrupts: SlotAddr,
         number: u64,
         nanoseconds: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if self.interrupt_in(interrupts, number)? != Interrupt::TIMER {
             return Err(Error::InvalidInterrupt);
         }
-        let ticks = ticks_for(nanoseconds, self.machine().ticks_per_second);
-        let end = self.now().saturating_add(ticks);
+        let (now, per_second) = (self.now(), self.machine().ticks_per_second);
+        let end = now.saturating_add(ticks_for(nanoseconds, per_second));
         self.devices_mut().timer = (nanoseconds > 0).then_some(end);
-        Ok(())
+        Ok(clock::nanoseconds(now, per_second))
     }
 
     /// Signals the Notification of the timer if the time is over that somebody has asked

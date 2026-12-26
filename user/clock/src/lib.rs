@@ -17,6 +17,10 @@
 //! due earlier than the signal comes. Many programs set an alarm for something that hardly ever
 //! happens, and end it again soon. That costs one signal without a reason after a while, instead
 //! of two calls each time.
+//!
+//! **Without a steady counter, only the kernel knows the time,** and tells it to those who set the
+//! timer. So each new pause costs one call, or two if somebody else is due earlier. A signal
+//! costs two if somebody still waits afterwards. To end an alarm costs none here either.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -113,8 +117,10 @@ impl<D: Device, C: RootCalls> ClockServer<D, C> {
             return Err(Error::LimitReached);
         }
         let client = self.clients.find_or_add(call.client())?;
-        let pause = self.time.pause(milliseconds);
-        client.sleep = Some((call.keep()?, pause));
+        // This comes first. If it fails, the time that runs must go on.
+        let kept = call.keep()?;
+        client.sleep = Some((kept, self.time.pause(milliseconds)));
+        self.ask_for_signal();
         Ok(Outcome::Kept)
     }
 
@@ -162,12 +168,20 @@ impl<D: Device, C: RootCalls> ClockServer<D, C> {
         let client = self.clients.find(program);
         let client = client.filter(|client| client.notification.is_some());
         let client = client.ok_or(Error::NotAllowed)?;
-        client.alarm = (milliseconds > 0).then(|| self.time.pause(milliseconds));
+        client.alarm = None;
+        if milliseconds > 0 {
+            client.alarm = Some(self.time.pause(milliseconds));
+            self.ask_for_signal();
+        }
         Ok(Answer::Alarm)
     }
 
-    /// Answers and signals everybody who is due.
+    /// Answers and signals everybody who is due, and asks for the next signal if somebody still
+    /// waits.
     fn wake(&mut self, context: &mut Context<'_, Request>) {
+        if self.next_due().is_none() {
+            return;
+        }
         let now = self.time.passed();
         let mut idle = [None; PLACES];
         for ((program, client), idle) in self.clients.iter_mut().zip(&mut idle) {
@@ -195,11 +209,17 @@ impl<D: Device, C: RootCalls> ClockServer<D, C> {
         for program in idle.into_iter().flatten() {
             self.clients.forget(program);
         }
+        self.ask_for_signal();
+    }
+
+    /// Returns when the next client is due, if anybody waits.
+    fn next_due(&self) -> Option<Pause> {
+        self.clients.iter().filter_map(Client::due).min()
     }
 
     /// Makes sure that a signal comes when the next client is due.
     fn ask_for_signal(&mut self) {
-        if let Some(next) = self.clients.iter().filter_map(Client::due).min() {
+        if let Some(next) = self.next_due() {
             self.time.signal_at(next);
         }
     }
@@ -216,17 +236,9 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
         let answer = match request {
             Request::Describe => Answer::Describe { version: VERSION },
             Request::Now => Answer::Now(self.time.now()),
-            Request::Sleep { milliseconds } => {
-                let outcome = self.sleep(milliseconds, call);
-                self.ask_for_signal();
-                return outcome;
-            }
+            Request::Sleep { milliseconds } => return self.sleep(milliseconds, call),
             Request::Listen { .. } => self.listen(call)?,
-            Request::Alarm { milliseconds } => {
-                let answer = self.alarm(call.client(), milliseconds)?;
-                self.ask_for_signal();
-                answer
-            }
+            Request::Alarm { milliseconds } => self.alarm(call.client(), milliseconds)?,
             Request::Zone => Answer::Zone(self.zone),
             Request::SetZone(zone) => {
                 if call.client() != ProgramNumber::INIT {
@@ -251,11 +263,11 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
                 slots.give_back(slot);
             }
         });
+        // The end of a program changes nothing for the others. Their signal still comes.
         if bits & TIMER != 0 {
             self.time.has_signalled();
+            self.wake(context);
         }
-        self.wake(context);
-        self.ask_for_signal();
     }
 
     fn given_up(&mut self, client: ProgramNumber) {

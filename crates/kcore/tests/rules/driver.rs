@@ -103,19 +103,23 @@ pub(super) fn message_for(
     })
 }
 
-/// `set_timer(interrupts, number, nanoseconds)`
+/// `set_timer(interrupts, number, nanoseconds)`. Returns the time since boot, from the register
+/// where the badge of a message goes.
 pub(super) fn set_timer(
     os: &mut Os,
     interrupts: u64,
     number: u64,
     nanoseconds: u64,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let (result, work) = os.demand(&Demand {
         number: SET_TIMER,
         arguments: [interrupts, number, nanoseconds, 0xbad],
     });
     assert_eq!(work, None);
-    result
+    result.map(|()| {
+        let place = os.layout.machine.registers.badge;
+        os.thread(os.current().unwrap()).registers[place]
+    })
 }
 
 /// `port_in(ports, port, size)`

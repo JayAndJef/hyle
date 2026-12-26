@@ -62,8 +62,10 @@ impl From<BootError> for Problem {
     }
 }
 
-/// Reads the firmware's tables. Only finds those about IOMMUs, because they are no reason
-/// not to start, whatever they say.
+/// Reads the firmware's tables. Only finds those about IOMMUs, and judges nothing in them:
+/// they are no reason not to start, with one exception. The kernel keeps the areas that they
+/// name for itself. If these are so many separate ones that more than 128 gaps between them are
+/// left for devices, it does not start.
 ///
 /// # Errors
 /// If a table that the kernel needs is missing or damaged.

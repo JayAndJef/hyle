@@ -47,6 +47,7 @@ pub fn run(info: &BootInfo) {
     clock.replaces();
     clock.ends();
     clock.loses();
+    clock.tells_the_time();
     clock.interrupts_a_turn(&mut kit);
     clock.connect(false);
     kit.finish();
@@ -66,9 +67,12 @@ fn refused() {
     assert_eq!(wrong, Err(Error::WrongKind));
 }
 
-/// Asks for a signal after this many billionths of a second.
-fn set(nanoseconds: u64) {
-    assert_eq!(kernel::set_timer(INTERRUPTS, TIMER, nanoseconds), Ok(()));
+/// Asks for a signal after this many billionths of a second. Returns the kernel's time.
+fn set(nanoseconds: u64) -> u64 {
+    match kernel::set_timer(INTERRUPTS, TIMER, nanoseconds) {
+        Ok(now) => now,
+        Err(error) => panic!("`set_timer` failed: {error:?}"),
+    }
 }
 
 /// What the tests need: how to measure time, and a Notification.
@@ -239,6 +243,42 @@ impl Clock {
         }
         set(0);
         self.forget();
+    }
+
+    /// The times that `set_timer` returns never go back. A pause between two of them makes the
+    /// second one larger by at least its length.
+    fn tells_the_time(&self) {
+        const PAUSE: u64 = 3 * MILLISECOND;
+        let mut last = set(0);
+        assert!(last > 0, "no time has passed since boot");
+        for _ in 0..1_000 {
+            let now = set(0);
+            assert!(now >= last, "back from {last} to {now}");
+            last = now;
+        }
+        let mut best = u64::MAX;
+        for _ in 0..TRIES {
+            let start = set(PAUSE);
+            assert!(start >= last, "back from {last} to {start}");
+            self.wait();
+            last = set(0);
+            // Both are times of the same clock, so nothing may be missing here.
+            let passed = last - start;
+            assert!(passed >= PAUSE, "only {passed} ns from {start} to {last}");
+            best = best.min(last - start);
+        }
+        say!("ktest: a pause of 3 ms takes {best} ns at best by the kernel's time");
+        assert!(best < 10 * MILLISECOND, "far too much: {best} ns");
+        // The time also goes on while the Thread computes and nobody has asked for a signal. A
+        // tenth is allowed, as in `check`, because the kernel has measured the speeds.
+        let goes_on = (0..TRIES).any(|_| {
+            let start = set(0);
+            self.compute(20 * MILLISECOND);
+            let passed = set(0) - start;
+            (18 * MILLISECOND..40 * MILLISECOND).contains(&passed)
+        });
+        assert!(goes_on, "20 ms are never 20 ms by the kernel's time");
+        self.is_silent();
     }
 
     /// Another Thread computes with a lower priority. The signal comes in the middle of its

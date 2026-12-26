@@ -751,6 +751,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn every_place_has_the_right_first_entry() {
         let empty = PhysAddr::new(0x9000);
         let mut controllers = [None; crate::acpi::Controllers::MAX];

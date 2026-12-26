@@ -11,6 +11,7 @@
 - [Address spaces](spec/address-spaces.md)
 - [Threads](spec/threads.md)
 - [Processor time](spec/processor-time.md)
+- [Untrusted programs](spec/untrusted-programs.md)
 - [Messages, signals and faults](spec/messages.md)
 - [Devices](spec/devices.md)
 - [What a device can reach](spec/device-spaces.md)

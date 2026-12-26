@@ -583,6 +583,7 @@ fn build_core(
             Some(Kind::Amd) => 1,
             Some(Kind::Intel { .. }) => 2,
         },
+        protection: 0,
         pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],

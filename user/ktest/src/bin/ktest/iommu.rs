@@ -218,7 +218,7 @@ impl Test {
     /// sleeps, because no other Thread runs.
     fn sleep(&self, milliseconds: u64) -> u64 {
         let time = milliseconds * 1_000_000;
-        assert_eq!(kernel::set_timer(INTERRUPTS, TIMER, time), Ok(()));
+        assert!(kernel::set_timer(INTERRUPTS, TIMER, time).is_ok());
         let mut all = 0;
         while all & TIME_IS_OVER == 0 {
             all |= kernel::wait(self.signals).unwrap_or_else(devices::fail);

@@ -31,6 +31,14 @@ pub(super) struct Lines {
     /// How many ticks must still pass until the timer signals, if somebody has asked for
     /// that.
     pub(super) timer: Option<u64>,
+    /// How many ticks have passed since boot.
+    time: u64,
+}
+
+/// "how many nanoseconds have passed since boot […], rounded down".
+fn nanoseconds(ticks: u64, per_second: u64) -> u64 {
+    let product = u128::from(ticks) * 1_000_000_000;
+    u64::try_from(product / u128::from(per_second)).unwrap()
 }
 
 /// "asks for one signal, at the earliest after this time": the smallest number of ticks
@@ -92,6 +100,11 @@ impl Model {
         (0..INTERRUPTS).any(|number| self.connection(number).is_some() && !is_silent(number))
     }
 
+    /// Returns the time since boot in nanoseconds, as `set_timer` returns it.
+    pub fn time(&self) -> u64 {
+        nanoseconds(self.lines.time, self.rules.ticks_per_second)
+    }
+
     /// Returns how many ticks must still pass until the timer signals.
     pub fn timer(&self) -> Option<u64> {
         self.lines.timer
@@ -107,6 +120,7 @@ impl Model {
     /// Lets time pass. "The signal goes to the Notification that is connected when the time
     /// is over. If there is none, no signal comes, also not after a later `bind`."
     pub(super) fn time_passes(&mut self, ticks: u64) {
+        self.lines.time += ticks;
         let Some(left) = self.lines.timer else {
             return;
         };
@@ -252,6 +266,7 @@ impl Model {
                     (Some(_), _) => "replaces a time",
                 };
                 self.happened(format!("set_timer {does}"));
+                self.put(caller, format.badge, self.time());
                 Ok(None)
             }
             other => panic!("the model does not know call {other}"),

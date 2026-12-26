@@ -130,6 +130,25 @@ fn a_disk_with_limits_needs_no_warning() {
     assert!(!world.notes.borrow().log.contains("WARN"));
 }
 
+/// The root program knows at most 16 programs that have had a device. So `init` must let it forget
+/// the old drivers of a limited disk also if no reset ever works.
+#[test]
+fn a_disk_with_limits_survives_many_failed_resets() {
+    let (world, mut init) = started();
+    world.notes.borrow_mut().reset = 1;
+    let mut gone = Vec::new();
+    for crash in 1..=20 {
+        let old = crash_driver(&world, &mut init);
+        let new = world.running()["disk"];
+        // The driver, and the program that could not reset the disk.
+        gone.extend([old, new.get() - 1]);
+        assert_eq!(freed(&world), gone, "after crash {crash}");
+        // `give_device` has worked for the new one.
+        assert!(world.root.server().has_device(new), "after crash {crash}");
+    }
+    assert!(logged(&world, "ERROR the disk cannot be reset"));
+}
+
 #[test]
 fn the_warning_comes_once() {
     let (world, mut init) = started_without_limits();
