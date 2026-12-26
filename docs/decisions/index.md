@@ -886,9 +886,10 @@ The rules for the partition are [those for all disks](#104-hyle-uses-a-partition
 
 | The library | `net` |
 |---|---|
-| Uses random numbers for connections that can be worked out after a few | Hands it a new start from [`random`](../spec/random.md) for each connection. For that, it processes the first packet with a second, short-lived interface of the library |
+| Uses random numbers for connections that can be worked out after a few | Hands it a new start from [`random`](../spec/random.md) for each connection. The first packet of one from outside goes through a second, short-lived interface of the library, after `net` has checked that somebody listens there and all limits |
 | Takes answers for names from everybody who sends from port 5353, and asks a second name server only after 10 seconds | Asks and checks by itself, and uses only the library's functions for the format |
-| Begins with the first connection again when the card has no room, so that later ones can starve | Lets it begin a round only if there is room for one packet of each connection |
+| Begins with the first connection again when the card has no room, so that later ones can starve | Has a queue of its own for packets, and lets the library begin a round only if there is room in it for one packet of each connection |
+| Has no queue for connections that wait. Each place would need its own memory, even without anybody there | Makes the memory for a connection only when its first packet comes |
 | Has no limit for connections that are only half open, and one limit for all others that also counts when nothing is to be sent | Counts all times itself |
 
 **TCP is in a program and not in the kernel,** unlike in Linux. If somebody takes it over from outside, they get what goes over the network, and no files. `net` also starts again after a crash, but all connections are gone then.
