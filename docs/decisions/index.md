@@ -700,3 +700,29 @@ Programs without a mark pay about 90 cycles for each entry: one `lfence` and a f
 The mark is on the Thread and not on the AddressSpace, because `kcore` chooses Threads and `start` can pass it on. So a program can have Threads with and without a mark. [Whoever starts them](../spec/untrusted-programs.md#the-mark) has to mark each one that needs it.
 
 *Added in M11.*
+
+## 98. Mermaid draws the pictures of the docs
+
+Pages about how programs work together need pictures. [Mermaid](https://mermaid.js.org) makes them out of a few lines of text in the page. So a change is easy to review, and GitHub shows the same picture.
+
+| Way | Why not |
+|---|---|
+| Pictures from a drawing program | Nobody can review a change, and an agent cannot correct one arrow |
+| A preprocessor for mdBook, or a build step with node | One more tool that everybody has to install, only for the docs |
+| Loading the library from another website | The site must work without a network, and nobody else should decide what runs in it |
+| SVG by hand for everything | Moving one box means moving all. Two pictures of memory and time are made like this, because lengths mean something there |
+
+The library is one file in `docs/pictures`, and only pages with a picture load it. About 160 lines of our own, `pictures.js`, tell it which colours the theme of the reader has.
+
+| | |
+|---|---|
+| Package | `mermaid` 11.17.2 from the npm registry, the file `dist/mermaid.min.js` with 3,572,661 bytes |
+| Hash of the package | `sha512-V6K3C8EBdEsPFZXSKMJe6ppQOENxuHARr9GvHX4hh47lAbhMRD9qf4oEK7LoaRQxULMa80/qt5gHO73aCleBBg==`, as the registry says |
+| SHA-256 of the file | `581ed7d74bd9048d0e3a91363927d72ef22942d7722546b27f7cc29e35390eb8`. `cargo xtask gate docs` compares it |
+| Licence | MIT, in `docs/pictures/mermaid-license.txt`. The libraries within name theirs at the end of the file |
+
+**Why not the newest version:** 13.0.0 was nine days old, and the file of 12.4.1 is larger by more than half. The last version 11 has all that these pictures need.
+
+The cost is 3.6 MB in the repository, and that nobody here has read them. The file runs only in the browser of a reader. It makes no request to the network, as far as a search for the usual functions can show.
+
+*Added after M11.*
