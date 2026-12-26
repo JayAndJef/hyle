@@ -1,7 +1,9 @@
-//! From the bytes of the keyboard to the keys of the protocol.
+//! From the bytes and numbers of keyboards to the keys of the protocol.
 //!
-//! The crate `pc-keyboard` knows the scancodes and the layouts, and remembers which keys are held
-//! down. The page of the protocol differs from it in a few points:
+//! The crate `pc-keyboard` knows the scancodes, the numbers of USB and the layouts, and remembers
+//! which keys are held down. It gives a key the same name for both kinds of keyboards, and
+//! everything after that is the same code. The page of the protocol differs from the crate in a
+//! few points:
 //!
 //! | The crate | Here |
 //! |---|---|
@@ -15,13 +17,15 @@ use pc_keyboard::layouts::{
     AnyLayout, Azerty, Colemak, De105Key, Dvorak104Key, Uk105Key, Us104Key,
 };
 use pc_keyboard::{
-    DecodedKey, HandleControl, KeyCode as Pressed, KeyState, PS2Keyboard, ScancodeSet1,
+    DecodedKey, HandleControl, KeyCode as Pressed, KeyEvent, KeyState, PS2Keyboard, ScancodeSet1,
+    UsbBootKeyboardReport, UsbKeyboard,
 };
 use protocol::keyboard::{Key, KeyCode, Special};
 
 use crate::settings::Layout;
 
-/// What has to be remembered between two bytes.
+/// What has to be remembered about the keyboards that count as one: which keys are held down, and
+/// whether Caps Lock is on.
 pub(crate) struct Decoder {
     /// What the crate remembers.
     keyboard: PS2Keyboard<AnyLayout, ScancodeSet1>,
@@ -32,6 +36,9 @@ pub(crate) struct Decoder {
     /// Whether the right Alt key counts as Alt. Otherwise it is AltGr.
     right_alt_is_alt: bool,
 }
+
+/// The number of the left Ctrl key in USB. The seven other keys with a bit of their own follow.
+const FIRST_WITH_BIT: u8 = 0xe0;
 
 /// The character that the crate returns for Delete.
 const DELETE: char = '\u{7f}';
@@ -55,10 +62,43 @@ pub(crate) const fn start(layout: Layout) -> Decoder {
     }
 }
 
-/// Takes the next byte. Returns a key if the byte completes one that the protocol knows.
-pub(crate) fn key(decoder: &mut Decoder, byte: u8) -> Option<Key> {
+/// Takes the next byte of a PS/2 keyboard. Returns a key if the byte completes one that the
+/// protocol knows.
+pub(crate) fn from_byte(decoder: &mut Decoder, byte: u8) -> Option<Key> {
     // An unknown code is an error, and stands for no key. So do the answers of the keyboard.
     let event = decoder.keyboard.add_byte(byte).ok()??;
+    key(decoder, event)
+}
+
+/// Takes what has happened to a key of a USB keyboard. Returns a key if it was pressed, and the
+/// protocol knows it.
+pub(crate) fn from_usage(decoder: &mut Decoder, usage: u8, is_down: bool) -> Option<Key> {
+    let code = name(usage)?;
+    let state = if is_down {
+        KeyState::Down
+    } else {
+        KeyState::Up
+    };
+    key(decoder, KeyEvent::new(code, state))
+}
+
+/// Returns the name that the crate gives to a number of USB, or `None` for 0.
+///
+/// The crate has a table, but shows it only through whole reports. So this makes one for a
+/// keyboard on which only this key is pressed. The layout has no part in it.
+fn name(usage: u8) -> Option<Pressed> {
+    let mut report = UsbBootKeyboardReport::default();
+    match usage.checked_sub(FIRST_WITH_BIT) {
+        Some(bit) => report.modifiers = 1_u8.checked_shl(bit.into())?,
+        None => report.keys = [usage, 0, 0, 0, 0, 0],
+    }
+    let mut keyboard = UsbKeyboard::new(Us104Key, HandleControl::Ignore);
+    let event = keyboard.handle_report_raw(&report).next()?;
+    Some(event.code)
+}
+
+/// Remembers what is held down. Returns a key if one was pressed that the protocol knows.
+fn key(decoder: &mut Decoder, event: KeyEvent) -> Option<Key> {
     if event.code == Pressed::NumpadLock {
         // It would turn Num Lock off. The key Pause contains this code too, and is ignored
         // anyway.

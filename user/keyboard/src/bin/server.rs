@@ -3,8 +3,8 @@
 //! interrupt 1. It ends only if something goes wrong, and writes the reason to the log.
 //!
 //! Its code is 1 if the root program has refused something, 2 if it lacks the ports or the
-//! interrupt, 101 for a panic, and 102 for a wrong start page. A computer without the chip is no reason to end: the server
-//! then runs without keys, so that the screen works.
+//! interrupt, 101 for a panic, and 102 for a wrong start page. A computer without the chip is no
+//! reason to end: the server then has the keys of USB keyboards, and the screen works.
 #![no_std]
 #![no_main]
 
@@ -118,12 +118,14 @@ fn serve(command: &'static Command, layout: Layout) -> Result<Infallible, Reason
     let listener = slots.take().ok_or(Error::LimitReached)?;
 
     if let Err(problem) = set_up(&mut Controller) {
-        runtime::println!("WARN keyboard: there may be no keys: {problem}");
+        runtime::println!("WARN keyboard: a PS/2 keyboard may not work: {problem}");
     }
     match kernel::bind(INTERRUPT_SLOT, INTERRUPT, notification.raw()) {
         Ok(()) => {}
         Err(abi::Error::InvalidInterrupt) => {
-            runtime::println!("WARN keyboard: there are no keys: this computer has no interrupt 1");
+            runtime::println!(
+                "WARN keyboard: no PS/2 keyboard works: this computer has no interrupt 1"
+            );
         }
         Err(error) => return Err(Reason::NoInterrupt(error)),
     }

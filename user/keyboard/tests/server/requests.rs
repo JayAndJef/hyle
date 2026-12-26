@@ -51,7 +51,7 @@ fn it_refuses_what_it_does_not_know() {
     let root = StandIn::root();
     let server = start(&root, &Imitation::ready());
     // There is no buffer.
-    for operation in [1, 2, 15, 18, u16::MAX] {
+    for operation in [1, 2, 15, 19, u16::MAX] {
         let message = Message::request(NUMBER, operation, [1; 4]);
         let answer = server.message(12, message);
         assert_eq!(answer, Some(Error::UnknownOperation.encode()));
@@ -63,8 +63,8 @@ fn words_that_are_not_used_must_be_zero() {
     let root = StandIn::root();
     let server = start(&root, &Imitation::ready());
     let unused = Error::InvalidArgument(Argument::Unused).encode();
-    for operation in [0, 16, 17] {
-        for word in 0..4 {
+    for (operation, used) in [(0, 0), (16, 0), (17, 0), (18, 2)] {
+        for word in used..4 {
             let mut message = Message::request(NUMBER, operation, [0; 4]);
             message.words[word] = 1;
             // This counts before a missing capability, and before the question who asks.

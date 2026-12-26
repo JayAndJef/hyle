@@ -19,7 +19,7 @@ fn keyboard_messages_are_those_of_the_page() {
         message(0x9_0000, [0; 4]),
         0,
         describe,
-        [9, 1, 0, 0],
+        [9, 2, 0, 0],
         2,
     );
     let sent = Message {
@@ -55,8 +55,25 @@ fn keyboard_messages_are_those_of_the_page() {
             1,
         );
     }
+    // The keys of the example, and the highest one.
+    for (usage, is_down) in [(0xe1, true), (0x04, true), (0x04, false), (0xff, true)] {
+        let words = [usage.into(), is_down.into(), 0, 0];
+        let key = Request::Key { usage, is_down };
+        check(key, message(0x9_0012, words), 2, Answer::Key, [0; 4], 0);
+    }
+    for (words, argument) in [
+        ([0x100, 2, 1, 0], Argument::Unused),
+        ([0, 0, 0, 1], Argument::Unused),
+        ([0x100, 2, 0, 0], Argument::Word1),
+        ([u64::MAX, 0, 0, 0], Argument::Word1),
+        ([0xff, 2, 0, 0], Argument::Word2),
+        ([4, u64::MAX, 0, 0], Argument::Word2),
+    ] {
+        let decoded = Request::decode(&message(0x9_0012, words));
+        assert_eq!(decoded, wrong(argument), "{words:x?}");
+    }
     check_needs_capability::<Request>(0x9_0010);
-    check_unknown::<Request>(&[0, 0x8_0010, 0x9_0001, 0x9_000f, 0x9_0012, 0x1_0009_0010]);
+    check_unknown::<Request>(&[0, 0x8_0010, 0x9_0001, 0x9_000f, 0x9_0013, 0x1_0009_0010]);
 }
 
 #[test]
@@ -197,7 +214,7 @@ fn constants_are_those_of_the_pages() {
     let numbers = [keyboard::NUMBER, clock::NUMBER, power::NUMBER].map(|number| number.get());
     assert_eq!(numbers, [9, 10, 11]);
     let versions = [keyboard::VERSION, clock::VERSION, power::VERSION];
-    assert_eq!(versions.map(|version| version.get()), [1, 2, 2]);
+    assert_eq!(versions.map(|version| version.get()), [2, 2, 2]);
     let services = [keyboard::SERVICE, clock::SERVICE, power::SERVICE];
     assert_eq!(services, ["keyboard", "clock", "power"]);
     let ports = keyboard::FIRST_PORT..keyboard::FIRST_PORT + keyboard::PORT_COUNT;
@@ -205,6 +222,7 @@ fn constants_are_those_of_the_pages() {
         (ports, keyboard::INTERRUPT, keyboard::MAX_KEYS),
         (0x60..0x65, 1, 64)
     );
+    assert_eq!(keyboard::MAX_CALLERS, 8);
     let ports = clock::FIRST_PORT..clock::FIRST_PORT + clock::PORT_COUNT;
     assert_eq!((ports, clock::INTERRUPT), (0x70..0x72, 176));
     assert_eq!((clock::MAX_SLEEPING, clock::MAX_LISTENING), (30, 64));

@@ -10,6 +10,7 @@ mod chip;
 mod keys;
 mod layouts;
 mod requests;
+mod usb;
 
 use std::cell::{RefCell, RefMut};
 use std::collections::VecDeque;
