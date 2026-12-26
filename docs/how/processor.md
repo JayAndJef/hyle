@@ -2,12 +2,12 @@
 
 locOS uses one processor, so only one program runs at a time. The kernel divides the time into **periods** of 100 ms. Each server and each shell has a **share:** a part of every period on which it can count.
 
-In the picture, the upper bar shows the shares that are built in. The lower one shows a real period: three programs compute without end in terminal 1, and one in terminal 2. Look at the first 25 ms of it. The "7 others" are `log`, `clock`, `keyboard`, `pipes`, `init`, `pci` and `power`.
+In the picture, the upper bar shows the shares that are built in. The lower one shows an example, worked out from the rules and not measured: three programs compute without end in terminal 1, and one in terminal 2. Look at the first 25 ms of it. The "7 others" are `log`, `clock`, `keyboard`, `pipes`, `init`, `pci` and `power`.
 
 ![The upper bar divides 100 ms: each shell has 12.5 ms, each terminal 2.5 ms, files 7, disk 6, screen 6, the root program 5, seven others together 15, and 1 is free. In the lower bar, the two terminals use up their 12.5 ms each in the first 25 ms, and take turns in the other 75 ms.](../pictures/processor.svg)
 
 1. **At first, everybody is covered** by a share that has time left. Programs with the same priority take turns of 10 ms.
-2. **After 22.5 ms, the share of `shell/1` is used up.** Its three programs have run for 12.5 ms together. Now only the program in terminal 2 is covered, so it runs.
+2. **After 22.5 ms, the share of `shell/1` is used up.** Its programs `a` and `b` have run for 12.5 ms together. Now only the program in terminal 2 is covered, so it runs.
 3. **After 25 ms, both shares are used up.** Nobody else wants to run, so the rest is **spare time.** It costs nothing, and all four take turns.
 4. **After 100 ms,** each share has its whole amount again.
 

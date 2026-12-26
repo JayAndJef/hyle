@@ -4,6 +4,8 @@ locOS is an operating system kernel for 64-bit x86 computers, written in Rust. I
 
 **Not done:** most of it. [Status](status.md) says what exists today.
 
+**New here?** [Try it out](try-it.md) starts it in a window. [The big picture](how/index.md) then shows how it works, in short pages with pictures, and says which page answers which question.
+
 The design follows [seL4](https://sel4.systems), a microkernel whose behaviour has been formally proven. Two ideas shape everything:
 
 - **The kernel never allocates memory after boot.** A program that wants a kernel object, such as a thread, supplies the RAM for it. The kernel cannot run out of memory.

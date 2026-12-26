@@ -30,7 +30,7 @@ Each program contains a library with the name `runtime`, from `user/runtime`. It
 | The code before `main`, from the C library | The start code. It reads the [start page](program-start.md#how--l-arrives) and calls `main` |
 | `write`, `open` and so on, from the C library | Functions that send requests to servers |
 | `println!` and `Vec`, from Rust's `std` | `println!`, and memory for `alloc` |
-| Every daemon has a loop of its own | One loop for all servers, which receives requests and answers |
+| The loop that each daemon writes for itself | The same loop in every server. It receives requests and sends the answers |
 
 A program without it is possible, but would have to do all of this itself.
 

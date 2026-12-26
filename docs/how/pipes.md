@@ -1,6 +1,6 @@
 # Streams and pipes
 
-A **stream** is a row of bytes that a program reads or writes in pieces: a file, a terminal or a pipe. `files`, the terminals and `pipes` all understand the same requests `read` and `write`. So `ls` need not know where its text goes.
+A **stream** is a row of bytes that a program reads or writes in pieces: a file, a terminal or a pipe. `files`, the terminals and `pipes` all understand the same requests `read` and `write`. So a program can print without knowing where its text goes.
 
 For `ls | cat`, the shell connects the two programs with a **pipe:** 65,536 bytes of memory in the server `pipes`. In the picture, follow the text from left to right. The arrows show where bytes go, and each one is a request to a server.
 
@@ -14,7 +14,7 @@ flowchart LR
     cat -->|"write to<br/>stream 2"| terminal["terminal/1"]
 ```
 
-**A stream has a number, and only the server and the number together name it.** Stream 2 of `pipes` is the writing end of this pipe. Stream 2 of `terminal/1` is the terminal's text.
+**A stream has a number, and only the server and the number together name it.** Stream 2 of `pipes` is the writing end of this pipe. Stream 2 of `terminal/1` is something else: what goes there appears on the screen.
 
 ## Step by step
 
