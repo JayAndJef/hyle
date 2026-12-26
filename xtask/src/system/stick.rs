@@ -151,10 +151,12 @@ fn usual_stick(long: &[u8]) -> Result<usize> {
     system.expect(&expected)?;
     system.repair()?;
     system.expect(&expected)?;
+    stick.put_back(&system)?;
 
-    // The same one again, and this time with a moment of peace at the end.
+    // The same one again, and this time with a moment of peace after each change.
     plug(person, "usual", "3", &stick)?;
     person.expect("rm /usb/back /usb/new/copy; ls /usb/new", &["Y"])?;
+    thread::sleep(CLEAN);
     let works = "stick: /usb is a stick with ";
     let before = count(person, works)?;
     person.control.press(&["ctrl", "alt", "shift", "f12"])?;
@@ -165,6 +167,11 @@ fn usual_stick(long: &[u8]) -> Result<usize> {
     )?;
     thread::sleep(CLEAN);
     pull(person, "usual")?;
+    check(
+        count(person, "WARN stick: ")? == 0,
+        "a clean stick was called unclean",
+        &[],
+    )?;
     let system = stick.take_out()?;
     system.expect(&[
         ("after", Some(FROM_LINUX)),
