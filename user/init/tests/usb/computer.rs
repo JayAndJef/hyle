@@ -17,7 +17,7 @@ use protocol::programs::{self, Colour, PciArea, ProgramState, Screen};
 use protocol::start_page::StartPage;
 use protocol::{
     Argument, Error, Name, ProgramNumber, TypedRequest, clock, disk, keyboard, log, pci, screen,
-    terminal,
+    stick, terminal, usb_devices,
 };
 use runtime::either::Either;
 use runtime::server::{Call, Context, Outcome, Server};
@@ -217,6 +217,12 @@ impl Setup {
         }
     }
 
+    /// Whether Hyle uses a USB controller, and so has `stick` too. "If the archive has no file
+    /// `usb`, `init` […] uses no controller".
+    pub fn has_stick(&self) -> bool {
+        self.used() > 0 && self.has_file
+    }
+
     pub fn start(self) -> Started {
         Started::new(self)
     }
@@ -327,6 +333,8 @@ enum Simple {
     Clock,
     Disk,
     Keyboard,
+    Stick,
+    Drivers,
     Screen,
     Terminal,
 }
@@ -386,6 +394,8 @@ macro_rules! server {
 server!(ClockOnPaper, clock, clock::Request::SetZone(_) => clock::Answer::SetZone);
 server!(DiskOnPaper, disk,);
 server!(KeyboardOnPaper, keyboard,);
+server!(StickOnPaper, stick,);
+server!(DriversOnPaper, usb_devices,);
 server!(ScreenOnPaper, screen, screen::Request::Give { .. } => screen::Answer::Give);
 server!(TerminalOnPaper, terminal, terminal::Request::Control { .. } => terminal::Answer::Control);
 
@@ -713,6 +723,8 @@ impl Computer {
             Simple::Clock => mortal(ClockOnPaper, number, self),
             Simple::Disk => mortal(DiskOnPaper, number, self),
             Simple::Keyboard => mortal(KeyboardOnPaper, number, self),
+            Simple::Stick => mortal(StickOnPaper, number, self),
+            Simple::Drivers => mortal(DriversOnPaper, number, self),
             Simple::Screen => mortal(ScreenOnPaper, number, self),
             Simple::Terminal => mortal(TerminalOnPaper, number, self),
         };
@@ -731,6 +743,11 @@ impl Computer {
             "clock" => self.add(number, name, &Simple::Clock),
             "keyboard" => self.add(number, name, &Simple::Keyboard),
             "screen" => self.add(number, name, &Simple::Screen),
+            "stick" => {
+                // One program with two services.
+                self.add(number, name, &Simple::Stick);
+                self.add(number, "usb-devices", &Simple::Drivers);
+            }
             "pci" => {
                 self.notes.borrow_mut().owners.clear();
                 self.note(Event::PciRuns);
@@ -890,6 +907,7 @@ fn priority_of(name: &str) -> u64 {
         "log" => 58,
         "pci" => 57,
         "clock" | "keyboard" => 56,
+        "stick" => 55,
         "usb" => 54,
         "disk" | "screen" => 54,
         "power" => 53,
@@ -942,7 +960,7 @@ fn build_archive(system: Option<&[u8]>, has_usb: bool) -> &'static [u8] {
     let program = elf();
     let names = [
         "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
-        "shell", "nvme",
+        "shell", "nvme", "stick",
     ];
     let mut files: Vec<(&str, &[u8])> = names.map(|name| (name, &*program)).to_vec();
     files.extend(has_usb.then_some(("usb", &*program)));
@@ -1004,6 +1022,11 @@ impl Started {
         self.step();
         self.computer.note(Event::Time(self.computer.now()));
         rules::check(&self.computer);
+    }
+
+    /// Does the same, for a test after which somebody must be missing whom the rules expect.
+    pub fn go_on_without_rules(&mut self) {
+        self.step();
     }
 
     /// Does what the program around `init` does: one step after each signal.

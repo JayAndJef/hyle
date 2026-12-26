@@ -84,7 +84,8 @@ fn the_log_says_if_there_are_others() {
 }
 
 /// "Each driver gets the same part of `usb.time` […], rounded down", which is 20 together. And:
-/// "Without a USB controller, the four shells share its part, so each one has 125."
+/// "If Hyle uses no USB controller, there is neither `usb` nor `stick`, and the four shells share
+/// their part, […] so each one has 125."
 #[test]
 fn everybody_gets_a_share_of_the_time() {
     for count in 0..=9_usize {
@@ -94,9 +95,13 @@ fn everybody_gets_a_share_of_the_time() {
             assert_eq!(time(&started, &name), share, "{count}");
         }
         for number in 1..=4 {
-            let expected = if count == 0 { 125 } else { 120 };
+            let expected = if count == 0 { 125 } else { 117 };
             let shell = format!("shell/{number}");
             assert_eq!(time(&started, &shell), expected, "{count}");
+        }
+        assert_eq!(started.runs("stick"), count > 0);
+        if count > 0 {
+            assert_eq!(time(&started, "stick"), 12);
         }
         assert_eq!(time(&started, "disk"), 60);
         assert_eq!(time(&started, "keyboard"), 30);
@@ -115,7 +120,7 @@ fn another_share_of_the_time() {
         ("usb.time = 0", 1, 20),
         // More than 920 together, so no amount of the file counts.
         ("usb.time = 21", 1, 20),
-        ("usb.time = 60\nshell.time = 110", 3, 20),
+        ("usb.time = 60\nshell.time = 107", 3, 20),
     ] {
         let started = Setup::good(count).conf(conf).start();
         for name in names(count) {
@@ -164,7 +169,7 @@ fn the_shares_stay_the_same_after_a_crash() {
             assert_eq!(memory(&started, &name), 333);
             assert_eq!(time(&started, &name), 6);
         }
-        assert_eq!(time(&started, "shell/1"), 120);
+        assert_eq!(time(&started, "shell/1"), 117);
     }
 }
 
@@ -223,8 +228,10 @@ fn no_interrupts() {
         let mut started = Setup::good(count).interrupts(0, 129).start();
         assert_eq!(drivers(&started), names(0));
         assert_eq!(time(&started, "shell/1"), 125);
+        assert!(!started.runs("stick"));
         started.end("pci", 101);
         assert_eq!(drivers(&started), names(0));
+        assert!(!started.runs("stick"));
     }
 }
 
@@ -262,7 +269,7 @@ fn other_devices_are_left_alone() {
     );
 }
 
-/// "Without a screen, `init` […] starts neither `keyboard`, `usb` nor `screen`, terminals or
+/// "Without a screen, `init` […] starts neither `keyboard`, `stick`, `usb` nor `screen`, terminals or
 /// shells."
 #[test]
 fn a_computer_without_a_screen() {
@@ -320,13 +327,34 @@ fn pci_hands_a_controller_over_to_nobody() {
     }
 }
 
+/// "If the archive has no file `usb`, `init` leaves all controllers to the firmware, writes that to
+/// the log once, and uses no controller: there is no `stick` either, and each shell has 125."
 #[test]
 fn an_archive_without_the_driver() {
-    let mut setup = Setup::good(2);
-    setup.has_file = false;
-    let started = setup.start();
-    assert_eq!(drivers(&started), names(0));
-    assert!(!lines(&started).is_empty(), "{}", started.report());
+    for count in [0, 1, 2, 10] {
+        let mut setup = Setup::good(count).limited(true);
+        setup.has_file = false;
+        let mut started = setup.start();
+        assert_eq!(drivers(&started), names(0));
+        assert!(!started.runs("stick"));
+        for number in 1..=4 {
+            assert_eq!(time(&started, &format!("shell/{number}")), 125);
+        }
+        if count > 0 {
+            assert!(!lines(&started).is_empty(), "{}", started.report());
+        }
+        let is_owner = |line: &String| line.starts_with("back") && line != "back 0";
+        assert!(
+            !started.story().iter().any(is_owner),
+            "{}",
+            started.report()
+        );
+        // A new `pci` is no reason to look again, or to write it twice.
+        let before = lines(&started).len();
+        started.end("pci", 101);
+        assert_eq!(lines(&started).len(), before, "{}", started.report());
+        assert!(!started.runs("stick"));
+    }
 }
 
 /// The root program refuses one request, at each step of starting a driver. A place among the
