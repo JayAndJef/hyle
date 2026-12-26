@@ -255,10 +255,12 @@ fn constants_are_those_of_the_page() {
         files::FULL,
         files::TOO_FAR,
         files::PATH_TOO_LONG,
+        files::DISK_FAILED,
+        files::OTHER_PLACE,
     ];
     assert_eq!(
         errors.map(|error| error.number()),
-        [100, 101, 102, 103, 104, 105]
+        [100, 101, 102, 103, 104, 105, 106, 107]
     );
     let lengths = (files::MAX_NAME, files::MAX_PATH, files::MAX_FROM_TOP);
     assert_eq!(lengths, (252, 1_024, 4_096));

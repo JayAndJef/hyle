@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use protocol::files::{
     Create, DISK_FAILED, EntryKind, FULL, How, IS_A_FOLDER, MAX_NAME, MAX_PATH, NOT_A_FOLDER,
-    PATH_TOO_LONG,
+    OTHER_PLACE, PATH_TOO_LONG,
 };
 use protocol::{Error, Failure};
 use runtime::files::{Files, Found};
@@ -62,6 +62,7 @@ pub fn reason(failure: Failure) -> &'static str {
         FULL => "no room is left",
         PATH_TOO_LONG => "the path is too long",
         DISK_FAILED => "the disk does not work",
+        OTHER_PLACE => "it is at another place, and must be copied",
         Error::Other(_) => "an unknown error",
     }
 }
