@@ -44,6 +44,8 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 
 They compare the [numbers](files.md#look_up) of the files for that.
 
+**On [a stick](files.md#usb), some things differ:** `mv a A` changes the case of the name, and is not refused. `mv` between `/usb` and another place fails, and says that `cp` can copy it. `cp -r` refuses the second one of two names that are the same there, such as `a` and `A`, instead of replacing the first one.
+
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
 
 ## ps
