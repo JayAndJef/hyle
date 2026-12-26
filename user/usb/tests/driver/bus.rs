@@ -77,6 +77,8 @@ pub struct Device {
     pub port_tricks: VecDeque<PortTrick>,
     /// What the controller reports instead of the next reports. `None` is no error.
     pub errors: VecDeque<Option<u8>>,
+    /// Its descriptions do not fit to the rest here. So the driver can ask for strange things.
+    pub is_vague: bool,
     /// How many requests it has got.
     pub asked: usize,
     /// How often it was reset.
@@ -162,6 +164,7 @@ impl Device {
             always: None,
             port_tricks: VecDeque::new(),
             errors: VecDeque::new(),
+            is_vague: false,
             asked: 0,
             resets: 0,
             address: 0,
@@ -299,6 +302,7 @@ impl Device {
         }
         let answer = match self.next_trick() {
             Some(Trick::Lie(bytes)) if length != 0 => Answer::Bytes(bytes),
+            None | Some(Trick::Lie(_)) if self.is_vague => self.answer_vaguely(request, now),
             None | Some(Trick::Lie(_)) => self.answer(request, now),
             Some(trick) => return trick.answer(),
         };
@@ -308,6 +312,30 @@ impl Device {
                 Answer::Bytes(bytes)
             }
             other => other,
+        }
+    }
+
+    /// Refuses whatever makes no sense, instead of failing the test.
+    fn answer_vaguely(&mut self, request: [u8; 8], now: u64) -> Answer {
+        let [kind, number, value, value_high, index, ..] = request;
+        match (kind, number) {
+            (0x80, 6) => self.answer(request, now),
+            (0x00, 9) => {
+                self.is_configured = true;
+                Answer::Bytes(Vec::new())
+            }
+            (0x21, 0x0b | 0x0a) => Answer::Bytes(Vec::new()),
+            (0xa0 | 0xa3 | 0x20 | 0x23, _) if self.is_configured && self.hub.is_some() => {
+                let ports = 1..=self.hub.as_ref().map_or(0, |hub| hub.ports.len());
+                let is_known = kind & 3 == 0 || ports.contains(&usize::from(index));
+                let is_known = is_known && (value_high == 0 || number != 1 && number != 3);
+                if is_known && (kind, number, value) != (0x20, 3, 0) {
+                    self.answer(request, now)
+                } else {
+                    Answer::Stall
+                }
+            }
+            _ => Answer::Stall,
         }
     }
 
@@ -369,6 +397,9 @@ impl Device {
     /// Returns the next report, if there is one. `None` if there is nothing to tell.
     pub fn report(&mut self, now: u64) -> Option<Answer> {
         self.tick(now);
+        if self.is_vague && (self.hub.is_none() || !self.is_configured) {
+            return None;
+        }
         assert!(self.is_configured);
         assert!(
             self.hub.is_some() || self.is_simple,

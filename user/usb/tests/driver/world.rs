@@ -50,6 +50,8 @@ pub struct World {
     pub refusal: Option<Failure>,
     /// Every key that has arrived, with its time.
     pub keys: Vec<(u64, u8, bool)>,
+    /// The number of keys that had arrived when each server started.
+    pub starts: Vec<usize>,
     pub log: Vec<(u64, String)>,
     mapped: BTreeSet<u64>,
     /// What the driver does not get.
@@ -119,6 +121,7 @@ impl World {
     pub fn start_keyboard(&mut self) {
         self.keyboards += 1;
         self.keyboard = Some(self.keyboards);
+        self.starts.push(self.keys.len());
     }
 
     /// Takes the reasons to wake the program, if there are any.
@@ -312,6 +315,7 @@ pub fn try_start(
         keyboards: 0,
         refusal: None,
         keys: Vec::new(),
+        starts: Vec::new(),
         log: Vec::new(),
         mapped: BTreeSet::new(),
         has_pci: true,

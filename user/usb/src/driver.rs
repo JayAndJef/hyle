@@ -922,12 +922,20 @@ impl<H: Hardware, C> Usb<H, C> {
                 place: None,
                 speed: Speed::Full,
                 names: Names::default(),
-                is_on: false,
+                is_on: look.is_enabled,
                 is_known: false,
             });
             return;
         };
-        match device.state {
+        let state = device.state;
+        let is_used = matches!(
+            state,
+            State::Preparing(_) | State::Keyboard(_) | State::Hub(_)
+        );
+        if look.is_enabled && !is_used {
+            self.change(path, |device| device.is_on = true);
+        }
+        match state {
             State::Checked => self.change(path, |device| device.state = State::Waiting),
             State::Preparing(preparing) => self.see_prepared(path, preparing, look),
             // The port has switched itself off after an error (section 4.19.1.1.6, and section
@@ -1136,7 +1144,16 @@ impl<H: Hardware, C> Usb<H, C> {
     /// `is_done` is `false` if there can be more events. Then it comes at once.
     fn set_alarm(&mut self, is_done: bool) {
         let now = self.hardware.now();
-        let next = if is_done { self.next_time() } else { Some(now) };
+        // A device that waits for its turn has no time of its own. But without a clock, its turn
+        // does not come. So this one also finds out whether there is a clock.
+        let mut devices = self.devices.iter();
+        let is_waiting = devices.any(|device| matches!(device.state, State::Waiting));
+        let turn = is_waiting.then(|| now + u64::from(STAY_TIME) * 1_000);
+        let next = if is_done {
+            self.next_time().or(turn)
+        } else {
+            Some(now)
+        };
         let Some(next) = next else {
             // Nothing needs a clock.
             self.has_clock = true;
@@ -1171,8 +1188,14 @@ impl<H: Hardware, C> Usb<H, C> {
             State::Keyboard(_) | State::Hub(_) => false,
             _ => device.is_on,
         };
+        // The device for which this command was can be gone. Then the next one would get the address
+        // in its place.
+        let is_addressing = self
+            .command
+            .is_some_and(|command| command.order == Order::SetAddress && !command.is_over);
         let has_place = self.places.iter().any(|place| place.usage == Use::Free);
-        if !self.has_clock || !has_place || self.devices.iter().any(is_in_the_way) {
+        if !self.has_clock || !has_place || is_addressing || self.devices.iter().any(is_in_the_way)
+        {
             return false;
         }
         let waiting = self.devices.iter_mut();
