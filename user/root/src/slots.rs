@@ -87,8 +87,10 @@ pub enum Part {
 const FIRST_OBJECT: u32 = 9;
 /// Where its connections start.
 const FIRST_CONNECTION: u32 = FIRST_OBJECT + 32;
-/// Where the interrupts start that `init` has given to it. The last one is in slot 76 of 127.
+/// Where the interrupts start that `init` has given to it.
 const FIRST_INTERRUPT: u32 = FIRST_CONNECTION + 32;
+/// Where its other ranges of ports start. The last one is in slot 79 of 127.
+const FIRST_MORE_PORTS: u32 = FIRST_INTERRUPT + 4;
 
 /// Turns a small number into an index. A number that is too large leads to a slot that does
 /// not exist, which the kernel refuses.
@@ -145,6 +147,12 @@ pub fn connection(connection: Connection) -> SlotName {
 #[must_use]
 pub fn interrupt(place: Place, number: usize) -> SlotName {
     of_place(place, FIRST_INTERRUPT.saturating_add(index(number)))
+}
+
+/// Returns the slot with one of the ranges of ports from `give_more_ports`.
+#[must_use]
+pub fn more_ports(place: Place, number: usize) -> SlotName {
+    of_place(place, FIRST_MORE_PORTS.saturating_add(index(number)))
 }
 
 /// How many chunks can be used, if there are so many places and the own CapTable has this
@@ -307,6 +315,7 @@ mod tests {
             let to = |index| Connection { client, index };
             all.extend((0..32).map(|index| connection(to(index))));
             all.extend((0..4).map(|number| interrupt(client, number)));
+            all.extend((0..3).map(|number| more_ports(client, number)));
         }
         for number in 0..BLOCKS {
             all.push(rooms.slot(Frame(number * 2)));

@@ -18,7 +18,7 @@
 use protocol::memory::{DeviceRange, Limit};
 use protocol::programs::{
     Ending, Interrupt, MAX_CONNECTIONS, MAX_DEVICE_GRANTS, MAX_INTERRUPTS, MAX_NAMES, MAX_OBJECTS,
-    MAX_SERVICES, MAX_WATCHED, Permission, Priority,
+    MAX_SERVICES, MAX_WATCHED, MORE_PORTS_SLOTS, Permission, Priority,
 };
 use protocol::{Error, Name, ProgramNumber};
 
@@ -186,6 +186,8 @@ pub struct Program {
     pub(super) has_endpoint: bool,
     /// Whether it has got ports.
     pub(super) has_ports: bool,
+    /// How many other ranges of ports it has got. They lie in a row from the first index on.
+    pub(super) more_ports: usize,
     /// The interrupts that it has got, in this order.
     pub(super) interrupts: [Option<Interrupt>; length(MAX_INTERRUPTS)],
     /// Its name for people, if it has one.
@@ -245,6 +247,7 @@ impl Program {
         clients: Chain::EMPTY,
         has_endpoint: false,
         has_ports: false,
+        more_ports: 0,
         interrupts: [None; _],
         name: None,
         share: None,
@@ -320,6 +323,23 @@ impl Program {
         allowed.connect |= permission != Permission::Offer;
         allowed.offer |= permission != Permission::Connect;
         Ok(())
+    }
+
+    /// Notes that it gets another range of ports, and returns the index of that one.
+    ///
+    /// # Errors
+    /// - [`Error::NotFound`] if it has no ports from `give_ports`.
+    /// - [`Error::LimitReached`] if it has 3 other ranges.
+    pub(super) fn add_ports(&mut self) -> Result<usize, Error> {
+        if !self.has_ports {
+            return Err(Error::NotFound);
+        }
+        let index = self.more_ports;
+        if index >= MORE_PORTS_SLOTS.len() {
+            return Err(Error::LimitReached);
+        }
+        self.more_ports = index.saturating_add(1);
+        Ok(index)
     }
 
     /// Notes another interrupt, and returns its index.

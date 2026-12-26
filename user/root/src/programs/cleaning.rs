@@ -81,7 +81,7 @@ impl Programs<'_> {
     /// - It answers 64 programs that have waited for a service.
     /// - It looks at 64 programs of one creator, and stops the first one that is not stopped.
     /// - It takes back what one program has: its up to 32 connections, the Endpoint of the
-    ///   root program, its ports, its interrupts and its Notification.
+    ///   root program, its up to 4 ranges of ports, its interrupts and its Notification.
     /// - It ends the services of one program, and destroys its Endpoint and its objects.
     /// - It forgets 64 connections of clients.
     /// - It does one step of [`MemoryServer::end`], which is at most 256 Pages. With the last one, it

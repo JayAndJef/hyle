@@ -30,7 +30,7 @@ use protocol::memory::{ARCHIVE_START, DeviceAccess, MAP_END, PAGE_SIZE, PIECE_PA
 use protocol::memory::{DEVICE_END, MAX_DEVICE_PAGES, MAX_DEVICE_PAGES_RANGES, MAX_DEVICE_RANGES};
 use protocol::memory::{MAX_PIECES, MAX_RANGES, Request as MemoryRequest};
 use protocol::programs::{
-    DEVICE_COST, Ending, MAX_DEVICE_PROGRAMS, ObjectKind, Permission, Request,
+    DEVICE_COST, Ending, MAX_DEVICE_PROGRAMS, ObjectKind, Permission, PowerOff, Request,
 };
 use protocol::{Argument, Error, Message, Name, TypedRequest};
 
@@ -127,6 +127,8 @@ pub(super) struct Program {
     pub(super) servers: BTreeSet<u64>,
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
+    /// The other ranges, in the order in which `init` has given them.
+    more_ports: Vec<(u64, u64)>,
     /// In the order in which `init` has given them.
     pub(super) interrupts: Vec<u64>,
     notification: Option<u64>,
@@ -318,6 +320,7 @@ impl Model {
             servers: BTreeSet::new(),
             objects: Vec::new(),
             ports: None,
+            more_ports: Vec::new(),
             interrupts: Vec::new(),
             notification: None,
             watched: BTreeSet::new(),
@@ -811,6 +814,27 @@ impl Model {
                     self.program(program).ports = Some(ports);
                 }
             }
+            Request::GiveMorePorts { program, ports } => {
+                let expected = match self.new_child(who, program) {
+                    Err(error) => fails(error),
+                    Ok(()) if who != 1 => fails(Error::NotAllowed),
+                    Ok(()) => {
+                        let own = &self.programs[&program];
+                        if own.ports.is_none() {
+                            fails(Error::NotFound)
+                        } else if own.more_ports.len() == 3 {
+                            fails(Error::LimitReached)
+                        } else {
+                            done
+                        }
+                    }
+                };
+                Self::check(reply, &[expected]);
+                if reply == done {
+                    let ports = (ports.first(), ports.count());
+                    self.program(program).more_ports.push(ports);
+                }
+            }
             Request::GiveInterrupt { program, interrupt } => {
                 let number = interrupt.get();
                 let expected = match self.new_child(who, program) {
@@ -1023,6 +1047,28 @@ impl Model {
                 let area = self.computer.pci;
                 let expected = match who {
                     1 => Ok((area.map_or([0; 4], |area| area.words()), None)),
+                    _ => Err(Error::NotAllowed),
+                };
+                Self::check(reply, &[Some(expected)]);
+            }
+            Request::PowerOff => {
+                let words = self.computer.power_off.map_or([0; 4], PowerOff::words);
+                let expected = match who {
+                    1 => Ok((words, None)),
+                    _ => Err(Error::NotAllowed),
+                };
+                Self::check(reply, &[Some(expected)]);
+            }
+            Request::KernelText { place } => {
+                let text = self.computer.kernel_text.iter().copied();
+                let part: Vec<u8> = text.skip(place as usize).take(24).collect();
+                let word = |from: usize| {
+                    let bytes = part.iter().skip(from).take(8).rev();
+                    bytes.fold(0, |word, byte| word << 8 | u64::from(*byte))
+                };
+                let words = [part.len() as u64, word(0), word(8), word(16)];
+                let expected = match who {
+                    1 => Ok((words, None)),
                     _ => Err(Error::NotAllowed),
                 };
                 Self::check(reply, &[Some(expected)]);
@@ -1857,6 +1903,7 @@ impl Model {
             Rest::All
         } else if seen.roots.contains(&number)
             || seen.ports.contains_key(&number)
+            || seen.more_ports.contains_key(&number)
             || seen.interrupts.contains_key(&number)
             || seen.kept.get(&number).is_some_and(is_kept)
             || seen.connections.iter().any(|(client, _)| *client == number)
@@ -1910,6 +1957,7 @@ impl Model {
                 Event::StopThread(number) => (*number, 1),
                 Event::TakeRoot(number)
                 | Event::TakePorts(number)
+                | Event::TakeMorePorts(number)
                 | Event::TakeInterrupt(number)
                 | Event::Disconnect(number)
                 | Event::DropNotification(number) => (*number, 2),
@@ -1939,6 +1987,7 @@ impl Model {
             program.names.clear();
             program.servers.clear();
             program.ports = None;
+            program.more_ports.clear();
             program.interrupts.clear();
             program.notification = None;
             program.watched.clear();
@@ -2059,6 +2108,9 @@ impl Model {
             let objects = seen.objects.get(number);
             assert_eq!(objects.map_or(&[][..], |objects| objects), program.objects);
             assert_eq!(seen.ports.get(number), program.ports.as_ref());
+            let more_ports = seen.more_ports.get(number);
+            let more_ports = more_ports.map_or(&[][..], |ranges| ranges);
+            assert_eq!(more_ports, program.more_ports);
             let interrupts = seen.interrupts.get(number);
             let interrupts = interrupts.map_or(&[][..], |interrupts| interrupts);
             assert_eq!(interrupts, program.interrupts);

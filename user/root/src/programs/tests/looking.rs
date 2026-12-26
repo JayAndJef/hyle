@@ -559,3 +559,70 @@ fn creator_answers_as_long_as_the_client_runs() {
         }
     }
 }
+
+const POWER_OFF: u64 = 0x2_0034;
+const KERNEL_TEXT: u64 = 0x2_0035;
+
+#[test]
+fn only_init_learns_how_to_switch_the_computer_off() {
+    let mut world = World::new();
+    let child = world.spawn(1, &[]);
+    // The example of the page.
+    let answer = reply(&mut world, 1, POWER_OFF, [0; 4]);
+    assert_eq!(answer, Ok([0x604, 0, 0x2_00b2, 0]));
+    let answer = reply(&mut world, child, POWER_OFF, [0; 4]);
+    assert_eq!(answer, Err(Error::NotAllowed));
+
+    let mut world = World::on(Computer {
+        power_off: None,
+        ..COMPUTER
+    });
+    assert_eq!(reply(&mut world, 1, POWER_OFF, [0; 4]), Ok([0; 4]));
+    let child = world.spawn(1, &[]);
+    let answer = reply(&mut world, child, POWER_OFF, [0; 4]);
+    assert_eq!(answer, Err(Error::NotAllowed));
+}
+
+#[test]
+fn init_reads_what_the_kernel_has_written_in_pieces_of_24_bytes() {
+    let longest: &[u8] = &[b'~'; 2048];
+    for text in [TEXT, b"", b"12345678", longest] {
+        let mut world = World::on(Computer {
+            kernel_text: text,
+            ..COMPUTER
+        });
+        let mut found = Vec::new();
+        loop {
+            let place = u64::try_from(found.len()).unwrap();
+            let [length, words @ ..] = reply(&mut world, 1, KERNEL_TEXT, [place, 0, 0, 0]).unwrap();
+            let length = usize::try_from(length).unwrap();
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert!(bytes[length..].iter().all(|byte| *byte == 0));
+            if length == 0 {
+                break;
+            }
+            found.extend_from_slice(&bytes[..length]);
+        }
+        assert_eq!(found, text);
+        // Behind the end there is nothing either, up to the last place of all.
+        let answer = reply(&mut world, 1, KERNEL_TEXT, [2048, 0, 0, 0]);
+        assert_eq!(answer, Ok([0; 4]));
+    }
+}
+
+#[test]
+fn kernel_text_checks_the_place_before_the_caller() {
+    let mut world = World::new();
+    let child = world.spawn(1, &[]);
+    let too_far = Err(Error::InvalidArgument(protocol::Argument::Word1));
+    for (program, place, expected) in [
+        (child, 2049, too_far),
+        (1, 2049, too_far),
+        (1, u64::MAX, too_far),
+        (child, 0, Err(Error::NotAllowed)),
+        (child, 2048, Err(Error::NotAllowed)),
+    ] {
+        let answer = reply(&mut world, program, KERNEL_TEXT, [place, 0, 0, 0]);
+        assert_eq!(answer, expected, "{program} {place}");
+    }
+}

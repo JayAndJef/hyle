@@ -500,6 +500,13 @@ impl<'a> Programs<'a> {
                 outside.machine.give_ports(place, ports);
                 Answer::GivePorts
             }
+            Request::GiveMorePorts { program, ports } => {
+                let place = self.table.new_child(caller, program)?;
+                self.table.needs_init(caller)?;
+                let index = self.table.caller_mut(place)?.add_ports()?;
+                outside.machine.give_more_ports(place, index, ports);
+                Answer::GiveMorePorts
+            }
             Request::Unwatch { program } => {
                 self.unwatch(caller, program);
                 Answer::Unwatch
@@ -557,6 +564,14 @@ impl<'a> Programs<'a> {
                 Answer::PciArea {
                     area: self.computer.pci,
                 }
+            }
+            Request::PowerOff => {
+                self.table.needs_init(caller)?;
+                Answer::PowerOff(self.computer.power_off)
+            }
+            Request::KernelText { place } => {
+                self.table.needs_init(caller)?;
+                self.computer.text_from(place)
             }
             Request::DeviceIsOff { program } => {
                 self.table.needs_init(caller)?;

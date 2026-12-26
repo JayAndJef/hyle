@@ -13,7 +13,7 @@ use std::vec::Vec;
 use protocol::memory::Request as MemoryRequest;
 use protocol::memory::{ARCHIVE_START, Access, CHOICE_START, MAP_END, PAGE_SIZE, STACK_START};
 use protocol::memory::{DeviceAccess, MAX_DEVICE_PAGES_RANGES, MAX_PIECES, PIECE_PAGES, Place};
-use protocol::programs::{Crash, DEVICE_COST, Ending, ObjectKind, Permission, Request};
+use protocol::programs::{Crash, DEVICE_COST, Ending, ObjectKind, Permission, PowerOff, Request};
 use protocol::{Argument, Badge, Error, Message, Name, TypedRequest};
 
 use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject, Thread, message_for};
@@ -81,6 +81,16 @@ pub(super) enum Mistake {
     EverybodyGivesPorts,
     /// A second range of ports replaces the first.
     PortsTwice,
+    /// The other ranges of ports stay.
+    KeepsMorePorts,
+    /// Everybody can hand out more ports.
+    EverybodyGivesMorePorts,
+    /// A program can get more ports without the first ones.
+    MorePortsWithoutPorts,
+    /// A program can get more than 3 other ranges of ports.
+    FifthPorts,
+    /// The newest range is in slot 7.
+    MorePortsAreBackwards,
     /// The interrupts stay.
     KeepsInterrupts,
     /// Everybody can hand out interrupts.
@@ -259,6 +269,14 @@ pub(super) enum Mistake {
     PciForEverybody,
     /// `pci_area` says that there is none.
     PciIsMissing,
+    /// Everybody can ask how to switch the computer off.
+    PowerOffForEverybody,
+    /// `power_off` says that the kernel does not know it.
+    PowerOffIsMissing,
+    /// Everybody can read what the kernel has written.
+    TextForEverybody,
+    /// `kernel_text` starts one byte too late.
+    TextIsLate,
     /// Everybody can hand out shares of the processor's time.
     EverybodyGivesTime,
     /// A second share replaces the first.
@@ -314,7 +332,7 @@ pub(super) enum Mistake {
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 145] = [
+    pub(super) const ALL: [Self; 154] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -345,6 +363,11 @@ impl Mistake {
         Self::KeepsPorts,
         Self::EverybodyGivesPorts,
         Self::PortsTwice,
+        Self::KeepsMorePorts,
+        Self::EverybodyGivesMorePorts,
+        Self::MorePortsWithoutPorts,
+        Self::FifthPorts,
+        Self::MorePortsAreBackwards,
         Self::KeepsInterrupts,
         Self::EverybodyGivesInterrupts,
         Self::InterruptTwice,
@@ -434,6 +457,10 @@ impl Mistake {
         Self::OffTwice,
         Self::PciForEverybody,
         Self::PciIsMissing,
+        Self::PowerOffForEverybody,
+        Self::PowerOffIsMissing,
+        Self::TextForEverybody,
+        Self::TextIsLate,
         Self::EverybodyGivesTime,
         Self::TimeTwice,
         Self::TooMuchTime,
@@ -573,6 +600,7 @@ struct Program {
     servers: BTreeSet<u64>,
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
+    more_ports: Vec<(u64, u64)>,
     time: Option<Time>,
     /// How long its Thread has run.
     has_run: u64,
@@ -623,6 +651,7 @@ impl Program {
             servers: BTreeSet::new(),
             objects: Vec::new(),
             ports: None,
+            more_ports: Vec::new(),
             time: None,
             has_run: 0,
             interrupts: Vec::new(),
@@ -1064,6 +1093,7 @@ impl Tiny {
 
     fn take_capabilities(&mut self, number: u64) {
         let keeps_ports = self.does(Mistake::KeepsPorts);
+        let keeps_more_ports = self.does(Mistake::KeepsMorePorts);
         let keeps_interrupts = self.does(Mistake::KeepsInterrupts);
         let keeps_connections = self.does(Mistake::KeepsConnections);
         let program = self.at(number);
@@ -1071,6 +1101,10 @@ impl Tiny {
         let mut events = Vec::from([Event::TakeRoot(number)]);
         if !keeps_ports && program.ports.take().is_some() {
             events.push(Event::TakePorts(number));
+        }
+        if !keeps_more_ports {
+            let ranges = core::mem::take(&mut program.more_ports);
+            events.extend(ranges.iter().map(|_| Event::TakeMorePorts(number)));
         }
         if !keeps_interrupts {
             let interrupts = core::mem::take(&mut program.interrupts);
@@ -1419,6 +1453,26 @@ impl Tiny {
                 *entry = Some((ports.first(), ports.count()));
                 nothing
             }
+            Request::GiveMorePorts { program, ports } => {
+                self.new_child(who, program)?;
+                if who != 1 && !self.does(Mistake::EverybodyGivesMorePorts) {
+                    return Err(Error::NotAllowed);
+                }
+                let needs_none = self.does(Mistake::MorePortsWithoutPorts);
+                let is_too_many = self.does(Mistake::FifthPorts);
+                let is_backwards = self.does(Mistake::MorePortsAreBackwards);
+                let own = self.at(program);
+                if own.ports.is_none() && !needs_none {
+                    return Err(Error::NotFound);
+                }
+                let ranges = &mut own.more_ports;
+                if ranges.len() == 3 && !is_too_many {
+                    return Err(Error::LimitReached);
+                }
+                let index = if is_backwards { 0 } else { ranges.len() };
+                ranges.insert(index, (ports.first(), ports.count()));
+                nothing
+            }
             Request::GiveInterrupt { program, interrupt } => {
                 self.new_child(who, program)?;
                 if who != 1 && !self.does(Mistake::EverybodyGivesInterrupts) {
@@ -1660,6 +1714,28 @@ impl Tiny {
                 let area = self.computer.pci;
                 let area = area.filter(|_| !self.does(Mistake::PciIsMissing));
                 Ok(Some((area.map_or([0; 4], |area| area.words()), None)))
+            }
+            Request::PowerOff => {
+                if who != 1 && !self.does(Mistake::PowerOffForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                let power_off = self.computer.power_off;
+                let power_off = power_off.filter(|_| !self.does(Mistake::PowerOffIsMissing));
+                Ok(Some((power_off.map_or([0; 4], PowerOff::words), None)))
+            }
+            Request::KernelText { place } => {
+                if who != 1 && !self.does(Mistake::TextForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                let start = place + u64::from(self.does(Mistake::TextIsLate));
+                let text = self.computer.kernel_text.get(start as usize..);
+                let text = text.unwrap_or(&[]);
+                let mut bytes = [0; 32];
+                let length = text.len().min(24);
+                bytes[8..8 + length].copy_from_slice(&text[..length]);
+                bytes[0] = length as u8;
+                let word = |at: usize| u64::from_le_bytes(bytes[8 * at..][..8].try_into().unwrap());
+                Ok(Some(([0, 1, 2, 3].map(word), None)))
             }
             Request::GiveDevice { program, place } => {
                 self.new_child(who, program)?;
@@ -2546,6 +2622,9 @@ impl Subject for Tiny {
                 .extend(program.notification.map(|kept| (number, kept)));
             seen.ports
                 .extend(program.ports.map(|ports| (number, ports)));
+            if !program.more_ports.is_empty() {
+                seen.more_ports.insert(number, program.more_ports.clone());
+            }
             if !program.interrupts.is_empty() {
                 seen.interrupts.insert(number, program.interrupts.clone());
             }

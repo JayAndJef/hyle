@@ -11,7 +11,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use protocol::memory::{Access, DeviceAccess};
-use protocol::programs::{ClockRate, Ending, ObjectKind, PciArea, Screen};
+use protocol::programs::{ClockRate, Ending, ObjectKind, PciArea, PowerOff, Screen};
 use protocol::{Badge, Error, Message};
 
 /// A computer, and how much of it the kernel has given to the root program.
@@ -34,6 +34,9 @@ pub(super) struct Computer {
     pub(super) screen: Option<Screen>,
     pub(super) clock: ClockRate,
     pub(super) pci: Option<PciArea>,
+    pub(super) power_off: Option<PowerOff>,
+    /// What the kernel has written.
+    pub(super) kernel_text: &'static [u8],
     /// The PCI places of the devices that its IOMMU cannot limit, if it has one.
     pub(super) iommu: Option<&'static [u16]>,
 }
@@ -95,6 +98,8 @@ pub(super) enum Event {
     TakeRoot(u64),
     /// The capability in slot 2, with every copy.
     TakePorts(u64),
+    /// A capability in one of the slots 7 to 9, with every copy.
+    TakeMorePorts(u64),
     /// A capability in one of the slots 3 to 6, with every copy.
     TakeInterrupt(u64),
     /// A capability for a server, with every copy.
@@ -134,6 +139,8 @@ pub(super) struct Seen {
     pub(super) kept: BTreeMap<u64, u64>,
     /// The first port and how many there are.
     pub(super) ports: BTreeMap<u64, (u64, u64)>,
+    /// The same for the other ranges, from slot 7 on.
+    pub(super) more_ports: BTreeMap<u64, Vec<(u64, u64)>>,
     /// The numbers of the interrupts, from slot 3 on.
     pub(super) interrupts: BTreeMap<u64, Vec<u64>>,
     /// The amount of each share of the processor's time that has one, by its number. Without
@@ -163,6 +170,7 @@ impl Seen {
             && !self.objects.contains_key(&program)
             && !self.kept.contains_key(&program)
             && !self.ports.contains_key(&program)
+            && !self.more_ports.contains_key(&program)
             && !self.interrupts.contains_key(&program)
             && !self.memory.contains(&program)
             && !self.devices.contains_key(&program)

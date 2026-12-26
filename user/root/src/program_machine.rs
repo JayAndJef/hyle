@@ -140,6 +140,15 @@ pub trait ProgramMachine: Machine {
     /// Undoes [`give_ports`](Self::give_ports), and takes away every copy.
     fn take_ports(&mut self, place: Place);
 
+    /// Puts a capability for these ports into another slot of a new program: the one with this
+    /// index in [`MORE_PORTS_SLOTS`](protocol::programs::MORE_PORTS_SLOTS). It is empty until
+    /// then.
+    fn give_more_ports(&mut self, place: Place, index: usize, ports: PortRange);
+
+    /// Undoes [`give_more_ports`](Self::give_more_ports) for one index, and takes away every
+    /// copy.
+    fn take_more_ports(&mut self, place: Place, index: usize);
+
     /// Puts a capability for this interrupt into a slot of a new program: the one with this
     /// index in [`INTERRUPT_SLOTS`](protocol::programs::INTERRUPT_SLOTS). It is empty until
     /// then.
