@@ -186,14 +186,11 @@ fn unplugged(person: &mut Person) -> Result {
     let gone = &format!("{}: gone", in_log("1")?);
     let before = count(person, gone)?;
     // Both keys are still down when the keyboard is gone. So the letter would go on to come, and all
-    // others would be large ones.
+    // others would be large ones. QEMU has nobody any more to tell that they are let go.
     for key in ["shift", "a"] {
         person.control.send_key(key, true)?;
     }
     pull_out(person, "first", "1")?;
-    for key in ["a", "shift"] {
-        person.control.send_key(key, false)?;
-    }
     check(count(person, gone)? == before + 1, "gone twice", &[])?;
     for (name, port) in [("second", "1"), ("third", "3")] {
         plug_keyboard(person, name, port)?;
