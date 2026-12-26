@@ -40,7 +40,7 @@ new file mode 100644
 index 0000000..a7f8116
 --- /dev/null
 +++ b/ui/wasm.c
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,98 @@
 +/*
 + * Shows the screen in a web page: the page reads the pixels from shared memory
 + * and puts keys into a ring.
@@ -49,6 +49,7 @@ index 0000000..a7f8116
 + */
 +#include "qemu/osdep.h"
 +#include "qemu/atomic.h"
++#include "sysemu/runstate.h"
 +#include "ui/console.h"
 +#include "ui/input.h"
 +#include <emscripten.h>
@@ -56,7 +57,7 @@ index 0000000..a7f8116
 +#define KEYS 256
 +
 +static struct {
-+    uint32_t data, width, height, stride, bits, frames;
++    uint32_t data, width, height, stride, bits, frames, is_off;
 +} screen;
 +static uint32_t keys[KEYS], key_head, key_tail;
 +
@@ -112,6 +113,12 @@ index 0000000..a7f8116
 +    qatomic_inc(&screen.frames);
 +}
 +
++/* The page does not hear of the end of QEMU in any other way. */
++static void wasm_shutdown(Notifier *notifier, void *cause)
++{
++    qatomic_set(&screen.is_off, 1);
++}
++
 +static const DisplayChangeListenerOps ops = {
 +    .dpy_name = "wasm",
 +    .dpy_refresh = wasm_refresh,
@@ -124,6 +131,8 @@ index 0000000..a7f8116
 +void wasm_display_init(void)
 +{
 +    static DisplayChangeListener dcl = { .ops = &ops };
++    static Notifier shutdown = { .notify = wasm_shutdown };
++    qemu_register_shutdown_notifier(&shutdown);
 +    dcl.con = qemu_console_lookup_by_index(0);
 +    if (dcl.con) {
 +        register_displaychangelistener(&dcl);

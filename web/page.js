@@ -81,13 +81,18 @@ async function startQemu() {
 /** Draws the screen whenever something has changed. */
 function showScreen(qemu) {
   const context = canvas.getContext("2d", { alpha: false });
-  // Six numbers, as in `ui/wasm.c`.
+  // Seven numbers, as in `ui/wasm.c`.
   const facts = qemu._wasm_screen() >>> 2;
   let last = -1;
   let picture;
   const draw = () => {
+    const [data, width, height, stride, bits, changes, isOff] =
+      qemu.HEAPU32.subarray(facts, facts + 7);
+    if (isOff) {
+      say("Hyle has switched the computer off. Reload the page to start it again.");
+      return;
+    }
     requestAnimationFrame(draw);
-    const [data, width, height, stride, bits, changes] = qemu.HEAPU32.subarray(facts, facts + 6);
     if (!data || !width || !height || changes === last || bits !== 32) return;
     last = changes;
     if (picture?.width !== width || picture?.height !== height) {

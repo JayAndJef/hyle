@@ -2,7 +2,8 @@
 //
 // `cargo xtask web` has to build it first. The test starts Hyle, types `reboot`, and waits
 // until Hyle starts a second time. That needs the keyboard, the screen server, a terminal,
-// the shell and the file server, so nobody has to read the screen.
+// the shell and the file server, so nobody has to read the screen. Then it types `shutdown`,
+// and waits until the page says that the computer is off.
 //
 // The server here sends no special headers, as GitHub Pages. CHROME names another program.
 
@@ -99,15 +100,23 @@ async function run() {
     await until("the first start", async () => (await starts()) > 0);
     console.log(`Hyle has started after ${seconds()}`);
     // The shell takes some more seconds, and hears nothing before that.
-    await until("the second start", async () => {
-      for (const letter of "reboot") await press(`Key${letter.toUpperCase()}`);
+    const enter = async (command) => {
+      for (const letter of command) await press(`Key${letter.toUpperCase()}`);
       await sleep(500);
       await savePicture();
       await press("Enter");
       await sleep(3000);
+    };
+    await until("the second start", async () => {
+      await enter("reboot");
       return (await starts()) > 1;
     });
     console.log(`the shell has restarted it after ${seconds()}`);
+    await until("the end", async () => {
+      await enter("shutdown");
+      return /switched the computer off/.test(await text("state"));
+    });
+    console.log(`the shell has switched it off after ${seconds()}`);
   } catch (error) {
     await savePicture();
     console.error(`The log of the page:\n${await text("log")}`);
