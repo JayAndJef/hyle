@@ -11,6 +11,8 @@ pub struct Settings {
     pub number: u8,
     /// Whether it only resets the controller, and ends.
     pub reset: bool,
+    /// Whether it offers each stick to [`Service::Disks`](crate::Service::Disks) first.
+    pub disks: bool,
 }
 
 impl Default for Settings {
@@ -19,6 +21,7 @@ impl Default for Settings {
             interrupt: None,
             number: 1,
             reset: false,
+            disks: false,
         }
     }
 }
@@ -50,9 +53,9 @@ impl Settings {
     /// use usb::{Mistake, Settings};
     ///
     /// let mut mistakes = Vec::new();
-    /// let words = ["interrupt=130", "number=9", "reset=yes"];
+    /// let words = ["interrupt=130", "number=9", "disks=yes"];
     /// let settings = Settings::read(words, |mistake| mistakes.push(mistake));
-    /// let expected = Settings { interrupt: Some(130), number: 1, reset: true };
+    /// let expected = Settings { interrupt: Some(130), number: 1, reset: false, disks: true };
     /// assert_eq!(settings, expected);
     /// assert_eq!(mistakes, [Mistake::WrongValue("number=9")]);
     /// ```
@@ -76,6 +79,10 @@ impl Settings {
                 }
                 Some(("reset", value)) => {
                     settings.reset = value == "yes";
+                    matches!(value, "yes" | "no")
+                }
+                Some(("disks", value)) => {
+                    settings.disks = value == "yes";
                     matches!(value, "yes" | "no")
                 }
                 _ => {

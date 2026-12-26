@@ -16,7 +16,7 @@ So the driver never sees the cable. It puts a job into a queue, and the controll
 
 ## The RAM
 
-The driver has 36 Pages, and up to 128 more if the controller wants some for itself:
+The driver has 36 Pages, 16 more with the setting [`disks=yes`](../spec/usb.md#settings), and up to 128 more if the controller wants some for itself:
 
 | Page | Holds |
 |---|---|
@@ -24,7 +24,8 @@ The driver has 36 Pages, and up to 128 more if the controller wants some for its
 | 1 | What a command says about a device |
 | 2 | The queue for events, with 256 entries |
 | 3 to 19 | One for each device: 16 that are in use, and one that is being made ready |
-| 20 to 35 | The data of one order for a stick |
+| 20 to 35 | The data of one order from `usb-devices` |
+| 36 to 51 | The data of one order from `usb-disks`. Only with `disks=yes`. Without it, the Pages of the controller begin here |
 
 The Page of a device has these parts:
 
@@ -151,9 +152,9 @@ The keyboard calls its endpoint 1. For the controller, number 1 is the endpoint 
 
 ## Orders for a stick
 
-`usb` moves the bytes of a stick, and [`stick`](stick.md) knows what they mean. The two work together as [Devices on USB for other programs](../spec/usb-devices.md) says. `src/sticks.rs` remembers one order, and each event brings it one step further. So a transfer of 65,536 bytes is not one long function, and a key can arrive between any two steps.
+`usb` moves the bytes of a stick, and [`stick`](stick.md) knows what they mean. The two work together as [Devices on USB for other programs](../spec/usb-devices.md) says. `src/sticks.rs` remembers the order in progress, and each event brings it one step further. So a transfer of 65,536 bytes is not one long function, and a key can arrive between any two steps.
 
-**The data is copied once more than necessary.** The buffer of `stick` is memory that two programs share. But a limited controller [reaches only RAM](../spec/process-server.md#give_device) that the driver has got for it, and nobody can share this RAM. So the controller uses the Pages 20 to 35, and the driver copies between them and the buffer. There is only one order at a time, so 8 sticks need no more RAM than one.
+**The data is copied once more than necessary.** The buffer of `stick` is memory that two programs share. But a limited controller [reaches only RAM](../spec/process-server.md#give_device) that the driver has got for it, and nobody can share this RAM. So the controller uses the Pages 20 to 35, and the driver copies between them and the buffer. `stick` has only one order at a time, so 8 sticks need no more RAM than one.
 
 **An order moves in parts, one after the other.** The driver gets its RAM in pieces of 4 Pages, and one part has 16,384 bytes at most. The controller could take several of them at once, as a chain. But if a stick sends less than expected, a chain can end in its middle, and controllers do not agree on how they report that. With one part at a time, a packet that is not full always ends the whole job.
 
@@ -177,9 +178,41 @@ If the time ends during step 4, the driver does not call `done` yet, because the
 
 A request to the stick, such as the one that clears an endpoint, has 1 second like every other one, but never more than the order.
 
-### When the server ends
+### Two servers at once
 
-A stick can be in the middle of a command then, and wait for data. The next command would become a part of this data, and the stick would store it. So the driver resets the port of the stick, and makes it ready like a new one. It counts that for each stick, and after the second time it leaves this one alone.
+With `disks=yes`, there are two servers: `usb-disks`, which [`stick-disk`](../spec/stick-disk.md) offers, and `usb-devices` of `stick`. For each of them, the driver has a connection, an order in progress with its own time, a buffer, and 16 Pages for the data. `Usb::tend_server` looks after one server and never at the order of the other one. So a transfer that hangs costs the other server nothing.
+
+**Two things are shared:** the controller carries out one command at a time, and a hub one request. Each of them ends after a while, but an order can wait for that.
+
+Each stick remembers whose it is, and whether it may still go to `usb-disks`:
+
+| What happens | Port is reset | The stick goes |
+|---|---|---|
+| `usb-disks` does not want it | No, because no byte was sent to it for an order | To `usb-devices` at once |
+| `usb-disks` passes it on | Yes | To `usb-devices` |
+| `usb-disks` ends | Yes | To `usb-devices`, with all others |
+| Too many errors, before a server had it | Yes | To the same server as before |
+| It has been at `usb-devices` | | Never back |
+
+The numbers of the devices come from one counter for both servers. So no number is ever used twice.
+
+### When a server ends
+
+A stick can be in the middle of a command then, and wait for data. The next command would become a part of this data, and the stick would store it. So the driver resets the port of the stick, and makes it ready like a new one. For `usb-devices`, it counts that for each stick, and after the second time it leaves this one alone. An end of `usb-disks` does not count: the stick gets another server after that.
+
+### Has the driver looked at everything?
+
+`stick-disk` waits until each driver calls [`looked`](../spec/usb-devices.md#looked). A call that comes too early could make it choose the wrong stick, and one that never comes only means that it uses none. So the driver calls it rather never than wrongly. `src/looked.rs` has three steps:
+
+| Step | Waits until | Then |
+|---|---|---|
+| 1 | The last port has had power for 1 second. Each hub that is found has ports too, and begins this step anew | It looks at all ports, and asks every hub about all of its ports |
+| 2 | Every hub has answered | It calls `looked` if nothing is open. Otherwise step 3 |
+| 3 | Nothing is open any more | It looks at all ports again, as at the end of step 1, and goes to step 2 |
+
+A device is open until it was offered, has failed three times, or turns out to be a keyboard or something that Hyle cannot use. A port of USB 3 whose connection fails is open until 1 second after its third reset.
+
+**Some devices stay open until somebody pulls one out:** a stick or a hub for which there is no room, a sixth hub in a row, and a device that the controller could not let go of before it was offered. Nobody knows what is on them or behind them, so the driver does not call `looked`.
 
 ## After an error
 
@@ -239,9 +272,10 @@ Both controllers are stricter than a real one. At least one of them fails the te
 - resets a port with a device that has not been there for 100 ms,
 - lets two devices answer at the address 0,
 - lets the controller forget a device that still answers at its address,
-- calls `done` while the controller can still use the RAM,
+- calls `done` while the controller can still use the RAM of this server,
+- calls `looked` although a stick is there that it has not offered, or a port that has not had power for 1 second,
 - goes on after an error although the two sides count differently.
 
 The sticks on paper move single packets, and drop one with the wrong bit. So a wrong step while an endpoint is cleared shows up as missing data.
 
-In the random sequences, devices come, go and lie, commands fail and hang, and the clock and the keyboard server crash. A model reads all reports that have arrived, and compares the calls of `key` with them: none may be missing, and none may come twice.
+In the random sequences, devices come, go and lie, commands fail and hang, and the clock, the keyboard server and the servers for sticks crash. Half of them run with two servers for sticks. A model reads all reports that have arrived, and compares the calls of `key` with them: none may be missing, and none may come twice.

@@ -8,14 +8,15 @@ use std::collections::BTreeMap;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use usb::Signals;
+use usb::{Service, Signals};
 
 use crate::bus::{Device, PortTrick, Speed, Trick, Way};
 use crate::paper::{
     ADD_ENDPOINT, Build, CHANGE_DEVICE, CommandTrick, LEAVE_SLOT, MOVE_ENDPOINT, RESET_ENDPOINT,
     SET_ADDRESS, STOP_ENDPOINT, TAKE_SLOT,
 };
-use crate::world::Computer;
+use crate::server::Server;
+use crate::world::{Computer, World};
 
 /// Where devices can be.
 const WAYS: [&[u8]; 12] = [
@@ -58,6 +59,8 @@ enum Step {
     KeyboardEnds,
     /// The server for sticks ends, and another one starts later.
     ServerEnds(u64),
+    /// The same for `usb-disks`. The driver never asks for it again.
+    DisksEnd(u64),
     /// Something goes wrong with the data of this stick, after so many packets.
     Fault(usize, usize, usize, Trick),
 }
@@ -130,6 +133,7 @@ fn quiet_step() -> impl Strategy<Value = Step> {
         1 => (0..900_u64).prop_map(Step::ClockEnds),
         1 => Just(Step::KeyboardEnds),
         1 => (0..3_000_u64).prop_map(Step::ServerEnds),
+        1 => (0..3_000_u64).prop_map(Step::DisksEnd),
     ]
 }
 
@@ -196,7 +200,14 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
                 if let Some(stick) = &mut device.stick {
                     stick.is_endless = true;
                 }
+                let is_stick = device.stick.is_some();
                 paper.plug(way, Some(device));
+                if is_stick {
+                    // Each one has a model of its own.
+                    let device = paper.device(way).unwrap();
+                    let model = device.id as u16;
+                    device.description[10..12].copy_from_slice(&model.to_le_bytes());
+                }
             }
         }
         Step::Pull(way) => {
@@ -296,6 +307,10 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
         Step::ServerEnds(time) => {
             world.server.end();
             world.after(1_000 * time, |world| world.server.start());
+        }
+        Step::DisksEnd(time) => {
+            world.disks.end();
+            world.after(1_000 * time, |world| world.disks.start());
         }
         Step::Fault(way, side, after, trick) => {
             let device = paper.device(WAYS[*way]);
@@ -468,6 +483,19 @@ fn an_alarm_can_come_while_the_driver_works() {
     }
 }
 
+/// A hub says that it has more ports than there are, and refuses every request about them.
+#[test]
+fn a_hub_can_have_fewer_ports_than_it_says() {
+    let lie = Trick::Lie(vec![7, 41, 5, 0, 0, 0, 0]);
+    let steps = [
+        Step::Plug(1, Kind::Hub(Speed::High)),
+        Step::Trick(1, 6, lie),
+    ];
+    for has_disks in [false, true] {
+        run(Build::default(), false, has_disks, &steps);
+    }
+}
+
 /// A key comes again while the driver sleeps, right before or after the next time.
 #[test]
 fn a_driver_can_sleep_until_the_next_repetition() {
@@ -482,7 +510,7 @@ fn a_driver_can_sleep_until_the_next_repetition() {
             Step::Wait(544),
             Step::Sleep(time),
         ];
-        run(Build::default(), true, &steps);
+        run(Build::default(), true, false, &steps);
     }
 }
 
@@ -535,21 +563,33 @@ fn keyboards(computer: &Computer) -> Vec<Way> {
     ways.filter(is_keyboard).collect()
 }
 
-fn run(build: Build, is_steady: bool, steps: &[Step]) {
-    let mut computer = Computer::with(build, |world| {
+fn run(build: Build, is_steady: bool, has_disks: bool, steps: &[Step]) {
+    let change = |world: &mut World| {
         world.is_steady = is_steady;
         world.server.start();
-        world.server.script = Some(steps.len() as u64);
-        world.server.due = Some(0);
-    });
+        world.disks.start();
+        for (server, seed) in [(&mut world.server, 0), (&mut world.disks, 1_000)] {
+            server.script = Some(steps.len() as u64 + seed);
+            server.due = Some(0);
+        }
+        world.disks.passes_on = true;
+    };
+    let mut computer = if has_disks {
+        Computer::with_disks(build, change)
+    } else {
+        Computer::with(build, change)
+    };
     let mut can_fail = false;
     for step in steps {
         can_fail |= act(&mut computer, step);
+        computer.world.get().can_miss |= can_fail || matches!(step, Step::Sleep(_));
         assert_eq!(computer.end, None);
         count_sticks(&computer);
     }
     let mut world = computer.world.get();
     world.paper.command_tricks.clear();
+    // From now on, a stick is at one server or the other, and not on its way.
+    world.disks.passes_on = false;
     drop(world);
     computer.wait(if can_fail { 40_000 } else { 9_000 });
     assert_eq!(computer.end, None);
@@ -557,19 +597,28 @@ fn run(build: Build, is_steady: bool, steps: &[Step]) {
     let sticks = count_sticks(&computer);
     let is_alone = |step: &Step| matches!(step, Step::ServerEnds(_) | Step::Fault(..));
     if !can_fail && !steps.iter().any(is_alone) {
-        // Every stick is at the server.
-        let mut world = computer.world.get();
-        assert_eq!(world.server.known.len(), sticks);
-        world.server.done.clear();
-        drop(world);
+        // Every stick is at one server, and each server gets its orders done.
+        for service in Service::ALL {
+            computer.world.get().server_of(service).done.clear();
+        }
+        let count = |world: &World| world.server.known.len() + world.disks.known.len();
+        assert_eq!(count(&computer.world.get()), sticks);
+        let has_some = {
+            let world = computer.world.get();
+            [&world.disks, &world.server].map(|server| !server.known.is_empty())
+        };
         computer.wait(2_000);
-        let world = computer.world.get();
-        let done = &world.server.done;
-        assert_eq!(done.is_empty(), sticks == 0);
-        assert!(
-            done.iter()
-                .all(|done| done.bytes != 0 || done.data.is_empty())
-        );
+        for (service, has_some) in Service::ALL.into_iter().zip(has_some) {
+            let mut world = computer.world.get();
+            let server = world.server_of(service);
+            let done = &server.done;
+            // The last stick of `usb-disks` can be passed on, and then it does nothing any more.
+            assert!(!done.is_empty() || !has_some || server.known.is_empty());
+            assert!(
+                done.iter()
+                    .all(|done| done.bytes != 0 || done.data.is_empty())
+            );
+        }
     }
     if !can_fail {
         // Every keyboard works.
@@ -616,12 +665,23 @@ fn run(build: Build, is_steady: bool, steps: &[Step]) {
     computer.plug(&[5], Device::hub(Speed::High, 4));
     computer.plug(&[5, 3], Device::keyboard());
     computer.plug(&[8], Device::keyboard());
-    computer.world.get().server.done.clear();
+    let clear = |server: &mut Server| server.done.clear();
+    clear(&mut computer.world.get().server);
+    clear(&mut computer.world.get().disks);
     computer.plug(&[7], Device::stick());
     computer.wait(2_000);
     // The server can have been away for 3 seconds.
-    assert_eq!(computer.world.get().server.known.len(), 1);
-    assert!(!computer.world.get().server.done.is_empty());
+    {
+        let world = computer.world.get();
+        let both = [&world.server, &world.disks];
+        assert_eq!(
+            both.map(|server| server.known.len()).iter().sum::<usize>(),
+            1
+        );
+        assert!(both.iter().any(|server| !server.done.is_empty()));
+        // `World::check_looked` has seen whether that was right.
+        assert!(world.disks.looked.len() <= 1);
+    }
     computer.try_keyboard(&[5, 3]);
     computer.try_keyboard(&[8]);
 }
@@ -633,17 +693,19 @@ proptest! {
     fn every_key_arrives_once(
         build in build(),
         is_steady in any::<bool>(),
+        has_disks in any::<bool>(),
         steps in vec(quiet_step(), 1..70),
     ) {
-        run(build, is_steady, &steps);
+        run(build, is_steady, has_disks, &steps);
     }
 
     #[test]
     fn everything_can_go_wrong(
         build in build(),
         is_steady in any::<bool>(),
+        has_disks in any::<bool>(),
         steps in vec(step(), 1..70),
     ) {
-        run(build, is_steady, &steps);
+        run(build, is_steady, has_disks, &steps);
     }
 }

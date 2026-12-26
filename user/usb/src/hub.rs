@@ -222,6 +222,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 }
             }
             Question::Power(port) => {
+                self.note_power();
                 let timer = self.begin(hub.power_time.into());
                 self.change_hub(path, |hub| {
                     hub.without_power &= !(1 << port);
@@ -307,6 +308,8 @@ fn read_port(status: u16, changes: u16) -> Look {
             (false, true) => Some(Speed::High),
             (true, true) => None,
         },
+        // The hub gets a request of its own for that.
+        has_new_power: false,
     }
 }
 

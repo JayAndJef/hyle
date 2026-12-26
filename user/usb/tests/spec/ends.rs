@@ -106,15 +106,17 @@ fn the_settings() {
         interrupt: None,
         number: 1,
         reset: false,
+        disks: false,
     };
     assert_eq!(read(&[]), (built_in, vec![]));
     let all = Settings {
         interrupt: Some(175),
         number: 8,
         reset: true,
+        disks: true,
     };
     assert_eq!(
-        read(&["reset=yes", "number=8", "interrupt=175"]),
+        read(&["reset=yes", "number=8", "disks=yes", "interrupt=175"]),
         (all, vec![])
     );
     let first = Settings {
@@ -122,7 +124,7 @@ fn the_settings() {
         ..built_in
     };
     assert_eq!(
-        read(&["interrupt=128", "number=1", "reset=no"]),
+        read(&["interrupt=128", "number=1", "reset=no", "disks=no"]),
         (first, vec![])
     );
     for word in [
@@ -137,6 +139,8 @@ fn the_settings() {
         "number=a",
         "reset=maybe",
         "reset=",
+        "disks=maybe",
+        "disks=",
     ] {
         assert_eq!(read(&[word]), (built_in, vec![Mistake::WrongValue(word)]));
     }

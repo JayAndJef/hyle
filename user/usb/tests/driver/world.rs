@@ -14,7 +14,7 @@ use protocol::{Error, Failure, ProgramNumber};
 use runtime::root::Root;
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Client, StandIn};
-use usb::{End, Hardware, Page, Settings, Signals, Usb, start};
+use usb::{End, Hardware, Page, Service, Settings, Signals, Usb, start};
 
 use crate::bus::Device;
 use crate::paper::{Build, MESSAGE, Paper};
@@ -57,8 +57,13 @@ pub struct World {
     keyboards: u64,
     /// What the server answers instead of success.
     pub refusal: Option<Failure>,
-    /// The server for sticks.
+    /// `usb-devices`, and `usb-disks`, which the driver may ask for only with the setting `disks`.
     pub server: Server,
+    pub disks: Server,
+    pub has_disks: bool,
+    /// Whether a device can have failed without a trace, so that nobody knows if the driver had to
+    /// offer it before `looked`.
+    pub can_miss: bool,
     /// Every key that has arrived, with its time.
     pub keys: Vec<(u64, u8, bool)>,
     /// The number of keys that had arrived when each server started.
@@ -91,8 +96,8 @@ impl World {
     fn due(&self) -> Option<u64> {
         let event = self.events.keys().next().map(|(due, _)| *due);
         let alarm = self.alarm.map(|(due, _)| due);
-        let server = self.server.script.and(self.server.due);
-        let dues = [self.paper.due(), alarm, event, server];
+        let [server, disks] = [&self.server, &self.disks].map(|one| one.script.and(one.due));
+        let dues = [self.paper.due(), alarm, event, server, disks];
         dues.into_iter().flatten().min()
     }
 
@@ -118,8 +123,11 @@ impl World {
                 self.alarm = None;
                 self.signals.alarm = true;
             }
-            if self.server.due.is_some_and(|due| due <= self.now) {
-                self.server.work(self.now);
+            let now = self.now;
+            for server in [&mut self.server, &mut self.disks] {
+                if server.due.is_some_and(|due| due <= now) {
+                    server.work(now);
+                }
             }
             if let Some(entry) = self.events.first_entry()
                 && entry.key().0 <= self.now
@@ -138,6 +146,14 @@ impl World {
         self.events.insert(key, Box::new(event));
     }
 
+    /// Returns one of the two servers.
+    pub fn server_of(&mut self, service: Service) -> &mut Server {
+        match service {
+            Service::Disks => &mut self.disks,
+            Service::Devices => &mut self.server,
+        }
+    }
+
     pub fn end_clock(&mut self) {
         if std::mem::take(&mut self.has_clock) {
             self.alarm = None;
@@ -151,6 +167,43 @@ impl World {
         self.starts.push(self.keys.len());
     }
 
+    /// Checks that the driver may call `looked` now. Whatever the driver believes, this looks at the
+    /// devices themselves.
+    fn check_looked(&mut self) {
+        let now = self.now;
+        let offers = [&self.disks, &self.server].map(|server| server.offers.clone());
+        let offered: Vec<u16> = offers.iter().flatten().map(|(.., model)| *model).collect();
+        self.paper.each_powered(&mut |way, since, device| {
+            if let Some(since) = since {
+                assert!(
+                    now >= since + 1_000_000,
+                    "{way:?} has power only since {since}"
+                );
+            }
+            let Some(device) = device else {
+                return;
+            };
+            // A hub tells of a change every 256 ms at most, but answers every request at once.
+            let is_new = device.plugged_at + 30_000 > now;
+            let model = u16::from_le_bytes([device.description[10], device.description[11]]);
+            let can_fail = !device.tricks.is_empty() || device.always.is_some();
+            if let ([port], true) = (&way[..], device.speed.is_usb3() && !is_new)
+                && self.paper.link(*port) != 0
+            {
+                // Its connection does not work, and the driver has tried everything.
+                let resets = self.paper.link_resets.iter();
+                assert!(resets.filter(|(other, _)| other == port).count() >= 3);
+                return;
+            }
+            if device.stick.is_some() && !is_new && !can_fail && !self.can_miss {
+                assert!(
+                    offered.contains(&model),
+                    "{way:?} was not offered: {offered:x?}"
+                );
+            }
+        });
+    }
+
     /// Takes the reasons to wake the program, if there are any.
     fn take_signals(&mut self) -> Option<Signals> {
         let mut signals = std::mem::take(&mut self.signals);
@@ -159,8 +212,12 @@ impl World {
             self.missed = self.missed.min(self.now - counter);
         }
         signals.interrupt = std::mem::take(&mut self.paper.interrupts) != 0;
-        signals.has_order |= std::mem::take(&mut self.server.has_signalled);
-        signals.devices_ended |= std::mem::take(&mut self.server.has_ended);
+        for service in Service::ALL {
+            let server = self.server_of(service);
+            let signals = signals.of_mut(service);
+            signals.has_order |= std::mem::take(&mut server.has_signalled);
+            signals.has_ended |= std::mem::take(&mut server.has_ended);
+        }
         assert!(!signals.interrupt || self.has_interrupt);
         (signals != Signals::default()).then_some(signals)
     }
@@ -288,27 +345,38 @@ impl Hardware for Shared {
         Ok(())
     }
 
-    fn connect_devices(&mut self) -> Result<(), Failure> {
+    fn connect_devices(&mut self, service: Service) -> Result<(), Failure> {
         let mut world = self.get();
+        assert!(service == Service::Devices || world.has_disks);
         let now = world.now;
-        world.server.connect(now)
+        world.server_of(service).connect(now)
     }
 
     fn ask_devices(
         &mut self,
+        service: Service,
         request: usb_devices::Request,
     ) -> Result<usb_devices::Answer, Failure> {
         let mut world = self.get();
-        let (now, uses_data) = (world.now, world.paper.uses_data());
-        world.server.ask(request, now, uses_data)
+        match request {
+            usb_devices::Request::Arrived { device, .. } => {
+                let last = world.server.last.max(world.disks.last);
+                assert!(device > last, "the number {device} was used already");
+            }
+            usb_devices::Request::Looked => world.check_looked(),
+            _ => {}
+        }
+        let (now, has_disks) = (world.now, world.has_disks);
+        let uses_data = world.paper.uses_data(service, has_disks);
+        world.server_of(service).ask(request, now, uses_data)
     }
 
-    fn read_buffer(&mut self, place: usize, copy: &mut [u8]) {
-        self.get().server.read(place, copy);
+    fn read_buffer(&mut self, service: Service, place: usize, copy: &mut [u8]) {
+        self.get().server_of(service).read(place, copy);
     }
 
-    fn write_buffer(&mut self, place: usize, bytes: &[u8]) {
-        self.get().server.write(place, bytes);
+    fn write_buffer(&mut self, service: Service, place: usize, bytes: &[u8]) {
+        self.get().server_of(service).write(place, bytes);
     }
 }
 
@@ -384,6 +452,9 @@ pub fn try_start(
         keyboards: 0,
         refusal: None,
         server: Server::default(),
+        disks: Server::disks(),
+        has_disks: settings.disks,
+        can_miss: false,
         keys: Vec::new(),
         starts: Vec::new(),
         log: Vec::new(),
@@ -418,6 +489,7 @@ pub const SETTINGS: Settings = Settings {
     interrupt: Some(INTERRUPT),
     number: 1,
     reset: false,
+    disks: false,
 };
 
 impl Computer {
@@ -428,6 +500,20 @@ impl Computer {
     /// The same, after a change to the world.
     pub fn with(build: Build, change: impl FnOnce(&mut World)) -> Self {
         let (world, computer) = try_start(build, SETTINGS, change);
+        computer.unwrap_or_else(|end| panic!("{end:?}: {:?}", world.get().log))
+    }
+
+    /// A computer with both servers, and the setting `disks`.
+    pub fn with_disks(build: Build, change: impl FnOnce(&mut World)) -> Self {
+        let settings = Settings {
+            disks: true,
+            ..SETTINGS
+        };
+        let (world, computer) = try_start(build, settings, |world| {
+            world.server.start();
+            world.disks.start();
+            change(world);
+        });
         computer.unwrap_or_else(|end| panic!("{end:?}: {:?}", world.get().log))
     }
 
@@ -448,7 +534,8 @@ impl Computer {
                 let next = next.unwrap_or(u64::MAX);
                 if next > end {
                     world.pass_to(end);
-                    let is_quiet = !world.server.has_signalled && !world.server.has_ended;
+                    let servers = [&world.server, &world.disks].into_iter();
+                    let is_quiet = { servers }.all(|one| !one.has_signalled && !one.has_ended);
                     let is_quiet = is_quiet && world.paper.interrupts == 0;
                     if world.signals == Signals::default() && is_quiet {
                         break;

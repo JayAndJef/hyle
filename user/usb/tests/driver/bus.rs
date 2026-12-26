@@ -533,6 +533,24 @@ impl Device {
         }
     }
 
+    /// Calls this for each port behind this device that has power: since when, and the device there.
+    pub fn each_powered(
+        &self,
+        way: &Way,
+        visit: &mut impl FnMut(&Way, Option<u64>, Option<&Self>),
+    ) {
+        let ports = self.hub.iter().flat_map(|hub| &hub.ports);
+        for (port, number) in ports.zip(1..=255) {
+            let way = [&way[..], &[number]].concat();
+            if port.powered_at.is_some() {
+                visit(&way, port.powered_at, port.device.as_deref());
+                if let Some(device) = &port.device {
+                    device.each_powered(&way, visit);
+                }
+            }
+        }
+    }
+
     /// Lets the time of a hub pass.
     pub fn tick(&mut self, now: u64) {
         if let Some(hub) = &mut self.hub {

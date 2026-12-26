@@ -18,6 +18,8 @@ pub enum News {
         is_wanted: bool,
     },
     Gone(u64),
+    /// The driver has looked at everything.
+    Looked,
     /// It has got this order for the first time.
     Fetched(Order),
     Done(Done),
@@ -108,14 +110,40 @@ pub struct Server {
     /// Whether it has signalled, or has ended while the driver watched it.
     pub has_signalled: bool,
     pub has_ended: bool,
+    /// Whether it is `usb-disks`. Only that one takes `looked`, and only once from each driver.
+    is_disks: bool,
+    has_looked: bool,
 }
 
 impl Server {
+    /// `usb-devices`, which runs.
     pub fn new() -> Self {
         Self {
             is_there: true,
             ..Self::default()
         }
+    }
+
+    /// `usb-disks`, which does not run yet.
+    pub fn disks() -> Self {
+        Self {
+            is_disks: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the driver has ever used this number for a device here.
+    pub fn has_used(&self, device: u64) -> bool {
+        self.used.contains(&device)
+    }
+
+    /// Whether it has the device at this place, as far as the numbers of the maker and the model say.
+    pub fn may_have(&self, place: &Place, bus: &Bus) -> bool {
+        let model = |known: &Known| known.model.to_le_bytes();
+        self.devices.values().any(|known| match &known.place {
+            Some(known) => known == place,
+            None => bus.devices[place].description[10..12] == model(known),
+        })
     }
 
     /// Gives an order as soon as it can.
@@ -196,6 +224,7 @@ impl Server {
     pub fn start(&mut self) {
         assert!(!self.is_there);
         self.is_there = true;
+        self.has_looked = false;
         self.last_order = 0;
     }
 
@@ -321,6 +350,7 @@ impl Server {
             Request::Gone { .. } => protocol::usb_devices::GONE,
             Request::Next => protocol::usb_devices::NEXT,
             Request::Done { .. } => protocol::usb_devices::DONE,
+            Request::Looked if self.is_disks => protocol::usb_devices::LOOKED,
             other => panic!("the driver has no reason for {other:?}"),
         };
         let crash = self.crash(operation);
@@ -443,6 +473,12 @@ impl Server {
                 self.ready_at = now + self.delay;
                 Ok(Answer::Done)
             }
+            Request::Looked => {
+                assert!(!self.has_looked, "a driver calls it once");
+                self.has_looked = true;
+                self.news.push((now, News::Looked));
+                Ok(Answer::Looked)
+            }
             other => panic!("the driver has no reason for {other:?}"),
         }
     }
@@ -455,7 +491,7 @@ impl Server {
             self.buffer[..current.data.len()].copy_from_slice(&current.data);
             self.news.push((now, News::Fetched(order)));
         }
-        if order.task == Task::Forget {
+        if matches!(order.task, Task::Forget | Task::PassOn) {
             // "The order is over as soon as it is fetched, and needs no `done`."
             self.current = None;
             self.devices.remove(&order.device);
