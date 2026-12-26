@@ -143,7 +143,8 @@ A program of the user can reach no other computer, unless the line says so:
 | `allow network,listen ./a` | Both |
 
 - `allow` counts for one command. In a pipeline, it stands in front of each command that needs it. Unlike the other built-in commands, it is allowed there.
-- The rest of the line is a command as usual, but a program: a built-in one is refused with the result 2, apart from `echo`. So is a line in which the permissions are missing, are given twice or are not one of these two, or in which no command follows.
+- The rest of the line is a command as usual, but a program: a built-in one is refused with the result 2, apart from `echo`. So is a line in which the permissions are missing, are given twice or are not one of these two, or in which no command follows. The word and the permissions must stand in the line as they are, and not come from a `*`.
+- If the shell does not have such a permission itself, it says so, and the result is 126.
 - For the four tools that have `network` anyway, `allow listen` adds the other one.
 - If `net` does not run, the program starts all the same, and finds no such service.
 
