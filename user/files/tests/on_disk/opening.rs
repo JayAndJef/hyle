@@ -291,6 +291,31 @@ fn links_do_not_appear() {
     check::look(&mut fs, |step| step.find_node(TreePtr::root(), "bin"));
 }
 
+/// The name `usb` at the top is that of the stick. If the disk has it too, nobody sees that.
+#[test]
+fn usb_on_the_disk_does_not_appear() {
+    for mode in [Node::MODE_DIR | 0o755, Node::MODE_FILE | 0o644] {
+        let disk = Paper::new(700);
+        let mut fs = check::open(&disk);
+        fs.tx(|step| step.create_node(TreePtr::root(), "usb", mode, 1, 0))
+            .unwrap();
+        drop(fs);
+        with_disk(&disk, |_, init| {
+            assert_eq!(init.names("/").unwrap(), ["bin", "home"]);
+            assert_eq!(init.look_up("/usb"), Err(Error::NotFound));
+            assert_eq!(init.open("/usb", FOR_READING), Err(Error::NotFound));
+            assert_eq!(init.remove("/usb", FILE), Err(Error::NotFound));
+            assert_eq!(init.make_folder("/usb"), Err(Error::NotAllowed));
+            assert_eq!(init.rename("/home", "/usb"), Err(Error::NotAllowed));
+            // Only the name at the top is special.
+            init.make_folder("/home/usb").unwrap();
+            assert_eq!(init.names("/home").unwrap(), ["usb"]);
+        });
+        let mut fs = check::open(&disk);
+        check::look(&mut fs, |step| step.find_node(TreePtr::root(), "usb"));
+    }
+}
+
 /// The library itself leaves records behind the new end of a file that it has made shorter. If
 /// somebody has done that on Linux, the old bytes must not come back.
 #[test]

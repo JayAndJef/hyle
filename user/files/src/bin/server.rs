@@ -1,7 +1,8 @@
 //! The program around the [file server](files). It needs the permission to offer `files`, and
 //! asks `clock` for the time if it may connect to it. With the setting `disk=yes`, it keeps the
 //! files on the disk behind the service `disk`. If that does not work, it writes the reason to
-//! the log and keeps them in RAM.
+//! the log and keeps them in RAM. The files on a USB stick come from the service `stick`, as soon
+//! as there is one.
 //!
 //! It expects a [start page](protocol::start_page), whose words can hold [`Settings`]. It ends
 //! only if something goes wrong, and writes the reason to the log. Its code is 1 if the root
@@ -9,7 +10,7 @@
 #![no_std]
 #![no_main]
 
-use files::{CACHE, Clock, DiskFiles, DiskService, FileServer, Mistake, Settings};
+use files::{CACHE, Clock, DiskFiles, DiskService, FileServer, Mistake, REPLIES, Settings};
 use protocol::clock::{self, Answer, Request};
 use protocol::files::SERVICE;
 use protocol::start_page::Words;
@@ -89,7 +90,10 @@ fn serve(
     let root = Root::new();
     let mut slots = FreeSlots::new();
     let notification = root.make_notification(&mut slots)?;
-    let reply = root.make_reply(&mut slots)?;
+    let mut replies = [notification; REPLIES];
+    for reply in &mut replies {
+        *reply = root.make_reply(&mut slots)?;
+    }
     let clock = Name::new(clock::SERVICE).ok_or(Error::NotFound)?;
     let clock = ClockService(command.link(clock)?);
     let disk = if settings.disk {
@@ -98,15 +102,17 @@ fn serve(
     } else {
         None
     };
-    let mut server = FileServer::with_disk(root, notification, clock, settings.limit, disk)?;
+    let stick = slots.take().ok_or(Error::LimitReached)?;
+    // This asks nobody yet. The first request that needs a stick connects.
+    let mut server = FileServer::with_disk(root, notification, clock, settings.limit, disk)?
+        .with_stick(stick, notification);
 
     // From here on, clients can send requests. So this comes last.
     let name = Name::new(SERVICE).ok_or(Error::NotFound)?;
     let endpoint = root.offer(name, &mut slots)?;
     let slots = Slots {
         endpoint,
-        // It answers every request at once, so one Reply is enough.
-        replies: [reply],
+        replies,
         notification: Some(notification),
         // None of its requests brings a capability.
         target: None,

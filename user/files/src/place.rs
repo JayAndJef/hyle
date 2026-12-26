@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use protocol::files::{EntryKind, FULL, MAX_FROM_TOP, NOT_A_FOLDER, PATH_TOO_LONG, Rights};
 use protocol::{Error, ProgramNumber};
 
+use crate::stick::Stick;
 use crate::store::{Node, Number, Store};
+use crate::usb::{self, USB, is_usb};
 
 /// The folder with the programs. Only `init` can change anything there.
 pub(crate) const PROGRAMS: &str = "/bin";
@@ -49,8 +51,17 @@ impl View {
     }
 
     /// Returns the path of its top folder.
-    fn top(&self) -> &str {
+    pub(crate) fn top(&self) -> &str {
         self.current.get(..self.top).unwrap_or_default()
+    }
+
+    /// Returns the path of the folder in which this path begins.
+    pub(crate) fn start(&self, path: &str) -> &str {
+        if path.starts_with('/') {
+            self.top()
+        } else {
+            &self.current
+        }
     }
 
     /// Returns the path of its current folder, as the program sees it.
@@ -79,9 +90,9 @@ impl View {
     }
 
     /// Returns whether this is a folder that this program can neither remove nor rename: its top
-    /// folder, or `/home`.
+    /// folder, `/home` or `/usb`.
     pub(crate) fn is_fixed(&self, place: &Place) -> bool {
-        place.path == self.top() || place.path == HOME
+        place.path == self.top() || place.path == HOME || place.path == USB
     }
 }
 
@@ -102,9 +113,48 @@ pub(crate) struct Place {
     pub(crate) node: Option<Node>,
     /// Whether the path in the request ends with `/`, which only that of a folder may.
     pub(crate) ends_with_slash: bool,
+    /// The stick, if it lies there.
+    pub(crate) on_stick: Option<OnStick>,
+}
+
+/// What a [`Place`] has if it is `/usb`, or lies in it. The path is as it is written on the
+/// stick, up to the first part that does not exist.
+#[derive(Debug)]
+pub(crate) struct OnStick {
+    /// The stick.
+    pub(crate) stick: Stick,
+    /// The path on the stick, but with the last name as in the request. It differs from the path
+    /// of the place if that one is written there in another case.
+    pub(crate) asked: String,
 }
 
 impl Place {
+    /// Returns a place on this stick. `asked` is the path on the stick as in the request, and
+    /// `found` the same as it is written there, with what is there.
+    pub(crate) fn on_stick(stick: Stick, asked: &str, found: (&str, Option<Node>)) -> Self {
+        let (path, node) = found;
+        Self {
+            path: usb::whole(path),
+            folder: None,
+            node,
+            ends_with_slash: false,
+            on_stick: Some(OnStick {
+                stick,
+                asked: asked.into(),
+            }),
+        }
+    }
+
+    /// Returns the path on the stick, or `None` if it does not lie there.
+    pub(crate) fn inside(&self) -> Option<&str> {
+        self.on_stick.as_ref().map(|_| usb::inside(&self.path))
+    }
+
+    /// Returns whether it is `/usb`, or lies in it, also without a stick.
+    pub(crate) fn is_usb(&self) -> bool {
+        is_usb(&self.path)
+    }
+
     /// Returns whether it is `/bin`, or lies in it.
     pub(crate) fn is_programs(&self) -> bool {
         self.path == PROGRAMS || is_in(&self.path, PROGRAMS)
@@ -152,7 +202,8 @@ fn as_folder(node: Option<Node>) -> Result<Node, Error> {
     }
 }
 
-/// Follows a valid path of a program with this view.
+/// Follows a valid path of a program with this view. It does not lead through `/usb`, or
+/// [`through_usb`](usb::through_usb) has removed every `.` and `..`.
 ///
 /// # Errors
 /// In this order:
@@ -161,11 +212,7 @@ fn as_folder(node: Option<Node>) -> Result<Node, Error> {
 ///   and for a path without a `/` at the start also through its current one.
 /// - [`PATH_TOO_LONG`] if the whole path is too long.
 pub(crate) fn follow<S: Store>(store: &mut S, view: &View, path: &str) -> Result<Place, Error> {
-    let start = if path.starts_with('/') {
-        view.top()
-    } else {
-        &view.current
-    };
+    let start = view.start(path);
     let mut way = Way {
         node: Some(store.top()?),
         store,
@@ -193,6 +240,7 @@ pub(crate) fn follow<S: Store>(store: &mut S, view: &View, path: &str) -> Result
         folder: way.folders.last().copied(),
         node: way.node,
         ends_with_slash: path.ends_with('/'),
+        on_stick: None,
     })
 }
 
@@ -234,7 +282,7 @@ pub(crate) fn check_inside<S: Store>(
 }
 
 /// Returns the names in a path. Several `/` count as one.
-fn parts(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|part| !part.is_empty())
 }
 

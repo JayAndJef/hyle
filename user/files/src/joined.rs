@@ -9,6 +9,7 @@ use crate::place::PROGRAMS;
 use crate::ram::{self, Ram};
 use crate::redox;
 use crate::store::{Node, Number, Space, Store};
+use crate::usb;
 
 /// All files and folders. Without a disk, all of them are in RAM.
 ///
@@ -16,7 +17,7 @@ use crate::store::{Node, Number, Space, Store};
 /// its own, which nobody sees, with nothing in it but `bin`. The number of a file says in which
 /// part it lies: only those in RAM have bit 63 set.
 ///
-/// If the disk has something with the name `bin` at its top, nobody can see that.
+/// If the disk has something with the name `bin` or `usb` at its top, nobody can see that.
 #[derive(Debug)]
 pub(crate) struct Joined<S: Store> {
     /// `/bin`, or everything.
@@ -96,6 +97,9 @@ impl<S: Store> Store for Joined<S> {
     }
 
     fn find(&mut self, folder: Number, name: &str) -> Result<Option<Node>, Error> {
+        if self.disk.is_some() && folder == redox::TOP && name == usb::NAME {
+            return Ok(None);
+        }
         let folder = self.enter(folder, name);
         ask!(self.part(folder), find(folder, name))
     }
@@ -128,7 +132,7 @@ impl<S: Store> Store for Joined<S> {
                 {
                     goes_on = each(&programs, node);
                 }
-                if goes_on && !is_programs(name) {
+                if goes_on && !is_programs(name) && name != usb::NAME {
                     goes_on = each(name, node);
                 }
                 goes_on
