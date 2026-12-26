@@ -329,7 +329,7 @@ fn a_top_folder_that_is_gone_cannot_be_made_from_inside() {
 }
 
 #[test]
-fn admit_to_compares_folders_as_they_are_written() {
+fn folders_are_compared_as_they_are_written() {
     let world = World::with(&["Work/", "Work/In/", "Work2/", "file"]).stay();
     let init = world.init();
     let _child = world.program(20, 1);
@@ -366,8 +366,8 @@ fn admit_to_compares_folders_as_they_are_written() {
         ("/usb/work", "/usb/file", Err(NOT_A_FOLDER)),
         ("/usb/work", "/usb/file/", Err(NOT_A_FOLDER)),
     ] {
-        let admitted = init.let_into(20, (top, current), both);
-        assert_eq!(admitted, result, "{top} {current}");
+        let answer = init.let_into(20, (top, current), both);
+        assert_eq!(answer, result, "{top} {current}");
     }
     // Nobody can pass on more than they have.
     let reader = world.child(21, ("/usb/work", "/usb/work/in"), Rights::Read);
@@ -662,11 +662,11 @@ fn a_stream_reads_and_writes_at_its_position() {
     // All users share the position.
     let child = world.child(20, ("/home", "/home"), Rights::Read);
     let number = protocol::ProgramNumber::new(20).unwrap();
-    let admit = protocol::streams::Request::Admit {
+    let share = protocol::streams::Request::Admit {
         stream,
         program: number,
     };
-    init.ask(admit).unwrap();
+    init.ask(share).unwrap();
     init.move_to(stream, 5).unwrap();
     assert_eq!(child.read(stream, 2), Ok(bytes[5..7].to_vec()));
     assert_eq!(init.read(stream, 1), Ok(bytes[7..8].to_vec()));

@@ -159,11 +159,11 @@ fn a_request_sees_what_is_true_at_its_turn() {
     let init = world.init();
     let (stream, _) = init.open("/usb/a", 3).unwrap();
     let number = protocol::ProgramNumber::new(programs[1].number).unwrap();
-    let admit = streams::Request::Admit {
+    let share = streams::Request::Admit {
         stream,
         program: number,
     };
-    init.ask(admit).unwrap();
+    init.ask(share).unwrap();
     // Two reads of one stream: the second one goes on behind the first.
     let first = init.begin(streams::Request::Write { stream, count: 1 });
     let second = programs[1].begin(streams::Request::Read { stream, most: 5 });
