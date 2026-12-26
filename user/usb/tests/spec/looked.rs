@@ -244,7 +244,13 @@ fn other_devices_that_fail() {
                 hub(Step::HubDescription, &reply),
                 false,
             ),
-            ("power of a hub", hub(Step::PortPower, &reply), false),
+            // The steps on the page end before this one, so nothing says how often the driver asks.
+            // A hub that works after some time is looked at like any other.
+            (
+                "power of a hub",
+                Device::hub(Speed::High, 4).fails(Step::PortPower, 1_000, reply.clone()),
+                false,
+            ),
         ] {
             let name = format!("{name}, {reply:?}");
             let mut computer = new(Shape::default());
