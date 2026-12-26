@@ -85,7 +85,7 @@ pub enum Program {
     Clock,
     /// The server that finds the devices.
     Pci,
-    /// The driver of the disk. [`Driver`] says which one.
+    /// The driver of the disk, or the program for `/home` on a stick. [`Driver`] says which one.
     Disk,
     /// The server for the files on a USB stick.
     Stick,
@@ -180,7 +180,7 @@ impl Program {
     }
 
     /// Returns the servers to which it may connect, by their [files](Self::file). A shell gets
-    /// its own terminal alone.
+    /// its own terminal alone. [`Driver::Stick`] uses only `log` and `clock`.
     #[must_use]
     pub const fn uses(self) -> &'static [&'static str] {
         match self {
@@ -210,7 +210,8 @@ impl Program {
     }
 
     /// Returns whether the program cannot run without the other one, because that keeps
-    /// something for it. `init` stops it when the other one ends.
+    /// something for it. `init` stops it when the other one ends. [`Driver::Stick`] has no device, so
+    /// it needs nobody.
     #[must_use]
     pub fn needs(self, other: Self) -> bool {
         match self {
@@ -274,7 +275,11 @@ impl Program {
         )
     }
 
-    /// Calls `each` with every service that it may offer or connect to.
+    /// Calls `each` with every service that it may offer or connect to. For [`Program::Disk`],
+    /// [`Driver::services`] knows more.
+    ///
+    /// A driver for USB may also connect to `usb-disks`, but only while `init` looks for `/home` on a
+    /// stick.
     pub fn services(self, mut each: impl FnMut(Name, Permission)) {
         for server in self.uses() {
             let name = match self {
@@ -300,23 +305,44 @@ impl Program {
     }
 }
 
-/// The two programs that can be [`Program::Disk`]. Only one of them ever serves.
+/// The programs that can be [`Program::Disk`]. Only one of them ever serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Driver {
     /// For virtio disks.
     Virtio,
     /// For NVMe disks.
     Nvme,
+    /// For a partition on a USB stick. It has no device, because the drivers for USB have it.
+    Stick,
 }
 
 impl Driver {
     /// Returns the name of its file in the archive, which is also its name in lists. Its service
-    /// and its settings have the name `disk` in both cases.
+    /// has the name `disk` in all cases, and so have its settings. Only the priority of
+    /// [`Driver::Stick`] is that of [`Program::Stick`], because the drivers for USB use both.
     #[must_use]
     pub const fn file(self) -> &'static str {
         match self {
             Self::Virtio => disk::SERVICE,
             Self::Nvme => "nvme",
+            Self::Stick => "stick-disk",
+        }
+    }
+
+    /// Calls `each` with every service that it may offer or connect to.
+    pub fn services(self, mut each: impl FnMut(Name, Permission)) {
+        if self != Self::Stick {
+            return Program::Disk.services(each);
+        }
+        for (service, permission) in [
+            (log::SERVICE, Permission::Connect),
+            (clock::SERVICE, Permission::Connect),
+            (disk::SERVICE, Permission::Offer),
+            (usb_devices::DISKS_SERVICE, Permission::Offer),
+        ] {
+            if let Some(name) = Name::new(service) {
+                each(name, permission);
+            }
         }
     }
 }
@@ -498,6 +524,64 @@ mod tests {
             };
             let found: Vec<_> = found.iter().map(|(name, is)| (&**name, *is)).collect();
             assert_eq!(found, expected, "{program:?}");
+        }
+    }
+
+    /// The row of `stick-disk`. It is the only program for disks that uses no device.
+    #[test]
+    fn what_stick_disk_may_use() {
+        let services = |driver: Driver| {
+            let mut found = Vec::new();
+            driver.services(|name, permission| {
+                found.push((String::from(name.as_str()), permission == Permission::Offer));
+            });
+            found
+        };
+        let own = |list: &[(&str, bool)]| -> Vec<_> {
+            let list = list.iter();
+            list.map(|(name, is)| (String::from(*name), *is)).collect()
+        };
+        let expected = [
+            ("log", false),
+            ("clock", false),
+            ("disk", true),
+            ("usb-disks", true),
+        ];
+        assert_eq!(services(Driver::Stick), own(&expected));
+        let expected = own(&[
+            ("log", false),
+            ("clock", false),
+            ("pci", false),
+            ("disk", true),
+        ]);
+        for driver in [Driver::Virtio, Driver::Nvme] {
+            assert_eq!(services(driver), expected);
+        }
+        assert_eq!(Driver::Stick.file(), "stick-disk");
+    }
+
+    /// `stick-disk` has no entry of its own. It has the priority of `stick`, so the rule for that one
+    /// must also cover its servers and its clients, whatever the file says.
+    #[test]
+    fn stick_disk_has_a_lower_priority_than_its_servers() {
+        let table = built_in(1_280);
+        let mut texts = Vec::from([String::new()]);
+        for name in ["log", "clock", "stick", "usb", "files", "disk"] {
+            texts.extend((1..=61).map(|number| format!("{name}.priority = {number}")));
+        }
+        for text in texts {
+            let read = settings::system(text.as_bytes(), &table, |_| {});
+            let priority = |name| {
+                let mut entries = read.iter();
+                entries.find(|entry| entry.name == name).unwrap().priority
+            };
+            let own = priority("stick");
+            for server in ["log", "clock"] {
+                assert!(own < priority(server), "{text}");
+            }
+            for client in ["usb", "files"] {
+                assert!(own > priority(client), "{text}");
+            }
         }
     }
 

@@ -13,7 +13,7 @@ flowchart TB
 ```
 
 1. **One program for each tool.** `ls.rs` has only a few lines. It names the function `tools::ls`, which is in a library with all tools except `edit`.
-2. **The archive** is one file that holds others, as `tar` makes them. It has 25 tools with names such as `bin/ls`, the 12 programs `init`, `log`, `files` and so on, and the settings `system.conf`.
+2. **The archive** is one file that holds others, as `tar` makes them. It has 25 tools with names such as `bin/ls`, the programs `init`, `log`, `files` and so on, and the settings `system.conf`.
 3. **The disc image** also has the kernel and the root program as files of their own, because the kernel cannot look into an archive.
 4. **Limine,** the bootloader, reads the three files into RAM. Hyle could not do that itself: its driver for the disk is one of the files.
 5. **The root program** finds `init` in the archive and starts it. `init` can read the whole archive.

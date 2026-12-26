@@ -7,12 +7,12 @@ use partitions::Id;
 use super::*;
 
 /// The number of the boot disk on the page, with its bytes in the order of the GPT.
-const BOOT_DISK: [u64; 2] = [0x4000_0000_5d1c_0a2e, 0x80];
+pub const BOOT_DISK: [u64; 2] = [0x4000_0000_5d1c_0a2e, 0x80];
 
 /// What stands for it on the start page.
-const BOOT_SETTING: &str = "boot-disk=5d1c0a2e-0000-4000-8000-000000000000";
+pub const BOOT_SETTING: &str = "boot-disk=5d1c0a2e-0000-4000-8000-000000000000";
 
-const PARTITION: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+pub const PARTITION: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
 
 /// What a driver does as soon as it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,28 +37,28 @@ pub struct Behaviour {
 }
 
 /// A disk with the partition that is meant.
-const GOOD: Behaviour = Behaviour {
+pub const GOOD: Behaviour = Behaviour {
     look: Act::Exit(0),
     serve: Act::Serve,
     reset: Act::Exit(0),
 };
 
 /// A disk of another system.
-const OTHER: Behaviour = Behaviour {
+pub const OTHER: Behaviour = Behaviour {
     look: Act::Exit(2),
     serve: Act::Exit(2),
     reset: Act::Exit(0),
 };
 
 /// A disk that never answers. The driver notices that.
-const DEAD: Behaviour = Behaviour {
+pub const DEAD: Behaviour = Behaviour {
     look: Act::Exit(1),
     serve: Act::Exit(1),
     reset: Act::Exit(1),
 };
 
 /// A disk at which every driver hangs.
-const STUCK: Behaviour = Behaviour {
+pub const STUCK: Behaviour = Behaviour {
     look: Act::Hang,
     serve: Act::Hang,
     reset: Act::Hang,
@@ -174,7 +174,7 @@ impl World {
     }
 }
 
-fn nvme_at(place: u16) -> pci::Device {
+pub fn nvme_at(place: u16) -> pci::Device {
     pci::Device {
         place: pci::Place(place),
         maker: 0x144d,

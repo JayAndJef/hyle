@@ -8,6 +8,7 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 mod disk;
+mod home_stick;
 mod kernel;
 mod nvme;
 mod search;
@@ -85,6 +86,8 @@ struct Notes {
     ends_with_usb_reset: Option<&'static str>,
     /// `pci` refuses the next few questions for the first device from this place on.
     refused_questions: Option<(pci::Place, u32)>,
+    /// How many of these questions it answers before that.
+    answered_questions: u32,
     /// It does not refuse them, but ends. The next one takes a while to offer its service.
     ends_when_asked: bool,
     /// `pci` ends when `nvme` runs for the time with this number, counted from 0.
@@ -99,6 +102,13 @@ struct Notes {
     reset_hangs: bool,
     /// The driver ends as soon as `init` looks for `/home`.
     ends_at_home: bool,
+    /// What `stick-disk` does.
+    stick_disk: home_stick::Behaviour,
+    /// Each run of `stick-disk`.
+    stick_runs: Vec<home_stick::Run>,
+    /// Programs that end while `stick-disk` runs: after how many thousandths of a second, which
+    /// one, and with which code.
+    ends_in_search: Vec<(u64, String, u64)>,
     /// The time zone of the present clock server.
     zone: Option<i16>,
     /// The file with the settings of the user, for each new file server.
@@ -303,8 +313,14 @@ impl Server for PciOnPaper {
                 version: pci::VERSION,
             },
             pci::Request::NextDevice { from } => {
-                let refused = &mut notes.refused_questions;
-                if let Some((place, left)) = refused
+                let Notes {
+                    refused_questions: refused,
+                    answered_questions: answered,
+                    ..
+                } = &mut *notes;
+                if refused.is_some_and(|(place, _)| place == from) && *answered > 0 {
+                    *answered -= 1;
+                } else if let Some((place, left)) = refused
                     && *place == from
                     && *left > 0
                 {
@@ -414,7 +430,8 @@ impl Server for CheckedFiles {
             }
             if !self.1.notes.borrow().may_lack_disk {
                 let running = self.1.running();
-                let has_driver = running.contains_key("disk") || running.contains_key("nvme");
+                let mut drivers = ["disk", "nvme", "stick-disk"].into_iter();
+                let has_driver = drivers.any(|name| running.contains_key(name));
                 assert!(has_driver, "{request:?}");
             }
             let is_look = matches!(
@@ -642,6 +659,7 @@ impl World {
                 }
                 Box::new(StandIn::new(DiskOnPaper))
             }
+            "stick-disk" => return self.run_stick_disk(number),
             "keyboard" => {
                 notes.borrow_mut().keyboard = Some(number);
                 Box::new(StandIn::new(KeyboardOnPaper))
@@ -755,7 +773,9 @@ impl World {
             assert_eq!(running.get(&name).copied(), init.number(program));
             for other in Program::ALL {
                 let is_alone = init.number(program).is_some() && init.number(other).is_none();
-                if other == Program::Pipes && goes_without_pipes {
+                // It has no device.
+                let is_stick_disk = program == Program::Disk && name == "stick-disk";
+                if other == Program::Pipes && goes_without_pipes || is_stick_disk {
                     continue;
                 }
                 assert!(!(program.needs(other) && is_alone), "{program:?} {other:?}");
@@ -809,7 +829,14 @@ impl System for World {
         awake.retain(|number| running.values().any(|other| other == number));
         for program in Program::ALL {
             let name = name_in(&running, program);
-            if priority_of(program) >= priority
+            // Both servers of the drivers for USB have the same.
+            let is_stick_disk = name == "stick-disk";
+            let entry = if is_stick_disk {
+                Program::Stick
+            } else {
+                program
+            };
+            if priority_of(entry) >= priority
                 && let Some(number) = running.get(&name)
                 && !awake.contains(number)
             {
@@ -824,6 +851,9 @@ impl System for World {
             }
         }
         *self.awake.borrow_mut() = awake;
+        if priority_of(Program::Stick) >= priority {
+            self.go_on_with_stick_disk();
+        }
     }
 
     fn pause(&mut self, milliseconds: u64, priority: u64) {
@@ -832,10 +862,12 @@ impl System for World {
     }
 }
 
-/// The name of a program in the list of those that run. There are two drivers for disks.
+/// The name of a program in the list of those that run. There are three programs for disks.
 fn name_in(running: &BTreeMap<String, ProgramNumber>, program: Program) -> String {
-    if program == Program::Disk && running.contains_key("nvme") {
-        return "nvme".to_owned();
+    for name in ["nvme", "stick-disk"] {
+        if program == Program::Disk && running.contains_key(name) {
+            return name.to_owned();
+        }
     }
     program.name().unwrap().as_str().to_owned()
 }
@@ -879,8 +911,21 @@ fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
     let program = elf();
     let mut files: Vec<(String, &[u8])> = Vec::new();
     for name in [
-        "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
-        "shell", "nvme", "usb", "stick",
+        "log",
+        "clock",
+        "pci",
+        "disk",
+        "files",
+        "pipes",
+        "power",
+        "keyboard",
+        "screen",
+        "terminal",
+        "shell",
+        "nvme",
+        "usb",
+        "stick",
+        "stick-disk",
     ] {
         if name != missing {
             files.push((name.to_owned(), &program));

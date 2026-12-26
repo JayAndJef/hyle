@@ -42,6 +42,10 @@ struct Controller {
     is_useless: bool,
     /// Whether `init` has said that its driver must be trusted.
     has_warned: bool,
+    /// Whether `init` has tried to start a driver for it.
+    had_driver: bool,
+    /// Whether its present driver offers sticks to `stick-disk` first.
+    asks_stick_disk: bool,
 }
 
 /// What `init` knows about the USB controllers.
@@ -56,6 +60,13 @@ impl Usb {
     /// Returns how many controllers Hyle uses.
     pub(crate) fn count(&self) -> usize {
         self.controllers.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Returns whether this driver offers sticks to `stick-disk` first.
+    pub(crate) fn asks_stick_disk(&self, number: UsbNumber) -> bool {
+        let controllers = self.controllers.as_deref().unwrap_or_default();
+        let controller = controllers.get(number.index());
+        controller.is_some_and(|controller| controller.asks_stick_disk)
     }
 
     /// Returns the controller of a driver.
@@ -75,17 +86,15 @@ impl Usb {
 }
 
 impl<S: System, C: RootCalls> Init<'_, S, C> {
-    /// Starts the server for sticks, if Hyle uses a USB controller. It comes before their drivers,
-    /// so this is where `init` looks for the controllers.
-    ///
-    /// If that is not possible, it returns early, and the next round tries it again.
-    pub(crate) fn start_stick(&mut self) -> Result<(), Problem> {
+    /// Finds out which controllers there are, if `init` does not know it yet. Returns `false` if the
+    /// next round must try it again.
+    pub(crate) fn know_controllers(&mut self) -> bool {
         let first = Program::Usb(UsbNumber::FIRST);
         // Otherwise `pci` or the first driver is given up, and there never is a list.
         let can_look = self.number(Program::Pci).is_some() && !self.is_given_up(first);
         if self.usb.controllers.is_none() && can_look {
             if !self.await_all(&[Program::Pci]) {
-                return Ok(());
+                return false;
             }
             match self.find_controllers() {
                 Ok(controllers) => self.usb.controllers = Some(controllers),
@@ -101,9 +110,20 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                         self.count_crash(first);
                     }
                     self.has_lost = true;
-                    return Ok(());
+                    return false;
                 }
             }
+        }
+        true
+    }
+
+    /// Starts the server for sticks, if Hyle uses a USB controller. It comes before their drivers,
+    /// so `init` looks for the controllers here, unless it has done so for `/home`.
+    ///
+    /// If that is not possible, it returns early, and the next round tries it again.
+    pub(crate) fn start_stick(&mut self) -> Result<(), Problem> {
+        if !self.know_controllers() {
+            return Ok(());
         }
         let program = Program::Stick;
         if self.usb.count() == 0 {
@@ -125,12 +145,20 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// goes on.
     pub(crate) fn start_usb(&mut self, number: UsbNumber) -> Result<(), Problem> {
         let program = Program::Usb(number);
+        let is_looking = self.disk.stick.is_looking();
         // There is no list if the first driver was given up before that.
         let Some(controller) = self.usb.controller(number) else {
             self.give_up(program);
             return Ok(());
         };
+        // Only the first one: `stick-disk` does not count on a second one.
+        controller.asks_stick_disk = is_looking && !controller.had_driver;
+        controller.had_driver = true;
         let (place, is_useless) = (controller.place, controller.is_useless);
+        if self.usb.asks_stick_disk(number) {
+            let now = self.system.milliseconds();
+            self.disk.stick.wait_from(now);
+        }
         let name = self.name_of(program);
         let drivers = self.devices.drivers_of(place);
         if is_useless && drivers == 1 {
@@ -194,6 +222,8 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                     areas: None,
                     is_useless: false,
                     has_warned: false,
+                    had_driver: false,
+                    asks_stick_disk: false,
                 });
             } else {
                 others = others.saturating_add(1);

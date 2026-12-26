@@ -22,6 +22,7 @@ use runtime::root::RootCalls;
 use settings::DiskPartition;
 
 use crate::devices::Devices;
+use crate::home_stick::HomeStick;
 use crate::plan::{Driver, Program};
 use crate::search::{End, Finder, How, NOT_FOR_HYLE, Search, Step};
 use crate::{DISK_PATIENCE, Init, PATIENCE, Problem, System};
@@ -66,6 +67,8 @@ pub(crate) struct Disk {
     has_warned: bool,
     /// How often `init` has tried to start `nvme` again since it has offered its service.
     failures: u32,
+    /// The search for a stick, if no other disk is used.
+    pub(crate) stick: HomeStick,
 }
 
 impl Disk {
@@ -80,11 +83,25 @@ impl Disk {
             searches: 0,
             has_warned: false,
             failures: 0,
+            stick: HomeStick::Unused,
         }
+    }
+
+    /// Returns what `disk.partition` in `system.conf` says.
+    pub(crate) const fn partition(&self) -> DiskPartition {
+        self.partition
+    }
+
+    /// Returns the number of the disk from which Hyle has started.
+    pub(crate) const fn boot_disk(&self) -> Option<Id> {
+        self.boot_disk
     }
 
     /// Returns which driver is used or tried.
     pub(crate) fn driver(&self) -> Driver {
+        if !matches!(self.stick, HomeStick::Unused) {
+            return Driver::Stick;
+        }
         match self.search.as_ref().map(Search::step) {
             Some(Step::Run { .. } | Step::TakeBack { .. }) => Driver::Nvme,
             Some(Step::Use { driver, .. }) => driver,
@@ -140,6 +157,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             match search.step() {
                 Step::Use { place, driver } => return self.start_used_disk(place, driver),
                 Step::Nothing(reason) => {
+                    if self.look_for_stick(reason) {
+                        return Ok(());
+                    }
                     self.note(&format!("{reason}, so files are in RAM and will be lost"));
                     self.give_up(Program::Disk);
                     return Ok(());
@@ -284,7 +304,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         // `files` connects at once, or never.
         let patience = match driver {
             Driver::Virtio => DISK_PATIENCE,
-            Driver::Nvme => PATIENCE,
+            Driver::Nvme | Driver::Stick => PATIENCE,
         };
         if self.wait_for(Program::Disk, patience) {
             self.disk.failures = 0;
