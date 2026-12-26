@@ -13,7 +13,6 @@ use crate::pipe::Flow;
 use crate::place::Work;
 use crate::request::Request;
 use crate::speed::Speed;
-use crate::timer::Timer;
 use crate::trouble::Fault;
 
 /// In the status of a port (table 11-21): there is a device.
@@ -64,7 +63,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if let (Work::Done(result), Some(question)) = (place.work, hub.question) {
             self.set_work(&device, Work::None);
             self.change_hub(path, |hub| hub.question = None);
-            self.read_answer(&device, hub, question, result, now);
+            self.read_answer(&device, hub, question, result);
             return true;
         }
         if let Some(timer) = hub.power_timer
@@ -84,11 +83,11 @@ impl<H: Hardware, C> Usb<H, C> {
         {
             let request = self.request(hub, question);
             self.change_hub(path, |hub| hub.question = Some(question));
-            self.send_request(number, request, now);
+            self.send_request(number, request);
             if let Question::Reset(port) = question
                 && let Some(path) = path.behind(port)
             {
-                self.begin_reset(path, now);
+                self.begin_reset(path);
             }
             return true;
         }
@@ -166,7 +165,6 @@ impl<H: Hardware, C> Usb<H, C> {
         hub: Hub,
         question: Question,
         result: Result<u16, Fault>,
-        now: u64,
     ) {
         let path = device.path;
         let mut answer = [0; 4];
@@ -216,13 +214,16 @@ impl<H: Hardware, C> Usb<H, C> {
                     self.change(path, |device| device.is_on = false);
                 }
             }
-            Question::Power(port) => self.change_hub(path, |hub| {
-                hub.without_power &= !(1 << port);
-                hub.powered |= 1 << port;
-                if hub.without_power == 0 {
-                    hub.power_timer = Some(Timer::new(now, hub.power_time.into()));
-                }
-            }),
+            Question::Power(port) => {
+                let timer = self.begin(hub.power_time.into());
+                self.change_hub(path, |hub| {
+                    hub.without_power &= !(1 << port);
+                    hub.powered |= 1 << port;
+                    if hub.without_power == 0 {
+                        hub.power_timer = Some(timer);
+                    }
+                });
+            }
             Question::Look(port) => {
                 let [a, b, c, d] = answer;
                 let changes = u16::from_le_bytes([c, d]);

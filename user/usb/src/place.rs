@@ -78,7 +78,7 @@ pub(crate) enum Use {
     /// A device.
     Taken,
     /// Nobody any more, but the controller has not forgotten the device yet. The number says how
-    /// often that has failed.
+    /// often that command was given up.
     Leaving(u8),
 }
 
@@ -132,10 +132,13 @@ impl Place {
         }
     }
 
-    /// Gives it to a device.
-    pub(crate) const fn take(&mut self, translator: Option<Translator>) {
+    /// Gives it to a device. The controller has forgotten the last one, so all of the Page belongs
+    /// to the driver.
+    pub(crate) fn take(&mut self, ram: &Ram, translator: Option<Translator>) {
         self.usage = Use::Taken;
         self.slot = 0;
+        self.control.ring.begin_anew(ram);
+        self.reports.ring.begin_anew(ram);
         self.control.flow = Flow::Off;
         self.reports.flow = Flow::Off;
         self.work = Work::None;

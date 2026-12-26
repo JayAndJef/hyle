@@ -35,9 +35,7 @@ pub(crate) struct Device {
 pub(crate) enum State {
     /// It has just come, and must stay for a while.
     New(Timer),
-    /// It has stayed. The driver has asked its hub whether that is really so.
-    Checked,
-    /// It waits for its turn.
+    /// It has stayed, and waits for its turn.
     Waiting,
     /// It is being made ready.
     Preparing(Preparing),
@@ -62,15 +60,12 @@ pub(crate) struct Preparing {
     pub(crate) plan: Option<Plan>,
 }
 
-/// How long an attempt may take, in thousandths of a second.
-const ATTEMPT_TIME: u32 = 5_000;
-
 impl Preparing {
-    /// Begins an attempt.
-    pub(crate) fn new(now: u64) -> Self {
+    /// Begins an attempt, with the time for it.
+    pub(crate) const fn new(timer: Timer) -> Self {
         Self {
-            timer: Timer::new(now, ATTEMPT_TIME),
-            step: Step::ResetPort,
+            timer,
+            step: Step::LookAgain,
             packet: 0,
             plan: None,
         }
@@ -93,6 +88,8 @@ pub(crate) struct Plan {
 /// The steps in which a device gets ready, in this order.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Step {
+    /// The driver looks at its port once more: is it still there?
+    LookAgain,
     /// Its port must be reset.
     ResetPort,
     /// Its port is being reset.
@@ -178,6 +175,14 @@ pub(crate) struct Hub {
     pub(crate) errors: u8,
     /// How many requests in a row have failed.
     pub(crate) failures: u8,
+}
+
+impl Hub {
+    /// Returns whether the driver is just looking at this port.
+    pub(crate) fn is_looking_at(&self, port: u8) -> bool {
+        matches!(self.question, Some(Question::Look(other)) if other == port)
+            || self.seen.is_some_and(|seen| seen.port == port)
+    }
 }
 
 /// How a port of a hub is, or the hub itself.

@@ -15,7 +15,7 @@ use crate::place::{Facts, Order, Translator, Use as PlaceUse, Work};
 use crate::request::Request;
 use crate::speed::Speed;
 use crate::timer::Timer;
-use crate::trouble::Fault;
+use crate::trouble::{Fault, Trouble};
 
 /// How long the reset of a port may take, in thousandths of a second.
 const RESET_TIME: u32 = 1_000;
@@ -43,23 +43,45 @@ enum Next {
 impl<H: Hardware, C> Usb<H, C> {
     /// Goes on with the step of a device that is being made ready. Returns whether something has
     /// changed. Without a clock, everything stays as it is.
-    pub(crate) fn prepare(&mut self, device: Device, preparing: Preparing, now: u64) -> bool {
+    pub(crate) fn prepare(
+        &mut self,
+        device: Device,
+        preparing: Preparing,
+        now: u64,
+    ) -> Result<bool, Trouble> {
         let path = device.path;
         if !self.has_clock() {
-            return false;
+            return Ok(false);
         }
         if self.is_over(preparing.timer, now) {
             self.fail(path, Fault::Late);
-            return true;
+            return Ok(true);
         }
-        match preparing.step {
-            Step::ResetPort => {
-                // The hub does it itself, as soon as it has time.
-                if path.hub().is_some() {
-                    return false;
+        Ok(match preparing.step {
+            // It can have been waiting for long. If somebody has exchanged it meanwhile, the new
+            // one must stay for a while first.
+            Step::LookAgain => match path.hub() {
+                None => {
+                    self.look_at_port(path.root())?;
+                    true
                 }
+                Some((hub, port)) => {
+                    let bit = 1 << port;
+                    let mut has_asked = false;
+                    self.change_hub(hub, |hub| {
+                        if hub.unseen & bit == 0 && !hub.is_looking_at(port) {
+                            hub.unseen |= bit;
+                            has_asked = true;
+                        }
+                    });
+                    has_asked
+                }
+            },
+            // The hub does it itself, as soon as it has time.
+            Step::ResetPort if path.hub().is_some() => false,
+            Step::ResetPort => {
                 self.controller.reset_port(path.root());
-                self.begin_reset(path, now);
+                self.begin_reset(path);
                 true
             }
             Step::PortReset(timer) => {
@@ -72,20 +94,21 @@ impl<H: Hardware, C> Usb<H, C> {
             Step::RestAfterReset(timer) => self.go_on_after(path, timer, Step::TakeSlot, now),
             Step::RestAfterAddress(timer) => self.go_on_after(path, timer, Step::ReadStart, now),
             step => match self.place_of(&device).map(|place| place.work) {
-                None | Some(Work::None) => self.begin_step(device, preparing, step, now),
+                None | Some(Work::None) => self.begin_step(device, preparing, step),
                 Some(Work::Order(_) | Work::Request) => false,
                 Some(Work::Done(result)) => {
                     self.set_work(&device, Work::None);
-                    self.end_step(device, preparing, step, result, now);
+                    self.end_step(device, preparing, step, result);
                     true
                 }
             },
-        }
+        })
     }
 
     /// Notes that the port of a device is being reset.
-    pub(crate) fn begin_reset(&mut self, path: Path, now: u64) {
-        self.set_step(path, Step::PortReset(Timer::new(now, RESET_TIME)));
+    pub(crate) fn begin_reset(&mut self, path: Path) {
+        let timer = self.begin(RESET_TIME);
+        self.set_step(path, Step::PortReset(timer));
         self.change(path, |device| device.is_on = true);
     }
 
@@ -123,6 +146,8 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Notes how the port of a device is that is being made ready.
     pub(crate) fn see_prepared(&mut self, path: Path, preparing: Preparing, look: Look) {
         match preparing.step {
+            // Whoever has changed is forgotten already, so this is still the same device.
+            Step::LookAgain => self.set_step(path, Step::ResetPort),
             Step::ResetPort => {}
             Step::PortReset(_) if !look.is_reset_over => {}
             Step::PortReset(_) if !look.is_enabled => self.fail(path, Fault::Port),
@@ -131,7 +156,7 @@ impl<H: Hardware, C> Usb<H, C> {
                     self.fail(path, Fault::Speed);
                     return;
                 };
-                let timer = Timer::new(self.hardware.now(), REST_AFTER_RESET);
+                let timer = self.begin(REST_AFTER_RESET);
                 self.set_step(path, Step::RestAfterReset(timer));
                 self.change(path, |device| device.speed = speed);
                 self.change_preparing(path, |preparing| preparing.packet = first_packet(speed));
@@ -176,7 +201,7 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Begins with a step, which is a command or a request. Returns whether that was possible.
-    fn begin_step(&mut self, device: Device, preparing: Preparing, step: Step, now: u64) -> bool {
+    fn begin_step(&mut self, device: Device, preparing: Preparing, step: Step) -> bool {
         let configuration = preparing.plan.map_or(0, |plan| plan.configuration);
         let interface = preparing.plan.and_then(|plan| plan.interface);
         let interface = interface.unwrap_or_default();
@@ -194,7 +219,8 @@ impl<H: Hardware, C> Usb<H, C> {
             Step::BootProtocol => Request::boot_protocol(interface),
             Step::OnlyChanges => Request::only_changes(interface),
             // These wait for something else.
-            Step::ResetPort
+            Step::LookAgain
+            | Step::ResetPort
             | Step::PortReset(_)
             | Step::RestAfterReset(_)
             | Step::RestAfterAddress(_) => return false,
@@ -205,7 +231,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if let Some(number) = device.place
             && is_idle
         {
-            self.send_request(number, request, now);
+            self.send_request(number, request);
             return true;
         }
         false
@@ -214,12 +240,22 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Gives a device a free place, and orders a slot for it.
     fn take_place(&mut self, device: &Device) -> bool {
         let translator = self.translator(device);
-        let mut places = self.places.iter_mut().enumerate();
-        let free = places.find(|(_, place)| place.usage == PlaceUse::Free);
-        let Some((number, place)) = free else {
+        // Each device gets another place than the last one, so also other addresses. If the
+        // controller sends a late event for the last one, it names none of the new ones.
+        let count = self.places.len();
+        let mut numbers = (self.next_place..count).chain(0..self.next_place);
+        let is_free = |number: &usize| {
+            let place = self.places.get(*number);
+            place.is_some_and(|place| place.usage == PlaceUse::Free)
+        };
+        let Some(number) = numbers.find(is_free) else {
             return false;
         };
-        place.take(translator);
+        let Some(place) = self.places.get_mut(number) else {
+            return false;
+        };
+        self.next_place = (number + 1) % count;
+        place.take(&self.ram, translator);
         place.work = Work::Order(Order::TakeSlot);
         self.change(device.path, |device| device.place = Some(number));
         true
@@ -238,7 +274,6 @@ impl<H: Hardware, C> Usb<H, C> {
         preparing: Preparing,
         step: Step,
         result: Result<u16, Fault>,
-        now: u64,
     ) {
         let length = match (step, result) {
             // A keyboard may refuse that.
@@ -249,7 +284,7 @@ impl<H: Hardware, C> Usb<H, C> {
             }
             (_, Ok(length)) => length,
         };
-        match self.read_step(device, preparing, step, length, now) {
+        match self.read_step(device, preparing, step, length) {
             Some(Next::Step(step)) => self.set_step(device.path, step),
             Some(Next::Over) => {}
             None => self.fail(device.path, Fault::Senseless),
@@ -263,16 +298,17 @@ impl<H: Hardware, C> Usb<H, C> {
         preparing: Preparing,
         step: Step,
         length: u16,
-        now: u64,
     ) -> Option<Next> {
         let path = device.path;
         let mut answer = [0; MOST as usize];
         let (answer, _) = answer.split_at_mut_checked(length.into())?;
         self.place_of(&device)?.answer(&self.ram, answer);
         Some(Next::Step(match step {
-            Step::ResetPort | Step::PortReset(_) | Step::RestAfterReset(_) => Step::TakeSlot,
+            Step::LookAgain | Step::ResetPort | Step::PortReset(_) | Step::RestAfterReset(_) => {
+                Step::TakeSlot
+            }
             Step::TakeSlot => Step::SetAddress,
-            Step::SetAddress => Step::RestAfterAddress(Timer::new(now, REST_AFTER_ADDRESS)),
+            Step::SetAddress => Step::RestAfterAddress(self.begin(REST_AFTER_ADDRESS)),
             Step::RestAfterAddress(_) => Step::ReadStart,
             Step::ReadStart => {
                 let packet = packet_size(answer, device.speed)?;

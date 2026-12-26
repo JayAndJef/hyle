@@ -2,6 +2,7 @@
 //! the keyboard server and of the clock.
 
 use protocol::Error;
+use usb::End;
 
 use crate::bus::{Device, Speed, Trick};
 use crate::paper::Build;
@@ -312,8 +313,34 @@ fn a_driver_with_nothing_to_do_sleeps() {
     computer.wait(2_000);
     let (calls, alarms) = (computer.calls, computer.world.get().alarms);
     computer.wait(100_000);
+    // It only looks at the controller every 2 seconds.
+    assert!((50..70).contains(&(computer.calls - calls)));
+    assert!((50..70).contains(&(computer.world.get().alarms - alarms)));
+    // Without a device, it does not even do that.
+    computer.pull(&[5]);
+    computer.pull(&[6]);
+    computer.wait(3_000);
+    let (calls, alarms) = (computer.calls, computer.world.get().alarms);
+    computer.wait(100_000);
     assert_eq!(computer.calls, calls);
     assert_eq!(computer.world.get().alarms, alarms);
+}
+
+#[test]
+fn a_controller_can_break_in_silence() {
+    for is_gone in [false, true] {
+        let mut computer = computer(&[5]);
+        computer.wait(10_000);
+        let mut world = computer.world.get();
+        world.paper.break_down();
+        world.paper.interrupts = 0;
+        if is_gone {
+            world.paper.junk = Some([].into());
+        }
+        drop(world);
+        computer.wait(2_000);
+        assert_eq!(computer.end, Some(End::Broken));
+    }
 }
 
 #[test]

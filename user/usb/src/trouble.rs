@@ -50,6 +50,8 @@ pub(crate) enum Trouble {
     Hangs,
     /// It does not forget a device.
     NotForgotten,
+    /// It does not stop an endpoint.
+    NotStopped,
     /// It has given two devices the same number, or one that does not exist.
     WrongSlot(u8),
 }
@@ -78,6 +80,7 @@ impl Trouble {
             | Self::Broken(_)
             | Self::Hangs
             | Self::NotForgotten
+            | Self::NotStopped
             | Self::WrongSlot(_) => End::Broken,
         }
     }
@@ -118,6 +121,7 @@ impl fmt::Display for Trouble {
             }
             Self::Hangs => "the controller does not give up a command",
             Self::NotForgotten => "the controller does not forget a device",
+            Self::NotStopped => "the controller does not stop an endpoint",
             Self::WrongSlot(slot) => {
                 return write!(
                     f,

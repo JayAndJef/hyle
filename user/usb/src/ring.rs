@@ -24,9 +24,6 @@ const NOTHING: u32 = 23 << 10;
 pub(crate) type Entry = [u32; 4];
 
 /// A ring that the driver writes and the controller reads.
-///
-/// The driver never begins it anew: also a new device goes on where the last one was. So a late
-/// event for the old one names no entry that the new one is waiting for.
 #[derive(Debug)]
 pub(crate) struct Ring {
     /// The Page where it is.
@@ -42,18 +39,28 @@ pub(crate) struct Ring {
 }
 
 impl Ring {
-    /// Makes one. It has `size` entries and one more, all full of zeros.
+    /// Makes one. It has `size` entries and one more.
     pub(crate) fn new(ram: &Ram, frame: Frame, start: u16, size: u16) -> Self {
-        let ring = Self {
+        let mut ring = Self {
             frame,
             start,
             size,
             next: 0,
             cycle: true,
         };
-        ram.write_long(frame, ring.place(size), ram.address(frame, start));
-        ram.write(frame, ring.place(size) + 12, LINK);
+        ring.begin_anew(ram);
         ring
+    }
+
+    /// Makes it empty, for a controller that knows nothing about it. It must begin with the cycle
+    /// bit 1 for each new device (sections 4.3.3 and 6.2.3.1).
+    pub(crate) fn begin_anew(&mut self, ram: &Ram) {
+        self.next = 0;
+        self.cycle = true;
+        ram.clear(self.frame, self.start, usize::from(self.size) * 4);
+        let first = ram.address(self.frame, self.start);
+        ram.write_long(self.frame, self.place(self.size), first);
+        ram.write(self.frame, self.place(self.size) + 12, LINK);
     }
 
     /// Returns where an entry is in its Page.
