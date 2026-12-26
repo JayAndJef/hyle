@@ -8,7 +8,7 @@
            protocol 15      └───────┘  protocol 16
 ```
 
-An arrow goes from the client to its server. The left side is in [Devices on USB for other programs](usb-devices.md), and this page specifies the right side: the service `stick`, protocol 16, version 1. The other service has a name of its own, `usb-devices`. So no driver can take the only place of `files`.
+An arrow goes from the client to its server. The left side is in [Devices on USB for other programs](usb-devices.md), and this page specifies the right side: the service `stick`, protocol 16, version 1. The other service has a name of its own, `usb-devices`. Whoever speaks one of the two protocols cannot use the other one.
 
 **Why it is a program of its own:** what is on a stick can come from anywhere, and can be damaged or made to do harm. If reading it crashes something, only `stick` ends, and the files in `/home` are not touched.
 
@@ -39,7 +39,7 @@ A partition must lie inside the stick, and the file system inside the partition.
 
 **When the answer to a request comes, everything that it has changed is on the stick.** `stick` has written the data, the entry in the folder and the table, in the order in which the library gives them, and has told the stick to store its cache. It joins only writes that directly follow each other in time and on the stick. Some sticks do not know the command for the cache, and that is no error. If one does not answer it in time, `stick` resets it and never sends the command again. So a stick can be pulled out as soon as the last program that has written to it has ended.
 
-**1 second after the last change, `stick` also marks the file system as clean,** if it was so before. If the stick is pulled out before that, or the computer is switched off, another computer may offer to check it. Nothing is lost then.
+**1 second after the last change, `stick` also marks the file system as clean,** if it was so before, and if no write has failed since: a part of that write can be on the stick. If the stick is pulled out before that, or the computer is switched off, another computer may offer to check it. Nothing is lost then.
 
 **If a stick is pulled out while something is written,** the request fails with `DiskFailed`. FAT has no protection against this: the file that was being written can be incomplete, and some room can be lost until another computer checks the stick. The other files usually stay as they are. That is not certain, because a stick that loses its power while it writes can damage what lies next to it.
 
@@ -52,7 +52,7 @@ A partition must lie inside the stick, and the file system inside the partition.
 
 After a time limit or an error on the line, `stick` [recovers](#commands-for-the-stick) and tries the command once more. If a job takes longer, or the second attempt fails in the same way, or the recovery itself fails, `stick` gives up the device with the order "forget", and there is no stick any more. An error that only concerns a sector, such as one that cannot be read, fails only this job.
 
-**`stick` answers its clients while it works.** `usb` and `files` wait in their calls until `stick` takes them, and the keys of a keyboard wait with `usb`. So it takes messages while it waits for a device, and also after every 256 accesses to sectors that it has in RAM. It checks the time of the job then too.
+**`stick` answers its clients while it works.** `usb` and `files` wait in their calls until `stick` takes them, and the keys of a keyboard wait with `usb`. So it takes messages while it waits for a device, and also after every 256 accesses to sectors that it has in RAM. It checks the time of the job then too. Without [a clock](clock.md), it notices a driver that hangs only at the next message, waits nowhere, and marks the file system as clean at once.
 
 ## Commands for the stick
 
@@ -84,7 +84,7 @@ It uses only the commands INQUIRY with 36 bytes, TEST UNIT READY, REQUEST SENSE 
 
 `files` must never wait for a stick, because everybody else waits for `files`. So it **begins** a job, and gets a signal when that is finished. Then it fetches the result. There is one job at a time.
 
-**There is room for one client,** as [at the disk](disk.md#who-may-use-it), and only `files` may connect to the name `stick`. A job that an earlier client has begun runs to its end. Until then, `buffer` fails with `LimitReached` for the new one, at once, and `files` [goes on as without a stick](files.md#usb).
+**There is room for one client,** as [at the disk](disk.md#who-may-use-it), and only `files` may connect to the name `stick`. Both names lead to the same server, which cannot see through which one a client has come. So a driver for USB that somebody has taken over could take this place, and there would be no `/usb` any more. It could do that by hiding the stick, too. A job that an earlier client has begun runs to its end. Until then, `buffer` fails with `LimitReached` for the new one, at once, and `files` [goes on as without a stick](files.md#usb).
 
 **Paths in the jobs** start at the top of the stick. They consist of names with one `/` between them, without one at the start or the end. The empty path is the top itself. They have at most 4,096 bytes. A path has no `.` and no `..`.
 
@@ -136,7 +136,7 @@ Every job has the number of the stick in word 1 and the length of the path in wo
 | `read` | The position | How many bytes, 1 to 65,536 | The path |
 | `write` | The position, or 2^64 − 1 for the end of the file | How many bytes, 1 to 65,536 | The path, and the data |
 
-Errors, in order. After each of them, no job has begun:
+Errors, in order. After each of them, no job has begun. A kind or `how` that does not exist counts before all others, because the request cannot be read then:
 
 1. The caller has no buffer, or has not called `listen`: `NotAllowed`.
 2. A length is above 4,096, a kind is not 1 or 2, `how` is not allowed in `files`, or a number of bytes is not from 1 to 65,536: `InvalidArgument` with the number of the word. A path or name is not valid UTF-8 or breaks the rules above: the same with the word of its length.
