@@ -5,10 +5,12 @@
 //! |---|---|---|
 //! | `/home/settings.conf` | [`user()`] | [`User`]: keyboard, font, colours, time zone and prompt |
 //! | `system.conf` | [`system()`] | A [`Program`] for each program: priority, memory, time, ports and interrupts |
+//! | `system.conf` | [`disk_partition()`] | Which partition `/home` is on |
 //!
-//! **A mistake never stops anything.** Both functions always return a value for every setting,
+//! **A mistake never stops anything.** The first two functions always return a value for every setting,
 //! and it is the one that is built in where the file has none or a wrong one. They pass each
-//! [`Mistake`] to a function of the caller, which writes it to the log.
+//! [`Mistake`] to a function of the caller, which writes it to the log. Only a mistake in
+//! `disk.partition` has a value of its own: [`DiskPartition::Wrong`].
 //!
 //! **No input can make this crate panic.** It asks for no memory at all: what it returns points
 //! into the file. The number of mistakes has no other limit than the number of lines, 65,536, so
@@ -21,6 +23,7 @@
 //! | `src/number.rs` | Reading a number |
 //! | `src/user.rs` | The settings of the user |
 //! | `src/system.rs` | The settings of the system, and the checks across several of them |
+//! | `src/partition.rs` | The setting `disk.partition` |
 //!
 //! # Examples
 //! ```
@@ -51,10 +54,12 @@
 mod lines;
 mod mistake;
 mod number;
+mod partition;
 mod system;
 mod user;
 
 pub use mistake::{InFile, Mistake, Reason};
+pub use partition::{DiskPartition, disk_partition};
 pub use system::{Interrupts, MAX_TIME, Memory, Ports, Program, Share, system};
 pub use user::{Colours, Font, Layout, User, user};
 

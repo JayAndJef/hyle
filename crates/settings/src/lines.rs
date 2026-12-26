@@ -10,12 +10,7 @@ pub(crate) fn read<'a>(
     report: &mut impl FnMut(Mistake),
     mut each: impl FnMut(u32, &'a str, &'a str) -> Result<(), Reason>,
 ) {
-    let text = if file.len() > MAX_FILE {
-        Err(Reason::FileTooLong)
-    } else {
-        str::from_utf8(file).map_err(|_| Reason::NotUtf8)
-    };
-    let text = match text {
+    let text = match text(file) {
         Ok(text) => text,
         Err(reason) => return report(Mistake { line: None, reason }),
     };
@@ -34,11 +29,22 @@ pub(crate) fn read<'a>(
     }
 }
 
+/// Returns the whole file as text.
+///
+/// # Errors
+/// [`Reason::FileTooLong`] and [`Reason::NotUtf8`].
+pub(crate) fn text(file: &[u8]) -> Result<&str, Reason> {
+    if file.len() > MAX_FILE {
+        return Err(Reason::FileTooLong);
+    }
+    str::from_utf8(file).map_err(|_| Reason::NotUtf8)
+}
+
 /// Takes a line apart into a name and a value. Returns `None` for a comment and an empty line.
 ///
 /// # Errors
 /// [`Reason::LineTooLong`], also for a comment, and [`Reason::NoSetting`].
-fn split(line: &str) -> Result<Option<(&str, &str)>, Reason> {
+pub(crate) fn split(line: &str) -> Result<Option<(&str, &str)>, Reason> {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.len() > MAX_LINE {
         return Err(Reason::LineTooLong);
