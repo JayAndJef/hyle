@@ -32,4 +32,5 @@ mod server;
 mod servers;
 mod start;
 mod stick;
+mod usb3;
 mod world;
