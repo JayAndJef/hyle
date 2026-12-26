@@ -53,7 +53,19 @@ The first of these rules that fits decides:
 | The bootloader [knows the disk](process-server.md#boot_disk) from which Hyle has started | All NVMe disks, with `boot-disk=` and its number |
 | None of these | Nothing |
 
-**NVMe disks are tried one after another,** in the order of their places. If `nvme` ends with [the code 2](disk.md#nvme), the disk has nothing for Hyle and is reset already. Then `init` calls `take_back` and `device_is_off` for it, and tries the next one. As soon as one offers the service `disk`, no other is tried. [After a crash](#when-a-program-ends), `init` starts the driver again for the same disk only.
+**If there are several NVMe disks, `init` looks at all of them first,** one after another in the order of their places. It starts `nvme` with [`look=yes`](disk.md#settings) for each. If the code is 0 for exactly one, `init` starts the driver for this disk. If two or more fit, one can be a copy of the other. Then `init` uses none, and writes that to the log. With only one disk, it starts the driver at once.
+
+**A disk that is not Hyle's must not hold up the start.** So until a driver has offered the service `disk` for the first time, nothing is tried twice:
+
+| The driver | `init` |
+|---|---|
+| Ends with 0 after `look=yes`, or with 2 | Calls `take_back` and `device_is_off`, and goes on with the next disk |
+| Ends with another code, crashes, or has not ended or offered its service after 30 seconds | Stops it, calls `take_back`, and starts it once with `reset=yes`, also for 30 seconds at most. It calls `device_is_off` only as [after a crash](#when-a-program-ends), and goes on with the next disk |
+| Cannot get the device, because `give_device` or `hand_over` fails | Goes on with the next disk |
+
+These ends do not count as crashes. The table is for `nvme`. A virtio disk is there only for Hyle, so for `disk` everything is as after a crash.
+
+**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 then, the disk has changed, and `init` leaves the driver stopped.
 
 `init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`.
 
@@ -61,9 +73,9 @@ The first of these rules that fits decides:
 |---|---|
 | The area with the settings | It starts neither `pci` nor a driver, tells `files` to use RAM, and writes that to the log |
 | A disk that Hyle may use | It tells `files` to use RAM, and writes that to the log |
-| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM. For `nvme`, `init` finds out |
+| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM. `nvme` offers its service only when its disk has answered |
 
-**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for each NVMe disk for 30 seconds. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
+**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for `nvme` for 30 seconds. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
 ## When a program ends
 

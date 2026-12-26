@@ -551,7 +551,7 @@ Error: the caller is not `init`: `NotAllowed`.
 | Request | 0 | 0 | 0 | 0 |
 | Answer | The first 8 bytes of the disk's number | The other 8 bytes | 0 | 0 |
 
-The first byte of each half is the lowest one of its word. These are the numbers from [the boot information](abi.md#boot-information). If the bootloader does not know the disk, both words are 0. [Partitions](partitions.md#which-partition-is-used) says what they are for.
+The first byte of each half is the lowest one of its word. The number `5d1c0a2e-…` has [the bytes](partitions.md#the-mark) `2e 0a 1c 5d …`, so word 1 ends with `5d1c_0a2e`. These are the numbers from [the boot information](abi.md#boot-information). If the bootloader does not know the disk, both words are 0. [Partitions](partitions.md#which-partition-is-used) says what they are for.
 
 Error: the caller is not `init`: `NotAllowed`.
 
