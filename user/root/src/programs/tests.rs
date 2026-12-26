@@ -14,12 +14,14 @@ mod ending;
 mod families;
 mod hearing;
 mod interrupts;
+mod kernel_facts;
 mod library;
 mod limits;
 mod looking;
 mod messages;
 mod mistakes;
 mod model;
+mod more_ports;
 mod ports;
 mod sequences;
 mod sharing;
@@ -108,19 +110,27 @@ const PCI: PciArea = PciArea {
     bus_count: 64,
 };
 
-/// What QEMU needs to switch off.
-const QEMU: PowerOff = PowerOff {
-    control_a: 0x604,
-    kind_a: 0,
-    control_b: 0,
-    kind_b: 0,
+/// How the computer switches off. All six numbers differ.
+const POWER_OFF: PowerOff = PowerOff {
+    control_a: 0x1804,
+    kind_a: 7,
+    control_b: 0x1904,
+    kind_b: 5,
     command: 0xb2,
-    enable: 2,
+    enable: 0xf0,
 };
 
-/// What the kernel has written: 100 bytes, so the last part has only 4.
-const TEXT: &[u8] = b"hyle: one line of the kernel, and it is long enough for this\n\
-    hyle: a second line that ends the text\n";
+/// What the kernel has written: 1,003 different bytes in a row, so the last part is short.
+const TEXT: &[u8] = &{
+    let mut text = [0; 1_003];
+    let mut index = 0;
+    while index < text.len() {
+        // From `!` to `y`. No two parts of 24 bytes are the same.
+        text[index] = b'!' + ((index + index / 89) % 89) as u8;
+        index += 1;
+    }
+    text
+};
 
 /// The device memory of all tests: small Untypeds and a hole in the first MiB, a large one
 /// with the screen, and one at the end of all addresses.
@@ -148,7 +158,7 @@ const fn computer(pages: u64, given: u64) -> Computer {
         screen: Some(SCREEN),
         clock: CLOCK,
         pci: Some(PCI),
-        power_off: Some(QEMU),
+        power_off: Some(POWER_OFF),
         kernel_text: TEXT,
         iommu: None,
     }
@@ -679,10 +689,12 @@ impl<'a> World<'a> {
             assert!(seen.endpoints.contains(client) && seen.endpoints.contains(server));
         }
         let small = seen.objects.keys().chain(seen.kept.keys());
-        let small = small.chain(seen.ports.keys());
-        let small = small.chain(seen.more_ports.keys());
-        for number in small.chain(seen.interrupts.keys()) {
+        for number in small.chain(seen.ports.keys()).chain(seen.interrupts.keys()) {
             assert!(seen.endpoints.contains(number), "{number} is gone");
+        }
+        for (number, more) in &seen.more_ports {
+            assert!(seen.endpoints.contains(number), "{number} is gone");
+            assert!((1..=3).contains(&more.len()), "{number} has {more:?}");
         }
         // No Page of a device is mapped twice, and what is mapped belongs to somebody.
         let pages = seen.devices.values().flatten();
