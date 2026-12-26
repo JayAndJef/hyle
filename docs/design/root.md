@@ -287,6 +287,7 @@ One list has an entry of 4,440 bytes for each place, and never grows.
 | Up to 16 names, with whether it may connect and offer | `allow` works only before the program runs, so permissions never change afterwards |
 | Up to 4 services | They are also in the sorted list of all services |
 | Its name for people, if it has one | The name of `init` is `init`, and nothing else follows from a name |
+| The number of the share of the processor's time that it uses | It is copied from the creator when the program is made. See [below](#shares-of-the-processors-time) |
 | Whether it may look at others | Only `init` can do that at first. `allow_inspect` passes it on, before the program runs |
 | Whether it has ports, and up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
 | Up to 8 ranges of device memory that it may use | All programs with such ranges are linked in one list, so that `give_memory` finds out whether a Page belongs to somebody already. Only `init` can make this list longer |
@@ -302,6 +303,33 @@ An ended program keeps its place until `wait` has returned its result, but only 
 **`next_program`** searches the list of all numbers for the lowest one above that in the request. So it needs no order, and nothing has to be kept between two requests. A list of all 4,096 programs takes as many searches of 32 KiB each.
 
 A program that is ending still counts what is left of its memory. That is 0 from the last step of its memory on. Its creator gets the limit back a little later, after all who watch the program have heard of the end. From then on, the program has ended and counts as 80 Pages.
+
+## Shares of the processor's time
+
+The kernel knows 64 [shares](../spec/processor-time.md) by their numbers. `programs/time.rs` decides who has which one, and `ProgramMachine` makes the calls:
+
+| Share | Who uses it |
+|---|---|
+| 0 | The root program, with the cleaner. It takes this share itself, before it starts the cleaner |
+| 1 | `init`, and programs without another share |
+| 2 to 63 | Programs that have got one with [`give_share`](../spec/process-server.md#give_share), and all that they start |
+
+**Each program notes its number when it is made.** It is that of its creator, and `give_share` replaces it. Only a new program can get a share, and it has started nobody yet. So the number of a creator never changes afterwards, and nobody has to look for it further up in the family.
+
+**`use_share` comes before `start`,** for every program. Without it, the kernel would give the new Thread the share of whoever calls `start`, which is the root program.
+
+**`set_share` comes only when a number is handed out or taken back,** because it starts the share afresh and takes it from all its Threads. A number is taken back in the step in which the last memory of its program becomes free. Its whole family is stopped by then, because cleaning goes from the bottom up. The share has the amount 0 until it is handed out again.
+
+Example: `shell/1` has crashed. `init` gives the next one 125 thousandths, and that one starts `spin`.
+
+| Step | Calls | Given in all |
+|---|---|---|
+| Before | | 795 |
+| `init` creates program 30 | None. It has the number 1, like `init` | 795 |
+| `init` calls `give_share` for it | `set_share(14, 125)`, because 14 is the lowest free number | 920 |
+| `init` lets it begin | `use_share(thread of 30, 14)`, `start` | 920 |
+| 30 creates 31 and lets it begin | `use_share(thread of 31, 14)`, `start` | 920 |
+| 30 crashes. 31 is stopped and cleaned up, and then 30 | `set_share(14, 0)` | 795 |
 
 ## Between `programs` and the loop
 
@@ -326,7 +354,7 @@ The root program uses [the loop of the runtime](runtime.md#many-replies) for man
 
 - **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it.
 - **At the end of each sequence,** all programs end, and every chunk must be free again.
-- **The process server** has a model and random sequences of its own. The real memory server does the work on `Fake`. The model takes over what it says about RAM, and checks everything else.
+- **The process server** has a model and random sequences of its own. The real memory server does the work on `Fake`. The model takes over what it says about RAM, and checks everything else. After each step, all amounts together are at most 920, and as much as the living programs with a share have. No two of them have the same number, and each program that runs uses the share of the next one above it that has one, or that of `init`.
 - **Families** of random shape end in random order, while requests come between the steps. After each step, all links must fit together. At the end, nothing may be left.
 - **The specification,** sentence by sentence, in single tests. One tries every order in which the owner and the borrower of a Page use it, give it back, and end.
 - **In QEMU,** `user/system-test` takes the place of `init`.

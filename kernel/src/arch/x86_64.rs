@@ -1,6 +1,7 @@
 //! Code for 64-bit x86 processors.
 
 pub mod apic;
+pub mod clock;
 pub mod cpu;
 pub mod debug_exit;
 pub mod entry;

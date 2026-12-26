@@ -4,10 +4,10 @@ This page says how the kernel does what [Devices](../spec/devices.md) specifies.
 
 ## Capabilities for ranges
 
-`Cap::Interrupts { first, count }` and `Cap::Ports { first, count }` have no address. The derivation tree compares addresses in two places, so both need a rule for them:
+`Cap::Interrupts { first, count }`, `Cap::Ports { first, count }` and `Cap::Shares { first, count }` have no address. The derivation tree compares addresses in two places, so they need a rule for both:
 
 - **`same_object`** is false if one of the two is a range. A range has no last capability that matters, because deleting it does nothing. `finish_object` ignores it.
-- **The order of siblings** (rule 11) is about capabilities with an address. The two ranges made at boot are the last children of the root. Every other range descends from one of them, and a range has only ranges below it. So a range never lies between two capabilities for one object, and finding the last capability of an object still takes three comparisons.
+- **The order of siblings** (rule 11) is about capabilities with an address. The three ranges made at boot are the last children of the root. Every other range descends from one of them, and a range has only ranges below it. So a range never lies between two capabilities for one object, and finding the last capability of an object still takes three comparisons.
 
 `insert_at_boot` puts objects before the first range.
 
@@ -28,11 +28,31 @@ So nothing new is needed when a capability for a Notification is revoked: the sl
 | A line that reports a change, not *waiting* | Signal, set *waiting* | Clear *waiting* |
 | The same, already *waiting* | Set *came again*, mask the line | Clear both, signal again, set *waiting*, unmask |
 | A message | Signal | Nothing |
+| [The timer](#the-timer) | Nothing. Only a device can have sent this, and the time has another way | Nothing |
 | Any line without a connection | Mask the line | Nothing |
 
 A line that reports changes must not be masked at the first interrupt, because the I/O APIC forgets a change that comes while it is masked. After the second one, that does no harm: the driver is going to look at the device anyway.
 
 The `kernel` crate then ends the interrupt at the processor's controller (EOI). If it had to mask the line, it does that first, and reads the entry back, so that the mask is in place before the end.
+
+## The timer
+
+Number 176 is [the timer that the kernel offers](../spec/devices.md#the-timer) to one program. The processor has only one timer that the kernel uses, and that one also ends the turns of Threads. So `kcore` keeps a second reason to look at the time: **the end**, a moment of [the kernel's clock](threads.md#the-clock), or nothing.
+
+| When | What `kcore` does |
+|---|---|
+| `set_timer` | Computes the number of ticks and adds it to the time of this entry. That replaces the old end. With 0, there is none any more |
+| `advance`, at each entry, before the call or the interrupt is handled | If the end is reached, forgets it, and signals the Notification in slot 178 of the kernel's table. If the slot is empty, the signal is lost |
+| `deadline`, before a program runs or the processor sleeps | Returns the end if it comes before the end of the turn, or if nobody runs |
+| `has_connection` | Counts number 176 only while there is an end |
+
+So the signal needs no interrupt with a number of its own, and the rules for [setting the processor's timer](threads.md#the-timer) hold for it too.
+
+**From billionths of a second to ticks:** the time is cut to one hour first. Whole seconds and the rest are multiplied by the speed of the clock separately, and the rest is rounded up. No product reaches 2^64, because the clock has at most 10,000 million ticks per second.
+
+**Example:** the clock has 3,000 million ticks per second and shows 9,000,000. `set_timer(…, 176, 1_000_001)` waits for 3,000,003 ticks, so the end is 12,000,003. The Thread that runs has 4 ms left, which is until 21,000,000. So the processor's timer is set for 12,000,003. At the next entry after that, the program gets its signal.
+
+**Never too early:** with a steady counter, a program that reads the counter before `set_timer` and after the signal always sees that enough has passed. If the processor's timer is the clock, its ticks are rounded down, which could hide up to one tick. That is about a billionth of a second to a few hundredths of a millionth, and the entry alone takes longer.
 
 ## Finding the controllers
 
@@ -63,13 +83,14 @@ Numbers 0 to 15 report changes and are active high, unless the table says otherw
 | 0 to 31 | Faults |
 | 32 to 47 | False interrupts of the old controller |
 | 48 | The timer |
-| 64 to 239 | Interrupt `n` has vector 64 + `n` |
+| 64 to 239 | Interrupt `n` has vector 64 + `n`, for `n` up to 175 |
+| 240 | Does nothing. It would belong to interrupt 176, which no device sends |
 | 255 | Spurious interrupts. If the controller says that it was a real one, the kernel ends it, because it would block all others |
 | Others | Ended and ignored |
 
 Every entry of an I/O APIC names the processor that gets the interrupt, by the number of its controller. That is not always 0, so the kernel reads it. If it is above 254, which these entries cannot hold, it stops with an error.
 
-`message_of(n)` returns `0xfee0_0000` plus that number shifted by 12 bits, and the vector. A device that needs several messages in a row can use consecutive interrupts.
+`message_of(n)` returns `0xfee0_0000` plus that number shifted by 12 bits, and the vector. A device that needs several messages in a row can use consecutive interrupts. It refuses 176. So the kernel tells no program the vectors 48 and 240. A device can still send any vector, if its driver is wrong or evil: 48 makes the kernel look at the time once more, and 240 does nothing.
 
 ## Ports and the end of a call
 
@@ -79,12 +100,12 @@ Every entry of an I/O APIC names the processor that gets the interrupt, by the n
 
 With M5, a Thread can be woken when nobody runs. So if `schedule` finds nobody and nothing is dying:
 
-- If at least one interrupt is connected, the kernel halts the processor until one comes.
+- If at least one interrupt is connected, the kernel halts the processor until one comes. The timer of number 176 counts only while a time is running. The kernel sets the processor's timer for its end before it halts.
 - If none is connected, nothing can ever happen again. The kernel reports this and stops the computer, as before.
 
 **Halting:** the kernel sets a mark, and then executes `sti` and `hlt` directly after each other. `sti` takes effect after the next instruction, so no interrupt can slip in between and be slept through. If one comes there after all, because the firmware has interrupted the processor at that moment, the entry code skips the `hlt`. The interrupt enters the kernel *from the kernel*. If the mark is set, the entry code notes the number, clears the mark, and **turns interrupts off in the saved flags**. So after its return no second one can come before the first one is handled. Without the mark, an interrupt from the kernel is a bug, as before.
 
-After each halt, the kernel looks at the timer once and charges nobody. Otherwise the timer could have run out during the halt, and the next Thread would run without a limit.
+After each halt, the kernel looks at [the clock](threads.md#the-clock) and charges nobody, because no Thread is current. If the timer is the clock, the kernel also makes sure before the halt that it runs. It then wakes the processor once in a second.
 
 While something is dying and nobody can run, the kernel also lets waiting interrupts in between two budgets of `sweep`. So a large CapTable does not hold up a device.
 
@@ -102,13 +123,14 @@ The rest is split into aligned powers of two, like free RAM. If there are more t
 
 ```rust,ignore
 // kcore::cap
-pub enum Cap { /* ... */ Interrupts { first: u64, count: u64 }, Ports { first: u64, count: u64 } }
+pub enum Cap { /* ... */ Interrupts { first: u64, count: u64 }, Ports { first: u64, count: u64 }, Shares { first: u64, count: u64 } }
 
 // kcore::device
-/// The number of an interrupt, from 0 to 175.
+/// The number of an interrupt, from 0 to 176.
 pub struct Interrupt(/* ... */);
+impl Interrupt { pub const TIMER: Self; }
 /// What kind of source an interrupt has.
-pub enum Source { Missing, StaysActive, Changes, Message }
+pub enum Source { Missing, StaysActive, Changes, Message, Timer }
 pub enum PortSize { One, Two, Four }
 /// Something that only the `kernel` crate can do for a call.
 pub enum DeviceWork {
@@ -133,21 +155,26 @@ pub struct TableFormat { /* as before, and: */ pub device: u64, pub combine: u64
 // kcore::ops
 impl Core {
     /// Boot only. Makes the kernel's table for connections at `object`.
-    pub fn boot_interrupts(&mut self, object: PhysAddr, sources: [Source; 176]);
+    pub fn boot_interrupts(&mut self, object: PhysAddr, sources: [Source; 177]);
     /// Boot only. Puts the capabilities for all interrupts and all ports into slots.
     pub fn boot_ranges(&mut self, interrupts: SlotAddr, ports: SlotAddr);
+    /// Boot only, after `boot_ranges`. Puts the capability for all shares into a slot.
+    /// `ram` has 64 KiB for the queues.
+    pub fn boot_shares(&mut self, target: SlotAddr, ram: PhysAddr);
     pub fn narrow(&mut self, source: SlotAddr, target: SlotAddr, first: u64, count: u64) -> Result<(), Error>;
     /// Without a Notification, ends the connection.
     pub fn bind(&mut self, interrupts: SlotAddr, number: u64, notification: Option<SlotAddr>) -> Result<Option<DeviceWork>, Error>;
     pub fn acknowledge(&mut self, interrupts: SlotAddr, number: u64) -> Result<Option<DeviceWork>, Error>;
     pub fn message_of(&self, interrupts: SlotAddr, number: u64) -> Result<(u64, u64), Error>;
+    /// Asks for one signal of the timer, or for none with 0.
+    pub fn set_timer(&mut self, interrupts: SlotAddr, number: u64, nanoseconds: u64) -> Result<(), Error>;
     pub fn port_in(&self, ports: SlotAddr, port: u64, size: PortSize) -> Result<DeviceWork, Error>;
     pub fn port_out(&self, ports: SlotAddr, port: u64, size: PortSize, value: u64) -> Result<DeviceWork, Error>;
     /// The value that `PortIn` has read, for the current Thread.
     pub fn set_port_value(&mut self, value: u32);
     /// An interrupt has come. Returns whether its line must be masked.
     pub fn interrupt(&mut self, interrupt: Interrupt) -> bool;
-    /// Reports whether any interrupt is connected.
+    /// Reports whether any interrupt is connected that can still come.
     pub fn has_connection(&self) -> bool;
 }
 
@@ -175,7 +202,7 @@ impl Controllers {
     pub fn set_lines(&mut self, index: usize, count: u8);
     pub fn line(&self, interrupt: Interrupt) -> Option<Line>;
     /// Returns the kind of source of every interrupt.
-    pub fn sources(&self) -> [Source; 176];
+    pub fn sources(&self) -> [Source; 177];
 }
 
 // kcore::boot

@@ -1,10 +1,11 @@
 //! `ps`, `free` and `df`.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use protocol::memory::PAGE_SIZE;
-use protocol::programs::ProgramState;
+use protocol::programs::{ProgramState, TimeNote};
 use protocol::{Error, Failure, ProgramNumber};
 use runtime::command::Command;
 use runtime::root::{Root, RootCalls};
@@ -25,6 +26,8 @@ pub fn ps<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
                 Side::Right,
                 Side::Left,
                 Side::Right,
+                Side::Right,
+                Side::Right,
                 Side::Left,
             ];
             tool.result(tool.print(&table(sides, &rows)))
@@ -37,9 +40,12 @@ pub fn ps<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
 }
 
 /// Returns a row for each program, and one with the names of the columns.
-fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 5]>, Failure> {
+fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 7]>, Failure> {
     let mut rows = Vec::new();
-    rows.push(["NUMBER", "CREATOR", "STATE", "KIB", "NAME"].map(String::from));
+    let names = [
+        "NUMBER", "CREATOR", "STATE", "KIB", "SHARE", "SECONDS", "NAME",
+    ];
+    rows.push(names.map(String::from));
     let mut last = 0;
     while let Some(note) = root.next_program(last)? {
         let number = note.program.get();
@@ -54,6 +60,12 @@ fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 5]>, Failure> {
             Err(Failure::Error(Error::NotFound)) => None,
             Err(failure) => return Err(failure),
         };
+        let time = match root.time_of(note.program) {
+            Ok(time) => time,
+            Err(Failure::Error(Error::NotFound)) => None,
+            Err(failure) => return Err(failure),
+        };
+        let (share, seconds) = share(note.program, time);
         let state = match note.state {
             ProgramState::New => "new",
             ProgramState::Running => "running",
@@ -65,10 +77,29 @@ fn programs<C: RootCalls>(root: &Root<C>) -> Result<Vec<[String; 5]>, Failure> {
             note.creator.map_or(0, ProgramNumber::get).to_string(),
             state.into(),
             kib(note.pages),
+            share,
+            seconds,
             name.map_or("-".into(), |name| name.as_str().into()),
         ]);
     }
     Ok(rows)
+}
+
+/// Returns what stands in the columns `SHARE` and `SECONDS`. A program that has ended uses no
+/// share, so both are empty.
+fn share(program: ProgramNumber, time: Option<TimeNote>) -> (String, String) {
+    match time {
+        None => (String::new(), String::new()),
+        Some(time) if time.owner == program => {
+            let amount = time.amount.get();
+            let thousandths = time.nanoseconds / 1_000_000;
+            (
+                format!("{}.{}", amount / 10, amount % 10),
+                format!("{}.{:03}", thousandths / 1_000, thousandths % 1_000),
+            )
+        }
+        Some(time) => (format!("of {}", time.owner.get()), String::new()),
+    }
 }
 
 /// Says how much RAM there is.

@@ -470,3 +470,82 @@ There are two files. [`system.conf`](../spec/settings.md) is part of the boot im
 If the disk has no file system that `files` knows, it stays as it is, files are in RAM, and the log says so. A disk with an unknown file system looks the same as an empty one, so formatting could destroy the files of another system. `xtask` makes the disk on the host, with the same library and its feature `std`. That brings along more crates, but none of them is in locOS. The cost is that a new disk needs one more step.
 
 *Added in M10.*
+
+## 79. The clock of the kernel is the steady counter, or else its timer
+
+The kernel looks at the time at each entry, to charge the Thread that ran. [Both ways](../design/threads.md#the-clock) use hardware that every supported processor has:
+
+| Way | Cost of a look | Good for |
+|---|---|---|
+| The counter that `rdtsc` reads | One instruction | Processors that promise a steady speed |
+| The timer in the processor's interrupt controller, which counts down | About 7,000 cycles in a virtual machine | All others |
+
+Before M11, the kernel had only the second way, and used the timer three times for each change of Thread. In a virtual machine, that was about 42,000 of the 60,000 cycles of a call with its answer. Now it sets the timer only if it would fire too late. A third way was left out: a timer that waits for a value of the counter ("TSC deadline"). The laptop on which locOS is developed has a processor of AMD, which does not offer it. The cost of two ways is that each needs its own tests.
+
+*Added in M11.*
+
+## 80. The kernel offers its timer to one program
+
+Until M10, `clock` used the interrupt of the old clock chip, which came 128 times in a second while anybody waited. So each pause was up to 8 ms too long, the processor never slept for longer than that, and every tick needed several slow accesses to ports. Now, `clock` asks the kernel for [one signal at a time](../spec/devices.md#the-timer), when the next one of its clients is due.
+
+The kernel must have a timer anyway, for the turns of Threads. Giving away a second one, such as the HPET, would need another driver, and not every computer has one. The timer is a call and an interrupt number, and not a list of alarms in the kernel: such a list would need memory for each waiting Thread, and `clock` can keep the list as well. seL4 has no such call, as far as its manual says. There, a driver outside the kernel needs a device of its own.
+
+A capability for number 176 decides who can use the timer. Only one time runs for all who have one, so only one program should.
+
+*Added in M11.*
+
+## 81. Queues consist of rings and tickets
+
+A Thread is chosen only if its [share](../spec/processor-time.md) has time left, unless no such Thread is Ready. A share can have thousands of Threads, and it can be used up and filled again in each period. Three ways to pass over them:
+
+| Way | Cost |
+|---|---|
+| One list for each priority, and the kernel walks past those without time left | As many steps as there are Threads. A program with 10,000 of them could stop the computer for a while |
+| Move all Threads of a share to another list when it is used up | The same, once for each period |
+| [One ring for each share](../design/processor-time.md#finding-the-next-thread) in each queue, and a number for each Thread that says where it is in the whole queue | A look at up to 129 rings. 64 KiB of RAM, and 16 bytes in each Thread |
+
+locOS does the third. What a share has left changes one bit, however many Threads use it. The tickets keep the order of the queue, as if there was one list. Only two things still need steps for each Thread: `set_share`, which is a long call, and the servers of a used up share, of which the kernel moves 64 at a time.
+
+*Added in M11.*
+
+## 82. The client pays until it has its answer
+
+A server works for others. If its own share paid for that, one client that asks all the time could use up the share of a server that all need. If servers had no limit at all, a program could let them work for it and so avoid its own. So the share of the client stands for the server, also through a chain of up to 8 servers.
+
+It ends with the answer, or when the client stops waiting. Until then, the client gets something for its time, and afterwards it does not. If the client's share is used up, the server goes on with its own. Otherwise, a server could be stuck in the middle of a request that other clients wait behind.
+
+seL4's version for real-time systems (MCS) passes an object for the time from the client to the server, and back with the answer. If it is used up in the middle of a request, the server waits for the next amount, or a handler decides what happens. In locOS, the server goes on by itself, so it needs no code for this. The cost is a rule with many cases, and a walk of up to 7 steps when a request ends in the middle of a chain.
+
+*Added in M11.*
+
+## 83. A share has no debts
+
+Whenever the kernel looks at the time, a share can have used a little more than it had. The kernel does not take this from the next amount. The limits are exact to about one step of the kernel anyway, because the timer is set to the moment at which the share is used up. In turn, what a share has not used in a period is lost. So one look at a share says what it can have in this period: at most its amount. With debts or savings, a program could save up for a long time and then hold up all others, or be unable to run for many periods.
+
+*Added in M11.*
+
+## 84. Spare time is free
+
+If nobody with time left on a share wants to run, others can use the processor, however much they have had. That time is not taken from any share, also not later. The other way is a hard limit, at which a program stops although the processor has nothing to do. That would make a compiler on an idle computer slow, and no other program would gain from it.
+
+Spare time goes by priority, and then from Thread to Thread. So a program with many Threads gets more of it. Dividing it by share would need a second account for each share, and nobody can count on spare time anyway. `time_used` counts it, so a tool can show who really used the processor.
+
+*Added in M11.*
+
+## 85. Only `init` hands out shares of the processor's time
+
+A program that starts others could want to divide its own share among them, as it does with its [limit of memory](../spec/process-server.md). locOS does not allow this. Each new amount for a share also [starts it afresh](../spec/processor-time.md#shares), with everything left for this period. So a program could give a part of its share to a child, let the child use it up, take it back, and do this again and again. It would get more than its amount, and nobody else could rely on theirs.
+
+`init` could do that too, but everybody trusts it anyway. It needs only one amount for each program that it starts, and these are [settings](../spec/settings.md#settings-of-the-system).
+
+| Way | Why not |
+|---|---|
+| Give a part away without starting it afresh | The kernel would have to split what is left between two shares, and join it again. That is a new call with rules of its own |
+| Let a part that comes back count only from the next period on | The root program would have to know when a period begins, and keep each part until then |
+| A share for each program, without asking | There are 64 shares and up to 4,096 programs |
+
+The cost: one shell and all its tools have one share together. In a line such as `spin | wc`, the two compete by their priority alone. If somebody needs more than this, the first way can be added later.
+
+seL4's version for real-time systems (MCS) has an object for each budget, and whoever has the right to set budgets decides all of them, as `init` does here.
+
+*Added in M11.*

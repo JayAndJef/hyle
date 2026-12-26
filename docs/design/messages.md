@@ -23,7 +23,7 @@ A Thread waits for at most one thing. So its two queue links serve every queue: 
 | Awaiting the answer to a fault | 8 | Endpoint | Set | 0 | 0 | 0 |
 | Awaiting a signal | 9 | Notification | 0 | 0 | 0 | 0 |
 
-Addresses are stored plus 1. Every other field in this table must be 0, and `check_all` tests that as a part of rule 17. The Thread's other bytes from 552 on stay zero.
+Addresses are stored plus 1. Every other field in this table must be 0, and `check_all` tests that as a part of rule 17. The bytes from 552 on have [other uses](threads.md#the-bytes-of-a-thread).
 
 ## Three small objects
 
@@ -33,9 +33,9 @@ Each has 64 bytes and starts as all zero, which means that nobody waits.
 |---|---|---|
 | Endpoint | The first Thread in its queue, plus 1 | Its first caller, plus 1 |
 | Notification | Its first waiting Thread, or the one that uses it in `recv`, plus 1 | The bits |
-| Reply | Its Thread, plus 1 | 0 |
+| Reply | Its Thread, plus 1 | The server that [works on the request](processor-time.md#requests), plus 1 |
 
-**The queues are rings:** the last Thread's `next` is the first one, and the first one's `previous` is the last. A single Thread names itself in both. So one word is enough to find both ends. The queues of priorities stay as they are: with two ends, and links that are 0 there.
+**The queues are rings:** the last Thread's `next` is the first one, and the first one's `previous` is the last. A single Thread names itself in both. So one word is enough to find both ends. The queues of priorities [consist of rings too](threads.md#queues).
 
 Whether an Endpoint has senders or receivers is what the state of its first Thread says. It is not stored twice.
 
@@ -104,7 +104,7 @@ Byte 56 is free for the list: a Notification with waiting Threads has no bits se
 2. If the sender names a capability and the receiver a target: find both slots, each through the CapTable of its own Thread, and `copy` from one to the other with all rights. Any error only means that no capability arrives.
 3. Write 0 into `r12` of `to`, and into `r15` whether one has arrived. This happens for every message.
 
-What happens to the two Threads is decided by the caller of `deliver`:
+What happens to the two Threads is decided by the caller of `deliver`. If the receiver passed a Reply, it also [works on the request](processor-time.md#requests) of a `call` or a fault from then on.
 
 | Sender | The receiver passed a Reply | It did not |
 |---|---|---|
@@ -122,14 +122,14 @@ An answer goes the other way with the same `deliver`, and badge 0. For the answe
 
 One function, `end_wait(thread)`, takes a Thread out of whatever it waits for:
 
-1. It leaves the ring that it is in. If it has a Reply, that one forgets it. Its waiting fields become 0.
+1. It leaves the ring that it is in. If it has a Reply, that one forgets it. Its waiting fields become 0. If it awaited an answer, the [request](processor-time.md#requests) of its server ends.
 2. By its old state: after a call, the result becomes `Cancelled`, or `NoReply` for state 7. After a fault, no register changes.
 
 What follows depends on who asks:
 
 | Who | What then happens to the Thread |
 |---|---|
-| A step of a dying Endpoint or Notification, or a Reply that dies | After a call `make_ready`, after a fault Stopped |
+| A step of a dying Endpoint or Notification, or a Reply that dies | After a call `make_ready`, after a fault `stop` |
 | `stop` | Stopped |
 | `start_dying`, for the Thread itself | Stopped, as before |
 
@@ -141,9 +141,9 @@ These places do not have `Core`, but they need to know where the result goes. So
 
 M3 charges the current Thread *after* handling the cause of the entry. A Thread that has started to wait is not current any more, so it would never pay. Two Threads that wake each other would keep the processor for ever.
 
-So `charge` now comes *before* the cause is handled. It only subtracts, at least 1 and never below 0. `schedule` then looks at the current Thread: if nothing is left of its turn, it goes to the back of its queue with a new one. `make_ready` treats a woken Thread in the same way.
+So `charge`, which is [`advance`](threads.md#every-entry-into-the-kernel) today, now comes *before* the cause is handled. It only subtracts, at least 1 and never below 0. `schedule` then looks at the current Thread: if nothing is left of its turn, it goes to the back of its queue with a new one. `make_ready` treats a woken Thread in the same way.
 
-The timer counts every tick of its clock, so that short runs are not lost.
+The clock ticks at least 10,000 times per second, and mostly many million times. What a short run leaves of a tick counts for the next one, so it is not lost.
 
 ## Nobody can run
 
@@ -203,8 +203,9 @@ impl Core {
     /// Finds a slot by a name that `thread` uses. `find` is this for the current
     /// Thread.
     pub fn find_for(&self, thread: PhysAddr, name: SlotName) -> Result<SlotAddr, Error>;
-    /// The current Thread has used this much time. Only subtracts.
-    pub fn charge(&mut self, used: u64);
+    /// It is `now`. The current Thread pays for the time since the last call. Only
+    /// subtracts.
+    pub fn advance(&mut self, now: u64);
     /// Chooses who runs now. If the current Thread has used up its turn, it goes
     /// to the back of its queue first.
     pub fn schedule(&mut self) -> Option<PhysAddr>;

@@ -10,11 +10,11 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 
 1. The assembly code saves the program's registers on the kernel stack.
 2. The kernel copies them into the current Thread: `save_registers`. If the instruction address is not one that programs can have, it stores one that is never mapped instead. `iretq` would fault in the kernel otherwise.
-3. It tells `kcore` how much time has passed since the program ran last: `charge`. This only subtracts from the turn. It comes before the next step, because a Thread that starts to wait there would get its time for nothing.
-4. It handles the cause, as the table below says. Whenever a whole turn of 10 ms has passed since the last time, it then calls `sweep` for one budget of steps. This cannot be left to the timer: it never fires if every Thread gives up its turn early.
-5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it [waits for an interrupt](devices.md#waiting-for-interrupts), or stops if none is connected.
+3. It reads [the clock](#the-clock), once for the whole entry, and tells `kcore` what time it is: `advance`. The current Thread pays for the time since the last entry. This only takes the time from its turn and its [share](processor-time.md#counting), and can begin a period. It comes before the next step, because a Thread that starts to wait there would get its time for nothing. If the time is over that a program has [asked for](devices.md#the-timer), it also gets its signal here.
+4. It handles the cause, as the table below says. If a whole turn of 10 ms has passed since it last did so, it then calls `sweep` for one budget of steps. This cannot be left to the end of a turn: there is none if every Thread gives up its turn early.
+5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it [waits for an interrupt](devices.md#waiting-for-interrupts), or stops if none is connected that can come.
 6. It exchanges the [vector registers](#vector-registers), if another Thread runs now than the one they belong to. Then it gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
-7. It sets the timer to the rest of the Thread's turn, unless it already shows that. The time that the kernel has taken since step 3 is kept and charged at the next entry. Otherwise two Threads that only wake each other would get most of their time for nothing.
+7. It asks for the `deadline`, which is [the end of the Thread's turn, a moment of its share](processor-time.md#counting), or the end of the time that a program has asked for. It sets [the timer](#the-timer) only if that would fire later. The time that the kernel has taken since step 3 is charged at the next entry, to the Thread that runs now. Otherwise two Threads that only wake each other would get most of their time for nothing.
 8. It clears `ds`, `es`, `fs` and `gs`, sets the bases of the last two to those of the Thread, copies the Thread's registers to the stack, and returns to the program.
 
 | Cause | From a program | From the kernel |
@@ -22,7 +22,7 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 | System call | `calls::handle` | Cannot happen |
 | Non-maskable interrupt, double fault, machine check | Report and stop the computer | The same |
 | Any other fault, also a debug exception | `fault`, which [tells a handler](messages.md#faults) or stops the Thread. The kernel reports it if nobody is told | Report and stop the computer |
-| Timer | Acknowledge | Only [while the kernel sleeps](devices.md#waiting-for-interrupts), and then handled as if from a program. At any other time interrupts are off, so the kernel reports it and stops the computer |
+| Timer | Remember that it has fired, and acknowledge | Only [while the kernel sleeps](devices.md#waiting-for-interrupts), and then handled as if from a program. At any other time interrupts are off, so the kernel reports it and stops the computer |
 | A device's interrupt | [`interrupt`](devices.md#what-to-do-with-an-interrupt), then acknowledge | The same |
 | Spurious interrupt of the controller | Acknowledge only if it was a real one | The same |
 | Any other interrupt | Acknowledge, and report in debug builds | The same |
@@ -45,19 +45,29 @@ When `retype` or `revoke` uses up its steps, `kcore` moves the saved instruction
 | 64 to 255 | Slots 1 to 3 |
 | 256 | State: 0 Stopped, 1 Ready, 2 Running, and [seven for waiting](messages.md#one-waiting-place-per-thread) |
 | 264 | Priority |
-| 272, 280 | The next and the previous Thread in the queue, stored like the links of a slot |
+| 272, 280 | The next and the previous Thread in its [ring](#queues), stored like the links of a slot |
 | 288 to 479 | 24 words of saved registers. On x86-64, the last two are the bases of `fs` and `gs` |
-| 480 | The rest of its turn, in units of the timer |
+| 480 | The rest of its turn, in ticks of the clock |
 | 488 to 551 | [What it waits for](messages.md#one-waiting-place-per-thread) |
 | 552 | Its size: 0 for 2,048 bytes, 1 for 4,096. Written when the Thread is made, and never changed. `load_vectors` reads it here, because the queues and the owner name a Thread only by its address |
-| 560 to 575 | Not used, all zero |
-| 576 to the end | The [vector registers](#vector-registers), and zeros after them. The end is 2,048 or 4,096 |
+| 560 | The [share](processor-time.md#counting) that it uses, or 0 |
+| 568 to 599 | The [request](processor-time.md#requests) that it works on |
+| 600 | Its [ticket](#queues) while it is Ready, otherwise 0 |
+| 608 | The number of its [group](#queues) plus 1 while it is Ready, otherwise 0 |
+| 616 to 639 | Not used, all zero |
+| 640 to the end | The [vector registers](#vector-registers), and zeros after them. The end is 2,048 or 4,096 |
 
 A Thread made by retype starts as zeros, which means Stopped, with priority 0 and no capabilities. Its registers are not valid then. So `retype` and `boot_object` write its size, and the initial registers from the `RegisterFormat` below. Otherwise `start` without `set_registers` would load segment numbers of 0, and returning to the program would fault in the kernel. They also write the first settings for floating point: with all zeros, every inexact result would be a fault.
 
 ## Queues
 
-`Core` holds the first and last Thread of each of the 64 queues, and one 64-bit number with a bit for each queue that is not empty. The highest set bit is found in one instruction. The links are in the Threads, so queues need no RAM of their own.
+There is one queue of Ready Threads for each of the 64 priorities. The code is in `queue.rs`.
+
+**A queue consists of rings,** one for each **group** of Threads. A group is the Threads for which the [same share](processor-time.md#finding-the-next-thread) of the processor's time stands. Without shares, all Threads are in one group. In a ring, the last Thread's `next` is the first one, and the first one's `previous` is the last. So one word for each ring is enough to find both ends. The links are in the Threads. `ring.rs` changes them, also for the [rings of waiting Threads](messages.md#three-small-objects).
+
+**A ticket says where a Thread is in the whole queue.** Joining at the back takes the next higher number, and joining at the front the next lower one. Both counters start at 2^63. So the tickets rise in each ring, and the Thread that runs next is the one with the lowest ticket among the first ones of the rings.
+
+**Marks** say which rings are not empty: 129 bits for each priority, and one more bit for the whole queue. So the highest priority with a Ready Thread is found in one instruction. Whether a [covered](processor-time.md#finding-the-next-thread) one is there takes a look at the marks of each priority.
 
 The current Thread is in no queue. When a Thread dies, `start_dying` takes it out of its queue, in the same step in which it leaves the derivation tree, and sets its state to Stopped. So no queue ever names a dying Thread.
 
@@ -126,7 +136,7 @@ The kernel never waits for the first use of such a register to exchange them. Pr
 | With AVX | `xsave`, 832 bytes | x87, SSE, AVX | Not possible |
 | With AVX-512 | `xsave`, about 2,700 bytes | x87, SSE, AVX | Also AVX-512 |
 
-Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` for the position and size of each one. If the last one ends after 3,520 bytes, which is what a Thread of 4,096 bytes has room for, the kernel does without AVX-512.
+Processors place the parts of AVX-512 differently, so the kernel asks `cpuid` for the position and size of each one. If the last one ends after 3,456 bytes, which is what a Thread of 4,096 bytes has room for, the kernel does without AVX-512.
 
 **AMD's x87 addresses.** Processors of AMD do not save the record of the last x87 instruction (its opcode, its address and that of its data), unless it has caused a fault. Older ones leave the old bytes in the buffer and in the processor. The kernel therefore clears the bytes 6 to 23 of the buffer before it saves. Before it loads, it sets the record in the processor to 0 with `fninit`. Otherwise a Thread could see where another one has calculated. The kernel does this on every processor, because it costs little.
 
@@ -152,7 +162,9 @@ pub const PROGRAM_END: u64 = 0x7fff_ffff_f000;
 pub struct Machine {
     pub tables: TableFormat,
     pub registers: RegisterFormat,
-    /// The length of a turn, in units of the timer.
+    /// How often the kernel's clock ticks in one second: from 10,000 to 10,000 million.
+    pub ticks_per_second: u64,
+    /// The length of a turn, in ticks of this clock.
     pub turn: u64,
 }
 
@@ -239,11 +251,16 @@ impl Core {
     // For the kernel, on every entry.
     /// Stores the registers in the current Thread. Does nothing without one.
     pub fn save_registers(&mut self, registers: &[u64; REGISTERS]);
-    /// The current Thread has used this much time, and at least 1. Only subtracts.
-    pub fn charge(&mut self, used: u64);
-    /// Returns the rest of the current Thread's turn. It can be 0 only between
-    /// `charge` and `schedule`.
-    pub fn time_left(&self) -> Option<u64>;
+    /// It is `now`, in ticks since boot. The current Thread pays for the time since the
+    /// last call, and at least 1. Without one, nobody pays. Only subtracts. Then signals
+    /// for a time that is over, see "The timer" in "Devices".
+    pub fn advance(&mut self, now: u64);
+    /// Returns the time of the last `advance`.
+    pub const fn now(&self) -> u64;
+    /// Returns when the kernel must look at the time again at the latest: at the end of
+    /// the current Thread's turn, or when the time of `set_timer` is over, whichever comes
+    /// first. `None` if there is neither.
+    pub fn deadline(&self) -> Option<u64>;
     // `fault`: see "Messages".
     /// Chooses who runs now, and makes it the current Thread. The one that is
     /// current stays, unless a Thread with a higher priority is Ready.
@@ -268,6 +285,24 @@ impl Core {
 }
 pub enum BootObject { Thread, AddressSpace }
 
+// kcore::clock
+/// The time since boot, and the moment at which the timer fires.
+pub struct Clock { /* ... */ }
+impl Clock {
+    /// The clock is a steady counter, which shows `shown` now.
+    pub fn with_counter(per_second: u64, timer_per_second: u64, shown: u64) -> Self;
+    /// The clock is the timer, which does not run yet.
+    pub fn with_timer(per_second: u64) -> Self;
+    /// Returns the time, if the counter or the timer shows this now.
+    pub fn read(&mut self, shown: u64) -> u64;
+    /// The timer's interrupt has arrived.
+    pub const fn fired(&mut self);
+    /// Whether the timer can stay as it is.
+    pub fn is_set_for(&self, deadline: Option<u64>) -> bool;
+    /// Returns the number from which the timer must count down now.
+    pub fn set(&mut self, deadline: Option<u64>) -> u32;
+}
+
 // kcore::calls
 /// Handles the call whose registers are saved in the current Thread, and puts the
 /// result there. Prepares the call to be repeated if it is not finished.
@@ -285,16 +320,68 @@ pub fn handle(core: &mut Core, budget: &mut Budget);
 | File | Holds |
 |---|---|
 | `machine.rs` | The formats, `REGISTERS`, `PROGRAM_END` |
-| `thread.rs` | The fields of a Thread, the queues, choosing the next Thread |
+| `thread.rs` | The fields of a Thread, choosing the next Thread, and who pays for the time |
+| `queue.rs` | The queues of Ready Threads |
+| `ring.rs` | The rings, of which all queues consist |
+| `clock.rs` | What time it is, and whether the timer has to be set. `clock.rs` in `kernel` reads the clock and sets the timer |
 | `paging.rs` | Walking down the tables, mapping, unmapping, finishing a table |
+
+## The clock
+
+The kernel looks at its clock once at each entry. There are two kinds of clock, and the line about the clock that the kernel prints at boot says which one it uses:
+
+| Clock | Used if | To read it | To set the timer |
+|---|---|---|---|
+| The counter that `rdtsc` reads | `cpuid` promises that it is steady ("invariant TSC") | One instruction | One access to the timer |
+| The timer itself, which counts down | Otherwise. The counter could then change its speed or stand still | One access to the timer | Two: read it, and set it |
+
+**An access to the timer is slow in a virtual machine:** each is a trip to the host, of about 7,000 cycles. A call with its answer has two entries, so it needs no access with a steady counter, and two without one. From time to time the timer is set too, as described below.
+
+**The time never goes back.** It starts near 0 at boot, and each look adds what has passed since the last one. If the counter jumps back, for example when a computer wakes up, that one look adds nothing, and the next one goes on from there. If the time stood still until the counter has caught up, no turn would end meanwhile.
+
+**If the timer is the clock, it must always run,** also while the processor sleeps. Once it has reached 0, time stands still until the kernel looks. That happens at once if a program runs. If the kernel works at that moment, the rest of this step is lost, and nobody pays for it. So time can only pass too slowly, and never too fast.
 
 ## The timer
 
-The kernel uses the timer in the processor's own interrupt controller (APIC), through its x2APIC registers. It fires once, when the turn of the running Thread is over. A repeating timer could fire again before the program had executed anything.
+The kernel uses the timer in the processor's own interrupt controller (APIC), through its x2APIC registers. It counts down and fires once. A repeating timer could fire again before the program had executed anything.
 
-The kernel remembers what the timer showed when it last looked. Step 3 charges the difference. If the same Thread continues, the timer is left alone, so that no fraction of a unit is lost in each of many short calls. When another Thread runs, it is set again. An interrupt that was already waiting can then arrive early. That is harmless: hardly any time has passed, so the Thread continues.
+**The deadline** is the moment at which the kernel must look at the time again: the end of the turn of the Thread that runs, or the end of the time that a program has asked for with [`set_timer`](devices.md#the-timer), whichever comes first.
 
-**Measuring its speed.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the middle result. If something outside the kernel holds up the processor, a result can be too large or too small. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
+**The kernel sets the timer only if it would fire too late.** It remembers for which moment it has set the timer. If that is not after the deadline, the timer stays as it is. When it then fires too early, the kernel looks, finds nothing to do, and sets it for the deadline.
+
+**Example:** A and B have 10 ms and 8 ms left of their turns, and call each other all the time. Each uses half of the time.
+
+| Time | What happens | Deadline | Timer fires at |
+|---|---|---|---|
+| 0 ms | A runs, and the timer is set | 10 ms | 10 ms |
+| 0.01 ms | A calls B. The timer would fire too late, so it is set | 8.01 ms | 8.01 ms |
+| 0.02 ms | B answers. A has 9.99 ms left | 10.01 ms | Still 8.01 ms |
+| 0.03 ms | A calls B, which has 7.99 ms left | 8.02 ms | Still 8.01 ms |
+| ... | About 800 changes, without an access to set the timer | | |
+| 8.01 ms | The timer fires while B runs, which has 4 ms left | 12.01 ms | 12.01 ms |
+
+What is left halves each time: the next early interrupts come after 4 ms, 2 ms and 1 ms. So there are about ten of them before the turn of B ends.
+
+**Why no timer is missed.** A missed one would let a program run for ever, and the computer would freeze. Before a program runs and before the processor sleeps, one of these is always true: the timer counts down and fires at the deadline or before, or its interrupt waits already and arrives at once. These are the cases that could break this:
+
+| Case | Why it does no harm |
+|---|---|
+| The timer fires while the kernel runs | Interrupts are off, so the interrupt waits. It arrives as soon as the program runs. The program may not even execute one instruction, but it pays for at least 1 tick |
+| The kernel has set the timer again while an old interrupt waits | When that arrives, the kernel takes the timer as not set, and sets it once more |
+| It fires exactly at the deadline, or the deadline has passed already | A turn whose end is reached is over. The timer never gets the number 0, which would stop it, but at least 1 |
+| It was set for a Thread that does not run any more | It fires early, or is still early enough for the next one |
+| The deadline moves earlier, because another Thread runs | The kernel compares before each return to a program, whoever runs |
+| The processor sleeps | No turn can end then, but the time of a program can. So the kernel compares also before it sleeps. If the timer fires meanwhile, the kernel remembers that, and compares again |
+| A program asks for a time that ends before the turn | The call is an entry like any other, so the kernel compares before it returns to a program |
+| The time until the deadline does not fit into 32 bits | The timer is set for one second at most. The kernel then looks and sets it again |
+| The counter jumps | The timer does not depend on it, so it still fires. After a jump back, the kernel sets it again, and after a jump forward the turn ends early |
+| The time for which the timer was set has passed, but no interrupt has arrived | The kernel does not rely on it, and sets it again at the next entry |
+
+**A timer that is a little too fast** fires before the deadline, because its speed is measured. The kernel then sets it for what is left, which is less each time. The number is rounded up, because otherwise it would fire a tick too early again and again. A timer that is too slow makes a turn longer by the same part.
+
+The kernel does not use the way in which the timer waits for a value of the counter ("TSC deadline"): the laptop on which locOS is developed has a processor of AMD, which does not offer it.
+
+**Measuring the speeds.** If the processor reports the frequency (CPUID leaf 0x15), the kernel uses that. Otherwise it measures 10 ms with the old PC timer (PIT), whose speed is fixed, three times, and takes the middle result. If something outside the kernel holds up the processor, a result can be too large or too small. Some computers have the PIT switched off, so the kernel gives up with an error if it does not count.
 
 **Turning the controller on**, in this order, because the processor refuses or ignores other orders:
 

@@ -86,6 +86,9 @@ fn main(argument: u64) -> u64 {
         Order::BindNothing => helper.bind_nothing(),
         Order::UseDevicePages => helper.use_device_pages(),
         Order::ReadPci(address) => helper.read_pci(address),
+        Order::Compute => loop {
+            core::hint::spin_loop();
+        },
         Order::UseAvx512 => forbidden::use_avx512(),
     }
     0

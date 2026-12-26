@@ -16,7 +16,7 @@ use std::vec::Vec;
 
 use abi::UntypedBlock;
 use protocol::memory::{Access, DeviceAccess, Limit, PAGE_SIZE};
-use protocol::programs::{Ending, Interrupt, MAX_DEVICE_PROGRAMS, ObjectKind, Permission};
+use protocol::programs::{Amount, Ending, Interrupt, MAX_DEVICE_PROGRAMS, ObjectKind, Permission};
 use protocol::programs::{PortRange, StartAddress};
 use protocol::{Badge, Error, Message, ProgramNumber};
 
@@ -28,7 +28,9 @@ use crate::machine::{
     Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
 use crate::memory::{self, DriverNote, FrameNote, Memory, Program as MemoryNote};
-use crate::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
+use crate::program_machine::{
+    CannotSignal, Capability, Connection, NewThread, ProgramMachine, ShareNumber,
+};
 use crate::programs::table::{Kept, Phase, State};
 use crate::programs::{self, Answers, Outside, Program, Programs, Sizes, Storage};
 
@@ -336,6 +338,14 @@ impl Subject for Real<'_> {
         }
     }
 
+    fn run(&mut self, program: u64, nanoseconds: u64) {
+        let place = self.machine.place_of(program);
+        let thread = place.and_then(|place| self.machine.threads.get(&place.index()));
+        if let Some(share) = thread.and_then(|thread| thread.share) {
+            self.machine.shares.get_mut(&share).unwrap().1 += nanoseconds;
+        }
+    }
+
     fn set_next_number(&mut self, number: u64) {
         self.programs.next_number = number;
     }
@@ -347,6 +357,8 @@ struct Thread {
     new: NewThread,
     /// `rip`, `rsp` and `rdi` after it has started.
     started: Option<(u64, u64, u64)>,
+    /// Its share of the processor's time.
+    share: Option<u64>,
 }
 
 /// What is made in a frame that belongs to the process server.
@@ -379,6 +391,8 @@ struct Fake {
     ports: BTreeMap<usize, PortRange>,
     /// By the place and the index of the slot.
     interrupts: BTreeMap<(usize, usize), Interrupt>,
+    /// The shares with an amount: how much it is, and how long their Threads have run.
+    shares: BTreeMap<u64, (u64, u64)>,
     /// To which program each Notification belongs.
     owners: BTreeMap<u64, u64>,
     /// The Notifications that nobody can signal any more.
@@ -404,6 +418,7 @@ impl Fake {
             kept: BTreeMap::new(),
             ports: BTreeMap::new(),
             interrupts: BTreeMap::new(),
+            shares: BTreeMap::new(),
             owners: BTreeMap::new(),
             revoked: BTreeSet::new(),
             arrived: None,
@@ -431,6 +446,7 @@ impl Fake {
                 priority: thread.new.priority.get(),
                 avx512: thread.new.avx512,
                 started: thread.started,
+                share: thread.share,
             };
             seen.threads.insert(number(place), thread);
         }
@@ -460,6 +476,9 @@ impl Fake {
             assert_eq!(interrupts.len(), *index, "a gap in the interrupts");
             interrupts.push(interrupt.get());
         }
+        let shares = self.shares.iter();
+        seen.amounts
+            .extend(shares.map(|(share, (amount, _))| (*share, *amount)));
         for (place, number) in &self.numbers {
             if !self.ram.is_empty(Place::new(*place).unwrap()) {
                 seen.memory.insert(*number);
@@ -474,6 +493,13 @@ impl Fake {
         }
         seen.device_pieces = self.ram.device_pieces().try_into().unwrap();
         seen
+    }
+
+    /// Checks that the kernel would take this share away from nobody.
+    fn check_unused(&self, share: ShareNumber) {
+        let mut threads = self.threads.values();
+        let is_used = threads.any(|thread| thread.share == Some(share.get()));
+        assert!(!is_used, "{share:?} is in use");
     }
 
     /// Notes what is made in a frame. It is free until then.
@@ -536,6 +562,7 @@ impl ProgramMachine for Fake {
         let thread = Thread {
             new: thread,
             started: None,
+            share: None,
         };
         assert_eq!(self.threads.insert(place, thread), None);
     }
@@ -574,9 +601,35 @@ impl ProgramMachine for Fake {
         assert!(self.interrupts.remove(&(place.index(), index)).is_some());
     }
 
+    fn set_share(&mut self, share: ShareNumber, amount: Amount) {
+        self.check_unused(share);
+        let older = self.shares.insert(share.get(), (amount.get(), 0));
+        assert_eq!(older, None, "{share:?} has an amount");
+        let all: u64 = self.shares.values().map(|(amount, _)| amount).sum();
+        // The root program has 50, and the kernel needs 10.
+        assert!(all <= 940, "{all} thousandths are given");
+    }
+
+    fn end_share(&mut self, share: ShareNumber) {
+        self.check_unused(share);
+        assert!(self.shares.remove(&share.get()).is_some());
+    }
+
+    fn use_share(&mut self, place: Place, share: ShareNumber) {
+        assert!(self.shares.contains_key(&share.get()), "{share:?} is empty");
+        let thread = self.threads.get_mut(&place.index()).unwrap();
+        assert_eq!((thread.started, thread.share), (None, None));
+        thread.share = Some(share.get());
+    }
+
+    fn time_used(&self, share: ShareNumber) -> u64 {
+        self.shares[&share.get()].1
+    }
+
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64) {
         let thread = self.threads.get_mut(&place.index()).unwrap();
         assert_eq!(thread.started, None);
+        assert!(thread.share.is_some(), "it gets that of the root program");
         thread.started = Some((start.get(), stack, argument));
     }
 
@@ -780,6 +833,7 @@ fn check_notes(real: &Real) {
     let (mut interrupts, mut connections) = (BTreeMap::new(), BTreeMap::new());
     let mut waiting = BTreeMap::new();
     let mut with_memory = BTreeSet::new();
+    let mut own_shares = BTreeSet::from([ShareNumber::INIT]);
     for (place, program) in table.iter() {
         let (index, number) = (place.index(), program.number.get());
         // How far the end of the program has come: how many phases are still to come.
@@ -807,6 +861,24 @@ fn check_notes(real: &Real) {
         }
         if comes >= 1 {
             with_memory.insert(index);
+        }
+        // The share ends together with the memory.
+        assert_eq!(program.share.is_some(), comes >= 1);
+        if let Some(thread) = machine.threads.get(&index) {
+            let share = program.share.map(ShareNumber::get);
+            let is_new = program.state == State::New;
+            assert_eq!(thread.share, share.filter(|_| !is_new));
+        }
+        let given = programs.shares.iter();
+        let mut own = given.filter(|(_, given)| given.owner == program.number);
+        if let Some((share, _)) = own.next() {
+            assert_eq!(program.share, Some(share));
+            assert_eq!(own.next(), None, "{number} has two shares");
+            own_shares.insert(share);
+        } else if let Some(creator) = program.creator
+            && comes >= 1
+        {
+            assert_eq!(program.share, at(creator).share, "{number}");
         }
         assert_eq!(program.has_endpoint, comes >= 3);
         if comes >= 3 {
@@ -859,6 +931,20 @@ fn check_notes(real: &Real) {
             assert!(servers.is_empty() && program.services == [None; 4]);
         }
     }
+    // Nobody else has a share.
+    let given = programs.shares.iter();
+    let given = given.map(|(share, given)| (share, given.amount.get()));
+    let init = table.iter().find(|(_, own)| own.creator.is_none());
+    let init = init.filter(|(place, _)| with_memory.contains(&place.index()));
+    let given = given.chain(init.map(|_| (ShareNumber::INIT, 20)));
+    let given: BTreeMap<_, _> = given.collect();
+    assert!(given.keys().all(|share| own_shares.contains(share)));
+    let amounts = machine
+        .shares
+        .iter()
+        .map(|(share, (amount, _))| (*share, *amount));
+    let given = given.iter().map(|(share, amount)| (share.get(), *amount));
+    assert!(amounts.eq(given), "{:?}", machine.shares);
     let real_threads = machine.threads.iter().map(|(place, thread)| {
         let number = thread.new.number.get();
         (*place, (number, thread.started.is_some()))

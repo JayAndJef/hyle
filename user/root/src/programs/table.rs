@@ -25,7 +25,7 @@ use protocol::{Error, Name, ProgramNumber};
 use super::memory::Others;
 use crate::chain::{Chain, Linked, Links};
 use crate::machine::{PLACES, Place};
-use crate::program_machine::Connection;
+use crate::program_machine::{Connection, ShareNumber};
 
 /// Turns a limit of the protocol into the length of a list.
 const fn length(limit: u64) -> usize {
@@ -190,6 +190,9 @@ pub struct Program {
     pub(super) interrupts: [Option<Interrupt>; length(MAX_INTERRUPTS)],
     /// Its name for people, if it has one.
     pub(super) name: Option<Name>,
+    /// The share of the processor's time that it uses: its own one, or that of its creator.
+    /// It has none any more when its memory is free.
+    pub(super) share: Option<ShareNumber>,
     /// Whether it may look at other programs.
     pub(super) may_inspect: bool,
     /// The device memory that it may use, in the order in which `init` has permitted it.
@@ -242,6 +245,7 @@ impl Program {
         has_ports: false,
         interrupts: [None; _],
         name: None,
+        share: None,
         may_inspect: false,
         grants: [None; _],
         grantees: Links::NONE,
@@ -658,7 +662,8 @@ impl<'a> Table<'a> {
         Place::from_number(self.free.first()?)
     }
 
-    /// Notes a new program at the place from [`free`](Self::free).
+    /// Notes a new program at the place from [`free`](Self::free). It uses the share of its
+    /// creator, which cannot change any more, because only a new program gets one.
     pub(super) fn add(
         &mut self,
         number: ProgramNumber,
@@ -668,8 +673,10 @@ impl<'a> Table<'a> {
     ) -> Option<()> {
         let item = self.free.pop(&mut Siblings(self.programs))?;
         let place = Place::from_number(item)?;
+        let share = creator.and_then(|creator| self.get(creator)?.share);
         let program = self.programs.get_mut(place.index())?;
         program.clone_from(&Program::EMPTY);
+        program.share = share;
         program.number = number;
         program.creator = creator;
         program.limit = limit;

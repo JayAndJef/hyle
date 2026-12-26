@@ -18,7 +18,9 @@ use protocol::{Badge, Message, Name, TypedRequest};
 use super::model::{Model, Rest};
 use super::subject::{Arrived, Computer, Subject};
 use super::{EXIT, LISTEN, World, allow, begin, computer, connect, connect_later, create};
-use super::{allow_device_pages, allow_inspect, device_is_off, library, number, offer, set_name};
+use super::{
+    allow_device_pages, allow_inspect, device_is_off, give_share, library, number, offer, set_name,
+};
 use super::{stop, unwatch, wait, watch};
 use protocol::programs::ObjectKind;
 
@@ -85,7 +87,11 @@ enum What {
     /// Twice `set_name`, and `name_of`.
     SetName,
     AllowInspect,
-    /// `next_program`, `name_of` and `memory`.
+    /// `give_share`, up to three times for one program or for as many new ones.
+    GiveShare,
+    /// Some programs compute for a while, and then somebody asks for the time of all.
+    Compute,
+    /// `next_program`, `name_of`, `time_of` and `memory`.
     Look,
     Creator,
     /// `screen`, `clock_rate` and `pci_area`.
@@ -164,6 +170,8 @@ pub(super) fn steps(
         6 => Just(What::DeviceIsOff),
         2 => Just(What::SetName),
         2 => Just(What::AllowInspect),
+        3 => Just(What::GiveShare),
+        2 => Just(What::Compute),
         6 => Just(What::Look),
         3 => Just(What::Creator),
         1 => Just(What::Hardware),
@@ -445,9 +453,11 @@ impl<'a> Run<'a> {
         if !step.who.is_multiple_of(4) {
             running.retain(|who| match step.what {
                 What::Spawn | What::Create => self.model.left(*who) >= 80,
-                What::Fill | What::GivePorts | What::GiveInterrupts | What::AllowDevicePages => {
-                    self.new_children(*who).next().is_some()
-                }
+                What::Fill
+                | What::GivePorts
+                | What::GiveInterrupts
+                | What::AllowDevicePages
+                | What::GiveShare => self.new_children(*who).next().is_some(),
                 What::Allow | What::Begin | What::Stop | What::Wait | What::WaitAny => {
                     !self.model.children(*who).is_empty()
                 }
@@ -711,7 +721,7 @@ impl<'a> Run<'a> {
             }
             What::GiveInterrupts => {
                 let child = self.child_of(who, first, Some(false));
-                let numbers = [0, 1, 4, 12, 16, 175, 176];
+                let numbers = [0, 1, 4, 12, 16, 176, 177];
                 for index in 0..=fourth % 6 {
                     // With 0, it is the same number each time.
                     let number = numbers[usize::from(second % 7 + index * (third % 3)) % 7];
@@ -739,6 +749,9 @@ impl<'a> Run<'a> {
                     self.ask(1, &allow_inspect(created));
                 }
                 self.ask(1, &set_name(created, NAMES[usize::from(fourth % 5)]));
+                if !fourth.is_multiple_of(3) {
+                    self.ask(1, &give_share(created, 1 + u64::from(second)));
+                }
                 if !second.is_multiple_of(4) {
                     self.ask(1, &allow_device_pages(created));
                 }
@@ -892,7 +905,42 @@ impl<'a> Run<'a> {
                 let child = self.child_of(who, first, Some(false));
                 self.ask(who, &allow_inspect(child));
             }
+            What::GiveShare => {
+                // Others than `init` cannot do it.
+                let who = if first.is_multiple_of(4) { who } else { 1 };
+                for index in 0..=third % 3 {
+                    let is_new = fourth.is_multiple_of(2);
+                    if is_new {
+                        self.ask(who, &create(self.limit(who, second), 1));
+                    }
+                    let child = if is_new {
+                        self.model.next - 1
+                    } else {
+                        self.child_of(who, second, Some(false))
+                    };
+                    let amounts = [0, 1, 125, 300, 460, 620, 920, 921, 1000, 1001];
+                    let amount = amounts[usize::from(fourth / 2 % 10 + index) % 10];
+                    self.words(who, 0x2_002e, [child, amount, 0, 0]);
+                    if is_new && !second.is_multiple_of(4) {
+                        self.ask(who, &begin(child));
+                    }
+                }
+            }
+            What::Compute => {
+                for (index, dice) in (1..).zip(step.dice) {
+                    if let Some(program) = one_of(&self.model.running(), dice) {
+                        let nanoseconds = u64::from(dice) * 1_000_000 + index;
+                        self.world.subject.run(program, nanoseconds);
+                        self.model.run(program, nanoseconds);
+                    }
+                }
+                let programs: Vec<u64> = self.model.programs.keys().copied().collect();
+                for program in programs {
+                    self.words(1, 0x2_002f, [program, 0, 0, 0]);
+                }
+            }
             What::Look => {
+                self.words(who, 0x2_002f, [self.any_program(fourth), 0, 0, 0]);
                 self.words(who, 0x2_0028, [0; 4]);
                 self.words(who, 0x2_0027, [self.any_program(first), 0, 0, 0]);
                 // Now and then, the whole list.
@@ -1019,7 +1067,7 @@ impl<'a> Run<'a> {
             What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
-                let label = protocol << 16 | u64::from(second % 47);
+                let label = protocol << 16 | u64::from(second % 49);
                 let words = [first, second, third, fourth].map(|dice| match dice % 4 {
                     0 | 1 => 0,
                     2 => u64::from(dice / 16),

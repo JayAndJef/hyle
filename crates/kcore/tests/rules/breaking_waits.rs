@@ -446,7 +446,7 @@ fn a_reply_and_a_thread_that_disagree_break_rule_18() {
 }
 
 /// Rule 15: "So is […] every live Endpoint, Notification and Reply apart from the fields
-/// that rules 17 and 18 describe."
+/// that rules 17, 18 and 29 describe." Rule 29 describes the last word of a Reply.
 #[test]
 #[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn a_small_object_that_is_not_zero_breaks_rule_15() {
@@ -466,7 +466,7 @@ fn a_small_object_that_is_not_zero_breaks_rule_15() {
             }
         }
         for object in all.replies.into_iter().chain([all.unused_reply]) {
-            breaks(os, object + offset::BITS, 1, &[15]);
+            breaks(os, object + offset::BITS, 1, &[29]);
         }
     });
 }

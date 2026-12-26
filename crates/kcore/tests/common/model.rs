@@ -250,7 +250,14 @@ pub struct Picture {
     pub receivers: BTreeMap<u64, u64>,
     /// For every live Reply that a Thread uses, that Thread.
     pub replies: BTreeMap<u64, u64>,
+    /// The caller for whose request each Thread works.
+    pub servers: BTreeMap<u64, u64>,
     pub current: Option<u64>,
+    /// The time until the kernel must look again: until the current Thread's turn ends, or
+    /// until the timer signals, whichever comes first.
+    pub time_left: Option<u64>,
+    /// Whether an interrupt can come that somebody hears of.
+    pub has_connection: bool,
     /// The top table of the current Thread.
     pub top: Option<u64>,
     /// What the kernel has in RAM that cannot be right. The model has nothing.
@@ -291,7 +298,10 @@ impl fmt::Display for Picture {
         writeln!(f, "callers: {:x?}", self.callers)?;
         writeln!(f, "bits: {:x?}, Replies: {:x?}", self.bits, self.replies)?;
         writeln!(f, "receivers: {:x?}", self.receivers)?;
+        writeln!(f, "servers: {:x?}", self.servers)?;
         writeln!(f, "current: {:x?}, on {:x?}", self.current, self.top)?;
+        writeln!(f, "time left: {:?}", self.time_left)?;
+        writeln!(f, "has a connection: {}", self.has_connection)?;
         write!(f, "nonsense: {:#?}", self.nonsense)
     }
 }
@@ -435,6 +445,8 @@ pub struct Model {
     /// The Thread that uses each Notification in `recv` or `reply_recv`. It is in
     /// `waiting` too, but at the Endpoint.
     receivers: BTreeMap<u64, u64>,
+    /// The caller for whose request each Thread works.
+    servers: BTreeMap<u64, u64>,
     /// The number in the vector registers of each live Thread that has run. All others
     /// have the first values.
     marks: BTreeMap<u64, u64>,
@@ -472,6 +484,7 @@ impl Model {
             callers: BTreeMap::new(),
             bits: BTreeMap::new(),
             receivers: BTreeMap::new(),
+            servers: BTreeMap::new(),
             marks: BTreeMap::new(),
             rules: Rules::new(machine),
             lines: Lines::default(),
@@ -940,6 +953,11 @@ impl Model {
     }
 
     /// Returns the state in the form that the tests compare.
+    /// Returns how often the kernel's clock ticks in a second.
+    pub fn ticks_per_second(&self) -> u64 {
+        self.rules.ticks_per_second
+    }
+
     pub fn picture(&self) -> Picture {
         let mut tree = Vec::new();
         self.walk(self.root, 0, &mut tree);
@@ -960,12 +978,15 @@ impl Model {
             callers: self.callers.clone(),
             bits: self.bits.clone(),
             receivers: self.receivers.clone(),
+            servers: self.servers.clone(),
             replies: self
                 .threads
                 .iter()
                 .filter_map(|(address, thread)| Some((thread.state.reply()?, *address)))
                 .collect(),
             current: self.current,
+            time_left: self.time_left(),
+            has_connection: self.has_connection(),
             top: self.top_table(),
             nonsense: Vec::new(),
         }
@@ -1328,6 +1349,17 @@ impl Sabotage<'_> {
     /// Changes what the kernel knows about lines back to what it was.
     pub fn restore_lines(&mut self, before: &Model) {
         self.0.lines.clone_from(&before.lines);
+    }
+
+    /// Changes how long it takes until the timer signals.
+    pub fn set_timer(&mut self, left: Option<u64>) {
+        self.0.lines.timer = left;
+    }
+
+    /// Lets the timer signal now, whether or not somebody has asked for that.
+    pub fn signal_timer(&mut self) {
+        self.0.lines.timer = Some(0);
+        self.0.time_passes(0);
     }
 
     /// Forgets that an interrupt came again.

@@ -54,7 +54,13 @@ impl Perform for Grid {
         match (intermediates, action) {
             ([], 'm') => self.change_look(numbers),
             #[cfg(feature = "testing")]
-            ([], 'z') if numbers.next() == Some(666) => panic!("somebody has asked for it"),
+            ([], 'z') => match numbers.next() {
+                Some(666) => panic!("somebody has asked for it"),
+                Some(667) => loop {
+                    core::hint::spin_loop();
+                },
+                _ => {}
+            },
             ([], _) => {
                 let first = numbers.next().unwrap_or(0);
                 self.carry_out(action, first, numbers.next().unwrap_or(0));

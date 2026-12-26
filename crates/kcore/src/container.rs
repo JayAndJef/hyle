@@ -16,6 +16,7 @@
 
 use crate::addr::PhysAddr;
 use crate::cap::{Cap, Container};
+use crate::machine::Machine;
 use crate::mem::Window;
 use crate::message;
 use crate::paging::{self, ENTRIES, LINKS, PROGRAM_ENTRIES};
@@ -110,13 +111,11 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    /// Nothing is dying, no Thread runs, and no table has been used. A turn has
-    /// `turn` units of the timer, and the result of a call goes into the register
-    /// at position `result`.
-    pub(crate) const fn new(turn: u64, result: usize) -> Self {
+    /// Nothing is dying, no Thread runs, and no table has been used.
+    pub(crate) const fn new(machine: &Machine) -> Self {
         Self {
             dying: DyingList::EMPTY,
-            threads: Scheduler::new(turn, result),
+            threads: Scheduler::new(machine),
             owner: None,
             flush: false,
         }
@@ -210,13 +209,14 @@ fn names_object_of(mem: &Window, slot: Option<SlotAddr>, cap: Cap) -> bool {
 /// Notification forget it first.
 /// Returns `true` if it was a PageTable or AddressSpace. The RAM of an Untyped can
 /// still hold live objects, and device memory is never touched, so those stay as
-/// they are. A range of interrupts or ports is no object, so nothing ends with it.
+/// they are. A range of interrupts, ports or shares is no object, so nothing ends with it.
 fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
     match cap {
         Cap::Untyped { .. }
         | Cap::Page { device: true, .. }
         | Cap::Interrupts { .. }
-        | Cap::Ports { .. } => false,
+        | Cap::Ports { .. }
+        | Cap::Shares { .. } => false,
         Cap::PageTable { object, .. } => {
             empty_table(mem, watched, object, ENTRIES);
             retire_table(mem, object);

@@ -179,6 +179,29 @@ fn a_mistake_in_the_system_file_is_in_the_log() {
     assert_eq!(world.running().len(), 17);
 }
 
+#[test]
+fn the_system_file_divides_the_time() {
+    let text = "shell.time = 100\npower.time = 60\nterminal.time = 35\n";
+    let (world, _init) = with_system_file(text);
+    assert_eq!(log(&world), "");
+    let times = times(&world);
+    assert_eq!(times["shell/3"], 100);
+    assert_eq!(times["power"], 60);
+    assert_eq!(times["terminal/4"], 35);
+    assert_eq!(times["log"], 30);
+}
+
+#[test]
+fn more_time_than_there_is_does_not_count() {
+    let text = "log.time = 1\nshell.time = 140\nlog.memory = 600\n";
+    let (world, _init) = with_system_file(text);
+    let reason = "all amounts of the time together are more than 920 thousandths";
+    let expected =
+        format!("init: system.conf, line 1: {reason}\ninit: system.conf, line 2: {reason}\n");
+    assert_eq!(log(&world), expected);
+    assert_eq!(times(&world), times(&started().0));
+}
+
 /// Otherwise nothing would be left for the shells.
 #[test]
 fn more_memory_than_there_is_does_not_count() {

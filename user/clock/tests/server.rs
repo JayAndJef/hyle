@@ -1,11 +1,12 @@
-//! Tests of the clock server on any system. The chip and the counter are on paper, and time
-//! passes only when a test says so.
+//! Tests of the clock server on any system. The chip, the counter and the timer of the kernel are
+//! on paper, and time passes only when a test says so.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use clock::{ClockServer, Device};
+use abi::SlotName;
+use clock::{ClockServer, Device, TIMER};
 use proptest::prelude::*;
 use protocol::clock::{Answer, MAX_LISTENING, MAX_SLEEPING, Moment, Request, VERSION, Zone};
 use protocol::programs::ClockRate;
@@ -21,6 +22,12 @@ const SERVER: u64 = 7;
 const START: u64 = 1_782_604_800;
 /// How often the counter counts in a millisecond.
 const PER_MS: u64 = 3_000_000;
+/// The same for a billionth of a second.
+const PER_NS: u64 = 3;
+/// The longest time that the timer runs, in billionths of a second.
+const HOUR: u64 = 3_600_000_000_000;
+/// The bit that the root program sets when a client has ended.
+const ENDED: u64 = 1;
 /// The registers for that date, as most computers have them: digits of 4 bits, 24 hours.
 const REGISTERS: [(u8, u8); 8] = [
     (0, 0x00),
@@ -33,20 +40,18 @@ const REGISTERS: [(u8, u8); 8] = [
     (11, 0x02),
 ];
 
-/// The chip and the counter on paper.
+/// The chip, the counter and the timer on paper.
 struct Paper {
     registers: [u8; 128],
     counter: u64,
     /// How often the date changes while somebody reads it.
     changes: u32,
-    /// Whether the line is up: the chip interrupts no more until somebody reads register 12.
-    is_up: bool,
-    /// Whether the kernel lets the next interrupt through.
-    is_open: bool,
-    /// An interrupt that has come in the meantime.
-    waits: bool,
-    /// How many signals the server still has to get.
-    signals: u32,
+    /// What the counter will show when the timer signals.
+    end: Option<u64>,
+    /// How much later than that the signal arrives, because something else runs.
+    delay: u64,
+    /// How often the server has set the timer.
+    calls: u32,
 }
 
 #[derive(Clone)]
@@ -59,68 +64,20 @@ impl Device for Shared {
             paper.changes -= 1;
             return paper.registers[10] | 0x80;
         }
-        if register == 12 {
-            paper.is_up = false;
-            return std::mem::take(&mut paper.registers[12]);
-        }
         paper.registers[usize::from(register)]
     }
 
-    fn write(&mut self, register: u8, value: u8) {
-        assert!([10, 11].contains(&register), "it never changes the date");
-        assert_eq!(
-            value & if register == 11 { 0x80 } else { 0 },
-            0,
-            "the date stands still"
-        );
+    /// As `docs/spec/devices.md` says: a new time replaces the old one.
+    fn set_timer(&mut self, nanoseconds: u64) {
+        assert_ne!(nanoseconds, 0, "that would end it without a signal");
         let mut paper = self.0.borrow_mut();
-        paper.registers[usize::from(register)] = value;
-        // A tick that the chip has noted before interrupts as soon as ticks are on.
-        if paper.is_ticking() && paper.registers[12] & 0x40 != 0 {
-            paper.registers[12] |= 0x80;
-            if !std::mem::replace(&mut paper.is_up, true) {
-                paper.interrupt();
-            }
-        }
-    }
-
-    fn acknowledge(&mut self) {
-        let mut paper = self.0.borrow_mut();
-        paper.is_open = true;
-        if std::mem::take(&mut paper.waits) {
-            paper.interrupt();
-        }
+        let end = paper.counter + nanoseconds.min(HOUR) * PER_NS + paper.delay;
+        paper.end = Some(end);
+        paper.calls += 1;
     }
 
     fn counter(&mut self) -> u64 {
         self.0.borrow().counter
-    }
-}
-
-impl Paper {
-    fn interrupt(&mut self) {
-        if std::mem::take(&mut self.is_open) {
-            self.signals += 1;
-        } else {
-            self.waits = true;
-        }
-    }
-
-    fn is_ticking(&self) -> bool {
-        self.registers[11] & 0x40 != 0
-    }
-
-    /// One 128th of a second passes at the chip.
-    fn tick(&mut self) {
-        // The chip notes it also if nobody wants to hear of it.
-        self.registers[12] |= 0x40;
-        if self.is_ticking() {
-            assert_eq!(self.registers[10] & 0xf, 9, "128 ticks in a second");
-            self.registers[12] |= 0xc0;
-            if !std::mem::replace(&mut self.is_up, true) {
-                self.interrupt();
-            }
-        }
     }
 }
 
@@ -130,10 +87,9 @@ impl Shared {
             registers: [0; 128],
             counter: 77,
             changes: 3,
-            is_up: true,
-            is_open: true,
-            waits: false,
-            signals: 0,
+            end: None,
+            delay: 0,
+            calls: 0,
         };
         for (register, value) in registers {
             paper.registers[usize::from(*register)] = *value;
@@ -141,25 +97,37 @@ impl Shared {
         Self(Rc::new(RefCell::new(paper)))
     }
 
-    /// Lets time pass, with a tick every 8 ms and all signals for the server.
-    fn pass<C: RootCalls>(&self, server: &StandIn<ClockServer<Self, C>, 31>, milliseconds: u64) {
-        for _ in 0..milliseconds {
-            let signals = {
-                let mut paper = self.0.borrow_mut();
-                paper.counter += PER_MS;
-                if (paper.counter / PER_MS).is_multiple_of(8) {
-                    paper.tick();
-                }
-                std::mem::take(&mut paper.signals)
-            };
-            for _ in 0..signals {
-                server.signal(1);
-            }
+    /// Lets time pass until the counter shows `until`, or until the timer signals. Returns
+    /// whether it has.
+    fn step<C: RootCalls>(&self, server: &StandIn<ClockServer<Self, C>, 31>, until: u64) -> bool {
+        let has_signalled = {
+            let mut paper = self.0.borrow_mut();
+            let end = paper.end.take_if(|end| *end <= until);
+            paper.counter = end.unwrap_or(until);
+            end.is_some()
+        };
+        if has_signalled {
+            server.signal(TIMER);
         }
+        has_signalled
     }
 
-    fn is_ticking(&self) -> bool {
-        self.0.borrow().is_ticking()
+    /// Lets time pass, with all signals for the server.
+    fn pass<C: RootCalls>(&self, server: &StandIn<ClockServer<Self, C>, 31>, milliseconds: u64) {
+        let until = self.now() + milliseconds * PER_MS;
+        while self.step(server, until) {}
+    }
+
+    fn now(&self) -> u64 {
+        self.0.borrow().counter
+    }
+
+    fn is_running(&self) -> bool {
+        self.0.borrow().end.is_some()
+    }
+
+    fn calls(&self) -> u32 {
+        self.0.borrow().calls
     }
 }
 
@@ -170,7 +138,7 @@ fn start<'a>(
 ) -> StandIn<ClockServer<Shared, impl RootCalls + 'a>, 31> {
     let mut slots = FreeSlots::new();
     // The program needs some for itself.
-    for _ in 0..34 {
+    for _ in 0..35 {
         slots.take().unwrap();
     }
     let rate = ClockRate {
@@ -214,11 +182,11 @@ fn the_example_of_the_page_works() {
     let pause = client.begin(sleep(1_500));
     device.pass(&server, 1_499);
     assert_eq!(pause.result(), None);
-    device.pass(&server, 9);
+    device.pass(&server, 1);
     assert_eq!(pause.result(), Some(Ok(Answer::Sleep)));
-    assert_eq!(client.ask(Request::Now), now(START + 1, 758_000_000));
+    assert_eq!(client.ask(Request::Now), now(START + 1, 750_000_000));
     // Nobody waits any more, and the server keeps nothing for the program.
-    assert!(!device.is_ticking());
+    assert_eq!((device.is_running(), device.calls()), (false, 1));
     let number = ProgramNumber::new(SERVER).unwrap();
     assert_eq!(root.server().watched(number), []);
 }
@@ -276,7 +244,7 @@ fn without_a_valid_date_time_begins_at_zero() {
 }
 
 #[test]
-fn without_a_steady_counter_the_chip_counts() {
+fn without_a_steady_counter_the_timer_counts() {
     let root = StandIn::root();
     let device = Shared::new(&REGISTERS);
     let server = start(&root, &device, false);
@@ -288,11 +256,131 @@ fn without_a_steady_counter_the_chip_counts() {
     device.0.borrow_mut().registers[0] = 0x03;
     assert_eq!(client.ask(Request::Now), now(START + 5, 0));
 
-    let pause = client.begin(sleep(100));
-    device.pass(&server, 100);
+    // Between two signals, the server cannot know how much time has passed. The counter tells
+    // nonsense.
+    let ended = |device: &Shared| {
+        let pause = client.begin(sleep(100));
+        for passed in 1..=200 {
+            device.pass(&server, 1);
+            if let Some(result) = pause.result() {
+                assert_eq!(result, Ok(Answer::Sleep));
+                return passed;
+            }
+        }
+        panic!("nobody wakes the program");
+    };
+    assert_eq!(ended(&device), 100);
+    assert!(!device.is_running(), "nobody waits");
+    // Another one waits already, and its 4 ms have begun 1 ms ago.
+    let other = server.client(32).begin(sleep(10_000));
+    device.pass(&server, 1);
+    assert_eq!(ended(&device), 103);
+    // An end of a program is no tick.
+    let pause = client.begin(sleep(20));
+    for _ in 0..50 {
+        server.signal(ENDED);
+    }
+    device.pass(&server, 19);
+    assert_eq!((pause.result(), other.result()), (None, None));
+}
+
+/// What is left can be less than a billionth of a second. It must not become 0, which would end
+/// the time.
+#[test]
+fn the_smallest_rest_gets_a_signal() {
+    let root = StandIn::root();
+    let device = Shared::new(&REGISTERS);
+    let server = start(&root, &device, true);
+    let first = server.client(31).begin(sleep(5));
+    device.0.borrow_mut().counter += 1;
+    let second = server.client(32).begin(sleep(5));
+    assert!(device.step(&server, u64::MAX));
+    assert_eq!(
+        (first.result(), second.result()),
+        (Some(Ok(Answer::Sleep)), None)
+    );
+    assert!(device.step(&server, u64::MAX));
+    assert_eq!(second.result(), Some(Ok(Answer::Sleep)));
+}
+
+/// The timer signals after an hour at the latest, and a pause can last 49 days.
+#[test]
+fn a_long_pause_needs_several_signals() {
+    let root = StandIn::root();
+    let device = Shared::new(&REGISTERS);
+    let server = start(&root, &device, true);
+    let pause = server.client(31).begin(sleep(u32::MAX));
+    device.pass(&server, u64::from(u32::MAX) - 1);
     assert_eq!(pause.result(), None);
-    device.pass(&server, 17);
+    device.pass(&server, 1);
     assert_eq!(pause.result(), Some(Ok(Answer::Sleep)));
+    // 1,193 whole hours and a rest.
+    assert_eq!(device.calls(), 1_194);
+}
+
+/// The disk driver sets an alarm of 5 seconds for each request, and ends it soon. Nearly all of
+/// them need no call to the kernel.
+#[test]
+fn alarms_that_are_ended_cost_almost_nothing() {
+    let root = StandIn::root();
+    let device = Shared::new(&REGISTERS);
+    let server = start(&root, &device, true);
+    let client = server.client(31);
+    let notification = server.notification();
+    let listen = Request::Listen { notification };
+    assert_eq!(client.ask(listen), Ok(Answer::Listen));
+    for _ in 0..10_000 {
+        assert_eq!(client.ask(alarm(5_000)), Ok(Answer::Alarm));
+        device.pass(&server, 1);
+        assert_eq!(client.ask(alarm(0)), Ok(Answer::Alarm));
+    }
+    // In 10 seconds: one at the start, and one or two after signals that found an alarm.
+    assert!(device.calls() <= 3, "{}", device.calls());
+    assert_eq!(server.signals(notification), 1);
+
+    // One that is due earlier does not wait for the old time.
+    let calls = device.calls();
+    let pause = server.client(32).begin(sleep(2));
+    assert_eq!(device.calls(), calls + 1);
+    device.pass(&server, 2);
+    assert_eq!(pause.result(), Some(Ok(Answer::Sleep)));
+    // The alarm that really comes is right all the same.
+    assert_eq!(client.ask(alarm(5_000)), Ok(Answer::Alarm));
+    device.pass(&server, 4_999);
+    assert_eq!(server.signals(notification), 1);
+    device.pass(&server, 1);
+    assert_eq!(server.signals(notification), 2);
+    // Nobody waits, so the server asks no more.
+    let calls = device.calls();
+    device.pass(&server, 100_000);
+    assert_eq!((device.is_running(), device.calls()), (false, calls));
+}
+
+/// A signal and a new time can cross each other: the timer has signalled, but the server first
+/// handles a request that sets it anew.
+#[test]
+fn a_signal_from_before_wakes_nobody_early() {
+    let root = StandIn::root();
+    let device = Shared::new(&REGISTERS);
+    let server = start(&root, &device, true);
+    let [first, second] = [31, 32].map(|number| server.client(number));
+    let long = first.begin(sleep(10));
+    device.pass(&server, 1);
+    let short = second.begin(sleep(5));
+    server.signal(TIMER);
+    assert_eq!((long.result(), short.result()), (None, None));
+    device.pass(&server, 4);
+    assert_eq!(short.result(), None);
+    device.pass(&server, 1);
+    assert_eq!(
+        (long.result(), short.result()),
+        (None, Some(Ok(Answer::Sleep)))
+    );
+    // Both signals are one, together with the end of a program.
+    device.0.borrow_mut().end = None;
+    device.0.borrow_mut().counter += 4 * PER_MS;
+    server.signal(TIMER | ENDED);
+    assert_eq!(long.result(), Some(Ok(Answer::Sleep)));
 }
 
 #[test]
@@ -314,9 +402,9 @@ fn thirty_programs_can_sleep_and_others_not() {
 
     // One of them ends, which makes room.
     root.end(101);
-    server.signal(1);
+    server.signal(ENDED);
     let instead = late.begin(sleep(20));
-    device.pass(&server, 28);
+    device.pass(&server, 20);
     for pause in pauses.iter().skip(2).chain([&again, &instead]) {
         assert_eq!(pause.result(), Some(Ok(Answer::Sleep)));
     }
@@ -342,23 +430,21 @@ fn an_alarm_signals_once_and_a_new_one_replaces_it() {
     assert_eq!(client.ask(alarm(100)), Ok(Answer::Alarm));
     device.pass(&server, 99);
     assert_eq!(server.signals(notification), 1);
-    device.pass(&server, 9);
+    device.pass(&server, 1);
     assert_eq!(server.signals(notification), 2);
-    assert!(!device.is_ticking());
     device.pass(&server, 300);
     assert_eq!(server.signals(notification), 2);
 
     // 0 ends it.
     assert_eq!(client.ask(alarm(10)), Ok(Answer::Alarm));
     assert_eq!(client.ask(alarm(0)), Ok(Answer::Alarm));
-    assert!(!device.is_ticking());
     device.pass(&server, 30);
     assert_eq!(server.signals(notification), 2);
 
     // It can also sleep in the meantime. That does not end the alarm.
     assert_eq!(client.ask(alarm(50)), Ok(Answer::Alarm));
     let pause = client.begin(sleep(10));
-    device.pass(&server, 58);
+    device.pass(&server, 50);
     assert_eq!(
         (pause.result(), server.signals(notification)),
         (Some(Ok(Answer::Sleep)), 3)
@@ -367,7 +453,7 @@ fn an_alarm_signals_once_and_a_new_one_replaces_it() {
     // A Notification that is taken back is forgotten.
     assert_eq!(client.ask(alarm(10)), Ok(Answer::Alarm));
     server.revoke(notification);
-    device.pass(&server, 18);
+    device.pass(&server, 10);
     assert_eq!(client.ask(alarm(10)), failure(Error::NotAllowed));
     assert_eq!(server.held(notification), 0);
 }
@@ -400,7 +486,7 @@ fn sixty_four_programs_can_listen() {
     let pauses: Vec<_> = (300..300 + MAX_SLEEPING as u64)
         .map(|program| server.client(program).begin(sleep(5)))
         .collect();
-    device.pass(&server, 13);
+    device.pass(&server, 5);
     assert!(
         pauses
             .iter()
@@ -409,24 +495,25 @@ fn sixty_four_programs_can_listen() {
 
     // Its place is free after the end of a program.
     root.end(101);
-    server.signal(1);
+    server.signal(ENDED);
     assert_eq!(server.held(notifications[1]), 0);
     assert_eq!(listen(0, 200), Ok(Answer::Listen));
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
+    /// Until the counter shows so much more. Mostly, this is no whole number of anything.
     Pass(u64),
-    Sleep(u64, u32),
-    Alarm(u64, u32),
-    End(u64),
+    Sleep(usize, u32),
+    Alarm(usize, u32),
+    End(usize),
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let program = 0_u64..6;
+    let program = 0_usize..6;
     let pause = prop_oneof![0_u32..5, 0_u32..200];
     let step = prop_oneof![
-        3 => (0_u64..60).prop_map(Step::Pass),
+        3 => (0..60 * PER_MS).prop_map(Step::Pass),
         3 => (program.clone(), pause.clone()).prop_map(|(a, b)| Step::Sleep(a, b)),
         3 => (program.clone(), pause).prop_map(|(a, b)| Step::Alarm(a, b)),
         1 => program.prop_map(Step::End),
@@ -434,82 +521,104 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 0..60)
 }
 
+/// How late signals arrive.
+fn delays() -> impl Strategy<Value = u64> {
+    prop_oneof![Just(0), 0..3 * PER_MS]
+}
+
+/// A program that sleeps, has an alarm, or both. The moments are those of the counter.
+struct Sleeper<P> {
+    number: u64,
+    pause: Option<(P, u64)>,
+    notification: SlotName,
+    alarm: Option<u64>,
+    /// How often its Notification has been signalled.
+    signals: u64,
+}
+
 proptest! {
-    /// Nobody wakes early, or more than one tick late. With an unsteady counter, it can be two
-    /// ticks, because the first one may come at once.
+    /// Nobody wakes early. With a steady counter, everybody wakes when the signal arrives that
+    /// belongs to the pause. Otherwise, it is at most 8 ms later than the pause ends.
     #[test]
-    fn everybody_wakes_in_time(steps in steps(), is_steady: bool) {
+    fn everybody_wakes_in_time(steps in steps(), is_steady: bool, delay in delays()) {
         let root = StandIn::root();
         let device = Shared::new(&REGISTERS);
+        // Without a steady counter, each tick is late, so there is no simple limit.
+        let delay = if is_steady { delay } else { 0 };
+        device.0.borrow_mut().delay = delay;
         let server = start(&root, &device, is_steady);
-        let latest = if is_steady { 8 } else { 24 };
-        let mut time = 0;
-        // For each place: its number, its pause, its Notification, its alarm and its signals.
-        let mut programs: Vec<_> = (0..6).map(|index| {
+        // The time until the signal is rounded up to billionths of a second.
+        let latest = if is_steady { delay + PER_NS } else { 8 * PER_MS };
+        let new = |number| {
             let notification = server.notification();
-            let number = 100 + index;
             server.client(number).ask(Request::Listen { notification }).unwrap();
-            (number, None, notification, None, 1)
-        }).collect();
+            Sleeper { number, pause: None, notification, alarm: None, signals: 1 }
+        };
+        let mut programs: Vec<_> = (100..106).map(new).collect();
         let mut next = 200;
         for step in steps {
-            let mut passing = 0;
+            let now = device.now();
+            let mut until = now;
             match step {
-                Step::Pass(milliseconds) => passing = milliseconds,
+                Step::Pass(counts) => until += counts,
                 Step::Sleep(index, milliseconds) => {
-                    let program = &mut programs[index as usize];
-                    let pause = server.client(program.0).begin(sleep(milliseconds));
-                    program.1 = Some((pause, time + u64::from(milliseconds)));
+                    let program = &mut programs[index];
+                    let pause = server.client(program.number).begin(sleep(milliseconds));
+                    program.pause = Some((pause, now + u64::from(milliseconds) * PER_MS));
                 }
                 Step::Alarm(index, milliseconds) => {
-                    let program = &mut programs[index as usize];
+                    let program = &mut programs[index];
                     // A program that waits cannot ask anything without giving that up.
-                    program.1 = None;
-                    prop_assert_eq!(server.client(program.0).ask(alarm(milliseconds)), Ok(Answer::Alarm));
-                    program.3 = (milliseconds > 0).then_some(time + u64::from(milliseconds));
+                    program.pause = None;
+                    let answer = server.client(program.number).ask(alarm(milliseconds));
+                    prop_assert_eq!(answer, Ok(Answer::Alarm));
+                    let end = now + u64::from(milliseconds) * PER_MS;
+                    program.alarm = (milliseconds > 0).then_some(end);
                 }
                 Step::End(index) => {
-                    let program = &mut programs[index as usize];
-                    root.end(program.0);
-                    server.signal(1);
-                    prop_assert_eq!(server.held(program.2), 0);
-                    let notification = server.notification();
-                    server.client(next).ask(Request::Listen { notification }).unwrap();
-                    *program = (next, None, notification, None, 1);
+                    let program = &mut programs[index];
+                    root.end(program.number);
+                    server.signal(ENDED);
+                    prop_assert_eq!(server.held(program.notification), 0);
+                    *program = new(next);
                     next += 1;
                 }
             }
-            // Any signal wakes the server, so somebody who is due can also wake without a tick.
-            for passed in 0..=passing {
-                if passed > 0 {
-                    device.pass(&server, 1);
-                    time += 1;
-                }
-                for (_, pause, notification, alarm, signals) in &mut programs {
-                    if let Some((kept, due)) = pause {
-                        if let Some(result) = kept.result() {
+            // After each signal, it must be clear who has woken.
+            loop {
+                let has_signalled = device.step(&server, until);
+                let now = device.now();
+                for program in &mut programs {
+                    if let Some((pause, due)) = &program.pause {
+                        if let Some(result) = pause.result() {
                             prop_assert_eq!(result, Ok(Answer::Sleep));
-                            prop_assert!(*due <= time);
-                            *pause = None;
+                            prop_assert!(*due <= now);
+                            program.pause = None;
                         } else {
-                            prop_assert!(time < *due + latest);
+                            prop_assert!(now <= *due + latest);
                         }
                     }
-                    let now = server.signals(*notification);
-                    if now == *signals {
-                        prop_assert!(alarm.is_none_or(|due| time < due + latest));
+                    let signals = server.signals(program.notification);
+                    if signals == program.signals {
+                        prop_assert!(program.alarm.is_none_or(|due| now <= due + latest));
                     } else {
-                        prop_assert_eq!(now, *signals + 1);
-                        prop_assert!(alarm.is_some_and(|due| due <= time));
-                        (*alarm, *signals) = (None, now);
+                        prop_assert_eq!(signals, program.signals + 1);
+                        prop_assert!(program.alarm.is_some_and(|due| due <= now));
+                        (program.alarm, program.signals) = (None, signals);
                     }
                 }
+                if !has_signalled {
+                    break;
+                }
             }
-            let waits = programs.iter().any(|(_, pause, _, alarm, _)| {
-                alarm.is_some() || pause.as_ref().is_some_and(|(kept, _)| kept.result().is_none())
+            let waits = programs.iter().any(|program| {
+                program.alarm.is_some() || program.pause.is_some()
             });
-            prop_assert_eq!(device.is_ticking(), waits);
+            prop_assert!(device.is_running() || !waits);
         }
+        // Later, nobody waits any more. Then the server asks for no time.
+        device.pass(&server, 250);
+        prop_assert!(!device.is_running());
     }
 }
 

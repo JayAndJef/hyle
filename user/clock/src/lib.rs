@@ -3,15 +3,20 @@
 //! | File | Has |
 //! |---|---|
 //! | `src/lib.rs` | The server as a `struct`, which makes no system call |
-//! | `src/chip.rs` | Reading the date from the clock chip, and its ticks |
+//! | `src/chip.rs` | Reading the date from the clock chip |
 //! | `src/date.rs` | Turning a date into seconds since 1970 |
-//! | `src/time.rs` | What time it is, from the chip and the counter of the processor |
+//! | `src/time.rs` | What time it is, and when the kernel's timer must signal |
 //! | `src/bin/server.rs` | The program around the server, with the real devices |
 //! | `tests/server.rs` | Its tests, for any system |
 //!
-//! **Waiting** works with the ticks of the chip, 128 in a second. They run only while somebody
-//! waits. At each tick, the server looks who is due. So nothing has to be sorted, and the
-//! longest list has 94 programs.
+//! **Waiting** works with the timer of the kernel, which has only one time running. So the
+//! server asks for a signal at the moment when the next of its clients is due. At each signal,
+//! it looks at all of them. So nothing has to be sorted, and the longest list has 94 programs.
+//!
+//! **A time that nobody needs any more goes on.** The server asks the kernel only if somebody is
+//! due earlier than the signal comes. Many programs set an alarm for something that hardly ever
+//! happens, and end it again soon. That costs one signal without a reason after a while, instead
+//! of two calls each time.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -19,7 +24,7 @@ mod chip;
 mod date;
 mod time;
 
-pub use chip::Device;
+pub use time::{Device, TIMER};
 
 use core::mem;
 
@@ -50,14 +55,15 @@ struct Client {
 }
 
 impl Client {
-    /// Returns whether it needs the ticks.
-    const fn waits(&self) -> bool {
-        self.sleep.is_some() || self.alarm.is_some()
+    /// Returns when it is due next, if it waits.
+    fn due(&self) -> Option<Pause> {
+        let sleep = self.sleep.as_ref().map(|(_, pause)| *pause);
+        [sleep, self.alarm].into_iter().flatten().min()
     }
 }
 
-/// The server. `D` is the chip with the counter, and `C` the kernel, or their stand-ins in a
-/// test.
+/// The server. `D` is the chip with the counter and the timer, and `C` the kernel, or their
+/// stand-ins in a test.
 #[derive(Debug)]
 pub struct ClockServer<D, C = SystemCalls> {
     /// The date and the pauses.
@@ -71,8 +77,9 @@ pub struct ClockServer<D, C = SystemCalls> {
 }
 
 impl<D: Device, C: RootCalls> ClockServer<D, C> {
-    /// Reads the date. The root program signals `notification` when a client ends, and the
-    /// kernel when there is a tick. The server takes the slots for its clients out of `slots`.
+    /// Reads the date. The root program signals `notification` when a client ends. The timer
+    /// signals the same one with the badge [`TIMER`], and the other signal must not have this
+    /// bit. The server takes the slots for its clients out of `slots`.
     ///
     /// # Errors
     /// As for [`Root::listen`].
@@ -181,7 +188,7 @@ impl<D: Device, C: RootCalls> ClockServer<D, C> {
                     self.slots.give_back(slot);
                 }
             }
-            if !client.waits() && client.notification.is_none() {
+            if client.due().is_none() && client.notification.is_none() {
                 *idle = Some(program);
             }
         }
@@ -190,10 +197,11 @@ impl<D: Device, C: RootCalls> ClockServer<D, C> {
         }
     }
 
-    /// Lets the chip tick exactly while somebody waits.
-    fn set_ticking(&mut self) {
-        let somebody_waits = self.clients.iter().any(Client::waits);
-        self.time.set_ticking(somebody_waits);
+    /// Makes sure that a signal comes when the next client is due.
+    fn ask_for_signal(&mut self) {
+        if let Some(next) = self.clients.iter().filter_map(Client::due).min() {
+            self.time.signal_at(next);
+        }
     }
 }
 
@@ -210,13 +218,13 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
             Request::Now => Answer::Now(self.time.now()),
             Request::Sleep { milliseconds } => {
                 let outcome = self.sleep(milliseconds, call);
-                self.set_ticking();
+                self.ask_for_signal();
                 return outcome;
             }
             Request::Listen { .. } => self.listen(call)?,
             Request::Alarm { milliseconds } => {
                 let answer = self.alarm(call.client(), milliseconds)?;
-                self.set_ticking();
+                self.ask_for_signal();
                 answer
             }
             Request::Zone => Answer::Zone(self.zone),
@@ -231,7 +239,7 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
         Ok(Outcome::Answer(answer))
     }
 
-    fn signal(&mut self, _bits: u64, context: &mut Context<'_, Request>) {
+    fn signal(&mut self, bits: u64, context: &mut Context<'_, Request>) {
         let slots = &mut self.slots;
         self.clients.forget_ended(|_, client| {
             if let Some((kept, _)) = client.sleep {
@@ -243,9 +251,11 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
                 slots.give_back(slot);
             }
         });
-        self.time.take_ticks();
+        if bits & TIMER != 0 {
+            self.time.has_signalled();
+        }
         self.wake(context);
-        self.set_ticking();
+        self.ask_for_signal();
     }
 
     fn given_up(&mut self, client: ProgramNumber) {
@@ -256,6 +266,5 @@ impl<D: Device, C: RootCalls> Server for ClockServer<D, C> {
         {
             self.clients.forget(client);
         }
-        self.set_ticking();
     }
 }

@@ -20,7 +20,9 @@ mod devices;
 mod maps;
 mod messages;
 mod servers;
+mod shares;
 mod threads;
+mod timer;
 mod vectors;
 
 program!(main);
@@ -55,7 +57,9 @@ fn main(info: &'static BootInfo) -> ! {
     threads::run(info);
     messages::run();
     servers::run();
+    shares::run(info);
     devices::run(info);
+    timer::run(info);
     vectors::run(info);
     say!("ktest: passed");
     kernel::debug_exit(true)

@@ -1,7 +1,7 @@
 //! Single instructions that read or change the state of the CPU.
 
 use core::arch::asm;
-use core::arch::x86_64::{__cpuid, __cpuid_count};
+use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 
 use crate::cell::KernelCell;
 
@@ -162,6 +162,12 @@ pub fn speeds() -> Option<Speeds> {
         // The product of two numbers of 32 bits fits.
         counter: clock * factor / divisor,
     })
+}
+
+/// Reads the CPU's counter.
+pub fn read_counter() -> u64 {
+    // SAFETY: every CPU with 64-bit mode has it, and reading it has no side effect.
+    unsafe { _rdtsc() }
 }
 
 /// Reports whether the CPU promises that the counter always runs at the same speed.

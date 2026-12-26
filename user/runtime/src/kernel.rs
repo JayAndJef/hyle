@@ -400,6 +400,22 @@ pub fn message_of(interrupts: SlotName, number: u64) -> Result<(u64, u64), Error
     returning_call(number::MESSAGE_OF, [interrupts.raw(), number, 0, 0])
 }
 
+/// Asks for one signal from the timer, at the earliest after this many billionths of a second.
+/// It replaces the one asked for before, and 0 only ends that one. More than one hour counts as
+/// one hour.
+///
+/// The signal goes to the Notification that is [connected](bind) with the number of the timer,
+/// which is 176. It needs no [`acknowledge`].
+///
+/// # Errors
+/// As the specification of `set_timer` says.
+pub fn set_timer(interrupts: SlotName, number: u64, nanoseconds: u64) -> Result<(), Error> {
+    call(
+        number::SET_TIMER,
+        [interrupts.raw(), number, nanoseconds, 0, 0],
+    )
+}
+
 /// Reads 1, 2 or 4 bytes from a port.
 ///
 /// # Errors
@@ -414,6 +430,35 @@ pub fn port_in(ports: SlotName, port: u64, size: u64) -> Result<u64, Error> {
 /// As the specification of `port_out` says.
 pub fn port_out(ports: SlotName, port: u64, size: u64, value: u64) -> Result<(), Error> {
     call(number::PORT_OUT, [ports.raw(), port, size, value, 0])
+}
+
+/// Gives a share its amount, in thousandths of the processor's time. All Threads that used
+/// it before lose it.
+///
+/// # Errors
+/// As the specification of `set_share` says.
+pub fn set_share(shares: SlotName, number: u64, amount: u64) -> Result<(), Error> {
+    call(number::SET_SHARE, [shares.raw(), number, amount, 0, 0])
+}
+
+/// Lets a Thread use a share.
+///
+/// # Errors
+/// As the specification of `use_share` says.
+pub fn use_share(thread: SlotName, shares: SlotName, number: u64) -> Result<(), Error> {
+    call(
+        number::USE_SHARE,
+        [thread.raw(), shares.raw(), number, 0, 0],
+    )
+}
+
+/// Returns how long the Threads have run for which a share stands, in nanoseconds since
+/// [`set_share`].
+///
+/// # Errors
+/// As the specification of `time_used` says.
+pub fn time_used(shares: SlotName, number: u64) -> Result<u64, Error> {
+    returning_call(number::TIME_USED, [shares.raw(), number, 0, 0]).map(|(time, _)| time)
 }
 
 /// Reads the counter of the processor. [`clock_rate`](crate::root::Root::clock_rate) says how

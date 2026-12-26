@@ -9,8 +9,8 @@ use protocol::memory::{
     MAP_START, Pages, SharedAccess,
 };
 use protocol::programs::{
-    self, Ending, Interrupt, PciArea, Permission, PortRange, Priority, ProgramState, Screen,
-    StartAddress,
+    self, Amount, Ending, Interrupt, PciArea, Permission, PortRange, Priority, ProgramState,
+    Screen, StartAddress,
 };
 use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::buffer::OutsideBuffer;
@@ -292,7 +292,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 3)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 4)));
 }
 
 #[test]
@@ -430,7 +430,7 @@ fn only_init_gives_interrupts_and_only_four() {
     assert_eq!(result, refused(Error::NotAllowed));
     let result = other.give_interrupt(first, interrupt(1));
     assert_eq!(result, refused(Error::NotFound));
-    let numbers = [12, 1, 175, 0].map(interrupt);
+    let numbers = [12, 1, 176, 0].map(interrupt);
     for number in numbers {
         assert_eq!(init.give_interrupt(first, number), Ok(()));
         let twice = init.give_interrupt(first, number);
@@ -446,6 +446,55 @@ fn only_init_gives_interrupts_and_only_four() {
         .unwrap();
     let late = init.give_interrupt(third, interrupt(1));
     assert_eq!(late, refused(Error::NotAllowed));
+}
+
+#[test]
+fn only_init_gives_shares_and_a_family_uses_the_same_one() {
+    let stand_in = StandIn::root();
+    let [init, other] = [1, 7].map(|n| Root::with_calls(stand_in.client(n)));
+    let limit = memory::Limit::new(1000).unwrap();
+    let small = memory::Limit::new(100).unwrap();
+    let priority = Priority::new(5).unwrap();
+    let start = StartAddress::new(0x40_0000).unwrap();
+    let amount = |amount| Amount::new(amount).unwrap();
+    let refused = |error| Err(failure(error));
+    let first = init.create(limit, priority, false).unwrap();
+    let foreign = other.create(limit, priority, false).unwrap();
+    let time = |program| {
+        let time = init.time_of(program).unwrap()?;
+        Some((time.owner, time.amount.get(), time.nanoseconds))
+    };
+
+    let result = other.give_share(foreign, amount(1));
+    assert_eq!(result, refused(Error::NotAllowed));
+    let result = init.give_share(foreign, amount(1));
+    assert_eq!(result, refused(Error::NotFound));
+    assert_eq!(time(first), Some((number(1), 20, 0)));
+    assert_eq!(init.give_share(first, amount(900)), Ok(()));
+    let twice = init.give_share(first, amount(1000));
+    assert_eq!(twice, refused(Error::AlreadyExists));
+    init.begin(first, start, 0).unwrap();
+    let late = init.give_share(first, amount(1));
+    assert_eq!(late, refused(Error::NotAllowed));
+
+    let shell = Root::with_calls(stand_in.client(first.get()));
+    let tool = shell.create(small, priority, false).unwrap();
+    stand_in.server().run(tool, 5);
+    stand_in.server().run(first, 6);
+    assert_eq!(time(tool), Some((first, 900, 11)));
+    assert_eq!(time(first), Some((first, 900, 11)));
+    let blind = shell.time_of(first);
+    assert_eq!(blind, Err(failure(Error::NotAllowed)));
+    assert_eq!(init.time_of(number(77)), Err(failure(Error::NotFound)));
+
+    let next = init.create(small, priority, false).unwrap();
+    let result = init.give_share(next, amount(21));
+    assert_eq!(result, refused(Error::LimitReached));
+    assert_eq!(stand_in.server().time(next), None);
+    init.stop(first).unwrap();
+    assert_eq!(time(first), None);
+    assert_eq!(init.give_share(next, amount(920)), Ok(()));
+    assert_eq!(stand_in.server().time(next), Some(amount(920)));
 }
 
 /// The example about limits in `docs/spec/process-server.md`.

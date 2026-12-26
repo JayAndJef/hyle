@@ -6,6 +6,7 @@
 //! | `probe power` | Asks the power server for something harmless, which must fail |
 //! | `probe files` | Starts itself in a folder that it must not be able to leave |
 //! | `probe crash-terminal` | Makes the terminal crash, if that was built for it |
+//! | `probe hang-terminal` | Lets the terminal compute without end, in the same way |
 //!
 //! It starts itself with three other words, which are of no use in the shell: `caged`, `inner`
 //! and `stranger`.
@@ -37,6 +38,9 @@ const COPY: &str = "/probe";
 /// Something at which the test of the whole system makes a terminal crash.
 const CRASH: &str = "\u{1b}[666z";
 
+/// Something at which it computes without end.
+const HANG: &str = "\u{1b}[667z";
+
 /// Carries out what the second word says.
 fn main(command: &'static Command, words: Words<'static>) -> u64 {
     let mut words = words.skip(1);
@@ -50,6 +54,10 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
             print!("{CRASH}");
             Ok(0)
         }
+        Some("hang-terminal") => {
+            print!("{HANG}");
+            Ok(0)
+        }
         // The codes say which check has failed. Nobody can print in there.
         Some("caged") => {
             Ok(look_around(command).map_or_else(|code| code, |()| start_more(command)))
@@ -57,7 +65,9 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
         Some("inner") => Ok(look_around(command).map_or_else(|code| code, |()| 0)),
         Some("stranger") => Ok(u64::from(read(command, COPY).is_ok())),
         _ => {
-            eprintln!("probe: one of these is missing: power, files, crash-terminal");
+            eprintln!(
+                "probe: one of these is missing: power, files, crash-terminal, hang-terminal"
+            );
             Ok(1)
         }
     };

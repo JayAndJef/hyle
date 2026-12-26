@@ -68,6 +68,7 @@ pub(crate) const MACHINE: Machine = Machine {
         large: 1048,
         initial: [(5, 0x1f80), (64, 0x037f << 32)],
     },
+    ticks_per_second: 100_000,
     turn: 1000,
     message_address: 0xfee0_3000,
     first_vector: 64,
@@ -79,6 +80,30 @@ pub(crate) const START: u64 = 0x40_0000;
 /// The start of the Untyped of 256 KiB that a program made by [`with_program`]
 /// holds.
 pub(crate) const RAM: u64 = START + 0x4_0000;
+
+/// The most that [`Charge::charge`] lets pass: far more than any turn. After the largest
+/// number of 64 bits, no time could pass any more.
+const LONG: u64 = 1 << 40;
+
+/// The time as a difference. [`Core`] itself gets the time since boot.
+pub(crate) trait Charge {
+    /// Lets this much time pass, which the current Thread uses.
+    fn charge(&mut self, used: u64);
+
+    /// Returns the time until the deadline, which is the rest of the current Thread's
+    /// turn.
+    fn time_left(&self) -> Option<u64>;
+}
+
+impl Charge for Core {
+    fn charge(&mut self, used: u64) {
+        self.advance(self.now() + used.min(LONG));
+    }
+
+    fn time_left(&self) -> Option<u64> {
+        self.deadline().map(|deadline| deadline - self.now())
+    }
+}
 
 pub(crate) fn steps(steps: u32) -> Budget {
     Budget::new(NonZeroU32::new(steps).unwrap())
@@ -147,6 +172,12 @@ pub(crate) const CONNECTIONS: u64 = START + 0xc000;
 pub(crate) const INTERRUPTS: u64 = 60;
 pub(crate) const PORTS: u64 = 61;
 
+/// Where [`Program::add_shares`] puts the RAM for the queues.
+pub(crate) const QUEUES: u64 = START + 0x1_0000;
+
+/// The slot with the capability that [`Program::add_shares`] makes.
+pub(crate) const SHARES: u64 = 59;
+
 /// A computer with 24 lines, as QEMU has them: number 0 arrives on line 2, so there
 /// is no number 2.
 pub(crate) fn sources() -> [Source; Interrupt::COUNT] {
@@ -155,6 +186,7 @@ pub(crate) fn sources() -> [Source; Interrupt::COUNT] {
     sources[2] = Source::Missing;
     sources[16..24].fill(Source::StaysActive);
     sources[128..].fill(Source::Message);
+    sources[176] = Source::Timer;
     sources
 }
 
@@ -224,6 +256,12 @@ impl Program {
         self.core.boot_interrupts(table, sources());
         let (interrupts, ports) = (self.slot(INTERRUPTS), self.slot(PORTS));
         self.core.boot_ranges(interrupts, ports);
+    }
+
+    /// Puts the capability for all shares into the slot [`SHARES`].
+    pub(crate) fn add_shares(&mut self) {
+        let slot = self.slot(SHARES);
+        self.core.boot_shares(slot, PhysAddr::new(QUEUES));
     }
 
     /// Makes three PageTables in the slots from `first` on, and maps them on the

@@ -22,6 +22,7 @@ pub mod boot;
 mod bytes;
 pub mod calls;
 pub mod cap;
+pub mod clock;
 mod container;
 pub mod device;
 pub mod elf;
@@ -35,6 +36,12 @@ pub mod mem;
 mod message;
 pub mod ops;
 mod paging;
+#[cfg(test)]
+mod paper;
+mod queue;
+mod request;
+mod ring;
+pub mod share;
 pub mod slot;
 #[cfg(test)]
 mod testing;

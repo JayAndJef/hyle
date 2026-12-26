@@ -5,8 +5,9 @@ use core::num::NonZeroU64;
 use abi::SlotName;
 use protocol::memory::{Access, Address, DeviceRange, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Overview, PciArea,
-    Permission, PortRange, Priority, ProgramNote, Request, Screen, SourceAddress, StartAddress,
+    Amount, Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Overview,
+    PciArea, Permission, PortRange, Priority, ProgramNote, Request, Screen, SourceAddress,
+    StartAddress, TimeNote,
 };
 use protocol::{Argument, Error, Failure, Name, ProgramNumber};
 
@@ -757,6 +758,52 @@ impl<C: RootCalls> Root<C> {
         let program = program.get();
         match self.connection.ask(&Request::DeviceIsOff { program })? {
             Answer::DeviceIsOff { pages } => Ok(pages),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Gives a new program a share of the processor's time of its own. All that it starts use
+    /// it too. Without one, a program uses that of its creator.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
+    ///   `init`.
+    /// - [`Error::AlreadyExists`] if it has a share already.
+    /// - [`Error::LimitReached`] if all programs with a share would have more than 920
+    ///   thousandths together, or if 62 have one. A share ends when its program is cleaned up,
+    ///   which [`wait`](Self::wait) waits for.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use protocol::ProgramNumber;
+    /// use protocol::programs::Amount;
+    /// use runtime::root::Root;
+    ///
+    /// # let new_program = ProgramNumber::new(2).unwrap();
+    /// // An eighth of the time.
+    /// Root::new().give_share(new_program, Amount::new(125).unwrap())?;
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn give_share(&self, program: ProgramNumber, amount: Amount) -> Result<(), Failure> {
+        self.done(&Request::GiveShare {
+            program: program.get(),
+            amount,
+        })
+    }
+
+    /// Returns whose share of the processor's time a program uses, and for how long all
+    /// programs with this share have run. `None` if it has ended.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotAllowed`] if this program may not look at others.
+    /// - [`Error::NotFound`] if there is no such program.
+    pub fn time_of(&self, program: ProgramNumber) -> Result<Option<TimeNote>, Failure> {
+        let program = program.get();
+        match self.connection.ask(&Request::TimeOf { program })? {
+            Answer::TimeOf { time } => Ok(time),
             _ => Err(OTHER_ANSWER),
         }
     }

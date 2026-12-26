@@ -49,8 +49,8 @@ pub const FIRST_PORT: u64 = 0x70;
 /// How many ports it needs from there on.
 pub const PORT_COUNT: u64 = 2;
 
-/// The interrupt that it needs.
-pub const INTERRUPT: u64 = 8;
+/// The interrupt that it needs: the timer of the kernel.
+pub const INTERRUPT: u64 = 176;
 
 /// How many billionths a second has.
 const BILLION: u64 = 1_000_000_000;

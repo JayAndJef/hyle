@@ -133,6 +133,8 @@ pub(super) struct Program {
     /// Its name from `set_name`, as the words of an answer.
     name: [u64; 3],
     inspects: bool,
+    /// Its own share of the processor's time: the amount, and how long it was used.
+    time: Option<(u64, u64)>,
     /// Its ranges of device memory.
     devices: Vec<Device>,
     /// How many ranges it can have at most, of all kinds. Neighbours can be one.
@@ -261,6 +263,7 @@ impl Model {
         init.has_begun = true;
         init.name = Name::new("init").unwrap().words();
         init.inspects = true;
+        init.time = Some((20, 0));
         init.own = Own {
             least: super::INIT_PAGES,
             most: super::INIT_PAGES,
@@ -297,6 +300,7 @@ impl Model {
             waits: None,
             name: [0; 3],
             inspects: false,
+            time: None,
             devices: Vec::new(),
             ranges: 0,
         };
@@ -715,7 +719,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 3, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 4, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -987,6 +991,38 @@ impl Model {
                 }
             }
             Request::DeviceIsOff { program } => self.device_is_off(who, program, reply),
+            Request::GiveShare { program, amount } => {
+                let shares = self.given_amounts();
+                let sum: u64 = shares.iter().sum::<u64>() + amount.get();
+                let expected = match self.new_child(who, program) {
+                    Err(error) => fails(error),
+                    Ok(()) if who != 1 => fails(Error::NotAllowed),
+                    Ok(()) if self.programs[&program].time.is_some() => fails(Error::AlreadyExists),
+                    Ok(()) if sum > 920 || shares.len() == 62 => fails(Error::LimitReached),
+                    Ok(()) => done,
+                };
+                Self::check(reply, &[expected]);
+                if reply == done {
+                    self.program(program).time = Some((amount.get(), 0));
+                }
+            }
+            Request::TimeOf { .. } if !self.programs[&who].inspects => {
+                Self::check(reply, &[fails(Error::NotAllowed)]);
+            }
+            Request::TimeOf { program } => {
+                let mut allowed = Vec::new();
+                if self.programs.contains_key(&program) {
+                    let words = self.owner_of_time(program).map_or([0; 4], |owner| {
+                        let (amount, used) = self.programs[&owner].time.unwrap();
+                        [owner, amount, used, 0]
+                    });
+                    allowed.push(Some(Ok((words, None))));
+                }
+                if !self.is_certain(program) {
+                    allowed.push(fails(Error::NotFound));
+                }
+                Self::check(reply, &allowed);
+            }
             Request::Creator { program } => {
                 let client = self.programs.get(&program);
                 let client = client.filter(|own| own.is_running() && own.servers.contains(&who));
@@ -997,6 +1033,61 @@ impl Model {
             }
         }
         None
+    }
+
+    /// The amounts that programs have from `init`. Each one counts until its program is
+    /// cleaned up.
+    fn given_amounts(&self) -> Vec<u64> {
+        let programs = self.programs.iter().filter(|(number, _)| **number != 1);
+        let living = programs.filter(|(_, program)| program.rest != Rest::Nothing);
+        living
+            .filter_map(|(_, program)| Some(program.time?.0))
+            .collect()
+    }
+
+    /// Whose share of the time a program uses: its own one, or that of the next program above
+    /// it that has got one. `None` if this program, or that one, is cleaned up.
+    fn owner_of_time(&self, program: u64) -> Option<u64> {
+        if self.programs[&program].rest == Rest::Nothing {
+            return None;
+        }
+        let mut owner = program;
+        while self.programs[&owner].time.is_none() {
+            owner = self.programs[&owner].creator;
+        }
+        (self.programs[&owner].rest != Rest::Nothing).then_some(owner)
+    }
+
+    /// Notes that the Thread of a program has run for so many nanoseconds.
+    pub(super) fn run(&mut self, program: u64, nanoseconds: u64) {
+        let owner = self.owner_of_time(program).unwrap();
+        self.program(owner).time.as_mut().unwrap().1 += nanoseconds;
+    }
+
+    /// Checks who uses which share of the processor's time.
+    fn check_time(&self, seen: &Seen) {
+        let mut given = self.given_amounts();
+        let all: u64 = given.iter().sum();
+        assert!(all <= 920 && given.len() <= 62, "{given:?} are given");
+        let init = self.programs.get(&1);
+        given.extend(init.filter(|init| init.rest != Rest::Nothing).map(|_| 20));
+        given.sort_unstable();
+        let mut amounts: Vec<u64> = seen.amounts.values().copied().collect();
+        amounts.sort_unstable();
+        assert_eq!(amounts, given, "all amounts");
+        // Every number belongs to one program, and every program has one number.
+        let (mut owners, mut numbers) = (BTreeMap::new(), BTreeMap::new());
+        for (number, program) in &self.programs {
+            if !program.is_running() {
+                continue;
+            }
+            let share = seen.threads[number].share.expect("a share");
+            let owner = self.owner_of_time(*number).unwrap();
+            assert_eq!(*owners.entry(share).or_insert(owner), owner);
+            assert_eq!(*numbers.entry(owner).or_insert(share), share);
+            let (amount, _) = self.programs[&owner].time.unwrap();
+            assert_eq!(seen.amounts.get(&share), Some(&amount), "{number}");
+        }
     }
 
     /// Whether a program is certainly there. Those of an ending family disappear one by one,
@@ -1803,6 +1894,7 @@ impl Model {
         }
         self.check_limits();
         self.check_devices(seen);
+        self.check_time(seen);
 
         // No RAM is lost. What a program has is in what counts for it.
         let living = self.programs.values();

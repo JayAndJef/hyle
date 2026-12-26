@@ -19,6 +19,8 @@
 //! - The memory of a device is ordinary memory, full of zeros at first.
 //! - Every program that nobody has created may have RAM for a device. An imitation of a device
 //!   finds this RAM with [`RootStandIn::device_pages`].
+//! - Nobody runs, so nobody uses any of the processor's time. [`RootStandIn::run`] says that
+//!   somebody has.
 //! - A program ends at once with all that it has created, and not in steps.
 //!
 //! # Examples
@@ -50,9 +52,9 @@ use protocol::memory::{
     MAX_DEVICE_PAGES_RANGES, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range, SharedAccess,
 };
 use protocol::programs::{
-    self, ClockRate, Ending, INTERRUPT_SLOTS, Interrupt, MAX_DEVICE_GRANTS, MAX_DEVICE_PROGRAMS,
-    MAX_WATCHED, ObjectKind, Overview, PciArea, Permission, PortRange, ProgramNote, ProgramState,
-    Screen,
+    self, Amount, ClockRate, Ending, INIT_TIME, INTERRUPT_SLOTS, Interrupt, MAX_DEVICE_GRANTS,
+    MAX_DEVICE_PROGRAMS, MAX_GIVEN_SHARES, MAX_GIVEN_TIME, MAX_WATCHED, ObjectKind, Overview,
+    PciArea, Permission, PortRange, ProgramNote, ProgramState, Screen, TimeNote,
 };
 use protocol::{Argument, Error, Name, ProgramNumber};
 
@@ -159,6 +161,10 @@ struct Program {
     ports: Option<PortRange>,
     /// Its interrupts, in the order of their slots.
     interrupts: Vec<Interrupt>,
+    /// Its own share of the processor's time.
+    time: Option<Amount>,
+    /// How long the programs with this share have run.
+    nanoseconds: u64,
     /// The programs of which it wants to hear.
     watched: BTreeSet<ProgramNumber>,
     /// Those that have ended and that it has not asked for.
@@ -194,6 +200,8 @@ impl Program {
             names: Vec::new(),
             ports: None,
             interrupts: Vec::new(),
+            time: None,
+            nanoseconds: 0,
             watched: BTreeSet::new(),
             gone: VecDeque::new(),
             listens: false,
@@ -407,6 +415,34 @@ impl RootStandIn {
     pub fn devices(&self, program: ProgramNumber) -> &[DeviceRange] {
         let devices = self.programs.get(&program);
         devices.map_or(&[], |program| program.devices.as_deref().unwrap_or(&[]))
+    }
+
+    /// Returns which share of the processor's time a program has got.
+    #[must_use]
+    pub fn time(&self, program: ProgramNumber) -> Option<Amount> {
+        self.programs.get(&program)?.time
+    }
+
+    /// Pretends that a program has run for so long. This counts for whoever has its share.
+    pub fn run(&mut self, program: ProgramNumber, nanoseconds: u64) {
+        let owner = self.time_owner(program);
+        if let Ok(owner) = self.running(owner) {
+            owner.nanoseconds = owner.nanoseconds.saturating_add(nanoseconds);
+        }
+    }
+
+    /// Returns whose share a program uses: its own one, or that of the next one above it.
+    fn time_owner(&self, mut program: ProgramNumber) -> ProgramNumber {
+        while program != ProgramNumber::INIT {
+            let Some(own) = self.programs.get(&program) else {
+                return ProgramNumber::INIT;
+            };
+            if own.time.is_some() {
+                return program;
+            }
+            program = own.parent;
+        }
+        program
     }
 
     /// Returns how many programs exist that somebody has created, in any state.
@@ -1091,6 +1127,40 @@ impl RootStandIn {
                     pages += count(lent.bytes.chunks(PAGE));
                 }
                 programs::Answer::DeviceIsOff { pages }
+            }
+            programs::Request::GiveShare { program, amount } => {
+                let has_one = self.new_one(client, program)?.time.is_some();
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                if has_one {
+                    return Err(Error::AlreadyExists);
+                }
+                let there = self.programs.values().filter(|own| own.ending.is_none());
+                let given: Vec<u64> = there.filter_map(|own| Some(own.time?.get())).collect();
+                let all = given.iter().fold(amount.get(), |sum, given| sum + given);
+                if all > MAX_GIVEN_TIME || given.len() == MAX_GIVEN_SHARES {
+                    return Err(Error::LimitReached);
+                }
+                self.new_one(client, program)?.time = Some(amount);
+                programs::Answer::GiveShare
+            }
+            programs::Request::TimeOf { program } => {
+                self.check_inspects(client)?;
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let program = self.programs.get(&number);
+                let program = program.filter(|program| Self::is_listed(program));
+                let has_ended = program.ok_or(Error::NotFound)?.ending.is_some();
+                let owner = self.time_owner(number);
+                let own = self.programs.get(&owner);
+                let time = TimeNote {
+                    owner,
+                    amount: own.and_then(|own| own.time).unwrap_or(INIT_TIME),
+                    nanoseconds: own.map_or(0, |own| own.nanoseconds),
+                };
+                programs::Answer::TimeOf {
+                    time: (!has_ended).then_some(time),
+                }
             }
         }))
     }

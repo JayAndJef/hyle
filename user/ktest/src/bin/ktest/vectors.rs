@@ -178,12 +178,12 @@ impl Features {
 
 /// Whether the processor meets the conditions for a Thread of 4,096 bytes: it has
 /// AVX-512 with the three parts of AVX-512's registers, and `xsave` stores all parts up to them within
-/// 3,520 bytes.
+/// 3,456 bytes.
 fn large_threads_work() -> bool {
     let parts = __cpuid_count(0xd, 0).eax;
     let ends_in_time = |part: u32| {
         let place = __cpuid_count(0xd, part);
-        parts & 1 << part == 0 || place.eax + place.ebx <= 3520
+        parts & 1 << part == 0 || place.eax + place.ebx <= 3456
     };
     let has_it = __cpuid_count(0, 0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 << 16 != 0;
     has_it && parts & 0xe0 == 0xe0 && (2..=7).all(ends_in_time)
@@ -1541,6 +1541,9 @@ fn every_call(size: u64) {
     script.good(number::ACKNOWLEDGE, [INTERRUPTS, TIMER, 0, 0, 0]);
     script.good(number::BIND, [INTERRUPTS, TIMER, 0, 0, 0]);
     script.good(number::MESSAGE_OF, [INTERRUPTS, 128, 0, 0, 0]);
+    // Nobody is connected, and the second one ends the time.
+    script.good(number::SET_TIMER, [INTERRUPTS, 176, 1_000_000_000, 0, 0]);
+    script.good(number::SET_TIMER, [INTERRUPTS, 176, 0, 0, 0]);
     for byte in b"ktest: this line was printed with values in all registers\n" {
         script.good(number::DEBUG_WRITE, [u64::from(*byte), 0, 0, 0, 0]);
     }

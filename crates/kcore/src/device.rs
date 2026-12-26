@@ -1,5 +1,5 @@
 //! Interrupts and I/O ports: who may use which, and what to do when an interrupt
-//! comes.
+//! comes. One interrupt is the timer that the kernel offers to one program.
 //!
 //! `docs/spec/devices.md` specifies them, and `docs/design/devices.md` explains the
 //! table of connections and the states of a line. The core never touches a device.
@@ -14,18 +14,22 @@ use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Range, Rights};
+use crate::clock::ticks_for;
 use crate::ops::Core;
 use crate::slot::{SlotAddr, store_cap};
 use crate::tree;
 
 /// How many interrupts there are.
-pub(crate) const INTERRUPTS: u64 = 176;
+pub(crate) const INTERRUPTS: u64 = 177;
 
 /// The same, as the length of an array.
-const COUNT: usize = 176;
+const COUNT: usize = 177;
 
 /// The first interrupt that is a message.
 const FIRST_MESSAGE: u64 = 128;
+
+/// The interrupt that is the timer. No device sends it.
+const TIMER: u64 = 176;
 
 /// How many I/O ports there are.
 const PORTS: u64 = 65_536;
@@ -33,14 +37,14 @@ const PORTS: u64 = 65_536;
 /// The slot of interrupt 0 in the table of connections.
 const FIRST_CONNECTION: u64 = 2;
 
-/// The number of an interrupt, from 0 to 175.
+/// The number of an interrupt, from 0 to 176.
 ///
 /// # Examples
 /// ```
 /// use kcore::device::Interrupt;
 ///
-/// assert_eq!(Interrupt::new(175).unwrap().get(), 175);
-/// assert!(Interrupt::new(176).is_err());
+/// assert_eq!(Interrupt::new(176), Ok(Interrupt::TIMER));
+/// assert!(Interrupt::new(177).is_err());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interrupt(u64);
@@ -49,10 +53,13 @@ impl Interrupt {
     /// How many there are.
     pub const COUNT: usize = COUNT;
 
+    /// The timer, which is a part of the processor.
+    pub const TIMER: Self = Self(TIMER);
+
     /// Wraps the number of an interrupt.
     ///
     /// # Errors
-    /// `OutOfRange` if it is above 175.
+    /// `OutOfRange` if it is above 176.
     pub const fn new(number: u64) -> Result<Self, Error> {
         if number < INTERRUPTS {
             Ok(Self(number))
@@ -70,12 +77,12 @@ impl Interrupt {
     /// Reports whether a device sends it as a message, instead of using a line.
     #[must_use]
     pub const fn is_message(self) -> bool {
-        self.0 >= FIRST_MESSAGE
+        FIRST_MESSAGE <= self.0 && self.0 < TIMER
     }
 
     /// Returns its position in an array with one element for each interrupt.
     fn index(self) -> usize {
-        // At most 175, so it always fits.
+        // At most 176, so it always fits.
         usize::try_from(self.0).unwrap_or(0)
     }
 }
@@ -91,6 +98,8 @@ pub enum Source {
     Changes,
     /// A message, which uses no line.
     Message,
+    /// The timer. Its signal comes from [`Core::advance`], and never from a device.
+    Timer,
 }
 
 /// How many bytes one access to a port reads or writes.
@@ -205,7 +214,9 @@ impl Reaction {
 /// Decides what to do when a connected interrupt comes.
 const fn arrive(source: Source, pending: Pending) -> Reaction {
     match (source, pending) {
-        (Source::Missing, _) => Reaction::NONE,
+        // A device that may send messages can also send one with the number of the timer.
+        // That says nothing about the time.
+        (Source::Missing | Source::Timer, _) => Reaction::NONE,
         (Source::Message, _) => Reaction {
             signal: true,
             ..Reaction::NONE
@@ -240,7 +251,7 @@ const fn arrive(source: Source, pending: Pending) -> Reaction {
 /// device.
 const fn acknowledge(source: Source, pending: Pending) -> Reaction {
     match (source, pending) {
-        (Source::Missing | Source::Message, _)
+        (Source::Missing | Source::Message | Source::Timer, _)
         | (Source::Changes, Pending::Nothing | Pending::Waiting) => Reaction::NONE,
         (Source::StaysActive, _) => Reaction {
             switch: true,
@@ -263,6 +274,9 @@ pub(crate) struct Devices {
     sources: [Source; COUNT],
     /// What is pending for each interrupt. It has no meaning without a connection.
     pending: [Pending; COUNT],
+    /// When the timer signals, in ticks of the kernel's clock. `None` if nobody has asked
+    /// for a signal, or if it has come.
+    timer: Option<u64>,
 }
 
 impl Devices {
@@ -271,11 +285,17 @@ impl Devices {
         table: None,
         sources: [Source::Missing; COUNT],
         pending: [Pending::Nothing; COUNT],
+        timer: None,
     };
 
     /// Returns the table of connections.
     pub(crate) const fn table(&self) -> Option<PhysAddr> {
         self.table
+    }
+
+    /// Returns when the timer signals, if somebody has asked for that.
+    pub(crate) const fn timer(&self) -> Option<u64> {
+        self.timer
     }
 
     /// Returns the kind of source of an interrupt.
@@ -336,16 +356,21 @@ impl Core {
     ///
     /// # Panics
     /// If there is a table already, or if `sources` does not say of exactly the
-    /// interrupts from 128 on that they are messages. Also as
-    /// [`Core::boot_table`].
+    /// interrupts from 128 to 175 that they are messages, and of 176 that it is the
+    /// timer. Also as [`Core::boot_table`].
     pub fn boot_interrupts(&mut self, object: PhysAddr, sources: [Source; Interrupt::COUNT]) {
         assert!(
             self.devices().table.is_none(),
             "there is a table for connections already"
         );
         for (number, source) in (0..INTERRUPTS).zip(sources) {
+            let is_right = match source {
+                Source::Message => (FIRST_MESSAGE..TIMER).contains(&number),
+                Source::Timer => number == TIMER,
+                Source::Missing | Source::StaysActive | Source::Changes => number < FIRST_MESSAGE,
+            };
             assert!(
-                (number >= FIRST_MESSAGE) == (source == Source::Message),
+                is_right,
                 "interrupt {number} cannot have the source {source:?}"
             );
         }
@@ -412,7 +437,7 @@ impl Core {
     /// before. Without a Notification, only ends the connection. What was pending is
     /// forgotten.
     ///
-    /// Returns how the kernel must switch the line. A message needs nothing.
+    /// Returns how the kernel must switch the line. A message and the timer need nothing.
     ///
     /// # Errors
     /// In this order: `EmptySlot` or `WrongKind` if `interrupts` does not hold
@@ -454,7 +479,7 @@ impl Core {
 
     /// Notes that the driver of an interrupt has served its device, so that the
     /// next one can come. If one has come in the meantime, the driver gets its signal
-    /// now. Does nothing without a connection, and for a message.
+    /// now. Does nothing without a connection, for a message, and for the timer.
     ///
     /// Returns [`DeviceWork::Unmask`] if the kernel must switch the line on again.
     ///
@@ -493,6 +518,45 @@ impl Core {
         Ok((machine.message_address, value))
     }
 
+    /// Asks for one signal from the timer, at the earliest after this many billionths of a
+    /// second, instead of the one asked for before. 0 only ends that one. More than one
+    /// hour counts as one hour.
+    ///
+    /// The time starts at [`Core::now`], which is when the kernel was entered. It passes
+    /// whether or not anybody is connected with the timer.
+    ///
+    /// # Errors
+    /// As [`Core::acknowledge`], but `InvalidInterrupt` if it is not the timer.
+    pub fn set_timer(
+        &mut self,
+        interrupts: SlotAddr,
+        number: u64,
+        nanoseconds: u64,
+    ) -> Result<(), Error> {
+        if self.interrupt_in(interrupts, number)? != Interrupt::TIMER {
+            return Err(Error::InvalidInterrupt);
+        }
+        let ticks = ticks_for(nanoseconds, self.machine().ticks_per_second);
+        let end = self.now().saturating_add(ticks);
+        self.devices_mut().timer = (nanoseconds > 0).then_some(end);
+        Ok(())
+    }
+
+    /// Signals the Notification of the timer if the time is over that somebody has asked
+    /// for. Without a connection, the signal is lost. Each time ends only once.
+    pub(crate) fn look_at_timer(&mut self) {
+        let Some(end) = self.devices().timer else {
+            return;
+        };
+        if end > self.now() {
+            return;
+        }
+        self.devices_mut().timer = None;
+        if let Some((object, badge)) = self.connected(Interrupt::TIMER) {
+            self.raise(object, badge);
+        }
+    }
+
     /// Checks that a program may read from a port. The kernel then reads, and calls
     /// [`Core::set_port_value`].
     ///
@@ -528,13 +592,13 @@ impl Core {
         self.save_register(position, u64::from(value));
     }
 
-    /// Handles an interrupt that has come: signals its Notification, unless the
+    /// Handles an interrupt that a device has sent: signals its Notification, unless the
     /// driver has not served the device since the last signal. Needs no current
     /// Thread, and can make one Ready.
     ///
     /// Returns whether the kernel must switch the line off, before it tells the
-    /// interrupt controller that the interrupt is over. Never `true` for a message,
-    /// or for a number without a line.
+    /// interrupt controller that the interrupt is over. Never `true` for a message, for
+    /// the timer, or for a number without a line.
     #[must_use]
     pub fn interrupt(&mut self, interrupt: Interrupt) -> bool {
         let Some((object, badge)) = self.connected(interrupt) else {
@@ -547,13 +611,15 @@ impl Core {
         self.carry_out(interrupt, reaction, object, badge)
     }
 
-    /// Reports whether any interrupt is connected. If none is, and no Thread can
-    /// run, nothing will ever happen again.
+    /// Reports whether any interrupt is connected that can still come. If none is, and no
+    /// Thread can run, nothing will ever happen again. The timer counts only while a time
+    /// is running.
     #[must_use]
     pub fn has_connection(&self) -> bool {
         let mut number = 0;
         while let Ok(interrupt) = Interrupt::new(number) {
-            if self.connected(interrupt).is_some() {
+            let can_come = interrupt != Interrupt::TIMER || self.devices().timer.is_some();
+            if can_come && self.connected(interrupt).is_some() {
                 return true;
             }
             number = number.saturating_add(1);
@@ -868,6 +934,43 @@ mod tests {
         });
     }
 
+    /// The time passes in ticks of 10,000 billionths of a second.
+    #[test]
+    fn the_timer_signals_once_and_not_too_early() {
+        with_devices(|mut program| {
+            let set = |program: &mut Program, nanoseconds| {
+                let (result, work) = make(program, number::SET_TIMER, &[ALL, 176, nanoseconds]);
+                assert_eq!((result, work), (Ok(()), None));
+            };
+            let bits_at = |program: &mut Program, now| {
+                program.core.advance(now);
+                program.check_rules();
+                take_bits(program)
+            };
+            assert_eq!(bind(&mut program, 176, BADGED), None);
+            assert!(!program.core.has_connection());
+            set(&mut program, 100_001);
+            assert!(program.core.has_connection());
+            assert_eq!([10, 11].map(|now| bits_at(&mut program, now)), [0, 4]);
+            assert!(!program.core.has_connection());
+            assert_eq!(bits_at(&mut program, 500), 0);
+            // Replaced, ended, and lost.
+            set(&mut program, 100_000);
+            set(&mut program, 200_000);
+            assert_eq!([519, 520].map(|now| bits_at(&mut program, now)), [0, 4]);
+            set(&mut program, 100_000);
+            set(&mut program, 0);
+            assert_eq!(bits_at(&mut program, 600), 0);
+            set(&mut program, 100_000);
+            assert_eq!(bind(&mut program, 176, 0), None);
+            assert_eq!(bits_at(&mut program, 610), 0);
+            assert_eq!(bind(&mut program, 176, BADGED), None);
+            // A message with this number comes from a device, and not from the timer.
+            assert!(!program.core.interrupt(Interrupt::TIMER));
+            assert_eq!(bits_at(&mut program, 700), 0);
+        });
+    }
+
     #[test]
     fn a_connection_ends_with_a_revoke_and_not_with_a_delete() {
         with_devices(|mut program| {
@@ -946,7 +1049,7 @@ mod tests {
                 (number::NARROW, [some, 1, 0, 1], OutOfRange),
                 (number::NARROW, [some, 1, 1, 41], OutOfRange),
                 (number::NARROW, [some, 1, 40, u64::MAX], OutOfRange),
-                (number::NARROW, [ALL, 1, 0, 177], OutOfRange),
+                (number::NARROW, [ALL, 1, 0, 178], OutOfRange),
                 (number::NARROW, [ALL_PORTS, 1, 65_536, 1], OutOfRange),
                 (number::NARROW, [some, 1, 1, 40], SlotInUse),
                 (number::NARROW, [some, some, 1, 40], SlotInUse),
@@ -972,6 +1075,14 @@ mod tests {
                 (number::MESSAGE_OF, [some, 128, 0, 0], OutOfRange),
                 (number::MESSAGE_OF, [some, 1, 0, 0], InvalidInterrupt),
                 (number::MESSAGE_OF, [ALL, 127, 0, 0], InvalidInterrupt),
+                (number::MESSAGE_OF, [ALL, 176, 0, 0], InvalidInterrupt),
+                (number::SET_TIMER, [99, 999, 1, 0], InvalidSlot),
+                (number::SET_TIMER, [50, 999, 1, 0], EmptySlot),
+                (number::SET_TIMER, [ports, 999, 1, 0], WrongKind),
+                (number::SET_TIMER, [some, 176, 1, 0], OutOfRange),
+                (number::SET_TIMER, [ALL, 177, 1, 0], OutOfRange),
+                (number::SET_TIMER, [ALL, 175, 1, 0], InvalidInterrupt),
+                (number::SET_TIMER, [ALL, 1, 0, 0], InvalidInterrupt),
                 (number::PORT_IN, [99, 0, 3, 0], InvalidSize),
                 (number::PORT_IN, [99, 0, 0, 0], InvalidSize),
                 (number::PORT_IN, [99, 0, 1, 0], InvalidSlot),
@@ -1225,10 +1336,10 @@ mod tests {
             };
             let mut lines = [off; Interrupt::COUNT];
             for _ in 0..calls {
-                let number = numbers.one_of(&[1, 4, 16, 17, 130]);
+                let number = numbers.one_of(&[1, 4, 16, 17, 130, 176]);
                 // Often one that exists.
                 let [a, b] = [0; 2].map(|_| numbers.one_of(&[20, 21, 22, 30, 31, 32, 33, 60, 61]));
-                let (call, arguments) = match numbers.below(10) {
+                let (call, arguments) = match numbers.below(12) {
                     0 | 1 => (number::BIND, [ALL, number, numbers.one_of(&[0, 20, 21, b])]),
                     2 | 3 => (number::ACKNOWLEDGE, [ALL, number, 0]),
                     4 => (number::NARROW, [a, b, numbers.below(20)]),
@@ -1236,6 +1347,15 @@ mod tests {
                     6 => (number::MOVE, [30 + a % 4, 30 + b % 4, 0]),
                     7 => (number::DELETE, [30 + a % 4, 0, 0]),
                     8 if numbers.below(4) == 0 => (number::REVOKE, [a, 0, 0]),
+                    9 => (number::SET_TIMER, [ALL, 176, numbers.below(400_000)]),
+                    10 => {
+                        let now = program.core.now() + numbers.below(40);
+                        program.core.advance(now);
+                        program.check_rules();
+                        let end = program.core.devices().timer();
+                        assert!(end.is_none_or(|end| end > now), "a signal is missing");
+                        continue;
+                    }
                     _ => {
                         let line = &mut lines[usize::try_from(number).unwrap()];
                         if number >= 128 || line.is_on {

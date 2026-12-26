@@ -43,8 +43,8 @@ use crate::common::machine::{BootSpace, ODD, X86};
 use crate::common::model::{Capability, Found, Kind, Place, SLOT, State};
 use crate::common::{
     ACKNOWLEDGE, BIND, BootDevices, BootUntyped, CALL, Call, Deed, Layout, MESSAGE_OF, MODEL_ONLY,
-    MODELS, NARROW, Os, PLENTY, PORT_IN, PORT_OUT, RAM, RECV, REPLY, REPLY_RECV, SEND, SIGNAL,
-    Subject, WAIT, Watch,
+    MODELS, NARROW, Os, PLENTY, PORT_IN, PORT_OUT, RAM, RECV, REPLY, REPLY_RECV, SEND, SET_TIMER,
+    SIGNAL, Subject, WAIT, Watch,
 };
 
 /// Little RAM and small tables, so that sequences run out of both.
@@ -269,6 +269,8 @@ enum What {
     Interrupt,
     /// A driver connects an interrupt and serves its device.
     Drive,
+    /// Time passes, and the timer may signal.
+    PassTime,
     /// Somebody takes away what a connection needs.
     EndConnection,
 }
@@ -348,6 +350,8 @@ fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
         2 => Just(What::Demand(PORT_OUT)),
         8 => Just(What::Interrupt),
         5 => Just(What::Drive),
+        2 => Just(What::Demand(SET_TIMER)),
+        5 => Just(What::PassTime),
         3 => Just(What::EndConnection),
     ];
     let what = if is_drive(scene) {
@@ -678,6 +682,7 @@ impl Run {
             What::Demand(call) => self.demand_alone(call, op),
             What::Interrupt => self.cause_interrupt(op),
             What::Drive => self.drive(op),
+            What::PassTime => self.pass_time(op),
             What::EndConnection => self.end_connection(op),
             What::Equip => self.equip(op),
             _ => {
@@ -1602,7 +1607,7 @@ fn the_sequences_with_messages_reach_every_case() {
 #[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
 fn the_sequences_with_devices_reach_every_case() {
     let tally = count_on_the_model(&DRIVE, 400, 80);
-    let interrupts = ["bind", "acknowledge", "message_of"];
+    let interrupts = ["bind", "acknowledge", "message_of", "set_timer"];
     let ports = ["port_in", "port_out"];
     mostly_succeed(&tally, 1, &["narrow"]);
     mostly_succeed(&tally, 1, &interrupts);
@@ -1645,6 +1650,15 @@ fn the_sequences_with_devices_reach_every_case() {
         "acknowledge Changes that has not come",
         "acknowledge Message that has not come",
         "acknowledge without a connection",
+        // The timer.
+        "acknowledge Timer that has not come",
+        "a device sends the number of the timer",
+        "set_timer starts a time",
+        "set_timer replaces a time",
+        "set_timer ends a time",
+        "set_timer finds no time to end",
+        "the time is over",
+        "the time is over without a connection",
         // Connections.
         "bind makes a connection",
         "bind replaces a connection",

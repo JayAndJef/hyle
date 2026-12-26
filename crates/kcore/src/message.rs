@@ -17,7 +17,7 @@
 //! |---|---|---|---|
 //! | 0 to 47 | Zero while it lives | Zero while it lives | Zero |
 //! | 48 | The first waiting Thread | The first waiting Thread, or its receiver | Its Thread |
-//! | 56 | The first caller while it lives | The bits while it lives | Zero |
+//! | 56 | The first caller while it lives | The bits while it lives | The server that works on its [`request`] |
 //!
 //! Addresses are stored plus 1, and 0 means none. The rules 16 to 18 of the
 //! invariants say how all of this fits together.
@@ -39,10 +39,12 @@ use crate::cap::{Cap, Rights};
 use crate::machine::RegisterFormat;
 use crate::mem::Window;
 use crate::ops::Core;
+use crate::request;
+use crate::ring;
 use crate::slot::{SlotAddr, decode_address, encode_address};
 use crate::thread::{
-    NEXT, PREVIOUS, Scheduler, State, load_link, load_register, load_state, store_link,
-    store_register, store_state,
+    NEXT, PREVIOUS, Scheduler, State, load_register, load_state, store_link, store_register,
+    store_state,
 };
 
 /// Where in a Thread the object is at which it waits, or whose caller it is.
@@ -228,21 +230,12 @@ fn store_first(mem: &mut Window, ring: PhysAddr, thread: Option<PhysAddr>) {
 }
 
 /// Adds a Thread at the end of a queue or list of callers. It must not be in any.
-///
-/// Each is a ring: the last Thread's `next` is the first one, and the first
-/// one's `previous` is the last. So the object needs only one word for both ends.
 fn join_ring(mem: &mut Window, ring: PhysAddr, thread: PhysAddr) {
-    let Some(first) = load_first(mem, ring) else {
-        store_link(mem, thread, NEXT, Some(thread));
-        store_link(mem, thread, PREVIOUS, Some(thread));
+    let first = load_first(mem, ring);
+    ring::insert(mem, first, thread);
+    if first.is_none() {
         store_first(mem, ring, Some(thread));
-        return;
-    };
-    let last = ring_link(mem, first, PREVIOUS);
-    store_link(mem, thread, NEXT, Some(first));
-    store_link(mem, thread, PREVIOUS, Some(last));
-    store_link(mem, last, NEXT, Some(thread));
-    store_link(mem, first, PREVIOUS, Some(thread));
+    }
 }
 
 /// Puts the callers of an Endpoint, which is about to die, at the end of its queue.
@@ -252,8 +245,8 @@ pub(crate) fn move_callers(mem: &mut Window, endpoint: PhysAddr) {
         return;
     };
     if let Some(first) = load_waiting(mem, endpoint) {
-        let last = ring_link(mem, first, PREVIOUS);
-        let last_caller = ring_link(mem, caller, PREVIOUS);
+        let last = ring::neighbour(mem, first, PREVIOUS);
+        let last_caller = ring::neighbour(mem, caller, PREVIOUS);
         store_link(mem, last, NEXT, Some(caller));
         store_link(mem, caller, PREVIOUS, Some(last));
         store_link(mem, last_caller, NEXT, Some(first));
@@ -267,39 +260,18 @@ pub(crate) fn move_callers(mem: &mut Window, endpoint: PhysAddr) {
 /// Takes a Thread out of the queue or list of callers where it is, and clears its
 /// links. The others keep their order.
 fn leave_ring(mem: &mut Window, ring: PhysAddr, thread: PhysAddr) {
-    let next = ring_link(mem, thread, NEXT);
-    let previous = ring_link(mem, thread, PREVIOUS);
-    if next == thread {
-        store_first(mem, ring, None);
-    } else {
-        store_link(mem, previous, NEXT, Some(next));
-        store_link(mem, next, PREVIOUS, Some(previous));
-        if load_first(mem, ring) == Some(thread) {
-            store_first(mem, ring, Some(next));
-        }
-    }
-    store_link(mem, thread, NEXT, None);
-    store_link(mem, thread, PREVIOUS, None);
-}
-
-/// Reads one link of a Thread that is in a queue of this kind or a list of callers.
-/// Stops the kernel if there is none, because a ring has no end.
-fn ring_link(mem: &Window, thread: PhysAddr, link: u64) -> PhysAddr {
-    let to = load_link(mem, thread, link);
-    assert!(
-        to.is_some(),
-        "{thread:?} is not in the queue where it waits"
-    );
-    to.unwrap_or(thread)
+    let first = load_first(mem, ring);
+    let first = ring::remove(mem, first, thread);
+    store_first(mem, ring, first);
 }
 
 /// Makes a Thread wait, in every place that `wait` names. The current Thread is not
 /// current any more then.
 ///
 /// It is Stopped in between, so it is never in a queue while it is Running, and
-/// never in two queues.
+/// never in two queues. If it works on a request, it goes on with that.
 pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: PhysAddr, wait: Wait) {
-    threads.stop(mem, thread);
+    threads.pause(mem, thread);
     store_wait(mem, thread, wait);
     if let Some(reply) = wait.reply {
         store_waiting(mem, reply, Some(thread));
@@ -314,9 +286,13 @@ pub(crate) fn start_wait(mem: &mut Window, threads: &mut Scheduler, thread: Phys
 }
 
 /// Takes a Thread out of whatever it waits for, and leaves it Stopped. Its Reply and
-/// the Notification whose receiver it is are free then. No register changes. Returns
-/// what it was waiting for.
-pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
+/// the Notification whose receiver it is are free then. If it waited for an answer, the
+/// request is over for the server. No register changes. Returns what it was waiting for.
+///
+/// This is the only way out of any wait, so no server goes on with the request of a Thread
+/// that does not wait any more.
+pub(crate) fn leave_wait(mem: &mut Window, threads: &mut Scheduler, thread: PhysAddr) -> Wait {
+    request::end_of(mem, threads, thread);
     let wait = load_wait(mem, thread);
     if let Some(place) = wait.place {
         let ring = ring_of(mem, place, wait.state);
@@ -333,11 +309,10 @@ pub(crate) fn leave_wait(mem: &mut Window, thread: PhysAddr) -> Wait {
 }
 
 /// Ends the wait of a Thread early, and leaves it Stopped. Returns `true` if it
-/// waited in a call. That call then has an error as its result, in the register at
-/// position `result`. After a fault no register changes, because the Thread may
-/// still need all of them.
-pub(crate) fn end_wait(mem: &mut Window, thread: PhysAddr, result: usize) -> bool {
-    let error = match leave_wait(mem, thread).state {
+/// waited in a call. That call then has an error as its result. After a fault no
+/// register changes, because the Thread may still need all of them.
+pub(crate) fn end_wait(mem: &mut Window, threads: &mut Scheduler, thread: PhysAddr) -> bool {
+    let error = match leave_wait(mem, threads, thread).state {
         State::Sending | State::Calling | State::Receiving | State::AwaitingSignal => {
             Error::Cancelled
         }
@@ -346,15 +321,18 @@ pub(crate) fn end_wait(mem: &mut Window, thread: PhysAddr, result: usize) -> boo
         // These wait for nothing.
         State::Stopped | State::Ready | State::Running => return false,
     };
-    store_register(mem, thread, result, error.number());
+    store_register(mem, thread, threads.result(), error.number());
     true
 }
 
 /// Ends the wait of a Thread because what it waits for is gone. If it waited in a
 /// call, that returns with an error. After a fault, the Thread is Stopped.
 pub(crate) fn cancel(mem: &mut Window, threads: &mut Scheduler, thread: PhysAddr) {
-    if end_wait(mem, thread, threads.result()) {
+    if end_wait(mem, threads, thread) {
         threads.make_ready(mem, thread);
+    } else {
+        // It can have been a server itself, and that request is over now.
+        threads.stop(mem, thread);
     }
 }
 
@@ -550,7 +528,7 @@ impl Core {
         let format = self.machine().registers;
         let (mem, watched) = self.parts();
         if let Some(thread) = load_waiting(mem, object) {
-            if leave_wait(mem, thread).state == State::Receiving {
+            if leave_wait(mem, &mut watched.threads, thread).state == State::Receiving {
                 store_signal(mem, thread, &format, bits);
             } else {
                 store_register(mem, thread, format.number, 0);
@@ -667,7 +645,7 @@ impl Core {
         let (mem, watched) = self.parts();
         match load_waiting(mem, endpoint) {
             Some(receiver) if load_state(mem, receiver) == State::Receiving => {
-                let reply = leave_wait(mem, receiver).reply;
+                let reply = leave_wait(mem, &mut watched.threads, receiver).reply;
                 self.pass(sender, wait, receiver, reply)
             }
             _ => {
@@ -680,7 +658,7 @@ impl Core {
     /// Lets the current Thread `receiver` take the bits that are set in the
     /// Notification, or else the message of the first Thread that sends at the
     /// Endpoint. If there is neither, `receiver` waits. No Thread uses `reply` or
-    /// `notification`.
+    /// `notification`. In any case, `receiver` is done with the request that it had.
     fn receive(
         &mut self,
         receiver: PhysAddr,
@@ -690,6 +668,7 @@ impl Core {
     ) {
         let format = self.machine().registers;
         let (mem, watched) = self.parts();
+        request::end(mem, &mut watched.threads, receiver);
         if let Some(notification) = notification {
             let bits = load_bits(mem, notification);
             if bits != 0 {
@@ -700,7 +679,7 @@ impl Core {
         }
         match load_waiting(mem, endpoint) {
             Some(sender) if load_state(mem, sender) != State::Receiving => {
-                let wait = leave_wait(mem, sender);
+                let wait = leave_wait(mem, &mut watched.threads, sender);
                 if let Err(error) = self.pass(sender, wait, receiver, reply) {
                     // This is the result of the sender's call, not of the receiver's.
                     let (mem, _) = self.parts();
@@ -729,7 +708,7 @@ impl Core {
     /// result of its call. It does not wait any more.
     ///
     /// The Endpoint, which `wait` names, is live. So a sender that waits for the answer
-    /// becomes one of its callers.
+    /// becomes one of its callers, and the receiver works on its request.
     fn pass(
         &mut self,
         sender: PhysAddr,
@@ -742,11 +721,15 @@ impl Core {
         self.deliver(sender, receiver, wait.badge, fault);
         let (mem, watched) = self.parts();
         let threads = &mut watched.threads;
-        threads.make_ready(mem, receiver);
         if wait.state == State::Sending {
+            threads.make_ready(mem, receiver);
             threads.make_ready(mem, sender);
             return Ok(());
         }
+        if let Some(reply) = reply {
+            request::begin(mem, threads.shares(), receiver, sender, reply);
+        }
+        threads.make_ready(mem, receiver);
         if reply.is_some() {
             let state = if is_fault {
                 State::AwaitingFaultAnswer
@@ -777,8 +760,8 @@ impl Core {
     /// After a fault, the label says whether the Thread goes on. None of its
     /// registers changes, because it continues in the middle of its code.
     fn answer(&mut self, sender: PhysAddr, caller: PhysAddr) {
-        let (mem, _) = self.parts();
-        let goes_on = match leave_wait(mem, caller).state {
+        let (mem, watched) = self.parts();
+        let goes_on = match leave_wait(mem, &mut watched.threads, caller).state {
             State::AwaitingFaultAnswer => {
                 let label = self.machine().registers.label;
                 load_register(self.mem(), sender, label) == 0
@@ -788,9 +771,12 @@ impl Core {
                 true
             }
         };
+        let (mem, watched) = self.parts();
         if goes_on {
-            let (mem, watched) = self.parts();
             watched.threads.make_ready(mem, caller);
+        } else {
+            // It can have been a server itself, and that request is over now.
+            watched.threads.stop(mem, caller);
         }
     }
 
@@ -950,8 +936,9 @@ mod tests {
     use crate::machine::REGISTERS;
     use crate::mem::testing::with_window;
     use crate::ops::Progress;
-    use crate::testing::{MACHINE, Numbers, Program, steps, with_program};
-    use crate::thread::{Priority, load_registers, store_registers};
+    use crate::share::Amount;
+    use crate::testing::{Charge, MACHINE, Numbers, Program, SHARES, steps, with_program};
+    use crate::thread::{Priority, load_link, load_registers, store_registers};
     use abi::number;
 
     /// The slots of three Threads with priority 40, which share the first program's
@@ -2361,7 +2348,8 @@ mod tests {
         if program.core.cap(program.slot(index)) == Cap::Empty {
             index = 2;
         }
-        match numbers.below(24) {
+        let (shares, number) = (program.slot(SHARES), numbers.below(3));
+        match numbers.below(27) {
             0 => program.core.stop(program.slot(index)).unwrap(),
             1 => program.core.start(program.slot(index)).unwrap(),
             2 => program.core.delete(program.slot(slot)),
@@ -2394,6 +2382,17 @@ mod tests {
             9 if numbers.below(4) == 0 => {
                 let budget = u32::try_from(1 + numbers.below(30)).unwrap();
                 let _ = program.core.revoke(program.slot(4), &mut steps(budget));
+            }
+            10 | 11 => {
+                let thread = program.slot(index);
+                program.core.use_share(thread, shares, number).unwrap();
+            }
+            12 => {
+                let amount = Amount::new(numbers.one_of(&[0, 10, 100])).unwrap();
+                let run = program
+                    .core
+                    .set_share(shares, number, amount, &mut steps(1));
+                assert!(run.is_ok());
             }
             _ => return random_message(program, numbers),
         }
@@ -2473,6 +2472,7 @@ mod tests {
         for seed in 1..=seeds {
             with_program(|mut program| {
                 let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15 ^ seed);
+                program.add_shares();
                 for index in [CLIENT, SERVER, OTHER] {
                     program.make_thread(index, 40);
                 }
@@ -2513,6 +2513,14 @@ mod tests {
     const OBJECT: PhysAddr = PhysAddr::new(0x2800);
     const ITS_REPLY: PhysAddr = PhysAddr::new(0x2840);
     const ITS_NOTIFICATION: PhysAddr = PhysAddr::new(0x2880);
+
+    /// Starts without any Thread, for a processor on which the result of a call goes into
+    /// the register at this position.
+    fn scheduler(result: usize) -> Scheduler {
+        let mut machine = MACHINE;
+        machine.registers.number = result;
+        Scheduler::new(&machine)
+    }
 
     fn with_clear_ram(test: impl FnOnce(Window)) {
         with_window(0x1000, 2, |mut mem| {
@@ -2649,7 +2657,7 @@ mod tests {
             for result in 0..REGISTERS {
                 with_clear_ram(|mut mem| {
                     store_registers(&mut mem, thread, &before);
-                    let mut threads = Scheduler::new(1000, result);
+                    let mut threads = scheduler(result);
                     start_wait(&mut mem, &mut threads, thread, wait);
                     assert_eq!(load_wait(&mem, thread), wait);
                     let named = |by: Option<PhysAddr>| by.and(Some(thread));
@@ -2669,7 +2677,7 @@ mod tests {
                     let is_used = wait.notification.is_some();
                     assert_eq!(has_receiver(&mem, ITS_NOTIFICATION), is_used);
 
-                    let was_in_a_call = end_wait(&mut mem, thread, result);
+                    let was_in_a_call = end_wait(&mut mem, &mut threads, thread);
                     check_free(&mem, thread);
                     let error = error_after(wait.state);
                     assert_eq!(was_in_a_call, error.is_some());
@@ -2696,7 +2704,7 @@ mod tests {
             }
             states.push(wait.state);
             with_clear_ram(|mut mem| {
-                let mut threads = Scheduler::new(1000, 0);
+                let mut threads = scheduler(0);
                 start_wait(&mut mem, &mut threads, thread, wait);
                 forget_reply(&mut mem, &mut threads, ITS_REPLY);
                 assert_eq!(load_waiting(&mem, ITS_REPLY), None);
@@ -2736,7 +2744,7 @@ mod tests {
         let [thread, _, _] = THREE;
         for wait in every_wait() {
             with_clear_ram(|mut mem| {
-                let mut threads = Scheduler::new(1000, 0);
+                let mut threads = scheduler(0);
                 start_wait(&mut mem, &mut threads, thread, wait);
                 forget_receiver(&mut mem, ITS_NOTIFICATION);
                 assert_eq!(load_waiting(&mem, ITS_NOTIFICATION), None);

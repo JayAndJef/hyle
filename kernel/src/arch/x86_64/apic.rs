@@ -3,14 +3,11 @@
 //! `io_apic` is about the other kind of controller, which collects the interrupts of
 //! devices.
 
-use core::arch::x86_64::_rdtsc;
-
 use kcore::device::Interrupt;
 
 use super::cpu::{self, Msr, Speeds, read_msr};
 use super::port;
 use super::serial::report;
-use crate::cell::KernelCell;
 
 /// The number of the timer's interrupt.
 pub const TIMER: u64 = 48;
@@ -21,11 +18,7 @@ pub const FIRST_DEVICE: u64 = 64;
 /// The number of the interrupt that the APIC sends when the real one went away.
 pub const SPURIOUS: u64 = 255;
 
-/// How many turns fit into a second: one takes 10 ms.
-const TURNS_PER_SECOND: u64 = 100;
-
-/// The setting that lets the timer count with every tick of its clock. A turn
-/// still fits into its 32 bits.
+/// The setting that lets the timer count with every tick of its clock.
 const DIVIDE_BY_1: u64 = 0b1011;
 
 /// Interrupts with numbers below 32 have to wait, for ever. Those numbers belong
@@ -34,9 +27,6 @@ const PRIORITY_ABOVE_FAULTS: u64 = 0x10;
 
 /// Turns off one source of interrupts.
 const MASKED: u64 = 1 << 16;
-
-/// What the timer showed when the kernel last looked.
-static LAST: KernelCell<u64> = KernelCell::new(0);
 
 /// Writes one of the controller's registers.
 ///
@@ -48,20 +38,12 @@ unsafe fn write(msr: Msr, value: u64) {
     unsafe { cpu::write_msr(msr, value) };
 }
 
-/// How fast time passes for the kernel and for programs.
-pub struct Time {
-    /// How far the timer counts in one turn of a Thread.
-    pub turn: u64,
-    /// How often the counter that `rdtsc` reads counts in one second. Never 0.
-    pub clock_rate: u64,
-}
-
-/// Turns the controller and its timer on, and finds out how fast the timer and the
-/// CPU's counter run. The steps and their order come from `docs/design/threads.md`.
+/// Turns the controller on, and finds out how fast its timer and the CPU's counter run.
+/// The timer is not set yet. The steps and their order come from `docs/design/threads.md`.
 ///
 /// # Errors
 /// If the CPU has no x2APIC, or one of the two speeds cannot be found out.
-pub fn start() -> Result<Time, &'static str> {
+pub fn start() -> Result<Speeds, &'static str> {
     if !cpu::features().x2apic {
         return Err("the CPU has no x2APIC");
     }
@@ -79,26 +61,24 @@ pub fn start() -> Result<Time, &'static str> {
     finish_old_interrupts();
     // SAFETY: a valid setting. The timer is masked.
     unsafe { write(Msr::TimerDivide, DIVIDE_BY_1) };
+    // The firmware can have left it running.
+    set_timer(0);
 
-    let (Speeds { timer, counter }, source) = match cpu::speeds() {
+    let (speeds, source) = match cpu::speeds() {
         Some(speeds) => (speeds, "says the CPU"),
         None => (measure()?, "measured"),
     };
+    let Speeds { timer, counter } = speeds;
+    let promise = if cpu::is_counter_steady() {
+        "steady, says the CPU"
+    } else {
+        "maybe not steady, so the kernel uses the timer"
+    };
     report!("locOS: the timer counts {timer} times per second, {source}");
-    report!("locOS: the clock counts {counter} times per second, {source}");
-    if counter == 0 {
-        return Err("the CPU's counter has an impossible speed");
-    }
-    let turn = timer / TURNS_PER_SECOND;
-    if turn == 0 || turn > u64::from(u32::MAX) {
-        return Err("the timer has an impossible speed");
-    }
+    report!("locOS: the clock counts {counter} times per second, {source}, {promise}");
     // SAFETY: fires once each time it is started. The interrupt has a handler.
     unsafe { write(Msr::LvtTimer, TIMER) };
-    Ok(Time {
-        turn,
-        clock_rate: counter,
-    })
+    Ok(speeds)
 }
 
 /// Returns the number of this controller, for those who send it interrupts.
@@ -216,16 +196,14 @@ fn measure_once() -> Result<Speeds, &'static str> {
         // access memory.
         unsafe { port::write_u8(port, value) };
     }
-    set_timer(u64::from(u32::MAX));
-    // SAFETY: every CPU with 64-bit mode has this counter.
-    let start = unsafe { _rdtsc() };
+    set_timer(u32::MAX);
+    let start = cpu::read_counter();
     if read_gate() & FINISHED != 0 {
         return Err("the old PC timer is missing, so the new one cannot be measured");
     }
     let cycles = loop {
         let is_finished = read_gate() & FINISHED != 0;
-        // SAFETY: as above.
-        let cycles = unsafe { _rdtsc() }.wrapping_sub(start);
+        let cycles = cpu::read_counter().wrapping_sub(start);
         if cycles > LIMIT {
             return Err("the old PC timer does not count, so the new one cannot be measured");
         }
@@ -233,7 +211,7 @@ fn measure_once() -> Result<Speeds, &'static str> {
             break cycles;
         }
     };
-    let counted = elapsed();
+    let counted = u64::from(u32::MAX) - timer();
     set_timer(0);
     // Neither product can overflow: `counted` has 32 bits, and `cycles` is at most
     // `LIMIT`.
@@ -245,39 +223,15 @@ fn measure_once() -> Result<Speeds, &'static str> {
 }
 
 /// Sets the timer to fire after `count`, or never if it is 0.
-pub fn set_timer(count: u64) {
-    // SAFETY: any number of 32 bits is allowed, and `start` checks that a turn
-    // fits. If the timer is not masked, its interrupt has a handler.
-    unsafe { write(Msr::TimerStart, count) };
-    // SAFETY: `KernelCell` says why nothing else uses it now.
-    unsafe { LAST.get().write(count) };
+pub fn set_timer(count: u32) {
+    // SAFETY: any number of 32 bits is allowed. If the timer is not masked, its interrupt
+    // has a handler.
+    unsafe { write(Msr::TimerStart, count.into()) };
 }
 
-/// Sets the timer for the next Thread, without losing the time that has passed
-/// since the kernel last looked. The next [`elapsed`] includes it.
-///
-/// This is the kernel's own time during a call that lets another Thread run. If
-/// nobody paid for it, two Threads that do nothing but wake each other would have
-/// most of their time for free.
-pub fn set_timer_again(count: u64) {
-    let late = elapsed();
-    set_timer(count);
-    // SAFETY: as in `set_timer`.
-    unsafe { LAST.get().write(count.saturating_add(late)) };
-}
-
-/// Returns what the timer showed at the last [`set_timer`] or [`elapsed`].
-pub fn last_shown() -> u64 {
-    // SAFETY: as in `set_timer`.
-    unsafe { LAST.get().read() }
-}
-
-/// Returns how far the timer has counted since the kernel last looked.
-pub fn elapsed() -> u64 {
-    let now = read_msr(Msr::TimerNow);
-    // SAFETY: as in `set_timer`.
-    let last = unsafe { LAST.get().replace(now) };
-    last.saturating_sub(now)
+/// Returns how far the timer still has to count. 0 if it has fired or was never set.
+pub fn timer() -> u64 {
+    read_msr(Msr::TimerNow)
 }
 
 /// Says that the last interrupt is handled, so that others can follow.

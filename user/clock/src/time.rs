@@ -3,7 +3,29 @@
 use protocol::clock::Moment;
 use protocol::programs::ClockRate;
 
-use crate::chip::{self, Device, TICKS};
+use crate::chip;
+
+/// The devices that the server needs.
+pub trait Device {
+    /// Reads a register of the chip.
+    fn read(&mut self, register: u8) -> u8;
+
+    /// Asks the kernel for one signal with the badge [`TIMER`], at the earliest after this many
+    /// billionths of a second, instead of the one asked for before. After an hour, it comes in
+    /// any case.
+    fn set_timer(&mut self, nanoseconds: u64);
+
+    /// Reads the counter of the processor.
+    fn counter(&mut self) -> u64;
+}
+
+/// The bit that the timer sets.
+pub const TIMER: u64 = 1 << 1;
+
+/// How many ticks are in a second. They count the time if the counter is not steady. A pause is
+/// then too long by up to two of them, which is 8 ms: one because its length is rounded up, and
+/// one because the tick that runs has begun before.
+const TICKS: u64 = 250;
 
 /// How many billionths a second has.
 const BILLION: u128 = 1_000_000_000;
@@ -12,7 +34,7 @@ const BILLION: u128 = 1_000_000_000;
 const THOUSAND: u128 = 1_000;
 
 /// The end of a pause: how much must have [`passed`](Time::passed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pause(u128);
 
 impl Pause {
@@ -25,10 +47,10 @@ impl Pause {
 /// The date and the pauses.
 ///
 /// With a steady counter, both come from it. Otherwise, the date comes from the chip each time,
-/// and pauses count its ticks.
+/// and the server asks for one tick after the other while somebody waits, and counts them.
 #[derive(Debug)]
 pub struct Time<D> {
-    /// The chip and the counter.
+    /// The chip, the timer and the counter.
     device: D,
     /// How fast the counter runs.
     rate: ClockRate,
@@ -40,14 +62,14 @@ pub struct Time<D> {
     last: Moment,
     /// How many ticks there were. They stand still while nobody waits.
     ticks: u64,
-    /// Whether the chip ticks.
-    is_ticking: bool,
+    /// What will have [`passed`](Self::passed) at the signal for which the server has asked.
+    /// `None` if none comes.
+    signal: Option<u128>,
 }
 
 impl<D: Device> Time<D> {
     /// Reads the date. Without a valid one, time begins at 0.
     pub fn new(mut device: D, rate: ClockRate) -> Self {
-        chip::stop(&mut device);
         let start = chip::read_date(&mut device).and_then(|date| date.seconds());
         let start_counter = device.counter();
         Self {
@@ -57,7 +79,7 @@ impl<D: Device> Time<D> {
             start_counter,
             last: Moment::default(),
             ticks: 0,
-            is_ticking: false,
+            signal: None,
         }
     }
 
@@ -83,8 +105,8 @@ impl<D: Device> Time<D> {
         let length = u128::from(milliseconds) * u128::from(self.speed());
         // Rounded up, because nobody may wake too early.
         let length = length.div_ceil(THOUSAND);
-        // The first tick can come at once.
-        let first = u128::from(!self.rate.is_steady);
+        // A tick that runs already can end at once.
+        let first = u128::from(!self.rate.is_steady && self.signal.is_some());
         Pause(self.passed() + length + first)
     }
 
@@ -112,18 +134,36 @@ impl<D: Device> Time<D> {
         u128::from(self.device.counter().saturating_sub(self.start_counter))
     }
 
-    /// Counts a tick, if there was one.
-    pub fn take_ticks(&mut self) {
-        if chip::take_tick(&mut self.device) {
+    /// Notes that the timer has signalled. So no signal comes until the next
+    /// [`signal_at`](Self::signal_at).
+    pub fn has_signalled(&mut self) {
+        // A signal can be older than the time that runs now. With a steady counter, the only
+        // harm is that the server asks once more. Ticks never replace each other.
+        self.signal = None;
+        if !self.rate.is_steady {
             self.ticks = self.ticks.saturating_add(1);
         }
     }
 
-    /// Lets the chip tick, or not.
-    pub fn set_ticking(&mut self, is_ticking: bool) {
-        if self.is_ticking != is_ticking {
-            self.is_ticking = is_ticking;
-            chip::set_ticking(&mut self.device, is_ticking);
+    /// Makes sure that the timer signals when a pause is over, or before. After the signal, the
+    /// server must call this again if somebody still waits.
+    pub fn signal_at(&mut self, Pause(end): Pause) {
+        // One that comes earlier is left alone, also if nobody needs it any more.
+        if self.signal.is_some_and(|signal| signal <= end) {
+            return;
         }
+        let next = self.passed() + 1;
+        // Without a steady counter, only whole ticks can be counted.
+        let signal = if self.rate.is_steady {
+            end.max(next)
+        } else {
+            next
+        };
+        let left = signal - (next - 1);
+        let nanoseconds = (left * BILLION).div_ceil(self.speed().max(1).into());
+        // The longest pause has only 50 days. The kernel signals after an hour in any case.
+        let nanoseconds = u64::try_from(nanoseconds).unwrap_or(u64::MAX);
+        self.device.set_timer(nanoseconds);
+        self.signal = Some(signal);
     }
 }

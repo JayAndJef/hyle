@@ -12,10 +12,13 @@ use core::num::{NonZeroU16, NonZeroU64};
 use abi::SlotName;
 
 pub use arguments::{
-    FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority, SourceAddress, StartAddress,
+    Amount, FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority, SourceAddress,
+    StartAddress,
 };
 pub use ending::{Crash, Ending};
-pub use looking::{ClockRate, Colour, Overview, PciArea, ProgramNote, ProgramState, Screen};
+pub use looking::{
+    ClockRate, Colour, Overview, PciArea, ProgramNote, ProgramState, Screen, TimeNote,
+};
 
 use crate::badge::ProgramNumber;
 use crate::common::{DESCRIBE, Description};
@@ -30,7 +33,7 @@ use crate::name::Name;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(3).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(4).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -118,6 +121,25 @@ pub const ALLOW_DEVICE_PAGES: u16 = 44;
 
 /// The number of [`Request::DeviceIsOff`].
 pub const DEVICE_IS_OFF: u16 = 45;
+
+/// The number of [`Request::GiveShare`].
+pub const GIVE_SHARE: u16 = 46;
+
+/// The number of [`Request::TimeOf`].
+pub const TIME_OF: u16 = 47;
+
+/// How much of the processor's time the root program has for itself.
+pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
+
+/// How much of it `init` has.
+pub const INIT_TIME: Amount = Amount::new(20).unwrap();
+
+/// The most thousandths of it that all programs together can have from
+/// [`Request::GiveShare`].
+pub const MAX_GIVEN_TIME: u64 = 920;
+
+/// The most programs that can have a share from [`Request::GiveShare`] at once.
+pub const MAX_GIVEN_SHARES: usize = 62;
 
 /// How many programs can have the permission of [`Request::AllowDevicePages`], together with
 /// those whose Pages wait for [`Request::DeviceIsOff`].
@@ -370,6 +392,18 @@ pub enum Request {
         /// The number of the program.
         program: u64,
     },
+    /// Gives a new program a share of the processor's time.
+    GiveShare {
+        /// The number of the new program.
+        program: u64,
+        /// How much of the time it gets.
+        amount: Amount,
+    },
+    /// Asks how much time a program has used.
+    TimeOf {
+        /// The number of the program.
+        program: u64,
+    },
 }
 
 /// Reads the arguments of [`Request::Fill`].
@@ -487,6 +521,8 @@ impl TypedRequest for Request {
             Self::PciArea => (PCI_AREA, [0; 4]),
             Self::AllowDevicePages { program } => (ALLOW_DEVICE_PAGES, [*program, 0, 0, 0]),
             Self::DeviceIsOff { program } => (DEVICE_IS_OFF, [*program, 0, 0, 0]),
+            Self::GiveShare { program, amount } => (GIVE_SHARE, [*program, amount.get(), 0, 0]),
+            Self::TimeOf { program } => (TIME_OF, [*program, 0, 0, 0]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -647,6 +683,15 @@ impl TypedRequest for Request {
                 let [program] = message.arguments()?;
                 Ok(Self::DeviceIsOff { program })
             }
+            GIVE_SHARE => {
+                let [program, amount] = message.arguments()?;
+                let amount = Amount::new(amount).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::GiveShare { program, amount })
+            }
+            TIME_OF => {
+                let [program] = message.arguments()?;
+                Ok(Self::TimeOf { program })
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -783,6 +828,13 @@ pub enum Answer {
         /// How many Pages are free again.
         pages: u64,
     },
+    /// The new program has the share.
+    GiveShare,
+    /// Which share the program uses.
+    TimeOf {
+        /// `None` if it uses none any more, because it has ended.
+        time: Option<TimeNote>,
+    },
 }
 
 /// Reads the number of a program that can end while others go on. That is never `init`.
@@ -845,6 +897,7 @@ impl TypedAnswer for Answer {
             }
             Self::PciArea { area } => Message::success(area.map_or([0; 4], |area| area.words())),
             Self::DeviceIsOff { pages } => Message::success([*pages, 0, 0, 0]),
+            Self::TimeOf { time } => Message::success(time.map_or([0; 4], |time| time.words())),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -857,7 +910,8 @@ impl TypedAnswer for Answer {
             | Self::GiveMemory
             | Self::SetName
             | Self::AllowInspect
-            | Self::AllowDevicePages => Message::success([0; 4]),
+            | Self::AllowDevicePages
+            | Self::GiveShare => Message::success([0; 4]),
         }
     }
 
@@ -992,6 +1046,14 @@ impl TypedAnswer for Answer {
             Request::DeviceIsOff { .. } => {
                 let [pages] = message.results()?;
                 Ok(Self::DeviceIsOff { pages })
+            }
+            Request::GiveShare { .. } => done(Self::GiveShare),
+            Request::TimeOf { .. } => {
+                let time = match message.results()? {
+                    [0, 0, 0] => None,
+                    words => Some(TimeNote::from_words(words).ok_or(Failure::Malformed)?),
+                };
+                Ok(Self::TimeOf { time })
             }
         }
     }

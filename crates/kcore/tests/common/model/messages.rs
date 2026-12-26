@@ -33,7 +33,7 @@ enum First {
 }
 
 impl Model {
-    /// Makes one of the calls 15 to 27 for the current Thread, from its saved
+    /// Makes one of the calls 15 to 28 for the current Thread, from its saved
     /// registers, and puts the result there. Returns what is left to do for the
     /// `kernel` crate.
     ///
@@ -47,7 +47,7 @@ impl Model {
         // the 0 first, so it is there while the Thread waits.
         self.put(caller, format.number, 0);
         let result = match registers[format.number] {
-            number @ 22..=27 => self.device_call(caller, number),
+            number @ 22..=28 => self.device_call(caller, number),
             number => self.message_call(caller, number).map(|()| None),
         };
         result.unwrap_or_else(|error| {
@@ -293,6 +293,7 @@ impl Model {
             self.happened("a message frees a Notification".to_owned());
         }
         self.leave_list(receiver);
+        self.begin_request(receiver, sender, state, reply);
         self.pass(sender, state, receiver, reply, First::Receiver);
         self.wake(receiver);
         self.after_sending(sender, state, reply);
@@ -301,6 +302,7 @@ impl Model {
     /// Receives for the current Thread, or lets it wait. With the Notification `bell`,
     /// it takes signals too.
     fn receive(&mut self, receiver: u64, at: u64, reply: Option<u64>, bell: Option<u64>) {
+        self.end_request(receiver);
         // "If bits are set already, the call takes them all, clears them and returns at
         // once, also if a message is waiting."
         if let Some(bits) = bell.and_then(|bell| self.bits.remove(&bell)) {
@@ -320,6 +322,7 @@ impl Model {
         };
         let state = self.threads[&sender].state;
         self.leave_list(sender);
+        self.begin_request(receiver, sender, state, reply);
         self.pass(sender, state, receiver, reply, First::Sender);
         self.after_sending(sender, state, reply);
     }
@@ -496,6 +499,31 @@ impl Model {
         }
     }
 
+    // Requests, as "Requests" in `processor-time.md` describes them. No Thread uses a share
+    // here. So all servers pay for themselves, and only their places in the queues matter.
+
+    /// "When a Thread receives a message from a `call`, it works on this request." "The
+    /// receiver has passed no Reply: […] there is no request."
+    fn begin_request(&mut self, server: u64, caller: u64, state: State, reply: Option<u64>) {
+        if reply.is_some() && !matches!(state, State::Sending { .. }) {
+            self.servers.insert(server, caller);
+        }
+    }
+
+    /// "If the server is Ready at that moment, it goes to the front of its queue, like a
+    /// Thread that stops waiting. If the caller is woken too, it goes in front of the
+    /// server."
+    pub(super) fn end_request(&mut self, server: u64) {
+        let is_ready = self.threads[&server].state == State::Ready;
+        if self.servers.remove(&server).is_some() && is_ready {
+            self.happened("a Ready server is done with its request".to_owned());
+            self.leave_queue(server);
+            let priority = self.threads[&server].priority;
+            let queue = self.queues.entry(priority).or_default();
+            queue.insert(0, server);
+        }
+    }
+
     // Beginning and ending a wait.
 
     fn begin_wait(&mut self, thread: u64, state: State) {
@@ -510,8 +538,14 @@ impl Model {
     }
 
     /// Takes a Thread out of where it waits. "However the wait ends, that Notification
-    /// is free at once."
+    /// is free at once." A server is done with its request "when the caller stops waiting
+    /// for the answer".
     fn leave_list(&mut self, thread: u64) {
+        let mut pairs = self.servers.iter();
+        let server = pairs.find(|(_, caller)| **caller == thread);
+        if let Some(server) = server.map(|(server, _)| *server) {
+            self.end_request(server);
+        }
         self.receivers.retain(|_, receiver| *receiver != thread);
         for lists in [&mut self.waiting, &mut self.callers] {
             for list in lists.values_mut() {

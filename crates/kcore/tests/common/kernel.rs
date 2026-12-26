@@ -19,14 +19,16 @@ use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
 use super::device::Work;
-use super::machine::{ADDRESS, BootSpace, fill_boot_tables};
+use super::machine::{ADDRESS, BootSpace, Charge, fill_boot_tables};
 use super::mem::Ram;
 use super::model::{
     Access, By, Capability, Contents, Entry, Found, Held, Kind, Model, Picture, Place, Priorities,
     SLOT, State, Step, Thread, Tree, Vectors, entry_address,
 };
-use super::wires::{interrupt, sources};
-use super::{ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, RECV, REPLY_RECV, SIGNAL};
+use super::wires::{TIMER, interrupt, sources};
+use super::{
+    ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, RECV, REPLY_RECV, SET_TIMER, SIGNAL,
+};
 
 /// The calls that the tests make. Slots are given by address, and the caller has
 /// found them with `find` first.
@@ -155,14 +157,28 @@ pub mod offset {
     pub const NOTIFICATION: u64 = 544;
     /// 0 for 2,048 bytes, 1 for 4,096.
     pub const SIZE: u64 = 552;
+    /// The first of the bytes that nobody uses, apart from the next five words.
     pub const UNUSED: u64 = 560;
-    pub const VECTORS: u64 = 576;
+    /// The Reply of the request that it works on, plus 1. This word and the next two are 0
+    /// without a request.
+    pub const REQUEST: u64 = 576;
+    /// Its place in the chain of its client.
+    pub const PLACE: u64 = 584;
+    /// 1 if it pays for itself.
+    pub const PAYS_ITSELF: u64 = 592;
+    /// Its place in its queue. This word and the next one are 0 unless it is Ready.
+    pub const TICKET: u64 = 600;
+    /// Which ring of its queue it is in, plus 1.
+    pub const GROUP: u64 = 608;
+    pub const VECTORS: u64 = 640;
     /// In an Endpoint or Notification: the first Thread that waits, plus 1. In a
     /// Notification also the one that uses it in `recv`. In a Reply: its Thread,
     /// plus 1.
     pub const FIRST: u64 = 48;
     /// In a Notification: the bits.
     pub const BITS: u64 = 56;
+    /// In a Reply: the Thread that works on its request, plus 1.
+    pub const SERVER: u64 = 56;
     /// In a live Endpoint: its first caller, plus 1.
     pub const CALLERS: u64 = 56;
     /// Where the back link of an entry is, counted from the entry.
@@ -287,40 +303,64 @@ impl Real {
         entries
     }
 
-    /// Follows the queues from Thread to Thread. The core does not show its ends,
-    /// so this starts at each Ready Thread without one before it.
+    /// Reads the queues. Each consists of rings, one for each group of Threads, and the
+    /// tickets say what the order in the whole queue is. The core does not show where its
+    /// rings begin, so this follows each one from any of its Threads.
     fn read_queues(&self, threads: &BTreeSet<u64>, nonsense: &mut Vec<String>) -> Priorities {
-        let mut queues = Priorities::new();
-        for first in threads {
-            let link = |thread: u64, link| self.ram.read(thread + link).checked_sub(1);
-            let state = self.ram.read(first + offset::STATE);
-            if state != 1 || link(*first, offset::PREVIOUS).is_some() {
-                let next = self.ram.read(first + offset::NEXT);
-                let is_linked = next != 0 || link(*first, offset::PREVIOUS).is_some();
+        let read = |thread: u64, field| self.ram.read(thread + field);
+        let mut rings: BTreeMap<(u64, u64), Vec<u64>> = BTreeMap::new();
+        for thread in threads {
+            if read(*thread, offset::STATE) != 1 {
+                let is_linked = [offset::NEXT, offset::PREVIOUS].map(|link| read(*thread, link));
                 // Those that wait at an object are in its ring.
-                let in_ring = self.ram.read(first + offset::AT) != 0;
-                if state != 1 && !in_ring && is_linked {
-                    nonsense.push(format!("{first:#x} has a link and is in no queue"));
+                let in_ring = read(*thread, offset::AT) != 0;
+                if !in_ring && is_linked != [0; 2] {
+                    nonsense.push(format!("{thread:#x} has a link and is in no queue"));
                 }
                 continue;
             }
-            let mut queue = vec![*first];
-            let mut last = *first;
-            while let Some(next) = link(last, offset::NEXT) {
-                if !threads.contains(&next)
-                    || queue.contains(&next)
-                    || link(next, offset::PREVIOUS) != Some(last)
-                {
+            let place = (
+                read(*thread, offset::PRIORITY),
+                read(*thread, offset::GROUP),
+            );
+            if rings.get(&place).is_some_and(|ring| ring.contains(thread)) {
+                continue;
+            }
+            let mut ring = vec![*thread];
+            let mut last = *thread;
+            loop {
+                let next = read(last, offset::NEXT).wrapping_sub(1);
+                if !threads.contains(&next) || read(next, offset::PREVIOUS) != last + 1 {
                     nonsense.push(format!("{last:#x} has a wrong link to {next:#x}"));
                     break;
                 }
-                queue.push(next);
+                if next == *thread {
+                    break;
+                }
+                if ring.contains(&next) {
+                    nonsense.push(format!("{last:#x} leads back to {next:#x}"));
+                    break;
+                }
+                ring.push(next);
                 last = next;
             }
-            let priority = self.ram.read(first + offset::PRIORITY);
-            if queues.insert(priority, queue).is_some() {
-                nonsense.push(format!("priority {priority} has two queues"));
+            // The first one has the lowest ticket, and from there on they rise.
+            let ticket = |thread: &u64| read(*thread, offset::TICKET);
+            let first = (0..ring.len()).min_by_key(|index| ticket(&ring[*index]));
+            ring.rotate_left(first.unwrap());
+            if !ring.is_sorted_by(|one, next| ticket(one) < ticket(next)) {
+                nonsense.push(format!("the tickets of {ring:x?} do not rise"));
             }
+            if rings.insert(place, ring).is_some() {
+                nonsense.push(format!("{place:?} has two rings"));
+            }
+        }
+        let mut queues = Priorities::new();
+        for ((priority, _), ring) in rings {
+            queues.entry(priority).or_default().extend(ring);
+        }
+        for queue in queues.values_mut() {
+            queue.sort_by_key(|thread| read(*thread, offset::TICKET));
         }
         queues
     }
@@ -393,9 +433,17 @@ impl Real {
                 }
                 // Rule 15.
                 let is_zero = |byte| self.ram.read(object + byte) == 0;
-                if !(0..offset::FIRST).step_by(8).all(is_zero) || (kind == Kind::Reply && bits != 0)
-                {
+                if !(0..offset::FIRST).step_by(8).all(is_zero) {
                     nonsense.push(format!("the {kind:?} {object:#x} is not zero"));
+                }
+                // Rule 29.
+                let server = bits.checked_sub(1);
+                if kind == Kind::Reply
+                    && let Some(server) = server
+                    && !(threads.contains(&server)
+                        && self.ram.read(server + offset::REQUEST) == object + 1)
+                {
+                    nonsense.push(format!("{server:#x} does not work for {object:#x}"));
                 }
             }
         }
@@ -429,8 +477,30 @@ impl Real {
             if names != used.map_or(0, |(object, _)| object + 1) {
                 nonsense.push(format!("Thread {thread:#x} names {names:#x} - 1"));
             }
+            nonsense.extend(self.wrong_request(*thread, &seen.replies));
+            let reply = self.ram.read(thread + offset::REQUEST).checked_sub(1);
+            if let Some(caller) = reply.and_then(|reply| seen.replies.get(&reply)) {
+                seen.servers.insert(*thread, *caller);
+            }
         }
         seen.nonsense.append(&mut nonsense);
+    }
+
+    /// Checks the request that a live Thread works on. No Thread uses a share here, so
+    /// each caller is a client itself, and each server pays for itself.
+    fn wrong_request(&self, thread: u64, replies: &BTreeMap<u64, u64>) -> Option<String> {
+        let reply = self.ram.read(thread + offset::REQUEST).checked_sub(1)?;
+        let is_live = replies.contains_key(&reply);
+        let names_back = is_live && self.ram.read(reply + offset::SERVER) == thread + 1;
+        let caller = replies.get(&reply).map(|caller| self.thread(*caller).state);
+        let has_caller = matches!(
+            caller,
+            Some(State::AwaitingAnswer { .. } | State::AwaitingFaultAnswer { .. })
+        );
+        let is_first = self.ram.read(thread + offset::PLACE) == 1;
+        let pays_itself = self.ram.read(thread + offset::PAYS_ITSELF) == 1;
+        let is_right = names_back && has_caller && is_first && pays_itself;
+        (!is_right).then(|| format!("Thread {thread:#x} works for {reply:#x}"))
     }
 
     /// Checks that the fields for waiting hold what the state needs and nothing
@@ -462,7 +532,16 @@ impl Real {
             (ThreadSize::Small, 2048)
         };
         let saved = u64::try_from(vector_bytes(&self.machine.vectors, size)).unwrap();
-        let before = (offset::UNUSED..offset::VECTORS).step_by(8);
+        let is_ready = self.ram.read(thread + offset::STATE) == 1;
+        let has_request = self.ram.read(thread + offset::REQUEST) != 0;
+        let request = [offset::REQUEST, offset::PLACE, offset::PAYS_ITSELF];
+        let is_used = |byte: &u64| {
+            is_ready && [offset::TICKET, offset::GROUP].contains(byte)
+                || has_request && request.contains(byte)
+        };
+        let before = (offset::UNUSED..offset::VECTORS)
+            .step_by(8)
+            .filter(|byte| !is_used(byte));
         let after = (offset::VECTORS + saved..end).step_by(8);
         { before.chain(after) }.any(|byte| self.ram.read(thread + byte) != 0)
     }
@@ -617,6 +696,7 @@ fn held(cap: Cap) -> Held {
         Cap::Reply { object } => new(Kind::Reply, object),
         Cap::Interrupts { first, count } => Capability::range(Kind::Interrupts, first, count),
         Cap::Ports { first, count } => Capability::range(Kind::Ports, first, count),
+        Cap::Shares { .. } => panic!("the model has no shares"),
         Cap::PageTable { object, mapped } => Capability {
             mapped: mapped.map(PhysAddr::raw),
             ..new(Kind::PageTable, object)
@@ -894,9 +974,6 @@ impl Kernel for Real {
         let queues = self.read_queues(&named, &mut nonsense);
         let current = self.current();
         let running = current.map(|at| self.thread(at));
-        if self.core.time_left() != running.and_then(|thread| thread.left) {
-            nonsense.push(format!("time_left is {:?}", self.core.time_left()));
-        }
         if self.core.registers() != running.map(|thread| thread.registers) {
             nonsense.push(format!("registers are {:x?}", self.core.registers()));
         }
@@ -948,6 +1025,8 @@ impl Kernel for Real {
             threads,
             queues,
             current,
+            time_left: self.core.time_left(),
+            has_connection: self.core.has_connection(),
             top: self.top_table(),
             nonsense,
             ..Picture::default()
@@ -1188,6 +1267,20 @@ pub enum Bug {
     LostConnectionMasksNothing,
     /// `acknowledge` lets the line come again, but does not signal.
     AcknowledgeIsSilent,
+    /// The timer signals one tick too early.
+    TimerIsEarly,
+    /// The timer signals again and again.
+    TimerSignalsAgain,
+    /// `set_timer` with 0 changes nothing.
+    ZeroKeepsTime,
+    /// A new time does not replace the old one if that one is over sooner.
+    OldTimeStays,
+    /// `bind` ends the time that is running.
+    BindEndsTime,
+    /// A time that ends without a connection waits for the next one.
+    LostTimeWaits,
+    /// A message with the number of the timer looks like the timer.
+    MessageIsTimer,
     /// A Thread finds the vector registers of the one that ran before it.
     VectorsAreNotExchanged,
     /// A new Thread finds the vector registers of a dead one that was in its place.
@@ -1202,7 +1295,7 @@ pub enum Bug {
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 65] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -1256,6 +1349,13 @@ impl Bug {
         Self::SecondInterruptMasksNothing,
         Self::LostConnectionMasksNothing,
         Self::AcknowledgeIsSilent,
+        Self::TimerIsEarly,
+        Self::TimerSignalsAgain,
+        Self::ZeroKeepsTime,
+        Self::OldTimeStays,
+        Self::BindEndsTime,
+        Self::LostTimeWaits,
+        Self::MessageIsTimer,
         Self::VectorsAreNotExchanged,
         Self::DeadThreadLeavesVectors,
         Self::SetRegistersKeepsVectors,
@@ -1459,7 +1559,7 @@ impl Pretend {
         let range = source.and_then(|slot| before.cap(slot)?.range);
         if let (Some(source), Some(range)) = (source, range) {
             let widened = match (bug, number) {
-                (Bug::NarrowIgnoresSource, NARROW) => Some((0, 176)),
+                (Bug::NarrowIgnoresSource, NARROW) => Some((0, 177)),
                 (Bug::PortsIgnoreSize, PORT_IN | PORT_OUT) => Some((range.0, range.1 + 3)),
                 _ => None,
             };
@@ -1501,9 +1601,36 @@ impl Pretend {
                 let mut change = self.model.sabotage();
                 change.thread(caller).registers[format.number] = 0;
             }
+            (Bug::TimerIsEarly, SET_TIMER) => {
+                let left = self.model.timer().map(|left| (left - 1).max(1));
+                self.model.sabotage().set_timer(left);
+            }
+            (Bug::ZeroKeepsTime, SET_TIMER) if third == 0 => {
+                self.model.sabotage().set_timer(before.timer());
+            }
+            (Bug::OldTimeStays, SET_TIMER) if third != 0 => {
+                let times = [before.timer(), self.model.timer()];
+                let first = times.into_iter().flatten().min();
+                self.model.sabotage().set_timer(first);
+            }
+            (Bug::BindEndsTime, BIND) if second == TIMER => {
+                self.model.sabotage().set_timer(None);
+            }
             _ => {}
         }
         work
+    }
+
+    /// Lets the timer behave wrongly after time has passed, if this stand-in has a bug
+    /// there. `before` is the state from before.
+    fn spoil_timer(&mut self, before: &Model) {
+        let is_over = before.timer().is_some() && self.model.timer().is_none();
+        let is_connected = before.connection(TIMER).is_some();
+        let is_late = self.has(Bug::LostTimeWaits) && !is_connected;
+        let is_repeated = self.has(Bug::TimerSignalsAgain) && is_connected;
+        if is_over && (is_late || is_repeated) {
+            self.model.sabotage().set_timer(Some(1));
+        }
     }
 
     fn run_steps(&mut self, call: &Found, left: &mut u32) -> Result<Progress, Error> {
@@ -1664,6 +1791,7 @@ impl Kernel for Pretend {
         self.spoil_messages(&before);
         let bug = |bug| self.manner == Manner::Buggy(bug);
         match *deed {
+            Deed::Charge(_) => self.spoil_timer(&before),
             Deed::MapPage { page, .. } if bug(Bug::DevicePageIsCached) => {
                 self.model.sabotage().cache(page);
             }
@@ -1710,7 +1838,7 @@ impl Kernel for Pretend {
         let caller = before.current();
         self.model.act(&Deed::Save(*registers)).unwrap();
         let number = registers[self.format.number];
-        if (NARROW..=PORT_OUT).contains(&number) {
+        if (NARROW..=SET_TIMER).contains(&number) {
             return self.device_call(&before, registers);
         }
         let hidden = self.has(Bug::MessagesHideSignals);
@@ -1750,6 +1878,10 @@ impl Kernel for Pretend {
     fn interrupt(&mut self, number: u64) -> bool {
         let was_waiting = self.model.is_waiting(number);
         let is_connected = self.model.connection(number).is_some();
+        if self.has(Bug::MessageIsTimer) && number == TIMER {
+            self.model.sabotage().signal_timer();
+            return false;
+        }
         let is_masked = self.model.interrupt(number);
         let is_second = was_waiting && is_connected && is_masked;
         if self.has(Bug::SecondInterruptIsLost) && is_second {

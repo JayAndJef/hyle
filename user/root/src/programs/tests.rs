@@ -25,6 +25,7 @@ mod sequences;
 mod sharing;
 mod steps;
 mod subject;
+mod time;
 mod tiny;
 
 use std::boxed::Box;
@@ -36,8 +37,8 @@ use protocol::memory::{
 };
 use protocol::memory::{PIECE_PAGES, Place, Request as MemoryRequest};
 use protocol::programs::{
-    Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, PciArea, Permission,
-    PortRange, Priority, Request, Screen, StartAddress,
+    Amount, Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, PciArea,
+    Permission, PortRange, Priority, Request, Screen, StartAddress,
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
@@ -194,6 +195,13 @@ fn give_interrupt(program: u64, interrupt: u64) -> Request {
     Request::GiveInterrupt {
         program,
         interrupt: Interrupt::new(interrupt).unwrap(),
+    }
+}
+
+fn give_share(program: u64, amount: u64) -> Request {
+    Request::GiveShare {
+        program,
+        amount: Amount::new(amount).unwrap(),
     }
 }
 

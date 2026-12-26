@@ -50,15 +50,18 @@ fn the_examples_of_the_table() {
     check_one("shell.memory = 7\nshell.memory = 1/6", "shell", |shell| {
         shell.memory = share(1, 6)
     });
+    check_one("shell.time = 7\nshell.time = 125", "shell", |shell| {
+        shell.time = Some(125);
+    });
     check_one(
         "keyboard.ports = 0-1\nkeyboard.ports = 0x60-0x64",
         "keyboard",
         |keyboard| keyboard.ports = Ports::new(0x60, 0x64),
     );
     check_one(
-        "clock.interrupts = 9\nclock.interrupts = 8",
+        "clock.interrupts = 8\nclock.interrupts = 176",
         "clock",
-        |clock| clock.interrupts = Interrupts::new([8]).unwrap(),
+        |clock| clock.interrupts = Interrupts::new([176]).unwrap(),
     );
 }
 
@@ -68,6 +71,15 @@ fn every_program_has_all_settings() {
         check_one(&format!("{name}.memory = 77"), name, |one| {
             one.memory = pages(77);
         });
+        // As much as the smallest one that is built in. `power` has nothing, so it needs room.
+        let time = if name == "power" {
+            "log.time = 20\n"
+        } else {
+            ""
+        };
+        let (programs, mistakes) = read_system(format!("{time}{name}.time = 10").as_bytes());
+        assert_eq!(program(&programs, name).time, Some(10));
+        assert_eq!(mistakes, []);
         check_one(&format!("{name}.ports = 1-2"), name, |one| {
             one.ports = Ports::new(1, 2);
         });
@@ -197,7 +209,7 @@ fn ports() {
 fn interrupts() {
     for (text, numbers) in [
         ("0", &[0][..]),
-        ("175", &[175]),
+        ("176", &[176]),
         ("1 12", &[1, 12]),
         ("0x4   3 2 0x1", &[4, 3, 2, 1]),
     ] {
@@ -205,13 +217,13 @@ fn interrupts() {
         let found: Vec<_> = program(&programs, "clock").interrupts.numbers().collect();
         assert_eq!((&*found, mistakes), (numbers, vec![]), "{text}");
     }
-    // The root program knows no interrupt above 175, and refuses to give one twice.
+    // The root program knows no interrupt above 176, and refuses to give one twice.
     check_wrong(
         "clock.interrupts",
         &[
             "",
             "\"  \"",
-            "176",
+            "177",
             "1 2 3 4 5",
             "1,2",
             "1 1",
@@ -244,6 +256,58 @@ fn if_the_shares_are_too_many_none_counts() {
     // The line that counts is the last one, and the one before it does not come back.
     let (programs, mistakes) = read_system(b"files.memory = 1/6\nfiles.memory = 3/6");
     assert_eq!((programs, mistakes), (table(), vec![too_many(2)]));
+}
+
+#[test]
+fn time() {
+    check_one("shell.time = 1", "shell", |shell| shell.time = Some(1));
+    check_one("shell.time = 0x7d", "shell", |shell| shell.time = Some(125));
+    check_wrong("log.time", &["", "0", "1001", "-1", "1/2", "12.5", "5 %"]);
+    // 1,000 is a right value, but never fits, because the others have something too.
+    let (programs, mistakes) = read_system(b"log.time = 1000");
+    assert_eq!(
+        (programs, mistakes),
+        (table(), vec![(1, Reason::TooMuchTime)])
+    );
+}
+
+/// What is built in is exactly as much as there is.
+#[test]
+fn if_the_time_is_too_much_no_amount_counts() {
+    let too_much = |line| (line, Reason::TooMuchTime);
+    for file in [
+        "power.time = 1",
+        "log.time = 31",
+        "shell.time = 126",
+        "terminal.time = 26",
+    ] {
+        let (programs, mistakes) = read_system(file.as_bytes());
+        assert_eq!((programs, mistakes), (table(), vec![too_much(1)]), "{file}");
+    }
+    // Each of the four counts.
+    for (file, fits) in [
+        ("shell.time = 124\npower.time = 4", true),
+        ("shell.time = 124\npower.time = 5", false),
+        ("terminal.time = 26\nfiles.time = 66", true),
+        ("terminal.time = 26\nfiles.time = 67", false),
+    ] {
+        let expected = [too_much(1), too_much(2)];
+        let expected = if fits { vec![] } else { expected.to_vec() };
+        // The list has another order than the file.
+        let mut mistakes = read_system(file.as_bytes()).1;
+        mistakes.sort_unstable_by_key(|(line, _)| *line);
+        assert_eq!(mistakes, expected, "{file}");
+    }
+    // `log` alone would fit. All that is no amount of time still counts.
+    let file = b"log.time = 5\nlog.memory = 600\nfiles.time = 900\nfiles.priority = 51";
+    let (programs, mistakes) = read_system(file);
+    let mut expected = table();
+    expected[0].memory = pages(600);
+    expected[4].priority = 51;
+    assert_eq!(
+        (programs, mistakes),
+        (expected, vec![too_much(1), too_much(3)])
+    );
 }
 
 #[test]

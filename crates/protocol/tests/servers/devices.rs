@@ -204,7 +204,7 @@ fn constants_are_those_of_the_pages() {
         (0x60..0x65, 1, 64)
     );
     let ports = clock::FIRST_PORT..clock::FIRST_PORT + clock::PORT_COUNT;
-    assert_eq!((ports, clock::INTERRUPT), (0x70..0x72, 8));
+    assert_eq!((ports, clock::INTERRUPT), (0x70..0x72, 176));
     assert_eq!((clock::MAX_SLEEPING, clock::MAX_LISTENING), (30, 64));
     assert_eq!(power::PORT, 0xcf9);
 }

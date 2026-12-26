@@ -41,7 +41,7 @@ impl Budget {
     }
 
     /// Uses up one step, or returns `false` if none is left.
-    const fn take(&mut self) -> bool {
+    pub(crate) const fn take(&mut self) -> bool {
         match self.0.checked_sub(1) {
             Some(left) => {
                 self.0 = left;
@@ -185,7 +185,8 @@ impl Core {
     /// # Panics
     /// If `root` is not a multiple of 64, or not inside `mem`. If a position in
     /// `machine` is out of range, one of its formats uses bits of the address, the
-    /// vector registers do not fit in a Thread, or a turn has no length.
+    /// vector registers do not fit in a Thread, the clock has an impossible speed, or a
+    /// turn has no length.
     #[must_use]
     pub fn new(mut mem: Window, root: PhysAddr, machine: Machine) -> Self {
         machine.assert_valid();
@@ -199,7 +200,7 @@ impl Core {
         Self {
             mem,
             root,
-            watched: Watched::new(machine.turn, machine.registers.number),
+            watched: Watched::new(&machine),
             machine,
             devices: Devices::NONE,
         }
@@ -473,8 +474,7 @@ impl Core {
         &self.watched.threads
     }
 
-    /// Returns the queues for tests that break a rule on purpose.
-    #[cfg(test)]
+    /// Returns the same, to change it.
     pub(crate) const fn threads_mut(&mut self) -> &mut Scheduler {
         &mut self.watched.threads
     }
@@ -633,7 +633,8 @@ impl Core {
             | Cap::AddressSpace { .. }
             | Cap::Page { .. }
             | Cap::Interrupts { .. }
-            | Cap::Ports { .. }) => Ok(cap),
+            | Cap::Ports { .. }
+            | Cap::Shares { .. }) => Ok(cap),
         }
     }
 
@@ -903,8 +904,9 @@ impl Core {
         Ok(())
     }
 
-    /// Makes a Stopped Thread Ready, at the back of its queue and with a new turn.
-    /// Does nothing for any other Thread.
+    /// Makes a Stopped Thread Ready, at the back of its queue and with a new turn. If it
+    /// uses no share, it gets the one that the current Thread uses itself. Does nothing
+    /// for any other Thread.
     ///
     /// # Errors
     /// `EmptySlot` or `WrongKind` if `thread` does not hold a Thread, then
@@ -955,27 +957,58 @@ impl Core {
         Some(thread::load_registers(&self.mem, self.current()?))
     }
 
-    /// Records that the current Thread has used this much time, in units of the
-    /// timer. Counts 0 as 1. Only subtracts: if nothing is left of the turn,
-    /// [`Core::schedule`] ends it.
+    /// Says that it is `now`, in ticks of the kernel's clock since boot. The time since the
+    /// last call, and at least 1 tick, is taken from the current Thread's turn and from the
+    /// share that pays for it. Without a current Thread, nobody pays. If nothing is left of
+    /// the turn, [`Core::schedule`] ends it. A time before that of the last call counts as
+    /// the same time.
+    ///
+    /// Then begins a new period of the shares, if the current one is over.
+    ///
+    /// If the time is over that a program has [asked for](Core::set_timer), it gets its
+    /// signal now.
     ///
     /// The kernel calls this before it handles the cause of an entry. Afterwards
-    /// the Thread may be waiting, and would never pay for its time.
-    pub fn charge(&mut self, used: u64) {
-        self.watched.threads.charge(&mut self.mem, used);
+    /// the Thread may be waiting, and would never pay for its time. What the kernel does
+    /// after this call is paid for by the Thread that runs next.
+    ///
+    /// # Examples
+    /// A Thread is chosen at 1,000. When the kernel is entered at 1,300, the Thread pays
+    /// for 300 ticks. If it then waits, and the kernel chooses another one, that one also
+    /// pays for the kernel's work from 1,300 on.
+    pub fn advance(&mut self, now: u64) {
+        self.watched.threads.advance(&mut self.mem, now);
+        self.look_at_timer();
     }
 
-    /// Returns the rest of the current Thread's turn. Never 0 after
-    /// [`Core::schedule`].
+    /// Returns the time that the last [`Core::advance`] has set. 0 before the first one.
     #[must_use]
-    pub fn time_left(&self) -> Option<u64> {
-        self.watched.threads.time_left(&self.mem)
+    pub const fn now(&self) -> u64 {
+        self.watched.threads.now()
+    }
+
+    /// Returns when the kernel must look at the time again at the latest: when the turn
+    /// of the current Thread ends, when the share that pays for it is used up, when a new
+    /// period begins, or when a program gets the signal of the timer that it has
+    /// [asked for](Core::set_timer). After [`Core::schedule`], that is later than
+    /// [`Core::now`]. The periods count only if any share has an amount. Without a current
+    /// Thread, only the timer counts. Returns `None` if there is no such moment: only an
+    /// interrupt of a device can then change anything.
+    #[must_use]
+    pub fn deadline(&self) -> Option<u64> {
+        let turn = self.watched.threads.deadline(&self.mem);
+        match (turn, self.devices.timer()) {
+            (Some(turn), Some(timer)) => Some(turn.min(timer)),
+            (turn, None) => turn,
+            (None, timer) => timer,
+        }
     }
 
     /// Chooses who runs now, and makes it the current Thread. If the one that is
     /// current has used up its turn, it goes to the back of its queue first.
-    /// Otherwise it stays, unless a Thread with a higher priority is Ready. Returns
-    /// `None` if no Thread can run.
+    /// Otherwise it stays, unless a better one is Ready: one that is covered by a share, if
+    /// the current one is not, or one with a higher priority, if both are covered or
+    /// neither is. Returns `None` if no Thread can run.
     pub fn schedule(&mut self) -> Option<PhysAddr> {
         self.watched.threads.schedule(&mut self.mem)
     }
@@ -1053,7 +1086,7 @@ impl Core {
 
     /// Returns the Thread that the capability in `slot` names, or `EmptySlot` or
     /// `WrongKind`.
-    fn thread(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
+    pub(crate) fn thread(&self, slot: SlotAddr) -> Result<PhysAddr, Error> {
         match self.cap(slot) {
             Cap::Empty => Err(Error::EmptySlot),
             Cap::Thread { object, .. } => Ok(object),
@@ -1107,7 +1140,7 @@ impl Core {
 
     /// Stops the kernel if an object made at boot covers the root. A program could
     /// otherwise overwrite it, and no invariant would notice before that.
-    fn assert_apart_from_root(&self, start: PhysAddr, size: SizeBits) {
+    pub(crate) fn assert_apart_from_root(&self, start: PhysAddr, size: SizeBits) {
         // Both start at a multiple of their size, so the root lies either
         // completely inside or completely outside.
         let root = self.root.address();
@@ -1120,7 +1153,7 @@ impl Core {
 
     /// Stores a capability made at boot in the empty slot `target`. It becomes a
     /// child of the root, in the order of the objects' addresses and before all
-    /// ranges of interrupts or ports (rule 11).
+    /// ranges of interrupts, ports or shares (rule 11).
     fn insert_at_boot(&mut self, target: SlotAddr, object: PhysAddr, cap: Cap) {
         let mut after = None;
         let mut next = self.first_child(self.root);
@@ -1302,7 +1335,7 @@ mod tests {
     use super::*;
     use crate::invariants::check_all;
     use crate::mem::testing::{with_blocks, with_window};
-    use crate::testing::{INTERRUPTS, MACHINE, PORTS, Program, steps, with_program};
+    use crate::testing::{Charge, INTERRUPTS, MACHINE, PORTS, Program, steps, with_program};
 
     /// Where the window starts in most tests: a multiple of 64 KiB.
     const START: u64 = 0x40_0000;
@@ -1618,7 +1651,7 @@ mod tests {
             assert!(core.mem().is_zero(thread, 288));
             // From here to the vector registers. Its size is there too: 0 means 2,048
             // bytes.
-            assert!(core.mem().is_zero(thread.plus(480), 576 - 480));
+            assert!(core.mem().is_zero(thread.plus(480), 640 - 480));
             assert_eq!(first_vectors(&core, thread, 2048), Ok(()));
         });
     }
@@ -1626,8 +1659,8 @@ mod tests {
     /// Fails with the offset of the first word in the vector registers of a Thread
     /// that is not the one of a new Thread. `end` is the size of the Thread.
     fn first_vectors(core: &Core, thread: PhysAddr, end: u64) -> Result<(), u64> {
-        for offset in (576..end).step_by(8) {
-            let position = usize::try_from((offset - 576) / 8).unwrap();
+        for offset in (640..end).step_by(8) {
+            let position = usize::try_from((offset - 640) / 8).unwrap();
             let mut initial = MACHINE.vectors.initial.into_iter();
             let expected = initial.find(|(place, _)| *place == position);
             let expected = expected.map_or(0, |(_, value)| value);
@@ -1652,7 +1685,7 @@ mod tests {
                     assert_eq!(bits.bytes(), bytes);
                     assert_eq!(core.mem().read_word(thread.plus(552)), stored);
                     assert!(core.mem().is_zero(thread.plus(480), 552 - 480));
-                    assert!(core.mem().is_zero(thread.plus(560), 576 - 560));
+                    assert!(core.mem().is_zero(thread.plus(560), 640 - 560));
                     assert_eq!(first_vectors(core, thread, bytes), Ok(()));
                 }
             }
@@ -1807,10 +1840,10 @@ mod tests {
                 exchange(&mut program.core, &mut [0; VECTOR_BYTES]);
                 program.core.save_vectors(&[7; VECTOR_BYTES]);
                 let saved = u64::try_from(saved(size)).unwrap();
-                let end = thread.plus(576 + saved);
+                let end = thread.plus(640 + saved);
                 let last = program.core.mem().read_word(PhysAddr::new(end.raw() - 8));
                 assert_eq!(last, 0x0707_0707_0707_0707);
-                let rest = size.bits().bytes() - 576 - saved;
+                let rest = size.bits().bytes() - 640 - saved;
                 assert!(program.core.mem().is_zero(end, rest));
                 program.core.stop(program.slot(index)).unwrap();
             }
@@ -1975,6 +2008,7 @@ mod tests {
             assert_eq!(core.time_left(), None);
             core.save_registers(&[1; REGISTERS]);
             core.charge(u64::MAX);
+            assert_eq!(core.deadline(), None);
             core.yield_now();
             assert!(!core.fault([0; 4]));
             assert_eq!(check_all(core), Ok(()));

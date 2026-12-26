@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::Config;
 
-use wires::{FIRST_MESSAGE, INTERRUPTS, Wire, interrupt, sources, wire};
+use wires::{FIRST_MESSAGE, INTERRUPTS, TIMER, Wire, interrupt, sources, wire};
 
 /// The size of the header that every table except the RSDP starts with.
 const HEADER: usize = 36;
@@ -306,6 +306,7 @@ fn qemu_has_one_controller_with_24_lines() {
     assert_eq!(found, sources().map(Wire::from));
     assert_eq!(found[2], Wire::Missing);
     assert_eq!(found[130], Wire::Message);
+    assert_eq!(found[176], Wire::Timer);
 }
 
 /// "Numbers 0 to 15 report changes and are active high, unless the table says otherwise."
@@ -722,6 +723,7 @@ fn is_sane(controllers: &Controllers, counts: &[u8]) -> Result<(), TestCaseError
     for (number, source) in (0..INTERRUPTS).zip(sources) {
         let line = controllers.line(interrupt(number));
         let wire = match &line {
+            _ if number == TIMER => Wire::Timer,
             _ if number >= FIRST_MESSAGE => Wire::Message,
             None => Wire::Missing,
             Some(line) if line.stays_active => Wire::StaysActive,

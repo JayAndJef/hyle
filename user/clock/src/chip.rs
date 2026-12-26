@@ -2,50 +2,19 @@
 //! the date also after the computer was off.
 
 use crate::date::Date;
+use crate::time::Device;
 
-/// The devices that the server needs.
-pub trait Device {
-    /// Reads a register of the chip.
-    fn read(&mut self, register: u8) -> u8;
-
-    /// Writes a register of the chip.
-    fn write(&mut self, register: u8, value: u8);
-
-    /// Lets the next interrupt of the chip arrive.
-    fn acknowledge(&mut self);
-
-    /// Reads the counter of the processor.
-    fn counter(&mut self) -> u64;
-}
-
-/// How many ticks come in a second while they run.
-pub const TICKS: u64 = 128;
-
-/// The first control register. Bit 7 says that the date is changing at the moment, and the
-/// lowest 4 bits how often the chip ticks.
+/// The first control register. Bit 7 says that the date is changing at the moment.
 const A: u8 = 10;
-/// The second one: which interrupts there are, and how the date is written.
+/// The second one. It says how the date is written.
 const B: u8 = 11;
-/// The third one: which interrupts have come. Reading it clears all of them, and before that,
-/// the chip interrupts no more.
-const C: u8 = 12;
 
 /// In A: the date is changing.
 const IS_CHANGING: u8 = 1 << 7;
-/// In A: 32,768 / 2^(9 − 1) ticks, which is 128.
-const RATE: u8 = 9;
-/// In B: the date stands still, so that somebody can set it.
-const STANDS_STILL: u8 = 1 << 7;
-/// In B: interrupt at every tick.
-const TICKING: u8 = 1 << 6;
-/// In B: interrupt at a certain time, and after each second.
-const OTHERS: u8 = 1 << 5 | 1 << 4;
 /// In B: numbers are ordinary ones. Otherwise each digit has 4 bits.
 const IS_BINARY: u8 = 1 << 2;
 /// In B: hours go from 0 to 23. Otherwise from 1 to 12, with [`AFTERNOON`].
 const HAS_24_HOURS: u8 = 1 << 1;
-/// In C: there was a tick.
-const TICKED: u8 = 1 << 6;
 /// In the hours: after noon.
 const AFTERNOON: u8 = 1 << 7;
 
@@ -109,31 +78,4 @@ fn decode(registers: [u8; 8]) -> Option<Date> {
         minute: number(minute)?,
         second: number(second)?,
     })
-}
-
-/// Turns off all interrupts of the chip, and forgets those that have come.
-pub fn stop(device: &mut impl Device) {
-    set_ticking(device, false);
-    device.read(C);
-    device.acknowledge();
-}
-
-/// Lets the chip tick, or not.
-pub fn set_ticking(device: &mut impl Device, is_ticking: bool) {
-    if is_ticking {
-        let a = device.read(A);
-        device.write(A, a & 0x70 | RATE);
-        // The chip notes ticks also while they are off. An old one would come at once.
-        device.read(C);
-    }
-    let b = device.read(B) & !(TICKING | OTHERS | STANDS_STILL);
-    device.write(B, if is_ticking { b | TICKING } else { b });
-}
-
-/// Returns whether there was a tick since the last call. The next one can come after that.
-pub fn take_tick(device: &mut impl Device) -> bool {
-    let has_ticked = device.read(C) & TICKED != 0;
-    // Only now. A tick in between has found the line free, and the kernel has kept it.
-    device.acknowledge();
-    has_ticked
 }

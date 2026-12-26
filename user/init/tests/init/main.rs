@@ -3,7 +3,8 @@
 //! RAM here, also if `init` tells it to use the disk.
 //!
 //! A new program does nothing until `init` settles for its priority. So these tests notice if
-//! `init` asks a server that may not be ready yet.
+//! `init` asks a server that may not be ready yet. A server can also be [late](Notes::late), as
+//! if its share of the processor's time were used up.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 mod disk;
@@ -23,8 +24,8 @@ use protocol::programs::{self, Colour, PciArea, PortRange, Priority, ProgramStat
 use protocol::start_page::StartPage;
 use protocol::terminal::TerminalNumber;
 use protocol::{
-    Argument, Error, Failure, Name, ProgramNumber, TypedRequest, clock, disk as disk_service, log,
-    pci, screen, terminal,
+    Argument, Error, Failure, Name, ProgramNumber, TypedRequest, clock, disk as disk_service,
+    keyboard, log, pci, screen, terminal,
 };
 use runtime::either::Either;
 use runtime::files::Files;
@@ -69,6 +70,14 @@ struct Notes {
     settings: Option<Vec<u8>>,
     /// How often the driver of the disk ends while `files` looks for its file system.
     ends_early: u32,
+    /// Programs that do nothing the first few times when `init` settles, by name, and how often.
+    late: BTreeMap<String, u32>,
+    /// A late server and another program, which ends while `init` waits for the first one.
+    ends_meanwhile: Option<(String, String)>,
+    /// Whether one of the servers never offers its service.
+    hangs: bool,
+    /// The present keyboard server, as soon as it offers its service.
+    keyboard: Option<ProgramNumber>,
     /// How many of the next file servers never offer their service.
     silent: u32,
     /// What `init` finds at `/home`. The file server in RAM always has a folder there, but a disk
@@ -194,10 +203,33 @@ impl Server for ClockOnPaper {
         call: &mut Call<'_, clock::Request>,
     ) -> Result<Outcome<clock::Answer>, Error> {
         match request {
+            clock::Request::Describe => Ok(Outcome::Answer(clock::Answer::Describe {
+                version: clock::VERSION,
+            })),
             clock::Request::SetZone(zone) if call.client() == ProgramNumber::INIT => {
                 self.0.borrow_mut().zone = Some(zone.minutes());
                 Ok(Outcome::Answer(clock::Answer::SetZone))
             }
+            _ => Err(Error::NotAllowed),
+        }
+    }
+}
+
+/// The keyboard server.
+struct KeyboardOnPaper;
+
+impl Server for KeyboardOnPaper {
+    type Request = keyboard::Request;
+
+    fn request(
+        &mut self,
+        request: keyboard::Request,
+        _call: &mut Call<'_, keyboard::Request>,
+    ) -> Result<Outcome<keyboard::Answer>, Error> {
+        match request {
+            keyboard::Request::Describe => Ok(Outcome::Answer(keyboard::Answer::Describe {
+                version: keyboard::VERSION,
+            })),
             _ => Err(Error::NotAllowed),
         }
     }
@@ -217,6 +249,9 @@ impl Server for PciOnPaper {
         assert_eq!(call.client(), ProgramNumber::INIT);
         let mut notes = self.0.borrow_mut();
         let answer = match request {
+            pci::Request::Describe => pci::Answer::Describe {
+                version: pci::VERSION,
+            },
             pci::Request::NextDevice { from } => {
                 let mut devices = notes.devices.iter();
                 let device = devices.find(|device| device.place >= from);
@@ -440,6 +475,26 @@ impl World {
         (words, page.streams().stdout.is_some())
     }
 
+    /// Returns whether a program does nothing yet. Each call brings it closer to its first step.
+    fn is_late(&self, name: &str) -> bool {
+        let mut notes = self.notes.borrow_mut();
+        let Some(left) = notes.late.get_mut(name).filter(|left| **left > 0) else {
+            return false;
+        };
+        *left -= 1;
+        let is_middle = *left == 10;
+        let other = notes.ends_meanwhile.clone();
+        drop(notes);
+        if let Some((late, other)) = other
+            && is_middle
+            && late == name
+            && self.running().contains_key(&other)
+        {
+            self.end(&other, PANICKED);
+        }
+        true
+    }
+
     /// Lets a program run for the first time.
     fn wake(&self, name: &str, number: ProgramNumber) {
         let is_broken = {
@@ -466,7 +521,14 @@ impl World {
                 Box::new(StandIn::new(PciOnPaper(notes)))
             }
             "disk" => Box::new(StandIn::new(DiskOnPaper)),
+            "keyboard" => {
+                notes.borrow_mut().keyboard = Some(number);
+                Box::new(StandIn::new(KeyboardOnPaper))
+            }
             "screen" => {
+                // The real one asks for signals at once, and never tries again.
+                let keyboard = self.running().get("keyboard").copied();
+                assert!(notes.borrow().hangs || notes.borrow().keyboard == keyboard);
                 notes.borrow_mut().given.clear();
                 Box::new(StandIn::new(ScreenOnPaper(notes)))
             }
@@ -532,6 +594,34 @@ impl World {
         links.reset(Name::new("files").unwrap());
     }
 
+    /// Checks that `init` never gives away more time than there is. A program has its share until
+    /// `init` has waited for its end. Before that, it may not be cleaned up yet.
+    fn check_time(&self) {
+        let mut shares = BTreeMap::new();
+        for request in self.requests() {
+            match request {
+                programs::Request::GiveShare { program, amount } => {
+                    // The root program has checked this one already.
+                    shares.insert(program, amount.get());
+                }
+                programs::Request::Wait {
+                    program: Some(program),
+                } => {
+                    shares.remove(&program.get());
+                }
+                _ => {}
+            }
+            assert!(shares.values().sum::<u64>() <= 920, "{shares:?}");
+        }
+        let running = self.running();
+        let root = self.root.server();
+        for program in running.values() {
+            let time = root.time(*program).map(|time| time.get());
+            assert_eq!(shares.remove(&program.get()), time);
+        }
+        assert!(shares.is_empty(), "{shares:?}");
+    }
+
     /// Everything that must be true whenever `init` has nothing to do.
     fn check(&self, init: &Init<'static, Self, Node<'static, 'static>>) {
         let running = self.running();
@@ -548,6 +638,7 @@ impl World {
                 assert!(!(program.needs(other) && is_alone), "{program:?} {other:?}");
             }
         }
+        self.check_time();
         // Whoever draws a terminal or controls it is the right one.
         self.clone().settle(1);
         let notes = self.notes.borrow();
@@ -596,8 +687,15 @@ impl System for World {
             let name = program.name().unwrap();
             if priority_of(program) >= priority
                 && let Some(number) = running.get(name.as_str())
-                && awake.insert(*number)
+                && !awake.contains(number)
             {
+                // `init` waits for the end of this one, which here would not let it run.
+                let resets = name.as_str() == "disk"
+                    && self.words("disk").0.contains(&"reset=yes".to_owned());
+                if !resets && self.is_late(name.as_str()) {
+                    continue;
+                }
+                awake.insert(*number);
                 self.wake(name.as_str(), *number);
             }
         }
@@ -768,6 +866,113 @@ fn everything_starts_in_the_order_of_the_page() {
     assert_eq!(world.notes.borrow().log, "");
 }
 
+/// The thousandths of the time that each running program has got.
+fn times(world: &World) -> BTreeMap<String, u64> {
+    let running = world.running().into_iter();
+    let root = world.root.server();
+    let time = |number| root.time(number).map_or(0, |time| time.get());
+    running.map(|(name, number)| (name, time(number))).collect()
+}
+
+/// The column "Time" of the page.
+#[test]
+fn everybody_gets_a_share_of_the_time() {
+    let (world, mut init) = started();
+    let expected = ALL.map(|name| {
+        let time = match name {
+            "log" | "clock" | "keyboard" => 30,
+            "pci" | "power" => 10,
+            "disk" | "screen" => 60,
+            "files" => 70,
+            "pipes" => 20,
+            _ if name.starts_with("terminal/") => 25,
+            _ => 125,
+        };
+        (name.to_owned(), time)
+    });
+    let expected = BTreeMap::from(expected);
+    assert_eq!(times(&world), expected);
+    // Everything is given away, so the old programs must have given theirs back.
+    for name in ALL {
+        world.time.set(world.time.get() + 60_000);
+        world.end(name, PANICKED);
+        init.step();
+        world.check(&init);
+        assert_eq!(times(&world), expected, "{name}");
+    }
+}
+
+/// A server whose share is used up offers its service only later, although it has a high
+/// priority. Nobody notices but `init`, which has to wait.
+#[test]
+fn nobody_misses_a_server_that_takes_its_time() {
+    for name in ALL {
+        let late = |notes: &mut Notes| {
+            notes.late.insert(name.to_owned(), 20);
+        };
+        let (world, mut init) = started_with(late);
+        for _ in 0..2 {
+            assert!(world.running().keys().eq(ALL.iter()), "{name}");
+            let log = world.notes.borrow().log.clone();
+            assert!(!log.contains("ERROR"), "{name}: {log}");
+            assert_eq!(world.notes.borrow().zone, Some(0), "{name}");
+            // The next one is late again.
+            world.time.set(world.time.get() + 60_000);
+            late(&mut world.notes.borrow_mut());
+            world.end(name, PANICKED);
+            init.step();
+            world.check(&init);
+            let line = format!("init: {name} has ended with 357\n");
+            assert!(world.notes.borrow().log.contains(&line), "{name}");
+        }
+    }
+}
+
+/// `init` hears of it while it does something else, and may not forget it.
+#[test]
+fn whoever_ends_while_init_waits_starts_again() {
+    for late in ALL {
+        for other in ALL {
+            let (world, mut init) = started_with(|notes| {
+                notes.late.insert(late.to_owned(), 20);
+                notes.ends_meanwhile = Some((late.to_owned(), other.to_owned()));
+            });
+            assert!(world.running().keys().eq(ALL.iter()), "{late}: {other}");
+            // The same while it starts only one of them again.
+            world.time.set(world.time.get() + 60_000);
+            world.notes.borrow_mut().late.insert(late.to_owned(), 20);
+            world.end(late, PANICKED);
+            init.step();
+            world.check(&init);
+            assert!(world.running().keys().eq(ALL.iter()), "{late}: {other}");
+        }
+    }
+}
+
+/// It costs 30 seconds for each server, and not for each program that needs it.
+#[test]
+fn a_server_that_hangs_does_not_stop_init() {
+    for name in ["log", "clock", "pci", "keyboard", "screen", "terminal/1"] {
+        let world = World::new(Some(screen()));
+        world
+            .notes
+            .borrow_mut()
+            .late
+            .insert(name.to_owned(), u32::MAX);
+        world.notes.borrow_mut().may_lack_disk = name == "pci";
+        world.notes.borrow_mut().hangs = true;
+        let mut init = world.init(archive(""));
+        init.step();
+        assert_eq!(world.time.get(), 30_000, "{name}");
+        assert!(world.running().contains_key("files"), "{name}");
+        let has_shell = world.running().contains_key("shell/2");
+        assert_eq!(has_shell, name != "screen", "{name}");
+        let line = format!("init: ERROR {name} does not answer\n");
+        let log = &world.notes.borrow().log;
+        assert_eq!(log.contains(&line), name != "log", "{name}: {log}");
+    }
+}
+
 #[test]
 fn each_device_goes_to_its_driver() {
     let (world, _init) = started();
@@ -789,7 +994,7 @@ fn each_device_goes_to_its_driver() {
             .map(|one| one.get())
             .collect();
         let expected: &[u64] = match name {
-            "clock" => &[8],
+            "clock" => &[176],
             "disk" => &[128],
             "keyboard" => &[1],
             _ => &[],

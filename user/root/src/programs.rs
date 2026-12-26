@@ -40,21 +40,23 @@ mod services;
 mod table;
 #[cfg(test)]
 mod tests;
+mod time;
 
 use protocol::memory::{Access, Limit, PAGE_SIZE, STACK_END};
 use protocol::programs::{
-    Answer, Crash, Ending, INIT_NAME, Priority, Request, StartAddress, VERSION,
+    Answer, Crash, Ending, INIT_NAME, INIT_TIME, Priority, Request, StartAddress, VERSION,
 };
 use protocol::{Badge, Error, Label, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
 use crate::chain::Chain;
 use crate::machine::Place;
-use crate::program_machine::{Capability, NewThread, ProgramMachine};
+use crate::program_machine::{Capability, NewThread, ProgramMachine, ShareNumber};
 use cleaning::Priorities;
 pub use looking::Computer;
 use memory::{Fill, MemoryServer, Outcome};
 pub use table::{Program, Sizes, Storage};
 use table::{State, Table};
+use time::Shares;
 
 /// The number in the badge of the root program's own Thread, which only asks for
 /// [`Programs::step`]. No program gets this number.
@@ -168,6 +170,8 @@ pub struct Programs<'a> {
     announcing: Chain,
     /// Who waits for the work in these three lists.
     priorities: Priorities,
+    /// The shares of the processor's time that programs have got.
+    shares: Shares,
     /// How `init` has ended.
     init_ending: Option<Ending>,
     /// What the kernel has said about the computer.
@@ -197,6 +201,7 @@ impl<'a> Programs<'a> {
             cleaning: Chain::EMPTY,
             announcing: Chain::EMPTY,
             priorities: Priorities::NONE,
+            shares: Shares::NONE,
             init_ending: None,
             computer: Computer::UNKNOWN,
         })
@@ -235,6 +240,8 @@ impl<'a> Programs<'a> {
         let init = self.table.caller_mut(place)?;
         init.name = Name::new(INIT_NAME);
         init.may_inspect = true;
+        init.share = Some(ShareNumber::INIT);
+        outside.machine.set_share(ShareNumber::INIT, INIT_TIME);
         let added = outside.memory.add_archive(outside.machine, place, pages);
         if let Err(error) = added {
             // There is no other program yet, so this ends soon.
@@ -568,6 +575,15 @@ impl<'a> Programs<'a> {
                     pages: outside.memory.device_is_off(outside.machine, program)?,
                 }
             }
+            Request::GiveShare { program, amount } => {
+                let place = self.table.new_child(caller, program)?;
+                self.table.needs_init(caller)?;
+                self.give_share(outside.machine, place, amount)?;
+                Answer::GiveShare
+            }
+            Request::TimeOf { program } => Answer::TimeOf {
+                time: self.time_of(outside.machine, caller, program)?,
+            },
         };
         Ok(Some(answer.into()))
     }
@@ -617,7 +633,7 @@ impl<'a> Programs<'a> {
     /// Starts a program. The caller has checked that it is new.
     ///
     /// # Errors
-    /// [`Error::Gone`] if there is no program at this place.
+    /// [`Error::Gone`] if there is no program at this place, or if it has no share.
     fn begin(
         &mut self,
         outside: &mut Outside<impl MemoryServer, impl ProgramMachine, impl Answers>,
@@ -626,11 +642,14 @@ impl<'a> Programs<'a> {
         argument: u64,
     ) -> Result<(), Error> {
         let program = self.table.caller_mut(place)?;
+        // It has one from the moment when it was made.
+        let share = program.share.ok_or(Error::Gone)?;
         program.state = State::Running;
         let creator = program.creator;
         if let Some(creator) = creator.and_then(|creator| self.table.get_mut(creator)) {
             creator.begun = creator.begun.saturating_add(1);
         }
+        outside.machine.use_share(place, share);
         outside.machine.start(place, start, STACK_END, argument);
         Ok(())
     }

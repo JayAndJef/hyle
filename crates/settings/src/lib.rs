@@ -4,7 +4,7 @@
 //! | File | Read with | Gives |
 //! |---|---|---|
 //! | `/home/settings.conf` | [`user()`] | [`User`]: keyboard, font, colours, time zone and prompt |
-//! | `system.conf` | [`system()`] | A [`Program`] for each program: priority, memory, ports and interrupts |
+//! | `system.conf` | [`system()`] | A [`Program`] for each program: priority, memory, time, ports and interrupts |
 //!
 //! **A mistake never stops anything.** Both functions always return a value for every setting,
 //! and it is the one that is built in where the file has none or a wrong one. They pass each
@@ -55,7 +55,7 @@ mod system;
 mod user;
 
 pub use mistake::{InFile, Mistake, Reason};
-pub use system::{Interrupts, Memory, Ports, Program, Share, system};
+pub use system::{Interrupts, MAX_TIME, Memory, Ports, Program, Share, system};
 pub use user::{Colours, Font, Layout, User, user};
 
 /// The most bytes that a file can have.

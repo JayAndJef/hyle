@@ -112,7 +112,7 @@ It gets slower because the library copies its list of free blocks for each reque
 | Opening the file system | 0.33 s | 9.6 s |
 | The same in a debug build | | 208 s |
 
-Terminals and shells wait meanwhile, because `files` has a higher priority. The library itself would have to change to avoid that.
+Whoever asks `files` for something waits meanwhile. The others go on, but slowly: they have only their [shares](../spec/processor-time.md), because `files` has a higher priority in all other time. The library itself would have to change to avoid that.
 
 **Memory:** to list a folder, the server needs 177 KB for each block of 4 KiB with names, because the library returns all names at once. For 5,000 names of 35 bytes, that is 12 MB. If there is less, `list` fails with `Full`. The same goes for a new name when a block of the folder is split.
 

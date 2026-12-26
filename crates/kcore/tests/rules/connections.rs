@@ -15,6 +15,7 @@ use super::scene::{
 use super::{READ, make, object_in};
 use crate::common::device::Work;
 use crate::common::model::{Kind, State};
+use crate::common::wires::TIMER;
 use crate::common::{
     CONNECTIONS, INTERRUPTS, Os, PORTS, SMALL, at, check_devices, check_devices_x86, own, some,
 };
@@ -66,10 +67,11 @@ fn the_example_with_the_timer() {
 fn a_connection_is_a_child_of_the_capability_given() {
     check_devices(|os| {
         driver_scene(os);
-        for number in some([0, KEYBOARD, NETWORK, DISC, 128, 175]) {
+        for number in some([0, KEYBOARD, NETWORK, DISC, 128, 175, TIMER]) {
             assert!(!os.has_connection());
             connect(os, number, BADGED_BELL);
-            assert!(os.has_connection());
+            // Nobody has asked for a time, so the timer wakes nobody.
+            assert_eq!(os.has_connection(), number != TIMER);
             assert_eq!(os.children(at(BADGED_BELL)), [connection_slot(number)]);
             assert_eq!(connection(os, number), Some(os.cap(at(BADGED_BELL))));
             let ended = bind(os, INTERRUPTS, number, 0);
@@ -321,7 +323,7 @@ fn bind_checks_in_order() {
             (SPARE, 999, 50, Error::OutOfRange),
             (SPARE, 30, ENDPOINT, Error::OutOfRange),
             (SPARE, MESSAGE, read_only, Error::OutOfRange),
-            (INTERRUPTS, 176, 50, Error::OutOfRange),
+            (INTERRUPTS, 177, 50, Error::OutOfRange),
             (INTERRUPTS, u64::MAX, 0, Error::OutOfRange),
             (INTERRUPTS, 256 + KEYBOARD, 0, Error::OutOfRange),
             (INTERRUPTS, 1 << 32 | KEYBOARD, BELL, Error::OutOfRange),
@@ -361,7 +363,7 @@ fn acknowledge_and_message_of_check_in_order() {
             (BELL, KEYBOARD, Error::WrongKind),
             (SPARE, 140, Error::OutOfRange),
             (SPARE, 175, Error::OutOfRange),
-            (INTERRUPTS, 176, Error::OutOfRange),
+            (INTERRUPTS, 177, Error::OutOfRange),
             (INTERRUPTS, 256 + MESSAGE, Error::OutOfRange),
             (INTERRUPTS, 1 << 32 | MESSAGE, Error::OutOfRange),
             (INTERRUPTS, u64::MAX, Error::OutOfRange),
@@ -377,8 +379,9 @@ fn acknowledge_and_message_of_check_in_order() {
                 assert_eq!(bound, Err(Error::InvalidInterrupt));
             }
         }
-        // "but `InvalidInterrupt` if the number is below 128": also for a line.
-        for number in [0, KEYBOARD, DISC, 2, 24, 127] {
+        // "but `InvalidInterrupt` if the number is not from 128 to 175": also for a line,
+        // and for the timer.
+        for number in [0, KEYBOARD, DISC, 2, 24, 127, TIMER] {
             let asked = message_of(os, INTERRUPTS, number);
             assert_eq!(asked, Err(Error::InvalidInterrupt));
         }
