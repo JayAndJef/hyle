@@ -1,20 +1,24 @@
 //! Builds the documentation site: the pages in `docs/` plus the API reference.
+//!
+//! What it cannot notice is a picture that is wrong, too small or not drawn at all:
+//! see [`mermaid`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::Result;
 use crate::gates::JOBS;
 use crate::run::{KERNEL_TARGET, PROGRAM_TARGET, command, logged, root};
 use crate::sources;
+use crate::{Result, mermaid};
 
 /// Builds everything into `target/site`.
 ///
 /// # Errors
-/// Fails if a link is broken, a public item lacks documentation, or a tool
-/// reports a problem.
+/// Fails if a link or a picture is broken, a public item lacks documentation, or a
+/// tool reports a problem.
 pub fn build() -> Result<String> {
     check_all_pages_listed()?;
+    let pictures = mermaid::check()?;
     logged("docs-book", &mut command("mdbook", &["build", "docs"]))?;
     let flags = ["--no-deps", "--document-private-items"];
     let mut host = command(
@@ -60,7 +64,8 @@ pub fn build() -> Result<String> {
     }
     let site = target.join("site");
     check_links(&site)?;
-    Ok(format!("open {}", site.join("index.html").display()))
+    let index = site.join("index.html");
+    Ok(format!("{pictures} pictures, open {}", index.display()))
 }
 
 /// Checks that `SUMMARY.md` lists every page. mdBook leaves out the others.
@@ -82,8 +87,8 @@ fn check_all_pages_listed() -> Result {
     }
 }
 
-/// Checks every link in the built pages, including the part after `#`. Links to
-/// other websites are not checked.
+/// Checks every link in the built pages, including the part after `#`, and that each
+/// image and script is there. Links to other websites are not checked.
 fn check_links(site: &Path) -> Result {
     let mut pages = Vec::new();
     html_files(site, &mut pages)?;
@@ -100,9 +105,9 @@ fn check_links(site: &Path) -> Result {
             continue;
         }
         let text = read(&page)?;
-        for link in text
-            .split("href=\"")
-            .skip(1)
+        for link in ["href=\"", "src=\""]
+            .iter()
+            .flat_map(|name| text.split(name).skip(1))
             .filter_map(|s| s.split('"').next())
         {
             if link.contains("://") || link.starts_with("mailto:") {

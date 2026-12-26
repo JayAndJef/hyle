@@ -10,6 +10,7 @@ mod docs;
 mod gates;
 mod lexer;
 mod measure;
+mod mermaid;
 mod picture;
 mod prose;
 mod qemu;
