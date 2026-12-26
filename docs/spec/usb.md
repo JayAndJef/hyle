@@ -26,7 +26,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 
 ## Getting the controller ready
 
-1. `usb` checks whether it can use the controller. Otherwise it ends with [the code 2](#how-it-ends), and has changed nothing. With `reset=yes`, it leaves this step out.
+1. `usb` checks whether it can use the controller. Otherwise it ends with [the code 2](#how-it-ends), and has changed nothing. With `disks=yes`, it first [says that it has looked](usb-devices.md#looked). With `reset=yes`, it leaves this step out.
 2. It takes the controller from the firmware, which often uses it to imitate a PS/2 keyboard. It asks, waits for up to 1 second, and then goes on in any case. It also switches off the interrupts for the firmware.
 3. It stops the controller, and resets it only when it has stopped. After it has asked for the reset, it touches no register for 1 ms, because some controllers of Intel stop the whole computer otherwise. Then it waits until the controller says that the reset is over and that it is ready. All of this has 5 seconds.
 4. Only now, after the reset, it calls [`switch_on`](pci.md#switch_on). Before, the controller could still use addresses that the firmware has given it, and somebody else may have that RAM by now.
@@ -61,7 +61,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
 - **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out. An attempt has also failed if the controller has no room for the device, or not enough time on the bus.
 - **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one. Only when the port is off, or the device is gone, does `usb` let the controller forget a device that has an address. A port of the controller has 1 second to go off, and then `usb` goes on in any case. The controller may give that address to the next device at once, and both would answer. That holds only for ports of USB 2. One of USB 3 stays on, because it does not notice any more that the device is pulled out when it is disabled (section 4.19.1.2.1 of xHCI 1.2).
-- **[A stick](usb-devices.md#from-a-device-to-its-orders) is offered to `stick`,** and gets no attempt beyond the three if that does not want it.
+- **[A stick](usb-devices.md#from-a-device-to-its-orders) is offered to a server,** first to `stick-disk` if `disks` is `yes`, and then to `stick`. It gets no attempt beyond the three if nobody wants it. When `stick-disk` passes it on, the attempts are counted anew.
 - **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
 - **There is room for 16 keyboards, hubs and sticks together.** Further ones are ignored until another one is gone, and the log says so.
 

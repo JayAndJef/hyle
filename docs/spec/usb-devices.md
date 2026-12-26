@@ -140,8 +140,11 @@ Both sides count packets with one bit, so that a repeated one is noticed. After 
 
 Only for `usb-disks`. A driver calls it once, as soon as all of this is so:
 
-- It has looked at every port of its controller, and of every hub behind it.
-- Each device that it has found there has been offered, or is none for a server, or could not be made ready at the first attempt. For a port of USB 3 whose connection fails, that means after the 3 quick resets.
+- 1 second has passed since the power of the last port was switched on, also of each hub that it has found. Before that, a port can still say that nothing is connected.
+- It has looked at every port of its controller, and of every hub behind it, at the end of this second or later.
+- Each device that it has found there has been offered, or is none for a server, or has failed [all 3 attempts](usb.md#a-new-device). For a port of USB 3 whose connection fails, that means after the 3 quick resets.
+
+If this takes too long, `stick-disk` [uses no stick](stick-disk.md#which-stick), which is safe.
 
 A device that arrives before this call counts as there at the start, also if somebody has plugged it in a moment before. **A driver that cannot use its controller** connects to `usb-disks` too, and calls `looked` before it ends.
 

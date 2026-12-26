@@ -76,7 +76,7 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 
 **Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is. An offer counts from the moment at which `init` has seen it. If 5 attempts in a row to start `nvme` again bring no new offer, it is left stopped too, because each attempt can take so long that there are never 5 crashes within a minute.
 
-`init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`. For [`stick-disk`](stick-disk.md), only `disk.time`, `disk.memory` and `disk.partition` count, because it has no interrupt and no device.
+`init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`. For [`stick-disk`](stick-disk.md), only `disk.time`, `disk.memory` and `disk.partition` count, because it has no interrupt and no device. Its priority is `stick.priority`, so that [the rule for priorities](settings.md#settings-of-the-system) covers both servers of `usb`.
 
 | What is missing | What `init` does |
 |---|---|
