@@ -354,6 +354,9 @@ mod tests {
             bytes[18] = length;
             assert_eq!(usage(&bytes, Speed::Low), Some(Use::Nothing { class: 3 }));
         }
+        // Behind a piece without a type, nothing counts, even if it would make sense again.
+        let bytes = [&KEYBOARD[..18], &[1], &KEYBOARD[18..]].concat();
+        assert_eq!(usage(&bytes, Speed::Low), Some(Use::Nothing { class: 3 }));
         for length in 0..9 {
             assert_eq!(usage(&KEYBOARD[..length], Speed::Low), None);
         }

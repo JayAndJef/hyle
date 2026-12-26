@@ -169,6 +169,22 @@ fn a_device_must_stay_for_a_while() {
 }
 
 #[test]
+fn each_device_gets_a_ring_that_begins_anew() {
+    let mut computer = Computer::new(Build::default());
+    // The driver has 17 places, and takes one after the other.
+    for _ in 0..18 {
+        computer.plug(&[5], Device::keyboard());
+        computer.wait(500);
+        // Now the ring for reports has begun again from its start once.
+        for _ in 0..8 {
+            computer.try_keyboard(&[5]);
+        }
+        computer.pull(&[5]);
+        computer.wait(100);
+    }
+}
+
+#[test]
 fn many_devices_at_once() {
     let mut computer = Computer::new(Build::default());
     computer.plug(&[5], Device::hub(Speed::High, 7));

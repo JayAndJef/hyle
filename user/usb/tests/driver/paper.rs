@@ -118,6 +118,8 @@ impl Default for Build {
 pub enum CommandTrick {
     /// It ends with this code, and does nothing.
     Code(u8),
+    /// It is carried out, and ends with this code.
+    WorksWithCode(u8),
     /// It hangs until it is given up.
     Hangs,
     /// The same, but it is carried out in that moment.
@@ -184,6 +186,8 @@ enum Action {
     RingStops,
     /// The job with this number: a request is over, or the device can send a report.
     Job(u8, u8, u64),
+    /// The last entry of this request is done, after its data was short.
+    LastEntry(u8, u64),
     Interrupt,
 }
 
@@ -302,6 +306,8 @@ pub struct Paper {
     pub resets: usize,
     /// How long requests take.
     pub request_time: u64,
+    /// When the resets of its ports have begun.
+    pub port_resets: Vec<u64>,
     /// How often the driver has written a register.
     pub writes: usize,
     /// Whether a hub can say something wrong about its ports.
@@ -381,6 +387,7 @@ impl Paper {
             reports: Vec::new(),
             resets: 0,
             request_time: 300,
+            port_resets: Vec::new(),
             writes: 0,
             has_lying_hub: false,
             ghosts: None,
@@ -441,6 +448,20 @@ impl Paper {
                 let job = endpoint.and_then(|endpoint| endpoint.job.as_ref());
                 if job.map(|job| job.number) == Some(number) {
                     self.go_on(slot, index);
+                }
+            }
+            Action::LastEntry(slot, number) => {
+                let endpoint = self
+                    .slots
+                    .get(&slot)
+                    .and_then(|slot| slot.endpoints.get(&1));
+                let job = endpoint.and_then(|endpoint| endpoint.job.as_ref());
+                if let Some(job) = job
+                    && job.number == number
+                {
+                    let (last, _) = *job.entries.last().unwrap();
+                    self.end_job(slot, 1);
+                    self.tell_of_job(slot, 1, last, 1, 0);
                 }
             }
             Action::Interrupt => self.interrupt(),
@@ -975,7 +996,11 @@ impl Paper {
     pub fn plug(&mut self, way: &[u8], device: Option<Device>) -> Option<Device> {
         self.count += 1;
         let id = self.count;
-        let device = device.map(|device| Device { id, ..device });
+        let device = device.map(|device| Device {
+            id,
+            plugged_at: self.now,
+            ..device
+        });
         if let ([hubs @ .., port], true) = (way, way.len() > 1) {
             let hub = self.device(hubs)?;
             return hub.port(*port)?.plug(device);
@@ -1042,7 +1067,12 @@ impl Paper {
         }
         if value & RESETS != 0 {
             assert_ne!(old & POWER, 0);
+            assert_eq!(value & CHANGES, 0, "nobody has read this change");
             if bits & CONNECTED != 0 {
+                if let Some(device) = &self.ports[number].device {
+                    device.check_stay(self.now);
+                }
+                self.port_resets.push(self.now);
                 bits = bits & !ENABLED | RESETS;
                 let reset = self.number();
                 let port = &mut self.ports[number];
@@ -1088,6 +1118,24 @@ impl Paper {
         let bits = self.ports[number].bits;
         if bits & ENABLED != 0 {
             self.change_port(number, bits & !ENABLED, 1 << 18);
+        }
+    }
+
+    /// Exchanges the device at a port, or switches the port on, and there is no event about it.
+    pub fn change_in_silence(&mut self, port: u8, device: Option<Device>) {
+        let number = usize::from(port) - 1;
+        self.count += 1;
+        let (id, plugged_at) = (self.count, self.now);
+        let port = &mut self.ports[number];
+        if let Some(device) = device {
+            port.device = Some(Device {
+                id,
+                plugged_at,
+                ..device
+            });
+            port.bits = port.bits & !ENABLED | 1 << 17;
+        } else {
+            port.bits |= ENABLED;
         }
     }
 
@@ -1302,6 +1350,7 @@ impl Paper {
         let (entry, trick) = (running.entry, running.trick);
         let code = match trick {
             Some(CommandTrick::Code(code)) => Some(code),
+            Some(CommandTrick::WorksWithCode(code)) => self.carry_out(entry, trick).map(|_| code),
             _ => self.carry_out(entry, trick),
         };
         // `None`: it hangs, because the device does not answer.
@@ -1520,6 +1569,7 @@ impl Paper {
         assert_eq!(bits(contexts[0][0], 26, 1), 0, "it is no hub yet");
         assert!(!self.slots[&slot].is_addressed, "it has an address");
         let endpoint = Self::read_control(contexts[1]);
+        assert!(endpoint.cycle, "a new ring begins with 1");
         let list = self.devices + 8 * u64::from(slot);
         let [low, high] = self.load(list);
         let context = long(low, high);
@@ -1674,8 +1724,10 @@ impl Paper {
             interval: 125 << bits(first, 16, 8),
             job: None,
         };
+        assert!(endpoint.cycle, "a new ring begins with 1");
         let id = self.slots[&slot].device;
         let is_hub = bits(contexts[0][0], 26, 1) != 0;
+        let has_lying_hub = self.has_lying_hub;
         if let Some(device) = self.device(&way)
             && device.id == id
             && !device.is_vague
@@ -1695,7 +1747,9 @@ impl Paper {
             assert!(endpoint.interval <= time, "it asks too seldom");
             assert!(2 * endpoint.interval > time, "it asks too often");
             assert_eq!(is_hub, device.hub.is_some());
-            if let Some(hub) = &device.hub {
+            if let Some(hub) = &device.hub
+                && !has_lying_hub
+            {
                 assert_eq!(bits(contexts[0][1], 24, 8), hub.ports.len() as u32);
                 let is_fast = device.speed == Speed::High;
                 let time = if is_fast { hub.think_time } else { 0 };
@@ -1895,15 +1949,17 @@ impl Paper {
         let (second, [low, high, length, _]) = entries[1];
         match answer {
             Answer::Bytes(bytes) => {
-                self.end_job_with(slot, |paper| {
-                    if entries.len() == 3 {
-                        paper.store(long(low, high), &bytes);
-                        let left = length - bytes.len() as u32;
-                        if left != 0 {
-                            paper.tell_of_job(slot, 1, second, 13, left);
-                        }
+                if entries.len() == 3 {
+                    self.store(long(low, high), &bytes);
+                    let left = length - bytes.len() as u32;
+                    if left != 0 {
+                        // The request goes on, and the driver hears of this first.
+                        self.tell_of_job(slot, 1, second, 13, left);
+                        self.later(1_500, Action::LastEntry(slot, job.number));
+                        return;
                     }
-                });
+                }
+                self.end_job(slot, 1);
                 self.tell_of_job(slot, 1, last, 1, 0);
             }
             Answer::Stall => {
@@ -1917,11 +1973,6 @@ impl Paper {
             // It stays until somebody stops it.
             Answer::Never => {}
         }
-    }
-
-    fn end_job_with(&mut self, slot: u8, write: impl FnOnce(&mut Self)) {
-        write(self);
-        self.end_job(slot, 1);
     }
 
     fn end_job(&mut self, slot: u8, index: u8) {

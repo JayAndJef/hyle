@@ -6,10 +6,12 @@ use std::rc::Rc;
 
 use abi::SlotName;
 use protocol::memory::Limit;
-use protocol::programs::{ClockRate, Priority, StartAddress};
+use protocol::programs::{self, ClockRate, Priority, StartAddress};
 use protocol::{Error, Name, clock};
+use runtime::either::Either;
 use runtime::root::Root;
 use runtime::server::{Call, Outcome, Server};
+use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, StandIn};
 use usb::clock::{Clock, Counter};
 
@@ -123,6 +125,7 @@ const fn alarm_slot() -> SlotName {
 
 struct Test {
     world: Shared,
+    root: &'static StandIn<RootStandIn>,
     network: &'static Network<'static>,
     clock: Clock<PaperCounter, Node<'static, 'static>>,
 }
@@ -152,6 +155,7 @@ impl Test {
         let clock = Clock::new(calls, counter, rate, SlotName::own(50), alarm_slot());
         Self {
             world,
+            root,
             network,
             clock,
         }
@@ -171,6 +175,16 @@ impl Test {
 
     fn requests(&self) -> Vec<clock::Request> {
         self.world.0.requests.take()
+    }
+
+    /// Whether the program has asked to hear of the end of this program.
+    fn watches(&self, number: u64) -> bool {
+        let root = self.root.server();
+        let mut requests = root.requests().iter();
+        requests.any(|(_, request)| {
+            matches!(request, Either::Second(programs::Request::Watch { program })
+                if *program == number)
+        })
     }
 
     /// Sleeps until the clock signals, and returns whether the alarm is over then.
@@ -217,6 +231,8 @@ fn a_counter_that_stands_still_catches_up() {
     let mut test = Test::new(false);
     test.start(20);
     assert!(test.clock.set_alarm(250));
+    // The first signal, which comes from `Listen`, would count as that of the alarm.
+    assert!(!test.world.0.has_signalled.get());
     test.world.sleep(100_000);
     assert_eq!(test.clock.now(), 0);
     assert!(test.hear());
@@ -266,6 +282,7 @@ fn it_finds_the_next_clock() {
         assert!(!test.clock.hear_end());
         test.start(20);
         assert!(test.clock.set_alarm(10));
+        assert!(test.watches(20));
         // A signal without a reason.
         assert!(!test.clock.hear_end());
         test.network.end(20);
@@ -276,6 +293,7 @@ fn it_finds_the_next_clock() {
         assert!(!test.clock.set_alarm(10));
         test.start(21);
         assert!(test.clock.set_alarm(10));
+        assert!(test.watches(21));
         // This one ends before the program hears of it. The next request finds its successor.
         test.network.end(21);
         test.world.0.alarm.set(None);

@@ -42,6 +42,8 @@ pub struct World {
     pub has_clock: bool,
     /// When the alarm comes, and what the counter shows then at least.
     alarm: Option<(u64, u64)>,
+    /// What the counter shows at least when the program hears of the alarm that has come.
+    catches_up: Option<u64>,
     /// How often an alarm was set.
     pub alarms: usize,
     signals: Signals,
@@ -107,8 +109,7 @@ impl World {
             if let Some((due, counter)) = self.alarm
                 && due <= self.now
             {
-                // Now the program knows how much time has passed at least.
-                self.missed = self.missed.min(self.now - counter);
+                self.catches_up = Some(counter);
                 self.alarm = None;
                 self.signals.alarm = true;
             }
@@ -145,6 +146,10 @@ impl World {
     /// Takes the reasons to wake the program, if there are any.
     fn take_signals(&mut self) -> Option<Signals> {
         let mut signals = std::mem::take(&mut self.signals);
+        if let Some(counter) = self.catches_up.take() {
+            // Now the program knows how much time has passed at least.
+            self.missed = self.missed.min(self.now - counter);
+        }
         signals.interrupt = std::mem::take(&mut self.paper.interrupts) != 0;
         assert!(!signals.interrupt || self.has_interrupt);
         (signals != Signals::default()).then_some(signals)
@@ -200,7 +205,9 @@ impl Hardware for Shared {
         let mut world = self.get();
         world.switch_on?;
         let paper = &mut world.paper;
-        assert!(paper.resets > 0, "it could still use old addresses");
+        // Registers with random contents can look like a reset that has worked.
+        let has_reset = paper.resets > 0 || paper.junk.is_some();
+        assert!(has_reset, "it could still use old addresses");
         paper.is_on = true;
         if address == 0 {
             assert!(paper.build.has_table && value == 0);
@@ -234,6 +241,11 @@ impl Hardware for Shared {
     fn set_alarm(&mut self, milliseconds: u32) -> bool {
         let mut world = self.get();
         world.alarms += 1;
+        world.catches_up = None;
+        if !world.is_steady {
+            // The program drops the signal of the old one.
+            world.signals.alarm = false;
+        }
         let due = world.now + 1_000 * u64::from(milliseconds);
         let alarm = (due, due - world.missed);
         world.alarm = (milliseconds != 0 && world.has_clock).then_some(alarm);
@@ -331,6 +343,7 @@ pub fn try_start(
         is_asleep: false,
         has_clock: true,
         alarm: None,
+        catches_up: None,
         alarms: 0,
         signals: Signals::default(),
         keyboard: None,
