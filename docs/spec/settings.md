@@ -50,6 +50,7 @@ The first part of a name says which program is meant, by its name in [the list](
 | `….time` | Thousandths of [the processor's time](process-server.md#processor-time), from 1 to 1,000. For `terminal` and `shell`, each of the four gets so much | `shell.time = 125` |
 | `….ports` | First and last port. `power` also gets [those for switching off](power.md#who-may-use-it), whatever stands here | `keyboard.ports = 0x60-0x64` |
 | `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 176` |
+| `disk.partition` | The number of [the partition](partitions.md#which-partition-is-used) for `/home`, as Linux shows it. If nothing is set, [`init` looks for a disk](init.md#the-disk) | `disk.partition = 1b4e28ba-2fa1-41d2-883f-0016d3cca427` |
 
 Numbers are decimal, or start with `0x`. Four checks look at several settings together:
 

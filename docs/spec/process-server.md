@@ -1,6 +1,6 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 7.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 8.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
@@ -179,6 +179,7 @@ A server does this for its clients, and a client that waits for signals for its 
 | 52 | `0x2_0034` | [`power_off`](#power_off) | Says how to switch the computer off |
 | 53 | `0x2_0035` | [`kernel_text`](#kernel_text) | Returns a part of what the kernel has written at the start |
 | 54 | `0x2_0036` | [`give_more_ports`](#give_more_ports) | Hands another range of I/O ports to a new program |
+| 55 | `0x2_0037` | [`boot_disk`](#boot_disk) | Says from which disk Hyle has started |
 
 There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
@@ -540,6 +541,17 @@ Error: the caller is not `init`: `NotAllowed`.
 | Answer | The first port, plus 65,536 times its number for "off" | The same for the second port, or 0 | The command port, plus 65,536 times the number for it, or 0 | 0 |
 
 These are the numbers from [the boot information](abi.md#switching-off). If the kernel does not know them, all words are 0.
+
+Error: the caller is not `init`: `NotAllowed`.
+
+## boot_disk
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | The first 8 bytes of the disk's number | The other 8 bytes | 0 | 0 |
+
+The first byte of each half is the lowest one of its word. These are the numbers from [the boot information](abi.md#boot-information). If the bootloader does not know the disk, both words are 0. [Partitions](partitions.md#which-partition-is-used) says what they are for.
 
 Error: the caller is not `init`: `NotAllowed`.
 

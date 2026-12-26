@@ -65,6 +65,7 @@
 - [Power](spec/power.md)
 - [PCI Express](spec/pci.md)
 - [The disk](spec/disk.md)
+- [Partitions](spec/partitions.md)
 
 # Reference: formats, settings and words
 

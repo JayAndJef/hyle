@@ -169,7 +169,7 @@ Every field but the last is made of 64-bit numbers, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6879_6c65_0000_0008`: "hyle" and the version of this layout |
+| `magic` | `0x6879_6c65_0000_0009`: "hyle" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
@@ -183,6 +183,7 @@ Every field but the last is made of 64-bit numbers, in this order:
 | `pci` | 3 numbers that say where [the settings of the PCI devices](#the-settings-of-pci-devices) are. All are 0 if the firmware does not say it |
 | `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
 | `power_off` | 6 numbers that say how to [switch the computer off](#switching-off). All are 0 if the kernel does not know |
+| `boot_disk` | 2 numbers: the 16 bytes that name [the disk from which Hyle has started](partitions.md#which-partition-is-used), as they are in its GPT, with the first byte lowest. Both are 0 if the bootloader does not know it, or if the disk has no GPT |
 | `text_size` | How many bytes of `text` are used, 0 to 2,048 |
 | `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
 | `devices` | 150 pairs of numbers: the same for each Untyped of device memory |
