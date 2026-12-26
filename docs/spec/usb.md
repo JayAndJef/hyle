@@ -60,7 +60,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
 - **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out. An attempt has also failed if the controller has no room for the device, or not enough time on the bus.
-- **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one. That holds only for ports of USB 2. One of USB 3 stays on, because it does not notice any more that the device is pulled out when it is disabled (section 4.19.1.2.1 of xHCI 1.2).
+- **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one. Only when the port is off, or the device is gone, does `usb` let the controller forget a device that has an address. The controller may give that address to the next device at once, and both would answer. That holds only for ports of USB 2. One of USB 3 stays on, because it does not notice any more that the device is pulled out when it is disabled (section 4.19.1.2.1 of xHCI 1.2).
 - **[A stick](usb-devices.md#from-a-device-to-its-orders) is offered to `stick`,** and gets no attempt beyond the three if that does not want it.
 - **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
 - **There is room for 16 keyboards, hubs and sticks together.** Further ones are ignored until another one is gone, and the log says so.
@@ -156,7 +156,7 @@ A device is named by its port. `3.2` is port 2 of the hub at port 3. The two num
 | A stick | `usb/1: port 3: a stick, 0781:5567` |
 | Another device | `usb/1: port 3: Hyle cannot use this device, 0781:5567, class 6` |
 | All attempts have failed | `WARN usb/1: port 3: the device does not work: ` and the reason |
-| No room | `WARN usb/1: port 3: there are 16 keyboards and hubs already` |
+| No room | `WARN usb/1: port 3: there are 16 keyboards, hubs and sticks already` |
 | A keyboard, hub or stick is gone | `usb/1: port 3: gone` |
 | [The server has ended twice with this device](usb-devices.md#from-a-device-to-its-orders) | `WARN usb/1: port 3: ignored, the server for sticks has ended twice with it` |
 | It ends | `ERROR usb/1: ` and the reason |
