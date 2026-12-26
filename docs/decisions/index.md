@@ -817,3 +817,39 @@ The part for keyboards is in `usb` itself, and not in a program of its own. It i
 **Each controller has a driver of its own,** because a program can have only one device, and because the crash of one does not touch the others. Many computers have two to four controllers.
 
 *Added in M13.*
+
+## 106. Files on a stick come from a program of their own
+
+The file server could read FAT itself, as it reads RedoxFS. Instead, the program [`stick`](../spec/stick.md) does that, and `files` gives it jobs.
+
+- **A stick can come from anywhere.** If a damaged one crashes the program that reads it, only `/usb` is gone. The files in RAM, all open files and the shells depend on `files`, and stay.
+- **A stick can be slow, or hang.** `files` serves one request after another, and everybody needs it. So it begins a job, serves others, and answers when the job is finished. On Linux, too, a slow stick holds up only those who use it.
+- **There is no `/usb` without a stick.** On Linux, the folder for a stick can exist without the stick. Then a copy lands on the disk, and nobody notices.
+
+This costs one more program with its own memory and share of time, and a copy of all bytes. A stick is much slower than such a copy.
+
+**`usb` only moves bytes,** and does not know what a stick is asked for. So the part that can harm a whole controller stays small, and [the same way](../spec/usb-devices.md) can serve other devices later.
+
+*Added in M13.*
+
+## 107. FAT comes from `lamfat` 0.5.0
+
+[`stick`](../spec/stick.md) uses the library `lamfat`, under [the conditions for libraries of others](#68-a-few-libraries-from-others-only-without-adapters). It is a fork of `fatfs` that is maintained.
+
+| Library | Why, or why not |
+|---|---|
+| `lamfat` 0.5.0 | Forbids `unsafe` code, works without `std`, and needs only `bitflags` and `log`. It answers with an error where the file system is damaged |
+| `fatfs` 0.3.6 | `lamfat` has started from its newer state, which has no release yet. Without `std`, this one needs the library `core_io` as well. Not tried |
+| `hadris-fat` 2.2.0 | More than twice as much code, with about 100 lines that have `unsafe`, and more libraries behind it. Not tried |
+
+**Tried before we chose it,** on images from `mkfs.fat`:
+
+- 200 runs with up to 150 random steps each, for FAT12, FAT16 and FAT32 and sectors of 512 and 4,096 bytes. The contents were what a simple model expected, and `fsck.fat` found no mistake.
+- 12,000 images with 1 to 12 damaged bytes. None led to a panic or to an endless loop.
+- 1,200 power cuts between two writes. Never had more than one file changed that the interrupted steps had not touched. `fsck.fat` always had something to tidy up.
+
+**Not tried:** sticks that Windows has made, and writes that arrive in another order or only in part.
+
+It reads and writes in small pieces, and 4 bytes at a time in its tables. So `stick` keeps sectors in RAM below it, and joins writes that follow each other.
+
+*Added in M13.*
