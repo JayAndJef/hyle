@@ -730,15 +730,17 @@ impl LastWords {
 }
 
 impl fmt::Display for LastWords {
-    /// Writes the text up to the first zero, with `?` for everything that is not from space
-    /// to `~`. So it is always one line.
+    /// Writes the text up to the first zero. The character 10 ends a line, as everywhere.
+    /// `?` stands for each other byte that is not from space to `~`, because it need not be
+    /// valid text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for register in self.registers {
             for byte in register.to_le_bytes() {
                 if byte == 0 {
                     return Ok(());
                 }
-                f.write_char(char::from(printable(byte)))?;
+                let character = if byte == END { END } else { printable(byte) };
+                f.write_char(char::from(character))?;
             }
         }
         Ok(())
@@ -894,10 +896,10 @@ mod tests {
     }
 
     #[test]
-    fn last_words_are_one_line() {
+    fn last_words_end_at_the_first_zero() {
         let mut registers = [u64::from_le_bytes(*b"a\nb\xffcdef"); 10];
         let words = LastWords::new(6, abi::LAST_WORDS, &registers).unwrap();
-        assert_eq!(words.to_string(), "a?b?cdef".repeat(10));
+        assert_eq!(words.to_string(), "a\nb?cdef".repeat(10));
         registers[0] = 0;
         let words = LastWords::new(6, abi::LAST_WORDS, &registers).unwrap();
         assert_eq!(words.to_string(), "");
