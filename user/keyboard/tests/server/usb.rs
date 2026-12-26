@@ -471,6 +471,36 @@ fn the_client_can_also_type() {
     assert_eq!(all_keys(&server, 13), [0x61]);
 }
 
+/// The Notification of a client is gone between the signal at the start and the move. Then the
+/// server still has to hear of the end of a program that types, and of nobody else.
+#[test]
+fn a_client_without_its_notification_can_still_type() {
+    // Here, `listen` moves the capability to the slot in which it has arrived. Making room there
+    // deletes it, so the move fails. Nothing else can come between the two on paper.
+    let arrived = SlotName::new(u32::MAX, 3);
+    let root = StandIn::root();
+    let calls = Root::with_calls(root.client(SERVER));
+    let layout = Layout::default();
+    let chip = Imitation::ready();
+    let server = KeyboardServer::new(calls, root.notification(), arrived, chip, layout);
+    let server: Tested<_> = StandIn::new(server.unwrap());
+
+    key(&server, 12, LEFT_SHIFT, true);
+    for client in [12, 13] {
+        let notification = server.notification();
+        let answer = server.client(client).ask(Request::Listen { notification });
+        let expected = refused(Error::InvalidArgument(Argument::Capability));
+        assert_eq!(answer, expected);
+        // It is not one that `signal` has refused.
+        assert_eq!(server.signals(notification), 1);
+        assert_eq!(server.held(notification), 0);
+        assert_eq!(watched(&root), [12], "after {client}");
+    }
+    root.end(12);
+    server.signal(1);
+    assert_eq!(watched(&root), []);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, failure_persistence: None, ..ProptestConfig::default() })]
 
