@@ -117,7 +117,7 @@ The caller's own device may read and write RAM from now on, and sends its interr
 
 The server switches the other way off. A device can hold its message back with a bit in its settings, and the server clears that bit. It does not check whether the address belongs to an interrupt: a device that is switched on can write anywhere [it is allowed to](device-spaces.md) anyway. Doing it again changes the message, and nothing else.
 
-Errors, in order: the address is no multiple of 4: `InvalidArgument` with 1. It is above 2^32 − 1, but the device takes only 32 bits: 1. The value is above 65,535, or not 0 without an address: 2. The device does not have this way: `NoMessages`. Then it stays as it was.
+Errors, in order: the address is no multiple of 4: `InvalidArgument` with 1. The value is above 65,535, or not 0 without an address: 2. The caller has no device: `NotAllowed`. The device does not have this way: `NoMessages`. The address is above 2^32 − 1, but the device takes only 32 bits: `InvalidArgument` with 1. Then it stays as it was.
 
 ## Settings
 
