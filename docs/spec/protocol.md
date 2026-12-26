@@ -51,6 +51,9 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The pr
 | 14 | [Pipes](pipes.md) |
 | 15 | [Devices on USB](usb-devices.md) for other programs |
 | 16 | [Sticks](stick.md) |
+| 17 | [The network](network.md) |
+| 18 | [Network cards](network-cards.md) |
+| 19 | [Random numbers](random.md) |
 
 ### Operations that every protocol has
 

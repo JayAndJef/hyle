@@ -102,6 +102,7 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | `echo [-n] [words]` | Prints its arguments, with one space between two. With `-n` without a new line at the end |
 | `exit [number]` | Ends the shell with the lowest 8 bits of this number, or with the last result. [`init`](init.md) starts a new one. With an argument that is no number, the result is 2 and the line goes on. With more than one, the result is 2 as well, but the rest of the line does not run |
 | `help` | Lists the commands. This is the only one that prints something else than bash |
+| `allow permissions command` | [Runs a command](#programs-that-may-use-the-network) with permissions for the network. bash has no such word |
 
 **`echo`** takes every argument at the start for an option if it consists of `-` and one or more `n`, such as `-nn`. If there is also an `e` or `E` among these letters, and no other, that would be an option of bash which this shell does not have. Then the result is 2. For the other three, an argument that starts with `-` is refused in the same way, apart from `cd -` and negative numbers. If the option stands in the line as it is, the whole line is refused before anything runs. If it comes from a `*`, that shows only when the command runs.
 
@@ -119,14 +120,34 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | `inspect` | Only `/bin/ps` and `/bin/free` |
 | The service `power` | Only `/bin/reboot` and `/bin/shutdown` |
 | The service `log` | Only `/bin/log` |
+| The service `network`, with the permission [`network`](network.md#who-may-do-what) | Only `/bin/net`, `/bin/ping`, `/bin/host` and `/bin/fetch`, and what [`allow`](#programs-that-may-use-the-network) starts |
+| The permission `listen` | Only what `allow` starts |
 | Priority | 20 |
 | Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
 | Trust | If its file is not in `/bin`, it is [untrusted](untrusted-programs.md) |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
-Trust, `inspect`, `power` and `log` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
+Trust, `inspect`, `power`, `log` and `network` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
 
 **On a processor on which the kernel [cannot protect others](untrusted-programs.md#if-the-processor-cannot-do-this),** the shell does not start untrusted programs. It prints `untrusted, and this processor offers no protection` after the name, and the result is 126. If the file is no program, that counts first.
+
+### Programs that may use the network
+
+A program of the user can reach no other computer, unless the line says so:
+
+| Line | The program may |
+|---|---|
+| `./a` | Not use the network |
+| `allow network ./a` | Open connections to others |
+| `allow listen ./a` | Accept connections from others |
+| `allow network,listen ./a` | Both |
+
+- `allow` counts for one command. In a pipeline, it stands in front of each command that needs it. Unlike the other built-in commands, it is allowed there.
+- The rest of the line is a command as usual, but a program: a built-in one is refused with the result 2, apart from `echo`. So is a line in which the permissions are missing, are given twice or are not one of these two, or in which no command follows.
+- For the four tools that have `network` anyway, `allow listen` adds the other one.
+- If `net` does not run, the program starts all the same, and gets an error at its first request.
+
+The shell calls [`permit`](network.md#permit) before the program begins, and [`take_back`](streams.md#take_back) after its end.
 
 ## Results
 

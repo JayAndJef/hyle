@@ -20,14 +20,17 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`stick`](stick.md), if there is a USB controller | 55 | 12 | `log`, `clock` | |
 | [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices`, and `usb-disks` if it gets `disks=yes` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk`, `stick` | |
+| [`random`](random.md), if there is a [network card](#network-cards) | 57 | 2 | `log`, `clock` | |
+| [`net`](network.md), if there is a good source of random numbers | 53 | 20 | `log`, `clock`, `random` | |
+| [`virtio-net`](network-cards.md#virtio-net), if there is a network card | 52 | 10 | `log`, `clock`, `pci`, `network-cards` | The registers of the card, interrupt 137, the card itself |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
 | [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | 117 each | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
+| [`shell`](shell.md), four times | 40 | 109 each | `log`, `files`, `clock`, `pipes`, `power`, `network`, its terminal | |
 
-- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **If Hyle uses no USB controller, there is neither `usb` nor `stick`, and the four shells share their part,** whether there is none or `usb.interrupts` is `none`, so each one has 125.
+- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **A server for a device that Hyle does not use is not started, and the four shells share its part:** each one has 8 more without a USB controller, or if `usb.interrupts` is `none`, and 8 more without a network card, or if [`network`](settings.md#settings-of-the-system) is `no`. Without both, that is 125.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
 - **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
@@ -36,7 +39,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
 - `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
-- **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `stick`, `usb` nor `screen`, terminals or shells.
+- **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `stick`, `usb` nor `screen`, terminals or shells, and nothing for the network.
 
 ### The disk
 
@@ -126,7 +129,20 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 - **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`. It tells the driver both numbers with [`number` and `interrupt`](usb.md#settings).
 - **They share time and memory.** Each driver gets the same part of `usb.time` and of `usb.memory`, rounded down, and at most 400 Pages.
 - **Nobody waits for them, and nobody waits for `stick`,** apart from [the search for `/home`](#a-stick-for-home). `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
-- **If one cannot be started,** the log says why, and everything else goes on. That includes a part of `usb.memory` that is too small: these drivers have no other minimum. If the archive has no file `usb`, `init` leaves all controllers to the firmware, writes that to the log once, and uses no controller: there is no `stick` either, and each shell has 125.
+- **If one cannot be started,** the log says why, and everything else goes on. That includes a part of `usb.memory` that is too small: these drivers have no other minimum. If the archive has no file `usb`, `init` leaves all controllers to the firmware, writes that to the log once, and uses no controller: there is no `stick` either, and the shells get its time.
+
+### Network cards
+
+`init` asks `pci` for a device of the maker `0x1af4` with the model `0x1041` or `0x1000`, which is a network card of a virtual computer. It uses the first one, and the log says if there are others. If `system.conf` has `network = no`, or the archive lacks one of the files `random`, `net` and `virtio-net`, it uses none.
+
+**Nobody waits for the network.** These steps come after the shells have started, and what fails here is only written to the log:
+
+1. `init` starts `random`, and waits until it offers its service or ends, for 5 seconds at most.
+2. If it has ended with [the code 2](random.md#where-the-numbers-come-from), the processor has no good source of random numbers. Then the network stays off, and the log says why. The same goes if `random` has not offered its service. `init` stops it then.
+3. It starts `net`, waits until that offers `network` and `network-cards`, for 5 seconds at most, and calls [`permit`](network.md#permit) for each shell with both permissions.
+4. It starts `virtio-net`, and gives it the registers and the device as [the driver of a disk](#the-disk) gets them.
+
+The shares of the time are given out at the start, before `init` knows whether step 2 works. If it does not, the 32 thousandths stay unused.
 
 ## When a program ends
 
@@ -134,8 +150,10 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 | Ends | Stopped with it |
 |---|---|
-| `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
-| `pci` | `disk` and all `usb`, because nobody can switch their devices off otherwise |
+| `log`, `clock`, `power`, `random` | Nobody. Clients connect again at their next request |
+| `net` | Nobody. The shells go on. `init` calls `permit` for them again at the new one, and `virtio-net` connects again |
+| `virtio-net` | Nobody. For `net`, the card is gone until the new driver offers it |
+| `pci` | `disk`, `virtio-net` and all `usb`, because nobody can switch their devices off otherwise |
 | `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go, and its sticks as pulled out, also [the one with `/home`](stick-disk.md#when-the-stick-is-gone) |
 | `stick` | Nobody. `usb` and `files` connect again |
 | `stick-disk` | Nobody. It is [left stopped](#a-stick-for-home) |
@@ -145,7 +163,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 | `keyboard` | `screen`, all terminals, all shells |
 | `screen` | All terminals and shells |
 | A terminal | Its shell |
-| A shell | Nobody. Its terminal gets the new one with `control` |
+| A shell | Nobody. Its terminal gets the new one with `control`, and `net` with `permit` |
 
 `init` writes to the log what has ended and why.
 
@@ -156,7 +174,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until a later reset works, or until `nvme` ends with 0 or 2 after a look at this disk, because it has reset the disk then too.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
-**After the end of a driver for USB,** `init` goes through the same four steps for its controller, with these differences:
+**After the end of a driver for USB or a network card,** `init` goes through the same four steps for its controller or card, with these differences:
 
 - The reset has 10 seconds instead of 30.
 - **If the reset fails, `init` leaves this driver stopped** until the computer restarts, and writes that to the log. Otherwise a broken controller could use up all [the places for drivers](process-server.md#give_device), which the disk needs too.
@@ -167,7 +185,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else, also before `usb`.
 
-**If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. There are three exceptions, so that a shell stays as long as possible. If `files` crashes too often with a disk, `init` starts it once more without one. If `disk` is left stopped, `files` goes on with `/bin` alone. If `pipes` is left stopped, the shells go on, and only lines with `|` fail.
+**If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. Of `random`, `net` and `virtio-net`, only the one that crashes is left stopped, and the shells go on. There are three more exceptions, so that a shell stays as long as possible. If `files` crashes too often with a disk, `init` starts it once more without one. If `disk` is left stopped, `files` goes on with `/bin` alone. If `pipes` is left stopped, the shells go on, and only lines with `|` fail.
 
 **A damaged file system can make `files` crash.** `files` looks through the disk before it offers its service, so `init` waits for it, for 30 seconds at most. After that, it stops `files`, and counts this as a crash. If `files` crashes twice before `init` has filled `/bin` and read the settings of the user, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is a shell also with a damaged disk, which nobody changes then. It does the same if `files` must be started again while `disk` is left stopped.
 
