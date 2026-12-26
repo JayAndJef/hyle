@@ -57,7 +57,7 @@ If `system.conf` cannot be read [as a whole](settings.md#the-format), nobody kno
 
 **If there are several NVMe disks, `init` looks at all of them first,** one after another in the order of their places. It starts `nvme` with [`look=yes`](disk.md#settings) for each. If the code is 0 for exactly one and 2 for all others, `init` starts the driver for this disk. Otherwise it uses none, and writes the reason to the log: if two fit, one can be a copy of the other, and nobody knows what is on a disk that has not answered. With only one disk, it starts the driver at once.
 
-If `pci` ends during the search, or while the driver for the chosen disk gets ready, `init` stops the driver and resets its disk as soon as the new `pci` runs. Then the whole search begins again.
+If `pci` ends during the search, or while the driver for the chosen disk gets ready, `init` stops the driver and resets its disk as soon as the new `pci` runs. Then the whole search begins again, at most 5 times. After that, `files` uses RAM. Otherwise a `pci` that ends again and again could keep the shells from starting.
 
 **A disk that is not Hyle's must not hold up the start.** So until a driver has offered the service `disk` for the first time, nothing is tried twice:
 
@@ -69,7 +69,7 @@ If `pci` ends during the search, or while the driver for the chosen disk gets re
 
 These ends do not count as crashes. "The next disk" means the next one to look at: if the driver for the chosen disk ends like this, `files` uses RAM. The table is for `nvme`. A virtio disk is there only for Hyle, so for `disk` everything is as after a crash.
 
-**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is. An offer counts from the moment at which `init` has seen it.
+**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is. An offer counts from the moment at which `init` has seen it. If `nvme` ends 5 times in a row without a new offer, it is left stopped too, because each attempt can take so long that there are never 5 crashes within a minute.
 
 `init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`.
 
@@ -103,7 +103,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 1. `init` calls [`take_back`](pci.md#take_back) at `pci`. If `pci` has ended too, it does so as soon as the new one runs.
 2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end.
-3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until the computer restarts.
+3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until a later reset works.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.
