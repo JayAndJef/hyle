@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use partitions::{Id, Sectors, list};
+use partitions::{Id, Listed, Sectors, list};
 
 use crate::boot::{Boot, Shape};
 use crate::command::Span;
@@ -22,6 +22,9 @@ const ENTRY: usize = 16;
 
 /// The type in an MBR that means "this disk has a GPT".
 const HAS_GPT: u8 = 0xee;
+
+/// The type in an MBR that means "this entry is empty", whatever else it holds.
+const EMPTY: u8 = 0;
 
 /// The types in an MBR that can hold a file system for Hyle. `0x83` means Linux, and `fdisk` gives
 /// it to every new partition.
@@ -78,9 +81,30 @@ struct Place {
     count: u64,
 }
 
+/// The table of partitions, as far as it matters here.
+#[derive(Debug, Default)]
+struct Partitions {
+    /// Those that can hold a file system for Hyle, in the order of the table.
+    places: Vec<Place>,
+    /// The first and the last sector of each partition, whatever it is for.
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Partitions {
+    /// Returns whether any two of them share a sector.
+    fn share_sectors(&mut self) -> bool {
+        self.ranges.sort_unstable();
+        // If one reaches into any later one, it reaches into the next one too.
+        let nexts = self.ranges.iter().skip(1);
+        let mut pairs = self.ranges.iter().zip(nexts);
+        pairs.any(|((_, last), (next, _))| next <= last)
+    }
+}
+
 impl Borders {
     /// Looks for a file system: at the start of the stick, and then in the partitions, in the order
-    /// of the table. The first one counts, also if it turns out to be damaged.
+    /// of the table. The first one counts, also if it turns out to be damaged. If two partitions
+    /// share sectors, there is none, because writing to one could destroy the other.
     pub(crate) fn find(disk: &mut Disk<impl Line>) -> Result<(Self, Shape), NotFound> {
         let mut buffer = [0; LARGEST_SECTOR];
         let sector_size = usize::try_from(disk.sector_size()).unwrap_or(0);
@@ -100,7 +124,9 @@ impl Borders {
         }
         // Nothing but another reason if nothing else is found.
         let mut trouble = Trouble::NoFileSystem;
-        for place in places(disk, sector)? {
+        let mut partitions = Partitions::read(disk, sector)?;
+        let share_sectors = partitions.share_sectors();
+        for place in partitions.places {
             // A partition that is not on the stick could belong to another one, of which this is a
             // copy.
             let end = place.first.checked_add(place.count);
@@ -110,6 +136,11 @@ impl Borders {
             }
             read(disk, sector, place.first)?;
             if let Some(boot) = Boot::read(sector) {
+                // This comes so late for the sake of the reason in the log: the first sector of
+                // another file system can look like a table without sense.
+                if share_sectors {
+                    return Err(NotFound::Trouble(Trouble::Shared));
+                }
                 return Self::around(disk, place, &boot).map_err(NotFound::Trouble);
             }
         }
@@ -168,44 +199,59 @@ impl Borders {
     }
 }
 
-/// Returns all partitions that can hold a file system. `sector` is the first one of the stick.
-fn places(disk: &mut Disk<impl Line>, sector: &[u8]) -> Result<Vec<Place>, NotFound> {
-    if sector.get(510..512) != Some(&[0x55, 0xaa]) {
-        return Ok(Vec::new());
-    }
-    let entries = sector.get(ENTRIES..510).unwrap_or_default();
-    let (entries, _) = entries.as_chunks::<ENTRY>();
-    let entries = entries.iter().filter_map(|entry| {
-        let place = Place {
-            first: number_32(entry, 8)?.into(),
-            count: number_32(entry, 12)?.into(),
-        };
-        Some((*entry.get(4)?, place))
-    });
-    if entries.clone().any(|(kind, _)| kind == HAS_GPT) {
-        return long_places(disk);
-    }
-    // One that begins at sector 0 would contain the table.
-    let entries = entries.filter(|(kind, place)| KINDS.contains(kind) && place.first > 0);
-    Ok(entries.map(|(_, place)| place).collect())
-}
-
-/// Returns the partitions in a GPT. There are at most 1,024.
-fn long_places(disk: &mut Disk<impl Line>) -> Result<Vec<Place>, NotFound> {
-    let mut reader = Reader { disk, failed: None };
-    let mut places = Vec::new();
-    let result = list(&mut reader, &LONG_KINDS, |partition| {
-        // The last one is not before the first one.
-        let more = partition.last_sector.saturating_sub(partition.first_sector);
-        places.push(Place {
-            first: partition.first_sector,
-            count: more.saturating_add(1),
+impl Partitions {
+    /// Reads the table. `sector` is the first one of the stick.
+    fn read(disk: &mut Disk<impl Line>, sector: &[u8]) -> Result<Self, NotFound> {
+        if sector.get(510..512) != Some(&[0x55, 0xaa]) {
+            return Ok(Self::default());
+        }
+        let entries = sector.get(ENTRIES..510).unwrap_or_default();
+        let (entries, _) = entries.as_chunks::<ENTRY>();
+        let entries = entries.iter().filter_map(|entry| {
+            let place = Place {
+                first: number_32(entry, 8)?.into(),
+                count: number_32(entry, 12)?.into(),
+            };
+            Some((*entry.get(4)?, place))
         });
-    });
-    match (result, reader.failed) {
-        (Ok(()), _) => Ok(places),
-        (Err(_), Some(failed)) => Err(NotFound::Failed(failed)),
-        (Err(reason), None) => Err(NotFound::Trouble(Trouble::Table(reason))),
+        if entries.clone().any(|(kind, _)| kind == HAS_GPT) {
+            return Self::read_long(disk);
+        }
+        let mut partitions = Self::default();
+        for (kind, place) in entries {
+            // One without sectors covers nothing. An extended one counts as a whole: it contains
+            // others, and Hyle uses none of them.
+            let Some(more) = place.count.checked_sub(1).filter(|_| kind != EMPTY) else {
+                continue;
+            };
+            let last = place.first.saturating_add(more);
+            partitions.ranges.push((place.first, last));
+            // One that begins at sector 0 would contain the table.
+            if KINDS.contains(&kind) && place.first > 0 {
+                partitions.places.push(place);
+            }
+        }
+        Ok(partitions)
+    }
+
+    /// Reads a GPT. It has at most 1,024 partitions.
+    fn read_long(disk: &mut Disk<impl Line>) -> Result<Self, NotFound> {
+        let mut reader = Reader { disk, failed: None };
+        let mut partitions = Self::default();
+        let result = list(&mut reader, |partition: Listed| {
+            let (first, last) = (partition.first_sector, partition.last_sector);
+            partitions.ranges.push((first, last));
+            if partition.is_usable && LONG_KINDS.contains(&partition.kind) {
+                // The last one is not before the first one.
+                let count = last.saturating_sub(first).saturating_add(1);
+                partitions.places.push(Place { first, count });
+            }
+        });
+        match (result, reader.failed) {
+            (Ok(()), _) => Ok(partitions),
+            (Err(_), Some(failed)) => Err(NotFound::Failed(failed)),
+            (Err(reason), None) => Err(NotFound::Trouble(Trouble::Table(reason))),
+        }
     }
 }
 

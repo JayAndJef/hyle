@@ -648,14 +648,15 @@ fn a_disk_that_changes_between_the_rounds_gives_nothing() {
 
 // The partitions of a disk that is not Hyle's.
 
-/// The numbers of all partitions that `list` finds with one of these types.
+/// The numbers of all usable partitions that `list` finds with one of these types.
 fn listed(paper: &mut Paper, kinds: &[Id]) -> Result<Vec<Id>, Reason<()>> {
     let mut ids = Vec::new();
-    list(paper, kinds, |partition| {
+    list(paper, |partition| {
         assert!(partition.first_sector <= partition.last_sector);
-        assert!(partition.first_sector >= 34 && partition.last_sector < 1_000_000_000);
-        assert_eq!(partition.disk, DISK);
-        ids.push(partition.id);
+        if partition.is_usable && kinds.contains(&partition.kind) {
+            assert!(partition.first_sector >= 34 && partition.last_sector < 1_000_000_000);
+            ids.push(partition.id);
+        }
     })?;
     Ok(ids)
 }
@@ -673,13 +674,12 @@ fn the_list_has_all_partitions_with_the_types() {
 }
 
 #[test]
-fn the_list_leaves_out_what_is_not_usable() {
+fn the_list_says_what_is_not_usable() {
     let mut paper = laptop();
     let last = paper.header.last_usable;
     paper.entries = vec![
         Entry::new(LINUX, id(1), 33, 100),
         Entry::new(LINUX, id(2), 34, 34),
-        Entry::new(LINUX, id(3), 200, 199),
         Entry::new(LINUX, id(4), last, last),
         Entry::new(LINUX, id(5), last, last + 1),
         // It shares sectors with the second one, and begins at an odd place.
@@ -688,6 +688,29 @@ fn the_list_leaves_out_what_is_not_usable() {
     ];
     let found = listed(&mut paper, &[LINUX]);
     assert_eq!(found, Ok(vec![id(2), id(4), id(6)]));
+
+    // All of them are there, because they can share sectors with a usable one.
+    let mut all = Vec::new();
+    list(&mut paper, |partition| {
+        all.push((partition.id, partition.first_sector, partition.last_sector));
+    })
+    .unwrap();
+    let entries = paper.entries.iter();
+    let expected: Vec<_> = entries
+        .map(|entry| (entry.id, entry.first, entry.last))
+        .collect();
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn the_list_has_no_partition_that_ends_before_it_begins() {
+    let mut paper = laptop();
+    paper.entries.push(Entry::new(id(9), id(3), 200, 199));
+    // Whatever its type is.
+    assert_eq!(listed(&mut paper, &[LINUX]), Err(Reason::Backwards));
+    // A wrong checksum counts more, because then nothing in the list is certain.
+    paper.header.list_checksum = Some(1);
+    assert_eq!(listed(&mut paper, &[LINUX]), Err(Reason::ListChecksum));
 }
 
 #[test]
