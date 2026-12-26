@@ -15,6 +15,7 @@ use kcore::machine::{Machine, TableFormat};
 use kcore::mem::Window;
 use kcore::ops::{BootObject, Core};
 use kcore::slot::SlotAddr;
+use kcore::text::Grid;
 use kcore::thread::Priority;
 
 use crate::arch::x86_64::clock::KernelClock;
@@ -23,12 +24,12 @@ use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::iommu::Iommus;
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::protection;
-use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
-use crate::bootloader::{self, Answers, Archive, Limine};
+use crate::bootloader::{self, Answers, Archive, Limine, overlap};
 use crate::firmware::{self, Firmware, IommuTables, Problem};
 use crate::limits::{Plan, Tools};
+use crate::text::{self, report};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
 /// address at which the kernel reaches it.
@@ -45,6 +46,9 @@ const MESSAGES: u64 = 0xfee0_0000;
 
 /// How many addresses from there on lead to interrupt controllers.
 const MESSAGES_SIZE: u64 = 1024 * 1024;
+
+/// How many bytes the registers of an interrupt controller for devices have.
+const CONTROLLER_SIZE: u64 = 1024;
 
 /// How many turns fit into a second: one takes 10 ms.
 const TURNS_PER_SECOND: u64 = 100;
@@ -165,6 +169,8 @@ struct Taken {
 pub struct Booted {
     /// All objects, with the first Thread ready to run.
     pub core: Core,
+    /// The boot information, which lacks only the text.
+    pub info: InfoPages,
     /// A top page table without any program.
     pub kernel_table: PhysAddr,
     /// The length of a turn, in ticks of the clock.
@@ -177,6 +183,18 @@ pub struct Booted {
     pub iommus: Option<Iommus>,
     /// The registers for floating point and vectors.
     pub vectors: VectorRegisters,
+}
+
+/// The two pages with the boot information.
+pub struct InfoPages(*mut BootInfo);
+
+impl InfoPages {
+    /// Adds the last lines of the kernel. Call this before the first program runs.
+    pub fn add_text(self) {
+        // SAFETY: `build_core` has filled the pages, through the kernel's own mapping. The
+        // program does not run yet, so nobody else uses them.
+        text::copy_to(unsafe { &mut *self.0 });
+    }
 }
 
 /// Builds everything the first program needs, and turns the timer on. Interrupts
@@ -211,21 +229,40 @@ pub fn prepare() -> Result<Booted, Failure> {
             len: 0,
         }
     }; FreeRam::MAX_BLOCKS];
-    let (taken, plan, count) = {
+    let (taken, plan, count, screen, free_ram) = {
         // The answers lie in RAM that the kernel's page tables do not map. They
         // borrow `limine`, so the compiler keeps them in this block.
         //
         // SAFETY: Limine's page tables are in use since the start, and the switch
         // comes after this block, where `limine` is gone. Until then, boot writes only
-        // to its own variables and to free RAM.
+        // to its own variables, to free RAM and to the screen.
         let limine = unsafe { Limine::new() };
         let answers = bootloader::read(&limine).map_err(Failure::Bootloader)?;
+        // Before a mistake in the tables counts, so that the screen can show it.
+        let tables = firmware::read(&answers);
+        let screen = find_screen(&answers, tables.as_ref().ok());
+        if let Some(grid) = screen {
+            let (start, len) = grid.range();
+            // Otherwise, the text must wait for the kernel's own page tables.
+            if answers.is_screen(start, len) {
+                let first = (answers.ram_offset + start) as *mut u8;
+                // SAFETY: Limine maps such memory here for writing. That stays so until its
+                // page tables go, and `hide` comes before that. `find_screen` has checked
+                // that nothing else is there.
+                unsafe { text::show(grid, first) };
+            }
+        }
+        let (firmware, iommus) = tables.map_err(Failure::Firmware)?;
+
         for (start, len) in answers.free_ram() {
             ram.add(Block {
                 start: PhysAddr::new(start),
                 len,
             })?;
         }
+        let free_ram = answers
+            .free_ram()
+            .fold(0_u64, |sum, (_, len)| sum.saturating_add(len));
         // The borrow of `ram` must end before parts are taken out of it.
         let count = ram.blocks().len();
         for (copy, block) in all_blocks.iter_mut().zip(ram.blocks()) {
@@ -238,7 +275,10 @@ pub fn prepare() -> Result<Booted, Failure> {
         // stay in use until this block ends.
         let boot_ram = unsafe { BootRam::new(answers.ram_offset) };
         let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
-        let (firmware, iommus) = firmware::read(&answers).map_err(Failure::Firmware)?;
+        if let Some(grid) = screen {
+            let (start, len) = grid.range();
+            kernel.map_screen(&mut ram, text::address_of(&grid), start, len)?;
+        }
         let devices = find_devices(&answers, &firmware.controllers, iommus)?;
         map_controllers(&answers, &firmware.controllers, kernel, &mut ram)?;
         let mut tools = Tools {
@@ -254,19 +294,27 @@ pub fn prepare() -> Result<Booted, Failure> {
             screen: answers.screen,
         };
         let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
-        (taken, plan, count)
+        (taken, plan, count, screen, free_ram)
     };
     let blocks = &all_blocks[..count];
 
     // This first turns off anything that keeps old mappings through the switch.
     cpu::protect(&features);
+    text::hide();
     // SAFETY: the new tables map the kernel's code, variables and stacks where
-    // they are now. Nothing from Limine is used after this.
+    // they are now. Nothing from Limine is used after this, and `hide` has ended
+    // the use of its mapping of the screen.
     unsafe { cpu::set_top_table(taken.space.raw()) };
+    // Before anything is drawn, because the mapping of the screen relies on them.
+    cpu::set_caching_types();
+    if let Some(grid) = screen {
+        // SAFETY: `map_screen` has mapped it there, and the kernel's half of the page tables
+        // never changes. `find_screen` has checked that nothing else is there.
+        unsafe { text::show(grid, text::address_of(&grid) as *mut u8) };
+    }
 
     let vectors = VectorRegisters::start(&features).map_err(Failure::Cpu)?;
     report!("hyle: programs can use {vectors}");
-    cpu::set_caching_types();
     pic::disable();
     let speeds = apic::start().map_err(Failure::Cpu)?;
     let is_steady = cpu::is_counter_steady();
@@ -297,8 +345,13 @@ pub fn prepare() -> Result<Booted, Failure> {
         can_protect,
     };
     let wiring = io_apics.wiring();
+    let (core, info) = build_core(&taken, &mut ram, blocks, machine, wiring, speeds.counter)?;
+    // This takes longer with more RAM.
+    report!("hyle: checking {} MiB of RAM", free_ram >> 20);
+    check_all(&core).map_err(Failure::Rule)?;
     Ok(Booted {
-        core: build_core(&taken, &mut ram, blocks, machine, wiring, speeds.counter)?,
+        core,
+        info,
         io_apics,
         iommus,
         vectors,
@@ -327,6 +380,49 @@ fn prepare_protection() -> bool {
         Err(reason) => {
             report!("hyle: no protection from untrusted programs: {reason}");
             false
+        }
+    }
+}
+
+/// Checks whether the kernel can write on the screen, and writes a line if not.
+///
+/// `tables` is `None` if the tables of the firmware are damaged. Then the kernel does not know
+/// where the interrupt controllers and the IOMMUs are, and only draws why it stops.
+fn find_screen(
+    answers: &Answers<'_>,
+    tables: Option<&(Firmware, IommuTables<'_>)>,
+) -> Option<Grid> {
+    let grid = Grid::new(&answers.screen, cpu::end_of_addresses()).and_then(|grid| {
+        let (start, len) = grid.range();
+        if answers.is_ram(start, len) {
+            return Err("it lies in RAM or in the tables of the firmware");
+        }
+        let is_kept = |block| overlap(block, (start, len));
+        if is_kept((MESSAGES, MESSAGES_SIZE)) {
+            return Err("it lies where devices send their messages");
+        }
+        if let Some((firmware, iommus)) = tables {
+            let controllers = &firmware.controllers;
+            let mut addresses =
+                (0..Controllers::MAX).filter_map(|index| controllers.address(index));
+            if addresses.any(|address| is_kept((address.raw(), CONTROLLER_SIZE))) {
+                return Err("it lies in the registers of an interrupt controller");
+            }
+            let mut registers = [iommus.amd, iommus.intel]
+                .into_iter()
+                .flatten()
+                .flat_map(Kept::registers);
+            if registers.any(|block| is_kept((block.start.raw(), block.len))) {
+                return Err("it lies in the registers of an IOMMU");
+            }
+        }
+        Ok(grid)
+    });
+    match grid {
+        Ok(grid) => Some(grid),
+        Err(reason) => {
+            report!("hyle: no text on the screen: {reason}");
+            None
         }
     }
 }
@@ -373,9 +469,7 @@ fn map_controllers(
     let mut index = 0;
     while let Some(registers) = controllers.address(index) {
         let page = registers.raw() & !(PAGE - 1);
-        let is_inside =
-            |(start, len): (u64, u64)| page < start.saturating_add(len) && start < page + PAGE;
-        if answers.kept().any(is_inside) {
+        if answers.kept().any(|block| overlap(block, (page, PAGE))) {
             let reason = Problem::Missing("the firmware puts an interrupt controller into RAM");
             return Err(Failure::Firmware(reason));
         }
@@ -557,7 +651,7 @@ fn window(blocks: &[Block]) -> Result<Window, Failure> {
 /// Makes the first capabilities, and tells the program about them.
 ///
 /// # Errors
-/// If the core refuses an object, or its first state breaks a rule.
+/// If the core refuses an object.
 fn build_core(
     taken: &Taken,
     ram: &mut FreeRam,
@@ -565,7 +659,7 @@ fn build_core(
     machine: Machine,
     wiring: &Controllers,
     clock_rate: u64,
-) -> Result<Core, Failure> {
+) -> Result<(Core, InfoPages), Failure> {
     let mut core = Core::new(window(blocks)?, taken.root, machine);
     let (table, size) = taken.table;
     let table = core.boot_table(table, size);
@@ -649,7 +743,5 @@ fn build_core(
     // SAFETY: these two pages were taken in one piece for the boot information, are
     // mapped here, and are large enough and aligned. The program does not run yet.
     unsafe { page.write(info) };
-
-    check_all(&core).map_err(Failure::Rule)?;
-    Ok(core)
+    Ok((core, InfoPages(page)))
 }

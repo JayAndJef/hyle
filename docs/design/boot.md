@@ -13,14 +13,15 @@ Limine, the bootloader, loads the kernel, the first program and the [archive](..
 1. Set up the serial port, so that errors can be reported.
 2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
 3. Read what Limine left: the list of RAM, where the kernel is, the two files, and the screen.
-4. Read [the tables of the firmware](devices.md#finding-the-controllers): where the interrupt controllers, the IOMMUs and the settings of the PCI devices are, and [how to switch the computer off](../spec/abi.md#switching-off).
+4. Read [the tables of the firmware](devices.md#finding-the-controllers): where the interrupt controllers, the IOMMUs and the settings of the PCI devices are, and [how to switch the computer off](../spec/abi.md#switching-off). Then [use the screen](#text-on-the-screen), and only after that stop if a table is damaged.
 5. Take RAM for the kernel's own page tables, and build them.
 6. If the firmware describes IOMMUs, [take and fill the RAM for them](iommu.md#switching-them-on).
-7. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Map the archive where Limine has put it. Then switch to its page tables.
+7. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Map the archive where Limine has put it. Then switch to its page tables, and choose the kinds of caching that they rely on.
 8. Set up the timer and the interrupt controllers, and then switch the IOMMUs on. From here on they block all devices.
 9. Split what is left into Untypeds.
-10. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
-11. Fill in the boot information and jump to the program.
+10. Create the `Core` with these objects, and fill in the boot information.
+11. Run `check_all`. If a rule is broken, stop.
+12. Add [the text of the kernel](../spec/kernel-text.md#the-text) to the boot information, leave the screen to the program, and jump to it.
 
 Steps 5 to 7 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 7, because it is the hardest to find room for.
 
@@ -33,6 +34,26 @@ Limine puts each file at a multiple of 4,096, into RAM that its list calls "kern
 These Pages lie outside the `Window`, so `kcore` cannot read or write them. It never needs to: the entries count as made at boot, like those for the program's own Pages.
 
 The limit of 512 MiB comes from the layout below. The page tables for so much take about 2 MiB, because each has a second half for the back links.
+
+## Text on the screen
+
+[What the kernel says](../spec/kernel-text.md) specifies the text. `report!` writes a line, and `stop!` writes the last one and ends everything. `kcore::text` decides which lines are remembered, which screens work and where a character goes. `kernel/src/text.rs` only writes pixels.
+
+| When | Where the kernel draws |
+|---|---|
+| Before the end of step 4 | Nowhere. It remembers the lines, and they appear then |
+| Up to the switch in step 7 | In Limine's mapping of the screen |
+| A few instructions around the switch | Nowhere. A fault there is only on the serial port |
+| Up to step 12 | In its own mapping |
+| Afterwards | Nowhere, until the computer stops |
+
+**The own mapping uses [Combine](../spec/address-spaces.md#access).** Which bits of a page table mean that is a setting of the processor. The kernel changes it directly after the switch, before it draws, and then loads the page tables once more. Otherwise the processor could still know an entry with its old meaning.
+
+**The kernel never reads from the screen,** because that is slow. If the text has to move up, it draws all of it again. A large screen has room for more than the 2,048 bytes that the kernel remembers. So it keeps up to 8 KiB of text from the start a second time, for the screen alone. It writes about 50 lines there at most, so that is enough.
+
+**One variable says that the kernel is writing or drawing.** If a fault or a panic finds it set, the kernel sends the fixed line `ERROR fault or panic while reporting` to the serial port and stops.
+
+**If the tables of the firmware are damaged,** the kernel does not know where the registers of the interrupt controllers and the IOMMUs are. It cannot check then that the screen is somewhere else, and draws its reason all the same.
 
 ## The first program's address space
 
@@ -54,6 +75,7 @@ The limit of 512 MiB comes from the layout below. The page tables for so much ta
 | After the constants | Variables and stacks | Read and write |
 | `0xffff_ffff_c000_0000` and up | The registers of the interrupt controllers for devices, a page for each of up to 8 | Read and write, not cached |
 | `0xffff_ffff_c000_8000` and up | The registers of the IOMMUs, 32 KiB for each of up to 8. Only the pages that the kernel needs are mapped: the first and the third for AMD, and at most the first five for Intel | Read and write, not cached |
+| `0xffff_ffff_d000_0000` and up | The screen, if the kernel can use it: at most 256 MiB. Its distance from this address is that from a multiple of 2 MiB in physical memory, so that large pages fit | Read and write, with Combine |
 
 No mapping is both writable and executable. The kernel can still write to a program's code, through its mapping of all RAM. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
 
@@ -89,7 +111,7 @@ There is one kernel stack, because only one thing happens in the kernel at a tim
 
 **Faults that can strike at any moment** get stacks of their own: the non-maskable interrupt, the double fault, the machine check and the debug exception. The first three stop the kernel. A program can cause a debug exception on purpose, so that one stops only its Thread, unless it happened in the kernel.
 
-**A fault in the kernel itself** is a bug. The kernel prints which fault it was and where, and stops. If printing causes another fault, it sends one fixed line and stops.
+**A fault in the kernel itself** is a bug. The kernel prints which fault it was and where, and stops. If printing or drawing causes another fault, it [sends one fixed line](#text-on-the-screen) and stops.
 
 **The linker script must place every section.** Boot maps only what lies between `kernel_start` and `kernel_end`. The linker puts sections that the script does not name after the end, where using them causes a fault.
 

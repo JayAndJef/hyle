@@ -11,13 +11,14 @@ mod cell;
 mod firmware;
 mod limits;
 mod state;
+mod text;
 
 use core::arch::naked_asm;
 use core::panic::PanicInfo;
 
 use arch::x86_64::entry::resume;
-use arch::x86_64::serial::report;
-use arch::x86_64::{cpu, debug_exit, stacks, tables};
+use arch::x86_64::{cpu, stacks, tables};
+use text::{report, stop};
 
 /// Where the bootloader starts the kernel, on the boot CPU with interrupts off.
 /// Switches to the kernel's own stack.
@@ -42,16 +43,9 @@ extern "C" fn start() -> ! {
     cpu::clear_breakpoints();
     let booted = match boot::prepare() {
         Ok(booted) => booted,
-        Err(reason) => {
-            report!("ERROR cannot start the first program: {reason}");
-            debug_exit::exit(debug_exit::Outcome::Failure)
-        }
+        Err(reason) => stop!("ERROR cannot start the first program: {reason}"),
     };
     let registers = state::start(booted);
-    if cfg!(debug_assertions) {
-        let used = stacks::MAIN.most_used() / 1024;
-        report!("hyle: boot has used {used} KiB of its stack");
-    }
     // SAFETY: these are the registers of the first program, and `start` has
     // switched to its address space.
     unsafe { resume(&raw const registers) }
@@ -60,6 +54,5 @@ extern "C" fn start() -> ! {
 /// Reports a kernel bug and stops.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    report!("ERROR kernel {info}");
-    debug_exit::exit(debug_exit::Outcome::Failure)
+    stop!("ERROR kernel {info}")
 }

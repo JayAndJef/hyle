@@ -29,13 +29,3 @@ impl fmt::Write for Serial {
         Ok(())
     }
 }
-
-/// Prints a line on the serial port.
-macro_rules! report {
-    ($($text:tt)*) => {{
-        use core::fmt::Write as _;
-        // `Serial` never returns an error.
-        let _ = writeln!($crate::arch::x86_64::serial::Serial, $($text)*);
-    }};
-}
-pub(crate) use report;
