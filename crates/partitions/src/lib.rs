@@ -4,6 +4,9 @@
 //! **In doubt, there is none.** What [`find()`] returns is all that the driver of the disk writes
 //! to, and the disk can belong to other systems too. So each rule of the page must hold.
 //!
+//! [`list()`] is for USB sticks, whose partitions belong to other systems. It checks the same rules
+//! for the table, but finds partitions of other types.
+//!
 //! **No disk can make this crate panic,** whatever it returns. The crate needs one buffer with
 //! 4,096 bytes on the stack and no other memory. It reads the first two sectors once, and the
 //! list of partitions twice: first to find the partition, then to compare it with all others.
@@ -62,7 +65,7 @@ mod id;
 mod reason;
 mod table;
 
-pub use find::{Partition, Wanted, find};
+pub use find::{Partition, Wanted, find, list};
 pub use id::{HYLE, Id};
 pub use reason::Reason;
 
@@ -83,6 +86,6 @@ pub trait Sectors {
     /// Reads whole sectors. `bytes` is a multiple of a sector long, and at most 4,096.
     ///
     /// # Errors
-    /// If the disk does not return them. Then [`find()`] ends with [`Reason::Read`].
+    /// If the disk does not return them. Then the search ends with [`Reason::Read`].
     fn read(&mut self, first: u64, bytes: &mut [u8]) -> Result<(), Self::Error>;
 }

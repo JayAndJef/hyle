@@ -6,7 +6,7 @@ mod disk;
 mod random;
 
 use disk::{Entry, Header, LINUX, Paper, id};
-use partitions::{HYLE, Id, Partition, Reason, Wanted, find};
+use partitions::{HYLE, Id, Partition, Reason, Wanted, find, list};
 
 /// The number of the only marked partition.
 const MINE: Id = Id::from_bytes([7; 16]);
@@ -644,6 +644,79 @@ fn a_disk_that_changes_between_the_rounds_gives_nothing() {
     let mut paper = laptop();
     paper.changes_after = Some(1);
     assert_eq!(look(&mut paper), Err(Reason::ListChecksum));
+}
+
+// The partitions of a disk that is not Hyle's.
+
+/// The numbers of all partitions that `list` finds with one of these types.
+fn listed(paper: &mut Paper, kinds: &[Id]) -> Result<Vec<Id>, Reason<()>> {
+    let mut ids = Vec::new();
+    list(paper, kinds, |partition| {
+        assert!(partition.first_sector <= partition.last_sector);
+        assert!(partition.first_sector >= 34 && partition.last_sector < 1_000_000_000);
+        assert_eq!(partition.disk, DISK);
+        ids.push(partition.id);
+    })?;
+    Ok(ids)
+}
+
+#[test]
+fn the_list_has_all_partitions_with_the_types() {
+    let mut paper = laptop();
+    assert_eq!(listed(&mut paper, &[LINUX]), Ok(vec![id(12)]));
+    assert_eq!(
+        listed(&mut paper, &[HYLE, id(1), LINUX]),
+        Ok(vec![id(11), id(12), MINE])
+    );
+    assert_eq!(listed(&mut paper, &[id(9)]), Ok(vec![]));
+    assert_eq!(listed(&mut paper, &[]), Ok(vec![]));
+}
+
+#[test]
+fn the_list_leaves_out_what_is_not_usable() {
+    let mut paper = laptop();
+    let last = paper.header.last_usable;
+    paper.entries = vec![
+        Entry::new(LINUX, id(1), 33, 100),
+        Entry::new(LINUX, id(2), 34, 34),
+        Entry::new(LINUX, id(3), 200, 199),
+        Entry::new(LINUX, id(4), last, last),
+        Entry::new(LINUX, id(5), last, last + 1),
+        // It shares sectors with the second one, and begins at an odd place.
+        Entry::new(LINUX, id(6), 34, 1_001),
+        Entry::new(LINUX, id(7), u64::MAX, u64::MAX),
+    ];
+    let found = listed(&mut paper, &[LINUX]);
+    assert_eq!(found, Ok(vec![id(2), id(4), id(6)]));
+}
+
+#[test]
+fn the_list_keeps_to_the_rules_for_the_table() {
+    let changes: [(fn(&mut Paper), _); 4] = [
+        (|paper| paper.first[511] = 0, Reason::NoTable),
+        (
+            |paper| paper.first[446 + 16 + 4] = 0x0c,
+            Reason::OlderEntries,
+        ),
+        (
+            |paper| paper.header.checksum = Some(1),
+            Reason::HeaderChecksum,
+        ),
+        (
+            |paper| paper.header.list_checksum = Some(1),
+            Reason::ListChecksum,
+        ),
+    ];
+    for (change, reason) in changes {
+        let mut paper = laptop();
+        change(&mut paper);
+        assert_eq!(listed(&mut paper, &[LINUX]), Err(reason));
+    }
+    for call in 0..3 {
+        let mut paper = laptop();
+        paper.failing = Some(call);
+        assert_eq!(listed(&mut paper, &[LINUX]), Err(Reason::Read(())));
+    }
 }
 
 // Numbers as text.
