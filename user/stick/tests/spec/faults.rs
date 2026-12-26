@@ -361,10 +361,9 @@ fn a_stick_without_a_command_for_the_cache() {
 }
 
 /// The same for one that refuses the 31 bytes, as section 6.6 of "Bulk-Only Transport" allows for a
-/// command that means nothing to the device. The page does not say whether this counts as "do not
-/// know". If not, nobody can write to such a stick.
+/// command that means nothing to the device. After the second time, `stick` "never sends the command
+/// again".
 #[test]
-#[ignore = "an open question for `docs/spec/stick.md`"]
 fn a_stick_that_refuses_the_command_for_the_cache() {
     without_cache(Cache::Refuses);
 }

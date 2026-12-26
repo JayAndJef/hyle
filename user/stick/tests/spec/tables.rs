@@ -253,11 +253,9 @@ fn newer_tables_that_do_not_count() {
     all_are_refused(sticks);
 }
 
-/// "it shares no sector with any other partition of the table", on the page about partitions. The
-/// page about sticks names only the rules for the table, so this one is a question. But what `stick`
-/// writes there could destroy the other partition.
+/// "If two partitions share sectors, `stick` does not use the stick at all." What it writes to one of
+/// them could destroy the other.
 #[test]
-#[ignore = "an open question for `docs/spec/stick.md`"]
 fn partitions_that_share_sectors() {
     let part = 2_048..2_048 + u64::from(SIZE);
     let sticks = [9_000..12_000, 1_000..2_049, 3_000..3_001, 1_000..30_000]
