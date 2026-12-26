@@ -812,7 +812,8 @@ impl Machine {
 
     /// Turns on a computer whose kernel stops at a place of the boot, which `kernel/src/places.rs`
     /// lists. When the kernel ends QEMU, the computer stands still, so its screen can still be
-    /// looked at. `files` come from the image [`Image::KTEST`].
+    /// looked at. Only a kernel with the feature `testing` looks at `place`, as the one of
+    /// [`Image::KTEST`].
     ///
     /// # Errors
     /// Fails if QEMU does not start, or if another VM of ours is running.

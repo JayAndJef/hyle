@@ -6,6 +6,7 @@
 
 use core::arch::asm;
 
+use crate::arch::x86_64::halt_forever;
 use crate::cell::KernelCell;
 use crate::text::{SCREEN, stop};
 
@@ -24,7 +25,10 @@ pub enum Place {
     Panic,
     /// `fault`: a page fault in the kernel, after the rules were checked.
     Fault,
-    /// `end`: it gives up after the last line of the start.
+    /// `still`: it sleeps for ever after the last line of the start, and says nothing about it.
+    /// So a test can look at the text of the start.
+    Still,
+    /// `end`: it gives up at the same place.
     End,
 }
 
@@ -44,6 +48,7 @@ pub fn choose(command_line: &[u8]) -> Result<(), &'static str> {
                 b"switched" => Place::Switched,
                 b"panic" => Place::Panic,
                 b"fault" => Place::Fault,
+                b"still" => Place::Still,
                 b"end" => Place::End,
                 _ => return Err("the command line names an unknown place to stop"),
             };
@@ -70,11 +75,14 @@ impl Place {
             // SAFETY: this is a fault, which does not return. It reads nothing.
             unsafe { asm!("mov {0}, [{0}]", inout(reg) NOWHERE => _, options(nostack)) };
         }
+        if self == Self::Still {
+            halt_forever();
+        }
         let place = match self {
             Self::Early => "before the switch of page tables",
             Self::Switched => "after the switch of page tables",
             Self::End => "at the end of the boot",
-            Self::Panic | Self::Fault => "but nothing has gone wrong",
+            Self::Panic | Self::Fault | Self::Still => "but nothing has gone wrong",
         };
         stop!("ERROR a test has asked for a stop, {place}");
     }
