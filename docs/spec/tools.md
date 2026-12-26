@@ -51,7 +51,7 @@ One row for each program, with these columns:
 | Column | Shows |
 |---|---|
 | `NUMBER`, `CREATOR` | Its number and that of its creator |
-| `STATE` | `new`, `running`, `ending` or `ended` |
+| `STATE` | `new`, `running`, `ending` or `ended`. A `!` follows if the program is [untrusted](untrusted-programs.md) |
 | `KIB` | Its memory |
 | `SHARE` | Its [share of the processor's time](process-server.md#processor-time) in percent, such as `12.5`. A program without one of its own shows whose share it uses, such as `of 14` |
 | `SECONDS` | How long the programs with this share have run together, such as `3.041`. Empty for a program without one of its own. `SHARE` and `SECONDS` are both empty for a program that has ended |

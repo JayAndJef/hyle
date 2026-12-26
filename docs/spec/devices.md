@@ -66,12 +66,13 @@ The processor has a timer that counts in steps of less than a microsecond. The k
 - `set_timer(interrupts, 176, nanoseconds)` asks for one signal, at the earliest after this time. A new `set_timer` replaces the old one, and 0 ends it without a signal.
 - The time starts when the kernel is entered for this call. It goes on while the processor sleeps, and while nobody is connected.
 - The signal goes to the Notification that is connected when the time is over. If there is none, no signal comes, also not after a later `bind`. `bind` itself does not change the time.
+- `set_timer` returns the time since boot in nanoseconds, from which the new time counts. It never goes back. With 0 instead of a time, a program can ask only for that. This works also if the processor has no steady counter, so a program needs no other clock for pauses.
 - The kernel looks at the timer before it handles a call. So a time that is over still gives its signal, even if the call is the next `set_timer`.
 - `acknowledge` is not needed and does nothing: each `set_timer` brings at most one signal.
 - The signal can come later than asked for, but never earlier. It comes when the kernel is entered next, which the timer brings about.
 - The longest time is one hour. A longer one counts as one hour, so a program that waits longer must ask again.
 
-**Example:** a clock has Interrupts 176 to 176 in slot 21, and a Notification with badge 1 in slot 22. After `bind(0:21, 176, 0:22)`, a client wants to sleep for 3 ms, and another one for 5 ms. The clock calls `set_timer(0:21, 176, 3_000_000)` and waits. After the signal, it wakes the first client and asks for what is left of the 5 ms, which is at most 2 ms.
+**Example:** a clock has Interrupts 176 to 176 in slot 21, and a Notification with badge 1 in slot 22. After `bind(0:21, 176, 0:22)`, a client wants to sleep for 3 ms, and another one for 5 ms. The clock calls `set_timer(0:21, 176, 3_000_000)` and waits. The answer is 8,000,000, so the pauses end at 11,000,000 and 13,000,000. After the signal, it calls `set_timer(0:21, 176, 0)`, which returns 11,200,000. So it wakes the first client, and asks for the 1,800,000 that are left of the 5 ms.
 
 ## Ports
 
@@ -85,7 +86,7 @@ The first program gets Untypeds of **device memory** for the physical addresses 
 |---|---|
 | RAM that is free, that the kernel or the bootloader uses, or that is broken | No |
 | The registers of the interrupt controllers, and 1 MiB from `0xfee0_0000` on, where a write is an interrupt message | No |
-| The registers of every IOMMU that the firmware names, also if the kernel does not use it. Whoever reaches them could switch it off | No |
+| The registers of every IOMMU that the firmware names, also if the kernel does not use it. Whoever reaches them could switch it off. If the firmware's table is damaged, the kernel cannot know them | No |
 | Areas that [the firmware needs a device to reach](device-spaces.md#what-the-firmware-asks-for) | No |
 | The firmware's tables and its own RAM otherwise | Yes. The kernel does not need them after boot |
 | Everything else that the processor can address, up to 2^47 | Yes |

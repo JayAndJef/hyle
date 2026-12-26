@@ -1,6 +1,6 @@
 # The first program
 
-`init` starts everything else, and starts again what has ended. It is the file `init` in [the archive](archive.md), and [the root program](process-server.md) starts it. It serves nobody.
+`init` starts everything else, and starts again what has ended. It is the file `init` in [the archive](archive.md), and [the root program](process-server.md) starts it. It serves nobody. All that it starts comes from the archive too, so it marks no program as [untrusted](untrusted-programs.md).
 
 This page says which programs there are, and what they may do.
 
@@ -68,7 +68,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 1. `init` calls [`take_back`](pci.md#take_back) at `pci`. If `pci` has ended too, it does so as soon as the new one runs.
 2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end.
-3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for the old driver and for this one. Otherwise it does not. Without an IOMMU, their RAM then stays unused until the computer restarts.
+3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for the old driver and for this one. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until the computer restarts.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.

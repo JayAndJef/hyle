@@ -19,6 +19,7 @@ Some IOMMUs of Intel cannot force the accesses of a device through the processor
 **Not done:**
 
 - **A device can lie about its place.** It then reaches what the other one reaches, and can send its interrupts. The ports of PCI Express can refuse places on other buses (ACS Source Validation), but nobody switches that on yet. Devices on the same bus could still imitate each other.
+- A virtual device can go around the IOMMU of its virtual computer. A disk of the kind virtio says so, but the kernel does not ask. [The driver](disk.md) refuses such a disk, and somebody else's driver might not.
 - Some parts of the chipset have the same place as an interrupt controller. They can send any interrupt, but not reach RAM, and nobody can connect them.
 - Devices behind a bridge to old PCI do not have places of their own for the IOMMU. It sees that of the bridge, or the first place on the bus behind it. So such a device stays blocked, whatever is connected with its own place. Whoever connects the place of the bridge connects all of them.
 - Two devices behind the same switch of PCI Express can reach each other's registers without passing the IOMMU. So a server should not map a Page at a device address at which registers of a device lie.

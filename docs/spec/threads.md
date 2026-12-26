@@ -20,7 +20,7 @@ A Thread has a priority from 0 to 63. A new Thread has 0. **The kernel always ru
 - A **turn** is 10 ms of processor time, including the time that the kernel spends on the Thread's calls. If a call lets another Thread run, the kernel's last steps count for that one. The short time that the kernel needs for an interrupt counts for the Thread that was interrupted. When it is used up, the Thread goes to the back of its queue and gets a new turn.
 - `yield` does the same at once.
 - When a [better](processor-time.md#who-runs) Thread is Ready, for example one with a higher priority, it runs immediately. The Thread it displaces goes to the *front* of its queue and keeps the rest of its turn.
-- `start` puts a Thread at the back of its queue, with a new turn. If it uses no share, it gets [the caller's own one](processor-time.md#shares).
+- `start` puts a Thread at the back of its queue, with a new turn. If it uses no share, it gets [the caller's own one](processor-time.md#shares). A Thread that is started by an [untrusted](untrusted-programs.md) one is untrusted too.
 - A Thread that stops waiting goes to the front of its queue and keeps the rest of its turn. Its turn does not get longer by waiting. If nothing is left of it, the Thread goes to the back with a new turn.
 
 The kernel counts the time for each Thread. With a common clock tick instead, a Thread that yields shortly before each tick could take nearly all the time.
