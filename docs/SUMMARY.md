@@ -3,11 +3,23 @@
 # Start here
 
 - [What locOS is](index.md)
+- [Try it out](try-it.md)
+- [The big picture](how/index.md)
 - [Status](status.md)
 
 # How it works
 
+- [All programs at a glance](how/programs.md)
 - [From a key to the screen](how/key-to-screen.md)
+- [A message](how/message.md)
+- [Permissions](how/permissions.md)
+- [How a program starts](how/program-start.md)
+- [Memory](how/memory.md)
+- [Streams and pipes](how/pipes.md)
+- [From `edit` to the disk](how/edit-to-disk.md)
+- [Who gets the processor](how/processor.md)
+- [What protects what](how/protection.md)
+- [How a program gets into the system](how/into-the-system.md)
 
 # Guides
 

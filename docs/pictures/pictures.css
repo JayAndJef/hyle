@@ -4,11 +4,14 @@
     margin: 1.5em 0;
     text-align: center;
     overflow-x: auto;
+    padding-bottom: 14px;
 }
 
+/* The library cuts off the lower half of the last number in a sequence. */
 .picture svg {
     max-width: 100%;
     height: auto;
+    overflow: visible;
 }
 
 /* The text of a picture that the library could not draw. */

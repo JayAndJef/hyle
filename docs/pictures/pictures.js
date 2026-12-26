@@ -56,7 +56,10 @@
             securityLevel: "strict",
             suppressErrorRendering: true,
             theme: "base",
-            themeCSS: kinds.join("\n"),
+            // The lines of a sequence run behind its texts. An edge in the colour of the page keeps
+            // the letters readable there.
+            themeCSS: `${kinds.join("\n")}
+                .messageText { stroke: var(--bg) !important; stroke-width: 6px; paint-order: stroke; }`,
             themeVariables: {
                 darkMode: colours === DARK_COLOURS,
                 background: "transparent",
@@ -82,7 +85,13 @@
                 labelTextColor: colours.text,
                 sequenceNumberColor: colours === DARK_COLOURS ? "#1c2733" : "#ffffff",
             },
-            flowchart: { useMaxWidth: true, htmlLabels: true, padding: 10 },
+            flowchart: {
+                useMaxWidth: true,
+                htmlLabels: true,
+                padding: 10,
+                nodeSpacing: 36,
+                rankSpacing: 36,
+            },
             sequence: {
                 useMaxWidth: true,
                 actorMargin: 24,
