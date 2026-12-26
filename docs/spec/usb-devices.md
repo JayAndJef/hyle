@@ -23,7 +23,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 4. When an order has ended, `usb` calls [`done`](#done).
 5. When the device is pulled out, `usb` calls [`gone`](#gone).
 
-**One order at a time for each driver and server.** The next one of the same server comes only after `done`, also for another device. If both servers have an order, `usb` carries them out at the same time, each with a buffer and a time limit of its own. So a slow stick at one server never holds up the other one. So a stick that hangs can hold up a second one, but no keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
+**One order at a time for each driver and server.** The next one of the same server comes only after `done`, also for another device. If both servers have an order, `usb` carries them out at the same time, each with a buffer and a time limit of its own. So a slow stick can hold up a second one at the same server, but neither the other server nor a keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
 
 **If `usb-disks` is not there or ends,** `usb` does not ask for it again, and offers its devices to `usb-devices` from then on, also those that `usb-disks` had. Each of those is reset first, as in the next paragraph, because the old server can have ended in the middle of a command. `init` starts `stick-disk` before `usb`, so it cannot be late.
 
@@ -66,7 +66,7 @@ Errors, in order: no capability has arrived, or it cannot be signalled: `Invalid
 | Request | The number of the device | The maker, and the model in bits 16 to 31 | 0 | 0 |
 | Answer | 1 if the server wants it, otherwise 0 | 0 | 0 | 0 |
 
-The driver chooses the number, from 1 on, and never uses one twice, also not at the other server. If the answer of `usb-disks` is 0, it offers the device to `usb-devices` at once, under a new number. If the answer of `usb-devices` is 0, it lets the controller forget the device, and ignores it until somebody pulls it out.
+The driver chooses the number, from 1 on, and never uses one twice, also not at the other server. If the answer of `usb-disks` is 0, it offers the device to `usb-devices` at once, under a new number. If the answer of `usb-devices` is 0, it lets the controller forget the device, and ignores it until somebody pulls it out. An error counts as 0, except when the server has ended.
 
 Errors, in order: the number is 0 or 2^48 or more: `InvalidArgument` with 1. Word 2 is 2^32 or more: 2. The caller has not called `listen` or has no buffer: `NotAllowed`. The server has a device of this caller with this number: `AlreadyExists`.
 
@@ -140,11 +140,11 @@ Both sides count packets with one bit, so that a repeated one is noticed. After 
 
 Only for `usb-disks`. A driver calls it once, as soon as all of this is so:
 
-- 1 second has passed since the power of the last port was switched on, also of each hub that it has found. Before that, a port can still say that nothing is connected. **The second begins anew whenever the driver switches off the USB 3 half of a hub,** or when [a port of USB 3 gives up](usb.md#ports-of-usb-3): only then do the devices there move to the USB 2 half, and they need time for it.
+- 1 second has passed since the power of the last port was switched on, also of each hub that it has found. Before that, a port can still say that nothing is connected. **The second begins anew whenever the driver switches off the USB 3 half of a hub,** or when a port of USB 3 has failed after [its three quick resets](usb.md#ports-of-usb-3): only then do the devices there move to the USB 2 half, and they need time for it.
 - It has looked at every port of its controller, and of every hub behind it, at the end of this second or later.
 - Each device that it has found there has been offered, or is known to be neither a stick nor a hub. For a port of USB 3 whose connection fails, that means after the 3 quick resets.
 
-**A device that has failed [all 3 attempts](usb.md#a-new-device) keeps the driver from calling it,** unless the driver has read before that it is neither a stick nor a hub. It could be the right stick, or a hub with this stick behind it, and a copy could be at another port. The log says which port it is. As soon as somebody pulls the device out, it does not count any more.
+**A device that has failed [all 3 attempts](usb.md#a-new-device) keeps the driver from calling it,** unless the driver has read before that it is neither a stick nor a hub. It could be the right stick, or a hub with this stick behind it, and a copy could be at another port. The log says which port it is. As soon as somebody pulls the device out, it does not count any more. The same goes for the USB 3 half of a hub whose other half has not come yet.
 
 If this takes too long, `stick-disk` [uses no stick](stick-disk.md#which-stick), which is safe.
 
