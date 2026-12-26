@@ -1,10 +1,12 @@
 //! What is on the stick when an answer comes, and the mark for "clean".
 
-use protocol::files::{DISK_FAILED, EntryKind};
+use protocol::files::{Create, DISK_FAILED, EntryKind};
 
 use super::image::{self, FAT12, FAT16, FAT32, Kind};
-use super::paper::{Cache, Misstep, Stick};
-use super::table::{Table, look_up, make, make_folder, read, remove, rename, values};
+use super::paper::{Cache, Misstep, Part, Stick};
+use super::table::{
+    Table, look_up, make, make_folder, open, read, remove, rename, values, writing,
+};
 
 /// Returns the byte and the bit that mark a file system as "in use".
 fn mark(kind: Kind) -> (usize, u8) {
@@ -24,7 +26,8 @@ fn everything_is_stored_before_the_answer() {
         table.change(|stick| stick.gone_at = Some(stick.orders));
         // The stand-in checks after each job that nothing is only in the cache.
         assert!(table.run().iter().all(Result::is_ok));
-        assert_eq!(table.used[0].count(0x35), 5);
+        // One for each job, and one for the mark before the first.
+        assert_eq!(table.used[0].count(0x35), 6);
 
         let (place, bit) = mark(kind);
         assert_eq!(table.used[0].bytes[place] & bit, bit);
@@ -168,6 +171,157 @@ fn a_bad_line_says_nothing_about_the_command_for_the_cache() {
     assert_eq!(table.used[0].count(0x35), 0);
 }
 
+/// A name for messages, and what adds the job.
+type Change = (&'static str, fn(&mut Table));
+
+/// One job for each kind of change, for a stick that [`furnished`] has made.
+const CHANGES: [Change; 13] = [
+    ("make a file", |table| {
+        table.job(make("new file"));
+    }),
+    ("make a folder", |table| {
+        table.job(make_folder("new"));
+    }),
+    ("write to an empty file", |table| {
+        table.write("empty", None, b"hello");
+    }),
+    ("write behind the end", |table| {
+        table.write("a", None, &[3; 5_000]);
+    }),
+    ("write in the middle", |table| {
+        table.write("a", Some(700), &[4; 100]);
+    }),
+    ("leave a gap", |table| {
+        table.write("a", Some(20_000), b"x");
+    }),
+    ("make a file empty", |table| {
+        table.job(open("a", writing(Create::Never, true)));
+    }),
+    ("remove a file", |table| {
+        table.job(remove("a", EntryKind::File));
+    }),
+    ("remove a folder", |table| {
+        table.job(remove("d", EntryKind::Folder));
+    }),
+    ("rename", |table| {
+        table.job(rename("a", "b"));
+    }),
+    ("change the case", |table| {
+        table.job(rename("a", "A"));
+    }),
+    ("move", |table| {
+        table.job(rename("a", "d/a"));
+    }),
+    ("replace", |table| {
+        table.job(rename("a", "empty"));
+    }),
+];
+
+/// A clean stick with a file, an empty file and an empty folder.
+fn furnished(kind: Kind) -> Stick {
+    let mut table = Table::new(image::plain(kind));
+    table.job(make("a")).write("a", None, &[2; 3_000]);
+    table.job(make("empty")).job(make_folder("d")).quiet();
+    assert!(table.run().iter().all(Result::is_ok));
+    let stick = table.used.pop().unwrap().plugged_in_again();
+    image::assert_clean(&stick.bytes);
+    stick
+}
+
+#[test]
+fn the_mark_comes_before_every_kind_of_change() {
+    for kind in [FAT12, FAT16, FAT32] {
+        let stick = furnished(kind);
+        for (name, change) in CHANGES {
+            for cache in [Cache::Stores, Cache::Unknown] {
+                let mut stick = Stick::new(stick.bytes.clone(), 512, stick.writable.clone());
+                stick.cache = cache;
+                let mut table = Table::new(stick);
+                change(&mut table);
+                table.change(|stick| stick.commands.push([0; 10])).quiet();
+                assert!(table.run().iter().all(Result::is_ok), "{name}");
+                let commands = numbers(&table.used[0]);
+                let commands = commands.into_iter();
+                let changes =
+                    commands.filter(|(operation, ..)| [0x2a, 0x35, 0].contains(operation));
+                let changes: Vec<_> = changes.collect();
+                let case = format!("{name}, {}, {changes:?}", kind.name);
+                let mark = (0x2a, 0, 1);
+                let store = (0x35, 0, 0);
+                // The first of the empty commands comes from TEST UNIT READY.
+                let begin = changes.iter().position(|one| *one == mark).unwrap();
+                assert!(changes[..begin].iter().all(|one| one.0 == 0), "{case}");
+                assert_eq!(changes[begin + 1], store, "{case}");
+                let end = changes.iter().rposition(|one| one.0 == 0).unwrap();
+                let work = &changes[begin + 2..end];
+                assert!(!work.is_empty(), "{case}");
+                assert!(!work.contains(&mark), "{case}");
+                // Afterwards, it leaves alone, and after everything else is stored.
+                let clean = &changes[end + 1..];
+                match cache {
+                    Cache::Stores => {
+                        assert_eq!(work.last(), Some(&store), "{case}");
+                        assert!(clean.ends_with(&[mark, store]), "{case}");
+                        assert!(matches!(clean.len(), 2 | 4), "{case}");
+                        assert!(clean.len() == 2 || clean[1] == store, "{case}");
+                    }
+                    _ => assert_eq!(clean.last(), Some(&mark), "{case}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_mark_is_there_whenever_something_differs() {
+    for kind in [FAT12, FAT32] {
+        let (place, bit) = mark(kind);
+        let old = furnished(kind);
+        for (name, change) in CHANGES {
+            let run = |cut: usize| {
+                let mut stick = Stick::new(old.bytes.clone(), 512, old.writable.clone());
+                stick.stored = Some(old.bytes.clone());
+                stick.gone_at = Some(cut);
+                let mut table = Table::new(stick);
+                change(&mut table);
+                table.quiet().run();
+                table.used.pop().unwrap()
+            };
+            let right = run(usize::MAX);
+            assert_eq!(right.bytes[place] & bit, 0);
+            let mut different = 0;
+            // The image with FAT32 is large. So there, this cuts only after the orders that change
+            // something.
+            let parts = right.parts.iter().enumerate();
+            let parts = parts.filter(|(_, part)| kind.name != "FAT32" || **part == Part::DataOut);
+            let cuts = parts.map(|(index, _)| index + 1);
+            for cut in [0].into_iter().chain(cuts) {
+                let stick = run(cut);
+                let case = format!("{name}, {}, order {cut}", kind.name);
+                let stored = stick.stored.as_ref().unwrap();
+                let is_marked = stick.bytes[place] & bit != 0;
+                let is_same = stick.bytes == old.bytes;
+                if is_same || is_marked {
+                    // If anything but the mark differs, not even the loss of the cache takes it
+                    // away.
+                    let differences = stick.bytes.iter().zip(&old.bytes);
+                    let mut differences = differences.enumerate().filter(|(_, (a, b))| a != b);
+                    let has_changed = differences.any(|(index, _)| index != place);
+                    assert!(!has_changed || stored[place] & bit != 0, "{case}");
+                    different += usize::from(has_changed);
+                    continue;
+                }
+                // It is clean again. Everything has arrived, and all but the mark is stored.
+                assert!(stick.bytes == right.bytes, "{case}");
+                let mut stored = stored.clone();
+                stored[place] &= !bit;
+                assert!(stored == right.bytes, "{case}");
+            }
+            assert!(different > 0, "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_cache_that_cannot_be_stored_is_an_error() {
     let mut table = Table::new(image::plain(FAT16));
@@ -226,11 +380,13 @@ fn a_failed_write_leaves_no_wrong_number_in_ram() {
 #[test]
 fn the_example_of_the_design_page_is_true() {
     let mut table = Table::new(image::in_mbr(FAT32));
-    table.job(make("notes.txt"));
+    table.job(make("notes.txt")).quiet();
     table.change(|stick| stick.commands.clear());
     table.write("notes.txt", None, b"hello");
     table.change(|stick| {
         let expected = [
+            (0x2a, 64, 1),
+            (0x35, 0, 0),
             (0x28, 616, 8),
             (0x2a, 96, 1),
             (0x2a, 619, 1),
@@ -253,7 +409,7 @@ fn the_example_of_the_design_page_is_true() {
     });
     table.quiet();
     assert!(table.run().iter().all(Result::is_ok));
-    let clean = [(0x2a, 65, 1), (0x2a, 64, 1), (0x35, 0, 0)];
+    let clean = [(0x2a, 65, 1), (0x35, 0, 0), (0x2a, 64, 1), (0x35, 0, 0)];
     assert_eq!(numbers(&table.used[0]), clean);
 }
 

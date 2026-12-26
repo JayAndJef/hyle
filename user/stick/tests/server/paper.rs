@@ -134,6 +134,8 @@ pub struct Stick {
     /// If it is there, every answer is made of numbers that begin with this one, and nothing is
     /// checked.
     pub junk: Option<u64>,
+    /// What it has stored for certain, if somebody wants to know that.
+    pub stored: Option<Vec<u8>>,
     /// How many writes are only in its cache.
     pub unstored: usize,
     /// Whether nobody has to tell it any more to store its cache, because that has failed.
@@ -180,6 +182,7 @@ impl Stick {
             commands: Vec::new(),
             parts: Vec::new(),
             junk: None,
+            stored: None,
             unstored: 0,
             ignores_cache: false,
             resets: 0,
@@ -627,6 +630,9 @@ impl Stick {
                 return;
             }
             self.unstored = 0;
+            if let Some(stored) = &mut self.stored {
+                stored.clone_from(&self.bytes);
+            }
             Phase::Status(WORKED)
         } else if let Some(bytes) = sends {
             Phase::Sends(bytes, WORKED)

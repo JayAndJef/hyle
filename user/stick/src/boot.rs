@@ -41,6 +41,14 @@ impl Kind {
         }
     }
 
+    /// Returns which byte of the file system has the marks "not clean" and "a sector is damaged".
+    pub(crate) const fn mark(self) -> u64 {
+        match self {
+            Self::Fat12 | Self::Fat16 => 0x25,
+            Self::Fat32 => 0x41,
+        }
+    }
+
     /// Returns how many bits the table has for each cluster.
     const fn bits(self) -> u64 {
         match self {

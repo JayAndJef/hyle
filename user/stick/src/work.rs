@@ -139,7 +139,7 @@ fn try_device<H: Host>(host: &mut H, device: Device, progress: &mut Progress) ->
         NotFound::Failed(failed) => End::at_start(failed),
         NotFound::Trouble(trouble) => End::Broken(trouble),
     })?;
-    let volume = RefCell::new(Volume::new(disk, borders).map_err(End::Broken)?);
+    let volume = RefCell::new(Volume::new(disk, borders, shape.kind.mark()).map_err(End::Broken)?);
     let date = Cell::new(to_date(None, 0));
     let stick = Stick {
         volume: &volume,
@@ -177,9 +177,12 @@ enum Pause {
 
 impl<H: Host> Stick<'_, H> {
     /// Gives the file system to the library, and carries out jobs until nothing has changed for a
-    /// while. Then the file system gets marked as clean, which the library does only when it is
-    /// finished with it. So the caller begins anew after success.
+    /// while. Then the file system gets marked as clean. Before that, the library has to write the
+    /// number of free clusters, which it does only when it is finished with the file system. So the
+    /// caller begins anew after success.
     fn mount(&self, progress: &mut Progress) -> Result<(), End> {
+        let begun = self.volume.borrow_mut().begin();
+        begun.map_err(End::at_start)?;
         let options = FsOptions::new().strict(false).time_provider(Now(self.date));
         let fat = Fat::new(Storage::new(self.volume), options);
         let fat = fat.map_err(|error| self.end_of(&error))?;
@@ -197,7 +200,7 @@ impl<H: Host> Stick<'_, H> {
                 let _ = fat.unmount();
                 let mut volume = self.volume.borrow_mut();
                 // The same goes here: the volume keeps the failure.
-                let _ = volume.store();
+                let _ = volume.mark_as_clean();
                 let end = volume.failure().and_then(End::of);
                 if volume.failure() == Some(Failed::Protected) {
                     volume.line().protect_stick();

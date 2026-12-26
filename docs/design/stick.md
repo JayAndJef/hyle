@@ -33,10 +33,12 @@ Everything apart from the small program in `src/bin/server.rs` makes no system c
 
 **3. The library** gives the file its first cluster, number 3, because 2 belongs to the top folder. It writes the data and the entry of the file. When it lets go of the file, everything has gone down to `sectors`.
 
-**4. The commands.** These six reach the stick, in this order:
+**4. The commands.** These eight reach the stick, in this order:
 
 | Command | Sectors | What is there |
 |---|---|---|
+| WRITE (10) | 64 | The first sector of the file system, with the mark "not clean". It is there before anything else changes |
+| SYNCHRONIZE CACHE (10) | All | The stick stores this mark |
 | READ (10) | 616 to 623 | A part of the second copy of the table. Only 4 of its bytes change, so the rest of the sector must be known. `sectors` always reads 4 KiB |
 | WRITE (10) | 96 | The table: cluster 3 is in use, and is the last one of its file |
 | WRITE (10) | 619 | The same in the second copy |
@@ -44,9 +46,9 @@ Everything apart from the small program in `src/bin/server.rs` makes no system c
 | WRITE (10) | 1,142 | The top folder: `notes.txt` begins at cluster 3 and has 5 bytes |
 | SYNCHRONIZE CACHE (10) | All | The stick stores what it has only in its own RAM |
 
-If somebody pulls out the stick between two of them, a cluster can be lost, but no entry leads to a wrong place.
+If somebody pulls out the stick between two of them, a cluster can be lost, but no entry leads to a wrong place. The mark says that a check is a good idea. The next request within a second needs no new mark.
 
-**5. Three transfers.** The fourth command consists of these orders for the driver:
+**5. Three transfers.** The sixth command consists of these orders for the driver:
 
 | Order | Bytes | What they are |
 |---|---|---|
@@ -58,9 +60,24 @@ For each order, `front` copies the bytes to the buffer of the driver, and `pump`
 
 **6. The answer.** After the last command, `pump` signals `files`, which fetches the 5 written bytes and the new size 5 with `result`.
 
-**7. One second later,** nothing else has changed. So the library writes the number of free clusters to sector 65 and takes away the mark "in use" in sector 64. Another SYNCHRONIZE CACHE follows.
+**7. One second later,** nothing else has changed. So the library writes the number of free clusters to sector 65, and SYNCHRONIZE CACHE stores it. Only then does `sectors` take away the mark in sector 64, followed by another SYNCHRONIZE CACHE.
 
 A test compares these numbers with the real commands: `the_example_of_the_design_page_is_true`.
+
+## The mark "not clean"
+
+The library has a mark of its own, but writes it too late: when it removes a file, the folder changes first. So `sectors` ignores the mark of the library, and writes one itself. The order is always the same:
+
+| Step | Writes | Then |
+|---|---|---|
+| 1 | The mark | SYNCHRONIZE CACHE |
+| 2 | Everything that the jobs change, in the order of the library | SYNCHRONIZE CACHE at the end of each job |
+| 3 | After a second without a change: the number of free clusters, only with FAT32 | SYNCHRONIZE CACHE |
+| 4 | The first sector without the mark | SYNCHRONIZE CACHE |
+
+So a stick can lose any part of its cache, and still has the mark if something is missing. This does not hold for sticks that do not know the command. They get the same writes in the same order.
+
+If the mark was there when the stick came, it stays. The same goes if a write has failed.
 
 ## Answering while it works
 
@@ -100,7 +117,7 @@ So before a job does anything, `names` reads the folder itself. It chooses the e
 - **The transport** knows three results: the command has worked, it has failed, or both sides have lost step. In the last case `disk` resets the stick and tries once more. A status above 1 means that too.
 - **The command for the cache** is the only one that a stick may refuse. If it says that it does not know it, does not answer, or has to be reset twice in a row, it never gets it again.
 - **`sectors` keeps a failure.** The library tries some things again after an error, and even writes while it is dropped. As long as the failure is there, nothing reaches the stick.
-- **After a failed write, the library begins anew,** because the numbers that it has in RAM can be wrong. The mark "in use" then stays on the stick, so another computer offers a check.
+- **After a failed write, the library begins anew,** because the numbers that it has in RAM can be wrong. The mark "not clean" then stays on the stick, so another computer offers a check.
 - **After the end of a device,** `work` waits for the next one. The driver gets the signal "forget", unless the device was pulled out.
 
 ## Memory
