@@ -46,7 +46,8 @@ pub fn find<S: Sectors>(disk: &mut S, wanted: Wanted) -> Result<Partition, Reaso
     let mut count = 0_u32;
     table.entries(disk, &mut buffer, |index, entry| {
         let is_meant = match wanted {
-            Wanted::Partition(id) => entry.id == id,
+            // The number 0 names nothing.
+            Wanted::Partition(id) => entry.id == id && id != Id::NOTHING,
             Wanted::BootDisk(_) => entry.kind == HYLE,
         };
         if is_meant {
