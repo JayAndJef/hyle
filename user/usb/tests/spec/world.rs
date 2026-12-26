@@ -20,6 +20,7 @@ use usb::{End, Hardware, Page, Service, Settings, Signals, Usb, start};
 use crate::bus::{Device, MS, Place, Port};
 use crate::controller::{Controller, Shape};
 use crate::server::{Done, News, Server};
+use crate::watch::Watch;
 
 /// The interrupt of the driver.
 pub const INTERRUPT: u64 = 131;
@@ -86,6 +87,8 @@ pub struct World {
     /// The server `usb-disks`. It does not run unless the test starts it, and the driver asks for it
     /// only if [`Self::settings`] have `disks`.
     pub disks: Server,
+    /// Looks for bytes that go to the wrong server, or to a device of another one.
+    pub watch: Watch,
     plans: Vec<Plan>,
 }
 
@@ -118,6 +121,7 @@ impl World {
         }
         let now = self.now;
         self.controller.run(now);
+        self.watch.see(&mut self.controller.bus);
         for service in Service::ALL {
             let server = self.server_of(service);
             server.run(now);
@@ -226,6 +230,7 @@ impl World {
     }
 
     pub fn plug(&mut self, place: &[u8], device: Device) {
+        self.watch.forget(place);
         let is_connected = |port: &Port| port.is_connected;
         if self
             .controller
@@ -243,11 +248,13 @@ impl World {
 
     /// Exchanges a device so fast that its port never looks empty.
     pub fn swap(&mut self, place: &[u8], device: Device) {
+        self.watch.forget(place);
         self.controller.swap(place, device, self.now);
         self.happen();
     }
 
     pub fn pull(&mut self, place: &[u8]) -> Option<Device> {
+        self.watch.forget(place);
         self.controller.bus.pull(place)
     }
 }
@@ -377,6 +384,7 @@ impl Hardware for Shared {
         let line = line.to_string();
         assert!(!line.contains('\n') && line.is_ascii(), "{line:?}");
         let now = world.now;
+        world.watch.hear(&line);
         world.lines.push((now, line));
     }
 
@@ -418,7 +426,17 @@ impl Hardware for Shared {
         request: usb_devices::Request,
     ) -> Result<usb_devices::Answer, Failure> {
         let world = &mut *self.get();
+        let now = world.now;
+        let server = match service {
+            Service::Disks => &world.disks,
+            Service::Devices => &world.server,
+        };
+        let (ends, was_connected) = (server.ends, server.is_connected);
+        world.watch.check(service, &request, server, now);
         world.follow(service, &request);
+        if request == usb_devices::Request::Looked && !world.is_starting {
+            world.watch.check_looked(&world.controller, now);
+        }
         let uses = &world.controller.uses;
         let bus = &world.controller.bus;
         let (server, other) = match service {
@@ -439,17 +457,35 @@ impl Hardware for Shared {
                 None => !other.may_have(&one.place, bus),
             })
         };
-        let answer = server.ask(request, world.now, bus, is_used);
+        let answer = server.ask(request, now, bus, is_used);
+        if was_connected {
+            let controller = &world.controller;
+            let watch = &mut world.watch;
+            watch.note((service, ends), &request, &answer, server, controller, now);
+        }
         world.happen();
         answer
     }
 
     fn read_buffer(&mut self, service: Service, place: usize, copy: &mut [u8]) {
-        self.get().server_of(service).read(place, copy);
+        let world = &mut *self.get();
+        let server = match service {
+            Service::Disks => &world.disks,
+            Service::Devices => &world.server,
+        };
+        let length = copy.len();
+        world.watch.check_read(service, server, place, length);
+        server.read(place, copy);
     }
 
     fn write_buffer(&mut self, service: Service, place: usize, bytes: &[u8]) {
-        self.get().server_of(service).write(place, bytes);
+        let world = &mut *self.get();
+        let server = match service {
+            Service::Disks => &mut world.disks,
+            Service::Devices => &mut world.server,
+        };
+        world.watch.check_write(service, server, place, bytes);
+        server.write(place, bytes);
     }
 }
 
@@ -574,6 +610,7 @@ impl Computer {
             keys: Vec::new(),
             server: Server::new(),
             disks: Server::disks(),
+            watch: Watch::default(),
             plans: Vec::new(),
         };
         Self {
@@ -659,6 +696,11 @@ impl Computer {
             Ok(driver) => {
                 self.driver = Some(driver);
                 let world = self.get();
+                let mut news = world.disks.news.iter();
+                assert!(
+                    news.all(|(_, news)| *news != News::Looked),
+                    "nobody has looked at a port for a second yet"
+                );
                 world.controller.check();
                 assert!(world.controller.commands.len() < 100);
                 Ok(())

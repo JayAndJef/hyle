@@ -9,6 +9,7 @@
 //! | `stick.rs` | What is special about a stick |
 //! | `server.rs` | The server for devices, which gives orders |
 //! | `world.rs` | Everything around the driver: the time, the log, the keyboard server |
+//! | `watch.rs` | What must be so after every step: no server gets or sends bytes of the other one |
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -33,5 +34,9 @@ mod server;
 mod servers;
 mod start;
 mod stick;
+mod two_ends;
+mod two_offers;
+mod two_orders;
 mod usb3;
+mod watch;
 mod world;

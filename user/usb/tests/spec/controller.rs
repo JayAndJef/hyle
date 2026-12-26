@@ -472,7 +472,7 @@ impl Controller {
                 continue;
             };
             bus.ports.insert(vec![port], state);
-            bus.set_power(&[port], true, 0);
+            bus.set_power(&[port], true, 0, 0);
         }
         let mut extended = shape.extended();
         let legacy = Self::legacy(&extended);
@@ -732,8 +732,9 @@ impl Controller {
         if self.is_gone {
             return u32::MAX;
         }
+        let register = self.locate(address);
         let shape = &self.shape;
-        match self.locate(address) {
+        match register {
             Register::Nothing => 0,
             Register::Table(index) => self.table[index],
             Register::List(index) => self.extended[index],
@@ -765,7 +766,10 @@ impl Controller {
             Register::Operational(0x34) => high(self.base_array),
             Register::Operational(0x38) => self.configured,
             Register::Operational(_) => 0,
-            Register::Port(port, 0) => self.port(port),
+            Register::Port(port, 0) => {
+                self.bus.look(&[port], now);
+                self.port(port)
+            }
             Register::Port(..) => 0,
             Register::Frame => low(now / 125 % (1 << 14)),
             Register::Interrupter(0) => self.management,
@@ -1038,11 +1042,11 @@ impl Controller {
             assert_ne!(value & 0x12, 0x12, "disabled and reset at once (5.4.8)");
         }
         if value & 1 << 9 == 0 {
-            self.bus.set_power(&place, false, 0);
+            self.bus.set_power(&place, false, now, 0);
             return;
         }
         if !self.bus.ports[&place].has_power() {
-            self.bus.set_power(&place, true, now + 20 * MS);
+            self.bus.set_power(&place, true, now, 20 * MS);
         }
         let port = self.bus.ports.get_mut(&place).unwrap();
         let clear = value >> 17 & 0x3f;
@@ -1184,9 +1188,9 @@ impl Controller {
         self.was_reset = true;
         let places: Vec<Place> = self.bus.ports.keys().cloned().collect();
         for place in places.iter().filter(|place| place.len() == 1) {
-            self.bus.set_power(place, false, 0);
+            self.bus.set_power(place, false, now, 0);
             if self.shape.has_power {
-                self.bus.set_power(place, true, now);
+                self.bus.set_power(place, true, now, 0);
             }
         }
         self.ready = (!self.trouble.never_gets_ready).then_some(now + 30 * MS);

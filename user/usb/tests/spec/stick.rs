@@ -201,6 +201,11 @@ impl Stick {
         std::mem::take(&mut self.taken)
     }
 
+    /// Whether it takes whatever comes next for the data of a command.
+    pub fn is_waiting(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| store.missing > 0)
+    }
+
     /// Somebody resets the whole device.
     pub fn reset(&mut self) {
         self.sending.clear();
