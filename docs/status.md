@@ -113,7 +113,6 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 ## Known problems
 
 - **One request can hold up all other programs for longer than the protocol wants.** Programs that work together can copy a capability for one Page or Endpoint into all their slots. A single request, or a step after the end of a program, then makes the kernel remove all copies, and only the root program runs meanwhile. Each copy takes about 1 µs on a laptop: 30 ms for 32,000 of them, as measured. With 4,096 programs, about a million copies are possible, which would take about a second. That needs 1.25 GiB of RAM for one family.
-- The old kernel in `legacy/` sometimes hangs while booting. Our checks build it but do not run it.
 
 ## Tried and failed
 
