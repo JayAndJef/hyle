@@ -16,7 +16,7 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 
 ## Which stick
 
-**A stick that holds `/home`** never comes here: [`stick-disk`](stick-disk.md) keeps it.
+**A stick that holds `/home`** does not come here while [`stick-disk`](stick-disk.md) uses it.
 
 **One stick at a time.** While there is one, another one is ignored until it is pulled out and plugged in again. The log says so.
 
