@@ -106,6 +106,46 @@ impl Ram {
         }
     }
 
+    /// Returns the address of a byte for the controller, and how many of the `most` bytes from
+    /// there on an entry can name. `place` counts from the start of `first` on, over several Pages.
+    ///
+    /// The Pages of a piece lie one behind the other, and the pieces do not. And no entry may cross
+    /// a multiple of 64 KiB (section 6.4.1 of xHCI 1.2).
+    pub(crate) fn run(&self, first: Frame, place: u32, most: u32) -> (u64, u32) {
+        /// How many bytes a piece has.
+        const PIECE_SIZE: u32 = PIECE as u32 * PAGE as u32;
+        let place = u32::from(first.0) * u32::from(PAGE) + place;
+        let in_piece = place % PIECE_SIZE;
+        let piece = self.pieces.get((place / PIECE_SIZE) as usize);
+        let address = piece.map_or(0, |piece| piece.device().get() + u64::from(in_piece));
+        let [low, high, ..] = address.to_le_bytes();
+        let to_border = 0x1_0000 - u32::from(u16::from_le_bytes([low, high]));
+        (address, most.min(PIECE_SIZE - in_piece).min(to_border))
+    }
+
+    /// Returns the Page of a byte and its place there. `place` counts from the start of `first` on.
+    fn page_of(first: Frame, place: usize) -> Option<(Frame, u16)> {
+        let number = u16::try_from(place / usize::from(PAGE)).ok()?;
+        let place = u16::try_from(place % usize::from(PAGE)).ok()?;
+        Some((Frame(first.0.checked_add(number)?), place))
+    }
+
+    /// Copies bytes in. All of them lie in one Page. `place` counts from the start of `first` on.
+    pub(crate) fn fill(&self, first: Frame, place: usize, bytes: &[u8]) {
+        let page = Self::page_of(first, place);
+        if let Some((piece, place)) = page.and_then(|(frame, place)| self.find(frame, place)) {
+            // Every place exists.
+            let _ = piece.write(place, bytes);
+        }
+    }
+
+    /// Copies bytes out. All of them lie in one Page. `place` counts from the start of `first` on.
+    pub(crate) fn take(&self, first: Frame, place: usize, bytes: &mut [u8]) {
+        if let Some((frame, place)) = Self::page_of(first, place) {
+            self.copy(frame, place, bytes);
+        }
+    }
+
     /// Copies bytes out.
     pub(crate) fn copy(&self, frame: Frame, place: u16, bytes: &mut [u8]) {
         if let Some((piece, place)) = self.find(frame, place) {

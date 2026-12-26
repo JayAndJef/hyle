@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
 
-use crate::bus::{Answer, Device, PortTrick, Speed, Training, Way};
+use crate::bus::{Answer, Device, Packet, PortTrick, Speed, Training, Way, buffer};
 
 /// Where the registers are, above 4 GiB, and how many bytes they have.
 pub const REGISTERS: u64 = 0x40_2000_0000;
@@ -214,6 +214,8 @@ enum EndpointState {
 #[derive(Clone, Debug)]
 struct Job {
     number: u64,
+    /// How many bytes an endpoint of a stick has moved so far.
+    moved: u32,
     entries: Vec<(u64, [u32; 4])>,
 }
 
@@ -225,6 +227,8 @@ struct Endpoint {
     cycle: bool,
     packet: u16,
     interval: u64,
+    /// Whether it moves data for a stick.
+    is_bulk: bool,
     /// The bit that the next packet should have.
     toggle: bool,
     job: Option<Job>,
@@ -325,12 +329,17 @@ pub struct Paper {
     /// Every report that has arrived: from where, the number of the device and of its reset, and
     /// the bytes.
     pub reports: Vec<(Way, (u64, usize), Vec<u8>)>,
+    /// Every entry with data of a stick with its address, and every event for one.
+    pub data_entries: Vec<(u64, [u32; 4])>,
+    pub data_events: Vec<[u32; 4]>,
     /// How many reports the controller has dropped, because it took them for repetitions.
     pub lost_reports: usize,
     /// Whether the driver has asked for the reset, and how often it was over.
     pub resets: usize,
     /// How long requests take.
     pub request_time: u64,
+    /// How long 16 packets of a stick take.
+    pub data_time: u64,
     /// When the resets of its ports have begun.
     pub port_resets: Vec<u64>,
     /// The ports whose connection was reset, and when.
@@ -416,8 +425,11 @@ impl Paper {
             has_soft_errors: false,
             reports: Vec::new(),
             lost_reports: 0,
+            data_entries: Vec::new(),
+            data_events: Vec::new(),
             resets: 0,
             request_time: 300,
+            data_time: 200,
             port_resets: Vec::new(),
             link_resets: Vec::new(),
             writes: 0,
@@ -1638,9 +1650,10 @@ impl Paper {
         // Whoever forgets the device can never ask the hub again.
         let address = self.slots[&slot].address;
         if let Some(hub) = self.translator(slot) {
+            let mut buffers = hub.hub.as_ref().unwrap().buffers.iter();
             assert!(
-                !hub.hub.as_ref().unwrap().buffers.contains(&address),
-                "the hub still has a request of this device"
+                buffers.all(|buffer| buffer >> 4 & 0x7f != u16::from(address)),
+                "the hub still has a job of this device"
             );
         }
         self.slots.remove(&slot);
@@ -1830,11 +1843,11 @@ impl Paper {
         match self.device(&way).unwrap().set_address(address, now) {
             Answer::Bytes(_) => {}
             Answer::Stall => {
-                self.fill_buffer(slot);
+                self.fill_buffer(slot, 1);
                 return Some(6);
             }
             Answer::Error(code) => {
-                self.fill_buffer(slot);
+                self.fill_buffer(slot, 1);
                 return Some(code);
             }
             Answer::Never => return None,
@@ -1869,6 +1882,7 @@ impl Paper {
             cycle: low & 1 != 0,
             packet: (second >> 16) as u16,
             interval: 0,
+            is_bulk: false,
             toggle: false,
             job: None,
         }
@@ -1922,9 +1936,14 @@ impl Paper {
         let (added, contexts) = self.read_input(input);
         let is_known = self.load::<1>(input)[0] != 0;
         assert_eq!(added & 1, 1, "the device as a whole counts too");
-        let index = (added >> 1).trailing_zeros() as u8 + 1;
-        assert_eq!(added, 1 | 1 << index, "only one endpoint");
-        assert!(index > 1 && self.slots[&slot].is_addressed);
+        let has_endpoint = |index: &u8| added >> index & 1 != 0;
+        let indexes: Vec<u8> = (2..32).filter(has_endpoint).collect();
+        let index = indexes[0];
+        assert_eq!(added & 2, 0, "endpoint 0 stays");
+        assert!(self.slots[&slot].is_addressed);
+        let is_stick = matches!(bits(contexts[usize::from(index)][1], 3, 3), 2 | 6);
+        let count = if is_stick && !is_known { 2 } else { 1 };
+        assert_eq!(indexes.len(), count, "how many endpoints");
         if is_known {
             // Section 4.6.8: this is the way to count from 0 on without an error.
             let old = self.slots[&slot].endpoints[&index].state;
@@ -1934,7 +1953,13 @@ impl Paper {
         }
         let way = self.slots[&slot].way.clone();
         let id = self.slots[&slot].device;
-        self.check_slot(&way, Some(id), contexts[0], index);
+        let others = self.slots[&slot].endpoints.keys();
+        let last = *others.chain(&indexes).max().unwrap();
+        self.check_slot(&way, Some(id), contexts[0], last);
+        if is_stick {
+            self.add_pair(slot, &indexes, &contexts, is_known);
+            return 1;
+        }
         let [first, second, low, high, fifth, rest @ ..] = contexts[usize::from(index)];
         assert_eq!((first & !(0xff << 16), rest), (0, [0; 3]));
         assert_eq!(second & 0xff, 3 << 1 | 7 << 3, "3 attempts, and the type 7");
@@ -1944,6 +1969,7 @@ impl Paper {
             cycle: low & 1 != 0,
             packet: (second >> 16) as u16,
             interval: 125 << bits(first, 16, 8),
+            is_bulk: false,
             toggle: false,
             job: None,
         };
@@ -1970,6 +1996,7 @@ impl Paper {
             assert!(endpoint.interval <= time, "it asks too seldom");
             assert!(2 * endpoint.interval > time, "it asks too often");
             assert_eq!(is_hub, device.hub.is_some());
+            assert!(device.stick.is_none());
             if let Some(hub) = &device.hub
                 && !has_lying_hub
             {
@@ -1993,6 +2020,59 @@ impl Paper {
         1
     }
 
+    /// The same for the endpoints of a stick.
+    fn add_pair(&mut self, slot: u8, indexes: &[u8], contexts: &[[u32; 8]], is_known: bool) {
+        for index in indexes {
+            let words = contexts[usize::from(*index)];
+            let [first, second, low, high, fifth, rest @ ..] = words;
+            assert_eq!((first, rest), (0, [0; 3]));
+            let kind = if index % 2 == 0 { 2 } else { 6 };
+            assert_eq!(
+                second & 0xff,
+                3 << 1 | kind << 3,
+                "3 attempts, and the type"
+            );
+            assert_eq!(fifth >> 16, 0, "only for others");
+            assert_ne!(fifth, 0);
+            let endpoint = Endpoint {
+                state: EndpointState::Running,
+                next: long(low & !0xf, high),
+                cycle: low & 1 != 0,
+                packet: (second >> 16) as u16,
+                interval: 0,
+                is_bulk: true,
+                toggle: false,
+                job: None,
+            };
+            assert!(is_known || endpoint.cycle, "a new ring begins with 1");
+            let (way, id) = (self.slots[&slot].way.clone(), self.slots[&slot].device);
+            if let Some(device) = self.device(&way)
+                && device.id == id
+                && let Some(stick) = &device.stick
+                && !device.is_vague
+            {
+                let [from, to] = stick.endpoints;
+                let expected = if index % 2 == 0 { 2 * to } else { 2 * from + 1 };
+                assert_eq!(*index, expected, "the endpoint");
+                assert_eq!(endpoint.packet, stick.packet, "its packets");
+                assert_eq!(bits(second, 8, 8), stick.burst.into());
+            }
+            let entry = self.slots.get_mut(&slot).unwrap();
+            entry.endpoints.insert(*index, endpoint);
+            self.show_endpoint(slot, *index, words);
+        }
+        let entry = &self.slots[&slot];
+        let mut words = contexts[0];
+        words[3] = 3 << 27 | u32::from(entry.address);
+        self.store_words(entry.context, &words);
+    }
+
+    /// Returns whether the controller can still use the RAM for the data of a stick.
+    pub fn uses_data(&self) -> bool {
+        let endpoints = self.slots.values().flat_map(|slot| slot.endpoints.values());
+        { endpoints }.any(|endpoint| endpoint.is_bulk && endpoint.job.is_some())
+    }
+
     /// "Reset Endpoint" and "Stop Endpoint" (sections 4.6.8 and 4.6.9), which need another state.
     fn change_endpoint(&mut self, slot: u8, index: u8, needed: EndpointState) -> u8 {
         let entry = self.slots.get_mut(&slot).unwrap();
@@ -2005,15 +2085,18 @@ impl Paper {
             endpoint.toggle = false;
         }
         let job = endpoint.job.take();
+        let is_bulk = endpoint.is_bulk;
         self.show_again(slot, index);
         if let Some(job) = job {
             self.disown(What::Job(slot, index));
             self.disown(What::Buffer(slot, index));
-            if index == 1 && needed == EndpointState::Running {
-                self.fill_buffer(slot);
+            if (index == 1 || is_bulk) && needed == EndpointState::Running {
+                self.fill_buffer(slot, index);
             }
             if self.build.tells_of_stops {
-                self.tell_of_job(slot, index, job.entries[0].0, 26, 0);
+                let (address, [_, _, length, _]) = job.entries[0];
+                let left = if is_bulk { length - job.moved } else { 0 };
+                self.tell_of_job(slot, index, address, 26, left);
             }
         }
         1
@@ -2051,8 +2134,21 @@ impl Paper {
         } else {
             assert_eq!(entries.len(), 1, "one report at a time");
             assert_eq!(entries[0].1[3] & !1, 1 << 10 | 1 << 5 | 1 << 2);
-            endpoint.interval
+            if endpoint.is_bulk {
+                self.data_entries.extend(&entries);
+                self.data_time
+            } else {
+                endpoint.interval
+            }
         };
+        let address = self.slots[&slot].address;
+        if let Some(hub) = self.translator(slot) {
+            let buffers = &hub.hub.as_ref().unwrap().buffers;
+            assert!(
+                !buffers.contains(&buffer(address, index)),
+                "the hub is not ready"
+            );
+        }
         for (address, _) in &entries {
             self.own(What::Job(slot, index), *address, 16);
         }
@@ -2072,7 +2168,11 @@ impl Paper {
         let endpoint = self.slots.get_mut(&slot).unwrap();
         let endpoint = endpoint.endpoints.get_mut(&index).unwrap();
         (endpoint.next, endpoint.cycle) = (next, cycle);
-        endpoint.job = Some(Job { number, entries });
+        endpoint.job = Some(Job {
+            number,
+            moved: 0,
+            entries,
+        });
         self.later(time, Action::Job(slot, index, number));
     }
 
@@ -2099,16 +2199,88 @@ impl Paper {
         assert_eq!(control & !1, 4 << 10 | 1 << 5 | back, "the last entry");
     }
 
-    /// Notes that a fast hub keeps what it has of a request to a slow device.
-    fn fill_buffer(&mut self, slot: u8) {
+    /// Notes that a fast hub keeps what it has of a job of a slow device.
+    fn fill_buffer(&mut self, slot: u8, index: u8) {
         let address = self.slots[&slot].address;
         if let Some(hub) = self.translator(slot) {
-            hub.hub.as_mut().unwrap().buffers.insert(address);
+            let buffers = &mut hub.hub.as_mut().unwrap().buffers;
+            buffers.insert(buffer(address, index));
         }
+    }
+
+    /// Moves some packets of a stick.
+    fn move_packets(&mut self, slot: u8, index: u8) {
+        /// How many at once.
+        const COUNT: usize = 16;
+        let entry = &self.slots[&slot];
+        let (way, id, address) = (entry.way.clone(), entry.device, entry.address);
+        let is_there = self.is_reachable(&way, id, address);
+        for _ in 0..COUNT {
+            let endpoint = &self.slots[&slot].endpoints[&index];
+            let (toggle, packet) = (endpoint.toggle, u32::from(endpoint.packet));
+            let job = endpoint.job.clone().unwrap();
+            let (entry, [low, high, length, _]) = job.entries[0];
+            let place = long(low, high) + u64::from(job.moved);
+            let left = length - job.moved;
+            let size = left.min(packet);
+            let is_towards = index % 2 == 1;
+            let answer = if !is_there {
+                Packet::Error(4)
+            } else if is_towards {
+                self.device(&way).unwrap().as_stick().send()
+            } else {
+                let cells = self.cells(place, size as usize);
+                let bytes: Vec<u8> = cells.iter().map(Cell::get).collect();
+                self.device(&way).unwrap().as_stick().take(&bytes, toggle)
+            };
+            let halt = match &answer {
+                Packet::Nothing => break,
+                Packet::Stall => Some(6),
+                Packet::Error(code) => Some(*code),
+                Packet::Bytes(bytes, _) if bytes.len() > size as usize => Some(3),
+                Packet::Bytes(..) => None,
+            };
+            if let Some(code) = halt {
+                if code != 3 {
+                    self.fill_buffer(slot, index);
+                }
+                self.halt_with(slot, index, entry, code, left);
+                return;
+            }
+            let Packet::Bytes(bytes, sent) = answer else {
+                panic!("all others are over");
+            };
+            if is_towards && sent != toggle {
+                // The controller takes it for the last one again, and drops it.
+                self.lost_reports += 1;
+                continue;
+            }
+            let size = if is_towards { bytes.len() as u32 } else { size };
+            if is_towards {
+                self.store(place, &bytes);
+            }
+            let slots = self.slots.get_mut(&slot).unwrap();
+            let endpoint = slots.endpoints.get_mut(&index).unwrap();
+            endpoint.toggle = !toggle;
+            endpoint.job.as_mut().unwrap().moved += size;
+            if size == left || size < packet {
+                self.end_job(slot, index);
+                let code = if size == left { 1 } else { 13 };
+                self.tell_of_job(slot, index, entry, code, left - size);
+                return;
+            }
+        }
+        let endpoint = &self.slots[&slot].endpoints[&index];
+        let number = endpoint.job.as_ref().unwrap().number;
+        self.later(self.data_time, Action::Job(slot, index, number));
     }
 
     /// Goes on with the job of an endpoint.
     fn go_on(&mut self, slot: u8, index: u8) {
+        if self.slots[&slot].endpoints[&index].is_bulk {
+            self.move_packets(slot, index);
+            return;
+        }
         let now = self.now;
         let entry = &self.slots[&slot];
         let (way, id, address) = (entry.way.clone(), entry.device, entry.address);
@@ -2122,10 +2294,6 @@ impl Paper {
             let [a, b, c, d] = first.to_le_bytes();
             let [e, f, g, h] = second.to_le_bytes();
             let request = [a, b, c, d, e, f, g, h];
-            if let Some(hub) = self.translator(slot) {
-                let hub = hub.hub.as_ref().unwrap();
-                assert!(!hub.buffers.contains(&address), "the hub is not ready");
-            }
             let answer = if is_there {
                 self.requests.push((way.clone(), request));
                 self.steps.push(REQUEST + u32::from(request[1]));
@@ -2209,11 +2377,11 @@ impl Paper {
                 self.tell_of_job(slot, 1, last, 1, 0);
             }
             Answer::Stall => {
-                self.fill_buffer(slot);
+                self.fill_buffer(slot, 1);
                 self.halt(slot, 1, second, 6);
             }
             Answer::Error(code) => {
-                self.fill_buffer(slot);
+                self.fill_buffer(slot, 1);
                 self.halt(slot, 1, second, code);
             }
             // It stays until somebody stops it.
@@ -2231,19 +2399,28 @@ impl Paper {
 
     /// Stops an endpoint after an error (section 4.10.2.1).
     fn halt(&mut self, slot: u8, index: u8, address: u64, code: u8) {
+        self.halt_with(slot, index, address, code, 8);
+    }
+
+    /// The same, with how many bytes are missing.
+    fn halt_with(&mut self, slot: u8, index: u8, address: u64, code: u8, left: u32) {
         self.end_job(slot, index);
         let entry = self.slots.get_mut(&slot).unwrap();
         if !self.has_soft_errors {
             entry.endpoints.get_mut(&index).unwrap().state = EndpointState::Halted;
         }
         self.show_again(slot, index);
-        self.tell_of_job(slot, index, address, code, 8);
+        self.tell_of_job(slot, index, address, code, left);
     }
 
     fn tell_of_job(&mut self, slot: u8, index: u8, address: u64, code: u8, left: u32) {
         let [low, high] = halves(address);
         let control = 32 << 10 | u32::from(index) << 16 | u32::from(slot) << 24;
-        self.post([low, high, u32::from(code) << 24 | left, control]);
+        let event = [low, high, u32::from(code) << 24 | left, control];
+        if self.slots[&slot].endpoints[&index].is_bulk {
+            self.data_events.push(event);
+        }
+        self.post(event);
     }
 
     /// Returns how many devices the controller knows.

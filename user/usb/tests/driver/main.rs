@@ -10,6 +10,8 @@
 //! | `devices` | New devices, hubs, and pulling something out at each moment |
 //! | `errors` | Requests, reports and commands that fail or hang |
 //! | `ports` | Ports of USB 3, whose connections can fail |
+//! | `sticks` | Orders for sticks, and everything that can go wrong with them |
+//! | `server` | The server for sticks, on paper |
 //! | `typing` | Which calls a report leads to, and when a key comes again |
 //! | `lies` | Descriptions, registers, settings and events with random contents |
 //! | `random` | Long random sequences, compared with a model |
@@ -29,5 +31,7 @@ mod lies;
 mod paper;
 mod ports;
 mod random;
+mod server;
+mod sticks;
 mod typing;
 mod world;

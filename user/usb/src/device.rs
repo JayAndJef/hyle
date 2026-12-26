@@ -1,8 +1,9 @@
 //! The devices that the driver knows, and in which state each one is.
 
-use crate::descriptors::{Endpoint, HubFacts, Names};
+use crate::descriptors::{Endpoint, HubFacts, Names, Pair};
 use crate::keys::Keys;
 use crate::path::Path;
+use crate::place::Side;
 use crate::speed::Speed;
 use crate::timer::Timer;
 
@@ -32,8 +33,10 @@ pub(crate) struct Device {
     pub(crate) is_on: bool,
     /// Whether nobody has used it since it was connected. Then a port of USB 3 needs no reset.
     pub(crate) is_fresh: bool,
-    /// Whether the log says that it works.
+    /// Whether the log says when it is gone.
     pub(crate) is_known: bool,
+    /// How often the server for sticks has ended while it had this device.
+    pub(crate) server_ends: u8,
 }
 
 /// What happens with a device.
@@ -49,6 +52,8 @@ pub(crate) enum State {
     Keyboard(Keyboard),
     /// It is a hub that works.
     Hub(Hub),
+    /// It is a stick that is ready.
+    Stick(Stick),
     /// It is left alone until it is pulled out, or until there is room if the flag is set.
     Ignored(bool),
 }
@@ -83,12 +88,19 @@ impl Preparing {
 pub(crate) struct Plan {
     /// The number of its configuration.
     pub(crate) configuration: u8,
-    /// Where the reports come from.
-    pub(crate) endpoint: Endpoint,
-    /// The number of the interface if it is a keyboard. Otherwise it is a hub.
-    pub(crate) interface: Option<u8>,
-    /// What the hub says about itself.
-    pub(crate) hub: Option<HubFacts>,
+    /// What it is.
+    pub(crate) kind: Kind,
+}
+
+/// What a device is that the driver can use.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Kind {
+    /// A keyboard: the number of its interface, and where the reports come from.
+    Keyboard(u8, Endpoint),
+    /// A hub: where the reports come from, and what it says about itself, once it has.
+    Hub(Endpoint, Option<HubFacts>),
+    /// A stick.
+    Stick(Pair),
 }
 
 /// The steps in which a device gets ready, in this order.
@@ -120,8 +132,8 @@ pub(crate) enum Step {
     ReadHead,
     /// It sends this many bytes of its configuration.
     ReadConfiguration(u16),
-    /// The controller begins to use the endpoint for reports of a keyboard.
-    AddKeyboard,
+    /// The controller begins to use the endpoints of a keyboard or a stick.
+    AddEndpoints,
     /// The device begins to use its configuration.
     Choose,
     /// A hub describes itself.
@@ -157,6 +169,13 @@ pub(crate) struct Keyboard {
     pub(crate) keys: Keys,
     /// How many reports in a row have failed.
     pub(crate) errors: u8,
+}
+
+/// A stick that is ready. What happens with it is up to the server for sticks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stick {
+    /// The number that the server knows. `None` if it has not heard of the stick.
+    pub(crate) number: Option<u64>,
 }
 
 /// A hub that works.
@@ -210,8 +229,8 @@ pub(crate) struct Seen {
 /// A request to a hub that works.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Question {
-    /// Forgets a request to the slow device with this place.
-    Forget(usize),
+    /// Forgets a job of the slow device with this place, at this endpoint.
+    Forget(usize, Side),
     /// Switches a port off.
     Disable(u8),
     /// Resets a port.

@@ -25,18 +25,19 @@ use crate::links::Links;
 use crate::log::Log;
 use crate::outcome::End;
 use crate::path::{LAST_PORT, Path};
-use crate::pipe::{Flow, Halt, check, code};
+use crate::pipe::{Clearing, Flow, Halt, check, code};
 use crate::place::{Input, Order, Place, Side, Use, Work};
 use crate::ram::{Frame, Ram};
 use crate::request::Request;
 use crate::ring::{Event, Events, Ring, entry};
 use crate::settings::Settings;
 use crate::speed::Speed;
+use crate::sticks::{DATA_PAGES, Sticks};
 use crate::timer::Timer;
 use crate::trouble::{Fault, Trouble};
 use crate::typing::Typing;
 
-/// How many keyboards and hubs there can be.
+/// How many keyboards, hubs and sticks there can be together.
 pub(crate) const MOST_IN_USE: usize = 16;
 /// One more place, for the device that is being made ready.
 const PLACES: u8 = 17;
@@ -57,8 +58,12 @@ const INPUT: Frame = Frame::new(1);
 const EVENTS: Frame = Frame::new(2);
 /// The first Page for a device.
 const FIRST_PLACE: u16 = 3;
+/// The first Page for the data of sticks.
+const FIRST_DATA: u16 = FIRST_PLACE + PLACES as u16;
+/// The same, as the start of all of them.
+pub(crate) const DATA: Frame = Frame::new(FIRST_DATA);
 /// The first Page for the controller itself.
-const FIRST_OWN: u16 = FIRST_PLACE + PLACES as u16;
+const FIRST_OWN: u16 = FIRST_DATA + DATA_PAGES;
 /// How many Pages the controller may want for itself.
 const MOST_OWN: u32 = 128;
 
@@ -172,6 +177,8 @@ pub struct Usb<H: Hardware, C = SystemCalls> {
     count: u64,
     /// The ports of USB 3.
     pub(crate) links: Links,
+    /// The connection to the server for sticks.
+    pub(crate) sticks: Sticks,
     /// The connection to the keyboard server.
     typing: Typing,
     /// Whether there is a clock, as far as the driver knows. Without one, no time is ever over.
@@ -230,7 +237,7 @@ pub fn start<H: Hardware, C: RootCalls>(
         commands,
         events,
     } = ready.ok_or(End::Done)?;
-    let frames = FIRST_PLACE..FIRST_OWN;
+    let frames = FIRST_PLACE..FIRST_DATA;
     let places = frames.map(|frame| Place::new(&ram, Frame::new(frame)));
     let ports = controller.all_ports().into_iter();
     let links = Links::new(ports.filter(|port| controller.is_usb3(*port)));
@@ -248,6 +255,7 @@ pub fn start<H: Hardware, C: RootCalls>(
         devices: Vec::new(),
         count: 0,
         links,
+        sticks: Sticks::new(),
         typing: Typing::new(),
         has_clock: true,
         alarm: None,
@@ -408,6 +416,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if signals.clock_ended || !self.has_clock {
             self.look_for_clock();
         }
+        self.hear_server(signals);
         let mut has_found = false;
         let mut is_done = false;
         for _ in 0..ROUNDS {
@@ -433,7 +442,7 @@ impl<H: Hardware, C> Usb<H, C> {
             let next = self.beginning();
             self.typing.repeat(&mut self.hardware, now, next, held);
         }
-        self.set_alarm(is_done);
+        self.set_alarm(is_done && !self.wants_more_orders());
         Ok(())
     }
 
@@ -494,6 +503,11 @@ impl<H: Hardware, C> Usb<H, C> {
         match side {
             Side::Control => end_request(place, result),
             Side::Reports => self.read_report(number, result),
+            Side::Receive | Side::Send => {
+                if let Err(fault) = result {
+                    self.fail_order(number, fault);
+                }
+            }
         }
     }
 
@@ -621,8 +635,15 @@ impl<H: Hardware, C> Usb<H, C> {
                     place.control.stand_still(Halt::Stopped);
                 }
             }
-            Order::AddReports if result.is_ok() => place.reports.flow = Flow::Idle,
-            Order::TakeSlot | Order::SetPacketSize | Order::AddReports => {}
+            Order::AddEndpoints if result.is_ok() => {
+                for side in [Side::Reports, Side::Receive, Side::Send] {
+                    let pipe = place.pipe_mut(side);
+                    if pipe.index != 0 {
+                        pipe.flow = Flow::Idle;
+                    }
+                }
+            }
+            Order::TakeSlot | Order::SetPacketSize | Order::AddEndpoints => {}
             // If the endpoint does not stop, nobody knows which RAM it still uses. So the
             // controller forgets the whole device next.
             Order::Reset(side) | Order::Stop(side) => {
@@ -632,7 +653,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 return Ok(());
             }
             Order::Renew(side) | Order::Move(side) => {
-                place.pipe_mut(side).flow = Flow::Idle;
+                place.pipe_mut(side).has_moved();
                 place.is_broken |= result.is_err();
                 return Ok(());
             }
@@ -665,6 +686,7 @@ impl<H: Hardware, C> Usb<H, C> {
             has_changed |= self.tend_device(device, now)?;
             number += 1;
         }
+        has_changed |= self.tend_sticks(now);
         has_changed |= self.choose_next();
         has_changed |= self.send_command();
         Ok(has_changed)
@@ -675,11 +697,15 @@ impl<H: Hardware, C> Usb<H, C> {
         self.has_clock
     }
 
-    /// Returns how many keyboards and hubs work.
+    /// Returns how many keyboards, hubs and sticks work.
     pub(crate) fn count_in_use(&self) -> usize {
         let devices = self.devices.iter();
-        let is_in_use =
-            |device: &&Device| matches!(device.state, State::Keyboard(_) | State::Hub(_));
+        let is_in_use = |device: &&Device| {
+            matches!(
+                device.state,
+                State::Keyboard(_) | State::Hub(_) | State::Stick(_)
+            )
+        };
         devices.filter(is_in_use).count()
     }
 
@@ -777,17 +803,21 @@ impl<H: Hardware, C> Usb<H, C> {
         }
         let mut sides = Side::ALL.into_iter();
         let to_resume = sides.find(|side| matches!(place.pipe(*side).flow, Flow::Resume));
-        if let Some(side) = to_resume
+        let order_timer = self.sticks.order_timer();
+        let place = self.places.get_mut(number);
+        if let (Some(side), Some(place)) = (to_resume, place)
             && place.usage == Use::Taken
-            && place.control.is_idle()
-            && place.work == Work::None
-            && place.resuming.is_none()
+            && place.can_ask()
         {
             // Bit 7 is the direction (section 9.3.4 of USB 2.0). The number for the controller has
             // it in bit 0.
             let index = place.pipe(side).index;
             place.resuming = Some(side);
-            self.send_request(number, Request::clear_halt(index.rotate_right(1)));
+            let request = Request::clear_halt(index.rotate_right(1));
+            // The time of an order counts for all that it needs.
+            let timer = order_timer.filter(|_| side.is_bulk());
+            let timer = timer.unwrap_or_else(|| self.begin(COMMAND_TIME));
+            self.send_request_until(number, request, timer);
             return true;
         }
         false
@@ -814,13 +844,14 @@ impl<H: Hardware, C> Usb<H, C> {
                 return Ok(true);
             }
             State::Preparing(preparing) => return self.prepare(device, preparing, now),
-            State::Keyboard(_) | State::Hub(_) if is_broken => {
+            State::Keyboard(_) | State::Hub(_) | State::Stick(_) if is_broken => {
                 self.begin_anew(path);
                 return Ok(true);
             }
             State::Keyboard(keyboard) => {
                 return Ok(self.wait_for_report(&device, keyboard.endpoint.report_size()));
             }
+            State::Stick(_) => {}
             State::Hub(hub) => return Ok(self.tend_hub(device, hub, now)),
         }
         Ok(false)
@@ -841,6 +872,11 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Sends a request to the device with this place. Its endpoint 0 is idle.
     pub(crate) fn send_request(&mut self, number: usize, request: Request) {
         let timer = self.begin(COMMAND_TIME);
+        self.send_request_until(number, request, timer);
+    }
+
+    /// The same, with this time for the answer.
+    pub(crate) fn send_request_until(&mut self, number: usize, request: Request, timer: Timer) {
         let Some(place) = self.places.get_mut(number) else {
             return;
         };
@@ -918,10 +954,13 @@ impl<H: Hardware, C> Usb<H, C> {
                 input.describe_packets(&self.ram, place, facts.packet);
                 with_input(CHANGE_DEVICE)
             }
-            Order::AddReports | Order::Renew(_) => {
+            Order::AddEndpoints | Order::Renew(_) => {
                 let facts = self.facts(device?);
-                let is_new = order == Order::AddReports;
-                input.describe_reports(&self.ram, place, facts, place.reporter?, is_new);
+                let only = match order {
+                    Order::Renew(side) => Some(side),
+                    _ => None,
+                };
+                input.describe_endpoints(&self.ram, place, facts, only)?;
                 with_input(ADD_ENDPOINT)
             }
             Order::Reset(side) => [0, 0, 0, RESET_ENDPOINT | to_pipe(side)],
@@ -976,13 +1015,14 @@ impl<H: Hardware, C> Usb<H, C> {
                 is_on: look.is_enabled && !is_usb3,
                 is_fresh: true,
                 is_known: false,
+                server_ends: 0,
             });
             return;
         };
         let state = device.state;
         let is_used = matches!(
             state,
-            State::Preparing(_) | State::Keyboard(_) | State::Hub(_)
+            State::Preparing(_) | State::Keyboard(_) | State::Hub(_) | State::Stick(_)
         );
         if look.is_enabled && !is_used && !self.controller.is_usb3(path.root()) {
             self.change(path, |device| device.is_on = true);
@@ -991,7 +1031,9 @@ impl<H: Hardware, C> Usb<H, C> {
             State::Preparing(preparing) => self.see_prepared(path, preparing, look),
             // The port has switched itself off after an error (section 4.19.1.1.6, and section
             // 11.8.1 of USB 2.0).
-            State::Keyboard(_) | State::Hub(_) if !look.is_enabled => self.begin_anew(path),
+            State::Keyboard(_) | State::Hub(_) | State::Stick(_) if !look.is_enabled => {
+                self.begin_anew(path)
+            }
             _ => {}
         }
     }
@@ -1033,6 +1075,7 @@ impl<H: Hardware, C> Usb<H, C> {
     pub(crate) fn forget(&mut self, path: Path) {
         while let Some(device) = self.last_behind(path) {
             self.let_go(device.path);
+            self.part_with(device.path);
             self.leave_place(device.path);
             self.devices.retain(|other| other.path != device.path);
             let is_at_controller = device.path.hub().is_none();
@@ -1068,6 +1111,7 @@ impl<H: Hardware, C> Usb<H, C> {
             }
         }
         self.let_go(path);
+        self.part_with(path);
         self.put_away(path, State::Waiting);
         self.change(path, |device| device.failures = 0);
     }
@@ -1181,12 +1225,18 @@ impl<H: Hardware, C> Usb<H, C> {
         if let Some(timer) = self.typing.timer() {
             change(timer);
         }
+        if let Some(timer) = self.sticks.order_timer_mut() {
+            change(timer);
+        }
     }
 
     /// Calls this for each time after which the driver only looks at something. Nobody waits for
     /// that, so these times have no alarm of their own while another one is running.
     fn each_quiet_timer(&mut self, mut change: impl FnMut(&mut Timer)) {
         if let Some(timer) = &mut self.links.timer {
+            change(timer);
+        }
+        if let Some(timer) = &mut self.sticks.retry {
             change(timer);
         }
     }
@@ -1230,7 +1280,7 @@ impl<H: Hardware, C> Usb<H, C> {
         let is_watching = devices.any(|device| {
             matches!(
                 device.state,
-                State::Keyboard(_) | State::Hub(_) | State::Waiting
+                State::Keyboard(_) | State::Hub(_) | State::Stick(_) | State::Waiting
             )
         });
         let mut look = is_watching.then(|| after(WATCH_TIME));
@@ -1284,7 +1334,7 @@ impl<H: Hardware, C> Usb<H, C> {
         // same request.
         let is_in_the_way = |device: &Device| match device.state {
             State::Preparing(_) => true,
-            State::Keyboard(_) | State::Hub(_) => false,
+            State::Keyboard(_) | State::Hub(_) | State::Stick(_) => false,
             _ => device.is_on,
         };
         // The device for which this command was can be gone. Then the next one would get the address
@@ -1314,10 +1364,14 @@ impl<H: Hardware, C> Usb<H, C> {
 /// Notes that a request is over.
 fn end_request(place: &mut Place, result: Result<u32, Fault>) {
     if let Some(side) = place.resuming.take() {
-        // If the device has refused, the next report fails too, and that counts.
         let pipe = place.pipe_mut(side);
-        pipe.progress.is_resumed = true;
         pipe.flow = Flow::Still;
+        match result {
+            // The server for sticks hears of it.
+            Err(fault) if side.is_bulk() => pipe.clearing = Clearing::Failed(fault),
+            // If a keyboard or a hub has refused, the next report fails too, and that counts.
+            _ => pipe.progress.is_resumed = true,
+        }
     } else if place.work == Work::Request {
         place.work = Work::Done(result);
     }

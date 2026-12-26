@@ -24,9 +24,6 @@ use crate::ring::{Event, Ring, entry};
 use crate::timer::Timer;
 use crate::trouble::Fault;
 
-/// How many entries a ring has, without the last one.
-const ENTRIES: u16 = 15;
-
 /// The types of entries, in bits 10 to 15 (table 6-91).
 const NORMAL: u32 = 1 << 10;
 /// The first entry of a request.
@@ -62,8 +59,10 @@ pub(crate) mod code {
     pub(crate) const RING_STOPPED: u8 = 24;
     /// The first of three that say that the driver has stopped an endpoint.
     pub(crate) const FIRST_STOPPED: u8 = 26;
-    /// The last of them.
-    pub(crate) const LAST_STOPPED: u8 = 28;
+    /// The second one: how many bytes are missing means nothing.
+    pub(crate) const STOPPED_BETWEEN: u8 = 27;
+    /// The last one: a packet that was not full had come before.
+    pub(crate) const STOPPED_SHORT: u8 = 28;
     /// The first of those that a maker can choose and that are no error.
     pub(crate) const FIRST_HARMLESS: u8 = 224;
 }
@@ -129,6 +128,18 @@ impl Job {
         }
         None
     }
+
+    /// Returns how many bytes have moved when it has ended with this event, as far as anybody
+    /// knows. That is no more than there could be.
+    fn count(&self, event: Event) -> u32 {
+        let (before, bytes) = self.find(event.pointer).unwrap_or_default();
+        // Table 6-38: how many are missing, or with two codes something else.
+        let here = match event.code {
+            code::STOPPED_BETWEEN | code::STOPPED_SHORT => 0,
+            _ => bytes.saturating_sub(event.left),
+        };
+        self.moved.unwrap_or(before + here)
+    }
 }
 
 /// What an endpoint does.
@@ -180,6 +191,17 @@ pub(crate) struct Progress {
     pub(crate) is_reset: bool,
 }
 
+/// Whether somebody wants an endpoint of a stick to be cleared. All others are cleared at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Clearing {
+    /// Nobody does.
+    No,
+    /// The server does.
+    Wanted,
+    /// It did, and the device has not done its part.
+    Failed(Fault),
+}
+
 /// An endpoint.
 #[derive(Debug)]
 pub(crate) struct Pipe {
@@ -193,17 +215,26 @@ pub(crate) struct Pipe {
     pub(crate) halt: Halt,
     /// What has happened since then.
     pub(crate) progress: Progress,
+    /// Whether somebody wants it to be cleared.
+    pub(crate) clearing: Clearing,
+    /// The job that it has given up. While it stops, an event can say how far the job has come.
+    given_up: Option<Job>,
+    /// How many bytes the last job has moved.
+    pub(crate) moved: u32,
 }
 
 impl Pipe {
     /// Makes one, whose ring starts at this place.
-    pub(crate) fn new(ram: &Ram, frame: Frame, start: u16, index: u8) -> Self {
+    pub(crate) fn new(ram: &Ram, frame: Frame, (start, entries): (u16, u16), index: u8) -> Self {
         Self {
-            ring: Ring::new(ram, frame, start, ENTRIES),
+            ring: Ring::new(ram, frame, start, entries),
             index,
             flow: Flow::Off,
             halt: Halt::Stopped,
             progress: Progress::default(),
+            clearing: Clearing::No,
+            given_up: None,
+            moved: 0,
         }
     }
 
@@ -212,6 +243,8 @@ impl Pipe {
         self.ring.begin_anew(ram);
         self.flow = Flow::Off;
         self.progress = Progress::default();
+        self.clearing = Clearing::No;
+        self.given_up = None;
     }
 
     /// Returns whether it can take a job.
@@ -246,19 +279,38 @@ impl Pipe {
         self.flow = Flow::Busy(Job::new(&entries, &[length], None));
     }
 
+    /// Writes an order to move up to `length` bytes (section 4.11.2.1). They lie at `address` in one
+    /// piece.
+    ///
+    /// Only one entry has all of them. So a packet that is not full always comes with the last
+    /// entry, and its event says that the controller is done (section 4.10.1.1.2).
+    pub(crate) fn move_data(&mut self, ram: &Ram, address: u64, length: u32, timer: Timer) {
+        let data = entry(address, length, NORMAL | TELL | TELL_IF_SHORT);
+        let entries = self.ring.push(ram, [data]);
+        self.moved = 0;
+        self.given_up = None;
+        self.flow = Flow::Busy(Job::new(&entries, &[length], Some(timer)));
+    }
+
     /// Reads an event for this endpoint. If the job is over with it, returns how many bytes have
     /// come.
     pub(crate) fn finish(&mut self, event: Event) -> Option<Result<u32, Fault>> {
+        if let (Flow::Stop(_), Some(job)) = (self.flow, &self.given_up)
+            && job.find(event.pointer).is_some()
+        {
+            self.moved = job.count(event);
+        }
         let Flow::Busy(job) = &mut self.flow else {
             return None;
         };
         let (before, bytes) = job.find(event.pointer)?;
-        if (code::FIRST_STOPPED..=code::LAST_STOPPED).contains(&event.code) {
+        if (code::FIRST_STOPPED..=code::STOPPED_SHORT).contains(&event.code) {
             // Nobody has stopped it, because it would not be busy then.
             return None;
         }
         let is_short = event.code == code::SHORT;
         if !is_short && let Err(fault) = check(event.code) {
+            self.moved = job.count(event);
             self.stand_still(Halt::Failed);
             return Some(Err(fault));
         }
@@ -275,15 +327,42 @@ impl Pipe {
             return None;
         }
         let moved = job.moved.unwrap_or(before + bytes);
+        self.moved = moved;
         self.flow = Flow::Idle;
         Some(Ok(moved))
     }
 
     /// Gives up the job, if there is one.
     pub(crate) const fn give_up(&mut self) {
-        if let Flow::Busy(_) = self.flow {
+        if let Flow::Busy(job) = self.flow {
+            self.moved = 0;
+            self.given_up = Some(job);
             self.flow = Flow::Stop(false);
         }
+    }
+
+    /// Clears it, for the server for sticks. It has no job.
+    pub(crate) const fn clear(&mut self) {
+        self.clearing = Clearing::Wanted;
+        // The device has to begin at 0 again each time. A reset of the controller still counts,
+        // because nothing has moved since.
+        self.progress.is_resumed = false;
+        if let Flow::Idle = self.flow {
+            self.flow = Flow::Stop(false);
+        }
+    }
+
+    /// Goes no further with that. A command that the controller has already still comes to its end.
+    pub(crate) const fn stop_clearing(&mut self, fault: Fault) {
+        self.clearing = Clearing::Failed(fault);
+        if let Flow::Resume = self.flow {
+            self.flow = Flow::Still;
+        }
+    }
+
+    /// Returns whether the controller can still use the RAM of a job.
+    pub(crate) const fn uses_ram(&self) -> bool {
+        matches!(self.flow, Flow::Busy(_) | Flow::Stop(_))
     }
 
     /// Notes that it stands still from now on.
@@ -317,6 +396,12 @@ impl Pipe {
             _ => return false,
         }
         true
+    }
+
+    /// Notes that the next job can come.
+    pub(crate) const fn has_moved(&mut self) {
+        self.flow = Flow::Idle;
+        self.clearing = Clearing::No;
     }
 
     /// Notes that the hub has nothing of the job any more.

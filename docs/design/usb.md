@@ -1,6 +1,6 @@
 # Design: from a USB keyboard to a key
 
-This page follows a pressed key from a USB keyboard to the call of [`key`](../spec/keyboard.md#key). [From the disk into a program](disk.md) explains registers, shared RAM and interrupts, and is worth reading first. [From an NVMe disk into a program](nvme.md) has a device of a similar kind. [USB](../spec/usb.md) says what the program `usb` promises.
+This page follows a pressed key from a USB keyboard to the call of [`key`](../spec/keyboard.md#key), and after that [an order for a stick](#orders-for-a-stick). [From the disk into a program](disk.md) explains registers, shared RAM and interrupts, and is worth reading first. [From an NVMe disk into a program](nvme.md) has a device of a similar kind. [USB](../spec/usb.md) says what the program `usb` promises.
 
 **Not done:** nobody has tried the driver with a real controller. Its tests use controllers on paper, which follow the specifications and not the habits of real ones. The driver saves no power, and reads only the first configuration of a device. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the controller writes in RAM.**
 
@@ -16,7 +16,7 @@ So the driver never sees the cable. It puts a job into a queue, and the controll
 
 ## The RAM
 
-The driver has 20 Pages, and up to 128 more if the controller wants some for itself:
+The driver has 36 Pages, and up to 128 more if the controller wants some for itself:
 
 | Page | Holds |
 |---|---|
@@ -24,8 +24,9 @@ The driver has 20 Pages, and up to 128 more if the controller wants some for its
 | 1 | What a command says about a device |
 | 2 | The queue for events, with 256 entries |
 | 3 to 19 | One for each device: 16 that are in use, and one that is being made ready |
+| 20 to 35 | The data of one order for a stick |
 
-The Page of a device has four parts:
+The Page of a device has these parts:
 
 | From byte | Holds |
 |---|---|
@@ -33,16 +34,18 @@ The Page of a device has four parts:
 | 2,048 | The queue for requests |
 | 2,304 | The queue for reports |
 | 2,560 | The last answer, with up to 1,024 bytes, and behind it the last report |
+| 3,648 | The queue for what a stick sends |
+| 3,872 | The queue for what a stick gets |
 
 **Every queue is a ring** of entries with 16 bytes. The last entry leads back to the first one. The lowest bit of the last 4 bytes, the *cycle bit*, says whether an entry is new: 1 in the first round, 0 in the second one, and so on. [NVMe](nvme.md#a-pair-of-queues) has the same trick, and calls it the phase.
 
-**The driver has at most one job in each queue.** That is slower than possible, but a keyboard has no use for more. So no queue is ever full, and an event can only belong to one job.
+**The driver has at most one job in each queue.** That is slower than possible, but a keyboard has no use for more, and a stick loses little. So no queue is ever full, and an event can only belong to one job.
 
 ## Nothing waits for a device
 
 Only getting the controller itself ready may wait, before there is a device. After that, the program sleeps until something signals, and calls `Usb::handle`. This function does everything that is possible now, sets the alarm, and returns.
 
-- **Each device has a state:** new, waiting for its turn, being made ready, keyboard, hub, or ignored. Being made ready has 19 steps, and each one ends with an event or with a time.
+- **Each device has a state:** new, waiting for its turn, being made ready, keyboard, hub, stick, or ignored. Being made ready has 19 steps, and each one ends with an event or with a time.
 - **Each place has its own state,** because it lives longer than its device. After somebody has pulled out a keyboard, the controller can still write a report into its Page. So the Page gets a new device only when the controller has said that it has forgotten the old one.
 - **`advance` looks at all of them,** again and again until nothing changes any more.
 
@@ -117,6 +120,36 @@ The keyboard calls its endpoint 1. For the controller, number 1 is the endpoint 
 
 **`usb` knows nothing about letters.** `keyboard` knows the layout, and makes an `A` out of the 04 and the Shift.
 
+## Orders for a stick
+
+`usb` moves the bytes of a stick, and [`stick`](stick.md) knows what they mean. The two work together as [Devices on USB for other programs](../spec/usb-devices.md) says. `src/sticks.rs` remembers one order, and each event brings it one step further. So a transfer of 65,536 bytes is not one long function, and a key can arrive between any two steps.
+
+**The data is copied once more than necessary.** The buffer of `stick` is memory that two programs share. But a limited controller [reaches only RAM](../spec/process-server.md#give_device) that the driver has got for it, and nobody can share this RAM. So the controller uses the Pages 20 to 35, and the driver copies between them and the buffer. There is only one order at a time, so 8 sticks need no more RAM than one.
+
+**An order moves in parts, one after the other.** The driver gets its RAM in pieces of 4 Pages, and one part has 16,384 bytes at most. The controller could take several of them at once, as a chain. But if a stick sends less than expected, a chain can end in its middle, and controllers do not agree on how they report that. With one part at a time, a packet that is not full always ends the whole job.
+
+### Example: 40 sectors
+
+A stick for USB 2 is the only device. It has the first place, the number 1 from the controller, and the number 1 for `stick`. The RAM of the driver begins at `0x1000_0000`. The stick sends over its endpoint 1, which is number 3 for the controller. It has got the command to read 40 sectors already, with order 1.
+
+| Step | Who | Does |
+|---|---|---|
+| 1 | `stick` | Signals that there is an order |
+| 2 | Driver | Calls `next`, and gets order 2 for device 1: `0x50_0002`. That is the kind 2, receive, and 20,480 bytes. The time of the order begins |
+| 3 | Driver | Writes the first part into entry 0 of the queue, at `0x1000_3e40`: 16,384 bytes to `0x1001_4000`. Then it writes the number 3 into the doorbell of device 1 |
+| 4 | Controller | Fetches 32 packets with 512 bytes each. Keys, hubs and other devices go on meanwhile |
+| 5 | Controller | Writes an event for the entry `0x1000_3e40`: success, and nothing is missing |
+| 6 | Driver | Writes the second part into entry 1, at `0x1000_3e50`: 4,096 bytes to `0x1001_8000` |
+| 7 | Controller | Fetches 8 packets, and writes an event for the entry `0x1000_3e50` |
+| 8 | Driver | Copies the 20,480 bytes into the buffer of `stick` |
+| 9 | Driver | Calls `done(2, 0, 20480)`, and asks for the next order |
+
+If the time ends during step 4, the driver does not call `done` yet, because the controller can still write. It first tells the controller to stop the endpoint. The event for that also says how many bytes have come.
+
+### When the server ends
+
+A stick can be in the middle of a command then, and wait for data. The next command would become a part of this data, and the stick would store it. So the driver resets the port of the stick, and makes it ready like a new one. It counts that for each stick, and after the second time it leaves this one alone.
+
 ## After an error
 
 An endpoint stands still after an error. Before the driver can use it again, others must do something, one after the other. For the endpoint with the requests:
@@ -132,9 +165,12 @@ At every other endpoint, both sides count the packets with one bit, and must beg
 | Step | Who | Does | When |
 |---|---|---|---|
 | 1 | Controller | Stops the endpoint | If it does not stand still because of an error |
+| | Hub | Forgets the job (`CLEAR_TT_BUFFER`) | If a slow stick is behind a fast hub |
 | 2 | Device | Ends the halt, and counts from 0 on (`ClearFeature`) | Always |
 | 3 | Controller | Counts from 0 on too. It resets the endpoint after an error, and otherwise drops it and adds it again | Always |
 | 4 | Controller | Goes on behind the entry that has failed | After a reset. When it adds an endpoint, it learns that at the same time |
+
+The driver begins with that at once for the reports of a keyboard or a hub. An endpoint of a stick waits after step 1 until `stick` gives the order for it.
 
 `Place::next_flow` in `src/place.rs` chooses the next step. A device can be pulled out at each of them. Then only the job that the controller still has and the hub matter, and after that the controller forgets the device.
 
@@ -168,6 +204,10 @@ Both controllers are stricter than a real one. At least one of them fails the te
 - changes RAM that belongs to the controller,
 - gives a command with a wrong field, or one that the device cannot take in its state,
 - resets a port with a device that has not been there for 100 ms,
-- lets two devices answer at the address 0.
+- lets two devices answer at the address 0,
+- calls `done` while the controller can still use the RAM,
+- goes on after an error although the two sides count differently.
+
+The sticks on paper move single packets, and drop one with the wrong bit. So a wrong step while an endpoint is cleared shows up as missing data.
 
 In the random sequences, devices come, go and lie, commands fail and hang, and the clock and the keyboard server crash. A model reads all reports that have arrived, and compares the calls of `key` with them: none may be missing, and none may come twice.

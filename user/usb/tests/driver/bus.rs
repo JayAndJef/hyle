@@ -92,6 +92,7 @@ pub struct Device {
     /// The number of the interface that is a keyboard.
     pub interface: Option<u8>,
     pub hub: Option<Hub>,
+    pub stick: Option<Stick>,
     /// What it does at the request with this number, counted from 0 since it has got power.
     pub tricks: BTreeMap<usize, Trick>,
     /// What it does at all others.
@@ -126,6 +127,120 @@ pub struct Device {
     pub reports: VecDeque<Vec<u8>>,
 }
 
+/// What a stick has more than others. The first of two is always for what it sends.
+#[derive(Clone, Debug)]
+pub struct Stick {
+    /// The numbers of its two endpoints.
+    pub endpoints: [u8; 2],
+    /// How many bytes a packet has, and how many more packets can follow at once.
+    pub packet: u16,
+    pub burst: u8,
+    /// The bits of the next packets.
+    pub toggles: [bool; 2],
+    pub is_halted: [bool; 2],
+    pub is_silent: [bool; 2],
+    /// What it sends, one after the other. Each of them ends with a packet that is not full, or
+    /// where its bytes end.
+    pub replies: VecDeque<Vec<u8>>,
+    /// Whether it always has something to send.
+    pub is_endless: bool,
+    /// What it has got.
+    pub received: Vec<u8>,
+    /// What goes wrong next at each endpoint, after so many packets.
+    pub faults: [VecDeque<(usize, Trick)>; 2],
+    /// How often it was asked to reset the part for commands.
+    pub command_resets: usize,
+    /// How many packets it has dropped, because it took them for repetitions.
+    pub lost: usize,
+}
+
+/// What a stick does with a packet.
+pub enum Packet {
+    /// It sends these bytes with this bit, or it has taken what has come.
+    Bytes(Vec<u8>, bool),
+    Stall,
+    Error(u8),
+    /// It is not ready.
+    Nothing,
+}
+
+impl Stick {
+    /// Returns what goes wrong with this packet.
+    fn fault(&mut self, side: usize) -> Option<Packet> {
+        if self.is_halted[side] {
+            return Some(Packet::Stall);
+        }
+        if self.is_silent[side] {
+            return Some(Packet::Nothing);
+        }
+        let (count, _) = self.faults[side].front_mut()?;
+        if let Some(rest) = count.checked_sub(1) {
+            *count = rest;
+            return None;
+        }
+        match self.faults[side].pop_front()?.1 {
+            Trick::Stall => {
+                self.is_halted[side] = true;
+                Some(Packet::Stall)
+            }
+            Trick::Error(code) => {
+                // The packet has come, and the answer to it is lost. So the two sides do not agree
+                // any more (section 8.6.4 of USB 2.0).
+                self.toggles[side] ^= true;
+                Some(Packet::Error(code))
+            }
+            Trick::Never => {
+                self.is_silent[side] = true;
+                Some(Packet::Nothing)
+            }
+            Trick::Lie(_) => None,
+        }
+    }
+
+    /// Sends the next packet.
+    pub fn send(&mut self) -> Packet {
+        if self.replies.is_empty() && self.is_endless {
+            self.replies.push_back(vec![7; 65_536]);
+        }
+        if self.replies.is_empty() && !self.is_halted[0] {
+            return Packet::Nothing;
+        }
+        if let Some(fault) = self.fault(0) {
+            return fault;
+        }
+        let reply = &mut self.replies[0];
+        let count = reply.len().min(self.packet.into());
+        let bytes: Vec<u8> = reply.drain(..count).collect();
+        if reply.is_empty() {
+            self.replies.pop_front();
+        }
+        let toggle = self.toggles[0];
+        self.toggles[0] = !toggle;
+        Packet::Bytes(bytes, toggle)
+    }
+
+    /// Takes a packet with this bit.
+    pub fn take(&mut self, bytes: &[u8], toggle: bool) -> Packet {
+        if let Some(fault) = self.fault(1) {
+            return fault;
+        }
+        if self.toggles[1] == toggle {
+            self.toggles[1] = !toggle;
+            self.received.extend(bytes);
+        } else {
+            self.lost += 1;
+        }
+        Packet::Bytes(Vec::new(), toggle)
+    }
+
+    /// Ends the halt of an endpoint, or of both.
+    fn clear(&mut self, side: usize) {
+        self.toggles[side] = false;
+        self.is_halted[side] = false;
+        self.is_silent[side] = false;
+    }
+}
+
 /// What a hub has more than others.
 #[derive(Clone, Debug)]
 pub struct Hub {
@@ -136,9 +251,9 @@ pub struct Hub {
     /// The status and the changes of the hub itself.
     pub status: u16,
     pub changes: u16,
-    /// Addresses of slow devices whose last request has failed. The hub keeps what it has of them
-    /// until it is told to forget it.
-    pub buffers: BTreeSet<u8>,
+    /// Endpoints of slow devices whose last job has failed, as [`buffer`] writes them. The hub
+    /// keeps what it has of them until it is told to forget it.
+    pub buffers: BTreeSet<u16>,
 }
 
 /// A port of a hub.
@@ -163,6 +278,17 @@ const HUB_RESET: u64 = 15_000;
 /// 9.2.6.3).
 const REST_AFTER_RESET: u64 = 10_000;
 const REST_AFTER_ADDRESS: u64 = 2_000;
+
+/// Names an endpoint of a slow device, as `CLEAR_TT_BUFFER` does (section 11.24.2.3). `index` is its
+/// number for the controller.
+pub fn buffer(address: u8, index: u8) -> u16 {
+    let device = u16::from(address) << 4;
+    if index == 1 {
+        device
+    } else {
+        device | u16::from(index / 2) | 2 << 11 | u16::from(index % 2) << 15
+    }
+}
 
 /// Returns the description of a device.
 pub fn describe(class: u8, packet: u8, maker: u16, model: u16) -> Vec<u8> {
@@ -205,6 +331,7 @@ impl Device {
             endpoint: (0, 0, 0),
             interface: None,
             hub: None,
+            stick: None,
             tricks: BTreeMap::new(),
             always: None,
             port_tricks: VecDeque::new(),
@@ -248,19 +375,73 @@ impl Device {
         }
     }
 
-    /// A stick, which Hyle cannot use.
+    /// A stick, as most were for USB 2.
     pub fn stick() -> Self {
+        Self::stick_with(Speed::High, [1, 2], 0)
+    }
+
+    /// A stick with this speed, these two endpoints, and so many more packets at once.
+    pub fn stick_with(speed: Speed, endpoints: [u8; 2], burst: u8) -> Self {
+        let (control, packet) = match speed {
+            Speed::Low => panic!("there is none"),
+            Speed::Full => (64, 64),
+            Speed::High => (64, 512),
+            Speed::Super | Speed::SuperPlus => (9, 1_024),
+        };
+        let [low, high] = u16::to_le_bytes(packet);
+        let [from, to] = endpoints;
+        let [first, second] = [
+            [7, 5, 0x80 | from, 2, low, high, 0],
+            [7, 5, to, 2, low, high, 0],
+        ];
+        let addition = [6, 0x30, burst, 0, 0, 0];
+        let addition = if speed.is_usb3() { &addition[..] } else { &[] };
         let configuration = configure(&[
             &[9, 4, 0, 0, 2, 8, 6, 0x50, 0],
-            &[7, 5, 0x81, 2, 0, 2, 0],
-            &[7, 5, 0x02, 2, 0, 2, 0],
+            &first,
+            addition,
+            &second,
+            addition,
         ]);
+        let stick = Stick {
+            endpoints,
+            packet,
+            burst,
+            toggles: [false; 2],
+            is_halted: [false; 2],
+            is_silent: [false; 2],
+            replies: VecDeque::new(),
+            is_endless: false,
+            received: Vec::new(),
+            faults: [VecDeque::new(), VecDeque::new()],
+            command_resets: 0,
+            lost: 0,
+        };
+        Self {
+            stick: Some(stick),
+            ..Self::new(
+                speed,
+                control,
+                describe(0, control, 0x0781, 0x5567),
+                configuration,
+            )
+        }
+    }
+
+    /// A printer, which Hyle cannot use.
+    pub fn printer() -> Self {
+        let configuration = configure(&[&[9, 4, 0, 0, 1, 7, 1, 1, 0], &[7, 5, 0x02, 2, 0, 2, 0]]);
         Self::new(
             Speed::High,
             64,
-            describe(0, 64, 0x0781, 0x5567),
+            describe(0, 64, 0x04f9, 0x0027),
             configuration,
         )
+    }
+
+    /// Returns the stick, which this device is.
+    pub fn as_stick(&mut self) -> &mut Stick {
+        self.stick.as_mut().unwrap()
     }
 
     /// A hub with this speed and so many ports.
@@ -326,8 +507,21 @@ impl Device {
         self.is_halted = false;
         self.toggle = false;
         self.reports.clear();
+        self.clear_stick();
+        if let Some(stick) = &mut self.stick {
+            // It waits for a new command.
+            stick.replies.clear();
+        }
         if let Some(hub) = &mut self.hub {
             hub.lose_power();
+        }
+    }
+
+    /// Ends the halt of both endpoints of a stick.
+    fn clear_stick(&mut self) {
+        if let Some(stick) = &mut self.stick {
+            stick.clear(0);
+            stick.clear(1);
         }
     }
 
@@ -370,8 +564,8 @@ impl Device {
         let length = usize::from(u16::from_le_bytes([low, high]));
         if let ([0x23, 8, ..], Some(hub)) = (request, &mut self.hub) {
             // Whoever has asked for it need not do so again, whatever the hub does.
-            let address = u16::from_le_bytes([request[2], request[3]]) >> 4;
-            hub.buffers.remove(&u8::try_from(address & 0x7f).unwrap());
+            hub.buffers
+                .remove(&u16::from_le_bytes([request[2], request[3]]));
         }
         let answer = match self.next_trick() {
             Some(Trick::Lie(bytes)) if length != 0 => Answer::Bytes(bytes),
@@ -433,15 +627,32 @@ impl Device {
                 self.is_configured = true;
                 self.is_halted = false;
                 self.toggle = false;
+                self.clear_stick();
                 done
             }
             // ClearFeature(ENDPOINT_HALT)
             (0x02, 1) => {
                 assert!(self.is_configured);
                 assert_eq!((value, value_high, index_high), (0, 0, 0));
+                if let Some(stick) = &mut self.stick {
+                    let [from, to] = stick.endpoints;
+                    let sides = [from | 0x80, to];
+                    let side = sides.iter().position(|other| *other == index);
+                    stick.clear(side.expect("the wrong endpoint"));
+                    return done;
+                }
                 assert_eq!(index, self.endpoint.0 | 0x80, "the wrong endpoint");
                 self.is_halted = false;
                 self.toggle = false;
+                done
+            }
+            // "Bulk-Only Mass Storage Reset" (section 3.1 of "Bulk-Only Transport").
+            (0x21, 0xff) => {
+                assert!(self.is_configured);
+                assert_eq!((value, value_high, index, index_high), (0, 0, 0, 0));
+                let stick = self.as_stick();
+                stick.command_resets += 1;
+                stick.replies.clear();
                 done
             }
             // SetProtocol and SetIdle (sections 7.2.4 and 7.2.6 of HID 1.11).
@@ -585,7 +796,10 @@ impl Hub {
         // CLEAR_TT_BUFFER (section 11.24.2.3). All ports share one translator.
         if (kind, number) == (0x23, 8) {
             assert_eq!(index, 1, "there is only one translator");
-            assert_eq!(value & 0xf80f, 0, "it is about endpoint 0");
+            assert!(
+                value & 0xf80f == 0 || value >> 11 & 3 == 2,
+                "bulk, or endpoint 0"
+            );
             return done;
         }
         if kind == 0xa0 || kind == 0x20 {

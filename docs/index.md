@@ -39,7 +39,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/pci` | The server for [the settings of devices](spec/pci.md) |
 | `user/block-server`, `user/disk`, `user/nvme` | What all servers for [disks](spec/disk.md) have in common, the one for virtio, and [the one for NVMe](design/nvme.md) |
 | `user/stick` | [The server for USB sticks](spec/stick.md), which makes files out of [their sectors](design/stick.md) |
-| `user/usb` | [The driver for USB controllers](spec/usb.md) and the keyboards behind them. [From a USB keyboard to a key](design/usb.md) explains how it works |
+| `user/usb` | [The driver for USB controllers](spec/usb.md) and the keyboards and sticks behind them. [From a USB keyboard to a key](design/usb.md) explains how it works |
 | `user/files` | [The file server](spec/files.md) |
 | `user/pipes` | [The server for pipes](spec/pipes.md) |
 | `user/shell`, `user/tools`, `user/edit` | [The shell](spec/shell.md), [the programs in `/bin`](spec/tools.md) and [the editor](spec/tools.md#edit) |

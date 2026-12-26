@@ -9,6 +9,7 @@ use std::rc::Rc;
 use protocol::memory::{DeviceAddress, Limit};
 use protocol::pci::{Place, Setting};
 use protocol::programs::{Priority, StartAddress};
+use protocol::usb_devices;
 use protocol::{Error, Failure, ProgramNumber};
 use runtime::root::Root;
 use runtime::stand_in::root::RootStandIn;
@@ -17,6 +18,7 @@ use usb::{End, Hardware, Page, Settings, Signals, Usb, start};
 
 use crate::bus::Device;
 use crate::paper::{Build, MESSAGE, Paper};
+use crate::server::Server;
 
 type Calls = Client<'static, RootStandIn>;
 
@@ -55,6 +57,8 @@ pub struct World {
     keyboards: u64,
     /// What the server answers instead of success.
     pub refusal: Option<Failure>,
+    /// The server for sticks.
+    pub server: Server,
     /// Every key that has arrived, with its time.
     pub keys: Vec<(u64, u8, bool)>,
     /// The number of keys that had arrived when each server started.
@@ -87,7 +91,8 @@ impl World {
     fn due(&self) -> Option<u64> {
         let event = self.events.keys().next().map(|(due, _)| *due);
         let alarm = self.alarm.map(|(due, _)| due);
-        let dues = [self.paper.due(), alarm, event];
+        let server = self.server.script.and(self.server.due);
+        let dues = [self.paper.due(), alarm, event, server];
         dues.into_iter().flatten().min()
     }
 
@@ -112,6 +117,9 @@ impl World {
                 self.catches_up = Some(counter);
                 self.alarm = None;
                 self.signals.alarm = true;
+            }
+            if self.server.due.is_some_and(|due| due <= self.now) {
+                self.server.work(self.now);
             }
             if let Some(entry) = self.events.first_entry()
                 && entry.key().0 <= self.now
@@ -151,6 +159,8 @@ impl World {
             self.missed = self.missed.min(self.now - counter);
         }
         signals.interrupt = std::mem::take(&mut self.paper.interrupts) != 0;
+        signals.has_order |= std::mem::take(&mut self.server.has_signalled);
+        signals.devices_ended |= std::mem::take(&mut self.server.has_ended);
         assert!(!signals.interrupt || self.has_interrupt);
         (signals != Signals::default()).then_some(signals)
     }
@@ -277,6 +287,29 @@ impl Hardware for Shared {
         world.keys.push(key);
         Ok(())
     }
+
+    fn connect_devices(&mut self) -> Result<(), Failure> {
+        let mut world = self.get();
+        let now = world.now;
+        world.server.connect(now)
+    }
+
+    fn ask_devices(
+        &mut self,
+        request: usb_devices::Request,
+    ) -> Result<usb_devices::Answer, Failure> {
+        let mut world = self.get();
+        let (now, uses_data) = (world.now, world.paper.uses_data());
+        world.server.ask(request, now, uses_data)
+    }
+
+    fn read_buffer(&mut self, place: usize, copy: &mut [u8]) {
+        self.get().server.read(place, copy);
+    }
+
+    fn write_buffer(&mut self, place: usize, bytes: &[u8]) {
+        self.get().server.write(place, bytes);
+    }
 }
 
 /// A Page with registers.
@@ -350,6 +383,7 @@ pub fn try_start(
         connected: None,
         keyboards: 0,
         refusal: None,
+        server: Server::default(),
         keys: Vec::new(),
         starts: Vec::new(),
         log: Vec::new(),
@@ -414,7 +448,9 @@ impl Computer {
                 let next = next.unwrap_or(u64::MAX);
                 if next > end {
                     world.pass_to(end);
-                    if world.signals == Signals::default() && world.paper.interrupts == 0 {
+                    let is_quiet = !world.server.has_signalled && !world.server.has_ended;
+                    let is_quiet = is_quiet && world.paper.interrupts == 0;
+                    if world.signals == Signals::default() && is_quiet {
                         break;
                     }
                     continue;
