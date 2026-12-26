@@ -18,7 +18,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`disk`](disk.md) or [`nvme`](disk.md#nvme) | 54 | 60 | `log`, `clock`, `pci` | The registers of [one disk](#the-disk), interrupt 128, [the disk itself](process-server.md#give_device) |
 | [`stick-disk`](stick-disk.md), instead of `disk`, only [for `/home` on a stick](#a-stick-for-home) | 55 | 60 | `log`, `clock` | |
 | [`stick`](stick.md), if there is a USB controller | 55 | 12 | `log`, `clock` | |
-| [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices`, `usb-disks` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
+| [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices`, and `usb-disks` if it gets `disks=yes` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk`, `stick` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
@@ -99,9 +99,9 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 Then it does the following:
 
 1. It writes to the log `init: looking for /home on a USB stick`.
-2. It starts `stick-disk` with `partition=` or `boot-disk=`, as it would start `nvme`, and with `drivers=` and the number of drivers for USB. It waits until that offers `usb-disks`.
+2. It starts `stick-disk` with `partition=` or `boot-disk=`, as it would start `nvme`, and with `drivers=` and the number of drivers for USB. It waits until that offers `usb-disks`, for 5 seconds at most. If it does not, or cannot be started, that counts as "not found", as in step 5, and the drivers for USB get `disks=no`.
 3. It starts the drivers for USB with [`disks=yes`](usb.md#settings).
-4. It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most. That is more than `stick-disk` needs in the worst case. Usually, it takes one or two seconds.
+4. It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most, counted from the start of the last of these drivers. That is more than `stick-disk` needs in the worst case. Usually, it takes one or two seconds.
 5. If `disk` has come, `init` starts `files`, as with every other disk. Otherwise it stops `stick-disk`, writes that to the log, and tells `files` to use RAM.
 
 **After step 5, `init` never looks again.** A stick that is plugged in later is only `/usb`. The drivers for USB go on in both cases.
@@ -114,7 +114,7 @@ Then it does the following:
 
 **If `stick-disk` ends later, `init` leaves it stopped:** nobody knows whether somebody has changed the stick in between. `files` then goes on with `/bin` alone, as if `disk` were [left stopped](#when-a-program-ends). If `pci` ends later, all drivers for USB end with it, so the stick is [gone](stick-disk.md#when-the-stick-is-gone).
 
-In all other cases, `usb` gets `disks=no`, and nobody waits for USB.
+In all other cases, `usb` gets `disks=no`, or no such word, which means the same, and nobody waits for USB.
 
 ### USB controllers
 
