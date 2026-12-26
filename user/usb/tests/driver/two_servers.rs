@@ -45,6 +45,14 @@ impl Computer {
         known.map(|(number, _, model)| (*number, *model)).collect()
     }
 
+    /// The models of the sticks that `usb-disks` has, in their order.
+    fn models(&self) -> Vec<u16> {
+        let known = self.at(Service::Disks);
+        let mut models: Vec<u16> = known.iter().map(|known| known.1).collect();
+        models.sort_unstable();
+        models
+    }
+
     fn give(&self, service: Service, model: u16, task: Task, limit: u32, data: &[u8]) {
         let mut world = self.world.get();
         let server = world.server_of(service);
@@ -662,13 +670,7 @@ fn everything_at_the_start_is_offered_first() {
     });
     let time = computer.time_until_looked();
     assert!((1_000..1_500).contains(&time), "{time}");
-    let mut models: Vec<u16> = computer
-        .at(Service::Disks)
-        .iter()
-        .map(|known| known.1)
-        .collect();
-    models.sort_unstable();
-    assert_eq!(models, [1, 2, 3]);
+    assert_eq!(computer.models(), [1, 2, 3]);
 }
 
 /// "Also of each hub that it has found": hubs behind hubs, whose ports get power one after the other.
@@ -787,8 +789,9 @@ fn a_connection_that_fails_is_waited_for() {
         } else {
             assert_eq!(known, [], "{failures}, {time}");
             assert_eq!(resets, 3);
-            // Three resets, one second after another, and one more second.
-            assert!((4_000..4_200).contains(&time), "{time}");
+            // Three resets, one second after another, and one more second to see that the last one
+            // has not helped. Then the stick has a second for its way to the other half.
+            assert!((5_000..5_200).contains(&time), "{time}");
         }
     }
 }
@@ -807,6 +810,83 @@ fn a_hub_of_usb_3_is_looked_at_through_its_other_half() {
         });
         computer.time_until_looked();
         assert_eq!(computer.at(Service::Disks), [(1, 1)], "{later}");
+    }
+}
+
+/// "The second begins anew whenever the driver switches off the USB 3 half of a hub." The other half
+/// is there from the start on, and the stick behind the hub moves there only after the switch.
+#[test]
+fn a_stick_moves_when_its_half_of_the_hub_is_switched_off() {
+    for trainings in 0..=3 {
+        for has_inner_hub in [false, true] {
+            for after in [5, 20, 50, 100, 200, 400, 900] {
+                let build = Build {
+                    has_inner_hub,
+                    ..Build::default()
+                };
+                let mut computer = Computer::with_disks(build, |world| {
+                    let mut hub = Device::fast_hub();
+                    hub.trainings = vec![Training::Compliance; trainings].into();
+                    let paper = &mut world.paper;
+                    paper.plug(&[2], Some(hub));
+                    paper.plug(&[6], Some(Device::hub(Speed::High, 4)));
+                    paper.plug(&[7], Some(stick(7)));
+                    let device = Some(stick(1));
+                    paper.movers.push((2, 1_000 * after, vec![6, 1], device));
+                });
+                computer.time_until_looked();
+                let models = computer.models();
+                assert_eq!(models, [1, 7], "{trainings}, {has_inner_hub}, {after}");
+            }
+        }
+    }
+}
+
+/// "Or when a port of USB 3 gives up": then the stick itself moves to the other half.
+#[test]
+fn a_stick_moves_when_its_port_of_usb_3_gives_up() {
+    let start = || {
+        Computer::with_disks(Build::default(), |world| {
+            let mut device = stick_with(Speed::Super, 1);
+            device.trainings = vec![Training::Compliance; 100].into();
+            world.paper.plug(&[2], Some(device));
+            world.paper.plug(&[7], Some(stick(7)));
+        })
+    };
+    let mut computer = start();
+    computer.time_until_looked();
+    let (_, last) = computer.world.get().paper.link_resets[2];
+    // The next look at the port is a second after the third reset.
+    for after in [1_020, 1_050, 1_100, 1_200, 1_400, 1_900] {
+        let mut computer = start();
+        let now = computer.world.get().now;
+        computer
+            .world
+            .get()
+            .after(last + 1_000 * after - now, |world| {
+                world.paper.plug(&[6], Some(stick(2)));
+            });
+        computer.time_until_looked();
+        assert_eq!(computer.models(), [2, 7], "{after}");
+    }
+}
+
+/// A connection that is still being trained says that nothing is there, and that is no failure.
+#[test]
+fn a_slow_training_is_waited_for() {
+    for time in (600..1_000).step_by(10) {
+        let mut computer = computer();
+        let now = computer.world.get().now / 1_000;
+        computer.wait(time - now);
+        let mut device = stick_with(Speed::Super, 1);
+        device.trainings.push_back(Training::Slow);
+        computer.plug(&[2], device);
+        computer.time_until_looked();
+        // What comes within the last moment can be missed.
+        let looked = computer.looked()[0] / 1_000;
+        if looked > time + 30 {
+            assert_eq!(computer.at(Service::Disks), [(1, 1)], "{time}");
+        }
     }
 }
 
@@ -859,10 +939,11 @@ fn a_hub_too_many_is_never_looked_at() {
     computer.time_until_looked();
 }
 
-/// "A driver that cannot use its controller connects to `usb-disks` too, and calls `looked` before it
-/// ends." With another code for the end, it has not looked.
+/// "A driver that cannot use its controller never calls it, because nobody knows what is connected
+/// there. It connects to `usb-disks` and ends." With another code for the end, it does not even do
+/// that.
 #[test]
-fn a_driver_without_a_controller_has_looked() {
+fn a_driver_without_a_controller_has_not_looked() {
     let start = |build: Build, settings: Settings, has_message: bool| {
         let (world, result) = try_start(build, settings, |world| {
             world.disks.start();
@@ -870,8 +951,10 @@ fn a_driver_without_a_controller_has_looked() {
                 world.interrupt = Err(abi::Error::EmptySlot);
             }
         });
-        let looked = world.get().disks.looked.len();
-        (result.err(), looked)
+        let world = world.get();
+        assert_eq!(world.disks.looked, [0; 0]);
+        assert_eq!(world.server.attempts, [0; 0]);
+        (result.err(), world.disks.attempts.len())
     };
     let with = Settings {
         disks: true,

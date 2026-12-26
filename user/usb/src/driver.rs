@@ -23,7 +23,7 @@ use crate::keys::{Keys, REPORT, modifier_bit};
 use crate::layout::Layout;
 use crate::links::Links;
 use crate::log::Log;
-use crate::looked::{self, Looking};
+use crate::looked::Looking;
 use crate::outcome::End;
 use crate::path::{LAST_PORT, Path};
 use crate::pipe::{Clearing, Flow, Halt, check, code};
@@ -242,7 +242,9 @@ pub fn start<H: Hardware, C: RootCalls>(
     let log = Log::new(settings.number);
     let ready = get_ready(&root, &mut hardware, settings).map_err(|trouble| {
         if trouble.end() == End::Unusable && settings.disks && !settings.reset {
-            looked::say_without_controller(&mut hardware);
+            // Nobody knows what is connected here. `stick-disk` hears of this connection and its end,
+            // and so does not wait for this driver.
+            let _ = hardware.connect_devices(Service::Disks);
         }
         log.error(&mut hardware, trouble);
         trouble.end()
@@ -1066,7 +1068,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if self.controller.ports_with(port).is_some() {
             let look = self.controller.look(port)?;
             if look.has_new_power {
-                self.note_power();
+                self.look_anew();
             }
             if !self.see_link(port, &look) {
                 self.see(Path::new(port), look);

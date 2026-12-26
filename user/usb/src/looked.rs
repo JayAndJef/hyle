@@ -4,28 +4,27 @@
 //! `stick-disk` chooses the stick with `/home` only when it knows all of them. So the driver must not
 //! say this too early, and rather never than wrongly. It goes through these steps:
 //!
-//! 1. It waits until the power of the last port is on for 1 second. Every hub that it finds has
-//!    ports too, so this can begin anew.
+//! 1. It waits until the power of the last port is on for 1 second. This begins anew with every hub
+//!    that it finds, because that has ports too. It also does when a port of USB 3 is switched off or
+//!    gives up, because its devices then move to another port.
 //! 2. It looks at every port, also of the hubs. They answer with a request each.
 //! 3. If something is there about which it does not know enough yet, it waits for that, and goes
 //!    back to step 2. So the last look comes right before the call.
 
-use protocol::usb_devices::Request;
-
 use crate::device::{Device, State, Stick};
 use crate::driver::Usb;
-use crate::hardware::{Hardware, Service};
+use crate::hardware::Hardware;
 use crate::timer::Timer;
 use crate::trouble::Trouble;
 
 /// How long a port has power before the driver believes that nothing is connected there, in
-/// thousandths of a second.
+/// thousandths of a second. A device that moves to another port gets the same time.
 const POWER_TIME: u32 = 1_000;
 
 /// How far the driver has looked.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Looking {
-    /// The last port has got its power, and this time is not over yet.
+    /// The last port has got its power, or a device can have moved, and this time is not over yet.
     Power(Timer),
     /// The hubs say how all of their ports are.
     Ports,
@@ -39,8 +38,8 @@ impl<H: Hardware, C> Usb<H, C> {
         self.looking = Some(Looking::Power(self.begin(POWER_TIME)));
     }
 
-    /// Notes that a port has got its power now.
-    pub(crate) fn note_power(&mut self) {
+    /// Begins anew, because a port has got its power now, or a device can move to another port.
+    pub(crate) fn look_anew(&mut self) {
         if self.looking.is_some() {
             self.begin_looking();
         }
@@ -111,14 +110,5 @@ fn is_open(device: &Device) -> bool {
         // Among others, one for which there is no room, or whose endpoint has never stopped.
         State::Ignored(_) => !device.is_settled,
         State::New(_) | State::Waiting | State::Preparing(_) => true,
-    }
-}
-
-/// Says that the driver has looked, although it cannot use its controller and ends now. Otherwise
-/// `stick-disk` would count it as one that has crashed.
-pub(crate) fn say_without_controller(hardware: &mut impl Hardware) {
-    // If the server is not there, nobody waits for this.
-    if hardware.connect_devices(Service::Disks).is_ok() {
-        let _ = hardware.ask_devices(Service::Disks, Request::Looked);
     }
 }

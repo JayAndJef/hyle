@@ -206,11 +206,19 @@ A stick can be in the middle of a command then, and wait for data. The next comm
 
 | Step | Waits until | Then |
 |---|---|---|
-| 1 | The last port has had power for 1 second. Each hub that is found has ports too, and begins this step anew | It looks at all ports, and asks every hub about all of its ports |
+| 1 | 1 second has passed since a port got its power, or since a device could move to another port | It looks at all ports, and asks every hub about all of its ports |
 | 2 | Every hub has answered | It calls `looked` if nothing is open. Otherwise step 3 |
 | 3 | Nothing is open any more | It looks at all ports again, as at the end of step 1, and goes to step 2 |
 
-A device is open until it was offered, has failed three times, or turns out to be a keyboard or something that Hyle cannot use. A port of USB 3 whose connection fails is open until 1 second after its third reset.
+**Step 1 begins anew,** whatever step the driver is at, when
+
+- it finds a hub, because that has ports too,
+- it switches off the USB 3 half of a hub. A stick behind that hub stays at this half until then, even if the driver has known the other half for long,
+- a port of USB 3 has failed after three quick resets, or its connection is not broken any more and nothing is there. The device then tries the half for USB 2.
+
+A device is open until it was offered, has failed three times, or turns out to be a keyboard or something that Hyle cannot use. A port of USB 3 is open while its connection is trained, and if that fails, until 1 second after its third reset.
+
+**A driver that cannot use its controller never calls `looked`.** It connects to `usb-disks` and ends. `stick-disk` hears of the end, and decides at once to use no stick.
 
 **Some devices stay open until somebody pulls one out:** a stick or a hub for which there is no room, a sixth hub in a row, and a device that the controller could not let go of before it was offered. Nobody knows what is on them or behind them, so the driver does not call `looked`.
 
@@ -273,7 +281,7 @@ Both controllers are stricter than a real one. At least one of them fails the te
 - lets two devices answer at the address 0,
 - lets the controller forget a device that still answers at its address,
 - calls `done` while the controller can still use the RAM of this server,
-- calls `looked` although a stick is there that it has not offered, or a port that has not had power for 1 second,
+- calls `looked` although a stick is there that it has not offered, or less than 1 second after a port got its power or a port of USB 3 was switched off,
 - goes on after an error although the two sides count differently.
 
 The sticks on paper move single packets, and drop one with the wrong bit. So a wrong step while an endpoint is cleared shows up as missing data.

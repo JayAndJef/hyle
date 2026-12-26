@@ -140,6 +140,8 @@ const RESETS_LINK: u32 = 1 << 31;
 /// The state "inactive" of a connection: after an error, or if the training has ended in a wrong
 /// way.
 const IS_INACTIVE: u32 = 6;
+/// It is being trained ("polling").
+const IS_TRAINING: u32 = 7;
 /// "Compliance mode", which is for measuring. A port gets there if nobody answers at the training.
 const IS_IN_COMPLIANCE: u32 = 10;
 /// PORTSC.PP: it has power.
@@ -671,6 +673,13 @@ impl<P: Page> Controller<P> {
         let value = self.port(port);
         // While it is being reset, the state of the connection means nothing.
         value & (1 | IS_IN_RESET) == 0 && is_link_broken(value)
+    }
+
+    /// Returns whether the connection of a port of USB 3 is being trained. The port then says that
+    /// nothing is connected.
+    pub(crate) fn is_training(&self, port: u8) -> bool {
+        let value = self.port(port);
+        value & 1 == 0 && value.wrapping_shr(LINK) & 0xf == IS_TRAINING
     }
 
     /// Returns whether a port is being reset.

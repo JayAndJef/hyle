@@ -173,6 +173,9 @@ impl World {
         let now = self.now;
         let offers = [&self.disks, &self.server].map(|server| server.offers.clone());
         let offered: Vec<u16> = offers.iter().flatten().map(|(.., model)| *model).collect();
+        for off in &self.paper.links_off {
+            assert!(now >= off + 1_000_000, "a port was switched off at {off}");
+        }
         self.paper.each_powered(&mut |way, since, device| {
             if let Some(since) = since {
                 assert!(

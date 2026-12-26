@@ -213,6 +213,8 @@ enum Action {
     /// The last entry of this request is done, after its data was short.
     LastEntry(u8, u64),
     Interrupt,
+    /// This one of the devices that move appears at its new place.
+    Move(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,6 +365,11 @@ pub struct Paper {
     pub writes: usize,
     /// Whether a hub can say something wrong about its ports.
     pub has_lying_hub: bool,
+    /// What moves to the half for USB 2 after the driver has switched off this port of USB 3: the
+    /// port, after how many microseconds, and where it then appears.
+    pub movers: Vec<(u8, u64, Way, Option<Device>)>,
+    /// When the driver has switched off a port of USB 3.
+    pub links_off: Vec<u64>,
     /// If it is there, the controller does nothing by itself any more, and checks nothing. Its
     /// ports show these values, one after the other, and then nothing.
     pub ghosts: Option<VecDeque<u32>>,
@@ -449,6 +456,8 @@ impl Paper {
             link_resets: Vec::new(),
             writes: 0,
             has_lying_hub: false,
+            movers: Vec::new(),
+            links_off: Vec::new(),
             ghosts: None,
             build,
         }
@@ -532,6 +541,13 @@ impl Paper {
                 }
             }
             Action::Interrupt => self.interrupt(),
+            Action::Move(number) => {
+                let (_, _, way, device) = &mut self.movers[number];
+                if let Some(device) = device.take() {
+                    let way = way.clone();
+                    self.plug(&way, Some(device));
+                }
+            }
         }
     }
 
@@ -1190,6 +1206,13 @@ impl Paper {
             self.ports[number].bits = old
                 & !(CONNECTED | ENABLED | RESETS | CHANGES | POWER | LINK | 0xf << 10)
                 | DISABLED;
+            self.links_off.push(self.now);
+            for index in 0..self.movers.len() {
+                let (port, time, ..) = self.movers[index];
+                if usize::from(port) == number + 1 {
+                    self.later(time, Action::Move(index));
+                }
+            }
             return;
         }
         if old & POWER == 0 {
