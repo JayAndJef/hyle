@@ -52,7 +52,12 @@ impl Hardware for Device {
     }
 
     fn switch_on(&mut self) -> Result<(), Failure> {
-        self.pci.ask(&pci::Request::SwitchOn).map(drop)
+        // Its messages are in the table of the device, so there is none for the settings.
+        let request = pci::Request::SwitchOn {
+            address: 0,
+            value: 0,
+        };
+        self.pci.ask(&request).map(drop)
     }
 
     fn map(&mut self, address: DeviceAddress) -> Option<Mapped> {

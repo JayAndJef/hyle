@@ -36,7 +36,7 @@ pub use settings::{Mistake, Settings};
 use alloc::vec::Vec;
 
 use abi::SlotName;
-use protocol::pci::{Answer, MAX_HANDED_OVER, NO_MESSAGES, Place, Request, VERSION};
+use protocol::pci::{Answer, MAX_HANDED_OVER, Place, Request, VERSION};
 use protocol::{Error, Failure, ProgramNumber};
 use runtime::calls::SystemCalls;
 use runtime::clients::Clients;
@@ -267,9 +267,12 @@ impl<A: Area, C: RootCalls> Server for PciServer<A, C> {
             Request::ReadSetting(setting) => Answer::ReadSetting {
                 value: self.device_of(client)?.read(setting),
             },
-            Request::SwitchOn => {
-                if !self.device_of(client)?.switch_on() {
-                    return Err(NO_MESSAGES);
+            Request::SwitchOn { address, value } => {
+                let device = self.device_of(client)?;
+                if address == 0 {
+                    device.switch_on()?;
+                } else {
+                    device.switch_on_with(address, value)?;
                 }
                 Answer::SwitchOn
             }

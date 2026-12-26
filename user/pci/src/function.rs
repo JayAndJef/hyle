@@ -6,7 +6,8 @@
 //! **Nothing here trusts the device.** One that has disappeared answers every read with ones. A
 //! damaged one can have a list of capabilities that goes round in a circle.
 
-use protocol::pci::{AREAS, SETTINGS_SIZE, Setting, Width};
+use protocol::pci::{AREAS, NO_MESSAGES, SETTINGS_SIZE, Setting, Width};
+use protocol::{Argument, Error};
 
 use crate::area::Registers;
 
@@ -47,6 +48,17 @@ const MESSAGES: u8 = 0x11;
 const MESSAGE_CONTROL: u32 = 2;
 /// The bit for that in `OLD_MESSAGES`.
 const OLD_ENABLE: u32 = 1 << 0;
+/// In `OLD_MESSAGES`, the bits that let the device use several messages. 0 means one.
+const OLD_SEVERAL: u32 = 0b111 << 4;
+/// In `OLD_MESSAGES`, the bit that says that an address has 64 bits.
+const OLD_IS_LONG: u32 = 1 << 7;
+/// In `OLD_MESSAGES`, the bit that says that messages can be held back one by one.
+const OLD_HAS_MASK: u32 = 1 << 8;
+/// In `OLD_MESSAGES`, where the address is. If it has 64 bits, its upper half follows. Then
+/// come the value, and the bits that hold messages back, with 4 bytes for each.
+const OLD_ADDRESS: u32 = 4;
+/// Among the bits that hold messages back, the one for the first message.
+const OLD_HOLD_BACK: u32 = 1 << 0;
 /// The bit for that in `MESSAGES`.
 const ENABLE: u32 = 1 << 15;
 /// In `MESSAGES`, the bit that holds back all messages.
@@ -265,17 +277,61 @@ impl<'a, R: Registers> Function<'a, R> {
         self.set(COMMAND, Width::Two, command | MEMORY);
     }
 
-    /// Lets the device use RAM and send messages from its table. Returns `false`, and changes
-    /// nothing, if it has no such table.
-    pub fn switch_on(&self) -> bool {
-        if self.capability(MESSAGES).is_none() {
-            return false;
-        }
+    /// Lets the device use RAM and send messages from its table (MSI-X).
+    ///
+    /// # Errors
+    /// [`NO_MESSAGES`] if it has no such table. Nothing has changed then.
+    pub fn switch_on(&self) -> Result<(), Error> {
+        self.capability(MESSAGES).ok_or(NO_MESSAGES)?;
         self.change_messages(OLD_MESSAGES, OLD_ENABLE, 0);
         self.change_messages(MESSAGES, HOLD_BACK, ENABLE);
+        self.let_work();
+        Ok(())
+    }
+
+    /// Lets the device use RAM and send this one message (MSI).
+    ///
+    /// # Errors
+    /// Nothing has changed then. In this order:
+    /// - [`Error::InvalidArgument`] with [`Argument::Word1`] if the device has only 32 bits for
+    ///   the address, and these are not enough.
+    /// - [`NO_MESSAGES`] if it cannot send messages in this way.
+    pub fn switch_on_with(&self, address: u64, value: u16) -> Result<(), Error> {
+        let place = self.capability(OLD_MESSAGES).ok_or(NO_MESSAGES)?;
+        let control = self.get(place + MESSAGE_CONTROL, Width::Two);
+        let is_long = control & OLD_IS_LONG != 0;
+        let [a, b, c, d, upper @ ..] = address.to_le_bytes();
+        let (lower, upper) = (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes(upper));
+        if upper != 0 && !is_long {
+            return Err(Error::InvalidArgument(Argument::Word1));
+        }
+
+        self.change_messages(MESSAGES, ENABLE, 0);
+        // Off meanwhile. Otherwise the device could send one half of the old message and one of
+        // the new.
+        self.change_messages(OLD_MESSAGES, OLD_ENABLE | OLD_SEVERAL, 0);
+        let mut next = place + OLD_ADDRESS;
+        self.set(next, Width::Four, lower);
+        if is_long {
+            next += 4;
+            self.set(next, Width::Four, upper);
+        }
+        next += 4;
+        self.set(next, Width::Two, value.into());
+        if control & OLD_HAS_MASK != 0 {
+            next += 4;
+            let held_back = self.get(next, Width::Four);
+            self.set(next, Width::Four, held_back & !OLD_HOLD_BACK);
+        }
+        self.change_messages(OLD_MESSAGES, 0, OLD_ENABLE);
+        self.let_work();
+        Ok(())
+    }
+
+    /// Lets the device use RAM, which its messages need too, and switches its old line off.
+    fn let_work(&self) {
         let command = self.get(COMMAND, Width::Two);
         self.set(COMMAND, Width::Two, command | USE_RAM | NO_LINE | MEMORY);
-        true
     }
 
     /// Waits until nothing is on its way any more, if the device can say that. `wait` lets a

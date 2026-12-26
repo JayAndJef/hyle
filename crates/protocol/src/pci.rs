@@ -14,7 +14,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(12).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The name of the service.
 pub const SERVICE: &str = "pci";
@@ -37,7 +37,7 @@ pub const READ_SETTING: u16 = 20;
 /// The number of [`Request::SwitchOn`].
 pub const SWITCH_ON: u16 = 21;
 
-/// The device cannot send interrupts as messages in the way that is needed here (MSI-X).
+/// The device cannot send interrupts as messages in the way that the driver has asked for.
 pub const NO_MESSAGES: Error = own_error(100);
 
 /// How many bytes of settings a device has.
@@ -241,8 +241,15 @@ pub enum Request {
     },
     /// Reads the settings of the caller's device.
     ReadSetting(Setting),
-    /// Lets the caller's device work.
-    SwitchOn,
+    /// Lets the caller's device work, and send its interrupts as messages.
+    SwitchOn {
+        /// The address of the one message that the server writes into the settings (MSI). It is
+        /// a multiple of 4. With 0, the driver writes its messages into a table among the
+        /// registers of the device instead (MSI-X).
+        address: u64,
+        /// The value of the message. It is 0 if `address` is.
+        value: u16,
+    },
 }
 
 /// What the server answers on success, with one variant for each [`Request`].
@@ -289,7 +296,7 @@ impl TypedRequest for Request {
                 let width = setting.width.bytes();
                 (READ_SETTING, [setting.first.into(), width.into()])
             }
-            Self::SwitchOn => (SWITCH_ON, [0; 2]),
+            Self::SwitchOn { address, value } => (SWITCH_ON, [address, value.into()]),
         };
         let [first, second] = words;
         Message::request(NUMBER, operation, [first, second, 0, 0])
@@ -332,8 +339,14 @@ impl TypedRequest for Request {
                 Self::ReadSetting(Setting::from_words(first, width)?)
             }
             SWITCH_ON => {
-                let [] = message.arguments()?;
-                Self::SwitchOn
+                let [address, value] = message.arguments()?;
+                if !address.is_multiple_of(4) {
+                    return Err(Error::InvalidArgument(Argument::Word1));
+                }
+                let value = u16::try_from(value).ok();
+                let value = value.filter(|value| address != 0 || *value == 0);
+                let value = value.ok_or(wrong)?;
+                Self::SwitchOn { address, value }
             }
             _ => return Err(Error::UnknownOperation),
         })
@@ -398,7 +411,7 @@ impl TypedAnswer for Answer {
                 let value = value.ok_or(Failure::Malformed)?;
                 Ok(Self::ReadSetting { value })
             }
-            Request::SwitchOn => done(Self::SwitchOn),
+            Request::SwitchOn { .. } => done(Self::SwitchOn),
         }
     }
 }

@@ -14,7 +14,7 @@ fn everybody_can_ask_for_the_version() {
     let root = StandIn::root();
     let world = World::new(&root, example());
     for program in [INIT, 7, LAST_PROGRAM] {
-        assert_eq!(world.ask(program, DESCRIBE, []), success([12, 1]));
+        assert_eq!(world.ask(program, DESCRIBE, []), success([12, 2]));
     }
 }
 
@@ -46,7 +46,7 @@ fn words_that_are_not_used() {
         (2, HAND_OVER),
         (1, TAKE_BACK),
         (2, READ_SETTING),
-        (0, SWITCH_ON),
+        (2, SWITCH_ON),
     ];
     for (used, label) in operations {
         for unused in used..4 {
