@@ -145,11 +145,15 @@ fn one_refusal_of_the_command_for_the_cache_is_not_enough() {
 }
 
 #[test]
-fn a_bad_line_says_nothing_about_the_command_for_the_cache() {
+fn a_cache_that_cannot_be_stored_twice_is_an_error() {
     for missteps in [
         [Misstep::Line, Misstep::Line],
         [Misstep::Line, Misstep::Refuses],
         [Misstep::Refuses, Misstep::Line],
+        // It has carried the command out before. So this does not mean that it does not know it.
+        [Misstep::Refuses, Misstep::TooLong],
+        [Misstep::TooLong, Misstep::TooLong],
+        [Misstep::Refuses, Misstep::Refuses],
     ] {
         let mut table = Table::new(image::plain(FAT16));
         table.job(make("a")).write("a", None, &[1; 512]);
@@ -160,15 +164,6 @@ fn a_bad_line_says_nothing_about_the_command_for_the_cache() {
         let last = table.log.last().unwrap();
         assert!(last.starts_with("WARN stick: given up: "), "{last}");
     }
-    // No answer is reason enough, also after a refusal.
-    let mut table = Table::new(image::plain(FAT16));
-    table.job(make("a")).write("a", None, &[1; 512]);
-    table.change(|stick| spoil(stick, BEFORE, &[Misstep::Refuses, Misstep::TooLong]));
-    table.write("a", Some(0), &[2; 512]);
-    table.change(|stick| stick.commands.clear());
-    table.write("a", Some(0), &[3; 512]);
-    assert!(table.run().iter().all(Result::is_ok), "{:?}", table.log);
-    assert_eq!(table.used[0].count(0x35), 0);
 }
 
 /// A name for messages, and what adds the job.

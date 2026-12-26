@@ -98,6 +98,8 @@ pub(crate) struct Disk<L> {
     counts_wrong: bool,
     /// Whether it carries out SYNCHRONIZE CACHE.
     has_cache_command: bool,
+    /// Whether it has carried that command out at least once.
+    has_stored: bool,
     /// Until when the device may take to get ready at the start.
     ready_until: Option<u64>,
 }
@@ -113,6 +115,7 @@ impl<L: Line> Disk<L> {
             is_writable: true,
             counts_wrong: false,
             has_cache_command: true,
+            has_stored: false,
             ready_until: None,
         };
         disk.get_ready()?;
@@ -269,6 +272,11 @@ impl<L: Line> Disk<L> {
             return Ok(());
         }
         let command = Command::SYNCHRONIZE_CACHE;
+        if self.has_stored {
+            // It knows the command, so whatever it says now is about the cache.
+            let result = self.run(&command, &mut Data::None);
+            return result.map(drop);
+        }
         let mut result = self.attempt(&command, &mut Data::None);
         let mut refusals = 0_u32;
         for is_last in [false, true] {
@@ -290,7 +298,10 @@ impl<L: Line> Disk<L> {
             result = self.attempt(&command, &mut Data::None);
         }
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.has_stored = true;
+                Ok(())
+            }
             Err(Failed::Unknown) => {
                 self.has_cache_command = false;
                 Ok(())

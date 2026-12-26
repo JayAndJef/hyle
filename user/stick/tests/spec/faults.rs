@@ -397,6 +397,20 @@ fn a_stick_that_hangs_at_the_command_for_the_cache() {
     });
 }
 
+/// "That holds only as long as the stick has never carried it out. Afterwards, a cache that cannot be
+/// stored is an error like any other."
+#[test]
+fn a_cache_that_cannot_be_stored_any_more() {
+    for cache in [Cache::Hangs, Cache::Refuses] {
+        with_stick(usual(), move |files, _, stick| async move {
+            files.copy("first", b"1").await.unwrap();
+            stick.borrow_mut().cache = cache;
+            let result = files.copy("second", b"2").await;
+            assert!(result.is_err(), "nobody knows whether it is stored");
+        });
+    }
+}
+
 /// "One order for the device | 30 seconds. Sticks can be busy for that long while they tidy up"
 #[test]
 fn a_stick_that_is_very_slow_once() {
