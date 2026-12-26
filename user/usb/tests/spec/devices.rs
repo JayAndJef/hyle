@@ -483,7 +483,7 @@ fn short_numbers_in_the_log() {
     assert!(lines.contains(&line.to_owned()), "{lines:?}");
 }
 
-/// "There is room for 16 keyboards and hubs together. Further ones are ignored until another one
+/// "There is room for 16 keyboards, hubs and sticks together. Further ones are ignored until another one
 /// is gone, and the log says so."
 #[test]
 fn too_many_keyboards() {
@@ -502,8 +502,9 @@ fn too_many_keyboards() {
     computer.run(60_000);
     computer.plug(&[17], Device::keyboard());
     computer.run(1_000);
-    let full =
-        |port: u8| format!("WARN usb/1: port {port}: there are 16 keyboards and hubs already");
+    let full = |port: u8| {
+        format!("WARN usb/1: port {port}: there are 16 keyboards, hubs and sticks already")
+    };
     assert_eq!(computer.lines(), [full(17)]);
     computer.plug(&[18], Device::hub(Speed::High, 4));
     computer.run(1_000);

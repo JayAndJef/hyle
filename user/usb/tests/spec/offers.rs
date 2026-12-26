@@ -379,7 +379,7 @@ fn a_full_computer() {
     computer.lines();
     computer.plug(&[17], Device::stick(Speed::High, 17));
     computer.run(2_000);
-    let full = "WARN usb/1: port 17: there are 16 keyboards and hubs already";
+    let full = "WARN usb/1: port 17: there are 16 keyboards, hubs and sticks already";
     assert_eq!(computer.lines(), [full]);
     for port in [9, 16] {
         check_stick(&mut computer, &[port], u16::from(port));

@@ -3,6 +3,7 @@
 use protocol::usb_devices::{ARRIVED, DONE, Ending, GONE, NEXT, Task};
 
 use crate::bus::{Device, MS, Speed};
+use crate::controller::Shape;
 use crate::devices::{type_for, with_keyboard};
 use crate::offers::{SPEEDS, check_stick, port_for, with_stick};
 use crate::orders::{stick, task};
@@ -301,5 +302,33 @@ fn a_server_that_ends_in_silence() {
         let done = computer.order(7, Task::Reset, &[], 1_000);
         assert_eq!(done.ending, Ending::Worked);
         check_stick(&mut computer, &[port], 7);
+    }
+}
+
+/// "Only when the port is off, or the device is gone, does `usb` let the controller forget a device
+/// that has an address." The bus of the test notices it if two devices have the same one.
+#[test]
+fn an_address_is_free_only_when_its_device_is_silent() {
+    for lag in [0, 3, 25] {
+        for time in 100..300 {
+            let mut computer = Computer::new(Shape::default());
+            computer.start().unwrap();
+            computer.plug(&[1], Device::hub(Speed::High, 3));
+            computer.run(2_000);
+            computer.plug_stick(&[1, 2], Device::stick(Speed::Full, 7));
+            computer.get().lag = lag * MS;
+            // While this one gets ready, the server ends, so the first one loses its place. The hub
+            // is busy with another device, and does not switch the port off at once.
+            computer.plug(&[2], Device::stick(Speed::Full, 8));
+            computer.run(time);
+            computer.plug(&[1, 1], Device::keyboard());
+            computer.get().server.end();
+            computer.get().server.start();
+            computer.run(10_000);
+            computer.get().lag = 0;
+            check_stick(&mut computer, &[1, 2], 7);
+            check_stick(&mut computer, &[2], 8);
+            computer.check_keyboard(&[1, 1]);
+        }
     }
 }
