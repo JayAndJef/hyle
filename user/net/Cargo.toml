@@ -1,0 +1,48 @@
+[package]
+name = "net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "net-server"
+path = "src/bin/server.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["heap"] }
+
+# TCP/IP. `docs/decisions/index.md` says why it is this one, and `docs/design/net.md` what each
+# feature is for.
+[dependencies.smoltcp]
+version = "=0.14.0"
+default-features = false
+features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dhcpv4",
+    "proto-dns",
+    "socket-tcp",
+    "socket-tcp-reno",
+    "socket-udp",
+    "socket-icmp",
+    "auto-icmp-echo-reply",
+    "assembler-max-segment-count-32",
+    "iface-neighbor-cache-count-64",
+]
+
+[dev-dependencies]
+runtime = { path = "../runtime", features = ["stand-in"] }
+
+[lints]
+workspace = true

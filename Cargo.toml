@@ -18,6 +18,7 @@ members = [
     "user/keyboard",
     "user/ktest",
     "user/log",
+    "user/net",
     "user/nvme",
     "user/pci",
     "user/pipes",
