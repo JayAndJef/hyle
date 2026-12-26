@@ -15,7 +15,7 @@ use kcore::iommu::{IommuWork, MAX_UNITS};
 use super::{FIRST_MESSAGE, Failure, address_of_registers, at, wait_until, write_at_once};
 use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::paging::PAGE;
-use crate::arch::x86_64::serial::report;
+use crate::text::report;
 
 /// How many bytes of registers each has at least.
 pub const REGISTERS_SIZE: u64 = 4 * PAGE;

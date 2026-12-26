@@ -18,9 +18,9 @@ use crate::arch::x86_64::cpu::Features;
 use crate::arch::x86_64::io_apic::IoApics;
 use crate::arch::x86_64::iommu::{Failure, Iommus, Registers, address_of_registers};
 use crate::arch::x86_64::paging::{AddressSpace, BootRam, PAGE};
-use crate::arch::x86_64::serial::report;
 use crate::bootloader::Answers;
 use crate::firmware::IommuTables;
+use crate::text::report;
 
 mod amd;
 mod intel;

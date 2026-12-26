@@ -75,6 +75,8 @@ enum Use {
     Taken,
     /// Tables and RAM of the firmware, which Limine has mapped.
     Firmware,
+    /// The memory of a screen, which Limine has mapped.
+    Screen,
     /// Devices.
     Device,
 }
@@ -86,8 +88,9 @@ impl Use {
         let kind = unsafe { core::mem::transmute::<EntryType, u64>(entry.entry_type) };
         match kind {
             0 => Self::Free,
-            // Reserved, and the memory of the screen.
-            1 | 7 => Self::Device,
+            // Reserved.
+            1 => Self::Device,
+            7 => Self::Screen,
             // ACPI's tables, its own RAM, and what else is reserved but mapped.
             2 | 3 | 8 => Self::Firmware,
             _ => Self::Taken,
@@ -160,6 +163,21 @@ impl<'a> Answers<'a> {
             .chain(archive)
     }
 
+    /// Reports whether any of these addresses are RAM or belong to the firmware.
+    pub fn is_ram(&self, start: u64, len: u64) -> bool {
+        self.kept()
+            .chain(self.blocks(|kind| kind == Use::Firmware))
+            .any(|block| overlap(block, (start, len)))
+    }
+
+    /// Reports whether Limine has mapped these addresses as the memory of a screen.
+    pub fn is_screen(&self, start: u64, len: u64) -> bool {
+        self.blocks(|kind| kind == Use::Screen)
+            .any(|(base, length)| {
+                base <= start && start.saturating_add(len) <= base.saturating_add(length)
+            })
+    }
+
     /// Returns the blocks with a certain use.
     fn blocks(&self, is_wanted: impl Fn(Use) -> bool) -> impl Iterator<Item = (u64, u64)> {
         self.ram
@@ -183,6 +201,11 @@ impl<'a> Answers<'a> {
             core::slice::from_raw_parts((self.ram_offset + first) as *const u8, len)
         })
     }
+}
+
+/// Reports whether two blocks, each with its address and length, have an address in common.
+pub const fn overlap((first, first_len): (u64, u64), (second, second_len): (u64, u64)) -> bool {
+    first < second.saturating_add(second_len) && second < first.saturating_add(first_len)
 }
 
 /// Collects the answers. The error says which one is missing.

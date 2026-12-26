@@ -16,11 +16,12 @@ use crate::arch::x86_64::debug_exit::{self, exit};
 use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe, fault_words};
 use crate::arch::x86_64::io_apic::IoApics;
 use crate::arch::x86_64::iommu::Iommus;
-use crate::arch::x86_64::serial::{Serial, report};
+use crate::arch::x86_64::serial::Serial;
 use crate::arch::x86_64::vectors::VectorRegisters;
-use crate::arch::x86_64::{apic, cpu, halt, port, protection};
+use crate::arch::x86_64::{apic, cpu, halt, port, protection, stacks};
 use crate::boot::Booted;
 use crate::cell::KernelCell;
+use crate::text::{self, report, stop};
 
 /// How many steps a call takes before the kernel lets interrupts in. A step
 /// clears at most 4 KiB, so this is at most 256 KiB.
@@ -51,11 +52,8 @@ struct State {
 /// The state. Empty until the end of boot.
 static STATE: KernelCell<Option<State>> = KernelCell::new(None);
 
-/// Whether the kernel is already reporting a fault of its own.
-static REPORTING: KernelCell<bool> = KernelCell::new(false);
-
-/// Takes over from boot. Returns the registers of the first program, whose
-/// address space is then loaded. Call this once.
+/// Takes over from boot, and writes the last line of the start. Returns the registers of the
+/// first program, whose address space is then loaded. Call this once.
 pub fn start(booted: Booted) -> Registers {
     // SAFETY: no program runs yet, so `enter` holds no reference to it.
     let state = unsafe { &mut *STATE.get() };
@@ -71,6 +69,13 @@ pub fn start(booted: Booted) -> Registers {
         iommus: booted.iommus,
         vectors: booted.vectors,
     });
+    if cfg!(debug_assertions) {
+        let used = stacks::MAIN.most_used() / 1024;
+        report!("hyle: boot has used {used} KiB of its stack");
+    }
+    report!("hyle: starting the first program");
+    booted.info.add_text();
+    text::leave_screen();
     // Boot took a while. The first Thread does not pay for that.
     let now = state.clock.now();
     state.core.advance(now);
@@ -86,15 +91,14 @@ pub extern "C" fn enter(registers: &mut Registers) {
 
     let is_fault = registers.cause < FAULT_COUNT as u64;
     if is_fault && (!registers.is_program() || NOBODYS.contains(&registers.cause)) {
-        stop_computer(registers);
+        stop!("ERROR kernel fault: {}", describe(registers));
     }
     if !registers.is_program() {
         if halt::note(registers) {
             return;
         }
         // An interrupt, although they are off in the kernel.
-        report!("ERROR interrupt {} in the kernel", registers.cause);
-        exit(debug_exit::Outcome::Failure);
+        stop!("ERROR interrupt {} in the kernel", registers.cause);
     }
     let is_testing = cfg!(feature = "testing");
     if is_testing && registers.cause == SYSCALL && debug_call(registers) {
@@ -104,8 +108,7 @@ pub extern "C" fn enter(registers: &mut Registers) {
     // this one ends. So this is the only reference.
     let state = unsafe { &mut *STATE.get() };
     let Some(state) = state else {
-        report!("ERROR a program ran before the end of boot");
-        exit(debug_exit::Outcome::Failure);
+        stop!("ERROR a program ran before the end of boot");
     };
     let words = returnable(*registers).to_words(cpu::bases());
     state.core.save_registers(&words);
@@ -208,8 +211,7 @@ impl State {
             && let Some(work) = self.core.take_iommu_work()
             && let Err(reason) = iommus.tell(&work, &mut self.clock)
         {
-            report!("ERROR {reason}");
-            exit(debug_exit::Outcome::Failure);
+            stop!("ERROR {reason}");
         }
     }
 
@@ -257,8 +259,7 @@ impl State {
         }
         self.report_blocked();
         if is_clean && !self.core.has_connection() {
-            report!("ERROR no Thread is left to run");
-            exit(debug_exit::Outcome::Failure);
+            stop!("ERROR no Thread is left to run");
         }
         // No turn can end now, but a program may wait for the timer, or a line about a
         // device may have to wait. And if the timer is the clock, it must always run.
@@ -307,23 +308,6 @@ const fn returnable(mut registers: Registers) -> Registers {
         registers.rip = PROGRAM_END;
     }
     registers
-}
-
-/// Reports a fault that is not a program's, and stops the computer.
-fn stop_computer(registers: &Registers) -> ! {
-    // SAFETY: one thing runs in the kernel at a time, and `replace` keeps no
-    // reference.
-    let is_second = unsafe { REPORTING.get().replace(true) };
-    if is_second {
-        // The report itself caused a fault, so another one would never end.
-        // This sends bytes without the formatting code that may be broken.
-        for byte in *b"\nERROR fault while reporting a fault\n" {
-            Serial::send(byte);
-        }
-        exit(debug_exit::Outcome::Failure);
-    }
-    report!("ERROR kernel fault: {}", describe(registers));
-    exit(debug_exit::Outcome::Failure);
 }
 
 /// Handles the debug calls, which exist only with the feature `testing`. Returns `false` if

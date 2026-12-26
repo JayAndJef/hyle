@@ -13,7 +13,7 @@ use kcore::machine::TableFormat;
 pub const PAGE: u64 = 4096;
 
 /// The size of the large pages that map most of the RAM.
-const LARGE_PAGE: u64 = 2 * 1024 * 1024;
+pub const LARGE_PAGE: u64 = 2 * 1024 * 1024;
 
 /// How many entries of a top table belong to programs. The rest is the kernel's.
 const PROGRAM_ENTRIES: u64 = 256;
@@ -31,6 +31,8 @@ const LARGE: u64 = 1 << 7;
 const UNCACHED: u64 = 1 << 3 | 1 << 4;
 /// The CPU does not cache the page either, but collects writes to it. This bit alone
 /// means that only after [`set_caching_types`](super::cpu::set_caching_types).
+///
+/// It has the same place in an entry for a large page.
 const COMBINE: u64 = 1 << 3;
 /// Execution is forbidden.
 const NO_EXECUTE: u64 = 1 << 63;
@@ -260,7 +262,43 @@ impl AddressSpace {
         start: PhysAddr,
         len: u64,
     ) -> Result<(), MapError> {
-        let bits = Access::Write.bits();
+        self.map_range(ram, address, start, len, Access::Write.bits())
+    }
+
+    /// Maps the memory of the screen for the kernel to write, from the page with `start` to
+    /// the one with the last of `len` bytes. The CPU collects the writes. `address` is where
+    /// `start` appears, at the same distance from a multiple of 2 MiB.
+    ///
+    /// # Errors
+    /// If there is no RAM left for a table.
+    /// If something is mapped at the address already.
+    pub fn map_screen(
+        self,
+        ram: &mut FreeRam,
+        address: u64,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MapError> {
+        let before = start % PAGE;
+        let first = PhysAddr::new(start - before);
+        let len = (before + len).next_multiple_of(PAGE);
+        let bits = Access::Write.bits() | COMBINE;
+        self.map_range(ram, address - before, first, len, bits)
+    }
+
+    /// Maps `len` bytes with these bits in every entry, with large pages where they fit.
+    ///
+    /// # Errors
+    /// If there is no RAM left for a table.
+    /// If something is mapped at the address already.
+    fn map_range(
+        self,
+        ram: &mut FreeRam,
+        address: u64,
+        start: PhysAddr,
+        len: u64,
+        bits: u64,
+    ) -> Result<(), MapError> {
         let mut done = 0;
         while done < len {
             let page = start.raw() + done;

@@ -196,10 +196,31 @@ pub fn is_counter_steady() -> bool {
 /// Chooses the kinds of caching that page tables can ask for. With both caching bits
 /// set in an entry, the CPU does not cache the page. With only the first one, it
 /// collects writes (write-combining), instead of write-through as after a reset.
+///
+/// Call this directly after the switch to the kernel's own page tables. Only the entries for
+/// the screen have only the first bit there, and nothing may have used them before.
 pub fn set_caching_types() {
     // SAFETY: all other kinds are as after a reset. Limine changes only kinds that the
-    // kernel's page tables do not use, and no entry has only the first caching bit yet.
+    // kernel's page tables do not use. The kernel has not touched the screen through its own
+    // mapping yet, so no cache holds a part of it.
     unsafe { write_msr(Msr::Pat, 0x0007_0106_0007_0106) };
+    // The CPU can have read entries ahead of time, together with the old meaning.
+    forget_translations();
+}
+
+/// Makes the CPU forget what it knows from the page tables, and read them again.
+fn forget_translations() {
+    // SAFETY: the same table stays in use. The kernel marks no entry as global, and
+    // `protect` has turned that feature off, so nothing survives.
+    unsafe {
+        asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
+    };
+}
+
+/// Waits until everything that was written has left the CPU, also writes that it collects.
+pub fn finish_writes() {
+    // SAFETY: this changes no value.
+    unsafe { asm!("sfence", options(nostack, preserves_flags)) };
 }
 
 /// Returns the first physical address that the CPU cannot use.

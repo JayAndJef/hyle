@@ -7,7 +7,7 @@ use kcore::device::Interrupt;
 
 use super::cpu::{self, Msr, Speeds, read_msr};
 use super::port;
-use super::serial::report;
+use crate::text::report;
 
 /// The number of the timer's interrupt.
 pub const TIMER: u64 = 48;

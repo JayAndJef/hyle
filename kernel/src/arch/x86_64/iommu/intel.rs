@@ -17,7 +17,7 @@ use super::{FIRST_MESSAGE, Failure, address_of_registers, at, wait_until, write_
 use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::paging::PAGE;
-use crate::arch::x86_64::serial::report;
+use crate::text::report;
 
 /// How much RAM each IOMMU needs for itself: a page for commands, and one for the counter.
 pub const OWN_RAM: SizeBits = SizeBits::new(13).unwrap();
