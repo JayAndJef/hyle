@@ -1,6 +1,6 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 5.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 6.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
@@ -173,10 +173,12 @@ A server does this for its clients, and a client that waits for signals for its 
 | 47 | `0x2_002f` | [`time_of`](#time_of) | Says how much time a program has used |
 | 48 | `0x2_0030` | [`give_device`](#give_device) | Makes a new program the driver of a PCI device |
 | 49 | `0x2_0031` | [`interrupt_message`](#interrupt_message) | Says how a device sends an interrupt as a message |
+| 50 | `0x2_0032` | [`mark_untrusted`](#mark_untrusted) | Marks a new program as untrusted |
+| 51 | `0x2_0033` | [`is_untrusted`](#is_untrusted) | Says whether a program is untrusted |
 
 There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `give_device`, `give_share`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `give_device`, `give_share`, `mark_untrusted`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -600,6 +602,33 @@ Errors, in order:
 Returns what the device of the caller must write, and where, to send this interrupt [as a message](devices.md#interrupts). The driver writes both into its device. The kernel gives them only to somebody with the permission [Devices](device-spaces.md#connecting-a-device), which a driver does not have. So the root program asks for it.
 
 Errors, in order: the number is not from 128 to 175: `InvalidArgument` with 1. The caller has no device, or has not got this interrupt from [`give_interrupt`](#give_interrupt): `NotAllowed`.
+
+## mark_untrusted
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program is [untrusted](untrusted-programs.md) from now on. The processor then forgets what it has learned whenever this program enters the kernel, and before it runs after others. So it runs more slowly, above all if it asks others often. Nothing takes the mark away, and doing it twice changes nothing.
+
+**Each program that an untrusted one creates is untrusted from the start.**
+
+Errors, in order:
+
+1. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+2. The kernel cannot protect others from untrusted programs [on this processor](untrusted-programs.md#if-the-processor-cannot-do-this): `NotFound`, as for AVX-512 that the computer does not have. The first check has ruled out that the program is missing, because a new program does not disappear by itself.
+
+After the second error, the program has no mark. Its creator should `stop` it.
+
+## is_untrusted
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | 1 if it is [untrusted](untrusted-programs.md), otherwise 0 | 0 | 0 | 0 |
+
+Errors, in order: the caller does not have `inspect`: `NotAllowed`. There is no such program: `NotFound`.
 
 ## Example
 

@@ -120,9 +120,12 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | The service `power` | Only `/bin/reboot` |
 | Priority | 20 |
 | Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
+| Trust | If its file is not in `/bin`, it is [untrusted](untrusted-programs.md) |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
-The last two permissions depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name.
+Trust and the two permissions depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
+
+**On a processor on which the kernel [cannot protect others](untrusted-programs.md#if-the-processor-cannot-do-this),** the shell does not start untrusted programs. It prints `untrusted, and this processor offers no protection` after the name, and the result is 126. If the file is no program, that counts first.
 
 ## Results
 
@@ -131,7 +134,7 @@ The last two permissions depend on the file itself, by its [number](files.md#loo
 | 0 to 255 | What the program has returned, or the lowest 8 bits of it |
 | 1 | A redirection has failed, or a built-in command, if nothing else is said above |
 | 2 | The line was refused |
-| 126 | The path leads to a folder or to a file that is no program, or the program could not be started |
+| 126 | The path leads to a folder or to a file that is no program, or the program could not be started. Or it is untrusted, and this processor offers no protection |
 | 127 | There is no such command |
 | 130 | Ctrl+C has ended it. In a pipeline, it ends all programs |
 | 131 | Ctrl+\ has ended it. This too ends all of them |

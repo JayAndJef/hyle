@@ -43,6 +43,8 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 23. **Every Thread can be returned to.** The saved registers of a Thread have the segments of a program and only flags that a program can set, besides the one that lets interrupts in. Its `mxcsr` and its bases of `fs` and `gs` are values that the processor accepts.
 31. **The IOMMUs know what the kernel knows.** Whenever a program runs, they let a device through only to its DeviceSpace if it is in the list, and to the areas that the firmware asks for if nobody has connected or disconnected it yet. They let only those interrupts through that belong to the device. Every access of a connected device goes through the processor's caches.
 
+32. **An untrusted program finds and leaves no targets of jumps.** Before a marked Thread runs, the processor has forgotten where the returns and indirect jumps of other Threads lead. Before the kernel makes such a jump, or another Thread runs, it has forgotten those of a marked one. At each return to a marked Thread, the buffers are clear, if that matters on this processor.
+
 ## Devices
 
 24. **Device memory is apart from RAM.** No device Untyped and no Page made from one overlaps RAM that the kernel can reach.
@@ -54,6 +56,10 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 27. **A share keeps its limits.** Its amount is at most 1,000 thousandths. What it has left is at most its amount of a period. A share is marked exactly if it has something left. After the kernel has looked at the time, the current period has begun and has not ended.
 28. **The queues agree with the shares.** The queue of a priority consists of one ring for each group of Threads: two for each share, one for its own Threads and one for those that work on requests that it pays for, and one for Threads that no share stands for. A Ready Thread is in the ring of its priority and its group. There is one exception: while a `set_share` is unfinished, Threads that have lost this share can still be in its rings, and the share has the amount 0. The same goes for servers whose client's share is used up, until the kernel has moved them. The numbers that give each Thread its place in the queue rise from the first to the last in each ring, and lie between the kernel's two counters. The mark for "not empty" is right for every ring. Whenever a program runs, no Ready Thread is [better](processor-time.md#who-runs) than the current one.
 29. **Requests agree with callers.** A Thread that works on a request names the Reply of that request, and this Reply names the Thread. A caller is connected to that Reply, and the Reply is live. No other Thread and no other Reply names one in this way, and a Reply without a caller names no Thread. Only a Thread that works on a request can name a client's share. It also names its place in the chain of that client, from 1 to 8. If the place is above 1, the caller is a server with the same client and a place that is one less. A Stopped or dying Thread, and one that waits to receive, works on no request. A Thread names a share only by its number and by how often that one had been set. If that is no longer right, no share stands for the Thread.
+
+## Untrusted programs
+
+33. **A mark means protection.** No Thread is marked if the kernel cannot protect others from it.
 
 ## Vector registers
 

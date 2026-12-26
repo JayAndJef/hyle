@@ -4,7 +4,7 @@ The clock server knows the date and the time, and wakes programs after a while. 
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** setting the clock, time zones that change in summer, and time from the network. The server believes that the clock of the computer shows UTC, as in QEMU. Pauses are exact to about 1 ms, if nothing more urgent runs. On a computer whose counter is not steady, it is 8 ms. Nothing keeps one program from using up all places together with programs that it has started.
+**Not done:** setting the clock, time zones that change in summer, and time from the network. The server believes that the clock of the computer shows UTC, as in QEMU. Pauses are exact to about 1 ms, if nothing more urgent runs. Nothing keeps one program from using up all places together with programs that it has started.
 
 ## Where the time comes from
 
@@ -12,7 +12,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 So the time never goes backwards while the server runs, and has a fixed error of up to one second. If the chip shows no valid date, the time begins at 0, which is the start of 1970.
 
-For pauses and alarms, `init` hands it number 176, [the timer](devices.md#the-timer). The kernel has only one time running for it. So the server keeps the list of all who wait, and asks for a signal at the moment when the next one is due. While nobody waits, it asks for none. It never uses the interrupt 8 of the chip.
+For pauses and alarms, `init` hands it number 176, [the timer](devices.md#the-timer). The kernel has only one time running for it, and [says how much time has passed](devices.md#the-timer), also on a computer whose counter is not steady. So the server keeps the list of all who wait, and asks for a signal at the moment when the next one is due. While nobody waits, it asks for none. It never uses the interrupt 8 of the chip.
 
 ## Operations
 

@@ -58,6 +58,7 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `NotConnected` | The device is not connected with a DeviceSpace |
 | `InvalidDevice` | The place belongs to a part of the computer that the kernel needs itself, or no IOMMU can limit it safely |
 | `TooManyDevices` | 64 devices are connected already |
+| `NoProtection` | The kernel cannot protect others from untrusted programs on this processor |
 
 If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The exceptions are:
 
@@ -203,11 +204,17 @@ A Thread that lowers its own priority cannot raise it again by itself. If a Read
 
 ## start and stop
 
-`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. If it uses no [share](processor-time.md#shares), it gets the caller's own one. For a Thread in any other state, the call does nothing.
+`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. If it uses no [share](processor-time.md#shares), it gets the caller's own one. If the caller is [marked as untrusted](untrusted-programs.md#the-mark), the Thread is marked too. For a Thread in any other state, the call does nothing.
 
 `stop(thread)` makes a Thread Stopped. If it was waiting, the wait ends early, as [Messages](messages.md#when-waiting-ends-early) describes. Its registers stay as they are, apart from the result of a call that it was waiting in. If the caller stops itself, its call returns 0 after somebody starts it again.
 
 Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start` of a Stopped Thread also: its slot 1 holds a CapTable and its slot 2 an AddressSpace (`NotConfigured`).
+
+## distrust
+
+`distrust(thread)` marks a Stopped Thread as [untrusted](untrusted-programs.md). Nothing takes the mark away. If the Thread is marked already, nothing changes.
+
+Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`), it is Stopped (`NotStopped`), and the kernel can protect others from it (`NoProtection`).
 
 ## yield
 
@@ -286,7 +293,7 @@ Checks, in order:
 
 ## set_timer
 
-`set_timer(interrupts, number, nanoseconds)` asks for one signal from the [timer](devices.md#the-timer) after this time, instead of the one asked for before. 0 only ends that one.
+`set_timer(interrupts, number, nanoseconds)` asks for one signal from the [timer](devices.md#the-timer) after this time, instead of the one asked for before. 0 only ends that one. It returns the kernel's time: how many nanoseconds have passed since boot when the kernel was entered for this call, rounded down.
 
 Checks, in order: as for `acknowledge`, but `InvalidInterrupt` if the number is not 176.
 

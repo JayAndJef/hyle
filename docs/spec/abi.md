@@ -57,14 +57,16 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 | 30 | `use_share` | thread, shares, number |
 | 31 | `time_used` | shares, number |
 | 32 | `connect_device` | devices, place, space |
+| 33 | `distrust` | thread |
 | 0xd000 | `debug_write` | one byte |
 | 0xd001 | `debug_exit` | 0 for success, anything else for failure |
+| 0xd002 | `debug_forgotten` | none |
 
 `rights` has bit 0 for Read, bit 1 for Write and bit 2 for Extra. The kernel ignores the other bits, because asking for a right that does not exist is like asking for one the source lacks.
 
 `access` has the same three bits, and bit 3 for [Combine](address-spaces.md#access). Here an unknown bit is an error, because a program that asks for an access it does not get would only notice when it faults.
 
-The two debug calls need no capability, so they exist only in kernels that are built for tests, with the feature `testing`. In every other kernel they fail with `InvalidCall`. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result.
+The three debug calls need no capability, so they exist only in kernels that are built for tests, with the feature `testing`. In every other kernel they fail with `InvalidCall`. `debug_write` sends the byte to the serial port. `debug_exit` ends QEMU and is how a test reports its result. `debug_forgotten` returns how often the processor has [forgotten its guesses](untrusted-programs.md#what-the-kernel-does) since boot in `rdi`, and how often its buffers were cleared in `rsi`. If this call comes from a marked Thread, the first number counts the entry of this call, and the second one does not count the return from it. The second one stays 0 on a processor that needs no clearing.
 
 ## Messages
 
@@ -88,7 +90,7 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 
 `r12` becomes 0 so that a server that calls `reply_recv` in a loop does not send a capability by accident. A call ignores the registers for parts that it does not have, such as the label for `recv`.
 
-`wait` returns the bits in `rdi`, `port_in` the value that it has read, and `time_used` the time in nanoseconds. `message_of` returns the address in `rdi` and the value in `rsi`.
+`wait` returns the bits in `rdi`, `port_in` the value that it has read, `time_used` the time in nanoseconds, and `set_timer` the time since boot in nanoseconds. `message_of` returns the address in `rdi` and the value in `rsi`.
 
 ## Errors
 
@@ -128,6 +130,7 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 | 32 | `NotConnected` |
 | 33 | `InvalidDevice` |
 | 34 | `TooManyDevices` |
+| 35 | `NoProtection` |
 
 ## The first program
 
@@ -166,7 +169,7 @@ Every field is a 64-bit number, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6c6f_634f_5300_0006`: "locOS" and the version of this layout |
+| `magic` | `0x6c6f_634f_5300_0007`: "locOS" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
@@ -176,6 +179,7 @@ Every field is a 64-bit number, in this order:
 | `clock_rate` | How often the processor's counter counts in one second. Programs read it with `rdtsc`. The number comes from the processor, or from a measurement of 10 ms, which is not exact. It is never 0: the kernel does not start if it cannot find out |
 | `clock_is_steady` | 1 if the processor promises that the counter always runs at the same speed ("invariant TSC"). Otherwise 0 |
 | `iommu` | What limits [the reach of devices](device-spaces.md): 0 for nothing, 1 for an IOMMU of AMD, 2 for one of Intel |
+| `protection` | 1 if the kernel can protect others from [untrusted programs](untrusted-programs.md#if-the-processor-cannot-do-this). Otherwise 0 |
 | `pci` | 3 numbers that say where [the settings of the PCI devices](#the-settings-of-pci-devices) are. All are 0 if the firmware does not say it |
 | `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
 | `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
