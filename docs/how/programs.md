@@ -39,7 +39,7 @@ flowchart TB
 | `log` | Writes text of other programs to the serial port. With `cargo xtask run`, that is your own terminal. Keeps the last 64 KiB |
 | `clock` | Knows date and time, and wakes others after a pause |
 | `pci` | Finds the devices of the computer |
-| `disk` | Reads and writes blocks of 4,096 bytes. It knows nothing of files |
+| `disk` | Reads and writes blocks of 4,096 bytes. It knows nothing of files. If the disk is of the kind NVMe, the program `nvme` takes its place |
 | `files` | Makes files and folders out of blocks. `/bin` is in its own RAM. For `/usb`, it asks the program `stick`, and serves others until the answer comes |
 | `pipes` | Keeps what one program writes until another one reads it |
 | `power` | Restarts the computer, and switches it off |
@@ -58,6 +58,7 @@ If `terminal/2` crashes, `init` starts it again, together with `shell/2`. Whoeve
 
 ## Exact pages
 
+- [A file on a USB stick](usb-stick.md) shows how `files`, `stick` and `usb/1` work together.
 - [The first program](../spec/init.md) lists what each program may use, and what is stopped with it when it ends.
 - [The protocol for servers](../spec/protocol.md#rules-that-keep-servers-running) says why calls only go down.
 - [The root program](../design/root.md) is described from the inside in its own page.

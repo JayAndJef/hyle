@@ -17,6 +17,7 @@
 - [Memory](how/memory.md)
 - [Streams and pipes](how/pipes.md)
 - [From `edit` to the disk](how/edit-to-disk.md)
+- [A file on a USB stick](how/usb-stick.md)
 - [Who gets the processor](how/processor.md)
 - [What protects what](how/protection.md)
 - [How a program gets into the system](how/into-the-system.md)

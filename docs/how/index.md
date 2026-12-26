@@ -52,6 +52,7 @@ The [glossary](../spec/glossary.md) has all words.
 | When does a program really get its memory? | [Memory](memory.md) |
 | Does each pipe have a server of its own? | [Streams and pipes](pipes.md) |
 | What is lost in a power cut? | [From `edit` to the disk](edit-to-disk.md) |
+| When may I pull out a USB stick? | [A file on a USB stick](usb-stick.md) |
 | Can one program take all of the processor? | [Who gets the processor](processor.md) |
 | What can a mistake in a driver damage? | [What protects what](protection.md) |
 | How do the tools get into `/bin`, and what is the runtime? | [How a program gets into the system](into-the-system.md) |

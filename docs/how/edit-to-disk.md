@@ -30,6 +30,7 @@ sequenceDiagram
 | `edit` | First writes the whole text into `notes.new`, with up to 64 KiB in one request. Then it calls `rename` |
 | `files` | Knows files. A library in it, RedoxFS, decides which blocks change |
 | `disk` | Knows only blocks of 4,096 bytes. It copies them into RAM that the hardware may read, and sleeps |
+| `nvme` | Takes the place of `disk` if the disk is of the kind NVMe, as in most computers of today. `files` sees no difference |
 | Hardware | Fetches the blocks from there by itself, and interrupts when it has them. Steps 3 and 4 show it once. Each `write` and `flush` after them also ends with an interrupt |
 
 ## Why nothing breaks
