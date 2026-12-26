@@ -8,7 +8,7 @@ The kernel writes a few lines while the computer starts, and says why if it has 
 
 Until the first program runs, every line of the kernel appears on the screen, from the top down in white on black. The kernel clears the screen before its first line. If the screen is full, the text moves up by one row. The first program gets the memory of the screen, so after that the kernel leaves the screen alone, with one exception: [the computer stops](#if-the-computer-stops).
 
-**The kernel looks for the screen** directly after it has read the answers of the bootloader. The lines from before appear then. If it stops earlier, there is nothing on the screen but what the bootloader has left.
+**The kernel looks for the screen** directly after it has read the answers of the bootloader. The lines from before appear then. Rarely, the list of memory of the bootloader does not name the whole screen. Then they appear only when the kernel uses page tables of its own. If it stops earlier, there is nothing on the screen but what the bootloader has left.
 
 **Checking [the rules](invariants.md)** at the end of the start takes longer with more RAM. So the kernel writes `hyle: checking N MiB of RAM` before it, where N is the RAM that the bootloader lists as free, rounded down. After it comes `hyle: starting the first program`, which is always the last line of the start.
 
@@ -44,7 +44,7 @@ If there is no room for at least one old line, or there is none, the heading and
 
 Interrupts stay off, and the processor sleeps for ever.
 
-**If a fault or a panic comes while the kernel reports or draws,** it stops at once and draws nothing more. The reason is on the serial port already, because it goes there first.
+**If a fault, a panic, a non-maskable interrupt or a hardware error comes while the kernel reports or draws,** it stops at once and draws nothing more. Only the serial port gets a line about that, `ERROR fault or panic while reporting`. What the kernel was reporting is there already, because it goes there first.
 
 In a kernel with the feature `testing`, QEMU ends after the picture is complete.
 
