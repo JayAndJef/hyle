@@ -22,7 +22,7 @@ For each request:
 1. The answer is the SHA-256 of the byte 1 and the state.
 2. The new state is the SHA-256 of the byte 2, the old state, four new numbers of the processor and its counter.
 
-All inputs have a fixed length, and all numbers go in with the lowest byte first. So nobody can work out earlier or later answers from one answer. Somebody who learns the state cannot work out earlier ones. If the processor has no new number at the moment, or one that is 0, has all bits set or equals the one before, the counter alone goes in. The state is still secret then, so the answers stay good.
+All inputs have a fixed length, and all numbers go in with the lowest byte first. So nobody can work out earlier or later answers from one answer. Somebody who learns the state cannot work out earlier ones. Each of the four numbers is asked for once. If the processor has none at the moment, or one that is 0, has all bits set or equals the one before, 0 goes in instead. The others still count. Even if all four are missing, the state is still secret, so the answers stay good.
 
 ## Operations
 
