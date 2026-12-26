@@ -169,6 +169,8 @@ struct Taken {
 pub struct Booted {
     /// All objects, with the first Thread ready to run.
     pub core: Core,
+    /// That Thread. It comes from no Untyped, so nothing else is ever at this address.
+    pub first_thread: PhysAddr,
     /// The boot information, which lacks only the text.
     pub info: InfoPages,
     /// A top page table without any program.
@@ -351,6 +353,7 @@ pub fn prepare() -> Result<Booted, Failure> {
     check_all(&core).map_err(Failure::Rule)?;
     Ok(Booted {
         core,
+        first_thread: taken.thread,
         info,
         io_apics,
         iommus,

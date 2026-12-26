@@ -10,6 +10,7 @@ use kcore::calls;
 use kcore::device::{DeviceWork, Interrupt};
 use kcore::machine::PROGRAM_END;
 use kcore::ops::{Budget, Core, Progress};
+use kcore::text::LastWords;
 
 use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::debug_exit::{self, exit};
@@ -31,6 +32,8 @@ const STEPS: NonZeroU32 = NonZeroU32::new(64).unwrap();
 struct State {
     /// All kernel objects.
     core: Core,
+    /// The Thread of the first program. If nobody handles its fault, the computer stops.
+    first_thread: PhysAddr,
     /// The top page table that the CPU uses.
     loaded: PhysAddr,
     /// A top page table without any program.
@@ -59,6 +62,7 @@ pub fn start(booted: Booted) -> Registers {
     let state = unsafe { &mut *STATE.get() };
     let state = state.insert(State {
         core: booted.core,
+        first_thread: booted.first_thread,
         // Loading the first address space again does no harm.
         loaded: booted.kernel_table,
         kernel_table: booted.kernel_table,
@@ -131,7 +135,12 @@ impl State {
                 }
             }
             cause if cause < FAULT_COUNT as u64 => {
+                // Afterwards, no Thread is the current one.
+                let is_first = self.core.current() == Some(self.first_thread);
                 let is_told = self.core.fault(fault_words(registers));
+                if !is_told && is_first {
+                    stop_without_first(registers);
+                }
                 if !is_told {
                     report!("ERROR program stopped: {}", describe(registers));
                 }
@@ -308,6 +317,29 @@ const fn returnable(mut registers: Registers) -> Registers {
         registers.rip = PROGRAM_END;
     }
     registers
+}
+
+/// Stops the computer because nobody handles a fault of the first program. No other can go on
+/// for long without it. It can have left a reason in its registers.
+fn stop_without_first(registers: &Registers) -> ! {
+    let fault = describe(registers);
+    let texts = [
+        registers.rdi,
+        registers.rsi,
+        registers.rdx,
+        registers.r8,
+        registers.r9,
+        registers.r10,
+        registers.r12,
+        registers.r13,
+        registers.r14,
+        registers.r15,
+    ];
+    let stopped = "the first program has stopped";
+    match LastWords::new(registers.cause, registers.rax, &texts) {
+        Some(words) => stop!("ERROR program stopped: {fault}\nERROR {stopped}: {words}"),
+        None => stop!("ERROR program stopped: {fault}\nERROR {stopped}"),
+    }
 }
 
 /// Handles the debug calls, which exist only with the feature `testing`. Returns `false` if
