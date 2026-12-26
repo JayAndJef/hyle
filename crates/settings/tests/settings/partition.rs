@@ -99,6 +99,8 @@ fn a_damaged_line_with_this_name_is_a_mistake() {
         ("disk.partition".into(), Reason::NoSetting),
         (format!("Disk.Partition = {ONE}"), Reason::NoSetting),
         (format!("\tdisk.partition = {ONE}"), Reason::NoSetting),
+        // Some editors write a mark of the byte order first.
+        (format!("\u{feff}disk.partition = {ONE}"), Reason::NoSetting),
         (format!("disk.partition2 = {ONE}"), Reason::UnknownName),
         (long, Reason::LineTooLong),
     ] {
