@@ -1,1 +1,4 @@
 * text=auto
+
+# A library that the docs bring along. The gate `docs` compares its hash.
+/docs/pictures/mermaid.min.js -text -diff linguist-vendored

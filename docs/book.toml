@@ -11,3 +11,6 @@ create-missing = false
 # The path of the site on GitHub Pages. Only the page for wrong addresses uses it,
 # because it can appear at any depth. All other links are relative.
 site-url = "/locos-artificial/"
+# Pictures. All other files in `pictures` are copied as they are.
+additional-js = ["pictures/pictures.js"]
+additional-css = ["pictures/pictures.css"]
