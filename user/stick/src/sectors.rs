@@ -4,6 +4,10 @@
 //! **Nothing is ever written later than something that was written after it.** Only writes that
 //! directly follow each other, in time and on the stick, become one command. So the stick always
 //! has a state that the library has wanted, up to some point.
+//!
+//! **The mark "not clean" comes before every change, and leaves after the last one.** The library
+//! writes this mark too late for that: some changes come before it. So it is written here, and the
+//! mark of the library is ignored.
 
 use alloc::vec::Vec;
 
@@ -28,6 +32,20 @@ const ACCESSES: u32 = 256;
 
 /// The same for accesses to bytes, if they all go to the same sector.
 const SMALL_ACCESSES: u32 = 16_384;
+
+/// The bit that says "not clean" in the byte with the marks.
+const NOT_CLEAN: u8 = 1;
+
+/// The byte of the file system that says whether it was left cleanly.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    /// Where it is.
+    place: u64,
+    /// What it was when the library began.
+    before: u8,
+    /// Whether the stick has stored since then that the file system is not clean.
+    is_stored: bool,
+}
 
 /// Something that the cache knows about one of its pieces.
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +89,10 @@ pub(crate) struct Volume<L> {
     accesses: u32,
     /// The same for small ones.
     small: u32,
+    /// The mark for a file system that was not left cleanly.
+    mark: Mark,
+    /// Whether something was written that the stick can have in its cache only.
+    is_cached: bool,
     /// Why nothing works any more. The library tries again after some errors, and writes even
     /// while it is dropped. So an error stays until [`forget_failure`](Self::forget_failure).
     failed: Option<Failed>,
@@ -79,11 +101,12 @@ pub(crate) struct Volume<L> {
 }
 
 impl<L: Line> Volume<L> {
-    /// Takes the memory for the cache.
+    /// Takes the memory for the cache. `mark` is the place of the byte that says whether the file
+    /// system was left cleanly. [`begin`](Self::begin) comes next.
     ///
     /// # Errors
     /// [`Trouble::Memory`].
-    pub(crate) fn new(disk: Disk<L>, borders: Borders) -> Result<Self, Trouble> {
+    pub(crate) fn new(disk: Disk<L>, borders: Borders, mark: u64) -> Result<Self, Trouble> {
         let most = narrow(MOST_BYTES.into());
         let sector = narrow(borders.sector_size().into());
         Ok(Self {
@@ -105,9 +128,24 @@ impl<L: Line> Volume<L> {
             last: None,
             accesses: 0,
             small: 0,
+            mark: Mark {
+                place: mark,
+                before: 0,
+                is_stored: false,
+            },
+            is_cached: false,
             failed: None,
             has_written: false,
         })
+    }
+
+    /// Looks at the mark, before the library begins with the file system.
+    pub(crate) fn begin(&mut self) -> Result<(), Failed> {
+        let mut byte = [0];
+        self.read(self.mark.place, &mut byte)?;
+        [self.mark.before] = byte;
+        self.mark.is_stored = false;
+        Ok(())
     }
 
     /// Returns the way to the device.
@@ -174,10 +212,15 @@ impl<L: Line> Volume<L> {
         Ok(wanted)
     }
 
-    /// Writes bytes, now or a little later, but before everything that comes after them. All bytes
-    /// must lie in the file system.
+    /// Writes bytes for the library, now or a little later, but before everything that comes after
+    /// them. All bytes must lie in the file system. Before the first ones, it marks the file system
+    /// as not clean.
     pub(crate) fn write(&mut self, place: u64, bytes: &[u8]) -> Result<(), Failed> {
         self.check()?;
+        if place == self.mark.place && bytes.len() == 1 {
+            // The library writes its mark alone.
+            return Ok(());
+        }
         self.has_written = true;
         if !self.is_writable() {
             self.fail(Failed::Protected);
@@ -189,6 +232,42 @@ impl<L: Line> Volume<L> {
             self.fail(Failed::Command);
             return Err(Failed::Command);
         }
+        if !self.mark.is_stored {
+            self.write_mark(self.mark.before | NOT_CLEAN)?;
+            // Also if it was there already: a stick that has failed to store it returns it all the
+            // same.
+            self.store()?;
+            self.mark.is_stored = true;
+        }
+        self.write_bytes(place, bytes)
+    }
+
+    /// Stores everything that waits, and then marks the file system as clean, if it was so before.
+    pub(crate) fn mark_as_clean(&mut self) -> Result<(), Failed> {
+        self.check()?;
+        if !self.waiting.is_empty() || self.is_cached {
+            self.store()?;
+        }
+        if self.mark.is_stored && self.mark.before & NOT_CLEAN == 0 {
+            self.write_mark(self.mark.before)?;
+            self.store()?;
+            self.mark.is_stored = false;
+        }
+        Ok(())
+    }
+
+    /// Writes the byte with the marks, unless it is there already.
+    fn write_mark(&mut self, byte: u8) -> Result<(), Failed> {
+        let mut there = [0];
+        self.read(self.mark.place, &mut there)?;
+        if there == [byte] {
+            return Ok(());
+        }
+        self.write_bytes(self.mark.place, &[byte])
+    }
+
+    /// Writes bytes that lie in the file system.
+    fn write_bytes(&mut self, place: u64, bytes: &[u8]) -> Result<(), Failed> {
         let mut rest = bytes;
         let mut place = place;
         while !rest.is_empty() {
@@ -207,7 +286,9 @@ impl<L: Line> Volume<L> {
         self.check()?;
         self.write_waiting()?;
         let result = self.disk.store_cache();
-        self.note(result)
+        self.note(result)?;
+        self.is_cached = false;
+        Ok(())
     }
 
     /// Returns the error that has happened before.
@@ -455,6 +536,7 @@ impl<L: Line> Volume<L> {
         let result = span
             .ok_or(Failed::Command)
             .and_then(|span| self.disk.write(&self.borders, span, &self.waiting));
+        self.is_cached = true;
         self.note(result)?;
         self.waiting.clear();
         Ok(())

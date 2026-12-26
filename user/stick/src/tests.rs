@@ -19,6 +19,9 @@ use crate::sectors::Volume;
 use crate::transport::{Broken, Data, Status, Transport};
 use crate::trouble::Trouble;
 
+/// Where the byte with the marks is.
+const MARK: usize = 0x25;
+
 /// The way to a stick on paper, which takes a millisecond for each order.
 struct Wire {
     stick: Stick,
@@ -148,10 +151,14 @@ fn a_disk_writes_only_inside_of_the_borders() {
 }
 
 /// The bytes of a file system on 80 sectors, from sector 10 on.
+///
+/// The byte with the marks is where FAT16 has it, and is even at the start.
 fn volume(sector: usize, sectors: usize) -> Volume<Wire> {
     let disk = Disk::begin(Wire::new(sectors + 20, sector)).unwrap();
     let borders = Borders::of(10, sectors as u64, sector as u32);
-    Volume::new(disk, borders).unwrap()
+    let mut volume = Volume::new(disk, borders, MARK as u64).unwrap();
+    volume.begin().unwrap();
+    volume
 }
 
 #[test]
@@ -193,7 +200,9 @@ fn a_failure_stays() {
     assert_eq!(volume.read(0, &mut room), Err(Failed::Command));
     assert_eq!(volume.write(0, &room), Err(Failed::Command));
     assert_eq!(volume.store(), Err(Failed::Command));
-    assert_eq!(volume.line().stick.count(0x2a), 0);
+    // Only the mark was written before.
+    assert_eq!(volume.line().stick.count(0x2a), 1);
+    assert_eq!(volume.line().stick.unstored, 0);
     volume.forget_failure();
     assert_eq!(volume.read(0, &mut room), Ok(10));
     assert_eq!(room, old);
@@ -208,6 +217,35 @@ fn nothing_can_be_written_behind_the_end() {
     }
     assert_eq!(volume.write(102_399, &[5]), Ok(()));
     assert_eq!(volume.store(), Ok(()));
+}
+
+#[test]
+fn the_mark_is_stored_before_everything_else() {
+    let mut volume = volume(512, 100);
+    let old = volume.line().stick.bytes[10 * 512 + MARK];
+    assert_eq!(old & 1, 0);
+    let mark = |volume: &mut Volume<Wire>| volume.line().stick.bytes[10 * 512 + MARK];
+    // The library cannot write it.
+    volume.write(MARK as u64, &[old | 1]).unwrap();
+    volume.store().unwrap();
+    assert_eq!(mark(&mut volume), old);
+
+    volume.write(90 * 512, &[1; 512]).unwrap();
+    // The change still waits, and the mark does not.
+    assert_eq!(
+        (mark(&mut volume), volume.line().stick.unstored),
+        (old | 1, 0)
+    );
+    assert_eq!(volume.line().stick.count(0x2a), 1);
+    volume.write(MARK as u64, &[old]).unwrap();
+    volume.store().unwrap();
+    assert_eq!(mark(&mut volume), old | 1);
+
+    volume.mark_as_clean().unwrap();
+    assert_eq!((mark(&mut volume), volume.line().stick.unstored), (old, 0));
+    // The next change begins with the mark again.
+    volume.write(0, &[1; 5]).unwrap();
+    assert_eq!(mark(&mut volume), old | 1);
 }
 
 proptest! {
@@ -234,7 +272,13 @@ proptest! {
             let place = place.min(size - 1);
             let place = if aligned { place / 512 * 512 } else { place };
             let end = size.min(place + count);
-            if is_write {
+            if is_write && (place, end) == (MARK, MARK + 1) {
+                // The library cannot change this one.
+                prop_assert_eq!(volume.write(place as u64, &[byte]), Ok(()));
+            } else if is_write {
+                if volume.line().stick.count(0x2a) == 0 {
+                    model[MARK] |= 1;
+                }
                 model[place..end].fill(byte);
                 prop_assert_eq!(volume.write(place as u64, &model[place..end]), Ok(()));
             } else {
