@@ -15,7 +15,7 @@ use crate::world::{MS, Over, World, boot_disk, partition, run_with};
 
 const NONE_FITS: &str = "stick-disk: no stick has a partition for /home";
 const TWO_FIT: &str = "WARN stick-disk: two sticks fit, so Hyle uses none of them for /home";
-const UNKNOWN: &str =
+pub const UNKNOWN: &str =
     "WARN stick-disk: the stick 0781:5567 cannot be read, so Hyle uses none for /home";
 const DRIVER: &str =
     "WARN stick-disk: a driver for USB does not answer, so Hyle uses no stick for /home";
@@ -754,87 +754,6 @@ fn sticks_arrive_in_any_order_at_any_driver() {
         });
         assert_eq!(over.end, None);
     }
-}
-
-/// "Before it offers `disk`, it sends the chosen stick one SYNCHRONIZE CACHE, for 3 seconds at
-/// most. If less than 10 of the 20 seconds are left, it leaves this out."
-#[test]
-fn it_tries_the_command_for_the_cache_first() {
-    for (time, count) in [(0, 1), (9_500, 1), (10_500, 0), (18_000, 0)] {
-        let over = run_with(boot_disk(), 1, |world| {
-            let driver = Driver::new(&world, 51);
-            let stick = driver.plug(home(world.judge()));
-            async move {
-                world.sleep_until(time).await;
-                driver.look();
-                world.offered().await;
-                assert_eq!(stick.borrow().count(SYNCHRONIZE), count, "at {time}");
-            }
-        });
-        assert_eq!(over.end, None);
-    }
-}
-
-/// Starts with a stick that treats the first SYNCHRONIZE CACHE like this, and returns how long the
-/// decision has taken.
-async fn first_sync(world: &World, change: impl FnOnce(&mut Stick)) -> (Files, Handle, u64) {
-    let driver = Driver::new(world, 51);
-    let mut stick = home(world.judge());
-    change(&mut stick);
-    let stick = driver.plug(stick);
-    driver.look();
-    let files = Files::start(world, &stick).await;
-    let offered = world.judge().offered().unwrap();
-    (files, stick, offered / MS)
-}
-
-/// "Otherwise the first `flush` with a write before it would fail on every stick that hangs there."
-#[test]
-fn a_stick_that_hangs_at_the_first_try_never_gets_it_again() {
-    for cache in [Cache::Hangs, Cache::Refuses] {
-        let over = run_with(boot_disk(), 1, |world| async move {
-            let (files, stick, time) = first_sync(&world, |stick| stick.cache = cache).await;
-            let expected = if cache == Cache::Hangs {
-                2_900..3_200
-            } else {
-                0..100
-            };
-            assert!(expected.contains(&time), "{time} ms");
-            assert_eq!(stick.borrow().resets.len(), 1);
-            for _ in 0..3 {
-                files.assert_works().await;
-            }
-            assert_eq!(stick.borrow().count(SYNCHRONIZE), 1);
-            assert_eq!(stick.borrow().resets.len(), 1);
-        });
-        assert_eq!(over.end, None);
-    }
-}
-
-#[test]
-fn the_first_try_can_take_nearly_three_seconds() {
-    let over = run_with(boot_disk(), 1, |world| async move {
-        let slow = Trouble::Slow(Part::Status, 2_800);
-        let change = |stick: &mut Stick| stick.fail(SYNCHRONIZE, 0, 1, slow);
-        let (files, stick, time) = first_sync(&world, change).await;
-        assert!((2_800..3_000).contains(&time), "{time} ms");
-        assert!(stick.borrow().resets.is_empty());
-        files.assert_works().await;
-        assert_eq!(stick.borrow().count(SYNCHRONIZE), 2);
-    });
-    assert_eq!(over.end, None);
-}
-
-#[test]
-fn a_stick_can_miss_the_command_for_the_cache() {
-    let over = run_with(boot_disk(), 1, |world| async move {
-        let (files, stick, _) = first_sync(&world, |stick| stick.cache = Cache::Unknown).await;
-        for _ in 0..3 {
-            files.assert_works().await;
-        }
-        assert!(stick.borrow().resets.is_empty());
-    });
-    assert_eq!(over.end, None);
 }
 
 /// A stick that says at first that it has started again fits like every other one.

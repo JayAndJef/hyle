@@ -101,6 +101,17 @@ impl Kind {
                 Cache::Hangs,
                 Cache::Refuses,
             ]);
+            // Something small goes wrong before the decision.
+            if stick.cache == Cache::Works && random.one_in(3) {
+                let trouble = random.pick(&[
+                    Trouble::Fail(RESTARTED),
+                    Trouble::Fail(OTHER_ATTENTION),
+                    Trouble::Hang(Part::Status),
+                    Trouble::Slow(Part::Status, 2_500),
+                    Trouble::Slow(Part::Status, 3_500),
+                ]);
+                stick.fail(SYNCHRONIZE, 0, 1, trouble);
+            }
         }
         stick
     }
@@ -205,7 +216,11 @@ async fn make_trouble(
             return;
         }
         match random.below(24) {
-            0 | 1 => home.borrow_mut().restart(now()),
+            0 => home.borrow_mut().restart(now()),
+            1 => {
+                let format = random.pick(&[0x71, 0x73]);
+                home.borrow_mut().defer(now(), format, (3, 0x0c));
+            }
             2 => {
                 let mut stick = home.borrow_mut();
                 stick.lose_cache();
@@ -284,7 +299,8 @@ fn fail_somewhere(home: &Handle, random: &mut Random) {
     let mut trouble = match random.below(16) {
         0 | 1 => Trouble::Line(part),
         2 | 3 => Trouble::Lost(part),
-        4..=6 => Trouble::Fail(sense),
+        4 | 5 => Trouble::Fail(sense),
+        6 => Trouble::Deferred(random.pick(&[0x71, 0x73]), (3, 0x0c)),
         7 => Trouble::Hang(part),
         8 => Trouble::Slow(part, random.between(1, 12_000)),
         9 => Trouble::RefuseCommand,
@@ -306,15 +322,6 @@ fn fail_somewhere(home: &Handle, random: &mut Random) {
         let is_plain = matches!(trouble, Trouble::RefuseData(..) | Trouble::Less(_));
         if is_plain || part == Part::Data {
             trouble = Trouble::Lost(Part::Status);
-        }
-        // A stick that treats its very first SYNCHRONIZE CACHE like one that never carries it out
-        // cannot be told apart from it. The page accepts that.
-        let is_plain = matches!(
-            trouble,
-            Trouble::Line(_) | Trouble::Lost(_) | Trouble::Fail(_)
-        );
-        if !stick.has_synchronized() && !is_plain {
-            trouble = Trouble::Fail(RESTARTED);
         }
     }
     let times = if random.one_in(12) { 2 } else { 1 };

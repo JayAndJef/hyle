@@ -5,13 +5,11 @@
 
 use protocol::disk::DISK_FAILED;
 
-use crate::driver::Driver;
 use crate::files::Files;
-use crate::finding::home;
 use crate::image::Image;
 use crate::serving::{Served, serve, serve_image};
 use crate::stick::*;
-use crate::world::{MS, boot_disk, run_with};
+use crate::world::MS;
 
 #[test]
 fn what_is_stored_survives_a_power_cut() {
@@ -128,9 +126,19 @@ enum Event {
     Reset,
     /// The same, and the stick says that it was reset.
     LoudReset,
+    /// It says that it could not store an earlier write, in one of the two formats.
+    Deferred,
+    DeferredInTheOtherFormat,
 }
 
-const EVENTS: [Event; 4] = [Event::Restart, Event::Other, Event::Reset, Event::LoudReset];
+const EVENTS: [Event; 6] = [
+    Event::Deferred,
+    Event::DeferredInTheOtherFormat,
+    Event::Restart,
+    Event::Other,
+    Event::Reset,
+    Event::LoudReset,
+];
 
 /// Lets an event happen at a read.
 async fn happen(served: &Served, event: Event) {
@@ -143,6 +151,8 @@ async fn happen(served: &Served, event: Event) {
                 stick.lose_cache();
                 stick.attend(now, OTHER_ATTENTION);
             }
+            Event::Deferred => stick.defer(now, 0x71, (3, 0x0c)),
+            Event::DeferredInTheOtherFormat => stick.defer(now, 0x73, (4, 0x44)),
             Event::Reset => stick.fail(READ, 0, 1, Trouble::Lost(Part::Data)),
             Event::LoudReset => {
                 stick.tells_of_reset = true;
@@ -204,6 +214,8 @@ fn a_loss_of_nothing_does_not_fail_a_flush() {
 fn a_repeated_command_for_the_cache_proves_nothing() {
     let troubles = [
         Trouble::Fail(RESTARTED),
+        Trouble::Deferred(0x71, (3, 0x0c)),
+        Trouble::Deferred(0x73, UNKNOWN_COMMAND),
         Trouble::Line(Part::Command),
         Trouble::Lost(Part::Command),
         Trouble::Lost(Part::Status),
@@ -242,6 +254,8 @@ fn a_repeated_command_for_the_cache_proves_nothing() {
 fn a_repeated_write_is_not_lost() {
     for trouble in [
         Trouble::Fail(RESTARTED),
+        Trouble::Deferred(0x71, (3, 0x0c)),
+        Trouble::Deferred(0x73, UNKNOWN_COMMAND),
         Trouble::Line(Part::Data),
         Trouble::Lost(Part::Status),
         Trouble::Hang(Part::Data),
@@ -322,66 +336,8 @@ fn a_stick_that_cannot_store_its_cache() {
     }
 }
 
-/// The stick gets the command for the first time with a `flush`, because the search has taken long.
-fn serve_late<F>(cache: Cache, test: impl FnOnce(Served) -> F + 'static)
-where
-    F: Future<Output = ()> + 'static,
-{
-    let over = run_with(boot_disk(), 1, |world| {
-        let driver = Driver::new(&world, 51);
-        let mut stick = home(world.judge());
-        stick.cache = cache;
-        let stick = driver.plug(stick);
-        async move {
-            world.sleep_until(12_000).await;
-            driver.look();
-            let files = Files::start(&world, &stick).await;
-            assert_eq!(stick.borrow().count(SYNCHRONIZE), 0);
-            test(Served {
-                world,
-                driver,
-                stick,
-                files,
-            })
-            .await;
-        }
-    });
-    assert_eq!(over.end, None);
-}
-
-/// "Once is enough here: `stick-disk` recovers, never sends it again, and does not give the stick up
-/// for this."
-#[test]
-fn a_stick_that_never_stores_its_cache() {
-    for cache in [Cache::Hangs, Cache::Refuses] {
-        for has_write in [false, true] {
-            serve_late(cache, move |served| async move {
-                let Served { stick, files, .. } = &served;
-                if has_write {
-                    files.write(0, 1).await.unwrap();
-                }
-                let answer = files.flush().await;
-                // The recovery can have lost the cache.
-                let expected = if has_write { Err(DISK_FAILED) } else { Ok(()) };
-                assert_eq!(answer, expected, "{cache:?}");
-                if has_write {
-                    assert_eq!(stick.borrow().count(SYNCHRONIZE), 1);
-                }
-                for _ in 0..3 {
-                    files.assert_works().await;
-                }
-            });
-        }
-    }
-    serve_late(Cache::Unknown, |served| async move {
-        for _ in 0..3 {
-            served.files.assert_works().await;
-        }
-        assert!(served.stick.borrow().resets.is_empty());
-    });
-}
-
-/// "That holds only as long as the stick has never carried it out."
+/// "Whether the stick knows the command never changes later: if it fails, that is an error like any
+/// other."
 #[test]
 fn a_stick_that_stops_storing_its_cache_is_given_up() {
     let troubles = [
@@ -405,20 +361,6 @@ fn a_stick_that_stops_storing_its_cache_is_given_up() {
             },
         );
     }
-}
-
-/// Errors on the line are none of the two exceptions, so they count from the first time on.
-#[test]
-fn a_line_error_at_the_first_command_for_the_cache() {
-    serve_late(Cache::Works, |served| async move {
-        let Served { stick, files, .. } = &served;
-        files.write(0, 1).await.unwrap();
-        let trouble = Trouble::Lost(Part::Status);
-        stick.borrow_mut().fail(SYNCHRONIZE, 0, 1, trouble);
-        assert_eq!(files.flush().await, Err(DISK_FAILED));
-        files.assert_works().await;
-        assert!(stick.borrow().count(SYNCHRONIZE) >= 2);
-    });
 }
 
 /// A stick says that a write has worked, but that not everything has moved.

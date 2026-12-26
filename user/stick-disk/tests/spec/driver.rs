@@ -151,6 +151,7 @@ impl Driver {
     pub fn set_silent(&self, is_silent: bool) {
         let world = &self.0.world;
         world.judge().excuse(world.now(), "the driver is silent");
+        world.trace(|| format!("the driver is silent: {is_silent}"));
         self.0.is_silent.set(is_silent);
     }
 
@@ -331,6 +332,9 @@ impl Driver {
         let last = self.0.orders.borrow().last().map(|(_, order)| order.number);
         assert!(last < Some(order.number), "the numbers of orders grow");
         self.0.orders.borrow_mut().push((now, *order));
+        self.0
+            .world
+            .trace(|| format!("driver {} gets {order:?}", self.0.number));
         let devices = self.0.devices.borrow();
         let device = devices.iter().find(|device| device.number == order.device);
         device
@@ -445,6 +449,7 @@ impl Driver {
         if reply.ending == Ending::Worked && matches!(order.task, Task::Receive { .. }) {
             buffer.write(0, &reply.bytes).unwrap();
         }
+        world.trace(|| format!("{:?} with {} bytes", reply.ending, reply.moved));
         stick.borrow_mut().is_heard(order.task, &reply, world.now());
         let done = Request::Done {
             order: order.number.get(),

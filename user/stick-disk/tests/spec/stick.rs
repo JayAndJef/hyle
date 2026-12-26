@@ -19,13 +19,15 @@ pub const MODE_SENSE: u8 = 0x1a;
 pub const READ_CAPACITY: u8 = 0x25;
 pub const READ: u8 = 0x28;
 pub const WRITE: u8 = 0x2a;
-/// No real command: a [`READ`] of the table, once the server has chosen a stick. For a fault, it is
+/// No real command: a [`READ`] of the table, once the server has chosen a stick and tried its cache. For a fault, it is
 /// another one than a read of blocks.
 pub const READ_TABLE: u8 = 0xff;
 pub const SYNCHRONIZE: u8 = 0x35;
 
 /// The key and the code of a reason.
 pub type Sense = (u8, u8);
+/// What the stick says if nothing was wrong, with the usual format.
+const NOTHING: (u8, Sense) = (0x70, (0, 0));
 pub const RESTARTED: Sense = (6, 0x29);
 pub const CARD_CHANGED: Sense = (6, 0x28);
 pub const OTHER_ATTENTION: Sense = (6, 0x2a);
@@ -65,6 +67,9 @@ pub enum Trouble {
     RefuseStatus(usize),
     /// The command fails with this reason. A write can have stored a part.
     Fail(Sense),
+    /// An earlier write has failed after all, and this command is not carried out. The first number
+    /// is the code of the format, `0x71` or `0x73`.
+    Deferred(u8, Sense),
     /// The status is this one, whatever has happened.
     Status(u8),
     /// The status is 0, but says that so many bytes have not moved.
@@ -128,6 +133,7 @@ struct Ends {
     count: u64,
     tag: u32,
     sense: Option<Sense>,
+    format: u8,
     trouble: Option<Trouble>,
     /// How many bytes have not moved.
     left: usize,
@@ -184,7 +190,8 @@ pub struct Stick {
     /// How many thousandths of a second each order takes.
     pub pace: u64,
     /// Reasons that the next commands get, before they do anything.
-    attentions: Vec<Sense>,
+    /// Each with the code of its format.
+    attentions: Vec<(u8, Sense)>,
     /// Whether it loses its cache at a reset, and whether it says that there was one.
     pub loses_at_reset: bool,
     pub tells_of_reset: bool,
@@ -202,9 +209,9 @@ pub struct Stick {
     phase: Phase,
     is_sending_halted: bool,
     is_receiving_halted: bool,
-    sense: Sense,
+    sense: (u8, Sense),
     /// The reason that the server has got, but not yet its status.
-    said: Option<Sense>,
+    said: Option<(u8, Sense)>,
     pub commands: Vec<Command>,
     pub orders: usize,
     pub resets: Vec<u64>,
@@ -213,6 +220,8 @@ pub struct Stick {
     /// Whether it has ever carried out SYNCHRONIZE CACHE, and whether it must not get it again.
     has_synchronized: bool,
     is_sync_forbidden: bool,
+    /// How often it has not answered in time to SYNCHRONIZE CACHE.
+    silent_syncs: usize,
     pub is_gone: bool,
     pub left: Option<(u64, Left)>,
 }
@@ -256,7 +265,7 @@ impl Stick {
             phase: Phase::Command,
             is_sending_halted: false,
             is_receiving_halted: false,
-            sense: (0, 0),
+            sense: NOTHING,
             said: None,
             commands: Vec::new(),
             orders: 0,
@@ -264,6 +273,7 @@ impl Stick {
             unread: None,
             has_synchronized: false,
             is_sync_forbidden: false,
+            silent_syncs: 0,
             is_gone: false,
             left: None,
         }
@@ -290,14 +300,21 @@ impl Stick {
     /// The next command gets this reason, and does nothing.
     pub fn attend(&mut self, now: u64, sense: Sense) {
         self.judge.excuse(now, format!("sense {sense:x?} is due"));
-        self.attentions.push(sense);
+        self.attentions.push((0x70, sense));
     }
 
     /// The stick starts again by itself. It loses its cache, and says so.
     pub fn restart(&mut self, now: u64) {
         self.judge.excuse(now, "the stick starts again");
         self.lose_cache();
-        self.attentions.insert(0, RESTARTED);
+        self.attentions.insert(0, (0x70, RESTARTED));
+    }
+
+    /// The stick cannot store what is in its cache, and says so with the next command.
+    pub fn defer(&mut self, now: u64, format: u8, sense: Sense) {
+        self.judge.excuse(now, "an earlier write fails");
+        self.lose_cache();
+        self.attentions.push((format, sense));
     }
 
     /// Somebody puts another card into the reader. The server must not write to it.
@@ -306,7 +323,7 @@ impl Stick {
         self.lose_cache();
         self.home = None;
         self.disk = disk;
-        self.attentions.push(CARD_CHANGED);
+        self.attentions.push((0x70, CARD_CHANGED));
     }
 
     /// The next reset or sense key 6 comes together with this other card. The stick does not say so.
@@ -425,7 +442,7 @@ impl Stick {
         self.phase = Phase::Command;
         self.is_sending_halted = false;
         self.is_receiving_halted = false;
-        self.sense = (0, 0);
+        self.sense = NOTHING;
         self.first_command = None;
         self.unread = None;
     }
@@ -620,7 +637,8 @@ impl Stick {
         });
         let since = now - *self.first_command.get_or_insert(now);
 
-        let is_table = code == READ && self.disk.is_table(first) && self.judge.offered().is_some();
+        let has_first = self.judge.offered().is_some() || self.count(SYNCHRONIZE) > 0;
+        let is_table = code == READ && self.disk.is_table(first) && has_first;
         let trouble = self.next_trouble(if is_table { READ_TABLE } else { code }, now);
         if let Some(reply) = self.disturb(Part::Command, trouble, true) {
             return reply;
@@ -638,6 +656,7 @@ impl Stick {
             count,
             tag,
             sense: None,
+            format: 0x70,
             trouble,
             left: 0,
         };
@@ -647,15 +666,22 @@ impl Stick {
                 ends.trouble = None;
                 self.lose_cache();
                 self.swap();
-                Err(sense)
+                Err((0x70, sense))
+            }
+            Some(Trouble::Deferred(format, sense)) => {
+                ends.trouble = None;
+                self.lose_cache();
+                self.swap();
+                Err((format, sense))
             }
             Some(Trouble::Fail(sense)) if self.attentions.is_empty() => {
-                self.carry_out(&ends, since).and(Err(sense))
+                self.carry_out(&ends, since).and(Err((0x70, sense)))
             }
             _ => self.carry_out(&ends, since),
         };
-        let data = result.unwrap_or_else(|sense| {
+        let data = result.unwrap_or_else(|(format, sense)| {
             ends.sense = Some(sense);
+            ends.format = format;
             Vec::new()
         });
         self.phase = if length == 0 {
@@ -762,7 +788,7 @@ impl Stick {
 
     /// Whether the card was changed, and the stick will say so instead of doing anything.
     fn is_another_card(&self) -> bool {
-        self.was_home && self.home.is_none() && self.attentions.contains(&CARD_CHANGED)
+        self.was_home && self.home.is_none() && self.attentions.contains(&(0x70, CARD_CHANGED))
     }
 
     fn check_sync(&self) {
@@ -781,15 +807,21 @@ impl Stick {
             !self.is_sync_forbidden,
             "SYNCHRONIZE CACHE again, although it has hung there"
         );
+        self.judge.ask_for_cache();
         self.check_table_read("stored blocks");
     }
 
     /// Carries out a command, and returns what it sends.
-    fn carry_out(&mut self, ends: &Ends, since: u64) -> Result<Vec<u8>, Sense> {
+    fn carry_out(&mut self, ends: &Ends, since: u64) -> Result<Vec<u8>, (u8, Sense)> {
         if ends.code == REQUEST_SENSE {
-            let (key, code) = std::mem::take(&mut self.sense);
+            let (format, (key, code)) = std::mem::replace(&mut self.sense, NOTHING);
             let mut data = vec![0; 18];
-            (data[0], data[2], data[7], data[12]) = (0x70, key, 10, code);
+            data[0] = format;
+            if format < 0x72 {
+                (data[2], data[7], data[12]) = (key, 10, code);
+            } else {
+                (data[1], data[2], data[7]) = (key, code, 10);
+            }
             return Ok(data);
         }
         if ends.code == INQUIRY {
@@ -803,10 +835,10 @@ impl Stick {
             return Err(self.attentions.remove(0));
         }
         if self.card_after.is_none_or(|after| since < after * MS) {
-            return Err(NO_CARD);
+            return Err((0x70, NO_CARD));
         }
         if self.ready_after.is_none_or(|after| since < after * MS) {
-            return Err(NOT_READY_YET);
+            return Err((0x70, NOT_READY_YET));
         }
         let all = ends.first..ends.first + ends.count;
         match ends.code {
@@ -823,12 +855,14 @@ impl Stick {
                     15, 0, flags, 0, 0x1c, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 ])
             }
-            READ if all.clone().any(|sector| self.bad_sectors.contains(&sector)) => Err(UNREADABLE),
+            READ if all.clone().any(|sector| self.bad_sectors.contains(&sector)) => {
+                Err((0x70, UNREADABLE))
+            }
             READ => {
                 // What was read twice in pieces counts once it has arrived as a whole.
                 Ok(all.flat_map(|sector| self.visible(sector)).collect())
             }
-            WRITE if self.is_protected => Err(PROTECTED),
+            WRITE if self.is_protected => Err((0x70, PROTECTED)),
             WRITE => Ok(Vec::new()),
             SYNCHRONIZE => match self.cache {
                 Cache::Works => {
@@ -840,9 +874,9 @@ impl Stick {
                     Ok(Vec::new())
                 }
                 Cache::Hangs => Ok(Vec::new()),
-                Cache::Unknown | Cache::Refuses => Err(UNKNOWN_COMMAND),
+                Cache::Unknown | Cache::Refuses => Err((0x70, UNKNOWN_COMMAND)),
             },
-            _ => Err(UNKNOWN_COMMAND),
+            _ => Err((0x70, UNKNOWN_COMMAND)),
         }
     }
 
@@ -957,7 +991,7 @@ impl Stick {
             left = 36;
         }
         if let Some(sense) = ends.sense {
-            self.sense = sense;
+            self.sense = (ends.format, sense);
         }
         self.phase = if is_wrong {
             Phase::Lost("the status was wrong")
@@ -993,9 +1027,10 @@ impl Stick {
         };
         let is_refused =
             reply.ending == Ending::Refused && matches!(task, Task::Send { bytes: 31 });
-        if last.code == SYNCHRONIZE && (is_refused || reply.ending == Ending::TookTooLong) {
-            // "`stick-disk` recovers, never sends it again."
-            self.is_sync_forbidden |= !self.has_synchronized;
+        if last.code == SYNCHRONIZE && self.judge.offered().is_none() {
+            // "It does not know it, and never gets it again."
+            self.silent_syncs += usize::from(reply.ending == Ending::TookTooLong);
+            self.is_sync_forbidden |= is_refused || self.silent_syncs == 2;
         }
         let is_status = reply.ending == Ending::Worked
             && reply.bytes.len() == 13
@@ -1020,16 +1055,32 @@ impl Stick {
             }
         }
         if last.code == REQUEST_SENSE && reply.bytes.len() == 18 {
-            self.said = Some((reply.bytes[2] & 0xf, reply.bytes[12]));
-        } else if let Some(sense) = self.said.take_if(|_| is_status && reply.bytes[12] == 0) {
+            let (format, bytes) = (reply.bytes[0], &reply.bytes);
+            let sense = if format < 0x72 {
+                (bytes[2] & 0xf, bytes[12])
+            } else {
+                (bytes[1] & 0xf, bytes[2])
+            };
+            self.said = Some((format, sense));
+        } else if let Some((format, sense)) =
+            self.said.take_if(|_| is_status && reply.bytes[12] == 0)
+        {
+            let failed = self.commands.iter().rev();
+            let failed = failed
+                .map(|command| command.code)
+                .find(|code| *code != REQUEST_SENSE);
+            if failed == Some(SYNCHRONIZE) && sense == UNKNOWN_COMMAND {
+                self.is_sync_forbidden |= self.judge.offered().is_none();
+            }
             if sense != (0, 0) {
                 self.judge
                     .excuse(now, format!("the stick has said {sense:x?}"));
             }
-            if sense.0 == 6 {
+            let is_deferred = matches!(format, 0x71 | 0x73);
+            if sense.0 == 6 || is_deferred {
                 self.must_read_table();
             }
-            if self.was_home && (sense == CARD_CHANGED || sense == NO_CARD) {
+            if self.was_home && !is_deferred && (sense == CARD_CHANGED || sense == NO_CARD) {
                 self.judge
                     .kill(now, format!("the stick has said {sense:x?}"));
             }
@@ -1062,13 +1113,13 @@ impl Stick {
         self.phase = Phase::Command;
         self.is_sending_halted = false;
         self.is_receiving_halted = false;
-        self.sense = (0, 0);
+        self.sense = NOTHING;
         if self.loses_at_reset {
             self.lose_cache();
         }
         self.swap();
         if self.tells_of_reset {
-            self.attentions.insert(0, RESTARTED);
+            self.attentions.insert(0, (0x70, RESTARTED));
         }
         Reply::new(Ending::Worked, 0)
     }
@@ -1096,11 +1147,6 @@ impl Stick {
 
     pub fn sector_size(&self) -> usize {
         self.disk.sector
-    }
-
-    /// Whether the server knows that this stick can store its cache.
-    pub fn has_synchronized(&self) -> bool {
-        self.has_synchronized
     }
 
     pub fn is_home(&self) -> bool {

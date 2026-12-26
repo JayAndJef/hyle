@@ -49,7 +49,9 @@ pub async fn ask(world: &World, number: u64, request: Request) -> Result<Answer,
     world.runs(number).await;
     let since = world.now();
     world.judge().wait(number, since);
+    world.trace(|| format!("{number} asks {request:?}"));
     let answer = world.ask(number, request).await;
+    world.trace(|| format!("{number} hears {answer:?}"));
     world.judge().stop_waiting(number);
     if world.had_clock_since(since) {
         // "Nobody waits for longer than 20 seconds."
