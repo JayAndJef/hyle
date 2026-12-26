@@ -11,7 +11,7 @@ A microkernel in Rust for 64-bit x86, in the style of seL4. Parts of it are form
 
 ## Build and run
 
-**[Try it in your browser](https://jayandjef.github.io/hyle/try/)**, or build it yourself. You need `rustup`, `git`, a C linker, `xorriso` and `qemu-system-x86_64`.
+**[Try it in your browser](https://jayandjef.github.io/hyle/try/)**, or build it yourself. You need `rustup`, `git`, a C linker, `xorriso` and `qemu-system-x86_64`. The tests also need `sfdisk`, `dosfstools` and `mtools`.
 
 ```sh
 cargo xtask run
