@@ -1,8 +1,8 @@
-<img width="484" alt="image" src="https://github.com/user-attachments/assets/ed168ce7-958d-4af1-910c-6bfe64213029" />
-
 # Hyle
 
 A microkernel in Rust for 64-bit x86, in the style of seL4. Parts of it are formally verified, but the kernel as a whole is not.
+
+[![The shell of Hyle: a pipe, a crash that ends only one program, and the servers in the list of ps](docs/pictures/shell.png)](https://jayandjef.github.io/hyle/try/)
 
 ## Build and run
 
