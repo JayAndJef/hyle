@@ -327,6 +327,33 @@ fn a_loss_after_a_flush_that_has_worked() {
 }
 
 #[test]
+fn a_question_for_the_reason_that_fails() {
+    // The stick needs a reset then, and nobody knows how the read has ended.
+    for misstep in [Misstep::Refuses, Misstep::Line, Misstep::TooLong] {
+        let world = World::with(home());
+        {
+            let mut world = world.borrow_mut();
+            let files = world.files();
+            files.then(move |world| {
+                let stick = world.stick();
+                stick.reasons_at.insert(stick.commands.len(), (3, 0x11));
+                // The command, its data, clearing the endpoint, the status, and then the question.
+                stick.missteps.insert(stick.orders + 4, misstep);
+            });
+            files.read(1, 1, 1);
+            files.finish(1);
+            files.ask(Request::Flush);
+        }
+        assert_eq!(run(&world), SERVED);
+        let mut world = world.borrow_mut();
+        assert_eq!(world.stick().missteps.len(), 0);
+        assert_eq!(world.stick().resets, 1, "{misstep:?}");
+        let expected = [Ok(Answer::BeginRead), Ok(Answer::Finish), Ok(Answer::Flush)];
+        assert_eq!(world.files().answers(), expected, "{misstep:?}");
+    }
+}
+
+#[test]
 fn a_reason_that_nobody_can_read_can_be_the_loss_of_a_write() {
     // The form 0x72 is another one than Hyle has asked for.
     for form in [0, 0x72] {

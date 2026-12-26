@@ -255,7 +255,8 @@ impl World {
     /// Ends the file server, and starts another one.
     pub fn next_files(&mut self) {
         self.end(self.files);
-        self.files += 1;
+        // No other program has such a number.
+        self.files += 1_000;
         self.add(self.files).ask(disk::Request::Buffer);
     }
 
