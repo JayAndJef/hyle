@@ -6,6 +6,7 @@
 
 - FAT has no protection against a stick that is pulled out during a write.
 - Writing is slow on file systems with small clusters. The library writes the table after each cluster, so few writes can be joined.
+- If somebody changes the card in a reader during a write, and the stick's reason for the error gets lost on the way too, the write is repeated on the new card.
 - Without the server `clock`, a driver that hangs is noticed only when the next message comes.
 
 ## The layers

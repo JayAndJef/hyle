@@ -163,6 +163,72 @@ fn a_file_system_without_partitions() {
     works(with_area(bytes, 0));
 }
 
+/// A file system in sector 0 that has room for `SIZE` sectors, and a table with this entry. Behind
+/// the file system is junk.
+fn with_both(entry: Entry) -> Vec<u8> {
+    let mut bytes = usual_bytes();
+    bytes.extend(pattern(SIZE as usize * 512, 7));
+    write_mbr(&mut bytes, &[entry]);
+    bytes
+}
+
+/// "If a partition shares sectors with the file system of sector 0, `stick` does not use the stick at
+/// all." Whatever the partition is for.
+#[test]
+fn an_old_file_system_before_the_partitions() {
+    let places = [
+        (1, 1),
+        (1, u32::MAX),
+        (2_048, SIZE),
+        (63, 100),
+        (SIZE - 1, 1),
+    ];
+    let kinds = [0x01, 0x05, 0x06, 0x07, 0x0c, 0x0f, 0x83, 0xee, 0xef];
+    let sticks = places.into_iter().flat_map(move |(first, count)| {
+        kinds.into_iter().map(move |kind| {
+            let bytes = with_both(Entry { kind, first, count });
+            with_area(bytes, 0)
+        })
+    });
+    all_are_refused(sticks);
+    // The new file system is there, and somebody uses it.
+    let mut bytes = with_both(Entry {
+        kind: 0x0c,
+        first: 2_048,
+        count: SIZE,
+    });
+    put(&mut bytes, 2_048 * 512, &usual_bytes());
+    let mut second = bytes.clone();
+    // Also if it is not the first entry, and if the computer starts from it.
+    second.copy_within(446..462, 494);
+    second[446..462].fill(0);
+    second[494] = 0x80;
+    all_are_refused([bytes, second].map(|bytes| with_area(bytes, 0)).into_iter());
+}
+
+/// "Two things do not count: a partition that begins at sector 0 […], and a table in which one of the
+/// four entries begins with another byte than 0 or `0x80`". An empty entry is no partition, and one
+/// behind the file system shares nothing.
+#[test]
+fn a_file_system_with_a_table_that_does_not_matter() {
+    for (kind, first, count) in [
+        (0x0c, 0, SIZE),
+        (0x0c, SIZE, 100),
+        (0x0c, 2_048, 0),
+        (0, 2_048, SIZE),
+    ] {
+        works(with_area(with_both(Entry { kind, first, count }), 0));
+    }
+    for (entry, start) in [(0, 0x81), (1, 0xeb), (2, 1), (3, 0x7f)] {
+        let mut bytes = with_both(Entry {
+            kind: 0x0c,
+            first: 2_048,
+            count: SIZE,
+        });
+        bytes[446 + entry * 16] = start;
+        works(with_area(bytes, 0));
+    }
+}
 /// "Then it is the first partition of the type […] ("basic data") or […] ("Linux filesystem") whose
 /// first sector begins a FAT file system." "The partition for EFI does not count".
 #[test]

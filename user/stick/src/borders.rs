@@ -20,6 +20,9 @@ const ENTRIES: usize = 446;
 /// How many bytes each of them has.
 const ENTRY: usize = 16;
 
+/// With what an entry begins: "start from here", or not. Anything else is no table.
+const STARTS: [u8; 2] = [0, 0x80];
+
 /// The type in an MBR that means "this disk has a GPT".
 const HAS_GPT: u8 = 0xee;
 
@@ -104,7 +107,8 @@ impl Partitions {
 impl Borders {
     /// Looks for a file system: at the start of the stick, and then in the partitions, in the order
     /// of the table. The first one counts, also if it turns out to be damaged. If two partitions
-    /// share sectors, there is none, because writing to one could destroy the other.
+    /// share sectors, there is none, because writing to one could destroy the other. The same goes
+    /// for a partition and a file system at the start of the stick.
     pub(crate) fn find(disk: &mut Disk<impl Line>) -> Result<(Self, Shape), NotFound> {
         let mut buffer = [0; LARGEST_SECTOR];
         let sector_size = usize::try_from(disk.sector_size()).unwrap_or(0);
@@ -120,7 +124,12 @@ impl Borders {
             count: disk.count(),
         };
         if let Some(boot) = Boot::read(sector) {
-            return Self::around(disk, all, &boot).map_err(NotFound::Trouble);
+            let (borders, shape) = Self::around(disk, all, &boot).map_err(NotFound::Trouble)?;
+            // Somebody can have formatted the whole stick first, and made partitions later.
+            if has_partition_within(sector, borders.count) {
+                return Err(NotFound::Trouble(Trouble::Shared));
+            }
+            return Ok((borders, shape));
         }
         // Nothing but another reason if nothing else is found.
         let mut trouble = Trouble::NoFileSystem;
@@ -199,26 +208,41 @@ impl Borders {
     }
 }
 
+/// Returns the type and the place of each entry in a table of the kind MBR. `sector` is the first
+/// one of the stick. Without the mark of a table, there are none.
+fn entries(sector: &[u8]) -> impl Iterator<Item = (&[u8; ENTRY], u8, Place)> + Clone {
+    let has_mark = sector.get(510..512) == Some(&[0x55, 0xaa]);
+    let entries = sector.get(ENTRIES..510).filter(|_| has_mark);
+    let (entries, _) = entries.unwrap_or_default().as_chunks::<ENTRY>();
+    entries.iter().filter_map(|entry| {
+        let place = Place {
+            first: number_32(entry, 8)?.into(),
+            count: number_32(entry, 12)?.into(),
+        };
+        Some((entry, *entry.get(4)?, place))
+    })
+}
+
+/// Returns whether the first sector also has a table with a partition that begins in the first
+/// `count` sectors, but not at the first one. That one would be the file system itself.
+fn has_partition_within(sector: &[u8], count: u64) -> bool {
+    let mut all = entries(sector);
+    let is_table = all.clone().all(|(entry, ..)| STARTS.contains(&entry[0]));
+    is_table
+        && all.any(|(_, kind, place)| {
+            kind != EMPTY && place.count > 0 && (1..count).contains(&place.first)
+        })
+}
+
 impl Partitions {
     /// Reads the table. `sector` is the first one of the stick.
     fn read(disk: &mut Disk<impl Line>, sector: &[u8]) -> Result<Self, NotFound> {
-        if sector.get(510..512) != Some(&[0x55, 0xaa]) {
-            return Ok(Self::default());
-        }
-        let entries = sector.get(ENTRIES..510).unwrap_or_default();
-        let (entries, _) = entries.as_chunks::<ENTRY>();
-        let entries = entries.iter().filter_map(|entry| {
-            let place = Place {
-                first: number_32(entry, 8)?.into(),
-                count: number_32(entry, 12)?.into(),
-            };
-            Some((*entry.get(4)?, place))
-        });
-        if entries.clone().any(|(kind, _)| kind == HAS_GPT) {
+        let entries = entries(sector);
+        if entries.clone().any(|(_, kind, _)| kind == HAS_GPT) {
             return Self::read_long(disk);
         }
         let mut partitions = Self::default();
-        for (kind, place) in entries {
+        for (_, kind, place) in entries {
             // One without sectors covers nothing. An extended one counts as a whole: it contains
             // others, and Hyle uses none of them.
             let Some(more) = place.count.checked_sub(1).filter(|_| kind != EMPTY) else {
