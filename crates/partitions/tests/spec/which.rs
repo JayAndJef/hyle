@@ -93,6 +93,40 @@ fn a_mark_alone_is_not_enough() {
     }
 }
 
+/// "The number 0 names nothing: no disk and no partition fits it."
+#[test]
+fn the_number_0_fits_nothing() {
+    for sector_size in SECTOR_SIZES {
+        let good = Table::usual(sector_size);
+        // The partition of Hyle has the number 0 itself, and nothing else is wrong.
+        let mut table = good.clone();
+        table.entries[1].id = [0; 16];
+        check_unused(&table, partition([0; 16]));
+        // It is the only one in the list, so there are no empty places with this number.
+        let mut table = Table::smallest(sector_size);
+        table.entries[0].id = [0; 16];
+        check_unused(&table, partition([0; 16]));
+        // The disk has the number 0.
+        for good in [good, Table::smallest(sector_size)] {
+            let mut table = good.clone();
+            table.header.disk = [0; 16];
+            check_unused(&table, boot_disk([0; 16]));
+            check_unused(&table, boot_disk(DISK));
+            // Only `partition` counts here, so the number of the disk does not matter.
+            let ours = good.entries.iter().find(|entry| entry.id == OURS);
+            check_used(&table, partition(OURS), ours.expect("it is there"));
+        }
+    }
+    // One bit is enough to be another number.
+    let mut id = [0; 16];
+    id[15] = 1;
+    let mut table = Table::usual(512);
+    table.entries[1].id = id;
+    table.header.disk = id;
+    check_used(&table, partition(id), &table.entries[1]);
+    check_used(&table, boot_disk(id), &table.entries[1]);
+}
+
 /// "The one with this number, if it is marked."
 #[test]
 fn a_number_alone_is_not_enough() {

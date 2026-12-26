@@ -122,6 +122,11 @@ pub struct Table {
     pub entries: Vec<Entry>,
     /// Something that looks like an entry, so many bytes behind the start of the first one.
     pub rest: Option<(usize, Entry)>,
+    /// Bytes of sector 0, of the header and of the list that are different: where, and what is
+    /// there. The checksums cover them, if they lie in the part with a checksum.
+    pub sector_0_bytes: Vec<(usize, u8)>,
+    pub header_bytes: Vec<(usize, u8)>,
+    pub list_bytes: Vec<(usize, u8)>,
     /// These bits of the checksum of the header are turned around.
     pub header_error: u32,
     /// Whether the checksum of the header stops at the end of its sector, even if the header says
@@ -131,6 +136,16 @@ pub struct Table {
     pub list_error: u32,
     /// Whether the disk has a second copy at its end.
     pub has_copy: bool,
+}
+
+/// Puts single bytes into others, and makes room for them first.
+fn change(bytes: &mut Vec<u8>, changes: &[(usize, u8)]) {
+    for (place, byte) in changes {
+        if bytes.len() <= *place {
+            bytes.resize(place + 1, 0);
+        }
+        bytes[*place] = *byte;
+    }
 }
 
 impl Table {
@@ -157,6 +172,9 @@ impl Table {
             },
             entries: Vec::new(),
             rest: None,
+            sector_0_bytes: Vec::new(),
+            header_bytes: Vec::new(),
+            list_bytes: Vec::new(),
             header_error: 0,
             sum_stops: false,
             list_error: 0,
@@ -239,6 +257,7 @@ impl Table {
         bytes.extend_from_slice(&sum.to_le_bytes());
         assert_eq!(bytes.len(), 92);
         bytes.resize(self.sector_size as usize, 0);
+        change(&mut bytes, &self.header_bytes);
         // A header can say that it goes on behind its sector.
         let size = (header.size as usize).min(16_384);
         let mut whole = bytes.clone();
@@ -279,6 +298,7 @@ impl Table {
         if let Some((from, entry)) = self.rest {
             entry.write(&mut list[from..]);
         }
+        change(&mut list, &self.list_bytes);
         // The second copy, unless the test has put it where the first one is.
         let copy = header.second.checked_sub(self.list_sectors());
         let end = u128::from(header.list) + u128::from(self.list_sectors());
@@ -292,6 +312,7 @@ impl Table {
             let used = list.len().min(446);
             first[..used].copy_from_slice(&list[..used]);
         }
+        change(&mut first, &self.sector_0_bytes);
         disk.write(0, &first);
 
         let used = usize::try_from(self.list_size()).expect("64 bits");
