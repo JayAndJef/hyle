@@ -22,6 +22,12 @@ use runtime::stand_in::{Client, StandIn};
 /// The number of the server as a program.
 const SERVER: u64 = 5;
 
+/// Switches a device on that has its messages in a table.
+const TABLE: Request = Request::SwitchOn {
+    address: 0,
+    value: 0,
+};
+
 /// Places in the settings.
 const COMMAND: usize = 0x04;
 const STATUS: usize = 0x06;
@@ -366,7 +372,7 @@ fn the_example_of_the_page() {
     let driver = server.client(7);
     let answer = driver.ask(read(0, Width::Two));
     assert_eq!(answer, Ok(Answer::ReadSetting { value: 0x1af4 }));
-    assert_eq!(driver.ask(Request::SwitchOn), Ok(Answer::SwitchOn));
+    assert_eq!(driver.ask(TABLE), Ok(Answer::SwitchOn));
     assert!(world.device(0x18, |disk| disk.uses_ram()));
     root.end(7);
     server.signal(1);
@@ -455,7 +461,7 @@ fn only_init_decides_and_only_a_driver_drives() {
     for client in [1, 9] {
         let client = server.client(client);
         assert_eq!(client.ask(read(0, Width::One)), not_allowed());
-        assert_eq!(client.ask(Request::SwitchOn), not_allowed());
+        assert_eq!(client.ask(TABLE), not_allowed());
     }
 }
 
@@ -551,16 +557,13 @@ fn thirty_two_devices_can_have_drivers() {
             init.ask(hand_over(number * 8, program)),
             Ok(Answer::HandOver)
         );
-        let answer = server.client(program).ask(Request::SwitchOn);
+        let answer = server.client(program).ask(TABLE);
         assert_eq!(answer, Ok(Answer::SwitchOn));
     }
     assert_eq!(init.ask(hand_over(1, 99)), error(Error::LimitReached));
     assert_eq!(init.ask(take_back(0)), Ok(Answer::TakeBack));
     assert_eq!(init.ask(hand_over(1, 99)), Ok(Answer::HandOver));
-    assert_eq!(
-        server.client(99).ask(Request::SwitchOn),
-        Ok(Answer::SwitchOn)
-    );
+    assert_eq!(server.client(99).ask(TABLE), Ok(Answer::SwitchOn));
 }
 
 #[test]
@@ -581,13 +584,13 @@ fn off_means_no_ram_and_no_interrupts() {
     assert_eq!(init.ask(hand_over(8, 7)), Ok(Answer::HandOver));
     assert_eq!(state(), off);
     for _ in 0..2 {
-        let answer = server.client(7).ask(Request::SwitchOn);
+        let answer = server.client(7).ask(TABLE);
         assert_eq!((answer, state()), (Ok(Answer::SwitchOn), on));
     }
     assert_eq!(init.ask(take_back(8)), Ok(Answer::TakeBack));
     assert_eq!(state(), (off.0, 0x0080, 0x0003));
     // The old driver has lost it.
-    let answer = server.client(7).ask(Request::SwitchOn);
+    let answer = server.client(7).ask(TABLE);
     assert_eq!(answer, error(Error::NotAllowed));
 }
 
@@ -620,7 +623,7 @@ fn a_device_without_a_table_for_messages_stays_off() {
     for (place, program) in [(8, 7), (16, 8), (24, 9)] {
         let answer = server.client(1).ask(hand_over(place, program));
         assert_eq!(answer, Ok(Answer::HandOver));
-        let answer = server.client(program).ask(Request::SwitchOn);
+        let answer = server.client(program).ask(TABLE);
         assert_eq!(answer, error(NO_MESSAGES));
         assert!(!world.device(place, |device| device.uses_ram()));
         assert_eq!(server.client(1).ask(take_back(place)), Ok(Answer::TakeBack));
@@ -662,7 +665,7 @@ fn after_the_end_of_its_driver_a_device_waits_for_init() {
     // It ends before it has asked anything, and a request of it comes late.
     root.end(7);
     server.signal(1);
-    let answer = server.client(7).ask(Request::SwitchOn);
+    let answer = server.client(7).ask(TABLE);
     assert_eq!(answer, error(Error::Gone));
     assert!(!world.device(8, |disk| disk.uses_ram()));
     assert_eq!(init.ask(hand_over(8, 9)), error(Error::AlreadyExists));
@@ -704,12 +707,142 @@ fn without_memory_for_the_settings_a_request_fails() {
     // Once a device is handed over, it can always be switched off.
     world.0.borrow_mut().left = Some(1);
     assert_eq!(server.client(1).ask(hand_over(8, 7)), Ok(Answer::HandOver));
-    assert_eq!(
-        server.client(7).ask(Request::SwitchOn),
-        Ok(Answer::SwitchOn)
-    );
+    assert_eq!(server.client(7).ask(TABLE), Ok(Answer::SwitchOn));
     assert_eq!(server.client(1).ask(take_back(8)), Ok(Answer::TakeBack));
     assert!(!world.device(8, |disk| disk.uses_ram()));
+}
+
+/// A device with one message in its settings, whose capability is at 0x50.
+fn with_message(control: u16) -> Paper {
+    let mut paper = Paper::new(1, 0x0c_0330).with_capabilities(&[(0x40, 0x10), (0x50, 0x05)]);
+    paper.set(0x52, &control.to_le_bytes());
+    // Whatever was there. The server must overwrite what it uses, and only that.
+    paper.set(0x54, &[0xaa; 20]);
+    paper
+}
+
+/// Bits of the register at 0x52.
+const ON: u16 = 1;
+const LONG: u16 = 1 << 7;
+const MASK: u16 = 1 << 8;
+
+const fn message(address: u64, value: u16) -> Request {
+    Request::SwitchOn { address, value }
+}
+
+#[test]
+fn one_message_is_written_into_the_settings() {
+    let address: u64 = 0xfee0_1004;
+    let long: u64 = 0x12_fee0_1004;
+    // The bytes after the control: the address, the value, and what holds the message back.
+    let short = [0x04, 0x10, 0xe0, 0xfe, 0x34, 0x12, 0xaa, 0xaa];
+    let upper = [
+        0x04, 0x10, 0xe0, 0xfe, 0x12, 0, 0, 0, 0x34, 0x12, 0xaa, 0xaa,
+    ];
+    let lower = [0x04, 0x10, 0xe0, 0xfe, 0, 0, 0, 0, 0x34, 0x12, 0xaa, 0xaa];
+    let after = [0xaa; 4];
+    // The one bit for the only message is 0, and the others stay.
+    let mask = [0xaa, 0xaa, 0xaa, 0xaa];
+    let cases: [(u16, u64, Vec<u8>); 6] = [
+        (0, address, [&short[..], &after].concat()),
+        (MASK, address, [&short[..], &mask, &after].concat()),
+        (LONG, address, [&lower[..], &after].concat()),
+        (LONG, long, [&upper[..], &after].concat()),
+        (LONG | MASK, address, [&lower[..], &mask, &after].concat()),
+        (LONG | MASK, long, [&upper[..], &mask, &after].concat()),
+    ];
+    for (kind, address, expected) in cases {
+        for is_held_back in [false, true] {
+            // The device could send 32 messages, and the firmware has chosen 8.
+            let mut paper = with_message(kind | 0b0011_1010);
+            let mask_at = 0x54 + expected.len() - 8;
+            if is_held_back && kind & MASK != 0 {
+                paper.settings[mask_at] = 0xab;
+            }
+            let world = Shared::new([(8, paper)]);
+            let root = StandIn::root();
+            let server = start(&root, &world);
+            assert_eq!(server.client(1).ask(hand_over(8, 7)), Ok(Answer::HandOver));
+            for _ in 0..2 {
+                let answer = server.client(7).ask(message(address, 0x1234));
+                assert_eq!(answer, Ok(Answer::SwitchOn));
+                world.device(8, |device| {
+                    let end = 0x54 + expected.len();
+                    assert_eq!(device.settings[0x54..end], expected, "{kind:#x}");
+                    assert_eq!(device.get(0x52), kind | 0b0000_1010 | ON);
+                    assert_eq!(device.command(), USE_RAM | MEMORY | NO_LINE);
+                });
+            }
+            // The value 0 is one like any other.
+            let answer = server.client(7).ask(message(0xfee0_0000, 0));
+            assert_eq!(answer, Ok(Answer::SwitchOn));
+            let start = world.device(8, |device| device.settings[0x54..0x58].to_vec());
+            assert_eq!(start, [0, 0, 0xe0, 0xfe]);
+            root.end(7);
+            server.signal(1);
+            let state = world.device(8, |device| (device.command(), device.get(0x52) & ON));
+            assert_eq!(state, (MEMORY | NO_LINE, 0));
+        }
+    }
+}
+
+#[test]
+fn a_message_that_does_not_fit_changes_nothing() {
+    let old = with_message(MASK);
+    // It has only the table.
+    let table = Paper::new(1, 0x0c_0330).with_capabilities(&[(0x50, 0x11)]);
+    let world = Shared::new([(8, old), (16, table), (24, Paper::new(1, 0))]);
+    let root = StandIn::root();
+    let server = start(&root, &world);
+    for (place, program) in [(8, 7), (16, 8), (24, 9)] {
+        let answer = server.client(1).ask(hand_over(place, program));
+        assert_eq!(answer, Ok(Answer::HandOver));
+    }
+    let too_high = error(Error::InvalidArgument(Argument::Word1));
+    let settings = |place| world.device(place, |device| device.settings.clone());
+    for is_on in [false, true] {
+        for (place, program, request, expected) in [
+            (8, 7, message(1 << 32, 1), too_high),
+            (8, 7, message(!3, 1), too_high),
+            (8, 7, TABLE, error(NO_MESSAGES)),
+            // It has no such address at all, so this counts.
+            (16, 8, message(1 << 32, 1), error(NO_MESSAGES)),
+            (16, 8, message(0xfee0_0000, 1), error(NO_MESSAGES)),
+            (24, 9, message(0xfee0_0000, 1), error(NO_MESSAGES)),
+            (24, 9, TABLE, error(NO_MESSAGES)),
+        ] {
+            let before = settings(place);
+            assert_eq!(server.client(program).ask(request), expected);
+            assert_eq!(settings(place), before, "{request:?}");
+        }
+        if !is_on {
+            // They stay on too.
+            for (program, request) in [(7, message(0xffff_fffc, 1)), (8, TABLE)] {
+                assert_eq!(server.client(program).ask(request), Ok(Answer::SwitchOn));
+            }
+        }
+    }
+}
+
+/// Only one way is ever on, and nothing arrives by the old line.
+#[test]
+fn a_driver_can_change_the_way() {
+    let world = Shared::new([(8, Paper::disk())]);
+    world.device(8, |disk| disk.set(0x86, &0x4003_u16.to_le_bytes()));
+    let root = StandIn::root();
+    let server = start(&root, &world);
+    assert_eq!(server.client(1).ask(hand_over(8, 7)), Ok(Answer::HandOver));
+    let state = || world.device(8, |disk| (disk.command(), disk.get(0x9a), disk.get(0x86)));
+    let command = PORTS | MEMORY | NO_LINE | USE_RAM;
+    for _ in 0..2 {
+        let answer = server.client(7).ask(message(0xfee0_0000, 5));
+        assert_eq!(answer, Ok(Answer::SwitchOn));
+        let (now, old, table) = state();
+        assert_eq!((now, old & 1, table & 0x8000), (command, 1, 0));
+        assert_eq!(server.client(7).ask(TABLE), Ok(Answer::SwitchOn));
+        let (now, old, table) = state();
+        assert_eq!((now, old & 1, table & 0xc000), (command, 0, 0x8000));
+    }
 }
 
 /// Something that happens.
@@ -780,7 +913,7 @@ proptest! {
                         }
                         None => error(Error::NotAllowed),
                     };
-                    prop_assert_eq!(server.client(program).ask(Request::SwitchOn), expected);
+                    prop_assert_eq!(server.client(program).ask(TABLE), expected);
                 }
                 Step::End(index) => {
                     let number = &mut numbers[usize::try_from(index).unwrap()];
@@ -829,7 +962,8 @@ proptest! {
             prop_assert!((u16::from(first)..u16::from(first) + 100).contains(&bus));
             // The lists of capabilities are random too.
             if server.client(1).ask(hand_over(place, 7)).is_ok() {
-                let _ = server.client(7).ask(Request::SwitchOn);
+                let _ = server.client(7).ask(TABLE);
+                let _ = server.client(7).ask(message(0xfee0_0000, 1));
                 prop_assert_eq!(server.client(1).ask(take_back(place)), Ok(Answer::TakeBack));
                 prop_assert!(!world.device(place, |device| device.uses_ram()));
             }

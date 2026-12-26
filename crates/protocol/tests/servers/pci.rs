@@ -34,17 +34,21 @@ fn messages_are_those_of_the_page() {
     let take_back = Request::TakeBack { place: PLACE };
     let read = Request::ReadSetting(Setting::new(0, Width::Two).unwrap());
     let maker = Answer::ReadSetting { value: 0x1af4 };
+    let [table, message_32, message_64] = [(0, 0), (0xfee0_0000, 0), (!3, 0xffff)]
+        .map(|(address, value)| Request::SwitchOn { address, value });
     // The request, its label, its words and how many it uses. The same for the answer.
     #[rustfmt::skip]
     let all = [
-        (Request::Describe, 0, [0, 0], 0, describe, [12, 1, 0, 0], 2),
+        (Request::Describe, 0, [0, 0], 0, describe, [12, 2, 0, 0], 2),
         (next, 16, [1, 0], 1, disk, [1, 0x18, 0x1042_1af4, 0x01_0000], 4),
         (next, 16, [1, 0], 1, Answer::NextDevice(None), [0; 4], 0),
         (area, 17, [0x18, 4], 2, registers, [0xc000_0000, 16_384, 0, 0], 2),
         (hand_over, 18, [0x18, 7], 2, Answer::HandOver, [0; 4], 0),
         (take_back, 19, [0x18, 0], 1, Answer::TakeBack, [0; 4], 0),
         (read, 20, [0, 2], 2, maker, [0x1af4, 0, 0, 0], 1),
-        (Request::SwitchOn, 21, [0, 0], 0, Answer::SwitchOn, [0; 4], 0),
+        (table, 21, [0, 0], 2, Answer::SwitchOn, [0; 4], 0),
+        (message_32, 21, [0xfee0_0000, 0], 2, Answer::SwitchOn, [0; 4], 0),
+        (message_64, 21, [!3, 0xffff], 2, Answer::SwitchOn, [0; 4], 0),
     ];
     for (request, operation, [first, second], used, answer, words, results) in all {
         let sent = message(0xc_0000 + operation, [first, second, 0, 0]);
@@ -76,6 +80,14 @@ fn wrong_arguments_count_from_word_1_on() {
         (20, [1, 8], Word2),
         (20, [1, 2], Word1),
         (20, [2, 4], Word1),
+        // The address counts first. Without one, there is no value either.
+        (21, [1, 0x1_0000], Word1),
+        (21, [0xfee0_0002, 0], Word1),
+        (21, [u64::MAX, 0], Word1),
+        (21, [0xfee0_0000, 0x1_0000], Word2),
+        (21, [4, u64::MAX], Word2),
+        (21, [0, 1], Word2),
+        (21, [0, 0x1_0000], Word2),
     ] {
         let [first, second] = words;
         let sent = message(0xc_0000 + operation, [first, second, 0, 0]);
