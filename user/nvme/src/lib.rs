@@ -36,7 +36,6 @@ mod outcome;
 mod queue;
 mod registers;
 mod settings;
-
 mod trouble;
 
 pub use driver::Nvme;
