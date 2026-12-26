@@ -54,20 +54,28 @@ While there is [a stick that Hyle can use](stick.md#which-stick), its files are 
 
 **Without a stick, there is no `/usb`,** and nobody can make a folder or file with this name: that is `NotAllowed`. Otherwise somebody could copy files to a stick that is not there, and they would land on the disk. If the disk has something with this name, nobody can see it.
 
-**A request that needs the stick waits for it, and holds up nobody else.** The server begins [a job](stick.md#jobs) at `stick`, serves others, and answers when the job is finished. If several programs want something from the stick, they take turns. If a program ends while its request waits, a job that has begun goes on. This page says "no operation waits", and `/usb` is the only exception, for `read` and `write` too.
+**A request that needs the stick waits for it, and holds up nobody else.** The server begins [a job](stick.md#jobs) at `stick`, serves others, and answers when the job is finished. This page says "no operation waits", and `/usb` is the only exception, for `read` and `write` too.
+
+- **All requests that need the stick form one queue,** also `move_to`, which needs the size. The next one begins when the one before has been answered. So no other request can change something between two jobs of one.
+- The server looks at the rights, the folders of the program, the position of a stream and the bytes in the buffer only when the turn of a request comes.
+- If the program ends, its request leaves the queue. A job that has begun goes on.
+- At most 30 requests can wait. The next one gets `LimitReached`.
+
+**The server connects to `stick` only after it has offered its own service,** and never waits for it. If there is no `stick` yet, or it has no room, there is no `/usb`. The server tries again with each request that names `/usb` or lists `/`.
 
 Everything on this page holds there too, with these differences:
 
-- **[Names](stick.md#names) are the same if only the case differs.** Some characters are not allowed: `NotAllowed`.
-- **When the answer comes, the change is stored, but not in one step.** If the stick is pulled out before, a part can be there. If `rename` replaces a file, the server removes that one first.
+- **[Names](stick.md#names) are the same if only the case differs.** Some characters are not allowed: `NotAllowed`. The server keeps and compares only paths as they are written on the stick, which [`look_up`](stick.md#result) returns, also for the folder in which something new gets its name. So `/usb/A` and `/usb/a` count as the same folder for `admit_to`, for what is open, and for what lies in what.
+- **When the answer comes, the change is stored, but not in one step.** If the stick is pulled out before, a part can be there. If `rename` replaces a file, that one can be gone, and the other one still has its old name.
 - **What is open cannot be removed, renamed, replaced or lie in a folder that is renamed:** `NotAllowed`.
-- **Nothing can be renamed from `/usb` to another place or back,** as with `/bin`. `/usb` itself can be neither removed nor renamed.
-- **If a path leads through `/usb`, the server removes `.` and `..` with the name before it first,** and only then looks whether the folders exist. So `/usb/x/../a` is `/usb/a`, whether there is a folder `x` or not.
+- **Nothing can be renamed from `/usb` to another place or back:** `OtherPlace`. Then `mv` says that the file must be copied. `/usb` itself can be neither removed nor renamed.
+- **If a path leads through `/usb`, the server removes `.` and `..` with the name before it first,** and only then looks whether the folders exist. So `/usb/x/../a` is `/usb/a`, whether there is a folder `x` or not. As everywhere, `..` stops at the top folder of the program.
+- `rename` does not look whether something in a folder gets too long a path. It cannot be reached then until the folder has a shorter one.
 - A file has less than 4 GiB. Beyond that, `write` takes what fits, or fails with `Full`.
 - **Numbers of files have bit 62 set.** The server computes them from the number of the stick and the path as it is written there. Two files could get the same one by chance, which is so unlikely that Hyle does nothing against it. After a `rename`, a file has another number.
 - [`space`](#space) does not count the stick.
 
-**When the stick is gone,** every request in progress and every stream there fails with `DiskFailed`, also if the same stick comes back. Paths lead to the new stick then. The same goes for the end of `stick`.
+**When the stick is gone,** every request in progress and every stream there fails with `DiskFailed`, also if the same stick comes back. A request that the server cannot begin because the stick has changed fails in the same way. Paths lead to the new stick then. The same goes for the end of `stick`.
 
 ## What a program sees
 
@@ -131,6 +139,7 @@ Besides the [errors that all servers share](protocol.md#errors), the protocol ha
 | 104 | `TooFar` | The position is more than 1 MiB behind the end of the file |
 | 105 | `PathTooLong` | From the top of the tree on, the path has more than 4,096 bytes |
 | 106 | `DiskFailed` | [The disk](#where-files-are-kept) does not work. Every operation that needs a file can fail with it |
+| 107 | `OtherPlace` | The old and the new path are at places between which nothing can be renamed, see [`/usb`](#usb) |
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. **Every request with a path** can fail as follows, in this order, and before all errors that its section lists after "the path":
 

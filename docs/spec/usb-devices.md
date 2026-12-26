@@ -1,6 +1,6 @@
 # Devices on USB for other programs
 
-[`usb`](usb.md) moves bytes between the computer and a device, and does not know what they mean. Some devices need much more than that, such as [a stick](stick.md) with files. For them there is a program of their own, and this page specifies how it works together with `usb`: protocol 15, version 1.
+[`usb`](usb.md) moves bytes between the computer and a device, and does not know what they mean. Some devices need much more than that, such as [a stick](stick.md) with files. For them there is a program of their own, and this page specifies how it works together with `usb`: protocol 15, version 1. The service has the name `usb-devices`, and `stick` offers it. Only `usb` may connect to it.
 
 **The program for the devices is the server, and `usb` is its client.** The server gives out **orders**, such as "send these 31 bytes". `usb` fetches them, carries them out, and says how each one has ended. So a driver that hangs holds up nobody, for [the same reason as with keyboards](../decisions/index.md#105-the-driver-for-usb-is-a-client-of-the-keyboard-server).
 
@@ -18,7 +18,9 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 **One order at a time for each driver.** The next one comes only after `done`. Up to 8 drivers can be clients at once, and each can have several devices.
 
-**If there is no server, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing, so `usb` gives up the order in progress and calls `arrived` for each device again.
+**If there is no server, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing. So before `usb` calls `arrived` for a device again, it gives up the order in progress, resets the port of the device, and gets it ready like a new one, under a new number. Otherwise a device that still waits for the data of a write would take the next command for this data, and store it.
+
+**If the server ends twice while it has the same device,** `usb` ignores this device until somebody pulls it out, and the log says so. What is on it is probably what makes the server crash, and other devices should still work.
 
 **If the driver ends,** all its devices are gone for the server.
 
@@ -78,11 +80,12 @@ An order for this device has ended with that too, and needs no `done`. Error: th
 |---|---|---|
 | 1 | Send | Sends the bytes at the start of the buffer to the device. 1 to 65,536 |
 | 2 | Receive | Receives up to so many bytes, 1 to 65,536, and puts them at the start of the buffer. A packet that is not full ends the order |
-| 3 | Reset | Sends the request "Bulk-Only Mass Storage Reset" to the device, and then makes both endpoints usable again. 0 bytes |
-| 4 | Clear | Makes both endpoints usable again after an error. 0 bytes |
-| 5 | Forget | Lets the controller forget the device, and ignores it until somebody pulls it out. 0 bytes. It needs no `done` |
+| 3 | Reset | Sends the request "Bulk-Only Mass Storage Reset" to the device, and then [clears](#clearing-an-endpoint) both endpoints, first the one for receiving. 0 bytes |
+| 4 | Clear sending | [Clears](#clearing-an-endpoint) the endpoint for sending. 0 bytes |
+| 5 | Clear receiving | The same for the one for receiving. 0 bytes |
+| 6 | Forget | Lets the controller forget the device, and ignores it until somebody pulls it out. 0 bytes. The order is over as soon as it is fetched, and needs no `done` |
 
-The numbers of the orders grow. Until `done`, `next` returns the same order again. The server leaves the buffer alone in that time.
+The numbers of the orders grow. Until `done`, `next` returns the same order again, apart from "forget". The server leaves the buffer alone in that time.
 
 Error: the caller has no buffer: `NotAllowed`.
 
@@ -96,13 +99,24 @@ Error: the caller has no buffer: `NotAllowed`.
 | Result | Means |
 |---|---|
 | 0 | It has worked. When receiving, there can be fewer bytes than ordered |
-| 1 | The device has refused it: an endpoint stands still until the next order 3 or 4 |
+| 1 | The device has refused it: the endpoint stands still |
 | 2 | There were errors on the line, even after the controller has tried it again |
 | 3 | It has taken too long, and `usb` has given it up |
+
+**After the results 1, 2 and 3 of an order to send or receive, the endpoint stands still.** The server clears it with the orders 3, 4 or 5 before it uses it again.
 
 **After `done`, the controller uses no RAM for this order any more.** So `usb` calls it only after the controller has said that the transfer is over, or that the endpoint has stopped.
 
 Errors, in order: the result is above 3: `InvalidArgument` with 2. More bytes than ordered: 3. The order is not the current one: `NotFound`.
+
+### Clearing an endpoint
+
+Both sides count packets with one bit, so that a repeated one is noticed. After this, both must begin at 0 again. Otherwise the device takes the next packet for a repetition, and drops it without a word.
+
+1. `usb` makes sure that the endpoint is stopped in the controller.
+2. It sends the request `ClearFeature(ENDPOINT_HALT)` to the device, which sets the bit there to 0.
+3. If the endpoint has halted with an error, it uses the command "Reset Endpoint". That command fails for an endpoint that has only been stopped, such as after a time limit. Then it uses "Configure Endpoint", which drops the endpoint and adds it again (section 4.6.8 of xHCI 1.2).
+4. It tells the controller where to go on.
 
 ## What the server may rely on
 
