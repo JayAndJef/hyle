@@ -28,7 +28,6 @@ members = [
     "user/tools",
     "xtask",
 ]
-exclude = ["legacy"]
 
 [workspace.package]
 version = "0.1.0"

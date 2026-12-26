@@ -6,7 +6,7 @@ Read `docs/status.md` first. Read `docs/style.md` before writing docs or comment
 
 - `cargo xtask check` before a commit: the quick gates, about a minute. For docs alone, the gates `prose` and `docs` are enough.
 - `cargo xtask gate miri` only after a major change to Rust code, about 10 minutes. Major means new features, changes to `unsafe` code or `mem.rs`, and changes to how objects are made, linked or destroyed. Renames, new types, tests, tools and docs are not.
-- `cargo xtask ci` only when asked to: every gate, about half an hour. GitHub does not run it either. Adds Miri, Kani, the random sequences, QEMU and the legacy build.
+- `cargo xtask ci` only when asked to: every gate, about half an hour. GitHub does not run it either. Adds Miri, Kani, the random sequences and QEMU.
 - `cargo xtask gate <name>` for one gate. Full logs are in `target/xtask/<name>.log`.
 
 ## Rules
@@ -20,7 +20,6 @@ Read `docs/status.md` first. Read `docs/style.md` before writing docs or comment
 - A change in behaviour updates its docs in the same commit.
 - No new dependency in `kcore` or `abi` without an entry in `docs/decisions/index.md`.
 - Never read or copy seL4's kernel source. Its manual and papers are fine.
-- Leave `legacy/` alone, apart from build fixes.
 
 ## When stuck
 

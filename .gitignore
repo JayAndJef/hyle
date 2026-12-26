@@ -1,7 +1,6 @@
 # Build output
 target/
 /build/
-/legacy/build/
 *.iso
 nvme-disk.img
 
@@ -11,7 +10,6 @@ nvme-disk.img
 iso_root*/
 
 # Downloaded boot files
-/legacy/limine/
 /vendor/
 
 # Generated documentation site

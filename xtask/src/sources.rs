@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::Result;
 use crate::run::root;
 
-/// The folders that hold our own code. `legacy/` is exempt from every rule.
+/// The folders that hold our own code.
 const CODE: [&str; 4] = ["crates", "kernel", "user", "xtask"];
 
 /// A text file, with its path relative to the top folder.

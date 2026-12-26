@@ -35,7 +35,6 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/system-test` | A test of the whole system: a first program that takes the place of `init`, and its helper |
 | `user/ktest` | The program that tests the kernel in QEMU |
 | `xtask` | The tool behind `cargo xtask`, which builds, checks and runs everything |
-| `legacy` | The previous kernel, where drivers and memory management ran inside the kernel. It still builds and is kept for reference |
 
 The split matters for finding bugs. A mistake in `kcore` can be caught by a test in milliseconds. A mistake in `kernel` shows up only when the system boots, so that part stays small.
 

@@ -48,7 +48,7 @@ fn test_system() -> Result<String> {
 }
 
 /// Every gate.
-const GATES: [Gate; 14] = [
+const GATES: [Gate; 13] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -113,11 +113,6 @@ const GATES: [Gate; 14] = [
         name: "sequences",
         stage: Stage::Slow,
         run: sequences,
-    },
-    Gate {
-        name: "legacy",
-        stage: Stage::Slow,
-        run: legacy,
     },
 ];
 
@@ -420,15 +415,6 @@ fn proofs_at_once(memory: &str) -> u64 {
         .and_then(|number| number.trim().parse::<u64>().ok())
         .unwrap_or(0);
     (total / (8 << 20)).clamp(1, 3)
-}
-
-/// Builds the old kernel without booting it, because it hangs at random.
-fn legacy() -> Result<String> {
-    let mut make = command("make", &["-C", "legacy", "kernel"]);
-    make.env_remove("RUSTUP_TOOLCHAIN")
-        .env("CARGO_BUILD_JOBS", JOBS);
-    logged("legacy", &mut make)?;
-    Ok("built, not booted".to_owned())
 }
 
 #[cfg(test)]
