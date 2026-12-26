@@ -28,6 +28,7 @@ members = [
     "user/shell",
     "user/stick",
     "user/stick-common",
+    "user/stick-disk",
     "user/system-test",
     "user/terminal",
     "user/tools",

@@ -81,7 +81,12 @@ impl Sense {
                 ends_era: true,
             };
         };
-        let key = answer.get(2).map_or(0, |byte| byte & 0x0f);
+        let Some(key) = answer.get(2).map(|byte| byte & 0x0f) else {
+            return Self {
+                reason: other,
+                ends_era: true,
+            };
+        };
         let code = answer.get(12).copied().unwrap_or(0);
         let reason = match (key, code) {
             (6, 0x29) => NotDone::Reset,
@@ -147,11 +152,6 @@ impl<L: Line> Attempts<L> {
     /// Returns whether the stick has more sectors than READ CAPACITY (10) can tell.
     pub const fn is_too_large(&self) -> bool {
         self.count == UNKNOWN
-    }
-
-    /// Returns whether the stick lets anybody write, as far as is known.
-    pub const fn is_writable(&self) -> bool {
-        self.is_writable
     }
 
     /// Returns the present era.
@@ -269,6 +269,26 @@ impl<L: Line> Attempts<L> {
             self.end_era();
         }
         Ok(sense.reason)
+    }
+}
+
+impl<L> Attempts<L> {
+    /// Returns whether the stick lets anybody write, as far as is known.
+    pub const fn is_writable(&self) -> bool {
+        self.is_writable
+    }
+
+    /// Uses another way to the same stick from now on.
+    pub fn with_line<M>(self, line: M) -> Attempts<M> {
+        Attempts {
+            line,
+            transport: self.transport,
+            sector_size: self.sector_size,
+            count: self.count,
+            is_writable: self.is_writable,
+            counts_wrong: self.counts_wrong,
+            era: self.era,
+        }
     }
 }
 
