@@ -16,7 +16,11 @@ use runtime::calls::SystemCalls;
 use runtime::client::Connection;
 use runtime::root::{Root, RootCalls};
 
-use crate::front::{ALARM, GONE};
+/// The bit for the end of a program that the server watches.
+pub const GONE: u64 = 1 << 0;
+
+/// The bit for the alarm at the clock.
+pub const ALARM: u64 = 1 << 1;
 
 /// What the server needs to know about time.
 pub trait Time {

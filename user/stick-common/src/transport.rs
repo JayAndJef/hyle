@@ -13,7 +13,7 @@ const STATUS: usize = 13;
 
 /// The bytes that move with a command.
 #[derive(Debug)]
-pub(crate) enum Data<'a> {
+pub enum Data<'a> {
     /// None.
     None,
     /// Room for what comes from the device.
@@ -24,7 +24,7 @@ pub(crate) enum Data<'a> {
 
 /// How a command has ended, if both sides are still in step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Status {
+pub enum Status {
     /// The device says that it has worked.
     Passed {
         /// How many bytes have moved.
@@ -38,7 +38,7 @@ pub(crate) enum Status {
 
 /// Why nobody knows how a command has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Broken {
+pub enum Broken {
     /// The device is not there any more.
     Lost(Lost),
     /// The device has to be reset before the next command.
@@ -53,14 +53,17 @@ impl From<Lost> for Broken {
 
 /// Counts the commands.
 #[derive(Debug, Default)]
-pub(crate) struct Transport {
+pub struct Transport {
     /// The number of the last command.
     number: u32,
 }
 
 impl Transport {
     /// Carries out a command. `data` has the direction and size that the command says.
-    pub(crate) fn carry_out(
+    ///
+    /// # Errors
+    /// Every reason in [`Broken`]. If `data` does not fit, both sides have lost step.
+    pub fn carry_out(
         &mut self,
         line: &mut impl Line,
         command: &Command,

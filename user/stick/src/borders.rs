@@ -3,13 +3,10 @@
 use alloc::vec::Vec;
 
 use partitions::{Id, Listed, Sectors, list};
+use stick_common::number::{number_32, wide};
+use stick_common::{Disk, Failed, Line, OwnSectors, Span, Trouble};
 
 use crate::boot::{Boot, Shape};
-use crate::command::Span;
-use crate::disk::{Disk, Failed};
-use crate::line::Line;
-use crate::number::{number_32, wide};
-use crate::trouble::Trouble;
 
 /// The largest sector in bytes.
 const LARGEST_SECTOR: usize = 4_096;
@@ -49,7 +46,7 @@ const LONG_KINDS: [Id; 2] = [
 ///
 /// **Whoever has this value has read the first sector of the file system,** because
 /// [`Borders::find`] is the only way to one. A command that writes cannot be built without it, see
-/// [`Command::write`](crate::command::Command::write).
+/// [`Command::write`](stick_common::Command::write).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Borders {
     /// The first sector on the device.
@@ -181,30 +178,26 @@ impl Borders {
         }
     }
 
-    /// Returns how many bytes a sector of the device has.
-    pub(crate) const fn sector_size(&self) -> u32 {
-        self.sector_size
-    }
-
-    /// Returns how many sectors the file system has.
-    pub(crate) const fn count(&self) -> u64 {
-        self.count
-    }
-
     /// Returns where `count` sectors lie on the device that begin at sector `first` of the file
-    /// system. This does not check the borders. [`contains`](Self::contains) does.
+    /// system. This does not check the borders. [`Command::write`](stick_common::Command::write)
+    /// does.
     pub(crate) fn span(&self, first: u64, count: u32) -> Option<Span> {
         let first = self.first.checked_add(first)?;
         Some(Span { first, count })
     }
+}
 
-    /// Returns whether there is at least one sector, and all of them belong to the file system.
-    pub(crate) fn contains(&self, span: Span) -> bool {
-        let end = span.first.checked_add(span.count.into());
-        let own_end = self.first.checked_add(self.count);
-        span.count > 0
-            && span.first >= self.first
-            && end.zip(own_end).is_some_and(|(end, own)| end <= own)
+impl OwnSectors for Borders {
+    fn first(&self) -> u64 {
+        self.first
+    }
+
+    fn count(&self) -> u64 {
+        self.count
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
     }
 }
 

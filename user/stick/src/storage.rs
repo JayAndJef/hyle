@@ -5,9 +5,9 @@ use core::fmt;
 
 use lamfat::{Date, DateTime, IoBase, IoError, Read, Seek, SeekFrom, TimeProvider, Write};
 
-use crate::disk::Failed;
-use crate::line::Line;
-use crate::number::wide;
+use stick_common::number::wide;
+use stick_common::{Failed, Line};
+
 use crate::sectors::Volume;
 
 /// The library must stop. [`Volume::failure`] says why.

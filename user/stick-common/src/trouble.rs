@@ -53,6 +53,15 @@ pub enum Trouble {
     Memory,
 }
 
+impl Trouble {
+    /// Returns whether a device has refused a command in a way that needs a reset. An error on the
+    /// line says nothing about the command, and neither does a status that could be of another one.
+    #[must_use]
+    pub const fn is_refusal(self) -> bool {
+        matches!(self, Self::Stalls | Self::LostStep)
+    }
+}
+
 impl fmt::Display for Trouble {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
