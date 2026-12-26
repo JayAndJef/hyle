@@ -216,7 +216,7 @@ impl World {
         }
     }
 
-    /// Returns whether there is a clock now, and tells the server if it has just ended.
+    /// Returns whether there is a clock now, and tells the server if it has ended.
     fn look_at_clock(&self) -> bool {
         let gaps = self.0.clock_gaps.borrow();
         let now = self.now();

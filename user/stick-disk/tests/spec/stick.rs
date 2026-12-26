@@ -427,7 +427,7 @@ impl Stick {
                 .extract_if(.., |(number, _)| *number == sector)
                 .collect();
             let kept = self.random.below(versions.len() + 1);
-            if let Some((_, bytes)) = versions.into_iter().take(kept).last() {
+            if let Some((_, bytes)) = versions.into_iter().take(kept).next_back() {
                 self.disk.write(sector, bytes);
             }
         }
