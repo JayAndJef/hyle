@@ -846,7 +846,7 @@ impl<C: RootCalls> Root<C> {
     ///   `init`.
     /// - [`Error::AlreadyExists`] if the program has a device already, or if another one has this
     ///   device and has not ended yet, with all that belongs to it.
-    /// - [`Error::LimitReached`] if 16 others have a device, or had one and nobody has called
+    /// - [`Error::LimitReached`] if 32 others have a device, or had one and nobody has called
     ///   [`device_is_off`](Self::device_is_off). Also if the 12 Pages are too many for the limit.
     /// - [`Error::NotAllowed`] if the kernel limits other devices and cannot limit this one, or
     ///   if it needs it itself.

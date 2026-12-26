@@ -554,25 +554,25 @@ fn a_driver_that_has_used_nothing_frees_nothing() {
 }
 
 #[test]
-fn sixteen_programs_can_have_a_device() {
-    assert_eq!(MAX_DEVICE_PROGRAMS, 16);
-    with_ram(500, |world| {
+fn at_most_32_programs_can_have_a_device() {
+    assert_eq!(MAX_DEVICE_PROGRAMS, 32);
+    with_ram(1_000, |world| {
         let mut drivers = Vec::new();
-        for index in 0..17 {
+        for index in 0..33 {
             world.create(index, START).unwrap();
         }
-        for index in 0..16 {
+        for index in 0..32 {
             drivers.push(world.give_device(index).unwrap());
         }
-        assert_eq!(world.give_device(16), Err(Error::LimitReached));
+        assert_eq!(world.give_device(32), Err(Error::LimitReached));
         // That it has one already counts first.
         assert_eq!(world.give_device(3), Err(Error::AlreadyExists));
-        assert_eq!(world.give_device_at(16, 0x103), Err(Error::AlreadyExists));
+        assert_eq!(world.give_device_at(32, 0x103), Err(Error::AlreadyExists));
         // The end of a program is not enough.
         world.end(5);
-        assert_eq!(world.give_device(16), Err(Error::LimitReached));
+        assert_eq!(world.give_device(32), Err(Error::LimitReached));
         world.device_is_off(drivers[5]).unwrap();
-        world.give_device(16).unwrap();
+        world.give_device(32).unwrap();
         world.create(5, START).unwrap();
         assert_eq!(world.give_device(5), Err(Error::LimitReached));
     });

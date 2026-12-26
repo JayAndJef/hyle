@@ -846,7 +846,7 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(programs::MAX_CONNECTIONS, 32);
     assert_eq!(programs::MAX_WATCHED, 128);
     assert_eq!(programs::MAX_DEVICE_GRANTS, 8);
-    assert_eq!(programs::MAX_DEVICE_PROGRAMS, 16);
+    assert_eq!(programs::MAX_DEVICE_PROGRAMS, 32);
     assert_eq!(programs::DEVICE_COST, 12);
     let messages = (MessageInterrupt::FIRST, MessageInterrupt::LAST);
     assert_eq!(messages, (128, 175));

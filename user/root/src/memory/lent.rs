@@ -112,7 +112,8 @@ pub(crate) struct Lent<'a> {
 }
 
 impl<'a> Lent<'a> {
-    /// Starts without any program. Returns `None` if there is not space for 16.
+    /// Starts without any program. Returns `None` if there is not space for
+    /// [`MAX_DEVICE_PROGRAMS`].
     pub(crate) fn new(drivers: &'a mut [DriverNote]) -> Option<Self> {
         if drivers.len() != MAX_DEVICE_PROGRAMS {
             return None;
