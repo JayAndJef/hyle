@@ -81,6 +81,10 @@ struct Notes {
     not_handed_over: Vec<pci::Place>,
     /// The code with which a driver ends that only resets the disk.
     reset: u64,
+    /// Whether such a driver does nothing instead, for ever.
+    reset_hangs: bool,
+    /// The driver ends as soon as `init` looks for `/home`.
+    ends_at_home: bool,
     /// The time zone of the present clock server.
     zone: Option<i16>,
     /// The file with the settings of the user, for each new file server.
@@ -380,6 +384,17 @@ impl Server for CheckedFiles {
                 let has_driver = running.contains_key("disk") || running.contains_key("nvme");
                 assert!(has_driver, "{request:?}");
             }
+            let is_look = matches!(
+                request,
+                Either::First(files_service::Request::LookUp { .. })
+            );
+            if is_look && std::mem::take(&mut self.1.notes.borrow_mut().ends_at_home) {
+                let running = self.1.running();
+                let driver = running[&name_in(&running, Program::Disk)];
+                let exit = programs::Request::Exit { code: PANICKED };
+                self.1.root.client(driver.get()).begin(exit);
+                return Err(files_service::DISK_FAILED);
+            }
             // `init` uses these two for `/home` alone.
             let home = self.1.notes.borrow().home;
             match (request, home) {
@@ -571,6 +586,9 @@ impl World {
         }
         let notes = self.notes.clone();
         if name == "disk" && self.words("disk").0.contains(&"reset=yes".to_owned()) {
+            if notes.borrow().reset_hangs {
+                return;
+            }
             let code = notes.borrow().reset;
             return self.end(name, code);
         }

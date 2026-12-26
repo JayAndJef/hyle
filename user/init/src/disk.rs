@@ -8,7 +8,8 @@
 //! still says it, also after a failed reset, so that the root program can forget the driver.
 //!
 //! **If `pci` ends during the search, the search begins again.** First, the new `pci` helps to
-//! reset the disk whose driver was stopped.
+//! reset the disk whose driver was stopped. [`Init::forget`] is the only place that ends a search
+//! for this reason, so it does not matter what `init` does when it notices the end.
 //!
 //! **During the search, no end of a driver counts as a crash.** [`Init::run_driver`] waits for
 //! it. As soon as a driver serves, it is a program like the others.
@@ -51,6 +52,17 @@ struct Found {
     areas: Vec<DeviceRange>,
 }
 
+/// A driver whose RAM the root program still keeps.
+#[derive(Clone, Copy, Debug)]
+struct Past {
+    /// Where its disk is.
+    place: Place,
+    /// Its number.
+    number: ProgramNumber,
+    /// Whether the device could reach only its RAM. Then that is free as soon as it has ended.
+    is_limited: bool,
+}
+
 /// What `init` knows about the disk.
 #[derive(Debug)]
 pub(crate) struct Disk {
@@ -68,11 +80,8 @@ pub(crate) struct Disk {
     searches: u32,
     /// Whether `pci` has handed the disk over to the last driver, and not taken it back.
     is_handed_over: bool,
-    /// All drivers whose RAM the root program still keeps, with the present one. Each belongs to
-    /// the disk in this place.
-    drivers: Vec<(Place, ProgramNumber)>,
-    /// Whether the device can reach only the RAM of its driver, as soon as it had one.
-    pub(crate) is_limited: Option<bool>,
+    /// All drivers whose RAM the root program still keeps, with the present one at the end.
+    drivers: Vec<Past>,
     /// Whether `init` has said that a driver must be trusted.
     has_warned: bool,
     /// Whether [`Init::run_driver`] waits for the driver, and how that has ended.
@@ -93,7 +102,6 @@ impl Disk {
             searches: 0,
             is_handed_over: false,
             drivers: Vec::new(),
-            is_limited: None,
             has_warned: false,
             trial: None,
             failures: 0,
@@ -115,14 +123,39 @@ impl Disk {
         self.search.as_ref()?.setting()
     }
 
-    /// Returns whether an IOMMU limits the disk, as far as `init` knows.
-    fn has_limit(&self) -> bool {
-        self.is_limited == Some(true)
+    /// Returns whether the last program that got a disk can only reach its own RAM with that.
+    pub(crate) fn is_limited(&self) -> bool {
+        self.drivers.last().is_some_and(|driver| driver.is_limited)
+    }
+
+    /// Returns whether an IOMMU limits the disk in this place, as far as its drivers show it.
+    fn has_limit(&self, place: Place) -> bool {
+        let mut drivers = self.drivers.iter();
+        drivers.any(|driver| driver.place == place && driver.is_limited)
     }
 
     /// Returns whether the disk in this place has had a driver whose RAM is not free yet.
     fn had_driver(&self, place: Place) -> bool {
-        self.drivers.iter().any(|(other, _)| *other == place)
+        self.drivers.iter().any(|driver| driver.place == place)
+    }
+
+    /// Forgets which disk was tried, because `pci` has ended. After the search, this changes
+    /// nothing: the disk stays the same until the computer stops.
+    pub(crate) fn pci_has_ended(&mut self) {
+        let is_over = matches!(
+            self.search.as_ref().map(Search::step),
+            Some(Step::Use { .. } | Step::Nothing(_))
+        );
+        let is_idle = self.search.is_none() && self.to_reset.is_none();
+        if is_over || is_idle {
+            return;
+        }
+        self.search = None;
+        self.searches = self.searches.saturating_add(1);
+        // If a reset is still due, it stays so, whether or not it has begun.
+        let tried = self.found.take().map(|found| found.place);
+        let tried = tried.filter(|place| self.had_driver(*place));
+        self.to_reset = self.to_reset.or(tried);
     }
 }
 
@@ -131,7 +164,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// disk is reset first. Without a disk, it only notes that.
     ///
     /// If another program ends during the search, it returns early. Then that one starts again
-    /// first, and the next call goes on.
+    /// first, and the next call goes on. After the end of `pci`, that is a new search.
     pub(crate) fn start_disk(&mut self) -> Result<(), Problem> {
         if self.disk.search.is_none() {
             if self.disk.searches > MOST_SEARCHES {
@@ -154,12 +187,12 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 }
                 Step::Run { place, how } => {
                     let end = self.try_disk(place, how);
-                    // From an offer on, the end of `pci` is no matter of the search any more.
-                    if end != End::Serves && !self.is_still_there(Program::Pci) {
-                        self.forget_search();
-                        return Ok(());
+                    // If `pci` has ended, this is no answer to anything, and the search is gone
+                    // then. Only an offer counts all the same, and comes before a later look.
+                    if end != End::Serves {
+                        self.look_who_has_ended();
                     }
-                    let is_limited = self.disk.has_limit();
+                    let is_limited = self.disk.has_limit(place);
                     if let Some(search) = &mut self.disk.search {
                         search.run_ended(end, is_limited);
                     }
@@ -173,10 +206,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                     if is_off {
                         self.free_drivers(place);
                     }
-                    if !self.is_still_there(Program::Pci) {
-                        self.forget_search();
-                        return Ok(());
-                    }
+                    self.look_who_has_ended();
                     if let Some(search) = &mut self.disk.search {
                         search.taken_back();
                     }
@@ -198,24 +228,14 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         let _ = self.take_back_disk(place);
         let end = self.try_disk(place, How::Reset);
         if !self.is_still_there(Program::Pci) {
-            self.forget_search();
             return false;
         }
-        if end == End::Ended(0) || self.disk.has_limit() {
+        if end == End::Ended(0) || self.disk.has_limit(place) {
             self.free_drivers(place);
         }
         let _ = self.take_back_disk(place);
         self.disk.to_reset = None;
         !self.has_lost
-    }
-
-    /// Forgets which disk was tried, because `pci` has ended. The search begins again.
-    fn forget_search(&mut self) {
-        self.disk.search = None;
-        let found = self.disk.found.take();
-        let place = found.map(|found| found.place);
-        self.disk.to_reset = place.filter(|place| self.disk.had_driver(*place));
-        self.disk.searches = self.disk.searches.saturating_add(1);
     }
 
     /// Asks `pci` for the devices, as far as they matter.
@@ -243,6 +263,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
 
     /// Runs `nvme` for a disk of the search, and notes what has come of it.
     fn try_disk(&mut self, place: Place, how: How) -> End {
+        let before = self.disk.drivers.len();
         let result = self.choose_disk(place).map_err(Problem::from);
         let result = result.and_then(|()| self.run_driver(how));
         match result {
@@ -258,9 +279,13 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 ));
             }
         }
-        let end = result.unwrap_or(End::NotStarted);
+        let end = result.unwrap_or(if self.disk.drivers.len() > before {
+            End::Failed
+        } else {
+            End::NotStarted
+        });
         if how == How::Reset && end != End::Ended(0) {
-            self.note_failed_reset();
+            self.note_failed_reset(place);
         }
         end
     }
@@ -271,17 +296,18 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         if found.is_none_or(|found| found.place != place) {
             let areas = self.areas(place)?;
             self.disk.found = Some(Found { place, areas });
-            self.disk.is_limited = None;
         }
         Ok(())
     }
 
-    /// Starts `nvme` for the present disk, and waits until it ends, for 30 seconds at most. If it
+    /// Starts a driver for the present disk, and waits until it ends, for 30 seconds at most. If it
     /// serves, it also returns as soon as the service is there. In every other case, nothing is
     /// left of the driver but its RAM.
     ///
     /// # Errors
-    /// If the driver has never run. Then the device knows nothing of it, and its RAM is free.
+    /// If the driver cannot be started. Then the device knows nothing of it, and its RAM is free.
+    /// Or if nobody would hear of its end. Then it was stopped, but can have used the device, so
+    /// it stays in the list of drivers.
     fn run_driver(&mut self, how: How) -> Result<End, Problem> {
         let settings = match how {
             How::Look => {
@@ -301,8 +327,8 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 {
                     let _ = self.take_back_disk(place);
                 }
-                for (_, driver) in self.disk.drivers.split_off(before) {
-                    self.say_it_is_off(driver);
+                for driver in self.disk.drivers.split_off(before) {
+                    self.say_it_is_off(driver.number);
                 }
                 return Err(problem);
             }
@@ -313,37 +339,41 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         self.disk.trial = Some(None);
         let end = self.wait_for_trial(number, how);
         self.disk.trial = None;
-        Ok(end)
+        end.map_err(Problem::from)
     }
 
     /// Waits for the driver that [`run_driver`](Self::run_driver) has started.
-    fn wait_for_trial(&mut self, number: ProgramNumber, how: How) -> End {
-        if self.root.watch(number).is_err() {
+    fn wait_for_trial(&mut self, number: ProgramNumber, how: How) -> Result<End, Failure> {
+        if let Err(failure) = self.root.watch(number) {
             // It has ended already, or nobody would hear of its end.
             let _ = self.root.stop(number);
             let ending = self.root.wait(number);
             self.forget(Program::Disk, number);
-            return ending.map_or(End::Failed, |ending| self.end_of(ending));
+            return match ending {
+                Ok(Ending::Stopped) | Err(_) => Err(failure),
+                Ok(ending) => Ok(self.end_of(ending)),
+            };
         }
         self.settle_for(Program::Disk);
         let end = self.system.milliseconds().saturating_add(PATIENCE);
         loop {
             self.look_who_has_ended();
             if let Some(Some(ending)) = self.disk.trial {
-                return self.end_of(ending);
+                return Ok(self.end_of(ending));
             }
             if self.number(Program::Disk).is_none() {
                 // It was stopped, because `pci` has ended.
-                return End::Failed;
+                return Ok(End::Failed);
             }
             if how == How::Serve && self.answers(Program::Disk) {
-                return End::Serves;
+                return Ok(End::Serves);
             }
             if self.system.milliseconds() >= end {
                 self.stop(number);
                 self.forget(Program::Disk, number);
-                self.note("ERROR nvme does not answer, and was stopped");
-                return End::Failed;
+                let name = self.name_of(Program::Disk);
+                self.note(&format!("ERROR {name} does not answer, and was stopped"));
+                return Ok(End::Failed);
             }
             let priority = self.priority(Program::Disk);
             self.system.pause(PAUSE, priority);
@@ -355,7 +385,8 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         if let Ending::Exited { code } = ending {
             return End::Ended(code);
         }
-        self.note(&format!("nvme has {}", describe(ending)));
+        let name = self.name_of(Program::Disk);
+        self.note(&format!("{name} has {}", describe(ending)));
         End::Failed
     }
 
@@ -371,7 +402,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         }
         self.choose_disk(place)?;
         if self.disk.had_driver(place) {
-            self.reset_disk(place, driver)?;
+            self.reset_disk(place)?;
         }
         self.start(Program::Disk)?;
         // `files` connects at once, or never.
@@ -381,6 +412,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         };
         if self.wait_for(Program::Disk, patience) {
             self.disk.failures = 0;
+        } else if self.number(Program::Disk).is_some() {
+            let name = self.name_of(Program::Disk);
+            self.note(&format!("ERROR {name} does not answer"));
         }
         Ok(())
     }
@@ -426,38 +460,29 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// Resets the disk, so that the RAM of all its former drivers is free again. If the disk is
     /// limited, it has been free since their end. Then the root program only forgets them,
     /// whether or not the reset has worked. It knows at most 16 drivers at once.
-    fn reset_disk(&mut self, place: Place, driver: Driver) -> Result<(), Problem> {
+    ///
+    /// The program for that has 30 seconds. If it hangs, that is a reset that has failed.
+    fn reset_disk(&mut self, place: Place) -> Result<(), Problem> {
         self.take_back_disk(place)?;
-        let is_reset = match driver {
-            Driver::Virtio => {
-                let number = self.launch(Program::Disk, &[String::from("reset=yes")])?;
-                // `wait` alone would do. But in a test, programs run only here.
-                self.settle_for(Program::Disk);
-                self.root.wait(number)? == (Ending::Exited { code: 0 })
-            }
-            Driver::Nvme => {
-                let end = self.run_driver(How::Reset)?;
-                if self.number(Program::Pci).is_none() {
-                    // It was stopped with `pci`, so the next round tries it again.
-                    return Err(Failure::Error(Error::Gone).into());
-                }
-                end == End::Ended(0)
-            }
-        };
-        // Otherwise their RAM stays unused, until a later reset works.
-        if is_reset || self.disk.has_limit() {
-            self.free_drivers(place);
+        let is_reset = self.run_driver(How::Reset)? == End::Ended(0);
+        if self.number(Program::Pci).is_none() {
+            // The program was stopped with `pci`, so the next round tries it again.
+            return Err(Failure::Error(Error::Gone).into());
         }
         if !is_reset {
-            self.note_failed_reset();
+            self.note_failed_reset(place);
+        }
+        // Otherwise their RAM stays unused, until a later reset works.
+        if is_reset || self.disk.has_limit(place) {
+            self.free_drivers(place);
         }
         self.take_back_disk(place)?;
         Ok(())
     }
 
     /// Notes that a reset has failed.
-    fn note_failed_reset(&mut self) {
-        self.note(if self.disk.has_limit() {
+    fn note_failed_reset(&mut self, place: Place) {
+        self.note(if self.disk.has_limit(place) {
             "ERROR the disk cannot be reset"
         } else {
             "ERROR the disk cannot be reset, so the RAM of its last driver stays unused"
@@ -467,11 +492,11 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// Frees the RAM of all drivers that this disk has had.
     fn free_drivers(&mut self, place: Place) {
         let drivers = mem::take(&mut self.disk.drivers).into_iter();
-        let (own, others) = drivers.partition(|(other, _)| *other == place);
+        let (own, others) = drivers.partition(|driver| driver.place == place);
         self.disk.drivers = others;
         let own: Vec<_> = own;
-        for (_, driver) in own {
-            self.say_it_is_off(driver);
+        for driver in own {
+            self.say_it_is_off(driver.number);
         }
     }
 
@@ -496,8 +521,11 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
             self.root.give_memory(driver, *area)?;
         }
         let is_limited = self.root.give_device(driver, place)?;
-        self.disk.drivers.push((place, driver));
-        self.disk.is_limited = Some(is_limited);
+        self.disk.drivers.push(Past {
+            place,
+            number: driver,
+            is_limited,
+        });
         if !is_limited && !self.disk.has_warned {
             self.disk.has_warned = true;
             self.note("WARN the disk can write to all RAM, so trust its driver like the kernel");

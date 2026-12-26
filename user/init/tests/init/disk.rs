@@ -105,6 +105,63 @@ fn the_ram_stays_unused_until_a_reset_works() {
     assert_eq!(freed(&world), [first, first_reset, old, old + 1]);
 }
 
+/// The program that resets the disk has 30 seconds. Then `init` goes on as after a reset that has
+/// failed.
+#[test]
+fn a_reset_that_hangs_does_not_stop_init() {
+    for (is_limited, (world, mut init)) in [(false, started_without_limits()), (true, started())] {
+        world.notes.borrow_mut().reset_hangs = true;
+        let old = world.running()["disk"].get();
+        world.end("disk", PANICKED);
+        world.end("shell/1", PANICKED);
+        init.step();
+        world.check(&init);
+        assert_eq!(world.running().len(), 17);
+        assert_eq!(world.time.get(), 30_000);
+        // It is stopped, and the RAM of both is free only with an IOMMU.
+        let resetter = world.running()["disk"].get() - 1;
+        let expected = if is_limited {
+            vec![old, resetter]
+        } else {
+            vec![]
+        };
+        assert_eq!(freed(&world), expected);
+        assert!(logged(
+            &world,
+            "ERROR disk does not answer, and was stopped"
+        ));
+        let line = if is_limited {
+            "ERROR the disk cannot be reset"
+        } else {
+            "ERROR the disk cannot be reset, so the RAM of its last driver stays unused"
+        };
+        assert!(logged(&world, line));
+    }
+}
+
+/// `files` runs on, but could not say what is on the disk. What `init` has heard then must not
+/// count until the computer stops.
+#[test]
+fn if_the_driver_ends_while_init_looks_for_home_it_looks_again() {
+    let world = World::new(Some(screen()));
+    {
+        let mut notes = world.notes.borrow_mut();
+        notes.settings = Some(b"keyboard = de".to_vec());
+        notes.ends_at_home = true;
+    }
+    let mut init = world.init(archive(""));
+    init.step();
+    world.check(&init);
+    assert_eq!(world.words("keyboard").0, ["keyboard", "layout=de"]);
+    assert!(!logged(&world, "cannot"));
+    // The same `files` has answered again, and the shells begin in the folder of the user.
+    assert!(!logged(&world, "files"));
+    let root = world.network.root(world.running()["shell/1"].get());
+    let links = Links::new(root);
+    let files = Files::new(links.get(Name::new("files").unwrap()).unwrap());
+    assert_eq!(files.folder().unwrap(), "/home");
+}
+
 #[test]
 fn if_pci_has_ended_too_the_new_one_switches_the_disk_off() {
     let (world, mut init) = started();
@@ -165,8 +222,8 @@ fn the_warning_comes_once() {
 /// Whatever the root program refuses, the RAM of each driver that has ended is freed once.
 #[test]
 fn no_driver_is_forgotten_if_a_request_fails() {
-    // The first two requests ask who has ended, and why. The root program never refuses them.
-    for refused in 2..45 {
+    // The first two requests ask who has ended, and why.
+    for refused in 2..50 {
         let (world, mut init) = started_without_limits();
         world.time.set(60_000);
         world.end("disk", PANICKED);
@@ -180,6 +237,14 @@ fn no_driver_is_forgotten_if_a_request_fails() {
             .filter(|(client, _)| *client == ProgramNumber::INIT)
             .nth(refused)
             .map(|(_, request)| *request);
+        if let Some(Either::Second(
+            programs::Request::NextGone | programs::Request::Wait { program: Some(_) },
+        )) = refused_one
+        {
+            // The root program never refuses these: `next_gone` has no errors, and `wait` only one
+            // for programs that `init` has not started.
+            continue;
+        }
         if let Some(Either::Second(programs::Request::DeviceIsOff { .. })) = refused_one {
             // Nothing can be done if this fails, and it cannot.
             continue;
