@@ -262,7 +262,10 @@ impl Table {
         let size = (header.size as usize).min(16_384);
         let mut whole = bytes.clone();
         if size > whole.len() && !self.sum_stops {
-            whole.extend(disk.bytes(at + 1, size - whole.len()));
+            let rest = size - whole.len();
+            // Nothing lies behind the last number that a sector can have.
+            let next = at.checked_add(1);
+            whole.extend(next.map_or_else(|| vec![0; rest], |next| disk.bytes(next, rest)));
         }
         whole.truncate(size);
         let sum = checksum(&whole) ^ self.header_error;
