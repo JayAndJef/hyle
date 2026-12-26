@@ -91,7 +91,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. Those with it have 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
-- **The largest archive tried is the real one,** with 37 files. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
+- **The largest archive tried is the real one,** with 36 files, and one more in the image for tests. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **That a server can be late** because its share is used up is tested on the host: each one offers its service only after a while, and `init` must wait. In QEMU, it depends on the speed of the computer whether that ever happens.
 - **The test that presses keys shows that others go on,** and not that each one gets exactly its share. There are at most 21 programs that compute, in three terminals. Only a terminal hangs there, and no other server.

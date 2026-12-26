@@ -162,7 +162,7 @@ Some slots never come from `FreeSlots`, because more than one part of a program 
 
 ## One link for each server
 
-A program can have only one connection to a server, because a second `connect` ends the first. But several parts of a program can need the same server: `cat a > b` reads from `files` and prints there too. So `Links` has one `Link` for each name of a service, at most 8, and everybody asks there.
+A program can have only one connection to a server, because a second `connect` ends the first. But several parts of a program can need the same server: `cat a > b` reads from `files` and prints there too. So `Links` has one `Link` for each name of a service, at most 12, and everybody asks there.
 
 - **A `Link` connects at its first request.** So a program can hold links to servers that do not run.
 - **It connects again** if the server has ended and there is a new one, but only as long as it has no buffer. With a buffer, the program probably has streams there, and the new server knows nothing of them. Every request then returns `Gone`. A program that outlives its servers, such as `init`, gives up the link with `Links::reset`.

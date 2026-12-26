@@ -2,7 +2,7 @@
 
 This page follows one block from the disk into the buffer of a program. It is for readers who know Rust, but have never written a driver. [The disk](../spec/disk.md) and [PCI Express](../spec/pci.md) say what the two servers promise.
 
-**Not done:** nobody has tried this on a real computer. The driver speaks only virtio, the kind of disk that virtual computers such as QEMU have. It sends one request at a time, so a fast disk waits for it most of the time. **Nothing limits yet where the disk writes in RAM.** So a mistake in this driver can damage every program, and the kernel too.
+**Not done:** nobody has tried this on a real computer. The driver speaks only virtio, the kind of disk that virtual computers such as QEMU have. It sends one request at a time, so a fast disk waits for it most of the time. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the disk writes in RAM.** A mistake in this driver can then damage every program, and the kernel too. With one, the disk reaches only the RAM that its driver has asked for.
 
 ## Who takes part
 
