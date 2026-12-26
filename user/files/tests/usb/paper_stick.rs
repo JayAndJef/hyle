@@ -299,6 +299,10 @@ pub struct StickServer<C> {
     pub failure: Option<(usize, Error)>,
     /// Lets `buffer` fail.
     pub is_full: bool,
+    /// How many Pages the buffer has.
+    pub pages: u64,
+    /// Lets `listen` fail.
+    pub is_deaf: bool,
     /// Returns this in place of what the job says.
     pub lie: Option<Values>,
     /// Puts this path into the buffer in place of the right one.
@@ -320,6 +324,8 @@ impl<C: RootCalls> StickServer<C> {
             jobs: Vec::new(),
             failure: None,
             is_full: false,
+            pages: BUFFER_PAGES,
+            is_deaf: false,
             lie: None,
             wrong_path: None,
             asked: 0,
@@ -620,10 +626,13 @@ impl<C: RootCalls> Server for StickServer<C> {
                 if self.is_full || self.job.is_some() && self.listener != Some(client) {
                     return Err(Error::LimitReached);
                 }
-                let pages = Pages::new(BUFFER_PAGES).unwrap();
+                let pages = Pages::new(self.pages).unwrap();
                 Answer::Buffer(self.clients.open_buffer(client, pages)?)
             }
             Request::Listen { .. } => {
+                if self.is_deaf {
+                    return Err(Error::OutOfMemory);
+                }
                 self.clients.find_or_add(client)?;
                 call.take_notification(LISTENER)?;
                 self.listener = Some(client);

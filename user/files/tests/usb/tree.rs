@@ -50,7 +50,12 @@ fn without_a_stick_there_is_no_usb() {
     let without_stick = World::empty().stay();
     let full = World::with(&["a"]).stay();
     full.stick().is_full = true;
-    for world in [without_server, without_stick, full] {
+    // Without one of these, no job would work.
+    let small = World::with(&["a"]).stay();
+    small.stick().pages = 17;
+    let deaf = World::with(&["a"]).stay();
+    deaf.stick().is_deaf = true;
+    for world in [without_server, without_stick, full, small, deaf] {
         let init = world.init();
         init.fill("/home/a", b"a");
         assert_eq!(init.names("/"), Ok("bin home".into()));
@@ -146,6 +151,10 @@ fn a_full_buffer_ends_before_usb() {
     let last = &entries[244].0;
     let (entries, more) = init.list_once("/", last).unwrap();
     assert_eq!((entries, more), (vec![("usb".into(), FOLDER, 0)], false));
+    // This one has no room. `usb` would fit, but then a program would miss the other.
+    init.make_folder(&format!("/m{}", "x".repeat(200))).unwrap();
+    let (entries, more) = init.list_once("/", "home").unwrap();
+    assert_eq!((entries.len(), more), (244, true));
 }
 
 #[test]
@@ -211,8 +220,11 @@ fn rename_changes_only_the_case() {
     assert_eq!(world.paths(), "work/ work/a");
     assert_eq!(init.contents("/usb/work/a"), b"b");
     // Both names are the same folder.
+    world.jobs();
     let inside = init.rename("/usb/work", "/usb/WORK/x");
     assert_eq!(inside, Err(WRONG_NEW_PATH));
+    // The server finds that out itself.
+    assert_eq!(world.jobs(), "look_up work, look_up WORK/x, look_up WORK");
     assert_eq!(world.paths(), "work/ work/a");
 }
 
