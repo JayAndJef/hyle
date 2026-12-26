@@ -9,7 +9,7 @@ use protocol::files::{DISK_FAILED, EntryKind};
 
 use crate::client::Files;
 use crate::device::MS;
-use crate::fat::{Builder, Kind, Tree, read};
+use crate::fat::{Builder, Kind, Shape, Tree, read};
 use crate::images::{pattern, plain, small, volume};
 use crate::random::Random;
 use crate::start::with_stick;
@@ -269,4 +269,68 @@ fn a_cut_right_after_the_answer() {
             }
         },
     );
+}
+
+/// Makes one change on a file system that is marked as clean, and pulls the stick out at one order.
+/// Returns whether the file system is still marked as clean then. After that, nothing changes until
+/// the end of the job.
+fn cut_first_change(kind: Kind, step: Step, order: usize, is_later: bool) -> bool {
+    let is_clean = Rc::new(Cell::new(false));
+    let result = is_clean.clone();
+    with_stick(plain(image(kind)), move |files, _, stick| async move {
+        if is_later {
+            files.append("untouched", b"more").await.unwrap();
+            files.world().sleep(2_500 * MS).await;
+        }
+        let without_marks = |bytes: &[u8]| {
+            let mut bytes = bytes.to_vec();
+            Shape::new(&bytes).make_dirty(&mut bytes);
+            bytes
+        };
+        let before = volume(&stick.borrow());
+        assert!(Shape::new(&before).is_clean(&before));
+        assert_eq!(stick.borrow().unstored.len(), 0);
+        let start = stick.borrow().orders;
+        stick.borrow_mut().pull_at = Some((start + order, 65_536));
+        let answer = step.carry_out(&files).await;
+        assert!(
+            stick.borrow().is_gone,
+            "{kind:?}, {step:?}: {answer:?}, but nobody has stored the mark"
+        );
+        // Perhaps the stick has stored everything but the mark, and perhaps only what it must.
+        let most = volume(&stick.borrow());
+        stick.borrow_mut().lose_cache();
+        let least = volume(&stick.borrow());
+        result.set(Shape::new(&least).is_clean(&least));
+        assert!(
+            !result.get() || without_marks(&most) == without_marks(&before),
+            "{kind:?}, {step:?}, order {order}: a change can be stored before the mark is"
+        );
+    });
+    is_clean.get()
+}
+
+/// "**Before the first change, `stick` marks the file system as not clean,** and waits until the
+/// stick has stored that. So a stick that was pulled out too early always says so."
+#[test]
+fn the_mark_is_stored_before_the_first_change() {
+    for kind in [Kind::Fat12, Kind::Fat16, Kind::Fat32] {
+        for step in [
+            Step::Copy("folder/new file", 1_500),
+            Step::Copy("empty", 0),
+            Step::Copy("replaced", 700),
+            Step::Append("old", 1_500),
+            Step::MakeFolder("another folder"),
+            Step::Rename("folder/x", "folder/y"),
+            Step::Remove("removed"),
+        ] {
+            for is_later in [false, true] {
+                let mut orders = 0;
+                while cut_first_change(kind, step, orders, is_later) {
+                    orders += 1;
+                }
+                assert!(orders > 0, "marked before there was a change");
+            }
+        }
+    }
 }
