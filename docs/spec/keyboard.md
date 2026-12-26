@@ -1,14 +1,16 @@
 # The keyboard
 
-The keyboard server turns what the keyboard sends into keys. It is an ordinary program, offers the service `keyboard`, and speaks protocol 9, version 1. This page also fixes the [number of each key](#keys), which [the screen](screen.md) and [the terminals](terminal.md) use too.
+The keyboard server turns what keyboards send into keys. It serves the PS/2 keyboard itself, and [the drivers for USB](usb.md) tell it what happens on theirs. It is an ordinary program, offers the service `keyboard`, and speaks protocol 9, version 2. This page also fixes the [number of each key](#keys), which [the screen](screen.md) and [the terminals](terminal.md) use too.
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
-**Not done:** USB keyboards, keys that change the next one such as `´`, the lights for Caps Lock, and telling when a key is let go. A computer without the old PS/2 controller has no keyboard here.
+**Not done:** keys that change the next one such as `´`, the lights for Caps Lock, and telling when a key is let go. On a computer without the old PS/2 controller, the server goes on with USB keyboards alone.
 
 ## Who may use it
 
-Whoever may connect to the name `keyboard`. `init` allows that only to the screen server. The server keeps one client. If it ends, another one can take its place.
+Whoever may connect to the name `keyboard`. `init` allows that only to the screen server and to `usb/1` to `usb/4`. **Whoever may connect can also type,** with [`key`](#key).
+
+The server gives keys to one client, the listener. If it ends, another one can take its place.
 
 `init` hands the server the ports 0x60 to 0x64 and the interrupt 1. The port 0x64 can also restart the computer, so the server must be trusted that far.
 
@@ -40,7 +42,9 @@ F1 to F12 are `0x11_0011` to `0x11_001c`. No key has the number 0. The server ig
 
 **With other layouts than `us`,** the right Alt key is AltGr. It chooses the third character of a key, such as `{` on a German keyboard, and does not count as Alt.
 
-A key that is held down comes again and again. The keyboard does that by itself. Caps Lock changes only once until it is let go.
+A key that is held down comes again and again. A PS/2 keyboard does that by itself, and [`usb`](usb.md#keyboards) does it for the others. Caps Lock changes only once until it is let go.
+
+**Each keyboard counts for itself.** Shift on one of them does not change the keys of another, and neither does Caps Lock. All keyboards at one USB controller count as one. All of them have the same layout, and their keys come in the order in which they were pressed.
 
 ## Operations
 
@@ -49,6 +53,7 @@ A key that is held down comes again and again. The keyboard does that by itself.
 | 0 | `0x9_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
 | 16 | `0x9_0010` | [`listen`](#listen) | Says where the client hears of keys |
 | 17 | `0x9_0011` | [`next_key`](#next_key) | Returns a key |
+| 18 | `0x9_0012` | [`key`](#key) | Says that a key was pressed or let go |
 
 There is no `buffer`, no operation waits, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0.
 
@@ -74,6 +79,23 @@ The server keeps 64 keys that nobody has asked for. Further ones are lost.
 
 Error: the caller has not called `listen`: `NotAllowed`.
 
+## key
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The number of the key | 1 if it was pressed, 0 if it was let go | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The number is the one that the USB specification gives to the key, in its "HID Usage Tables", page 7. It names the place on the keyboard, and the layout makes a character of it: `0x04` is the key that has `a` on an American keyboard, and `0xe0` to `0xe7` are Ctrl, Shift, Alt and "Windows" on the left and on the right.
+
+- A key that is pressed again without being let go counts as [held down](#keys), like the repetitions of a PS/2 keyboard.
+- A number that this page has no key for is ignored, and so is the end of a key that was not pressed. Both are no errors.
+- **If the caller ends, all its keys count as let go,** and its Caps Lock is off.
+
+The server remembers up to 8 callers.
+
+Errors, in order: the number is above 255: `InvalidArgument` with 1. Word 2 is above 1: 2. There are 8 other callers: `LimitReached`.
+
 ## Settings
 
 The server expects a [start page](start-page.md#settings-for-servers) with this setting:
@@ -93,3 +115,6 @@ Somebody holds Ctrl, presses `c`, and then presses Up alone.
 | 3 | Screen server | `next_key()` returns 0 |
 | 4 | Keyboard server | The keyboard interrupts, and it signals. This can happen once or twice |
 | 5 | Screen server | `next_key()` returns `0x2_0000_0063`, then `0x11_0001`, then 0 |
+| 6 | `usb/1` | `key(0xe1, 1)` and `key(0x04, 1)`: somebody presses the left Shift and `a` on a USB keyboard |
+| 7 | Keyboard server | Signals |
+| 8 | Screen server | `next_key()` returns `0x1_0000_0041`, an `A` with Shift, then 0 |
