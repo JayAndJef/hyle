@@ -8,6 +8,7 @@ use abi::{BootInfo, Error, SlotName, object, rights};
 use ktest::kernel::{self, Message};
 use ktest::say;
 
+use crate::iommu;
 use crate::kit::{DATA, HIGHEST, Kit, SPACE};
 
 /// All interrupts.
@@ -463,9 +464,7 @@ impl Edu {
     /// Finds the device and maps its registers. The caller takes back the Pages with
     /// [`end_device_pages`].
     pub fn find(kit: &mut Kit, info: &BootInfo) -> Self {
-        let found = (0..32).find(|device| pci_read(*device, 0) == 0x11e8_1234);
-        assert!(found.is_some(), "QEMU has no `edu`");
-        let device = found.unwrap_or(0);
+        let device = Self::device();
         // Lets the device answer to accesses to its memory, and access RAM itself. It sends
         // its messages in that way.
         pci_write(device, 4, pci_read(device, 4) | 1 << 1 | 1 << 2);
@@ -478,6 +477,13 @@ impl Edu {
             start,
             device,
         }
+    }
+
+    /// Returns its number on the first bus.
+    pub fn device() -> u64 {
+        let found = (0..32).find(|device| pci_read(*device, 0) == 0x11e8_1234);
+        assert!(found.is_some(), "QEMU has no `edu`");
+        found.unwrap_or(0)
     }
 
     /// Returns its place, as the kernel names it.
@@ -582,9 +588,17 @@ fn edu(info: &BootInfo) {
     line_stays_active(&edu, notification, line);
     assert_eq!(kernel::bind(INTERRUPTS, line, 0), Ok(()));
 
+    let start = edu.start;
+    let iommu = iommu::Kind::of(info);
+    if iommu == iommu::Kind::RefusesAll {
+        say!("ktest: edu at {start:#x} interrupts on line {line}");
+        end_device_pages(info);
+        kit.finish();
+        return;
+    }
     let number = 130;
     assert_eq!(kernel::bind(INTERRUPTS, number, notification.raw()), Ok(()));
-    if info.iommu != 0 {
+    if iommu != iommu::Kind::None {
         // Only a connected device can send messages. It needs no RAM for that.
         let space = kit.object(object::DEVICE_SPACE, 0);
         let connected = kernel::connect_device(PLACES, edu.place(), space.raw());
@@ -596,7 +610,6 @@ fn edu(info: &BootInfo) {
     serve_some(&edu, notification, number);
     edu.use_line();
     assert_eq!(kernel::bind(INTERRUPTS, number, 0), Ok(()));
-    let start = edu.start;
     say!("ktest: edu at {start:#x} interrupts on line {line} and by messages");
     end_device_pages(info);
     kit.finish();

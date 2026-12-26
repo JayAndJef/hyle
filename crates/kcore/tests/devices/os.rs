@@ -7,9 +7,11 @@ use crate::fault::Fault;
 use crate::machine::{ADDRESS, X86};
 use crate::model::{Model, Target};
 use crate::numbers::*;
-use crate::paper::{Outcome, Paper, Sent};
+use crate::paper::Paper;
 use crate::pretend::Pretend;
 use crate::real::Real;
+use crate::unit::{Iommu, Outcome, Sent};
+use crate::{intel, unit};
 
 /// More steps than any call of these tests needs.
 const PLENTY: u32 = 100_000;
@@ -19,12 +21,15 @@ pub const TRIED_PLACES: [u16; 6] = [24, 25, 32, 0x0100, 0xffff, Scene::CONTROLLE
 
 /// The Pages at which they try it. For each level, two of them differ only there. The others
 /// are at the ends of what a DeviceSpace accepts.
-pub const TRIED_PAGES: [u64; 14] = [
+pub const TRIED_PAGES: [u64; 16] = [
     0,
     0x1000,
     0x1000_0000,
     0x1000_1000,
     0x1020_0000,
+    // Their entries lie in other lines of 64 bytes than those of the others.
+    0x1010_0000,
+    0x1800_0000,
     0x5000_0000,
     0x7f_ffff_f000,
     MESSAGE_START - 0x1000,
@@ -70,10 +75,10 @@ type Try = (u16, u64, Option<Target>, Option<Target>);
 /// A kernel, an IOMMU, and what the specification says about both.
 pub struct Os {
     kernel: Box<dyn Kernel>,
-    paper: Paper,
+    paper: Box<dyn Iommu>,
     pub model: Model,
     fault: Option<Fault>,
-    has_iommu: bool,
+    scene: Scene,
     places: Vec<u16>,
     pages: Vec<u64>,
     /// The address and value that `message_of` has returned for each number.
@@ -85,29 +90,35 @@ pub struct Os {
 
 impl Os {
     pub fn boot(scene: &Scene, subject: Subject, fault: Option<Fault>) -> Self {
-        let kernel: Box<dyn Kernel> = match subject {
-            Subject::Core => Box::new(Real::new(scene)),
-            Subject::Pretend => Box::new(Pretend::new(scene)),
+        let kernel: Box<dyn Kernel> = match (subject, scene.is_intel()) {
+            (Subject::Core, false) => Box::new(Real::new(scene)),
+            (Subject::Pretend, false) => Box::new(Pretend::new(scene)),
+            (Subject::Core, true) => Box::new(intel::Real::new(scene)),
+            (Subject::Pretend, true) => Box::new(intel::Pretend::new(scene)),
         };
-        let tables = (0..64).map(|connection| kernel.message_table(connection));
-        let mut paper = Paper::new(kernel.blocked_entry(), tables.collect());
         let mut places = TRIED_PLACES.to_vec();
         let mut pages = TRIED_PAGES.to_vec();
-        for (set, area) in (0..).zip(scene.area_sets()) {
-            boot_area(&*kernel, &mut paper, set, area);
-        }
         for (place, start, count) in &scene.areas {
-            let set = scene.area_set((*place, *start, *count));
-            paper.boot_device(*place, kernel.area_device(area_table_at(set, 4), set));
             places.push(*place);
             pages.extend([start - 0x1000, *start, start + 0x1000 * count]);
         }
+        places.extend(
+            scene
+                .units
+                .iter()
+                .flat_map(|unit| unit.scope.iter().flatten()),
+        );
+        // "A device that appears later at a place without an IOMMU is not noticed." So nothing is
+        // promised about these places, and no device is there.
+        places.retain(|place| !scene.is_intel() || scene.unit_of(*place).is_some());
+        places.sort_unstable();
+        places.dedup();
         let mut os = Self {
+            paper: kernel.iommu(scene),
             kernel,
-            paper,
             model: Model::new(scene),
             fault,
-            has_iommu: scene.has_iommu,
+            scene: scene.clone(),
             places,
             pages,
             told: BTreeMap::new(),
@@ -168,7 +179,7 @@ impl Os {
             }
             if number == MESSAGE_OF && expected == 0 {
                 self.last_message = answer.message;
-                if self.has_iommu {
+                if self.scene.has_iommu {
                     self.told.insert(arguments[1], answer.message);
                 } else if answer.message != (X86.message_address, vector_of(arguments[1])) {
                     return Err("without an IOMMU, a message must name its vector".into());
@@ -176,6 +187,7 @@ impl Os {
             }
             self.finish_round(&before, replaced, true)?;
             self.look_at_entries()?;
+            self.fill_new_pages(&before);
             return Ok(answer.error);
         }
         Err("the call never ends".into())
@@ -237,8 +249,10 @@ impl Os {
         replaced: Option<u16>,
         is_done: bool,
     ) -> Result<(), String> {
+        let tables = before.tables();
+        self.kernel.watch(&tables | &self.model.tables());
         let steps = self.kernel.round();
-        if !self.has_iommu {
+        if !self.scene.has_iommu {
             return match steps[..] {
                 [] => Ok(()),
                 _ => Err("there is no IOMMU that could carry out a step".into()),
@@ -256,12 +270,25 @@ impl Os {
             if let Some(problem) = self.paper.problem() {
                 return Err(problem.into());
             }
+            if let Step::Elsewhere { .. } | Step::FlushElsewhere { .. } = step {
+                continue;
+            }
             self.look(before, &tries, replaced, false)?;
         }
         if is_done {
             self.look(before, &tries, replaced, true)
         } else {
             self.look_for_one_answer(&tries)
+        }
+    }
+
+    /// Programs write what they like into their new Pages. The RAM can become a table later.
+    fn fill_new_pages(&mut self, before: &Model) {
+        if self.scene.is_intel() {
+            for at in self.model.pages().difference(&before.pages()) {
+                self.kernel.fill(*at);
+                self.paper.step(&Step::Dirty { at: *at });
+            }
         }
     }
 
@@ -303,23 +330,47 @@ impl Os {
         is_over: bool,
     ) -> Result<(), String> {
         // Miri looks at the memory that the core uses, and is too slow for the rest.
-        if !self.has_iommu || cfg!(miri) {
+        if !self.scene.has_iommu || cfg!(miri) {
             return Ok(());
         }
         for (place, address, then, now) in tries {
             let blocked = if replaced == Some(*place) { None } else { *now };
+            // Rule 31: "Every access of a *connected* device goes through the processor's
+            // caches." An area is for one that is not connected.
+            let is_area = |model: &Model| model.space_of(*place).is_none();
+            let now = (*now, is_area(&self.model));
             let allowed = if is_over {
-                [*now; 3]
+                [now; 3]
             } else {
-                [*now, *then, blocked]
+                [now, (*then, is_area(before)), (blocked, false)]
             };
             self.look_at(*place, *address, &allowed)?;
         }
         for place in self.places.clone() {
             self.look_at_messages(before, replaced, place, is_over)?;
         }
+        self.look_at_lines()?;
         if is_over {
             self.look_at_begun()?;
+        }
+        Ok(())
+    }
+
+    /// "Interrupts that arrive on lines come from the interrupt controllers, and work as
+    /// before." So each line arrives at any moment.
+    fn look_at_lines(&mut self) -> Result<(), String> {
+        for line in &self.scene.lines {
+            let Some(register) = self.kernel.line(line.number) else {
+                continue;
+            };
+            let sent = self.paper.line(line.place, register);
+            let works = Sent::Interrupt {
+                vector: vector_of(line.number),
+                processor: PROCESSOR,
+            };
+            if sent != Some(BTreeSet::from([works])) {
+                return Err(format!("line {}: {sent:x?}", line.number));
+            }
         }
         Ok(())
     }
@@ -328,13 +379,17 @@ impl Os {
         &mut self,
         place: u16,
         address: u64,
-        allowed: &[Option<Target>],
+        allowed: &[(Option<Target>, bool)],
     ) -> Result<(), String> {
+        let is_intel = self.scene.is_intel();
         for is_write in [false, true] {
             for outcome in self.access(place, address, is_write) {
-                let is_right = |target: &Option<Target>| match target {
+                let is_right = |(target, is_area): &(Option<Target>, bool)| match target {
                     Some(target) if target.can_write || !is_write => {
                         outcome == Outcome::Reaches(target.at)
+                            || is_intel
+                                && *is_area
+                                && outcome == Outcome::ReachesPastCaches(target.at)
                     }
                     _ => outcome == Outcome::Blocked,
                 };
@@ -406,13 +461,20 @@ impl Os {
                 ));
             }
         }
+        // "Some parts of the chipset have the same place as an interrupt controller. They can
+        // send any interrupt."
+        let is_line = |number: u64| {
+            let is_mine = |line: &Line| line.place == place;
+            number < FIRST_MESSAGE && self.scene.lines.iter().any(is_mine)
+        };
         // Whatever it sends, only its own numbers may arrive.
         let owned = |sent: &Sent| match sent {
             Sent::Blocked => true,
             Sent::Interrupt { vector, processor } => {
                 let number = vector.wrapping_sub(vector_of(0));
                 let is_owner = |model: &Model| model.owner(number) == Some(place);
-                *processor == PROCESSOR && (is_owner(&self.model) || !is_over && is_owner(before))
+                *processor == PROCESSOR
+                    && (is_owner(&self.model) || !is_over && is_owner(before) || is_line(number))
             }
             // The page names one exception, the interrupt that calls the firmware.
             Sent::Firmware | Sent::BlockedInSilence | Sent::Unchecked | Sent::Broken(_) => false,
@@ -426,6 +488,14 @@ impl Os {
                         "device {place:#x} writes {value:#x} to {address:#x}: {sent:x?}"
                     ));
                 }
+            }
+        }
+        for (address, value) in self.paper.tried_messages() {
+            let sent = self.paper.message(&ram, place, address, value);
+            if !sent.iter().all(owned) {
+                return Err(format!(
+                    "device {place:#x} writes {value:#x} to {address:#x}: {sent:x?}"
+                ));
             }
         }
         // INIT, NMI, and one for an old interrupt controller.
@@ -469,6 +539,32 @@ impl Os {
         assert_eq!(self.access(place, address, true), expected);
     }
 
+    /// Checks that a device reaches an area of the firmware. It is not said whether that goes
+    /// through the caches of the processor, because no program has a Page there.
+    #[track_caller]
+    pub fn reaches_area(&mut self, place: u16, address: u64) {
+        assert_eq!(self.model.space_of(place), None);
+        let mut ways = vec![Outcome::Reaches(address)];
+        if self.scene.is_intel() {
+            ways.push(Outcome::ReachesPastCaches(address));
+        }
+        let ways = ways.into_iter().map(|way| BTreeSet::from([way]));
+        let ways: Vec<_> = ways.collect();
+        for is_write in [false, true] {
+            assert!(ways.contains(&self.access(place, address, is_write)));
+        }
+    }
+
+    /// Checks that a device reaches the same physical address as its own, but not through the
+    /// caches of the processor. Only an area of the firmware may be like that.
+    #[track_caller]
+    pub fn reaches_past_caches(&mut self, place: u16, address: u64) {
+        let reached = BTreeSet::from([Outcome::ReachesPastCaches(address)]);
+        for is_write in [false, true] {
+            assert_eq!(self.access(place, address, is_write), reached);
+        }
+    }
+
     /// Checks that a device reaches nothing at an address, and that this is reported.
     #[track_caller]
     pub fn is_blocked(&mut self, place: u16, address: u64) {
@@ -503,16 +599,30 @@ fn area_table_at(set: u8, level: u64) -> u64 {
     AREA_TABLES + 0x1_0000 * u64::from(set) + 0x1000 * level
 }
 
+/// Makes an IOMMU of AMD as boot leaves it behind.
+pub fn boot_amd(tables: &impl Tables, scene: &Scene) -> Box<dyn unit::Iommu> {
+    let messages = (0..64).map(|connection| tables.message_table(connection));
+    let mut paper = Paper::new(tables.blocked_entry(), messages.collect());
+    for (set, area) in (0..).zip(scene.area_sets()) {
+        boot_area(tables, &mut paper, set, area);
+    }
+    for (place, start, count) in &scene.areas {
+        let set = scene.area_set((*place, *start, *count));
+        paper.boot_device(*place, tables.area_device(area_table_at(set, 4), set));
+    }
+    Box::new(paper)
+}
+
 /// Builds the tables for an area as boot would: each address leads to itself.
-fn boot_area(kernel: &dyn Kernel, paper: &mut Paper, set: u8, (start, count): (u64, u64)) {
+fn boot_area(tables: &impl Tables, paper: &mut Paper, set: u8, (start, count): (u64, u64)) {
     let table = |level: u64| area_table_at(set, level);
     for page in (start..start + 4096 * count).step_by(4096) {
         let entry = |level: u64| 8 * (page >> (12 + 9 * (level - 1)) & 511);
         for level in [4, 3, 2] {
-            let below = kernel.area_table(table(level - 1), level - 1);
+            let below = tables.area_table(table(level - 1), level - 1);
             paper.boot_ram(table(level) + entry(level), below);
         }
-        paper.boot_ram(table(1) + entry(1), kernel.area_page(page));
+        paper.boot_ram(table(1) + entry(1), tables.area_page(page));
     }
     // Entries that are empty.
     for word in 0..512 * 4 {
@@ -539,12 +649,20 @@ fn name_of(number: u64) -> String {
 }
 
 /// Runs a test on the stand-in, which shows that the test and the model read the pages in the
-/// same way, and then on the core. Miri runs only the core.
+/// same way, and then on the core. Miri runs only the core. With an IOMMU, all of this happens
+/// for AMD, and for some computers with IOMMUs of Intel.
 pub fn check_on(scene: &Scene, test: impl Fn(&mut Os)) {
-    if !cfg!(miri) {
-        test(&mut Os::boot(scene, Subject::Pretend, None));
+    let others = if scene.has_iommu && !cfg!(miri) {
+        intel::scenes(scene)
+    } else {
+        Vec::new()
+    };
+    for scene in [scene].into_iter().chain(&others) {
+        if !cfg!(miri) {
+            test(&mut Os::boot(scene, Subject::Pretend, None));
+        }
+        test(&mut Os::boot(scene, Subject::Core, None));
     }
-    test(&mut Os::boot(scene, Subject::Core, None));
 }
 
 /// The same, on a computer with an IOMMU.

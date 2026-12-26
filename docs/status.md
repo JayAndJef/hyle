@@ -10,6 +10,8 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 **M11 has begun.** The kernel divides the processor's time into [shares](design/processor-time.md). `init` gives one to [each server and each shell](spec/init.md#what-it-starts), and all that a shell starts uses that of the shell. So `spin` in one terminal, or a server that hangs, leaves time for the others. `ps` shows who has how much, and who has used it.
 
+**An IOMMU limits what devices reach,** if the computer has one of AMD or Intel that the kernel [can use](spec/device-spaces.md). The disk then reaches only the RAM that its driver has asked for. `cargo xtask run` imitates one of AMD, `--iommu intel` one of Intel, and `--iommu none` none.
+
 | Milestone | Adds |
 |---|---|
 | M0 | Code organisation, quality checks and documentation |
@@ -28,7 +30,8 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 ## Not done
 
-- Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel. Today that is `disk`, and `init` says so in the log. M11 changes this.
+- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, and `init` says so in the log. The kernel writes to the serial port why it uses no IOMMU.
+- With an IOMMU too, [a device can lie about its place](spec/device-spaces.md#what-a-device-can-reach).
 - The only kind of disk is virtio, which virtual computers have. It gets one request at a time.
 - locOS cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
 - If a disk of the same size takes the place of another one while locOS runs, nobody notices.
@@ -68,6 +71,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **The kernel's own fault handling has no automatic test:** overflowing a kernel stack, a fault while reporting one, and hardware errors. The first two worked when tried by hand at the end of M2.
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
+- **No real IOMMU has been tried.** QEMU imitates one of AMD and one of Intel, and it is laxer than the manuals. It never shows that the kernel has not written a table back to RAM, it has only one IOMMU, and its tables from the firmware name no areas of RAM for devices. Tests on the host cover that, with IOMMUs on paper that were written from the manuals.
 - **Some of M7 is tested only on a computer with AVX-512,** in one boot with hardware virtualisation: AVX-512 itself, fault 19, most cases of fault 16, and bad bases of `fs` and `gs`. QEMU cannot imitate them. Without such a processor, the last line of the gate says that AVX-512 was not tested.
 - **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation, which need a processor with AVX-512. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.

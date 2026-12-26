@@ -1797,7 +1797,7 @@ fn check_connected_devices(core: &Core) -> Result<(), Violation> {
         ensure(!names_table || at.slot == own, 30, at.slot)?;
         place = next_position(core, at)?;
     }
-    let refused = core.machine().iommu.map(|iommu| iommu.refused);
+    let iommu = core.machine().iommu;
     let mut rest = list.places.as_slice();
     let mut connection = 0;
     while let Some((place, others)) = rest.split_first() {
@@ -1808,7 +1808,7 @@ fn check_connected_devices(core: &Core) -> Result<(), Violation> {
             Cap::DeviceSpace { .. } => place.is_some(),
             _ => false,
         };
-        let is_refused = place.is_some() && refused.is_some_and(|all| all.contains(place));
+        let is_refused = place.is_some_and(|place| iommu.is_some_and(|iommu| iommu.refuses(place)));
         let is_double = place.is_some() && others.contains(place);
         ensure(is_right && !is_refused && !is_double, 30, slot)?;
         rest = others;
@@ -4172,6 +4172,22 @@ mod tests {
             program.core.parts().1.flush_devices = true;
             program.core.connections_mut().places[63] = Some(26);
             assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    /// Behind an IOMMU of Intel, whole ranges of places can be refused.
+    #[test]
+    fn rule_30_a_device_goes_past_the_caches() {
+        let iommu = Some(crate::testing::INTEL);
+        with_program_on(Machine { iommu, ..MACHINE }, |mut program| {
+            program.add_devices();
+            program.retype(ObjectType::DeviceSpace, 1, 10);
+            let [devices, space] = [DEVICES, 10].map(|index| program.slot(index));
+            let connected = program.core.connect_device(devices, 0xff, Some(space));
+            assert_eq!(connected, Ok(()));
+            for place in [0x100, 0x1ff, REFUSED] {
+                breaks_flagged_list(&mut program, |list| list.places[0] = Some(place));
+            }
         });
     }
 

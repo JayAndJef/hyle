@@ -20,53 +20,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::numbers::{MESSAGE_LAST, MESSAGE_START, Step};
+use crate::unit::{Begun, Iommu, Memory, Outcome, Sent};
 
 /// The bits of an entry that hold an address: 12 to 51.
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-
-/// What comes of an access to memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Outcome {
-    /// Nothing happens in RAM, and the IOMMU writes a report.
-    Blocked,
-    /// The same, but without a report.
-    BlockedInSilence,
-    /// It reaches this physical address, through the caches of the processor.
-    Reaches(u64),
-    /// The same, but the device can ask to go past the caches.
-    ReachesPastCaches(u64),
-    /// The tables are wrong.
-    Broken(&'static str),
-}
-
-/// What comes of an interrupt message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Sent {
-    /// Nothing, and the IOMMU writes a report.
-    Blocked,
-    /// Nothing, without a report.
-    BlockedInSilence,
-    /// An interrupt with this vector, for the processor with this number.
-    Interrupt { vector: u64, processor: u64 },
-    /// The interrupt that calls the firmware (SMI). No entry can stop it.
-    Firmware,
-    /// The message passes as the device has written it.
-    Unchecked,
-    /// The tables are wrong.
-    Broken(&'static str),
-}
-
-/// RAM, as an IOMMU reads it.
-pub trait Memory {
-    /// Reads 8 bytes. `None` if there is no RAM.
-    fn word(&self, at: u64) -> Option<u64>;
-}
-
-impl<F: Fn(u64) -> Option<u64>> Memory for F {
-    fn word(&self, at: u64) -> Option<u64> {
-        self(at)
-    }
-}
 
 /// Something that the IOMMU remembers.
 #[derive(Clone, Debug)]
@@ -104,16 +61,14 @@ struct Entry {
     can_write: bool,
 }
 
-/// An access that a device has begun.
+/// An access that a device has begun, as [`Begun`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Access {
-    pub place: u16,
+struct Access {
+    place: u16,
     domain: u16,
-    /// The address that the device uses.
-    pub address: u64,
-    pub is_write: bool,
-    /// The physical address.
-    pub reaches: u64,
+    address: u64,
+    is_write: bool,
+    reaches: u64,
 }
 
 /// A command.
@@ -209,8 +164,14 @@ impl Paper {
     }
 
     /// Returns the accesses that can still be on their way.
-    pub fn begun(&self) -> impl Iterator<Item = Access> {
-        self.begun.keys().copied()
+    pub fn begun(&self) -> Vec<Begun> {
+        let begun = |access: &Access| Begun {
+            place: access.place,
+            address: access.address,
+            is_write: access.is_write,
+            reaches: access.reaches,
+        };
+        self.begun.keys().map(begun).collect()
     }
 
     /// Carries out a step of the kernel.
@@ -248,6 +209,14 @@ impl Paper {
                 Ok(command) => self.command(command),
                 Err(problem) => self.problem = Some(problem),
             },
+            Step::Write { .. }
+            | Step::WritePair { .. }
+            | Step::Clear { .. }
+            | Step::Dirty { .. }
+            | Step::Flush { .. }
+            | Step::Elsewhere { .. }
+            | Step::FlushElsewhere { .. }
+            | Step::Order { .. } => unreachable!("this step is for an IOMMU of Intel"),
         }
         if self.has_conflict() {
             self.problem = Some("two devices have the same domain, but different tables");
@@ -600,6 +569,40 @@ impl Paper {
         for known in all {
             sent.insert(read_message(known.value, blocked));
         }
+    }
+}
+
+impl Iommu for Paper {
+    fn step(&mut self, step: &Step) {
+        self.step(step);
+    }
+
+    fn problem(&self) -> Option<&'static str> {
+        self.problem()
+    }
+
+    fn begun(&self) -> Vec<Begun> {
+        self.begun()
+    }
+
+    fn access(
+        &mut self,
+        ram: &dyn Memory,
+        place: u16,
+        address: u64,
+        is_write: bool,
+    ) -> BTreeSet<Outcome> {
+        self.access(ram, place, address, is_write)
+    }
+
+    fn message(
+        &mut self,
+        ram: &dyn Memory,
+        place: u16,
+        address: u64,
+        value: u64,
+    ) -> BTreeSet<Sent> {
+        self.message(ram, place, address, value)
     }
 }
 

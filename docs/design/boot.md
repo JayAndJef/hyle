@@ -14,7 +14,7 @@ Limine, the bootloader, loads the kernel, the first program and the [archive](..
 2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
 3. Read what Limine left: the list of RAM, where the kernel is, the two files, and the screen.
 4. Take RAM for the kernel's own page tables, and build them.
-5. If the firmware describes IOMMUs of AMD, [take and fill the RAM for them](iommu.md#switching-them-on).
+5. If the firmware describes IOMMUs, [take and fill the RAM for them](iommu.md#switching-them-on).
 6. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Map the archive where Limine has put it. Then switch to its page tables.
 7. Set up the timer and the interrupt controllers, and then switch the IOMMUs on. From here on they block all devices.
 8. Split what is left into Untypeds.
@@ -52,7 +52,7 @@ The limit of 512 MiB comes from the layout below. The page tables for so much ta
 | After the code | Constants | Read |
 | After the constants | Variables and stacks | Read and write |
 | `0xffff_ffff_c000_0000` and up | The registers of the interrupt controllers for devices, a page for each of up to 8 | Read and write, not cached |
-| `0xffff_ffff_c000_8000` and up | The registers of the IOMMUs, 16 KiB for each of up to 8. Only the first and the third page of these are mapped | Read and write, not cached |
+| `0xffff_ffff_c000_8000` and up | The registers of the IOMMUs, 32 KiB for each of up to 8. Only the pages that the kernel needs are mapped: the first and the third for AMD, and at most the first five for Intel | Read and write, not cached |
 
 No mapping is both writable and executable. The kernel can still write to a program's code, through its mapping of all RAM. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
 

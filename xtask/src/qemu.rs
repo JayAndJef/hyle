@@ -175,9 +175,9 @@ impl Image {
             Self::Ktest(program) => Expected {
                 code: Some(PASSED),
                 start: "ktest: passed",
-                // Only this program has tests for both kinds of computers.
+                // Only this program has tests for all kinds of computers.
                 end: if program == KTEST {
-                    WITHOUT_IOMMU.to_owned()
+                    Iommu::None.end_of_ktest().to_owned()
                 } else {
                     String::new()
                 },
@@ -227,15 +227,6 @@ const PC: &str = "q35";
 /// A PC with half of its RAM above 4 GiB and a large hole below that.
 const PC_WITH_HOLE: &str = "q35,max-ram-below-4g=256M";
 
-/// How the last line of `ktest` ends if the kernel uses no IOMMU.
-const WITHOUT_IOMMU: &str = "passed without an IOMMU";
-
-/// How it ends if the kernel uses one.
-const WITH_IOMMU: &str = "passed with an IOMMU";
-
-/// What the kernel prints at boot if QEMU's IOMMU limits devices.
-pub const IOMMU_IS_ON: &str = "locOS: 1 IOMMU of AMD limits devices";
-
 /// How a line of `ktest` starts that says which line the kernel must print soon after it.
 const ANNOUNCED: &str = "ktest: expect ";
 
@@ -245,7 +236,8 @@ const FLOOD: [&str; 2] = [
     "ktest: end of the blocked accesses",
 ];
 
-/// How many lines about these the kernel may print. One more counts the others.
+/// How many lines about these the kernel may print. One more counts the others. QEMU's IOMMU of
+/// Intel has room for only one report at a time, so there it can be fewer, without a count.
 const FLOOD_LINES: usize = 10;
 
 /// What limits the devices of the virtual computer.
@@ -255,6 +247,11 @@ pub enum Iommu {
     None,
     /// An IOMMU of AMD.
     Amd,
+    /// An IOMMU of Intel.
+    Intel,
+    /// An IOMMU of Intel without "Snoop Control". The kernel lets nobody connect a device behind
+    /// it, so also the disk stays blocked.
+    IntelWithoutSnoop,
 }
 
 impl Iommu {
@@ -262,7 +259,7 @@ impl Iommu {
     fn machine(self, machine: &str, cpu: Cpu) -> String {
         // With hardware virtualisation, Linux imitates the interrupt controllers, unless this
         // says that QEMU does it. Then interrupts would go around QEMU's IOMMU.
-        if self == Self::Amd && cpu == Cpu::Host {
+        if self != Self::None && cpu == Cpu::Host {
             format!("{machine},kernel-irqchip=split")
         } else {
             machine.to_owned()
@@ -274,6 +271,35 @@ impl Iommu {
         match self {
             Self::None => &[],
             Self::Amd => &["-device", "amd-iommu,dma-remap=on,intremap=on"],
+            // Without `eim`, it could not send interrupts to an x2APIC, which the kernel uses.
+            // QEMU leaves that out by default if it imitates the interrupt controllers itself.
+            Self::Intel => &[
+                "-device",
+                "intel-iommu,intremap=on,eim=on,aw-bits=48,snoop-control=on",
+            ],
+            Self::IntelWithoutSnoop => &[
+                "-device",
+                "intel-iommu,intremap=on,eim=on,aw-bits=48,snoop-control=off",
+            ],
+        }
+    }
+
+    /// Returns what the kernel prints at boot if this limits devices.
+    pub const fn report(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Amd => Some("locOS: 1 IOMMU of AMD limits devices"),
+            Self::Intel | Self::IntelWithoutSnoop => Some("locOS: 1 IOMMU of Intel limits devices"),
+        }
+    }
+
+    /// Returns how the last line of `ktest` ends.
+    const fn end_of_ktest(self) -> &'static str {
+        match self {
+            Self::None => "passed without an IOMMU",
+            Self::Amd => "passed with an IOMMU of AMD",
+            Self::Intel => "passed with an IOMMU of Intel",
+            Self::IntelWithoutSnoop => "passed with an IOMMU of Intel that refuses all devices",
         }
     }
 
@@ -282,7 +308,7 @@ impl Iommu {
         match self {
             Self::None => "",
             // Without the second one, QEMU stops with an error as soon as the disk is used.
-            Self::Amd => ",iommu_platform=on,ioeventfd=off",
+            _ => ",iommu_platform=on,ioeventfd=off",
         }
     }
 }
@@ -308,7 +334,7 @@ impl Computer {
         let edu = match self.iommu {
             Iommu::None => "edu",
             // Without the mask, it would use only the lower 28 bits of an address.
-            Iommu::Amd => "edu,dma_mask=0xffffffffffffffff",
+            _ => "edu,dma_mask=0xffffffffffffffff",
         };
         [
             self.iommu.arguments(),
@@ -478,12 +504,16 @@ pub fn boot_all() -> Result<String> {
             boot(1, Image::KTEST, build, computer)
                 .map_err(|reason| format!("{} build, {name}: {reason}", build.name()))?;
         }
-        let computer = Computer {
-            iommu: Iommu::Amd,
-            ..pc(Image::KTEST, Cpu::Max)
-        };
-        boot(1, Image::KTEST, build, computer)
-            .map_err(|reason| format!("{} build, with an IOMMU: {reason}", build.name()))?;
+        for iommu in [Iommu::Amd, Iommu::Intel, Iommu::IntelWithoutSnoop] {
+            let computer = Computer {
+                iommu,
+                ..pc(Image::KTEST, Cpu::Max)
+            };
+            boot(1, Image::KTEST, build, computer).map_err(|reason| {
+                let end = iommu.end_of_ktest();
+                format!("{} build, should have {end}: {reason}", build.name())
+            })?;
+        }
         boot_system(build).map_err(|reason| {
             format!("{} build, test of the root program: {reason}", build.name())
         })?;
@@ -541,7 +571,7 @@ pub fn boot_all() -> Result<String> {
     let count = FORBIDDEN.len();
     Ok(format!(
         "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
-         an IOMMU in both builds; without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
+         IOMMUs of AMD and Intel, and one that refuses all devices, in both builds; without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
          the test of the root program in both builds"
     ))
 }
@@ -610,8 +640,8 @@ pub fn boot(times: u32, image: Image, build: Build, computer: Computer) -> Resul
     let _lock = lock()?;
     let iso = build_iso(image, build)?;
     let mut expected = image.passes(computer.cpu.report());
-    if computer.iommu != Iommu::None && image == Image::KTEST {
-        WITH_IOMMU.clone_into(&mut expected.end);
+    if image == Image::KTEST {
+        computer.iommu.end_of_ktest().clone_into(&mut expected.end);
     }
     let start = Instant::now();
     for run in 1..=times {
@@ -873,8 +903,8 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
             check_lines(&text)
                 .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
         }
-        if expected.end == WITH_IOMMU {
-            check_blocked(&text)
+        if expected.end == computer.iommu.end_of_ktest() {
+            check_blocked(&text, computer.iommu)
                 .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
         }
         let clock = computer.cpu.clock();
@@ -908,9 +938,12 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
 ///
 /// The kernel prints whole lines, but perhaps in the middle of one of `ktest`. So only the
 /// end of a line counts. `ktest` prints the lines of [`FLOOD`] when the kernel is silent.
-fn check_blocked(text: &str) -> Result {
-    if !text.lines().any(|line| line == IOMMU_IS_ON) {
-        return Err(format!("missing: {IOMMU_IS_ON}"));
+fn check_blocked(text: &str, iommu: Iommu) -> Result {
+    let Some(report) = iommu.report() else {
+        return Ok(());
+    };
+    if !text.lines().any(|line| line == report) {
+        return Err(format!("missing: {report}"));
     }
     let mut lines = text.lines();
     let mut announced = 0;
@@ -933,13 +966,19 @@ fn check_blocked(text: &str) -> Result {
         .take_while(|line| *line != end)
         .collect();
     let is_count = |line: &str| line.starts_with("blocked: at least ");
+    let is_blocked = |line: &&str| line.starts_with("blocked: device ");
+    if iommu != Iommu::Amd {
+        return if (1..=FLOOD_LINES).contains(&flood.len()) && flood.iter().all(is_blocked) {
+            Ok(())
+        } else {
+            Err(format!(
+                "after many blocked accesses, there should be 1 to {FLOOD_LINES} lines: {flood:?}"
+            ))
+        };
+    }
     match flood.split_last() {
         Some((last, others))
-            if is_count(last)
-                && others.len() == FLOOD_LINES
-                && others
-                    .iter()
-                    .all(|line| line.starts_with("blocked: device ")) =>
+            if is_count(last) && others.len() == FLOOD_LINES && others.iter().all(is_blocked) =>
         {
             Ok(())
         }
@@ -1344,15 +1383,18 @@ mod tests {
 
     #[test]
     fn the_iommu_comes_before_all_other_devices() {
-        for cpu in [Cpu::Max, Cpu::Host] {
+        let kinds = [
+            (Iommu::Amd, "amd-iommu,"),
+            (Iommu::Intel, "intel-iommu,"),
+            (Iommu::IntelWithoutSnoop, "intel-iommu,"),
+        ];
+        let kinds = kinds.map(|kind| [(Cpu::Max, kind), (Cpu::Host, kind)]);
+        for (cpu, (iommu, start)) in kinds.into_iter().flatten() {
             let without = pc(Image::KTEST, cpu);
-            let with = Computer {
-                iommu: Iommu::Amd,
-                ..without
-            };
+            let with = Computer { iommu, ..without };
             assert_eq!(without.iommu.machine("q35", cpu), "q35");
             assert!(!without.devices().iter().any(|word| word.contains("iommu")));
-            assert!(with.devices()[1].starts_with("amd-iommu,"));
+            assert!(with.devices()[1].starts_with(start));
             assert_eq!(with.devices().len(), without.devices().len() + 2);
             // Only with hardware virtualisation, interrupts could go around it.
             let is_split = with.iommu.machine("q35", cpu) == "q35,kernel-irqchip=split";
@@ -1368,14 +1410,64 @@ mod tests {
             "bootloader\nlocOS: 1 IOMMU of AMD limits devices\nktest: started\n\
              ktest: expect {device}1f37000\nktest: edu{device}1f37000\r\n reaches\n\
              ktest: many blocked accesses\n{flood}blocked: at least 190 more\n\
-             ktest: end of the blocked accesses\nktest: passed with an IOMMU\n"
+             ktest: end of the blocked accesses\nktest: passed with an IOMMU of AMD\n"
         )
+    }
+
+    /// There, each line says what the device wanted, and one report about many can be enough.
+    #[test]
+    fn what_an_iommu_of_intel_blocks_is_checked() {
+        let device = "blocked: device 00:04.0 write 0x10000000\n";
+        let printed = |flood: &str| {
+            format!(
+                "locOS: 1 IOMMU of Intel limits devices\nktest: expect {device}{device}\
+                 ktest: many blocked accesses\n{flood}ktest: end of the blocked accesses\n"
+            )
+        };
+        let both = [Iommu::Intel, Iommu::IntelWithoutSnoop];
+        for iommu in both {
+            for count in 1..=10 {
+                assert_eq!(
+                    check_blocked(&printed(&device.repeat(count)), iommu),
+                    Ok(())
+                );
+            }
+            for wrong in [
+                "",
+                "blocked: at least 3 more\n",
+                "something\n",
+                &device.repeat(11),
+            ] {
+                assert!(check_blocked(&printed(wrong), iommu).is_err(), "{wrong}");
+            }
+        }
+        // The kernel must have used the kind that the computer has.
+        assert!(check_blocked(&printed(device), Iommu::Amd).is_err());
+        assert!(check_blocked(&printed_with_iommu(), Iommu::Intel).is_err());
+    }
+
+    /// `ktest` says what kind of computer it was, and one kind must not pass for another.
+    #[test]
+    fn each_kind_of_computer_ends_in_its_own_way() {
+        let kinds = [
+            Iommu::None,
+            Iommu::Amd,
+            Iommu::Intel,
+            Iommu::IntelWithoutSnoop,
+        ];
+        for (index, one) in kinds.iter().enumerate() {
+            for (other_index, other) in kinds.iter().enumerate() {
+                let line = format!("ktest: {}", one.end_of_ktest());
+                let is_accepted = line.ends_with(other.end_of_ktest());
+                assert_eq!(is_accepted, index == other_index);
+            }
+        }
     }
 
     #[test]
     fn what_the_iommu_blocks_is_checked() {
         let printed = printed_with_iommu();
-        assert_eq!(check_blocked(&printed), Ok(()));
+        assert_eq!(check_blocked(&printed, Iommu::Amd), Ok(()));
         for (from, to) in [
             // The kernel does not use the IOMMU.
             (
@@ -1405,7 +1497,8 @@ mod tests {
             ("many blocked", "blocked"),
         ] {
             assert!(printed.contains(from), "{from}");
-            assert!(check_blocked(&printed.replace(from, to)).is_err(), "{to}");
+            let changed = printed.replace(from, to);
+            assert!(check_blocked(&changed, Iommu::Amd).is_err(), "{to}");
         }
     }
 

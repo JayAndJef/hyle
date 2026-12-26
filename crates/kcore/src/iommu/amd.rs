@@ -18,6 +18,7 @@
 //! | 65 | All that are blocked |
 //! | 66 to 81 | Those that reach only the areas of the firmware. Devices with the same areas share one |
 
+use super::areas::AreaFormat;
 use super::reports::{Report, Request};
 use super::{CONNECTIONS, DeviceEntry, INTERRUPTS, IommuWork, Unusable};
 use crate::addr::PhysAddr;
@@ -63,6 +64,13 @@ pub const TABLES: DeviceFormat = DeviceFormat {
     page: 1 | 1 << 60,
     read: 1 << 61,
     write: 1 << 62,
+};
+
+/// The same for areas of the firmware. An entry of every level can map something directly.
+pub const AREAS: AreaFormat = AreaFormat {
+    entries: TABLES,
+    large: 0,
+    largest: 39,
 };
 
 /// The size of the table of messages of one connection.

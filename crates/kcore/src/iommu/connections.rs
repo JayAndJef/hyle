@@ -12,10 +12,11 @@
 
 use abi::Error;
 
-use super::{CONNECTIONS, DeviceEntry, IommuWork, MESSAGES, amd};
+use super::{CONNECTIONS, DeviceEntry, IommuWork, MESSAGES};
 use crate::addr::PhysAddr;
 use crate::cap::{Cap, Range, Reader, Rights};
 use crate::ops::Core;
+use crate::paging::LINKS;
 use crate::slot::SlotAddr;
 
 /// The slot of connection 0 in the kernel's table.
@@ -153,7 +154,7 @@ impl Core {
     ) -> Result<(), Error> {
         let place = self.place_in(devices, place)?;
         let iommu = self.machine().iommu.ok_or(Error::NoIommu)?;
-        if iommu.refused.contains(&Some(place)) {
+        if iommu.refuses(place) {
             return Err(Error::InvalidDevice);
         }
         if let Some(source) = space {
@@ -227,11 +228,11 @@ impl Core {
         let index = interrupt.message().ok_or(Error::InvalidInterrupt)?;
         let place = self.place_in(devices, place)?;
         let machine = self.machine();
-        if machine.iommu.is_none() {
+        let Some(iommu) = machine.iommu else {
             // `Machine::assert_valid` checked that the sum fits.
             let value = machine.first_vector.saturating_add(interrupt.get());
             return Ok((machine.message_address, value));
-        }
+        };
         self.forget_ended();
         let connections = self.connections_mut();
         let connection = connections.find(place).ok_or(Error::NotConnected)?;
@@ -243,7 +244,7 @@ impl Core {
             let (_, watched) = self.parts();
             watched.announce(Reader::Iommu);
         }
-        Ok((amd::MESSAGE_ADDRESS, u64::from(index)))
+        Ok((iommu.message_address(), u64::from(index)))
     }
 
     /// Returns what the IOMMUs must be told, and forgets that there was something. The
@@ -261,6 +262,13 @@ impl Core {
         connections.told = now;
         connections.told_owners = connections.owners;
         connections.block = None;
+        // This is the only way in which an IOMMU learns about a top table. Its entries for
+        // tables were written back one by one, but nobody has done that for the empty ones.
+        for (_, entry) in work.entries.iter().flatten() {
+            if let DeviceEntry::Connected { top, .. } = entry {
+                self.parts().0.write_back(*top, LINKS);
+            }
+        }
         (work != IommuWork::NOTHING).then_some(work)
     }
 
@@ -338,10 +346,10 @@ mod tests {
     use super::*;
     use crate::calls::handle;
     use crate::cap::ObjectType;
-    use crate::machine::REGISTERS;
+    use crate::machine::{Machine, REGISTERS};
     use crate::testing::{
-        DEVICES, INTERRUPTS, MACHINE, Numbers, PORTS, Program, REFUSED, steps, with_iommu,
-        with_program,
+        DEVICES, INTEL, INTERRUPTS, MACHINE, Numbers, PORTS, Program, REFUSED, steps, with_iommu,
+        with_program, with_program_on,
     };
 
     /// The place of a disk, and that of a network card.
@@ -642,6 +650,30 @@ mod tests {
             // The permission may go, and the connection stays.
             program.core.delete(part);
             assert!(program.core.connected_devices()[0].is_some());
+        });
+    }
+
+    #[test]
+    fn the_calls_follow_the_kind_of_the_iommus() {
+        let machine = Machine {
+            iommu: Some(INTEL),
+            ..MACHINE
+        };
+        with_program_on(machine, |mut program| {
+            program.add_devices();
+            program.retype(ObjectType::DeviceSpace, 1, SPACE);
+            for place in [0x100, 0x1ff, u64::from(REFUSED)] {
+                for space in [None, Some(SPACE)] {
+                    let result = connect(&mut program, place, space);
+                    assert_eq!(result, Err(Error::InvalidDevice));
+                }
+            }
+            for (number, place) in [(128, 0xff), (175, 0x200)] {
+                assert_eq!(connect(&mut program, place, Some(SPACE)), Ok(()));
+                let given = give(&mut program, number, place);
+                assert_eq!(given, Ok((0xfee0_0018, number - 128)));
+                let _ = take(&mut program);
+            }
         });
     }
 

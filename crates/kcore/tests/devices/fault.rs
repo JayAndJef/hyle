@@ -1,6 +1,7 @@
 //! Mistakes that a kernel could make. The harness puts one of them between the kernel and the
 //! IOMMU, and the tests in `mistakes` show that somebody notices.
 
+use crate::intel;
 use crate::numbers::Step;
 
 /// The sort of a step.
@@ -38,6 +39,8 @@ pub enum Fault {
     Page(u32),
     /// This bit is wrong in each entry that leads to a table.
     Table(u32),
+    /// The same for the kernel and an IOMMU of Intel.
+    Intel(intel::Fault),
 }
 
 fn sort_of(step: &Step) -> Sort {
@@ -52,6 +55,7 @@ fn sort_of(step: &Step) -> Sort {
             5 => Sort::ForgetMessages,
             other => panic!("the tests do not know the command {other}"),
         },
+        _ => panic!("this step is for an IOMMU of Intel"),
     }
 }
 
@@ -89,10 +93,12 @@ impl Fault {
                             *words = flip(*words, bit);
                         }
                         Step::Interrupts { word, .. } => *word ^= 1 << bit,
+                        _ => unreachable!("`sort_of` has refused the others"),
                     }
                 }
             }
             Self::Page(_) | Self::Table(_) => {}
+            Self::Intel(fault) => fault.change(&mut steps),
         }
         steps
     }

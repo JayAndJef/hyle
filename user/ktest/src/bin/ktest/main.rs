@@ -63,9 +63,8 @@ fn main(info: &'static BootInfo) -> ! {
     iommu::run(info);
     timer::run(info);
     vectors::run(info);
-    // Whoever starts this must see which of both it was.
-    let with = if info.iommu == 0 { "without" } else { "with" };
-    say!("ktest: passed {with} an IOMMU");
+    // Whoever starts this must see what kind of computer it was.
+    say!("ktest: passed {}", iommu::Kind::of(info));
     kernel::debug_exit(true)
 }
 

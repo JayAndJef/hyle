@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::numbers::*;
 use crate::os::{Os, check, check_on};
-use crate::paper::{Outcome, Paper, Sent};
+use crate::paper::Paper;
+use crate::unit::{Outcome, Sent};
 
 const SPACE_SLOT: u64 = 70;
 const DISK: u16 = 24;

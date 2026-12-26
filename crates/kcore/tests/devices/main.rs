@@ -1,9 +1,11 @@
 //! Tests of what devices can reach, against `docs/spec/device-spaces.md` and what the other
-//! pages say about it. They were written from these pages and from AMD's manual 48882 (revision
-//! 3.10), before their author had seen the code.
+//! pages say about it. They were written from these pages, from AMD's manual 48882 (revision
+//! 3.10) and from Intel's manual D51397 (revision 5.20), before their author had seen the code.
 //!
 //! - `paper` is an IOMMU of AMD on paper. `hand` has tables and commands for it, written by
 //!   hand, and `manual` tests one with the other.
+//! - `intel` has the same for IOMMUs of Intel, and tests for what is different there. `unit` is
+//!   what the paper IOMMUs of both makers have in common.
 //! - `model` is the specification as a program, without any table.
 //! - `connecting`, `mapping`, `messages`, `areas` and `errors` have one test for each statement.
 //!   `example` is the example of the page.
@@ -37,6 +39,7 @@ mod errors;
 mod example;
 mod fault;
 mod hand;
+mod intel;
 mod manual;
 mod mapping;
 mod messages;
@@ -48,3 +51,4 @@ mod paper;
 mod pretend;
 mod real;
 mod sequences;
+mod unit;

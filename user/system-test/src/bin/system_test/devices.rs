@@ -7,8 +7,9 @@ use protocol::pci::Place;
 
 use crate::{HELPER, Init, passed};
 
-/// The last place on the first bus, where no device is in this test.
-const UNUSED: Place = Place(0xff);
+/// The place of the bridge between the processor and the first bus. Every computer has it, and it
+/// needs no driver. An IOMMU of Intel may refuse places without a device.
+const HOST_BRIDGE: Place = Place(0);
 
 impl Init {
     /// Lets two drivers use RAM for a device, one after the other.
@@ -20,7 +21,7 @@ impl Init {
             let loaded = self.load(self.helper, LIMIT, HELPER, &[]).unwrap();
             let driver = loaded.program;
             assert_eq!(root.device_is_off(driver), not_found);
-            let is_limited = root.give_device(driver, UNUSED).unwrap();
+            let is_limited = root.give_device(driver, HOST_BRIDGE).unwrap();
             let order = Order::UseDevicePages.encode();
             assert_eq!(root.begin(driver, loaded.start, order), Ok(()));
             let too_early = root.device_is_off(driver);

@@ -7,7 +7,7 @@ use abi::Error;
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::{ObjectType, Rights, ThreadSize};
 use crate::device::{Interrupt, Source};
-use crate::iommu::{IommuFormat, MAX_PIECES, MAX_REFUSED};
+use crate::iommu::{IommuFormat, Kind, MAX_PIECES, MAX_REFUSED, Places};
 use crate::machine::{DeviceFormat, Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
 use crate::mem::Window;
 use crate::mem::testing::with_window;
@@ -92,6 +92,21 @@ pub(crate) const IOMMU: IommuFormat = IommuFormat {
         refused
     },
     ram: [None; MAX_PIECES],
+    kind: Kind::Amd,
+};
+
+/// The same for IOMMUs of Intel that read their tables past the processor's caches. Nobody
+/// can connect the devices at the places 0x100 to 0x1ff.
+pub(crate) const INTEL: IommuFormat = IommuFormat {
+    kind: Kind::Intel {
+        reads_past_caches: true,
+        unlimited: {
+            let mut places = Places::NONE;
+            places.add(0x100, 0x1ff);
+            places
+        },
+    },
+    ..IOMMU
 };
 
 /// The place of the only IOMMU there.

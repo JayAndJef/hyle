@@ -1,5 +1,6 @@
 //! The core, booted as a computer with a first program. A test reaches it only as programs and
-//! the `kernel` crate do. This is the only file here that names something of `kcore::iommu`.
+//! the `kernel` crate do. Besides `real`, `dmar` and `boot` of `intel`, this is the only file here
+//! that names something of `kcore::iommu`.
 
 use std::num::NonZeroU32;
 
@@ -9,14 +10,18 @@ use kcore::calls::handle;
 use kcore::device::Source;
 use kcore::invariants::check_all;
 use kcore::iommu::amd::{self, Addresses, Round};
-use kcore::iommu::{IommuFormat, MAX_PIECES, MAX_REFUSED};
-use kcore::machine::{Machine, REGISTERS};
+use kcore::iommu::{IommuFormat, IommuWork, Kind, MAX_PIECES, MAX_REFUSED};
+use kcore::machine::{DeviceFormat, Machine, REGISTERS};
+use kcore::mem::events::{self, Event};
 use kcore::ops::{BootObject, Budget, Core, Progress};
 use kcore::thread::Priority;
 
+use crate::intel::DIRT;
 use crate::machine::{BootSpace, X86, fill_boot_tables};
 use crate::mem::Ram;
 use crate::numbers::*;
+use crate::os::boot_amd;
+use crate::unit::Iommu;
 
 const RAM: u64 = 0x4a_0000;
 const THREAD_START: u64 = RAM + 0x800;
@@ -40,24 +45,32 @@ const SPACE_START: BootSpace = BootSpace {
 /// An address in the first program, where its call returns to.
 const RETURN: u64 = 0x1002;
 
-/// The code under test.
-pub struct Real {
-    core: Core,
+/// The core with its first program, without the part for one maker of IOMMUs.
+pub struct Booted {
+    pub core: Core,
     /// The kernel looks here, so it is declared after `core`, and dropped after it.
-    ram: Ram,
-    addresses: Addresses,
+    pub ram: Ram,
 }
 
-impl Real {
-    pub fn new(scene: &Scene) -> Self {
+impl Booted {
+    /// Boots a computer whose IOMMUs read such entries.
+    pub fn new(scene: &Scene, device_tables: DeviceFormat, kind: Kind) -> Self {
         let blocks = usize::try_from((POOL_START - RAM + (1 << POOL_BITS)) >> 12).unwrap();
         let (ram, window) = Ram::new(blocks, RAM);
         fill_boot_tables(&ram, &X86.tables, &SPACE_START);
         for word in 0..512 {
             ram.write(EMPTY + 8 * word, 0);
         }
-        let iommu = scene.has_iommu.then(|| format(scene));
-        let machine = Machine { iommu, ..X86 };
+        // Only now can it hold something else than the kernel has written.
+        for word in (POOL_START..POOL_START + (1 << POOL_BITS)).step_by(8) {
+            ram.write(word, DIRT);
+        }
+        let iommu = scene.has_iommu.then(|| format(scene, kind));
+        let machine = Machine {
+            iommu,
+            device_tables,
+            ..X86
+        };
         let mut core = Core::new(window, PhysAddr::new(RAM), machine);
         let size = |bits: u64| SizeBits::new(u8::try_from(bits).unwrap()).unwrap();
         let table = core.boot_table(PhysAddr::new(TABLE_START), size(15));
@@ -89,49 +102,11 @@ impl Real {
         core.boot_start(thread, Priority::HIGHEST).unwrap();
         assert_eq!(core.schedule(), Some(PhysAddr::new(THREAD_START)));
         let _ = core.take_flush();
-        let addresses = Addresses {
-            empty: PhysAddr::new(EMPTY),
-            messages: PhysAddr::new(MESSAGES),
-            counter: PhysAddr::new(COUNTER),
-            count: 0,
-            areas: u8::try_from(scene.area_sets().len()).unwrap(),
-            processor: u8::try_from(PROCESSOR).unwrap(),
-            first_vector: u8::try_from(vector_of(FIRST_MESSAGE)).unwrap(),
-        };
-        Self {
-            core,
-            ram,
-            addresses,
-        }
+        let _ = events::take();
+        Self { core, ram }
     }
-}
 
-/// What boot tells the core about the IOMMU.
-fn format(scene: &Scene) -> IommuFormat {
-    let mut refused = [None; MAX_REFUSED];
-    for (entry, place) in refused.iter_mut().zip(&scene.refused) {
-        *entry = Some(*place);
-    }
-    let mut ram = [None; MAX_PIECES];
-    ram[0] = Some(Block {
-        start: PhysAddr::new(EMPTY),
-        len: QUEUES - EMPTY,
-    });
-    IommuFormat {
-        table: PhysAddr::new(CONNECTIONS),
-        refused,
-        ram,
-    }
-}
-
-/// Returns the entry for the place of an interrupt controller, and the address of the table
-/// without entries that it names.
-pub fn controller() -> ([u64; 4], u64) {
-    (amd::interrupt_controller(PhysAddr::new(EMPTY)), EMPTY)
-}
-
-impl Kernel for Real {
-    fn call(&mut self, number: u64, arguments: &[u64], steps: u32) -> Option<Answer> {
+    pub fn call(&mut self, number: u64, arguments: &[u64], steps: u32) -> Option<Answer> {
         let format = X86.registers;
         // Registers that the call does not use hold rubbish.
         let mut registers = [0xbad0_0000_0000_0000; REGISTERS];
@@ -150,15 +125,90 @@ impl Kernel for Real {
         })
     }
 
-    fn sweep(&mut self) -> bool {
+    pub fn sweep(&mut self) -> bool {
         let mut budget = Budget::new(NonZeroU32::new(1).unwrap());
         self.core.sweep(&mut budget) == Progress::Done
     }
 
-    /// The harness calls this after each entry into the kernel, before anything else.
-    fn round(&mut self) -> Vec<Step> {
+    pub fn word(&self, at: u64) -> Option<u64> {
+        let end = POOL_START + (1 << POOL_BITS);
+        (RAM..end).contains(&at).then(|| self.ram.read(at))
+    }
+
+    /// Returns what the IOMMUs must be told, and what the core has written before that. The
+    /// harness calls this after each entry into the kernel, before anything else.
+    pub fn work(&mut self) -> (Option<IommuWork>, Vec<Event>) {
         // First of all: "the kernel must do all of it before the next call of any method".
         let work = self.core.take_iommu_work();
+        let events = events::take();
+        let _ = self.core.take_flush();
+        let _ = self.core.schedule();
+        if !cfg!(miri) {
+            assert_eq!(check_all(&self.core), Ok(()));
+        }
+        (work, events)
+    }
+}
+
+/// The code under test.
+pub struct Real {
+    booted: Booted,
+    addresses: Addresses,
+}
+
+impl Real {
+    pub fn new(scene: &Scene) -> Self {
+        let booted = Booted::new(scene, amd::TABLES, Kind::Amd);
+        let addresses = Addresses {
+            empty: PhysAddr::new(EMPTY),
+            messages: PhysAddr::new(MESSAGES),
+            counter: PhysAddr::new(COUNTER),
+            count: 0,
+            areas: u8::try_from(scene.area_sets().len()).unwrap(),
+            processor: u8::try_from(PROCESSOR).unwrap(),
+            first_vector: u8::try_from(vector_of(FIRST_MESSAGE)).unwrap(),
+        };
+        Self { booted, addresses }
+    }
+}
+
+/// What boot tells the core about the IOMMU.
+fn format(scene: &Scene, kind: Kind) -> IommuFormat {
+    let mut refused = [None; MAX_REFUSED];
+    for (entry, place) in refused.iter_mut().zip(&scene.refused) {
+        *entry = Some(*place);
+    }
+    let mut ram = [None; MAX_PIECES];
+    ram[0] = Some(Block {
+        start: PhysAddr::new(EMPTY),
+        len: QUEUES - EMPTY,
+    });
+    IommuFormat {
+        table: PhysAddr::new(CONNECTIONS),
+        refused,
+        ram,
+        kind,
+    }
+}
+
+/// Returns the entry for the place of an interrupt controller, and the address of the table
+/// without entries that it names.
+pub fn controller() -> ([u64; 4], u64) {
+    (amd::interrupt_controller(PhysAddr::new(EMPTY)), EMPTY)
+}
+
+impl Kernel for Real {
+    fn call(&mut self, number: u64, arguments: &[u64], steps: u32) -> Option<Answer> {
+        self.booted.call(number, arguments, steps)
+    }
+
+    fn sweep(&mut self) -> bool {
+        self.booted.sweep()
+    }
+
+    fn round(&mut self) -> Vec<Step> {
+        let (work, events) = self.booted.work();
+        assert_eq!(events, [], "these IOMMUs always look into the caches");
         self.addresses.count += 1;
         let steps = work.map_or_else(Vec::new, |work| {
             Round::new(&work, &self.addresses).map(translate).collect()
@@ -170,19 +220,19 @@ impl Kernel for Real {
             let wait = [1 << 60 | COUNTER | 1, self.addresses.count];
             assert_eq!(*last, Step::Command(wait));
         }
-        let _ = self.core.take_flush();
-        let _ = self.core.schedule();
-        if !cfg!(miri) {
-            assert_eq!(check_all(&self.core), Ok(()));
-        }
         steps
     }
 
     fn word(&self, at: u64) -> Option<u64> {
-        let end = POOL_START + (1 << POOL_BITS);
-        (RAM..end).contains(&at).then(|| self.ram.read(at))
+        self.booted.word(at)
     }
 
+    fn iommu(&self, scene: &Scene) -> Box<dyn Iommu> {
+        boot_amd(self, scene)
+    }
+}
+
+impl Tables for Real {
     fn blocked_entry(&self) -> [u64; 4] {
         amd::blocked_device(self.addresses.empty)
     }

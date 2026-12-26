@@ -88,7 +88,7 @@ Numbers 0 to 15 report changes and are active high, unless the table says otherw
 | 255 | Spurious interrupts. If the controller says that it was a real one, the kernel ends it, because it would block all others |
 | Others | Ended and ignored |
 
-Every entry of an I/O APIC names the processor that gets the interrupt, by the number of its controller. That is not always 0, so the kernel reads it. If it is above 254, which these entries cannot hold, it stops with an error.
+With an IOMMU of Intel, an entry of an I/O APIC names [an entry of the IOMMU's table](iommu.md#switching-on-an-iommu-of-intel). Otherwise it names the processor that gets the interrupt, by the number of its controller. That is not always 0, so the kernel reads it. If it is above 254, which these entries cannot hold, it stops with an error.
 
 Without an IOMMU, `message_of` for interrupt `n` returns `0xfee0_0000` plus that number shifted by 12 bits, and the vector. A device that needs several messages in a row can use consecutive interrupts. It refuses 176. So the kernel tells no program the vectors 48 and 240. A device can still send any vector, if its driver is wrong or evil: 48 makes the kernel look at the time once more, and 240 does nothing. With an IOMMU, the device writes [something else](iommu.md#messages).
 

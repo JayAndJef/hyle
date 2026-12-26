@@ -4,6 +4,8 @@
 //! Nothing here sees the serial port. So `cargo xtask qemu --iommu` compares what the kernel
 //! has printed with the lines of this module.
 
+use core::fmt;
+
 use abi::{BootInfo, Error, SlotName, object, rights};
 use ktest::kernel;
 use ktest::say;
@@ -28,6 +30,10 @@ const HAS_SECOND: u64 = 1 << 1;
 /// A place on the second bus, where QEMU has no device. Many more follow it.
 const NOBODY: u64 = 0x100;
 
+/// The place of the bridge between the processor and the first bus. It exists in every
+/// computer with QEMU's IOMMU of Intel, and does nothing by itself.
+const HOST_BRIDGE: u64 = 0;
+
 /// Where the device finds its Page. This is never the physical address.
 const HERE: u64 = 0x1000_0000;
 
@@ -41,16 +47,69 @@ const SECRET: u32 = 0x3333_3333;
 /// What a device may do with a Page.
 const BOTH: u64 = rights::READ | rights::WRITE;
 
+/// What limits the devices of this computer. The last line of `ktest` says it, and `xtask`
+/// checks that it is what the computer has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Nothing.
+    None,
+    /// An IOMMU of AMD.
+    Amd,
+    /// One of Intel. QEMU's table names each device behind it, and nobody can connect another
+    /// place.
+    Intel,
+    /// One of Intel that cannot force the accesses of devices through the processor's caches.
+    /// Behind it, nobody can connect a device.
+    RefusesAll,
+}
+
+impl Kind {
+    /// Finds out what it is.
+    pub fn of(info: &BootInfo) -> Self {
+        match info.iommu {
+            0 => Self::None,
+            1 => Self::Amd,
+            2 => match kernel::connect_device(PLACES, Edu::device() << 3, 0) {
+                Ok(()) => Self::Intel,
+                Err(Error::InvalidDevice) => Self::RefusesAll,
+                Err(error) => panic!("no connection to end: {error:?}"),
+            },
+            other => panic!("the kernel says that the IOMMU is of kind {other}"),
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "without an IOMMU",
+            Self::Amd => "with an IOMMU of AMD",
+            Self::Intel => "with an IOMMU of Intel",
+            Self::RefusesAll => "with an IOMMU of Intel that refuses all devices",
+        })
+    }
+}
+
 /// Runs all tests of this module that this computer allows.
 pub fn run(info: &BootInfo) {
-    if info.iommu == 0 {
+    let kind = Kind::of(info);
+    if kind == Kind::None {
         without_iommu();
         return;
     }
-    assert_eq!(info.iommu, 1);
-    let mut test = Test::new(info);
+    let mut test = Test::new(info, kind);
+    if kind == Kind::RefusesAll {
+        test.all_refused();
+        test.blocked_from_the_start(info);
+        test.lines_go_on();
+        test.flood();
+        test.finish(info);
+        return;
+    }
     test.refused();
-    test.sixty_four_devices();
+    if kind == Kind::Amd {
+        test.sixty_four_devices();
+    }
     test.blocked_from_the_start(info);
     test.mapped();
     test.everything_ends_it();
@@ -105,6 +164,8 @@ struct Mapping {
 
 /// What all tests here use.
 struct Test {
+    /// What limits the devices.
+    kind: Kind,
     /// Makes the objects.
     kit: Kit,
     /// The device.
@@ -119,7 +180,7 @@ struct Test {
 
 impl Test {
     /// Finds the device, and prepares a Page and the signals.
-    fn new(info: &BootInfo) -> Self {
+    fn new(info: &BootInfo, kind: Kind) -> Self {
         let mut kit = Kit::new();
         // The first object, so that `blocked_from_the_start` knows where it is.
         let (page, ram) = kit.page();
@@ -135,6 +196,7 @@ impl Test {
             assert_eq!(kernel::bind(INTERRUPTS, number, one.raw()), Ok(()));
         }
         Self {
+            kind,
             kit,
             edu,
             page,
@@ -174,6 +236,15 @@ impl Test {
         let space = space.map_or(0, SlotName::raw);
         let result = kernel::connect_device(PLACES, self.edu.place(), space);
         assert_eq!(result, Ok(()));
+    }
+
+    /// Returns the place of another device that can be connected.
+    fn other(&self) -> u64 {
+        if self.kind == Kind::Amd {
+            NOBODY
+        } else {
+            HOST_BRIDGE
+        }
     }
 
     /// Makes a DeviceSpace that maps the Page.
@@ -242,23 +313,51 @@ impl Test {
         wrong_arguments(&mut self.kit);
         let connect = |place, space| kernel::connect_device(PLACES, place, space);
         let empty = self.kit.slot().raw();
-        assert_eq!(connect(NOBODY, empty), Err(Error::EmptySlot));
-        assert_eq!(connect(NOBODY, SPACE.raw()), Err(Error::WrongKind));
+        let other = self.other();
+        assert_eq!(connect(other, empty), Err(Error::EmptySlot));
+        assert_eq!(connect(other, SPACE.raw()), Err(Error::WrongKind));
         // That there is no connection to end is no mistake.
-        assert_eq!(connect(NOBODY, 0), Ok(()));
+        assert_eq!(connect(other, 0), Ok(()));
 
         let space = self.kit.object(object::DEVICE_SPACE, 0).raw();
-        // Class 8 and subclass 6 are IOMMUs.
+        // Class 8 and subclass 6 are IOMMUs. Only one of AMD is a device itself.
         let iommu = (0..32).find(|device| devices::pci_read(*device, 8) >> 16 == 0x0806);
-        assert!(iommu.is_some(), "no IOMMU on the first bus");
-        // QEMU's table says that the interrupt controller sends from the place 00:14.0.
-        for place in [iommu.unwrap_or(0) << 3, 0x14 << 3] {
-            for space in [0, space] {
-                assert_eq!(connect(place, space), Err(Error::InvalidDevice));
+        assert_eq!(iommu.is_some(), self.kind == Kind::Amd, "the IOMMU itself");
+        // QEMU's tables say that the interrupt controller sends from the place 00:14.0, or
+        // with an IOMMU of Intel, from ff:00.0.
+        let controller = if self.kind == Kind::Amd {
+            0x14 << 3
+        } else {
+            0xff00
+        };
+        // Nothing would limit a device that appears where the table names none. The kernel looks
+        // at the place first, and so also with an empty slot.
+        let unlimited = [NOBODY, 0xff00, 0xffff, self.edu.place() | 1];
+        let refused = [iommu.unwrap_or(controller >> 3) << 3, controller];
+        let unlimited = unlimited.iter().filter(|_| self.kind == Kind::Intel);
+        for place in refused.iter().chain(unlimited) {
+            for space in [0, space, empty] {
+                let result = connect(*place, space);
+                assert_eq!(result, Err(Error::InvalidDevice), "{place:#x}");
             }
         }
         let message = kernel::message_of(INTERRUPTS, FIRST, PLACES, self.edu.place());
         assert_eq!(message, Err(Error::NotConnected));
+    }
+
+    /// Nobody can connect any device, and so no device can send messages.
+    fn all_refused(&mut self) {
+        wrong_arguments(&mut self.kit);
+        let space = self.kit.object(object::DEVICE_SPACE, 0).raw();
+        for place in [0, self.edu.place(), NOBODY, 0xff00, 0xffff] {
+            for space in [0, space] {
+                let result = kernel::connect_device(PLACES, place, space);
+                assert_eq!(result, Err(Error::InvalidDevice), "{place:#x}");
+            }
+            let message = kernel::message_of(INTERRUPTS, FIRST, PLACES, place);
+            assert_eq!(message, Err(Error::NotConnected), "{place:#x}");
+        }
+        say!("ktest: no device can be connected");
     }
 
     /// 64 devices can be connected at once, and `revoke` ends all of the connections.
@@ -283,7 +382,13 @@ impl Test {
         let address = info.untyped[0].start;
         let place = self.edu.place();
         let device = place >> 3;
-        say!("ktest: expect blocked: device 00:{device:02x}.0 access {address:#x}");
+        // An IOMMU of AMD does not say what the device wanted.
+        let wanted = if self.kind == Kind::Amd {
+            "access"
+        } else {
+            "write"
+        };
+        say!("ktest: expect blocked: device 00:{device:02x}.0 {wanted} {address:#x}");
         assert!(!self.arrives(address), "a device is not blocked");
     }
 
@@ -397,18 +502,31 @@ impl Test {
         self.connect(Some(space));
         let (address, value) = Self::give(FIRST, place);
         assert_eq!(self.send(address, value), HAS_FIRST);
+        if self.kind == Kind::Intel {
+            // One of Intel also reports interrupts. The lines about all accesses before must
+            // be out, or there could be no room for this one.
+            assert_eq!(self.sleep(2_500), 0);
+            let device = place >> 3;
+            say!("ktest: expect blocked: device 00:{device:02x}.0 interrupt");
+        }
         // The next value belongs to the next number.
         assert_eq!(self.send(address, value + 1), 0, "never given to anybody");
-        let nobody = kernel::connect_device(PLACES, NOBODY, space.raw());
-        assert_eq!(nobody, Ok(()));
-        assert_eq!(Self::give(SECOND, NOBODY), (address, value + 1));
+        let other = self.other();
+        let connected = kernel::connect_device(PLACES, other, space.raw());
+        assert_eq!(connected, Ok(()));
+        assert_eq!(Self::give(SECOND, other), (address, value + 1));
         assert_eq!(self.send(address, value + 1), 0, "given to somebody else");
         // Without an IOMMU, a device writes the vector. That of the first number is 194.
         assert_eq!(self.send(address, 194), 0, "a vector");
+        if self.kind == Kind::Intel {
+            // The table of the IOMMU is for all devices together, and has 256 entries.
+            assert_eq!(self.send(address, 255), 0, "the last entry");
+            assert_eq!(self.send(address, 256), 0, "behind the table");
+        }
 
         assert_eq!(Self::give(SECOND, place), (address, value + 1));
         assert_eq!(self.send(address, value + 1), HAS_SECOND);
-        assert_eq!(Self::give(FIRST, NOBODY), (address, value));
+        assert_eq!(Self::give(FIRST, other), (address, value));
         assert_eq!(self.send(address, value), 0, "taken away");
         assert_eq!(Self::give(FIRST, place), (address, value));
         assert_eq!(self.send(address, value), HAS_FIRST);

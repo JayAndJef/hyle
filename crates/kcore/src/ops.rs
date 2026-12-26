@@ -204,6 +204,9 @@ impl Core {
         clear_slot(&mut mem, root);
         store_cap(&mut mem, root, Cap::Root);
         let table = machine.iommu.map(|iommu| iommu.table);
+        if machine.iommu.is_some_and(|iommu| iommu.reads_past_caches()) {
+            mem.start_writing_back();
+        }
         let mut core = Self {
             mem,
             root,

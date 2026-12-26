@@ -8,6 +8,8 @@ use crate::hand;
 use crate::machine::X86;
 use crate::model::{Model, Spot};
 use crate::numbers::*;
+use crate::os::boot_amd;
+use crate::unit::Iommu;
 
 /// Where the tables for messages are, 4 KiB apart.
 const MESSAGE_TABLES: u64 = 0x9_0000_0000;
@@ -208,6 +210,12 @@ impl Kernel for Pretend {
         Some(self.entries.get(&at).copied().unwrap_or(0))
     }
 
+    fn iommu(&self, scene: &Scene) -> Box<dyn Iommu> {
+        boot_amd(self, scene)
+    }
+}
+
+impl Tables for Pretend {
     fn blocked_entry(&self) -> [u64; 4] {
         hand::blocked()
     }
