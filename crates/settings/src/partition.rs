@@ -17,13 +17,15 @@ pub enum DiskPartition {
     /// There is a mistake, or two lines name different partitions. Hyle must not use any disk
     /// then. Otherwise, a typing mistake would lead to a disk that the user has not chosen.
     Wrong,
+    /// The file is too long or not UTF-8, so all of it is ignored. Nobody knows whether it names a
+    /// partition. Hyle must not use an NVMe disk then.
+    Unknown,
 }
 
 /// Reads `disk.partition` from `system.conf`. [`system()`](crate::system()) reports its mistakes.
 ///
 /// Every line that begins with this name counts, also if it lacks the `=`, is too long, or has
-/// more behind the name. Nobody can say what was meant there. In a file that is too long or not
-/// UTF-8, no line counts.
+/// more behind the name. Nobody can say what was meant there.
 ///
 /// # Examples
 /// ```
@@ -37,8 +39,11 @@ pub enum DiskPartition {
 /// ```
 #[must_use]
 pub fn disk_partition(file: &[u8]) -> DiskPartition {
+    let Ok(text) = text(file) else {
+        return DiskPartition::Unknown;
+    };
     let mut found = DiskPartition::NotSet;
-    for line in text(file).unwrap_or_default().split('\n') {
+    for line in text.split('\n') {
         let start = line.trim_start().get(..NAME.len());
         if !start.is_some_and(|start| start.eq_ignore_ascii_case(NAME)) {
             continue;
