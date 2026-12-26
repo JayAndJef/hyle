@@ -189,7 +189,7 @@ fn many_devices_at_once() {
     let mut computer = Computer::new(Build::default());
     computer.plug(&[5], Device::hub(Speed::High, 7));
     computer.plug(&[6], Device::hub(Speed::Full, 7));
-    computer.plug(&[7], Device::stick());
+    computer.plug(&[7], Device::printer());
     for port in 1..=7 {
         computer.plug(&[5, port], Device::keyboard());
         computer.plug(&[6, port], Device::keyboard());
@@ -198,7 +198,7 @@ fn many_devices_at_once() {
     let log = computer.log();
     assert_eq!(log.len(), 17, "{log:?}");
     assert!(
-        log.contains(&"usb/1: port 7: Hyle cannot use this device, 0781:5567, class 8".to_owned())
+        log.contains(&"usb/1: port 7: Hyle cannot use this device, 04f9:0027, class 7".to_owned())
     );
     for port in 1..=7 {
         computer.try_keyboard(&[5, port]);

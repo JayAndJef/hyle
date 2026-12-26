@@ -1,11 +1,12 @@
-//! The driver for USB controllers with xHCI, and for the keyboards behind them. It is the program
-//! `usb`, as `docs/spec/usb.md` specifies it.
+//! The driver for USB controllers with xHCI, and for the keyboards and sticks behind them. It is
+//! the program `usb`, as `docs/spec/usb.md` and `docs/spec/usb-devices.md` specify it.
 //!
 //! | File | Has |
 //! |---|---|
 //! | `src/driver.rs` | [`Usb`]: events, commands, times, and the list of devices |
 //! | `src/prepare.rs` | Getting one device ready, step by step |
 //! | `src/hub.rs` | What the driver asks a hub that works |
+//! | `src/sticks.rs` | The orders of the server for sticks |
 //! | `src/device.rs`, `src/path.rs` | The states of a device, and where it is |
 //! | `src/place.rs`, `src/pipe.rs`, `src/ring.rs` | The RAM for a device, its endpoints, and their queues |
 //! | `src/controller.rs`, `src/registers.rs` | The registers: getting the controller ready, and its ports |
@@ -22,12 +23,15 @@
 //! | `src/bin/server.rs` | The program, with the real controller |
 //! | `tests/` | Tests for any system: `spec` from the specifications alone, `driver` and `clock.rs` |
 //!
-//! `docs/design/usb.md` explains how a key gets from the keyboard to the keyboard server.
+//! `docs/design/usb.md` explains how a key gets from the keyboard to the keyboard server,
+//! and what happens with an order for a stick.
 //! Everything about the controller and the devices comes from these specifications:
 //!
 //! - "eXtensible Host Controller Interface for Universal Serial Bus", revision 1.2, by Intel.
 //! - "Universal Serial Bus Specification", revision 2.0.
 //! - "Device Class Definition for Human Interface Devices", version 1.11.
+//! - "Universal Serial Bus 3.2 Specification", revision 1.0.
+//! - "Universal Serial Bus Mass Storage Class, Bulk-Only Transport", revision 1.0.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -55,6 +59,7 @@ mod request;
 mod ring;
 mod settings;
 mod speed;
+mod sticks;
 mod timer;
 mod trouble;
 mod typing;

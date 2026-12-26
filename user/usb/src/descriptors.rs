@@ -22,6 +22,8 @@ pub(crate) const CONFIGURATION: u8 = 2;
 const INTERFACE: u8 = 4;
 /// The type of the description of an endpoint.
 const ENDPOINT: u8 = 5;
+/// The type of what a device of USB 3 adds to each endpoint (section 9.6.7 of USB 3.2).
+const ADDITION: u8 = 0x30;
 /// The type of the description of a hub (table 11-13).
 const HUB: u8 = 0x29;
 
@@ -30,6 +32,11 @@ const HUB_CLASS: u8 = 9;
 /// The class, the subclass and the protocol of a keyboard that knows the "boot" protocol
 /// (sections 4.1 to 4.3 of HID 1.11).
 const KEYBOARD: (u8, u8, u8) = (3, 1, 1);
+
+/// The same for a stick (the class specification "Bulk-Only Transport", section 4.3).
+const STICK: (u8, u8, u8) = (8, 6, 0x50);
+/// How many more packets can follow at once at most (section 9.6.7 of USB 3.2).
+const MOST_BURST: u8 = 15;
 
 /// How many bytes the description of a device has.
 pub(crate) const DEVICE_SIZE: u16 = 18;
@@ -174,6 +181,122 @@ impl Endpoint {
     }
 }
 
+/// An endpoint for much data at once ("bulk").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Bulk {
+    /// Its number, 1 to 15.
+    pub(crate) number: u8,
+    /// How many bytes a packet has, apart from the last one of a transfer.
+    pub(crate) packet: u16,
+    /// How many more packets can follow at once, 0 to 15. Only for USB 3.
+    pub(crate) burst: u8,
+}
+
+impl Bulk {
+    /// Reads an endpoint (table 9-13), and returns whether it goes towards the computer. `None` if
+    /// it is not one for much data, or makes no sense.
+    fn read(bytes: &[u8], speed: Speed) -> Option<(bool, Self)> {
+        let [_, ENDPOINT, address, kind, a, b, ..] = *bytes else {
+            return None;
+        };
+        let packet = u16::from_le_bytes([a, b]);
+        // Section 5.8.3 of USB 2.0, and section 9.6.6 of USB 3.2.
+        let is_right = match speed {
+            Speed::Low => false,
+            Speed::Full => matches!(packet, 8 | 16 | 32 | 64),
+            Speed::High => packet == 512,
+            Speed::Super(_) => packet == 1_024,
+        };
+        let number = address & 0xf;
+        let endpoint = Self {
+            number,
+            packet,
+            burst: 0,
+        };
+        (number != 0 && kind & 0b11 == 0b10 && is_right).then_some((address & 0x80 != 0, endpoint))
+    }
+}
+
+/// The two endpoints of a stick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pair {
+    /// The number of the interface.
+    pub(crate) interface: u8,
+    /// The endpoint towards the computer.
+    pub(crate) receive: Bulk,
+    /// The endpoint towards the stick.
+    pub(crate) send: Bulk,
+}
+
+impl Pair {
+    /// Returns the numbers of both endpoints for the controller (section 4.5.1 of xHCI 1.2).
+    pub(crate) const fn indexes(self) -> (u8, u8) {
+        let receive = self.receive.number.saturating_mul(2).saturating_add(1);
+        (receive, self.send.number.saturating_mul(2))
+    }
+}
+
+/// The part of a stick that has been read so far.
+#[derive(Clone, Copy, Debug)]
+struct HalfPair {
+    /// The number of the interface.
+    interface: u8,
+    /// The endpoints that were there.
+    receive: Option<Bulk>,
+    /// As above.
+    send: Option<Bulk>,
+    /// Whether the last endpoint was one of these, and which. What a device of USB 3 adds comes
+    /// right behind it.
+    last: Option<bool>,
+}
+
+impl HalfPair {
+    /// Reads what belongs to the interface.
+    fn read(&mut self, piece: &[u8], speed: Speed) {
+        let last = self.last.take();
+        match *piece {
+            [_, ENDPOINT, ..] => {
+                let Some((is_towards, endpoint)) = Bulk::read(piece, speed) else {
+                    return;
+                };
+                let place = self.place(is_towards);
+                if place.is_none() {
+                    *place = Some(endpoint);
+                    self.last = Some(is_towards);
+                }
+            }
+            [_, ADDITION, burst, ..] if matches!(speed, Speed::Super(_)) => {
+                let Some(is_towards) = last else {
+                    return;
+                };
+                let place = self.place(is_towards);
+                *place = place
+                    .filter(|_| burst <= MOST_BURST)
+                    .map(|endpoint| Bulk { burst, ..endpoint });
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the endpoint of a direction.
+    const fn place(&mut self, is_towards: bool) -> &mut Option<Bulk> {
+        if is_towards {
+            &mut self.receive
+        } else {
+            &mut self.send
+        }
+    }
+
+    /// Returns the stick, if both endpoints were there.
+    fn finish(self) -> Option<Pair> {
+        Some(Pair {
+            interface: self.interface,
+            receive: self.receive?,
+            send: self.send?,
+        })
+    }
+}
+
 /// What Hyle does with a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
@@ -186,6 +309,8 @@ pub(crate) enum Use {
         /// Where its reports come from.
         endpoint: Endpoint,
     },
+    /// It has a stick.
+    Stick(Pair),
     /// Hyle cannot use it.
     Nothing {
         /// The class of its first interface, or 0 if it has none.
@@ -213,7 +338,18 @@ impl Configuration {
         let mut first = None;
         // The interface to which the next endpoints belong, if it is one that Hyle can use.
         let mut current = None;
+        let mut stick: Option<HalfPair> = None;
         for piece in pieces {
+            // Only the next interface shows that nothing more belongs to this one.
+            if let [_, INTERFACE, ..] = *piece
+                && let Some(pair) = stick.take().and_then(HalfPair::finish)
+            {
+                let usage = Use::Stick(pair);
+                return Some(Self { number, usage });
+            }
+            if let Some(stick) = &mut stick {
+                stick.read(piece, speed);
+            }
             match *piece {
                 [
                     _,
@@ -232,6 +368,13 @@ impl Configuration {
                     // Another setting than 0 would need a request of its own (section 9.6.5).
                     current =
                         (setting == 0 && (is_hub || is_keyboard)).then_some((interface, is_hub));
+                    let is_stick = setting == 0 && (class, subclass, protocol) == STICK;
+                    stick = is_stick.then_some(HalfPair {
+                        interface,
+                        receive: None,
+                        send: None,
+                        last: None,
+                    });
                 }
                 [_, ENDPOINT, ..] => {
                     let endpoint = Endpoint::read(piece, speed);
@@ -253,10 +396,11 @@ impl Configuration {
             }
         }
         let class = first.unwrap_or_default();
-        Some(Self {
-            number,
-            usage: Use::Nothing { class },
-        })
+        let usage = match stick.and_then(HalfPair::finish) {
+            Some(pair) => Use::Stick(pair),
+            None => Use::Nothing { class },
+        };
+        Some(Self { number, usage })
     }
 }
 
@@ -434,6 +578,120 @@ mod tests {
         let nothing = Some(Use::Nothing { class: 9 });
         assert_eq!(read(9, Speed::Low), nothing);
         assert_eq!(read(0, Speed::Full), nothing);
+    }
+
+    /// A stick for USB 2, as it is sold.
+    const STICK: [u8; 32] = [
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50, //
+        9, 4, 0, 0, 2, 8, 6, 0x50, 0, //
+        7, 5, 0x81, 2, 0, 2, 0, //
+        7, 5, 0x02, 2, 0, 2, 0,
+    ];
+
+    /// Returns the two endpoints as numbers, packets and further packets at once.
+    fn pair(bytes: &[u8], speed: Speed) -> Option<[(u8, u16, u8); 2]> {
+        let facts = |bulk: Bulk| (bulk.number, bulk.packet, bulk.burst);
+        match usage(bytes, speed)? {
+            Use::Stick(pair) => Some([facts(pair.receive), facts(pair.send)]),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_stick_is_found() {
+        let both = Some([(1, 512, 0), (2, 512, 0)]);
+        assert_eq!(pair(&STICK, Speed::High), both);
+        let Some(Use::Stick(found)) = usage(&STICK, Speed::High) else {
+            panic!("there is one");
+        };
+        assert_eq!((found.interface, found.indexes()), (0, (3, 4)));
+        // The endpoints can come in any order, and others can be between them.
+        let [start, receive, send] = [&STICK[..18], &STICK[18..25], &STICK[25..]];
+        let other = [7, 5, 0x83, 3, 2, 0, 4];
+        let mixed = [start, &other, send, &other, receive, send].concat();
+        assert_eq!(pair(&mixed, Speed::High), both);
+        // The first interface that fits counts, and a stick can also be the second one.
+        let printer = [9, 4, 0, 0, 1, 7, 1, 1, 0, 7, 5, 0x05, 2, 0, 2, 0];
+        let later = [&STICK[..9], &printer, &STICK[9..], &printer].concat();
+        assert_eq!(pair(&later, Speed::High), both);
+        let twice = [&STICK[..], &KEYBOARD[9..]].concat();
+        assert_eq!(pair(&twice, Speed::High), both);
+    }
+
+    #[test]
+    fn what_only_looks_like_a_stick_is_none() {
+        let nothing = Some(Use::Nothing { class: 8 });
+        // The subclass, the protocol, another setting, the kind and the number of an endpoint.
+        for (place, value) in [
+            (15, 5),
+            (16, 0x62),
+            (12, 1),
+            (21, 3),
+            (28, 1),
+            (27, 0),
+            (20, 0x80),
+        ] {
+            let mut bytes = STICK;
+            bytes[place] = value;
+            assert_eq!(usage(&bytes, Speed::High), nothing, "{place}");
+        }
+        // Both go in the same direction, or one is missing.
+        let mut bytes = STICK;
+        bytes[27] = 0x82;
+        assert_eq!(usage(&bytes, Speed::High), nothing);
+        for length in 18..32 {
+            assert_eq!(usage(&STICK[..length], Speed::High), nothing);
+        }
+        // An endpoint behind the next interface belongs to that one.
+        let printer = [9, 4, 1, 0, 1, 7, 1, 1, 0];
+        let split = [&STICK[..25], &printer, &STICK[25..]].concat();
+        assert_eq!(usage(&split, Speed::High), nothing);
+    }
+
+    #[test]
+    fn the_packets_of_a_stick_have_the_size_of_their_speed() {
+        let size = |size: u16, speed: Speed| {
+            let mut bytes = STICK;
+            [bytes[22], bytes[23]] = size.to_le_bytes();
+            [bytes[29], bytes[30]] = size.to_le_bytes();
+            pair(&bytes, speed).is_some()
+        };
+        for (speed, allowed) in [
+            (Speed::Low, &[][..]),
+            (Speed::Full, &[8, 16, 32, 64]),
+            (Speed::High, &[512]),
+            (Speed::Super(4), &[1_024]),
+        ] {
+            for bytes in [0, 8, 16, 32, 63, 64, 512, 1_024, 2_048] {
+                assert_eq!(
+                    size(bytes, speed),
+                    allowed.contains(&bytes),
+                    "{speed:?}, {bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stick_for_usb_3_says_how_many_packets_can_follow() {
+        let with = |first: &[u8], second: &[u8]| {
+            let mut bytes = [&STICK[..25], first, &STICK[25..], second].concat();
+            for place in [22, 29 + first.len()] {
+                [bytes[place], bytes[place + 1]] = 1_024_u16.to_le_bytes();
+            }
+            pair(&bytes, Speed::Super(4)).map(|[receive, send]| (receive.2, send.2))
+        };
+        assert_eq!(
+            with(&[6, 0x30, 3, 0, 0, 0], &[6, 0x30, 15, 0, 0, 0]),
+            Some((3, 15))
+        );
+        assert_eq!(with(&[], &[]), Some((0, 0)));
+        assert_eq!(with(&[6, 0x30, 16, 0, 0, 0], &[]), None);
+        // It belongs to the endpoint right before it.
+        assert_eq!(
+            with(&[4, 0x24, 1, 0, 6, 0x30, 3, 0, 0, 0], &[]),
+            Some((0, 0))
+        );
     }
 
     #[test]

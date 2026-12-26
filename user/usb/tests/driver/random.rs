@@ -56,6 +56,10 @@ enum Step {
     Wake(bool, bool),
     ClockEnds(u64),
     KeyboardEnds,
+    /// The server for sticks ends, and another one starts later.
+    ServerEnds(u64),
+    /// Something goes wrong with the data of this stick, after so many packets.
+    Fault(usize, usize, usize, Trick),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,7 +67,8 @@ enum Kind {
     Keyboard,
     FastKeyboard,
     Hub(Speed),
-    Stick,
+    Stick(Speed),
+    Printer,
 }
 
 fn kind() -> impl Strategy<Value = Kind> {
@@ -72,7 +77,9 @@ fn kind() -> impl Strategy<Value = Kind> {
         2 => Just(Kind::FastKeyboard),
         4 => Just(Kind::Hub(Speed::High)),
         2 => Just(Kind::Hub(Speed::Full)),
-        1 => Just(Kind::Stick),
+        2 => Just(Kind::Stick(Speed::High)),
+        2 => Just(Kind::Stick(Speed::Full)),
+        1 => Just(Kind::Printer),
     ]
 }
 
@@ -121,6 +128,7 @@ fn quiet_step() -> impl Strategy<Value = Step> {
         1 => any::<(bool, bool)>().prop_map(|(a, b)| Step::Wake(a, b)),
         1 => (0..900_u64).prop_map(Step::ClockEnds),
         1 => Just(Step::KeyboardEnds),
+        1 => (0..3_000_u64).prop_map(Step::ServerEnds),
     ]
 }
 
@@ -134,6 +142,8 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         24 => quiet_step(),
         2 => (way.clone(), 1..5_usize).prop_map(|(way, count)| Step::Errors(way, count)),
+        3 => (way.clone(), 0..2_usize, 0..200_usize, trick())
+            .prop_map(|(way, side, after, trick)| Step::Fault(way, side, after, trick)),
         3 => (way.clone(), 0..12_usize, trick()).prop_map(|(way, after, trick)| Step::Trick(way, after, trick)),
         1 => (way.clone(), port_trick).prop_map(|(way, trick)| Step::PortTrick(way, trick)),
         1 => way.clone().prop_map(Step::SwitchOff),
@@ -176,8 +186,13 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
                     Kind::Keyboard => Device::keyboard(),
                     Kind::FastKeyboard => Device::keyboard_with(Speed::Full, 64, 8, 2),
                     Kind::Hub(speed) => Device::hub(*speed, 4),
-                    Kind::Stick => Device::stick(),
+                    Kind::Stick(speed) => Device::stick_with(*speed, [1, 2], 0),
+                    Kind::Printer => Device::printer(),
                 };
+                let mut device = device;
+                if let Some(stick) = &mut device.stick {
+                    stick.is_endless = true;
+                }
                 paper.plug(way, Some(device));
             }
         }
@@ -267,7 +282,7 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
             computer.handle(Signals {
                 interrupt: *interrupt,
                 alarm: *alarm,
-                clock_ended: false,
+                ..Signals::default()
             });
         }
         Step::ClockEnds(time) => {
@@ -275,6 +290,16 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
             world.after(1_000 * time, |world| world.has_clock = true);
         }
         Step::KeyboardEnds => world.start_keyboard(),
+        Step::ServerEnds(time) => {
+            world.server.end();
+            world.after(1_000 * time, |world| world.server.start());
+        }
+        Step::Fault(way, side, after, trick) => {
+            let device = paper.device(WAYS[*way]);
+            if let Some(stick) = device.and_then(|device| device.stick.as_mut()) {
+                stick.faults[*side].push_back((*after, trick.clone()));
+            }
+        }
     }
     false
 }
@@ -457,6 +482,19 @@ fn a_driver_can_sleep_until_the_next_repetition() {
     }
 }
 
+/// Returns how many sticks there are, and checks that none of them has taken a packet for a
+/// repetition.
+fn count_sticks(computer: &Computer) -> usize {
+    let mut world = computer.world.get();
+    let is_stick = |way: &&&[u8]| {
+        let device = world.paper.device(way);
+        let stick = device.and_then(|device| device.stick.as_ref());
+        assert!(stick.is_none_or(|stick| stick.lost == 0));
+        stick.is_some()
+    };
+    WAYS.iter().filter(is_stick).count()
+}
+
 /// Returns the ways of all keyboards.
 fn keyboards(computer: &Computer) -> Vec<Way> {
     let mut world = computer.world.get();
@@ -469,11 +507,17 @@ fn keyboards(computer: &Computer) -> Vec<Way> {
 }
 
 fn run(build: Build, is_steady: bool, steps: &[Step]) {
-    let mut computer = Computer::with(build, |world| world.is_steady = is_steady);
+    let mut computer = Computer::with(build, |world| {
+        world.is_steady = is_steady;
+        world.server.start();
+        world.server.script = Some(steps.len() as u64);
+        world.server.due = Some(0);
+    });
     let mut can_fail = false;
     for step in steps {
         can_fail |= act(&mut computer, step);
         assert_eq!(computer.end, None);
+        count_sticks(&computer);
     }
     let mut world = computer.world.get();
     world.paper.command_tricks.clear();
@@ -481,6 +525,23 @@ fn run(build: Build, is_steady: bool, steps: &[Step]) {
     computer.wait(if can_fail { 40_000 } else { 9_000 });
     assert_eq!(computer.end, None);
     let there = keyboards(&computer);
+    let sticks = count_sticks(&computer);
+    let is_alone = |step: &Step| matches!(step, Step::ServerEnds(_) | Step::Fault(..));
+    if !can_fail && !steps.iter().any(is_alone) {
+        // Every stick is at the server.
+        let mut world = computer.world.get();
+        assert_eq!(world.server.known.len(), sticks);
+        world.server.done.clear();
+        drop(world);
+        computer.wait(2_000);
+        let world = computer.world.get();
+        let done = &world.server.done;
+        assert_eq!(done.is_empty(), sticks == 0);
+        assert!(
+            done.iter()
+                .all(|done| done.bytes != 0 || done.data.is_empty())
+        );
+    }
     if !can_fail {
         // Every keyboard works.
         for way in &there {
@@ -526,7 +587,12 @@ fn run(build: Build, is_steady: bool, steps: &[Step]) {
     computer.plug(&[5], Device::hub(Speed::High, 4));
     computer.plug(&[5, 3], Device::keyboard());
     computer.plug(&[8], Device::keyboard());
+    computer.world.get().server.done.clear();
+    computer.plug(&[7], Device::stick());
     computer.wait(2_000);
+    // The server can have been away for 3 seconds.
+    assert_eq!(computer.world.get().server.known.len(), 1);
+    assert!(!computer.world.get().server.done.is_empty());
     computer.try_keyboard(&[5, 3]);
     computer.try_keyboard(&[8]);
 }

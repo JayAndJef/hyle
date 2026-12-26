@@ -63,6 +63,12 @@ impl Request {
         Self::order(0x02, 1, 0, endpoint.into())
     }
 
+    /// Resets the part of a stick that carries out commands ("Bulk-Only Mass Storage Reset",
+    /// section 3.1 of "Bulk-Only Transport").
+    pub(crate) fn reset_stick(interface: u8) -> Self {
+        Self::order(0x21, 0xff, 0, interface.into())
+    }
+
     /// Chooses the "boot" protocol of a keyboard (section 7.2.6 of HID 1.11).
     pub(crate) fn boot_protocol(interface: u8) -> Self {
         Self::order(0x21, 0x0b, 0, interface.into())
@@ -129,11 +135,18 @@ impl Request {
         Self::order(0x23, 3, PORT_POWER, port.into())
     }
 
-    /// Frees the memory of a hub for a slow device, whose request has failed (section 11.24.2.3
-    /// of USB 2.0). The request was one over endpoint 0, so the type and the number of the
-    /// endpoint are 0. The hub has one such memory for all ports, and then the port is 1.
-    pub(crate) fn clear_buffer(address: u8) -> Self {
-        Self::order(0x23, 8, u16::from(address & 0x7f) << 4, 1)
+    /// Frees the memory of a hub for a slow device, whose job has failed (section 11.24.2.3 of USB
+    /// 2.0). `index` is the number of its endpoint for the controller: 1 for endpoint 0, and any
+    /// other is one of a stick. The hub has one such memory for all ports, and then the port is 1.
+    pub(crate) fn clear_buffer(address: u8, index: u8) -> Self {
+        let device = u16::from(address & 0x7f) << 4;
+        let endpoint = if index <= 1 {
+            0
+        } else {
+            // The type 2 in bits 11 and 12, and the direction in bit 15.
+            u16::from(index >> 1) | 2 << 11 | u16::from(index & 1) << 15
+        };
+        Self::order(0x23, 8, device | endpoint, 1)
     }
 
     /// Returns the 8 bytes that go to the device, as two numbers.

@@ -3,10 +3,10 @@
 
 use crate::controller::Look;
 use crate::descriptors::{
-    CONFIGURATION, Configuration, DEVICE, DEVICE_SIZE, HEAD_SIZE, HubFacts, MOST, Names,
+    CONFIGURATION, Configuration, DEVICE, DEVICE_SIZE, Endpoint, HEAD_SIZE, HubFacts, MOST, Names,
     START_SIZE, Use, packet_size, total_size,
 };
-use crate::device::{Device, Hub, Keyboard, Plan, Preparing, State, Step};
+use crate::device::{Device, Hub, Keyboard, Kind, Plan, Preparing, State, Step, Stick};
 use crate::driver::{MOST_IN_USE, Usb};
 use crate::hardware::Hardware;
 use crate::keys::Keys;
@@ -234,19 +234,27 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Begins with a step, which is a command or a request. Returns whether that was possible.
     fn begin_step(&mut self, device: Device, preparing: Preparing, step: Step) -> bool {
         let configuration = preparing.plan.map_or(0, |plan| plan.configuration);
-        let interface = preparing.plan.and_then(|plan| plan.interface);
-        let interface = interface.unwrap_or_default();
+        let kind = preparing.plan.map(|plan| plan.kind);
+        let interface = match kind {
+            Some(Kind::Keyboard(interface, _)) => interface,
+            _ => 0,
+        };
         let request = match step {
             Step::TakeSlot => return self.take_place(&device),
             Step::SetAddress => return self.order(&device, Order::SetAddress),
             Step::SetPacketSize => return self.order(&device, Order::SetPacketSize),
-            Step::AddKeyboard | Step::AddHub => {
-                let reporter = preparing.plan.map(|plan| (plan.endpoint, plan.hub));
+            Step::AddEndpoints | Step::AddHub => {
+                let (reporter, pair) = match kind {
+                    Some(Kind::Keyboard(_, endpoint)) => (Some((endpoint, None)), None),
+                    Some(Kind::Hub(endpoint, facts)) => (Some((endpoint, facts)), None),
+                    Some(Kind::Stick(pair)) => (None, Some(pair)),
+                    None => (None, None),
+                };
                 let place = device.place.and_then(|number| self.places.get_mut(number));
                 if let Some(place) = place {
-                    place.reporter = reporter;
+                    place.set_endpoints(reporter, pair);
                 }
-                return self.order(&device, Order::AddReports);
+                return self.order(&device, Order::AddEndpoints);
             }
             Step::ReadStart => Request::describe(DEVICE, START_SIZE),
             Step::ReadDevice => Request::describe(DEVICE, DEVICE_SIZE),
@@ -377,24 +385,39 @@ impl<H: Hardware, C> Usb<H, C> {
                 let configuration = Configuration::read(answer, class, device.speed)?;
                 return self.plan(&device, configuration);
             }
-            Step::AddKeyboard => Step::Choose,
-            Step::Choose => match preparing.plan?.interface {
-                Some(_) => Step::BootProtocol,
-                None => Step::ReadHub,
+            Step::AddEndpoints => Step::Choose,
+            Step::Choose => match preparing.plan?.kind {
+                Kind::Keyboard(..) => Step::BootProtocol,
+                Kind::Hub(..) => Step::ReadHub,
+                Kind::Stick(_) => {
+                    self.finish(&device, State::Stick(Stick { number: None }));
+                    // Whatever happens with it later, the server for sticks tells.
+                    self.change(path, |device| device.is_known = false);
+                    let names = device.names;
+                    self.write(
+                        path,
+                        false,
+                        format_args!("a stick, {:04x}:{:04x}", names.maker, names.model),
+                    );
+                    return Some(Next::Over);
+                }
             },
             Step::ReadHub => {
                 let facts = HubFacts::read(answer)?;
                 self.change_preparing(path, |preparing| {
-                    if let Some(plan) = &mut preparing.plan {
-                        plan.hub = Some(facts);
+                    if let Some(plan) = &mut preparing.plan
+                        && let Kind::Hub(_, known) = &mut plan.kind
+                    {
+                        *known = Some(facts);
                     }
                 });
                 Step::AddHub
             }
             Step::AddHub => {
-                let plan = preparing.plan?;
-                let facts = plan.hub?;
-                self.finish(&device, hub(plan, facts));
+                let Kind::Hub(endpoint, Some(facts)) = preparing.plan?.kind else {
+                    return None;
+                };
+                self.finish(&device, hub(endpoint, facts));
                 let names = device.names;
                 self.write(
                     path,
@@ -408,8 +431,11 @@ impl<H: Hardware, C> Usb<H, C> {
             }
             Step::BootProtocol => Step::OnlyChanges,
             Step::OnlyChanges => {
+                let Kind::Keyboard(_, endpoint) = preparing.plan?.kind else {
+                    return None;
+                };
                 let keyboard = Keyboard {
-                    endpoint: preparing.plan?.endpoint,
+                    endpoint,
                     keys: Keys::default(),
                     errors: 0,
                 };
@@ -438,13 +464,14 @@ impl<H: Hardware, C> Usb<H, C> {
     fn plan(&mut self, device: &Device, configuration: Configuration) -> Option<Next> {
         let path = device.path;
         let names = device.names;
-        let (interface, endpoint) = match configuration.usage {
+        let kind = match configuration.usage {
             Use::Keyboard {
                 interface,
                 endpoint,
-            } => (Some(interface), endpoint),
+            } => Kind::Keyboard(interface, endpoint),
+            Use::Stick(pair) => Kind::Stick(pair),
             // Whatever is behind more than 5 hubs is ignored. So the sixth one is of no use.
-            Use::Hub(endpoint) if path.has_room_behind() => (None, endpoint),
+            Use::Hub(endpoint) if path.has_room_behind() => Kind::Hub(endpoint, None),
             Use::Hub(_) | Use::Nothing { .. } => {
                 let class = match configuration.usage {
                     Use::Nothing { class } if names.class == 0 => class,
@@ -472,29 +499,25 @@ impl<H: Hardware, C> Usb<H, C> {
         }
         let plan = Plan {
             configuration: configuration.number,
-            endpoint,
-            interface,
-            hub: None,
+            kind,
         };
         self.change_preparing(path, |preparing| preparing.plan = Some(plan));
-        let place = device.place.and_then(|number| self.places.get_mut(number));
-        place?.reports.index = endpoint.index();
         // A hub must describe itself before the controller can hear of it, because it takes the
         // number of the ports only once (section 4.5.2). And it does that only after it has begun
         // to use its configuration (section 11.24.2.5 of USB 2.0).
-        Some(Next::Step(if interface.is_some() {
-            Step::AddKeyboard
-        } else {
+        Some(Next::Step(if let Kind::Hub(..) = kind {
             Step::Choose
+        } else {
+            Step::AddEndpoints
         }))
     }
 }
 
 /// Returns a hub that begins to work now. All its ports need power.
-fn hub(plan: Plan, facts: HubFacts) -> State {
+fn hub(endpoint: Endpoint, facts: HubFacts) -> State {
     let ports = (1..=facts.ports.min(LAST_PORT)).fold(0, |ports, port| ports | 1 << port);
     State::Hub(Hub {
-        endpoint: plan.endpoint,
+        endpoint,
         power_time: facts.power_time,
         ports,
         without_power: ports,

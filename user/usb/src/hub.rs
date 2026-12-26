@@ -10,7 +10,7 @@ use crate::driver::{MOST_ERRORS, Usb};
 use crate::hardware::Hardware;
 use crate::path::Path;
 use crate::pipe::Flow;
-use crate::place::Work;
+use crate::place::{Side, Work};
 use crate::request::Request;
 use crate::speed::Speed;
 use crate::trouble::Fault;
@@ -105,15 +105,15 @@ impl<H: Hardware, C> Usb<H, C> {
             return Some(Question::Clear(first_bit(seen.to_clear)));
         }
         // Before anything new begins at the same translator.
-        let mut places = self.places.iter();
-        let to_forget = places.position(|place| {
-            let is_here = place
-                .translator
-                .is_some_and(|translator| translator.hub == path);
-            is_here && matches!(place.control.flow, Flow::Forget)
+        let mut places = self.places.iter().enumerate();
+        let to_forget = places.find_map(|(number, place)| {
+            let translator = place.translator?;
+            let mut sides = Side::ALL.into_iter();
+            let side = sides.find(|side| matches!(place.pipe(*side).flow, Flow::Forget))?;
+            (translator.hub == path).then_some(Question::Forget(number, side))
         });
-        if let Some(number) = to_forget {
-            return Some(Question::Forget(number));
+        if to_forget.is_some() {
+            return to_forget;
         }
         let mut devices = self.devices.iter();
         let mut question = devices.find_map(|device| {
@@ -125,7 +125,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 State::Preparing(preparing) => {
                     matches!(preparing.step, Step::ResetPort).then_some(Question::Reset(port))
                 }
-                State::Keyboard(_) | State::Hub(_) => None,
+                State::Keyboard(_) | State::Hub(_) | State::Stick(_) => None,
                 _ => device.is_on.then_some(Question::Disable(port)),
             }
         });
@@ -141,10 +141,11 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Returns the request for a question.
     fn request(&self, hub: Hub, question: Question) -> Request {
         match question {
-            Question::Forget(number) => {
+            Question::Forget(number, side) => {
                 let place = self.places.get(number);
                 // As long as a device has no address, it answers at 0.
-                Request::clear_buffer(place.map_or(0, |place| place.address(&self.ram)))
+                let address = place.map_or(0, |place| place.address(&self.ram));
+                Request::clear_buffer(address, place.map_or(0, |place| place.pipe(side).index))
             }
             Question::Disable(port) => Request::disable_port(port),
             Question::Reset(port) => Request::reset_port(port),
@@ -181,11 +182,11 @@ impl<H: Hardware, C> Usb<H, C> {
         // A question that has failed comes again, because whatever led to it is still so. Only
         // these two do not.
         match question {
-            Question::Forget(number) => {
+            Question::Forget(number, side) => {
                 if let Some(place) = self.places.get_mut(number)
-                    && matches!(place.control.flow, Flow::Forget)
+                    && matches!(place.pipe(side).flow, Flow::Forget)
                 {
-                    place.control.has_forgotten();
+                    place.pipe_mut(side).has_forgotten();
                 }
             }
             Question::Reset(port) if result.is_err() => {
@@ -208,7 +209,7 @@ impl<H: Hardware, C> Usb<H, C> {
             return;
         }
         match question {
-            Question::Forget(_) | Question::Reset(_) => {}
+            Question::Forget(..) | Question::Reset(_) => {}
             Question::Disable(port) => {
                 if let Some(path) = path.behind(port) {
                     self.change(path, |device| device.is_on = false);

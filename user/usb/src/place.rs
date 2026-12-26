@@ -1,12 +1,12 @@
-//! What the driver and the controller keep for each device: a Page of RAM, a slot, and two
+//! What the driver and the controller keep for each device: a Page of RAM, a slot, and its
 //! endpoints. All sections named here are of xHCI 1.2.
 //!
 //! A place outlives its device: it is free again only when the controller has forgotten the
 //! device, because it can use the RAM until then.
 
-use crate::descriptors::{Endpoint, HubFacts, MOST};
+use crate::descriptors::{Bulk, Endpoint, HubFacts, MOST, Pair};
 use crate::path::Path;
-use crate::pipe::{Flow, Halt, Pipe};
+use crate::pipe::{Clearing, Flow, Halt, Pipe};
 use crate::ram::{Frame, Ram, halves};
 use crate::trouble::Fault;
 
@@ -15,14 +15,20 @@ use crate::trouble::Fault;
 const CONTEXT: u16 = 0;
 /// How many times 4 bytes that can take.
 const CONTEXT_WORDS: usize = 32 * 64 / 4;
-/// Where the ring for endpoint 0 starts.
-const CONTROL_RING: u16 = 2_048;
-/// Where the ring for reports starts.
-const REPORT_RING: u16 = 2_304;
+/// Where the ring for endpoint 0 starts, and how many entries it has without the last one.
+const CONTROL_RING: (u16, u16) = (2_048, 15);
+/// The same for reports.
+const REPORT_RING: (u16, u16) = (2_304, 15);
 /// Where the answers to requests go.
 const ANSWERS: u16 = 2_560;
 /// Where the reports go.
 const REPORTS: u16 = ANSWERS + MOST;
+/// The ring for what a stick sends, behind the 64 bytes of a report. It ends before a new Page.
+const RECEIVE_RING: (u16, u16) = (3_648, 13);
+/// The ring for what goes to a stick.
+const SEND_RING: (u16, u16) = (3_872, 13);
+/// How many bytes an entry of a stick moves on average. Section 4.14.1.1 suggests this number.
+const AVERAGE: u32 = 3_072;
 
 /// The number of endpoint 0 for the controller (section 4.5.1).
 const CONTROL: u8 = 1;
@@ -34,11 +40,20 @@ pub(crate) enum Side {
     Control,
     /// The endpoint that reports keys, or changes at a hub.
     Reports,
+    /// The endpoint of a stick towards the computer.
+    Receive,
+    /// The endpoint towards the stick.
+    Send,
 }
 
 impl Side {
     /// All of them, in the order in which they get their commands.
-    pub(crate) const ALL: [Self; 2] = [Self::Control, Self::Reports];
+    pub(crate) const ALL: [Self; 4] = [Self::Control, Self::Reports, Self::Receive, Self::Send];
+
+    /// Returns whether it moves data for a stick.
+    pub(crate) const fn is_bulk(self) -> bool {
+        matches!(self, Self::Receive | Self::Send)
+    }
 }
 
 /// A command to the controller, which belongs to one place (section 4.6).
@@ -52,8 +67,8 @@ pub(crate) enum Order {
     SetAddress,
     /// Changes how long a packet of endpoint 0 can be.
     SetPacketSize,
-    /// Begins to use the endpoint for reports.
-    AddReports,
+    /// Begins to use all endpoints apart from endpoint 0.
+    AddEndpoints,
     /// Resets an endpoint after an error.
     Reset(Side),
     /// Stops an endpoint.
@@ -113,10 +128,16 @@ pub(crate) struct Place {
     pub(crate) control: Pipe,
     /// The endpoint for reports.
     pub(crate) reports: Pipe,
+    /// The endpoint of a stick towards the computer.
+    receive: Pipe,
+    /// The endpoint towards the stick.
+    send: Pipe,
     /// What the device is waiting for.
     pub(crate) work: Work,
     /// The endpoint for reports, and what kind of hub the device is if it is one.
     pub(crate) reporter: Option<(Endpoint, Option<HubFacts>)>,
+    /// The two endpoints if it is a stick.
+    pub(crate) pair: Option<Pair>,
     /// The endpoint whose halt the device is asked to end.
     pub(crate) resuming: Option<Side>,
     /// Whether an endpoint cannot be used any more.
@@ -134,8 +155,11 @@ impl Place {
             slot: 0,
             control: Pipe::new(ram, frame, CONTROL_RING, CONTROL),
             reports: Pipe::new(ram, frame, REPORT_RING, 0),
+            receive: Pipe::new(ram, frame, RECEIVE_RING, 0),
+            send: Pipe::new(ram, frame, SEND_RING, 0),
             work: Work::None,
             reporter: None,
+            pair: None,
             resuming: None,
             is_broken: false,
             translator: None,
@@ -147,22 +171,38 @@ impl Place {
     pub(crate) fn take(&mut self, ram: &Ram, translator: Option<Translator>) {
         self.usage = Use::Taken;
         self.slot = 0;
-        self.control.begin_anew(ram);
-        self.reports.begin_anew(ram);
+        for side in Side::ALL {
+            self.pipe_mut(side).begin_anew(ram);
+        }
         self.work = Work::None;
         self.reporter = None;
+        self.pair = None;
         self.resuming = None;
         self.is_broken = false;
         self.translator = translator;
     }
 
     /// Notes that the device does not use it any more.
-    pub(crate) const fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         self.usage = Use::Leaving(0);
         self.work = Work::None;
         self.resuming = None;
-        self.control.give_up();
-        self.reports.give_up();
+        for side in Side::ALL {
+            self.pipe_mut(side).give_up();
+        }
+    }
+
+    /// Returns whether the controller can still use the RAM for the data of sticks for this one.
+    pub(crate) fn uses_data(&self) -> bool {
+        let is_unknown = self.is_broken && self.slot != 0;
+        self.usage != Use::Free
+            && self.pair.is_some()
+            && (is_unknown || self.receive.uses_ram() || self.send.uses_ram())
+    }
+
+    /// Returns whether the device can take a request that no step has asked for.
+    pub(crate) fn can_ask(&self) -> bool {
+        self.control.is_idle() && self.work == Work::None && self.resuming.is_none()
     }
 
     /// Returns whether nobody uses it any more, but the controller may.
@@ -175,6 +215,8 @@ impl Place {
         match side {
             Side::Control => &self.control,
             Side::Reports => &self.reports,
+            Side::Receive => &self.receive,
+            Side::Send => &self.send,
         }
     }
 
@@ -183,7 +225,21 @@ impl Place {
         match side {
             Side::Control => &mut self.control,
             Side::Reports => &mut self.reports,
+            Side::Receive => &mut self.receive,
+            Side::Send => &mut self.send,
         }
+    }
+
+    /// Notes which endpoints the device has, for reports or for a stick.
+    pub(crate) fn set_endpoints(
+        &mut self,
+        reporter: Option<(Endpoint, Option<HubFacts>)>,
+        pair: Option<Pair>,
+    ) {
+        self.reporter = reporter;
+        self.reports.index = reporter.map_or(0, |(endpoint, _)| endpoint.index());
+        self.pair = pair;
+        (self.receive.index, self.send.index) = pair.map_or((0, 0), Pair::indexes);
     }
 
     /// Returns the endpoint with this number for the controller.
@@ -209,7 +265,12 @@ impl Place {
                 None => (!is_unused).then_some(Flow::Move),
             };
         }
-        if is_unused {
+        // The hub has the last job of a stick too (section 4.6.8).
+        if side.is_bulk() && keeps {
+            return Some(Flow::Forget);
+        }
+        let is_wanted = !side.is_bulk() || pipe.clearing == Clearing::Wanted;
+        if is_unused || !is_wanted {
             return None;
         }
         if !pipe.progress.is_resumed {
@@ -339,15 +400,46 @@ impl Input {
         self.write(ram, 0, &[(CONTROL, control_context(ram, place, packet))]);
     }
 
-    /// Describes the endpoint for reports, and what kind of hub the device is if it is one
-    /// (section 4.6.6). `is_new` is `false` if the controller must drop it first.
-    pub(crate) fn describe_reports(
+    /// Describes the endpoints of a device apart from endpoint 0, and what kind of hub it is if it
+    /// is one (section 4.6.6). With `only`, it describes this one, which the controller drops
+    /// first. `None` if the device has no such endpoints.
+    pub(crate) fn describe_endpoints(
+        self,
+        ram: &Ram,
+        place: &Place,
+        facts: Facts,
+        only: Option<Side>,
+    ) -> Option<()> {
+        let dropped = only.map_or(0, |side| 1 << place.pipe(side).index);
+        let Some(pair) = place.pair else {
+            self.describe_reports(ram, place, facts, place.reporter?, dropped);
+            return Some(());
+        };
+        let (receive, send) = pair.indexes();
+        let slot = slot_context(place, facts, receive.max(send), None);
+        let is_in = |side| only.is_none_or(|only| only == side);
+        let receive = is_in(Side::Receive)
+            .then(|| (receive, bulk_context(ram, &place.receive, pair.receive)));
+        let send = is_in(Side::Send).then(|| (send, bulk_context(ram, &place.send, pair.send)));
+        match (receive, send) {
+            (Some(receive), Some(send)) => self.write(ram, dropped, &[(0, slot), receive, send]),
+            (Some(endpoint), None) | (None, Some(endpoint)) => {
+                self.write(ram, dropped, &[(0, slot), endpoint]);
+            }
+            (None, None) => return None,
+        }
+        Some(())
+    }
+
+    /// The same for the endpoint for reports. `dropped` has the bits of what the controller drops
+    /// first.
+    fn describe_reports(
         self,
         ram: &Ram,
         place: &Place,
         facts: Facts,
         (endpoint, hub): (Endpoint, Option<HubFacts>),
-        is_new: bool,
+        dropped: u32,
     ) {
         let index = endpoint.index();
         let slot = slot_context(place, facts, index, hub);
@@ -363,7 +455,6 @@ impl Input {
             high,
             u32::from(endpoint.report_size()) | (packet * (burst + 1)) << 16,
         ];
-        let dropped = if is_new { 0 } else { 1 << index };
         self.write(ram, dropped, &[(0, slot), (index, reports)]);
     }
 }
@@ -393,4 +484,15 @@ fn slot_context(place: &Place, facts: Facts, last: u8, hub: Option<HubFacts>) ->
 fn control_context(ram: &Ram, place: &Place, packet: u16) -> [u32; 5] {
     let [low, high] = halves(place.control.ring.position(ram));
     [0, 3 << 1 | 4 << 3 | u32::from(packet) << 16, low, high, 8]
+}
+
+/// Describes an endpoint of a stick (section 6.2.3): 3 attempts, the type 2 towards the stick and 6
+/// towards the computer, how many packets can follow at once, the packets, and where its ring goes
+/// on.
+fn bulk_context(ram: &Ram, pipe: &Pipe, bulk: Bulk) -> [u32; 5] {
+    let [low, high] = halves(pipe.ring.position(ram));
+    // The number of the endpoint is odd towards the computer.
+    let kind = if pipe.index & 1 == 0 { 2 } else { 6 };
+    let packets = u32::from(bulk.burst) << 8 | u32::from(bulk.packet) << 16;
+    [0, 3 << 1 | kind << 3 | packets, low, high, AVERAGE]
 }

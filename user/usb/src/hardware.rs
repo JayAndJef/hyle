@@ -10,6 +10,7 @@ use core::fmt;
 use protocol::Failure;
 use protocol::memory::DeviceAddress;
 use protocol::pci::Setting;
+use protocol::{Error, usb_devices};
 
 /// The controller, the time, the log, and the keyboard server.
 ///
@@ -75,7 +76,7 @@ pub trait Hardware {
     /// Connects to the keyboard server that runs now, and forgets the one before.
     ///
     /// # Errors
-    /// [`Error::NotFound`](protocol::Error::NotFound) if there is none, and others of the root
+    /// [`Error::NotFound`] if there is none, and others of the root
     /// program.
     fn connect_keyboard(&mut self) -> Result<(), Failure>;
 
@@ -83,9 +84,40 @@ pub trait Hardware {
     /// never connects by itself.
     ///
     /// # Errors
-    /// [`Error::Gone`](protocol::Error::Gone) if the server has ended or the driver has not
+    /// [`Error::Gone`] if the server has ended or the driver has not
     /// connected to it. The others are those of the server.
     fn key(&mut self, usage: u8, is_down: bool) -> Result<(), Failure>;
+
+    /// Connects to the server for devices that runs now, and forgets the one before. Then asks for
+    /// its buffer, calls [`listen`](usb_devices::Request::Listen), and asks to be told when it
+    /// ends. From now on, [`Signals::has_order`] and [`Signals::devices_ended`] can come.
+    ///
+    /// # Errors
+    /// [`Error::NotFound`] if there is none, and others of the root program and of the server.
+    /// Then the driver is connected to none.
+    fn connect_devices(&mut self) -> Result<(), Failure> {
+        Err(Error::NotFound.into())
+    }
+
+    /// Asks the server for devices. The driver uses only `Arrived`, `Gone`, `Next` and `Done`. It
+    /// never connects by itself.
+    ///
+    /// # Errors
+    /// [`Error::Gone`] if the server has ended or the driver has not connected to it. The others
+    /// are those of the server.
+    fn ask_devices(
+        &mut self,
+        _request: usb_devices::Request,
+    ) -> Result<usb_devices::Answer, Failure> {
+        Err(Error::Gone.into())
+    }
+
+    /// Copies bytes out of the buffer of the server for devices, from `place` on. The driver stays
+    /// within [`usb_devices::MAX_BYTES`].
+    fn read_buffer(&mut self, _place: usize, _copy: &mut [u8]) {}
+
+    /// Copies bytes into this buffer, from `place` on.
+    fn write_buffer(&mut self, _place: usize, _bytes: &[u8]) {}
 }
 
 /// One Page of registers.
@@ -112,4 +144,8 @@ pub struct Signals {
     pub alarm: bool,
     /// The clock has ended at which the alarm was set. So the alarm does not come any more.
     pub clock_ended: bool,
+    /// The server for devices has signalled. Perhaps there is an order.
+    pub has_order: bool,
+    /// The server for devices has ended, to which the driver was connected.
+    pub devices_ended: bool,
 }
