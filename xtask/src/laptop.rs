@@ -116,8 +116,12 @@ pub fn test() -> Result<String> {
     qemu::write(&folder.join("startup.nsh"), start.as_bytes())?;
     let mut person = Person::from_folder(&folder)?;
     person.wait_for_start()?;
-    person.expect("echo it works", &["it works"])?;
-    Ok("the folder starts with UEFI".to_owned())
+    // The log has everything from the first line of the kernel on. `init` is program 1.
+    person.expect("log | head -n 1", &["[1] kernel: booted"])?;
+    let last = "[1] kernel: starting the first program";
+    person.expect("log | grep starting", &[last])?;
+    person.shut_down()?;
+    Ok("the folder starts with UEFI, and `log` and `shutdown` work".to_owned())
 }
 
 #[cfg(test)]

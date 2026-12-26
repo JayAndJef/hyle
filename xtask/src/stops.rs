@@ -1,4 +1,5 @@
-//! Makes the kernel stop at five places of the boot, and reads on the screen what it says.
+//! Makes the kernel stop at five places of the boot, and once because there is no `init`. Reads
+//! on the screen what it says.
 //!
 //! `docs/spec/kernel-text.md` says what must be there, and `kernel/src/places.rs` has the places.
 
@@ -70,6 +71,16 @@ const PLACES: [Place; 5] = [
     },
 ];
 
+/// What the kernel says if the root program finds no `init`. The first line has more behind it.
+const NO_INIT: Place = Place {
+    name: "none",
+    reason: &[
+        "ERROR program stopped: ",
+        "ERROR the first program has stopped: the archive has no init",
+    ],
+    before: "hyle: starting the first program",
+};
+
 /// What is on the screen of a computer that has stopped.
 struct Seen {
     /// The rows of text, without empty ones at the end.
@@ -86,12 +97,16 @@ struct Seen {
 pub fn test() -> Result<String> {
     let files = qemu::build_files(Image::KTEST, Build::Debug)?;
     let font = Font::of_kernel()?;
-    for place in &PLACES {
+    // The user's system. Its kernel does not end QEMU.
+    let system = qemu::build_files(Image::System, Build::Release)?.without_init()?;
+    let mut cases: Vec<(&Built, &Place)> = PLACES.iter().map(|place| (&files, place)).collect();
+    cases.push((&system, &NO_INIT));
+    for (files, place) in cases {
         for (firmware, look) in [
             (Firmware::Bios, Look::Usual),
             (Firmware::Uefi, Look::Laptop),
         ] {
-            let (seen, serial) = stop(&files, place, firmware, look, &font)?;
+            let (seen, serial) = stop(files, place, firmware, look, &font)?;
             check(place, look, &seen, &serial).map_err(|reason| {
                 let screen = seen.rows.join("\n");
                 format!(
@@ -101,7 +116,7 @@ pub fn test() -> Result<String> {
             })?;
         }
     }
-    Ok("5 places, each with BIOS, and with UEFI as on a laptop".to_owned())
+    Ok("5 places and no init, each with BIOS, and with UEFI as on a laptop".to_owned())
 }
 
 /// Turns on a computer and waits until it has stopped. Returns what is on its screen, and what
@@ -118,10 +133,12 @@ fn stop(
     let mut control = Control::connect(&socket)?;
     let start = Instant::now();
     loop {
-        // The kernel ends QEMU after the picture is complete, so nothing changes any more.
+        // A kernel for tests ends QEMU after the picture is complete, so nothing changes any more.
+        // The user's kernel only halts, and its last row is drawn last.
         let has_stopped = control.has_stopped()?;
         let seen = look_at(&mut control, font)?;
-        if has_stopped {
+        let is_complete = seen.rows.last().is_some_and(|row| row == LAST);
+        if has_stopped || is_complete {
             return Ok((seen, machine.serial()?));
         }
         if start.elapsed() > LIMIT {
@@ -190,13 +207,15 @@ fn check(place: &Place, look: Look, seen: &Seen, serial: &str) -> Result {
     }
 }
 
-/// Checks that the serial port has printed the same lines as the screen shows.
+/// Checks that the serial port has printed the same lines as the screen shows. Those of the root
+/// program are only there.
 fn check_serial(serial: &str, columns: usize, reason: &[&str], old: &[&str]) -> Result {
     let start = serial
         .find(FIRST_LINE)
         .ok_or("nothing on the serial port")?;
     let printed: Vec<String> = serial[start..]
         .lines()
+        .filter(|line| !line.starts_with("root: ") && !line.starts_with("ERROR root: "))
         .flat_map(|line| rows_of(line, columns))
         .collect();
     let shown = [old, reason].concat();
