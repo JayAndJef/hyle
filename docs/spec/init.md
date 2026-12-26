@@ -123,6 +123,8 @@ Whatever depends on it is stopped first, together with all that it has started. 
 - **If the reset fails, `init` leaves this driver stopped** until the computer restarts, and writes that to the log. Otherwise a broken controller could use up all [the places for drivers](process-server.md#give_device), which the disk needs too.
 - If the driver has ended with [the code 2](usb.md#how-it-ends), `init` calls `take_back`, leaves it stopped, and writes that to the log: another attempt would end in the same way. It also calls `device_is_off`, if no earlier driver of this controller has crashed since the last reset that worked. Otherwise it does the reset first.
 - Every other end counts as a crash.
+- **If `disk` or `pci` ends while a controller is being reset,** `init` stops this reset, starts `pci` and `disk` first, and then resets the controller again, with the full 10 seconds. That is no reset that has failed. Otherwise a slow controller would hold up `/home`.
+- **A driver that never began has not used the controller,** such as when `init` could not give it everything, or `pci` ended in between. A reset is not needed then, but `init` may do it: it does no harm, and there is only one way to start a driver again.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else, also before `usb`.
 
