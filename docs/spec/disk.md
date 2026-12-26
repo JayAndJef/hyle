@@ -63,7 +63,7 @@ There are no operations 17 and 18. In version 1, they read and wrote blocks at o
 | Operation | Waits for |
 |---|---|
 | `describe` | Nothing else |
-| `size`, `begin_read`, `begin_write` | The disk to become ready, if it is not |
+| `size`, `begin_read`, `begin_write`, `flush` | The disk to become ready, if it is not |
 | `buffer` | What an earlier client has begun |
 | `flush`, `finish` | What this client has begun, and `flush` also until it is stored |
 
