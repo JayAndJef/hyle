@@ -17,6 +17,8 @@ use crate::speed::Speed;
 use crate::timer::Timer;
 use crate::trouble::{Fault, Trouble};
 
+/// How long a port of USB 3 may train its connection, in thousandths of a second.
+const TRAINING_TIME: u32 = 1_000;
 /// How long the reset of a port may take, in thousandths of a second.
 const RESET_TIME: u32 = 1_000;
 /// How long a device rests after that. Section 7.1.7.5 of USB 2.0 asks for 10 ms.
@@ -25,10 +27,11 @@ const REST_AFTER_RESET: u32 = 50;
 const REST_AFTER_ADDRESS: u32 = 10;
 
 /// The packets that a device has until it has said more (section 4.3 of xHCI 1.2).
-const fn first_packet(speed: Speed) -> u8 {
+const fn first_packet(speed: Speed) -> u16 {
     match speed {
         Speed::Low | Speed::Full => 8,
         Speed::High => 64,
+        Speed::Super(_) => 512,
     }
 }
 
@@ -77,6 +80,13 @@ impl<H: Hardware, C> Usb<H, C> {
                     has_asked
                 }
             },
+            Step::Train(timer) => {
+                let is_late = self.is_over(timer, now);
+                if is_late {
+                    self.set_step(path, Step::ResetPort);
+                }
+                is_late
+            }
             // The hub does it itself, as soon as it has time.
             Step::ResetPort if path.hub().is_some() => false,
             Step::ResetPort => {
@@ -109,7 +119,11 @@ impl<H: Hardware, C> Usb<H, C> {
     pub(crate) fn begin_reset(&mut self, path: Path) {
         let timer = self.begin(RESET_TIME);
         self.set_step(path, Step::PortReset(timer));
-        self.change(path, |device| device.is_on = true);
+        let is_usb3 = self.controller.is_usb3(path.root());
+        self.change(path, |device| {
+            device.is_on = !is_usb3;
+            device.is_fresh = false;
+        });
     }
 
     /// Goes to the next step if the device has rested long enough.
@@ -147,24 +161,41 @@ impl<H: Hardware, C> Usb<H, C> {
     pub(crate) fn see_prepared(&mut self, path: Path, preparing: Preparing, look: Look) {
         match preparing.step {
             // Whoever has changed is forgotten already, so this is still the same device.
-            Step::LookAgain => self.set_step(path, Step::ResetPort),
-            Step::ResetPort => {}
+            Step::LookAgain => {
+                let is_fresh = self.device(path).is_some_and(|device| device.is_fresh);
+                if !is_fresh || !self.controller.is_usb3(path.root()) {
+                    self.set_step(path, Step::ResetPort);
+                } else if look.is_enabled {
+                    self.rest_after_reset(path, look);
+                } else {
+                    let timer = self.begin(TRAINING_TIME);
+                    self.set_step(path, Step::Train(timer));
+                }
+            }
+            Step::Train(_) if look.is_enabled => self.rest_after_reset(path, look),
+            Step::Train(_) | Step::ResetPort => {}
             Step::PortReset(_) if !look.is_reset_over => {}
             Step::PortReset(_) if !look.is_enabled => self.fail(path, Fault::Port),
-            Step::PortReset(_) => {
-                let Some(speed) = look.speed else {
-                    self.fail(path, Fault::Speed);
-                    return;
-                };
-                let timer = self.begin(REST_AFTER_RESET);
-                self.set_step(path, Step::RestAfterReset(timer));
-                self.change(path, |device| device.speed = speed);
-                self.change_preparing(path, |preparing| preparing.packet = first_packet(speed));
-            }
+            Step::PortReset(_) => self.rest_after_reset(path, look),
             // It has switched itself off after an error.
             _ if !look.is_enabled => self.fail(path, Fault::Port),
             _ => {}
         }
+    }
+
+    /// Lets a device rest whose port is on now, and has told how fast it is.
+    fn rest_after_reset(&mut self, path: Path, look: Look) {
+        let Some(speed) = look.speed else {
+            self.fail(path, Fault::Speed);
+            return;
+        };
+        let timer = self.begin(REST_AFTER_RESET);
+        self.set_step(path, Step::RestAfterReset(timer));
+        self.change(path, |device| {
+            device.speed = speed;
+            device.is_fresh = false;
+        });
+        self.change_preparing(path, |preparing| preparing.packet = first_packet(speed));
     }
 
     /// Returns what the controller must know about a device.
@@ -185,7 +216,7 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Returns the fast hub that talks to a slow device (section 4.3.3 of xHCI 1.2). That is the
     /// nearest fast one, because those behind it are as slow as the device.
     fn translator(&self, device: &Device) -> Option<Translator> {
-        if device.speed == Speed::High {
+        if matches!(device.speed, Speed::High | Speed::Super(_)) {
             return None;
         }
         let mut path = device.path;
@@ -227,6 +258,7 @@ impl<H: Hardware, C> Usb<H, C> {
             Step::OnlyChanges => Request::only_changes(interface),
             // These wait for something else.
             Step::LookAgain
+            | Step::Train(_)
             | Step::ResetPort
             | Step::PortReset(_)
             | Step::RestAfterReset(_)
@@ -311,9 +343,11 @@ impl<H: Hardware, C> Usb<H, C> {
         let (answer, _) = answer.split_at_mut_checked(length as usize)?;
         self.place_of(&device)?.answer(&self.ram, answer);
         Some(Next::Step(match step {
-            Step::LookAgain | Step::ResetPort | Step::PortReset(_) | Step::RestAfterReset(_) => {
-                Step::TakeSlot
-            }
+            Step::LookAgain
+            | Step::Train(_)
+            | Step::ResetPort
+            | Step::PortReset(_)
+            | Step::RestAfterReset(_) => Step::TakeSlot,
             Step::TakeSlot => Step::SetAddress,
             Step::SetAddress => Step::RestAfterAddress(self.begin(REST_AFTER_ADDRESS)),
             Step::RestAfterAddress(_) => Step::ReadStart,
@@ -329,6 +363,11 @@ impl<H: Hardware, C> Usb<H, C> {
             Step::SetPacketSize => Step::ReadDevice,
             Step::ReadDevice => {
                 let names = Names::read(answer)?;
+                if names.is_hub() && matches!(device.speed, Speed::Super(_)) {
+                    // Its other half does the work.
+                    self.switch_link_off(path.root());
+                    return Some(Next::Over);
+                }
                 self.change(path, |device| device.names = names);
                 Step::ReadHead
             }

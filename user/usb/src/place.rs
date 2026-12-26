@@ -298,7 +298,7 @@ pub(crate) struct Facts {
     /// The number of its speed.
     pub(crate) speed: u8,
     /// How long a packet of endpoint 0 can be.
-    pub(crate) packet: u8,
+    pub(crate) packet: u16,
     /// Whether it is as fast as USB 2.0 can be.
     pub(crate) is_fast: bool,
 }
@@ -335,7 +335,7 @@ impl Input {
     }
 
     /// Describes endpoint 0 with another length of its packets (section 4.6.7).
-    pub(crate) fn describe_packets(self, ram: &Ram, place: &Place, packet: u8) {
+    pub(crate) fn describe_packets(self, ram: &Ram, place: &Place, packet: u16) {
         self.write(ram, 0, &[(CONTROL, control_context(ram, place, packet))]);
     }
 
@@ -390,7 +390,7 @@ fn slot_context(place: &Place, facts: Facts, last: u8, hub: Option<HubFacts>) ->
 
 /// Describes endpoint 0 (section 6.2.3): 3 attempts, the type 4, the packets, where its ring goes
 /// on, and 8 bytes on average, as section 4.14.1.1 wants it.
-fn control_context(ram: &Ram, place: &Place, packet: u8) -> [u32; 5] {
+fn control_context(ram: &Ram, place: &Place, packet: u16) -> [u32; 5] {
     let [low, high] = halves(place.control.ring.position(ram));
     [0, 3 << 1 | 4 << 3 | u32::from(packet) << 16, low, high, 8]
 }

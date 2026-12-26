@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
 
-use crate::bus::{Answer, Device, PortTrick, Speed, Way};
+use crate::bus::{Answer, Device, PortTrick, Speed, Training, Way};
 
 /// Where the registers are, above 4 GiB, and how many bytes they have.
 pub const REGISTERS: u64 = 0x40_2000_0000;
@@ -41,6 +41,13 @@ const CONNECTED: u32 = 1;
 const ENABLED: u32 = 1 << 1;
 const RESETS: u32 = 1 << 4;
 const POWER: u32 = 1 << 9;
+/// The state of the connection, and some of its values.
+const LINK: u32 = 0xf << 5;
+const DISABLED: u32 = 4 << 5;
+const LOOKS: u32 = 5 << 5;
+const INACTIVE: u32 = 6 << 5;
+const TRAINS: u32 = 7 << 5;
+const COMPLIANCE: u32 = 10 << 5;
 const LIGHT: u32 = 1 << 14;
 const WAKES: u32 = 1 << 26;
 const CHANGES: u32 = 0x7f << 17;
@@ -182,6 +189,9 @@ enum Action {
     HasStarted,
     FirmwareGivesAway,
     PortIsReset(u8, u64),
+    /// The training of a connection is over, or the reset of one.
+    Trained(u8, u64),
+    LinkIsReset(u8, u64),
     /// The command with this number is done.
     Command(u64),
     /// The command ring stops.
@@ -222,6 +232,8 @@ struct Endpoint {
 
 #[derive(Clone, Debug)]
 struct Slot {
+    /// The type that the driver has given it.
+    kind: u8,
     way: Way,
     /// Which device has got the address.
     device: u64,
@@ -272,6 +284,8 @@ pub struct Paper {
     ring_stops: bool,
     abort_low: bool,
     running: Option<Running>,
+    /// Bits 16 to 20 of the last command.
+    running_index: u8,
     management: u32,
     moderation: u32,
     pieces: u32,
@@ -319,6 +333,8 @@ pub struct Paper {
     pub request_time: u64,
     /// When the resets of its ports have begun.
     pub port_resets: Vec<u64>,
+    /// The ports whose connection was reset, and when.
+    pub link_resets: Vec<(u8, u64)>,
     /// How often the driver has written a register.
     pub writes: usize,
     /// Whether a hub can say something wrong about its ports.
@@ -370,6 +386,7 @@ impl Paper {
             ring_stops: false,
             abort_low: false,
             running: None,
+            running_index: 0,
             management: 1 << 5,
             moderation: 0,
             pieces: 1 << 20,
@@ -402,6 +419,7 @@ impl Paper {
             resets: 0,
             request_time: 300,
             port_resets: Vec::new(),
+            link_resets: Vec::new(),
             writes: 0,
             has_lying_hub: false,
             ghosts: None,
@@ -448,6 +466,8 @@ impl Paper {
             Action::HasStarted => self.status &= !HALTED,
             Action::FirmwareGivesAway => self.firmware[0] &= !(1 << 16),
             Action::PortIsReset(port, number) => self.finish_port_reset(port, number),
+            Action::Trained(port, number) => self.finish_training(port, number),
+            Action::LinkIsReset(port, number) => self.finish_link_reset(port, number),
             Action::Command(number) => {
                 if self.running.as_ref().map(|command| command.number) == Some(number) {
                     self.finish_command();
@@ -636,7 +656,7 @@ impl Paper {
         }
         list[5] = self.firmware[1];
         let name = u32::from_le_bytes(*b"USB ");
-        list[8] = 2 | 8 << 8 | 0x0300 << 16;
+        list[8] = 2 | 8 << 8 | 0x0310 << 16;
         list[9] = name;
         list[10] = 1 | u32::from(build.fast_ports) << 8 | 1 << 28;
         list[12] = 0x0005_4034;
@@ -846,9 +866,13 @@ impl Paper {
         self.management = 1 << 5;
         self.pieces = 1 << 20;
         self.configuration = 1 << 12;
-        for port in &mut self.ports {
+        for (port, number) in self.ports.iter_mut().zip(0..) {
             // Section 4.19.1.1: whatever is there appears as new.
             port.bits &= LIGHT | WAKES;
+            port.reset = 0;
+            if number < self.build.fast_ports {
+                port.bits |= LOOKS;
+            }
             if !self.build.switches_power {
                 port.bits |= POWER;
             }
@@ -1020,11 +1044,27 @@ impl Paper {
             return hub.port(*port)?.plug(device);
         }
         let number = self.index(way);
+        let is_fast = self.is_fast(number);
+        assert!(
+            device
+                .iter()
+                .all(|device| device.speed.is_usb3() == is_fast)
+        );
         let port = &mut self.ports[number];
         let old = port.device.take();
         port.device = device;
         port.reset = 0;
         port.trick = None;
+        if is_fast {
+            // A port that is switched off notices nothing (section 4.19.1.2.1).
+            if port.bits & LINK != DISABLED {
+                let changes = u32::from(port.bits & CONNECTED != 0) << 17;
+                let bits = port.bits & !(CONNECTED | ENABLED | RESETS | LINK | 0xf << 10) | LOOKS;
+                self.change_port(number, bits, changes);
+                self.notice(number);
+            }
+            return old;
+        }
         if port.bits & CONNECTED != 0 {
             let bits = port.bits & !(CONNECTED | ENABLED | RESETS | 0xf << 10);
             self.change_port(number, bits, 1 << 17);
@@ -1033,8 +1073,125 @@ impl Paper {
         old
     }
 
+    /// Returns whether a port is one of USB 3.
+    fn is_fast(&self, number: usize) -> bool {
+        number < usize::from(self.build.fast_ports)
+    }
+
+    /// Begins to train the connection of a port of USB 3.
+    fn train(&mut self, number: usize) {
+        let training = self.number();
+        let port = &mut self.ports[number];
+        port.bits = port.bits & !LINK | TRAINS;
+        port.reset = training;
+        let device = port.device.as_ref().unwrap();
+        let is_slow = device.trainings.front() == Some(&Training::Slow);
+        let time = if is_slow { 300_000 } else { 20_000 };
+        self.later(time, Action::Trained(number as u8, training));
+    }
+
+    fn finish_training(&mut self, number: u8, training: u64) {
+        let number = usize::from(number);
+        let now = self.now;
+        let port = &mut self.ports[number];
+        if port.reset != training {
+            return;
+        }
+        let device = port.device.as_mut().unwrap();
+        let speed = if device.speed == Speed::Super { 4 } else { 5 };
+        let result = device.trainings.pop_front();
+        let bits = port.bits & !(LINK | 0xf << 10);
+        match result {
+            // Table 5-27: there is no change bit for it.
+            Some(Training::Compliance) => port.bits = bits | COMPLIANCE,
+            Some(Training::Inactive) => self.change_port(number, bits | INACTIVE, 1 << 22),
+            Some(Training::Half) => {
+                device.connected_at = now;
+                self.change_port(number, bits | CONNECTED | TRAINS, 1 << 17);
+            }
+            None | Some(Training::Slow) => {
+                device.connected_at = now;
+                device.reset(now);
+                let bits = bits | CONNECTED | ENABLED | speed << 10;
+                self.change_port(number, bits, 1 << 17);
+            }
+        }
+    }
+
+    /// The end of a "Warm Reset" (section 4.19.5.1). Then the port looks for a device again.
+    fn finish_link_reset(&mut self, number: u8, reset: u64) {
+        let number = usize::from(number);
+        let port = &self.ports[number];
+        if port.reset != reset {
+            return;
+        }
+        let bits = port.bits & !(RESETS | CONNECTED | ENABLED | LINK) | LOOKS;
+        self.change_port(number, bits, 1 << 21 | 1 << 19);
+        self.notice(number);
+    }
+
+    /// Writes a port of USB 3.
+    fn write_fast_port(&mut self, number: usize, value: u32) {
+        let old = self.ports[number].bits;
+        let mut bits = old & !(value & CHANGES) | value & POWER;
+        let is_reset = value & RESETS != 0;
+        let is_link_reset = value & 1 << 31 != 0;
+        let is_off = value & ENABLED != 0;
+        let is_link_write = value & 1 << 16 != 0;
+        let count = [is_reset, is_link_reset, is_off, is_link_write];
+        let count = count.iter().filter(|is_set| **is_set).count();
+        assert!(count <= 1, "several things at once");
+        assert!(
+            count == 0 || value & CHANGES == 0,
+            "nobody has read this change"
+        );
+        assert!(count == 0 || old & RESETS == 0, "it is being reset");
+        if is_link_write {
+            assert_eq!(value & LINK, LOOKS, "nobody needs another state");
+            assert_eq!(old & LINK, DISABLED, "it is not off");
+            bits = bits & !LINK | LOOKS;
+        } else {
+            assert_eq!(value & LINK, 0);
+        }
+        let is_broken = matches!(old & LINK, INACTIVE | COMPLIANCE);
+        if is_off {
+            bits = bits & !(CONNECTED | ENABLED | LINK | 0xf << 10) | DISABLED;
+            self.ports[number].reset = 0;
+        }
+        if is_reset || is_link_reset {
+            assert_ne!(old & LINK, DISABLED, "nothing happens there");
+            assert_eq!(is_link_reset, is_broken, "the wrong kind of reset");
+            let now = self.now;
+            let reset = self.number();
+            let port = &mut self.ports[number];
+            port.reset = reset;
+            bits = bits & !ENABLED | RESETS;
+            if is_link_reset {
+                self.link_resets.push((number as u8 + 1, now));
+                self.later(80_000, Action::LinkIsReset(number as u8, reset));
+            } else {
+                assert_ne!(old & CONNECTED, 0, "nobody is there");
+                let device = port.device.as_mut().unwrap();
+                port.trick = device.port_tricks.pop_front();
+                self.port_resets.push(now);
+                if port.trick != Some(PortTrick::Never) {
+                    self.later(12_000, Action::PortIsReset(number as u8, reset));
+                }
+            }
+        }
+        self.ports[number].bits = bits;
+        self.notice(number);
+    }
+
     /// Shows a device that is there.
     fn notice(&mut self, number: usize) {
+        if self.is_fast(number) {
+            let port = &self.ports[number];
+            if port.device.is_some() && port.bits & (POWER | LINK | RESETS) == POWER | LOOKS {
+                self.train(number);
+            }
+            return;
+        }
         let port = &self.ports[number];
         if port.device.is_some() && port.bits & (POWER | CONNECTED) == POWER {
             // The speed is not known yet, so it shows something wrong.
@@ -1061,13 +1218,14 @@ impl Paper {
     }
 
     fn write_port(&mut self, number: usize, value: u32) {
-        assert!(
-            number >= usize::from(self.build.fast_ports),
-            "the ports of USB 3 are not for Hyle"
-        );
         let old = self.ports[number].bits;
         assert_eq!(value & (LIGHT | WAKES), old & (LIGHT | WAKES), "they stay");
         assert!(value & POWER >= old & POWER, "a port loses its power");
+        if self.is_fast(number) {
+            assert_eq!(value & (1 << 2 | 1 << 24 | 0b11 << 28), 0, "reserved");
+            self.write_fast_port(number, value);
+            return;
+        }
         // LWS, the reserved bits, and the reset for USB 3.
         assert_eq!(
             value & (1 << 2 | 1 << 16 | 1 << 24 | 0b11 << 28 | 1 << 31),
@@ -1105,7 +1263,7 @@ impl Paper {
     }
 
     fn finish_port_reset(&mut self, number: u8, reset: u64) {
-        let speeds = self.build.speeds.unwrap_or([2, 1, 3]);
+        let speeds = self.speeds();
         let now = self.now;
         let port = &mut self.ports[usize::from(number)];
         if port.reset != reset {
@@ -1124,6 +1282,26 @@ impl Paper {
             bits |= ENABLED;
         }
         self.change_port(number.into(), bits, 1 << 21);
+    }
+
+    /// The numbers of all speeds.
+    fn speeds(&self) -> [u8; 5] {
+        let [low, full, high] = self.build.speeds.unwrap_or([2, 1, 3]);
+        [low, full, high, 4, 5]
+    }
+
+    /// Returns the state of the connection of a port.
+    pub fn link(&self, port: u8) -> u32 {
+        (self.ports[usize::from(port) - 1].bits & LINK) >> 5
+    }
+
+    /// Lets the connection of a port of USB 3 fail that has worked (section 4.19.1.2.6).
+    pub fn break_link(&mut self, port: u8) {
+        let number = usize::from(port) - 1;
+        let port = &mut self.ports[number];
+        port.reset = 0;
+        let bits = port.bits & !(CONNECTED | ENABLED | RESETS | LINK) | INACTIVE;
+        self.change_port(number, bits, 1 << 17 | 1 << 22);
     }
 
     /// Switches a port off after an error on it (section 4.19.1.1.6).
@@ -1378,6 +1556,7 @@ impl Paper {
         self.disown(What::Command);
         self.disown(What::Input);
         let running = self.running.take().unwrap();
+        self.running_index = bits(running.entry[3], 16, 5) as u8;
         let [low, high] = halves(running.address);
         let kind = bits(running.entry[3], 10, 6);
         let slot = match kind {
@@ -1397,12 +1576,14 @@ impl Paper {
         if let Some(CommandTrick::Slot(slot)) = trick {
             return slot;
         }
+        let kind = self.running_index;
         let last = (self.configuration & 0xff) as u8;
         let slot = (1..=last).find(|slot| !self.slots.contains_key(slot));
         let slot = slot.expect("there are too many devices");
         self.slots.insert(
             slot,
             Slot {
+                kind,
                 way: Vec::new(),
                 device: 0,
                 address: 0,
@@ -1430,7 +1611,6 @@ impl Paper {
             return Some(1);
         }
         if kind == TAKE_SLOT {
-            assert_eq!(index, self.build.slot_type, "the type of the slot");
             let last = (self.configuration & 0xff) as usize;
             let is_full = self.slots.len() == last && !matches!(trick, Some(CommandTrick::Slot(_)));
             return Some(if is_full { 9 } else { 1 });
@@ -1474,7 +1654,7 @@ impl Paper {
 
     /// Returns the way to the fast hub that talks to a slow device, and its port.
     fn translator_way(&mut self, way: &[u8]) -> Option<(Way, u8)> {
-        if self.device(way)?.speed == Speed::High {
+        if !matches!(self.device(way)?.speed, Speed::Low | Speed::Full) {
             return None;
         }
         for length in (1..way.len()).rev() {
@@ -1542,7 +1722,7 @@ impl Paper {
         assert_eq!(bits(first, 24, 2), 0, "reserved, or several translators");
         assert_eq!(bits(second, 0, 16), 0);
         assert_eq!(bits(third, 18, 14), 0);
-        let speeds = self.build.speeds.unwrap_or([2, 1, 3]);
+        let speeds = self.speeds();
         let mut is_there = false;
         self.each_reachable(&mut |other, device| {
             is_there |= other == way && id.is_none_or(|id| device.id == id);
@@ -1603,9 +1783,19 @@ impl Paper {
         assert!(words.iter().all(|byte| byte.get() == 0), "old contents");
 
         // Which devices answer at the address 0?
+        let root = way[0];
+        let is_fast = self.is_fast(usize::from(root) - 1);
+        let slot_type = if is_fast { 0 } else { self.build.slot_type };
+        assert_eq!(self.slots[&slot].kind, slot_type, "the type of the slot");
         let mut new = Vec::new();
         self.each_reachable(&mut |way, device| {
-            if device.address == 0 {
+            // At a port of USB 3, each packet goes only to this port.
+            let is_same_bus = if self.is_fast(usize::from(root) - 1) {
+                way[0] == root
+            } else {
+                !device.speed.is_usb3()
+            };
+            if device.address == 0 && is_same_bus {
                 new.push((way.clone(), device.id));
             }
         });
@@ -1624,6 +1814,11 @@ impl Paper {
             Speed::Low => &[8],
             Speed::Full => &[8, 64],
             Speed::High => &[64],
+            Speed::Super | Speed::SuperPlus => {
+                let time = self.now - self.device(&way).unwrap().connected_at;
+                assert!(time >= 100_000, "it has not stayed long enough");
+                &[512]
+            }
         };
         assert!(expected.contains(&endpoint.packet), "the first packets");
         let translator = self.translator_way(&way).map(|(hub, _)| hub);
@@ -1937,7 +2132,7 @@ impl Paper {
                 let device = self.device(&way).unwrap();
                 let length = u16::from_le_bytes([g, h]);
                 assert!(
-                    device.is_vague || packet == device.packet.into() || length <= 8,
+                    device.is_vague || packet == device.control_packet() || length <= 8,
                     "the packets have the wrong length"
                 );
                 device.ask(request, now)

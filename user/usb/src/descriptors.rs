@@ -43,18 +43,18 @@ pub(crate) const MOST: u16 = 1_024;
 /// Reads how long a packet of endpoint 0 can be from the first 8 bytes of the description of a
 /// device.
 ///
-/// Section 5.5.3 allows only 8 for slow devices, and only 64 for the fastest.
-pub(crate) fn packet_size(bytes: &[u8], speed: Speed) -> Option<u8> {
+/// Section 5.5.3 allows only 8 for slow devices, and only 64 for the fastest. A device of USB 3
+/// gives an exponent, and only 9 is allowed (section 9.6.1 of USB 3.2).
+pub(crate) fn packet_size(bytes: &[u8], speed: Speed) -> Option<u16> {
     let [length, DEVICE, .., size] = *bytes else {
         return None;
     };
-    let is_right = match speed {
-        Speed::Low => size == 8,
-        Speed::Full => matches!(size, 8 | 16 | 32 | 64),
-        Speed::High => size == 64,
+    let packet = match (speed, size) {
+        (Speed::Low, 8) | (Speed::Full, 8 | 16 | 32 | 64) | (Speed::High, 64) => size.into(),
+        (Speed::Super(_), 9) => 512,
+        _ => return None,
     };
-    (bytes.len() == usize::from(START_SIZE) && u16::from(length) >= DEVICE_SIZE && is_right)
-        .then_some(size)
+    (bytes.len() == usize::from(START_SIZE) && u16::from(length) >= DEVICE_SIZE).then_some(packet)
 }
 
 /// Which device it is.
@@ -66,6 +66,18 @@ pub(crate) struct Names {
     pub(crate) model: u16,
     /// Its class. 0 means that each interface has its own.
     pub(crate) class: u8,
+}
+
+impl Names {
+    /// Returns whether the device is a hub, or has not said yet what it is.
+    pub(crate) fn can_be_hub(self) -> bool {
+        self.is_hub() || self == Self::default()
+    }
+
+    /// Returns whether the device says that it is a hub.
+    pub(crate) const fn is_hub(self) -> bool {
+        self.class == HUB_CLASS
+    }
 }
 
 impl Names {
@@ -127,6 +139,8 @@ impl Endpoint {
             Speed::Low => (8, 0),
             Speed::Full => (64, 0),
             Speed::High => (1_024, more),
+            // Keyboards and hubs always work with USB 2.
+            Speed::Super(_) => return None,
         };
         if packet == 0 || packet > most || burst > 2 {
             return None;

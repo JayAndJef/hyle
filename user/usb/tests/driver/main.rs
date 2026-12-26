@@ -9,6 +9,7 @@
 //! | `getting_ready` | The controller at the start, and all reasons for an end |
 //! | `devices` | New devices, hubs, and pulling something out at each moment |
 //! | `errors` | Requests, reports and commands that fail or hang |
+//! | `ports` | Ports of USB 3, whose connections can fail |
 //! | `typing` | Which calls a report leads to, and when a key comes again |
 //! | `lies` | Descriptions, registers, settings and events with random contents |
 //! | `random` | Long random sequences, compared with a model |
@@ -26,6 +27,7 @@ mod errors;
 mod getting_ready;
 mod lies;
 mod paper;
+mod ports;
 mod random;
 mod typing;
 mod world;

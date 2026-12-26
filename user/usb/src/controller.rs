@@ -130,6 +130,18 @@ const KEPT: u32 = 1 << 9 | 0b11 << 14 | 0b111 << 25;
 const IS_ENABLED: u32 = 1 << 1;
 /// PORTSC.PR: the port is being reset. Writing 1 begins that.
 const IS_IN_RESET: u32 = 1 << 4;
+/// PORTSC.PLS: the state of the connection, in 4 bits from here on.
+const LINK: u32 = 5;
+/// PORTSC.LWS: the write counts for the state of the connection too.
+const WRITES_LINK: u32 = 1 << 16;
+/// PORTSC.WPR: resets the connection too. Only for USB 3 (section 4.19.5.1).
+const RESETS_LINK: u32 = 1 << 31;
+/// The states of a connection: the port looks for a device, "inactive", and "compliance mode".
+const LOOKS_FOR_DEVICE: u32 = 5;
+/// After an error, or if the training has ended in a wrong way.
+const IS_INACTIVE: u32 = 6;
+/// For measuring. A port gets there if nobody answers at the training.
+const IS_IN_COMPLIANCE: u32 = 10;
 /// PORTSC.PP: it has power.
 const HAS_POWER: u32 = 1 << 9;
 /// PORTSC.CSC, PEC, WRC, OCC, PRC, PLC and CEC: what has changed. Writing 1 clears a bit, and there
@@ -144,7 +156,7 @@ const RESET_OVER: u32 = 1 << 21;
 /// How often the driver clears the changes of a port at once.
 const LOOKS: usize = 8;
 
-/// Several ports in a row that speak USB 2.
+/// Several ports in a row that speak the same protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ports {
     /// The first one, at least 1.
@@ -155,6 +167,8 @@ pub(crate) struct Ports {
     pub(crate) slot_type: u32,
     /// By which numbers the controller calls the speeds there.
     pub(crate) speeds: SpeedNumbers,
+    /// Whether they speak USB 3, and not USB 2.
+    pub(crate) is_usb3: bool,
 }
 
 /// What can be seen at a port, of the controller or of a hub.
@@ -191,7 +205,7 @@ pub(crate) struct Controller<P> {
     pub(crate) slots: u8,
     /// How many Pages it wants for itself.
     pub(crate) own_pages: u32,
-    /// The ports that speak USB 2.
+    /// The ports, by the protocol that they speak.
     ports: Vec<Ports>,
 }
 
@@ -273,7 +287,7 @@ impl<P: Page> Controller<P> {
         Ok(())
     }
 
-    /// Reads which ports speak a protocol (section 7.2), and keeps those of USB 2.
+    /// Reads which ports speak a protocol (section 7.2).
     fn read_protocol(
         &mut self,
         hardware: &mut impl Hardware<Page = P>,
@@ -286,7 +300,7 @@ impl<P: Page> Controller<P> {
             self.registers.read(place)
         };
         let [.., major] = read(0).to_le_bytes();
-        if major != 2 || read(1) != NAME {
+        if !matches!(major, 2 | 3) || read(1) != NAME {
             return Ok(());
         }
         // Table 7-7: the first port, how many there are, and in bits 28 to 31 how many speeds are
@@ -309,6 +323,7 @@ impl<P: Page> Controller<P> {
                 last,
                 slot_type,
                 speeds,
+                is_usb3: major == 3,
             });
         }
         Ok(())
@@ -546,13 +561,19 @@ impl<P: Page> Controller<P> {
         self.registers.write(place(12), control & !1);
     }
 
-    /// Returns the ports to which this one belongs. `None` if it does not speak USB 2.
+    /// Returns the ports to which this one belongs. `None` if the controller has not said which
+    /// protocol it speaks.
     pub(crate) fn ports_with(&self, port: u8) -> Option<&Ports> {
         let mut ports = self.ports.iter();
         ports.find(|ports| (ports.first..=ports.last).contains(&port))
     }
 
-    /// Returns all ports that speak USB 2.
+    /// Returns whether a port speaks USB 3.
+    pub(crate) fn is_usb3(&self, port: u8) -> bool {
+        self.ports_with(port).is_some_and(|ports| ports.is_usb3)
+    }
+
+    /// Returns all ports.
     pub(crate) fn all_ports(&self) -> Vec<u8> {
         let ports = self.ports.iter();
         ports.flat_map(|ports| ports.first..=ports.last).collect()
@@ -569,7 +590,7 @@ impl<P: Page> Controller<P> {
         self.write(port_place(port), kept | value);
     }
 
-    /// Switches on the power of all ports of USB 2, and waits until it is there.
+    /// Switches on the power of all ports, and waits until it is there.
     pub(crate) fn power_ports(&self, hardware: &mut impl Hardware) {
         for port in self.all_ports() {
             if self.port(port) & HAS_POWER == 0 {
@@ -581,7 +602,7 @@ impl<P: Page> Controller<P> {
         }
     }
 
-    /// Looks at a port of USB 2, and clears what has changed there.
+    /// Looks at a port, and clears what has changed there.
     ///
     /// # Errors
     /// [`Trouble::Gone`].
@@ -608,20 +629,50 @@ impl<P: Page> Controller<P> {
         if changes & POWER_CHANGED != 0 && value & HAS_POWER == 0 {
             self.write_port(port, HAS_POWER);
         }
-        let speeds = self.ports_with(port).map(|ports| ports.speeds);
+        let ports = self.ports_with(port);
         let number = value.wrapping_shr(10) & 0xf;
+        let [name, ..] = number.to_le_bytes();
+        let speed = match ports {
+            // Every speed is right there, also one that the controller does not list. 0 stands for
+            // an unknown one.
+            Some(ports) if ports.is_usb3 => (name != 0).then_some(Speed::Super(name)),
+            Some(ports) => ports.speeds.speed(number),
+            None => None,
+        };
         Ok(Look {
             is_connected: value & 1 != 0,
             has_changed: changes & HAS_CHANGED != 0,
             is_enabled: value & IS_ENABLED != 0,
             is_reset_over: changes & RESET_OVER != 0 && value & IS_IN_RESET == 0,
-            speed: speeds.and_then(|speeds| speeds.speed(number)),
+            speed,
         })
     }
 
-    /// Begins to reset a port.
+    /// Begins to reset a port. If its connection has failed, that is reset too.
     pub(crate) fn reset_port(&self, port: u8) {
-        self.write_port(port, IS_IN_RESET);
+        if self.is_usb3(port) && is_link_broken(self.port(port)) {
+            self.reset_link(port);
+        } else {
+            self.write_port(port, IS_IN_RESET);
+        }
+    }
+
+    /// Returns whether the connection of a port of USB 3 has failed, so that nothing is connected.
+    pub(crate) fn has_failed(&self, port: u8) -> bool {
+        let value = self.port(port);
+        // While it is being reset, the state of the connection means nothing.
+        value & (1 | IS_IN_RESET) == 0 && is_link_broken(value)
+    }
+
+    /// Begins to reset a port of USB 3 with its connection ("Warm Reset", section 4.19.5.1).
+    pub(crate) fn reset_link(&self, port: u8) {
+        self.write_port(port, RESETS_LINK);
+    }
+
+    /// Switches on a port of USB 3 again that was disabled. It then looks for a device (section
+    /// 4.19.1.2.1).
+    pub(crate) fn switch_link_on(&self, port: u8) {
+        self.write_port(port, WRITES_LINK | LOOKS_FOR_DEVICE.wrapping_shl(LINK));
     }
 
     /// Switches a port off, so that its device hears nothing any more.
@@ -645,6 +696,14 @@ pub(crate) struct Tables<'a> {
     pub(crate) pieces: (Frame, u16),
     /// The ring for events.
     pub(crate) events: &'a Events,
+}
+
+/// Returns whether a port of USB 3 with this value can only go on after a reset of its connection.
+const fn is_link_broken(value: u32) -> bool {
+    matches!(
+        value.wrapping_shr(LINK) & 0xf,
+        IS_INACTIVE | IS_IN_COMPLIANCE
+    )
 }
 
 /// Returns where the registers of a port are among the operational ones. `port` is at least 1.

@@ -2,7 +2,7 @@
 
 This page follows a pressed key from a USB keyboard to the call of [`key`](../spec/keyboard.md#key). [From the disk into a program](disk.md) explains registers, shared RAM and interrupts, and is worth reading first. [From an NVMe disk into a program](nvme.md) has a device of a similar kind. [USB](../spec/usb.md) says what the program `usb` promises.
 
-**Not done:** nobody has tried the driver with a real controller. Its tests use controllers on paper, which follow the specifications and not the habits of real ones. The driver uses no ports of USB 3, saves no power, and reads only the first configuration of a device. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the controller writes in RAM.**
+**Not done:** nobody has tried the driver with a real controller. Its tests use controllers on paper, which follow the specifications and not the habits of real ones. The driver saves no power, and reads only the first configuration of a device. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the controller writes in RAM.**
 
 ## Three parties
 
@@ -42,7 +42,7 @@ The Page of a device has four parts:
 
 Only getting the controller itself ready may wait, before there is a device. After that, the program sleeps until something signals, and calls `Usb::handle`. This function does everything that is possible now, sets the alarm, and returns.
 
-- **Each device has a state:** new, waiting for its turn, being made ready, keyboard, hub, or ignored. Being made ready has 18 steps, and each one ends with an event or with a time.
+- **Each device has a state:** new, waiting for its turn, being made ready, keyboard, hub, or ignored. Being made ready has 19 steps, and each one ends with an event or with a time.
 - **Each place has its own state,** because it lives longer than its device. After somebody has pulled out a keyboard, the controller can still write a report into its Page. So the Page gets a new device only when the controller has said that it has forgotten the old one.
 - **`advance` looks at all of them,** again and again until nothing changes any more.
 
@@ -56,13 +56,28 @@ The driver has one alarm at `clock`, and many times that run at once. On some co
 2. **A new time begins when this alarm comes.** Nobody knows how much of the alarm is over already, and a time must not be too short. So a time is up to 10 ms too long, and never more.
 3. **If no time is running, a new one begins at once,** with an alarm of its own. That is so for a single key that is held down.
 
-If nothing else needs an alarm, the driver looks every 1.5 seconds whether the controller still works.
+If nothing else needs an alarm, the driver looks every 1.5 seconds whether the controller still works. Looking at [the ports of USB 3](#ports-of-usb-3) works in the same way: nobody waits for it, so it has an alarm of its own only while no other time is running.
 
 ## Only one device without an address
 
 After a reset, each device answers at the address 0. Two of them would answer together. So one device at a time gets ready, and a port that is on without being used is switched off before that.
 
 **Right before the reset, the driver looks at the port once more.** The device can have waited for its turn for seconds, and somebody can have exchanged it. The port remembers that something has changed, and then the new device must stay for 100 ms first.
+
+**A port of USB 3 is different.** There, each packet goes only to the port for which it is, so nobody can answer in the place of another device. And a port that is switched off says that nothing is connected. If the driver switched off the port of a device that it does not use, it would never hear that somebody has pulled it out. So such a port stays on.
+
+## Ports of USB 3
+
+A port of USB 3 finds out by itself how to talk to a device, which is called training. `src/links.rs` looks after the ports where that goes wrong:
+
+| What the port says | What the driver does |
+|---|---|
+| Connected, and on | Nothing. The device needs no reset, because nobody has talked to it yet |
+| Connected, and off | Waits for 1 second, and then resets the port |
+| Nothing connected, and the link is "inactive" or in "compliance mode" | Looks again 1 second after every event, and does a "warm reset", which also begins the training anew. At most 3 times |
+| A hub | Switches the port off. The hub has another half for USB 2 |
+
+**The controller does not say which port of USB 2 belongs to which port of USB 3.** So nobody knows where the other half of a hub is. If a hub at any port of USB 2 is gone, the driver switches on every port that it has switched off. Where a hub is still connected, it finds it again after about 200 ms, and switches the port off once more.
 
 ## Example: the key `a`
 
