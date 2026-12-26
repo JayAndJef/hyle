@@ -1,8 +1,10 @@
 # Status
 
-**M0 to M11 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [22 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
+**M0 to M12 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [24 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
 
-**Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again.
+**Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again. `log` shows what the kernel and the servers have written, and `shutdown` switches the computer off.
+
+**If Hyle has to stop, the screen says why.** The kernel [draws the reason](spec/kernel-text.md) and its last lines there, also if the root program or `init` has ended.
 
 **Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. Each worktree of git has a disk of its own, and `git worktree remove` deletes it without a question. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
 
@@ -28,6 +30,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M9 | [Four terminals](design/terminal.md) on the screen, with a keyboard. [Files](spec/files.md) in RAM, [a shell](spec/shell.md) that is a strict part of bash, and tools. [`init`](spec/init.md) starts all of it, and starts again what crashes |
 | M10 | Files on [a disk](design/disk.md), which survive [a power cut](design/disk-files.md). The servers for [PCI Express](spec/pci.md) and [pipes](design/pipes.md), pipelines in the shell, [an editor](spec/tools.md#edit), more tools, and [settings](spec/settings.md) in text files |
 | M11 | Hardening: guaranteed [shares of the processor's time](spec/processor-time.md), [a timer for one program](spec/devices.md#the-timer) that is exact to 2 ms, protection from [untrusted programs](spec/untrusted-programs.md), and [limits for devices](spec/device-spaces.md) by the IOMMUs of AMD and Intel |
+| M12 | Ready for a real computer: [text of the kernel on the screen](spec/kernel-text.md), old lines of [the log](spec/log-server.md) with `log`, [switching off](spec/power.md) with `shutdown`, and [a folder for the EFI partition](guide/real-computer.md) |
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 
@@ -42,7 +45,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 
 ## Not done
 
-- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, and `init` says so in the log. The kernel writes to the serial port why it uses no IOMMU.
+- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, and `init` says so in the log. The kernel writes why it uses no IOMMU, and `log` shows it.
 - With an IOMMU too, [a device can lie about its place](spec/device-spaces.md#what-a-device-can-reach).
 - The only kind of disk is virtio, which virtual computers have. It gets one request at a time.
 - Hyle cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
@@ -61,6 +64,8 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
 - Hyle needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
 - A shell that ends at once without a crash is started again without limit.
+- **Switching off** works only on computers that name the numbers for it in [a simple form](spec/abi.md#switching-off). The kernel does not run the program of the firmware. On all others, you hold the power button.
+- If a server or `init` waits for ever before the shell appears, the screen shows only the last line of the kernel.
 - The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
@@ -90,8 +95,10 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. Those with it have 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
-- **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
-- **The largest archive tried is the real one,** with 36 files, and one more in the image for tests. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
+- **The kernel that the user gets has few tests of its own.** It lacks the feature `testing`, so it cannot report a result. The gate `laptop` starts it with UEFI, and uses the shell, `log` and `shutdown`. The gate `stops` lets it stop because there is no `init`. All other tests use a kernel with that feature.
+- **The picture of a computer that has stopped** is read in QEMU with two sizes of the screen. The tests do not look at the time in which the last program and the kernel could both draw.
+- **Only QEMU has switched off so far.** Tests on the host cover other computers, with tables on paper that were written from the manual. Firmware of real computers may do it in a way that nobody has thought of.
+- **The largest archive tried is the real one,** with 38 files, and one more in the image for tests. Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **That a server can be late** because its share is used up is tested on the host: each one offers its service only after a while, and `init` must wait. In QEMU, it depends on the speed of the computer whether that ever happens.
 - **The test that presses keys shows that others go on,** and not that each one gets exactly its share. There are at most 21 programs that compute, in three terminals. Only a terminal hangs there, and no other server.
@@ -104,6 +111,14 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **Fast access to the memory of the screen is tested only for the right bits** in the PageTables, and that what was written can be read back. QEMU ignores caching, so whether it is fast shows only on a real computer.
 - **The speed of the clock is not exact:** the kernel measures it at boot, against another timer. All pauses are too long or too short by the same part.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
+
+## Later, on a real computer
+
+Nothing waits for this, but only a real computer can show it:
+
+- Whether Hyle starts there at all, and whether the screen, the keyboard, `log` and `shutdown` work.
+- Whether the kernel finds the numbers for switching off in the tables of real firmware. Such tables can contain serial numbers, so they stay out of the repository.
+- How long a call takes there. Until then, nobody [optimises](decisions/index.md) calls any further.
 
 ## Assumed
 

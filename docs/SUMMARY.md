@@ -25,6 +25,7 @@
 
 - [Write your first tool](guide/first-tool.md)
 - [Write your first server](guide/first-server.md)
+- [Start Hyle on a real computer](guide/real-computer.md)
 
 # Reference: the kernel
 
