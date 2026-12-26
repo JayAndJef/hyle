@@ -60,6 +60,10 @@ Files in `/home` are safer, because [their file system](edit-to-disk.md) never w
 
 `notes` has 5 bytes, and nothing has changed on the stick before. Then `stick` sends eight commands for the write of these bytes. Two set the mark "not clean" and store it. Four write the data, two copies of the table, and the folder. One reads a part of the table before that, and the last one tells the stick to store all of it.
 
+## A stick with /home
+
+If Hyle has [started from a stick](../guide/real-computer.md#hyle-on-a-usb-stick), your files in `/home` are on it too. That is another program, [`stick-disk`](../design/stick-disk.md). It gives `files` the blocks of one partition, as the driver of a disk does, and knows nothing about files. So a damaged second stick can make `stick` crash, but never takes your own files away.
+
 ## What is missing
 
 Hyle uses one stick at a time, and only with FAT. Large sticks often have exFAT, which does not work. **So far, all this has been tried only in QEMU.**

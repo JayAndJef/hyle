@@ -19,7 +19,7 @@ use crate::fat_stick::{FatStick, Plan, Table};
 use crate::qemu::{self, Build, Disk, Image, Iommu, Kind, Machine, Slot};
 use crate::real_disk::RealDisk;
 use crate::run::work_dir;
-use crate::{disk, laptop};
+use crate::{disk, laptop, stick_image};
 
 /// The size of a file that takes long enough to copy that something can happen meanwhile.
 const LONG: usize = 24 << 20;
@@ -37,10 +37,11 @@ const GONE: &str = "stick-disk: the stick with /home is gone";
 pub fn test() -> Result<String> {
     let started_from = started_from_the_stick().map_err(|e| format!("a start from it: {e}"))?;
     let named = named_in_the_settings().map_err(|e| format!("a named stick: {e}"))?;
+    let image = image_of_a_user().map_err(|e| format!("the image for a stick: {e}"))?;
     let refused = sticks_that_are_not_for_hyle().map_err(|e| format!("a wrong stick: {e}"))?;
     Ok(format!(
         "{} computers, no byte outside of the partition has changed",
-        started_from + named + refused
+        started_from + named + image + refused
     ))
 }
 
@@ -165,9 +166,9 @@ fn pulled_out(person: &mut Person) -> Result {
     has_failed(person, "cat kept")?;
     has_failed(person, "echo x > x")?;
     // In a folder that is gone, no program can begin. Everywhere else, all goes on.
-    let printed = run_in_the_root(person, "cd /; ls /bin | grep shell")?;
+    let printed = run_in_the_root(person, "cd /; ls /bin | grep shut")?;
     check(
-        printed == ["shell"],
+        printed == ["shutdown"],
         "programs do not run any more",
         &printed,
     )?;
@@ -185,8 +186,11 @@ fn pulled_out(person: &mut Person) -> Result {
 
 /// Runs a line after which the shell is in `/`, and returns what it prints.
 fn run_in_the_root(person: &mut Person, line: &str) -> Result<Vec<String>> {
-    person.type_line(line)?;
-    let typed = person.look()?.len();
+    person.control.type_text(line)?;
+    let typed = person.wait_for("the typed line", COMMAND, |rows| {
+        rows.last().is_some_and(|row| row.ends_with(line))
+    })?;
+    let typed = typed.len();
     person.control.press(&["ret"])?;
     let rows = person.wait_for("the prompt in `/`", COMMAND, |rows| {
         rows.len() > typed && rows.last().is_some_and(|row| row == "/$")
@@ -200,6 +204,24 @@ fn has_failed(person: &mut Person, line: &str) -> Result {
     // 1 if the command itself fails, and 126 if it cannot begin in a folder that is gone.
     let is_failed = printed.last().is_some_and(|row| row == "1" || row == "126");
     check(is_failed, "this works without the stick", &printed)
+}
+
+/// The image that `cargo xtask stick` makes, as a user would start it.
+fn image_of_a_user() -> Result<usize> {
+    let built = qemu::build_files(Image::System, Build::Release)?;
+    let path = stick_image::make("home-image", &built, stick_image::SMALLEST)?;
+    let sticks = [usb(&path, 512)];
+    let first: [(&str, Part); 1] = [("the first start", |person| {
+        person.wait_for_start()?;
+        person.expect("ls; echo mine > a; cat a", &["mine"])
+    })];
+    use_computer(None, Iommu::Amd, &sticks, &first)?;
+    let second: [(&str, Part); 1] = [("the second start", |person| {
+        person.wait_for_start()?;
+        person.expect("ls; cat a", &["a", "mine"])
+    })];
+    use_computer(None, Iommu::Intel, &sticks, &second)?;
+    Ok(2)
 }
 
 /// Sticks that Hyle must leave alone. There is a shell each time, with files in RAM.

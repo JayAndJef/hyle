@@ -12,6 +12,33 @@
 
 **Hyle does not write to the disks in your computer,** unless one has [a partition with Hyle's own mark](../spec/partitions.md). It does not make one by itself. Without one, files in `/home` lie in RAM, and are gone when you switch off.
 
+There are two ways:
+
+| | On a USB stick | On the disk of the computer |
+|---|---|---|
+| Command | [`cargo xtask stick`](#hyle-on-a-usb-stick) | [`cargo xtask laptop`](#install-it) |
+| Changes on your computer | None | A folder and an entry in the menu of GRUB |
+| Your files | On the stick | In RAM |
+
+## Hyle on a USB stick
+
+```sh
+cargo xtask stick
+```
+
+This builds an image with the bootloader, the kernel, all programs and an empty `/home`, and prints the command that writes it to a stick. **That deletes everything on the stick,** so look twice at its name. The rest of a larger stick stays unused, unless you say how many MiB you want, as in `cargo xtask stick --size 4096`.
+
+Then start the computer with the stick in it, and choose it in the menu of the firmware. Most computers show that with F12, F10 or Esc.
+
+- **Leave the stick in.** Your files are on it. If you pull it out, `/home` is gone until you restart, also if you plug it in again. The shell goes on after `cd /`.
+- What a finished command has written is on the stick, and survives pulling it out or a power cut.
+- **It works at another computer too,** with the same files.
+- **Do not plug in a copy of the stick at the start.** Hyle cannot know which one you mean, and uses neither.
+- A second stick with FAT appears as [`/usb`](#a-usb-stick).
+- Building the image again makes an empty `/home`. To keep your files, copy them to another stick before.
+
+If `/home` is empty although it should not be, type `log`. The lines that begin with `stick-disk:` say why.
+
 ## Install it
 
 ```sh
@@ -47,7 +74,7 @@ While a stick is plugged in, its files are in the folder `/usb`. Without one, th
 |---|---|
 | The file system FAT, which most small sticks have when they are bought | exFAT, which many sticks with more than 32 GB have, and NTFS |
 | One stick at a time | A second one. Hyle ignores it until you pull it out and plug it in again |
-| Reading, writing and removing files, and making folders | Making a new file system, repairing one, and keeping `/home` on a stick |
+| Reading, writing and removing files, and making folders | Making a new file system, and repairing one |
 
 **When you can pull it out:** as soon as the last program that has written to it has ended. Its data is on the stick then. If you wait one second more, the stick is also marked as clean. Otherwise another computer may offer to check it, but nothing is lost.
 
