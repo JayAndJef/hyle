@@ -72,7 +72,11 @@ impl Run {
         if call == MESSAGE_OF && can_connect && self.os.model().linked().len() < 2 {
             self.demand_alone(CONNECT_DEVICE, op);
         }
-        // The Thread may have lost its table by that.
+        if call == CONNECT_DEVICE {
+            self.need(op, Kind::DeviceSpace, |_, _| true);
+        }
+        // The Thread may have lost its table by that, or have died with an Untyped that was
+        // emptied for the new object.
         let Some(caller) = self.somebody(op) else {
             return;
         };
@@ -106,7 +110,6 @@ impl Run {
                 }
             }
             CONNECT_DEVICE => {
-                self.need(op, Kind::DeviceSpace, |_, _| true);
                 let (devices, place) = self.device_place(caller, 2, dice);
                 let is_space = |cap: Capability| cap.kind == Kind::DeviceSpace;
                 let space = self.name_of(caller, dice, is_space).unwrap_or(1);
@@ -328,12 +331,12 @@ impl Run {
     /// A driver connects an interrupt, hears of it, and acknowledges it.
     pub(super) fn drive(&mut self, op: &Op) {
         let dice = &mut Dice::new(op);
-        let Some(caller) = self.somebody(op) else {
-            return;
-        };
         self.need(op, Kind::Notification, |_, cap| {
             cap.rights.is_some_and(|rights| rights.write)
         });
+        let Some(caller) = self.somebody(op) else {
+            return;
+        };
         let [name, number, bell, _] = self.bind_arguments(caller, dice);
         self.demand(BIND, [name, number, bell, 0], dice);
         if number == TIMER {
@@ -356,7 +359,10 @@ impl Run {
                     ..Request::new(RECV, endpoint.unwrap_or(1))
                 };
             }
-            let _ = self.os.ask(&request);
+            // Making the Endpoint may have ended the Thread.
+            if self.os.model().current() == Some(caller) {
+                let _ = self.os.ask(&request);
+            }
         }
         if number == TIMER {
             // Also while nobody runs.
