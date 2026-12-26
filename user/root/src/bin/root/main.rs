@@ -16,6 +16,7 @@ mod load;
 mod real;
 mod serial;
 mod service;
+mod stopping;
 mod supply;
 mod window;
 
@@ -24,18 +25,19 @@ use core::panic::PanicInfo;
 
 use abi::{BootInfo, object};
 use protocol::memory::Limit;
-use protocol::programs::{ClockRate, MAX_DEVICE_PROGRAMS, PciArea, Screen};
+use protocol::programs::{ClockRate, MAX_DEVICE_PROGRAMS, PciArea, PowerOff, Screen};
 use root::frames::{ChunkNote, Run};
 use root::machine::{Chunk, places_for};
 use root::memory::{self, DriverNote, FrameNote, Memory};
 use root::programs::{self, Computer, Programs};
+use root::reason::Reason;
 use runtime::calls::SystemCalls;
-use runtime::kernel;
 use runtime::server::{Kept, LargeLoop, ReplyState};
 
 use crate::real::Real;
 use crate::serial::say;
 use crate::service::Service;
+use crate::stopping::stop_with;
 use crate::supply::{Supply, all_pages, most_chunks};
 use crate::window::Notes;
 use root::slots::{self, Rooms};
@@ -53,7 +55,13 @@ static NO_PROGRAM: programs::Program = programs::Program::EMPTY;
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     say!("ERROR root {info}");
-    kernel::debug_exit(false)
+    // The kernel shows only one line of it on the screen, without the names of the folders.
+    let place = info.location();
+    let file = place.map_or("?", |place| place.file());
+    let file = file.rsplit('/').next().unwrap_or(file);
+    let line = place.map_or(0, |place| place.line());
+    let reason = Reason::new(format_args!("panic at {file}:{line}: {}", info.message()));
+    stop_with(false, &reason)
 }
 
 /// Prepares everything, starts `init`, and then serves requests.
@@ -78,7 +86,8 @@ fn main(info: &'static BootInfo) -> ! {
     };
     let error = server.run(&mut service, &mut SystemCalls);
     say!("ERROR root cannot receive any more: {error:?}");
-    kernel::debug_exit(false)
+    let reason = Reason::new(format_args!("root cannot receive any more: {error:?}"));
+    stop_with(false, &reason)
 }
 
 /// Makes both servers.
@@ -113,6 +122,11 @@ fn make_service(
         },
         pages: all,
         pci: PciArea::from_words([info.pci.address, info.pci.first_bus, info.pci.bus_count]),
+        power_off: PowerOff::from_boot(&info.power_off),
+        kernel_text: usize::try_from(info.text_size)
+            .ok()
+            .and_then(|size| info.text.get(..size))
+            .unwrap_or(&info.text),
     });
     say!("root: {free} of {all} Pages of RAM are free, for up to {places} programs");
     let devices = usize::try_from(info.device_count).unwrap_or(0);
@@ -235,5 +249,5 @@ fn prepare(info: &BootInfo, places: usize) -> Prepared {
 /// Stops the root program for this reason.
 fn stop(reason: &str) -> ! {
     say!("ERROR root: {reason}");
-    kernel::debug_exit(false)
+    stop_with(false, &Reason::new(format_args!("{reason}")))
 }

@@ -6,12 +6,13 @@ use root::machine::Place;
 use root::memory::Memory;
 use root::program_machine::Capability;
 use root::programs::{Answers, CLEANER, Outside, Programs};
-use runtime::kernel;
+use root::reason::Reason;
 use runtime::server::{AfterFault, Call, Context, Fault, Kept, Outcome, Server};
 
 use crate::cleaner;
 use crate::real::{Real, slot_of};
 use crate::serial::say;
+use crate::stopping::stop_with;
 
 /// A request or an answer as it is. The library decodes requests itself, because it wants to
 /// know about wrong ones too.
@@ -231,16 +232,19 @@ const NOTHING: Message = Message::success([0; 4]);
 
 /// Says how `init` has ended. All other programs are gone, so nothing is left to do.
 fn finish(ending: Ending) -> ! {
-    match ending {
-        Ending::Exited { code } => say!("root: init ended with code {code}"),
-        Ending::Stopped => say!("root: init ended: it was stopped"),
+    let reason = match ending {
+        Ending::Exited { code } => Reason::new(format_args!("init ended with code {code}")),
+        Ending::Stopped => Reason::new(format_args!("init ended: it was stopped")),
         Ending::Crashed(crash) => {
             let (fault, instruction) = (crash.fault(), crash.instruction());
             let address = crash.address().unwrap_or(0);
-            say!("root: init ended: fault {fault} at {instruction:#x}, address {address:#x}");
+            Reason::new(format_args!(
+                "init ended: fault {fault} at {instruction:#x}, address {address:#x}"
+            ))
         }
-    }
-    kernel::debug_exit(ending == Ending::Exited { code: 0 })
+    };
+    say!("root: {reason}");
+    stop_with(ending == Ending::Exited { code: 0 }, &reason)
 }
 
 impl Server for Service {

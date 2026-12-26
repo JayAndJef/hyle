@@ -6,8 +6,8 @@
 use abi::{BootInfo, COMBINE, SlotName, object, rights};
 use protocol::memory::{Access, DeviceAccess};
 use protocol::programs::{
-    Amount, INTERRUPT_SLOTS, Interrupt, MessageInterrupt, ObjectKind, PORTS_SLOT, PortRange,
-    ROOT_SLOT, ROOT_TIME, StartAddress,
+    Amount, INTERRUPT_SLOTS, Interrupt, MORE_PORTS_SLOTS, MessageInterrupt, ObjectKind, PORTS_SLOT,
+    PortRange, ROOT_SLOT, ROOT_TIME, StartAddress,
 };
 use protocol::{Badge, ProgramNumber, ThreadNumber, pci};
 use root::frames::{Run, address_of};
@@ -111,6 +111,13 @@ pub fn take_own_share() {
     let share = ShareNumber::ROOT.get();
     must(kernel::set_share(SHARES, share, ROOT_TIME.get()));
     must(kernel::use_share(thread, SHARES, share));
+}
+
+/// Returns one of the slots that a new program has for this. The library never gives more than
+/// there are. The kernel would refuse the slot that this returns then.
+fn slot_at(slots: &[SlotName], index: usize) -> SlotName {
+    let nowhere = SlotName::own(u32::MAX);
+    slots.get(index).copied().unwrap_or(nowhere)
 }
 
 /// Puts a copy of a kept capability into the CapTable of a new program, into the slot that
@@ -396,14 +403,22 @@ impl ProgramMachine for Real {
         take_back(slots::part(place, Part::Ports));
     }
 
+    fn give_more_ports(&mut self, place: Place, index: usize, ports: PortRange) {
+        let kept = slots::more_ports(place, index);
+        let all = SlotName::own(BootInfo::PORTS);
+        must(kernel::narrow(all, kept, ports.first(), ports.count()));
+        give(kept, place, slot_at(&MORE_PORTS_SLOTS, index));
+    }
+
+    fn take_more_ports(&mut self, place: Place, index: usize) {
+        take_back(slots::more_ports(place, index));
+    }
+
     fn give_interrupt(&mut self, place: Place, index: usize, interrupt: Interrupt) {
         let kept = slots::interrupt(place, index);
         let all = SlotName::own(BootInfo::INTERRUPTS);
         must(kernel::narrow(all, kept, interrupt.get(), 1));
-        // The library never gives more than there are slots. The kernel would refuse this one.
-        let nowhere = SlotName::own(u32::MAX);
-        let slot = INTERRUPT_SLOTS.get(index).copied().unwrap_or(nowhere);
-        give(kept, place, slot);
+        give(kept, place, slot_at(&INTERRUPT_SLOTS, index));
     }
 
     fn take_interrupt(&mut self, place: Place, index: usize) {

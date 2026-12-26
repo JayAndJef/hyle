@@ -19,4 +19,5 @@ pub mod machine;
 pub mod memory;
 pub mod program_machine;
 pub mod programs;
+pub mod reason;
 pub mod slots;

@@ -28,7 +28,7 @@ The library has no `unsafe` and makes no system call. It decides, and `Machine` 
 There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-server.md#the-life-of-a-program). So their number is known only at the start.
 
 - **Lists by place** are slices, made with the other notes when the root program starts. What is known about one program takes 14.7 KiB, which is 4.6 % of the RAM. `memory` needs 10.3 KiB of that, `programs` 4.4 KiB, and the loop the rest.
-- **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, interrupts, objects and connections. These are 76 of its 127 slots. The own table of the root program needs one slot for each place.
+- **Each program has a kept table:** a CapTable of 8 KiB, whose 2 Pages count for the program. It holds what the root program keeps for this one: its Thread, AddressSpace, CapTable, Endpoints, Notification, ports, interrupts, objects and connections. These are 79 of its 127 slots. The own table of the root program needs one slot for each place.
 - **Rooms for borrowed Pages** are CapTables of 8 KiB with 127 places. Each needs a slot in the own table, which follows from the number of its block. The table from the kernel has [one slot for each Page of RAM](#slots), rounded down to a power of two, so there is room for one for every 2 Pages. If there are too few slots, the root program leaves some of the RAM unused.
 - **No request looks at everything known about all programs.** The numbers of all programs lie in one short list, which can be searched. The services lie in a list that is sorted by their names, and so do the programs that wait for one. Whoever has created, watched or connected to a program is found through links between the programs, and not by looking at all of them.
 
@@ -56,6 +56,8 @@ There can be up to 4,096 programs, and [one for every 80 Pages](../spec/process-
 A program of the same priority that computes, and sends no messages, gets its turn because the cleaner calls `yield` after every 16 steps. The time of the steps themselves counts for the root program.
 
 **If `init` ends,** `end_all` takes all steps at once. Only then does the root program say how `init` has ended, and stop. If it stopped before that, all others would go on, because they do not need the root program to run.
+
+**Stopping** means a wrong instruction, with [the reason in the registers](../spec/kernel-text.md#if-the-first-program-stops). The kernel then shows it on the screen. There is room for 80 characters, which the module `reason` formats without any memory. The serial port gets the whole text before. A kernel with the feature `testing` has the call `debug_exit`, which the root program tries first. It ends QEMU and says whether `init` ended with code 0.
 
 ## Between the two modules
 
@@ -326,7 +328,8 @@ One list has an entry of 4,440 bytes for each place, and never grows.
 | The number of the share of the processor's time that it uses | It is copied from the creator when the program is made. See [below](#shares-of-the-processors-time) |
 | Whether it may look at others | Only `init` can do that at first. `allow_inspect` passes it on, before the program runs |
 | Whether it is untrusted | It is copied from the creator, or comes from `mark_untrusted`. See [below](#untrusted-programs) |
-| Whether it has ports, and up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
+| Whether it has ports, and how many other ranges of them | `give_more_ports` puts the next one at this index, and refuses a fourth |
+| Up to 4 interrupts in the order of their slots | `give_interrupt` puts the next one at the first index that is free, and refuses one that is there already |
 | Up to 8 ranges of device memory that it may use | All programs with such ranges are linked in one list, so that `give_memory` finds out whether a Page belongs to somebody already. Only `init` can make this list longer |
 | Up to 32 places of servers | Each is linked with the other connections to the same server, so its clients are found too |
 | Up to 128 programs that it watches, or that have ended without its asking | An end moves an entry from one use to the other, so the sum never grows by itself. Each is linked with the others who watch the same program. `unwatch` frees either kind |

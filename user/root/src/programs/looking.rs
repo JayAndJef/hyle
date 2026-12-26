@@ -3,7 +3,10 @@
 use protocol::Error;
 use protocol::ProgramNumber;
 use protocol::memory::PROGRAM_PAGES;
-use protocol::programs::{ClockRate, Overview, PciArea, ProgramNote, ProgramState, Screen};
+use protocol::programs::{
+    Answer, ClockRate, KERNEL_TEXT_PIECE, Overview, PciArea, PowerOff, ProgramNote, ProgramState,
+    Screen,
+};
 
 use super::Programs;
 use super::memory::MemoryServer;
@@ -21,6 +24,10 @@ pub struct Computer {
     pub pages: u64,
     /// Where the settings of the PCI devices are, if the firmware says it.
     pub pci: Option<PciArea>,
+    /// How to switch the computer off, if the kernel knows it.
+    pub power_off: Option<PowerOff>,
+    /// The last lines that the kernel has written, at most 2,048 bytes.
+    pub kernel_text: &'static [u8],
 }
 
 impl Computer {
@@ -33,7 +40,22 @@ impl Computer {
         },
         pages: 0,
         pci: None,
+        power_off: None,
+        kernel_text: &[],
     };
+
+    /// Returns the part of the kernel's text that starts at this place, as the answer to
+    /// `kernel_text`.
+    pub(super) fn text_from(&self, place: u64) -> Answer {
+        let start = usize::try_from(place).unwrap_or(usize::MAX);
+        let rest = self.kernel_text.get(start..).unwrap_or(&[]);
+        let mut bytes = [0; KERNEL_TEXT_PIECE];
+        for (target, byte) in bytes.iter_mut().zip(rest) {
+            *target = *byte;
+        }
+        let length = rest.len().min(bytes.len());
+        Answer::KernelText { length, bytes }
+    }
 }
 
 impl Programs<'_> {

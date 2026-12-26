@@ -59,6 +59,8 @@ enum What {
     Unwatch,
     NextGone,
     GivePorts,
+    /// Zero to five times `give_more_ports` for one program, mostly after `give_ports`.
+    GiveMorePorts,
     /// One to six times `give_interrupt` for one program.
     GiveInterrupts,
     /// A new program with device memory, a name, and mostly `inspect`.
@@ -156,6 +158,7 @@ pub(super) fn steps(
         4 => Just(What::NextGone),
         4 => Just(What::Unwatch),
         2 => Just(What::GivePorts),
+        2 => Just(What::GiveMorePorts),
         2 => Just(What::GiveInterrupts),
         2 => Just(What::Share),
         3 => Just(What::Anything),
@@ -468,6 +471,7 @@ impl<'a> Run<'a> {
                 What::Spawn | What::Create => self.model.left(*who) >= 80,
                 What::Fill
                 | What::GivePorts
+                | What::GiveMorePorts
                 | What::GiveInterrupts
                 | What::GiveDevice
                 | What::GiveShare => self.new_children(*who).next().is_some(),
@@ -733,6 +737,18 @@ impl<'a> Run<'a> {
                 let count = [1, 8, 0, 0x1_0000][usize::from(third % 4)];
                 for _ in 0..=fourth % 2 {
                     self.words(who, 0x2_001f, [child, port, count, 0]);
+                }
+            }
+            What::GiveMorePorts => {
+                let child = self.child_of(who, first, Some(false));
+                if !second.is_multiple_of(4) {
+                    self.words(who, 0x2_001f, [child, 0xcf9, 1, 0]);
+                }
+                for index in 0..fourth % 6 {
+                    let port =
+                        [0x604, 0xb2, 0xffff, 0x1_0000][usize::from((third % 4 + index) % 4)];
+                    let count = 1 + u64::from(third / 4 % 2);
+                    self.words(who, 0x2_0036, [child, port, count, 0]);
                 }
             }
             What::GiveInterrupts => {
@@ -1032,6 +1048,11 @@ impl<'a> Run<'a> {
                 self.words(who, 0x2_0022, [0; 4]);
                 self.words(who, 0x2_0029, [0; 4]);
                 self.words(who, 0x2_002b, [0; 4]);
+                self.words(who, 0x2_0034, [0; 4]);
+                // Also at both ends of the text, and at the last place that is allowed.
+                for place in [0, 24, 88, 99, 100, 2047, 2048, 2049] {
+                    self.words(who, 0x2_0035, [place, 0, 0, 0]);
+                }
             }
             What::Step => {
                 for _ in 0..=first % 4 {
@@ -1116,7 +1137,7 @@ impl<'a> Run<'a> {
             What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
-                let label = protocol << 16 | u64::from(second % 52);
+                let label = protocol << 16 | u64::from(second % 56);
                 let words = [first, second, third, fourth].map(|dice| match dice % 4 {
                     0 | 1 => 0,
                     2 => u64::from(dice / 16),

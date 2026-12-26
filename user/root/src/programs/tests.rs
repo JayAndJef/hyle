@@ -39,7 +39,7 @@ use protocol::memory::{
 use protocol::memory::{PIECE_PAGES, Place, Request as MemoryRequest};
 use protocol::programs::{
     Amount, Answer, ClockRate, Colour, Ending, Interrupt, LAST_SLOT, ObjectKind, PciArea,
-    Permission, PortRange, Priority, Request, Screen, StartAddress,
+    Permission, PortRange, PowerOff, Priority, Request, Screen, StartAddress,
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
@@ -108,6 +108,20 @@ const PCI: PciArea = PciArea {
     bus_count: 64,
 };
 
+/// What QEMU needs to switch off.
+const QEMU: PowerOff = PowerOff {
+    control_a: 0x604,
+    kind_a: 0,
+    control_b: 0,
+    kind_b: 0,
+    command: 0xb2,
+    enable: 2,
+};
+
+/// What the kernel has written: 100 bytes, so the last part has only 4.
+const TEXT: &[u8] = b"hyle: one line of the kernel, and it is long enough for this\n\
+    hyle: a second line that ends the text\n";
+
 /// The device memory of all tests: small Untypeds and a hole in the first MiB, a large one
 /// with the screen, and one at the end of all addresses.
 const DEVICES: &[(u64, u64)] = &[
@@ -134,6 +148,8 @@ const fn computer(pages: u64, given: u64) -> Computer {
         screen: Some(SCREEN),
         clock: CLOCK,
         pci: Some(PCI),
+        power_off: Some(QEMU),
+        kernel_text: TEXT,
         iommu: None,
     }
 }
@@ -190,6 +206,13 @@ fn unwatch(program: u64) -> Request {
 
 fn give_ports(program: u64, first: u64, count: u64) -> Request {
     Request::GivePorts {
+        program,
+        ports: PortRange::new(first, count).unwrap(),
+    }
+}
+
+fn give_more_ports(program: u64, first: u64, count: u64) -> Request {
+    Request::GiveMorePorts {
         program,
         ports: PortRange::new(first, count).unwrap(),
     }
@@ -656,7 +679,9 @@ impl<'a> World<'a> {
             assert!(seen.endpoints.contains(client) && seen.endpoints.contains(server));
         }
         let small = seen.objects.keys().chain(seen.kept.keys());
-        for number in small.chain(seen.ports.keys()).chain(seen.interrupts.keys()) {
+        let small = small.chain(seen.ports.keys());
+        let small = small.chain(seen.more_ports.keys());
+        for number in small.chain(seen.interrupts.keys()) {
             assert!(seen.endpoints.contains(number), "{number} is gone");
         }
         // No Page of a device is mapped twice, and what is mapped belongs to somebody.

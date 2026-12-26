@@ -163,6 +163,8 @@ impl<'a> Real<'a> {
             clock: computer.clock,
             pages: computer.given,
             pci: computer.pci,
+            power_off: computer.power_off,
+            kernel_text: computer.kernel_text,
         });
         let mut ram = Ram::new(chunks_of(computer), archive);
         ram.add_devices(&devices);
@@ -397,6 +399,8 @@ struct Fake {
     /// The Notifications that are kept.
     kept: BTreeMap<usize, u64>,
     ports: BTreeMap<usize, PortRange>,
+    /// The other ranges, by place and index.
+    more_ports: BTreeMap<(usize, usize), PortRange>,
     /// By the place and the index of the slot.
     interrupts: BTreeMap<(usize, usize), Interrupt>,
     /// The shares with an amount: how much it is, and how long their Threads have run.
@@ -426,6 +430,7 @@ impl Fake {
             connections: BTreeMap::new(),
             kept: BTreeMap::new(),
             ports: BTreeMap::new(),
+            more_ports: BTreeMap::new(),
             interrupts: BTreeMap::new(),
             shares: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -481,6 +486,11 @@ impl Fake {
         let ports = self.ports.iter();
         let ports = ports.map(|(place, ports)| (number(place), (ports.first(), ports.count())));
         seen.ports.extend(ports);
+        for ((place, index), range) in &self.more_ports {
+            let ranges: &mut Vec<_> = seen.more_ports.entry(number(place)).or_default();
+            assert_eq!(ranges.len(), *index, "a gap in the ports");
+            ranges.push((range.first(), range.count()));
+        }
         for ((place, index), interrupt) in &self.interrupts {
             let interrupts: &mut Vec<_> = seen.interrupts.entry(number(place)).or_default();
             assert_eq!(interrupts.len(), *index, "a gap in the interrupts");
@@ -613,6 +623,19 @@ impl ProgramMachine for Fake {
     fn take_ports(&mut self, place: Place) {
         self.note(Event::TakePorts(self.numbers[&place.index()]));
         assert!(self.ports.remove(&place.index()).is_some());
+    }
+
+    fn give_more_ports(&mut self, place: Place, index: usize, ports: PortRange) {
+        let place = place.index();
+        let started = self.threads[&place].started;
+        assert_eq!(started, None, "slots 7 to 9 belong to the program now");
+        assert!(index < 3);
+        assert_eq!(self.more_ports.insert((place, index), ports), None);
+    }
+
+    fn take_more_ports(&mut self, place: Place, index: usize) {
+        self.note(Event::TakeMorePorts(self.numbers[&place.index()]));
+        assert!(self.more_ports.remove(&(place.index(), index)).is_some());
     }
 
     fn give_interrupt(&mut self, place: Place, index: usize, interrupt: Interrupt) {
@@ -899,6 +922,7 @@ fn check_notes(real: &Real) {
     let (mut threads, mut roots) = (BTreeMap::new(), BTreeMap::new());
     let (mut ports, mut listening) = (BTreeSet::new(), BTreeSet::new());
     let (mut endpoints, mut objects) = (BTreeSet::new(), BTreeSet::new());
+    let mut more_ports = BTreeSet::new();
     let (mut interrupts, mut connections) = (BTreeMap::new(), BTreeMap::new());
     let mut waiting = BTreeMap::new();
     let mut with_memory = BTreeSet::new();
@@ -964,6 +988,7 @@ fn check_notes(real: &Real) {
             assert!(servers.all(|entry| entry.server.is_none()));
             assert!(program.watched.iter().all(|entry| entry.number.is_none()));
             assert!(!program.listens && !program.has_ports);
+            assert_eq!(program.more_ports, 0);
             assert_eq!(program.interrupts, [None; 4]);
         }
         if comes < 2 {
@@ -972,6 +997,7 @@ fn check_notes(real: &Real) {
         if program.has_ports {
             ports.insert(index);
         }
+        more_ports.extend((0..program.more_ports).map(|slot| (index, slot)));
         for (slot, interrupt) in program.interrupts.iter().enumerate() {
             interrupts.extend(interrupt.map(|interrupt| ((index, slot), interrupt)));
         }
@@ -1023,6 +1049,7 @@ fn check_notes(real: &Real) {
     assert_eq!(machine.roots, roots);
     assert_eq!(machine.endpoints, endpoints);
     assert!(machine.ports.keys().eq(ports.iter()));
+    assert!(machine.more_ports.keys().eq(more_ports.iter()));
     assert_eq!(machine.interrupts, interrupts);
     assert!(machine.objects.keys().eq(objects.iter()));
     assert_eq!(machine.connections, connections);
