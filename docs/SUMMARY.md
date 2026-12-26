@@ -101,5 +101,6 @@
 - [From a USB keyboard to a key](design/usb.md)
 - [How a file gets to the disk](design/disk-files.md)
 - [Pipes](design/pipes.md)
+- [From a program to another computer](design/net.md)
 - [Decisions](decisions/index.md)
 - [Writing guide](style.md)
