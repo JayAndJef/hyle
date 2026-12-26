@@ -1,4 +1,4 @@
-//! `docs/spec/usb-devices.md`, version 1.
+//! `docs/spec/usb-devices.md`, version 2.
 
 use std::num::NonZeroU64;
 
@@ -12,7 +12,7 @@ use crate::{
 
 /// The kinds of orders with their numbers, as the table of the page has them.
 #[rustfmt::skip]
-const TASKS: [(Task, u64); 8] = [
+const TASKS: [(Task, u64); 9] = [
     (Task::Send { bytes: 31 }, 1 + 31 * 256),
     (Task::Send { bytes: 65_536 }, 1 + 65_536 * 256),
     (Task::Receive { bytes: 1 }, 2 + 256),
@@ -21,6 +21,7 @@ const TASKS: [(Task, u64); 8] = [
     (Task::ClearSending, 4),
     (Task::ClearReceiving, 5),
     (Task::Forget, 6),
+    (Task::PassOn, 7),
 ];
 
 fn order(number: u64, device: u64, task: Task, milliseconds: u32) -> Order {
@@ -32,14 +33,16 @@ fn order(number: u64, device: u64, task: Task, milliseconds: u32) -> Order {
     }
 }
 
-/// "Protocol 15, version 1", and the numbers of the operations.
+/// "Protocol 15, version 2", and the numbers of the operations.
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((usb_devices::NUMBER.get(), VERSION.get()), (15, 1));
+    assert_eq!((usb_devices::NUMBER.get(), VERSION.get()), (15, 2));
     assert_eq!(usb_devices::SERVICE, "usb-devices");
+    assert_eq!(usb_devices::DISKS_SERVICE, "usb-disks");
     assert_eq!((usb_devices::LISTEN, usb_devices::ARRIVED), (16, 17));
     let others = (usb_devices::GONE, usb_devices::NEXT, usb_devices::DONE);
     assert_eq!(others, (18, 19, 20));
+    assert_eq!(usb_devices::LOOKED, 21);
     assert_eq!((usb_devices::BUFFER_PAGES, MAX_BYTES), (16, 16 * 4_096));
     assert_eq!(usb_devices::MAX_CLIENTS, 8);
     assert_eq!(usb_devices::MAX_DEVICE, (1 << 48) - 1);
@@ -65,7 +68,7 @@ fn messages_are_those_of_the_page() {
     // The request, its operation, its words and how many it uses. The same for the answer.
     #[rustfmt::skip]
     let all = [
-        (Request::Describe, 0, [0; 3], 0, describe, [15, 1, 0, 0], 2),
+        (Request::Describe, 0, [0; 3], 0, describe, [15, 2, 0, 0], 2),
         (Request::Buffer, 1, [0; 3], 0, Answer::Buffer(BUFFER), [9, 16, 0, 0], 2),
         (arrived, 17, [1, 0x5567_0781, 0], 2, wanted(true), [1, 0, 0, 0], 1),
         (arrived, 17, [1, 0x5567_0781, 0], 2, wanted(false), [0; 4], 1),
@@ -77,6 +80,7 @@ fn messages_are_those_of_the_page() {
         (done(2, Ending::Refused, 0), 20, [2, 1, 0], 3, Answer::Done, [0; 4], 0),
         (done(3, Ending::LineFailed, 7), 20, [3, 2, 7], 3, Answer::Done, [0; 4], 0),
         (done(4, Ending::TookTooLong, 9), 20, [4, 3, 9], 3, Answer::Done, [0; 4], 0),
+        (Request::Looked, 21, [0; 3], 0, Answer::Looked, [0; 4], 0),
     ];
     for (request, operation, [first, second, third], used, answer, words, results) in all {
         let sent = message(0xf_0000 + operation, [first, second, third, 0]);
@@ -140,13 +144,14 @@ fn orders_have_the_kinds_of_the_page() {
     // No kind, no bytes, too many bytes, or bytes where there can be none.
     let wrong = [
         0,
-        7,
+        8,
         1,
         2,
         1 + 65_537 * 256,
         2 + (1 << 63),
         3 + 256,
         6 + 256,
+        7 + 256,
     ];
     for number in wrong {
         assert_eq!(Task::from_number(number), None, "{number:#x}");
@@ -179,7 +184,7 @@ fn a_driver_refuses_wrong_answers() {
 #[test]
 fn all_other_operations_are_unknown() {
     check_unknown::<Request>(&[0, 0xe_0010, 0x10_0010, 0x1_000f_0010]);
-    for operation in (2..16).chain(21..=0xffff) {
+    for operation in (2..16).chain(22..=0xffff) {
         check_unknown::<Request>(&[0xf_0000 + operation]);
     }
 }
@@ -190,14 +195,14 @@ proptest! {
     /// Whatever can be decoded is encoded in the same way again.
     #[test]
     fn random_messages_come_back(
-        operation in 0_u64..=22,
+        operation in 0_u64..=23,
         words in proptest::array::uniform4(prop_oneof![Just(0), 0..5_u64, any::<u64>()]),
     ) {
         let sent = message(0xf_0000 + operation, words);
         if let Ok(request) = Request::decode(&sent) {
             prop_assert_eq!(request.encode(), sent);
         } else {
-            prop_assert!(words != [0; 4] || !matches!(operation, 0 | 1 | 18 | 19 | 20));
+            prop_assert!(words != [0; 4] || !matches!(operation, 0 | 1 | 18..=21));
         }
     }
 

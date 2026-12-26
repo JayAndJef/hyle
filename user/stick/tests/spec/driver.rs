@@ -210,6 +210,8 @@ impl Driver {
         let position = position.expect("an order for a device that is there");
         let stick = self.0.devices.borrow()[position].stick.clone();
         assert!((1..=30_000).contains(&order.milliseconds), "{order:?}");
+        // `stick` never passes a device on: nobody comes after it.
+        assert_ne!(order.task, Task::PassOn);
         if order.task == Task::Forget {
             stick.borrow_mut().is_forgotten = true;
             self.0.devices.borrow_mut().remove(position);
@@ -237,7 +239,7 @@ impl Driver {
             Task::Reset => stick.borrow_mut().reset(now),
             Task::ClearSending => stick.borrow_mut().clear(true),
             Task::ClearReceiving => stick.borrow_mut().clear(false),
-            Task::Forget => panic!("handled above"),
+            Task::Forget | Task::PassOn => panic!("handled above"),
         };
         let Reply {
             mut ending,

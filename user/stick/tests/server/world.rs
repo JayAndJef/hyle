@@ -500,7 +500,7 @@ impl Program {
             Task::Reset => device.stick.order(Order::Reset),
             Task::ClearSending => device.stick.order(Order::ClearSending),
             Task::ClearReceiving => device.stick.order(Order::ClearReceiving),
-            Task::Forget => panic!("this order needs no end"),
+            Task::Forget | Task::PassOn => panic!("this order needs no end"),
         };
         let request = match done {
             Some(done) => devices::Request::Done {

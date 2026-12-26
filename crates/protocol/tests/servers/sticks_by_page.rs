@@ -34,13 +34,14 @@ fn stick_request(label: u64, words: [u64; 4]) -> Result<stick::Request, Error> {
 #[test]
 fn numbers_of_the_protocol_for_devices() {
     use usb_devices::{
-        ARRIVED, BUFFER_PAGES, DONE, GONE, LISTEN, MAX_BYTES, MAX_CLIENTS, MAX_DEVICE, NEXT,
-        NUMBER, SERVICE, VERSION,
+        ARRIVED, BUFFER_PAGES, DISKS_SERVICE, DONE, GONE, LISTEN, LOOKED, MAX_BYTES, MAX_CLIENTS,
+        MAX_DEVICE, NEXT, NUMBER, SERVICE, VERSION,
     };
 
-    assert_eq!((NUMBER.get(), VERSION.get()), (15, 1));
-    assert_eq!(SERVICE, "usb-devices");
+    assert_eq!((NUMBER.get(), VERSION.get()), (15, 2));
+    assert_eq!((DISKS_SERVICE, SERVICE), ("usb-disks", "usb-devices"));
     assert_eq!((LISTEN, ARRIVED, GONE, NEXT, DONE), (16, 17, 18, 19, 20));
+    assert_eq!(LOOKED, 21);
     assert_eq!((BUFFER_PAGES, MAX_BYTES), (16, 65_536));
     assert_eq!((MAX_CLIENTS, MAX_DEVICE), (8, (1 << 48) - 1));
 }
@@ -89,10 +90,10 @@ fn another_place_is_error_107() {
 fn a_driver_begins() {
     use usb_devices::{Answer, Request};
 
-    let version = NonZeroU64::MIN;
+    let version = NonZeroU64::new(2).unwrap();
     let answer = Answer::Describe { version };
     let sent = message(0xf_0000, [0; 4]);
-    check(Request::Describe, sent, 0, answer, [15, 1, 0, 0], 2);
+    check(Request::Describe, sent, 0, answer, [15, 2, 0, 0], 2);
     // Another protocol, and version 0.
     check_malformed(&Request::Describe, &[[16, 1, 0, 0], [15, 0, 0, 0]]);
 
@@ -112,7 +113,7 @@ fn everything_else_is_unknown() {
     let devices = [
         0xf_0002,
         0xf_000f,
-        0xf_0015,
+        0xf_0016,
         0xf_0020,
         0xf_ffff,
         0xe_0011,
@@ -221,6 +222,7 @@ fn orders_have_the_numbers_of_the_page() {
         (Task::ClearSending, 4),
         (Task::ClearReceiving, 5),
         (Task::Forget, 6),
+        (Task::PassOn, 7),
     ];
     let sent = message(0xf_0013, [0; 4]);
     for (task, number) in kinds {
@@ -246,11 +248,11 @@ fn orders_have_the_numbers_of_the_page() {
 }
 
 /// "1 to 65,536" bytes for the kinds 1 and 2, and "0 bytes" for the others. There are no kinds but
-/// 1 to 6.
+/// 1 to 7.
 #[test]
 fn a_driver_believes_no_wrong_order() {
-    let mut wrong = vec![0, 7, 8, 0xff, 1, 2, 0x100_0101, 0x100_0102, 0x107, u64::MAX];
-    wrong.extend((3..=6).flat_map(|kind| [kind | 1 << 8, kind | 1 << 24, kind | 1 << 63]));
+    let mut wrong = vec![0, 8, 9, 0xff, 1, 2, 0x100_0101, 0x100_0102, 0x107, u64::MAX];
+    wrong.extend((3..=7).flat_map(|kind| [kind | 1 << 8, kind | 1 << 24, kind | 1 << 63]));
     wrong.extend([1 << 63 | 1, 1 << 32 | 0x1f01]);
     for number in wrong {
         assert_eq!(Task::from_number(number), None, "{number:x}");

@@ -309,7 +309,7 @@ fn requests_that_nobody_knows() {
             0,
             1,
             0xf_0002,
-            0xf_0015,
+            0xf_0016,
             0x10_0002,
             0x10_0013,
             0x10_0028,
@@ -335,6 +335,30 @@ fn requests_that_nobody_knows() {
             };
             let answer = world.call_raw(FILES, message).await;
             assert_eq!(answer, wrong(Argument::Unused).encode());
+        }
+        assert_eq!(files.read_all("Readme").await.unwrap(), b"read me");
+    });
+}
+
+/// "The caller has not called `listen`: `NotAllowed`. It has called `looked` before, or the server
+/// is `stick`: `AlreadyExists`."
+#[test]
+fn looked_is_for_another_server() {
+    with_stick(usual(), |files, _, _| async move {
+        let world = files.world();
+        let message = Message {
+            label: 0xf_0015,
+            words: [0; 4],
+            capability: None,
+        };
+        for (client, error) in [
+            (DRIVER, Error::AlreadyExists),
+            (DRIVER, Error::AlreadyExists),
+            (FILES, Error::NotAllowed),
+            (99, Error::NotAllowed),
+        ] {
+            let answer = world.call_raw(client, message).await;
+            assert_eq!(answer, error.encode(), "{client}");
         }
         assert_eq!(files.read_all("Readme").await.unwrap(), b"read me");
     });

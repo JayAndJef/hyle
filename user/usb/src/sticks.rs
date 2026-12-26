@@ -290,7 +290,7 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Begins with an order for the stick at `path`, which has the place `number`.
     fn begin_order(&mut self, order: Order, path: Path, number: usize) {
         let stage = match order.task {
-            Task::Forget => {
+            Task::Forget | Task::PassOn => {
                 self.put_away(path, State::Ignored(false));
                 return;
             }
