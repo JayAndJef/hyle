@@ -37,12 +37,13 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `CannotCopy` | This kind of capability cannot be copied |
 | `InvalidBadge` | A badge was given for a capability that has one, or that cannot have one |
 | `InvalidAddress` | The address is not one that programs can use, or not a multiple of 4,096 where that is needed |
-| `InvalidAccess` | `access` lacks Read, has an unknown bit, asks for a right that the capability lacks, or asks for Combine for a Page of RAM |
+| `InvalidAccess` | `access` lacks Read, has an unknown bit, asks for a right that the capability lacks, asks for Combine for a Page of RAM, or asks for more than Read and Write or names a Page of device memory for a [DeviceSpace](device-spaces.md) |
 | `AlreadyMapped` | The capability is mapped already |
 | `AddressInUse` | Something is mapped at this address already |
 | `NoPageTable` | A PageTable is missing on the way to this address |
 | `TableNotEmpty` | Something is still mapped in the PageTable |
 | `InvalidPriority` | The priority is above 63 or above the caller's own |
+| `InvalidAmount` | A share cannot be more than 1,000 thousandths |
 | `NotStopped` | The Thread must be Stopped for this |
 | `NotConfigured` | The Thread has no CapTable or no AddressSpace |
 | `MissingRight` | The capability lacks the right that the call needs |
@@ -53,6 +54,10 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `NoReply` | The message has arrived, but no answer will come |
 | `OutOfRange` | A number is not in the range that the capability names |
 | `InvalidInterrupt` | The computer has no such interrupt, or it cannot be used in this way |
+| `NoIommu` | The kernel uses no IOMMU, so it cannot limit devices |
+| `NotConnected` | The device is not connected with a DeviceSpace |
+| `InvalidDevice` | The place belongs to a part of the computer that the kernel needs itself, or its IOMMU cannot limit it safely |
+| `TooManyDevices` | 64 devices are connected already |
 
 If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The exceptions are:
 
@@ -64,9 +69,9 @@ If several apply, the call returns the first one in this order: errors in the nu
 
 `retype(source, type, size, count, target)` turns part of the Untyped in slot `source` into `count` new objects. It puts a capability for each into the slot `target` and the slots after it.
 
-`type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page, 8 AddressSpace.
+`type` is a number: 0 Untyped, 1 CapTable, 2 Thread, 3 Endpoint, 4 Notification, 5 Reply, 6 PageTable, 7 Page, 8 AddressSpace, 9 [DeviceSpace](device-spaces.md).
 
-`size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0. For a Thread it is 11, or 12 for one that can use [AVX-512](threads.md#floating-point-and-vector-registers). 0 means 11. 12 is allowed only if the processor has AVX-512 (`cpuid` leaf 7 with `ecx` 0, bit 16 of `ebx`), if leaf `0xd` with `ecx` 0 has the bits 5, 6 and 7 of `eax` set, and if the registers up to AVX-512 end within the first 3,520 bytes of what `xsave` stores. That is so on all processors with AVX-512 that we know of.
+`size` is the power of two that is each object's size in bytes. For types with one fixed size it must be 0. For a Thread it is 11, or 12 for one that can use [AVX-512](threads.md#floating-point-and-vector-registers). 0 means 11. 12 is allowed only if the processor has AVX-512 (`cpuid` leaf 7 with `ecx` 0, bit 16 of `ebx`), if leaf `0xd` with `ecx` 0 has the bits 5, 6 and 7 of `eax` set, and if the registers up to AVX-512 end within the first 3,456 bytes of what `xsave` stores. That is so on all processors with AVX-512 that we know of.
 
 Checks, in order:
 
@@ -137,12 +142,13 @@ To avoid all this, the calling Thread, its CapTable, its AddressSpace, and the P
 
 ## map_page
 
-`map_page(page, space, address, access)` makes a Page visible in an address space.
+`map_page(page, space, address, access)` makes a Page visible in an address space, or [in that of a device](device-spaces.md).
 
 Checks, in order:
 
 1. `address` is a multiple of 4,096 below `0x7fff_ffff_f000` (`InvalidAddress`), and `access` has the bit for Read and no unknown one (`InvalidAccess`).
-2. `page` holds a Page, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `page`.
+2. `page` holds a Page, and `space` an AddressSpace or a DeviceSpace: `EmptySlot`, `WrongKind`, first for `page`.
+   For a DeviceSpace, the address is not one of [those that are refused](device-spaces.md#devicespaces) (`InvalidAddress`), `access` has neither the bit for Extra nor that for Combine, and the Page is no device memory (`InvalidAccess`).
 3. The capability has every right in `access`. If `access` has the bit for Combine, the Page is device memory: `InvalidAccess`.
 4. The capability is not mapped: `AlreadyMapped`.
 5. All three PageTables on the way exist: `NoPageTable`.
@@ -155,14 +161,14 @@ Checks, in order:
 Checks, in order:
 
 1. `address` is as for `map_page`, but need not be a multiple of 4,096: `InvalidAddress`.
-2. `table` holds a PageTable, and `space` an AddressSpace: `EmptySlot`, `WrongKind`, first for `table`.
+2. `table` holds a PageTable, and `space` an AddressSpace or a DeviceSpace: `EmptySlot`, `WrongKind`, first for `table`.
 3. The PageTable is not mapped: `AlreadyMapped`.
 4. The PageTable is empty: `TableNotEmpty`.
 5. A level is missing: `AddressInUse` if all three PageTables exist.
 
 ## unmap
 
-`unmap(slot)` removes the mapping of a Page or PageTable capability, if it has one. For a PageTable, it also unmaps everything that is mapped directly in it, even if the PageTable itself is not mapped. When the call returns, no program can use the old mappings.
+`unmap(slot)` removes the mapping of a Page or PageTable capability, if it has one. For a PageTable, it also unmaps everything that is mapped directly in it, even if the PageTable itself is not mapped. When the call returns, no program and no device can use the old mappings.
 
 Check: `slot` holds a Page or a PageTable: `EmptySlot`, `WrongKind`.
 
@@ -197,7 +203,7 @@ A Thread that lowers its own priority cannot raise it again by itself. If a Read
 
 ## start and stop
 
-`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. For a Thread in any other state, the call does nothing.
+`start(thread)` makes a Stopped Thread Ready, at the back of the queue of its priority and with a new turn. It continues with the registers it has. If it uses no [share](processor-time.md#shares), it gets the caller's own one. For a Thread in any other state, the call does nothing.
 
 `stop(thread)` makes a Thread Stopped. If it was waiting, the wait ends early, as [Messages](messages.md#when-waiting-ends-early) describes. Its registers stay as they are, apart from the result of a call that it was waiting in. If the caller stops itself, its call returns 0 after somebody starts it again.
 
@@ -205,7 +211,7 @@ Checks, in order: `thread` holds a Thread (`EmptySlot`, `WrongKind`). For `start
 
 ## yield
 
-`yield()` lets the next Thread of the same priority run. It always succeeds.
+`yield()` ends the turn of the caller, which goes to the back of its queue. It always succeeds.
 
 ## send, call and recv
 
@@ -252,19 +258,45 @@ Checks of both, in order: the slot holds a Notification (`EmptySlot`, `WrongKind
 
 `narrow(source, target, first, count)` puts a capability for a part of a range into an empty slot. The new one is a child of the source.
 
-Checks, in order: `count` is at least 1 (`InvalidCount`), `source` holds Interrupts or Ports (`EmptySlot`, `WrongKind`), all `count` numbers from `first` on exist and are in its range (`OutOfRange`), `target` is empty (`SlotInUse`).
+Checks, in order: `count` is at least 1 (`InvalidCount`), `source` holds Interrupts, Ports, Shares or Devices (`EmptySlot`, `WrongKind`), all `count` numbers from `first` on exist and are in its range (`OutOfRange`), `target` is empty (`SlotInUse`).
 
 ## bind and acknowledge
 
 `bind(interrupts, number, notification)` connects an interrupt with a Notification and switches it on. If `notification` is 0, it ends the connection instead. `acknowledge(interrupts, number)` says that the driver has served the device. [Devices](devices.md#interrupts) explains both.
 
-Checks, in order: `interrupts` holds Interrupts (`EmptySlot`, `WrongKind`), `number` is in its range (`OutOfRange`), it is a message or the computer has a line with this number (`InvalidInterrupt`). For `bind` also, if it is not 0: `notification` holds a Notification (`EmptySlot`, `WrongKind`) with the Write right (`MissingRight`).
+Checks, in order: `interrupts` holds Interrupts (`EmptySlot`, `WrongKind`), `number` is in its range (`OutOfRange`), it is a message, the timer, or the computer has a line with this number (`InvalidInterrupt`). For `bind` also, if it is not 0: `notification` holds a Notification (`EmptySlot`, `WrongKind`) with the Write right (`MissingRight`).
 
 ## message_of
 
-`message_of(interrupts, number)` returns the address and the value that a device must write to send this interrupt as a message.
+`message_of(interrupts, number, devices, place)` returns the address and the value that the device at this place must write to send this interrupt as a message. With an IOMMU, it also [gives the number to this device](device-spaces.md#interrupts-as-messages).
 
-Checks, in order: as for `acknowledge`, but `InvalidInterrupt` if the number is below 128.
+Checks, in order: as for `acknowledge`, but `InvalidInterrupt` if the number is not from 128 to 175. Then `devices` holds Devices (`EmptySlot`, `WrongKind`), and `place` is in its range (`OutOfRange`). If the kernel uses an IOMMU, the device is connected (`NotConnected`).
+
+## connect_device
+
+`connect_device(devices, place, space)` lets a device [use a DeviceSpace](device-spaces.md#connecting-a-device). If `space` is 0, it ends the connection instead. That is no error if there is none.
+
+Checks, in order:
+
+1. `devices` holds Devices (`EmptySlot`, `WrongKind`), and `place` is in its range (`OutOfRange`).
+2. The kernel uses an IOMMU: `NoIommu`.
+3. The place is not that of an IOMMU or an interrupt controller, and the IOMMU for it can force accesses through the processor's caches: `InvalidDevice`.
+4. If `space` is not 0, it holds a DeviceSpace: `EmptySlot`, `WrongKind`.
+5. If `space` is not 0, the device is connected already, or fewer than 64 are: `TooManyDevices`.
+
+## set_timer
+
+`set_timer(interrupts, number, nanoseconds)` asks for one signal from the [timer](devices.md#the-timer) after this time, instead of the one asked for before. 0 only ends that one.
+
+Checks, in order: as for `acknowledge`, but `InvalidInterrupt` if the number is not 176.
+
+## set_share, use_share and time_used
+
+`set_share(shares, number, amount)` gives a [share](processor-time.md) its amount, in thousandths of the time, and starts it afresh. `time_used(shares, number)` returns how long its Threads have run since then, in nanoseconds. That includes those that work on requests of its Threads. `set_share` can be a [long call](#long-calls): from its first step on, the share has the amount 0 and all Threads that used it have lost it. It has its new amount after the last one. Between two steps, `time_used` returns 0. If the caller does not finish it, the amount stays 0, and the next `set_share` goes on with the work. A Thread that gets the share between two steps loses it again. Ready Threads that lose the share go to the back of their queues, in the order that they had, unless a client pays for them. For servers that work for them, the share is used up from the first step on, so [they pay for themselves](processor-time.md#requests). These go to the front, also if they lose the share themselves. The steps of the call move them, before the others.
+
+`use_share(thread, shares, number)` lets a Thread use a share instead of the one it had. Its state and its turn stay as they are. A Ready Thread goes to the back of its queue, unless a client pays for it. If it is the caller, its time counts for the new share from this call on. If it works on a request, the client goes on paying. If it waits in `call`, the share counts that it uses when its message arrives. Whether the share has an amount does not matter.
+
+Checks of `set_share` and `time_used`, in order: `amount` is at most 1,000 (`InvalidAmount`), `shares` holds Shares (`EmptySlot`, `WrongKind`), `number` is in its range (`OutOfRange`). `use_share` first checks that `thread` holds a Thread (`EmptySlot`, `WrongKind`), and then `shares` and `number`.
 
 ## port_in and port_out
 
@@ -274,11 +306,11 @@ Checks, in order: `size` is 1, 2 or 4 (`InvalidSize`), `ports` holds Ports (`Emp
 
 ## Long calls
 
-`retype` and `revoke` can take many steps. Interrupts stay off inside the kernel, so these calls work in steps of bounded length. When such a call has used up its steps, the kernel returns to the program at the `syscall` instruction itself. A waiting interrupt is then handled, and the program makes the same call again, with the same arguments. Each run continues where the last one stopped, because the finished part is already done: fewer descendants are left, or `used` is lower.
+`retype`, `revoke` and `set_share` can take many steps. Interrupts stay off inside the kernel, so these calls work in steps of bounded length. When such a call has used up its steps, the kernel returns to the program at the `syscall` instruction itself. A waiting interrupt is then handled, and the program makes the same call again, with the same arguments. Each run continues where the last one stopped, because the finished part is already done: fewer descendants are left, `used` is lower, or fewer Threads are in the queues that have used the share.
 
 Other threads can run in between. If one of them deletes the capability being revoked, the next run fails with `EmptySlot`, and the remaining descendants stay. If it also puts another capability into the slot, the next run revokes that one. Threads that share a CapTable must agree on who uses which slot.
 
-All other calls always finish in one run. The longest is deleting or unmapping a PageTable, or deleting the last capability for an AddressSpace, because the kernel looks at up to 512 entries.
+All other calls always finish in one run. The longest is deleting or unmapping a PageTable, or deleting the last capability for an AddressSpace or DeviceSpace, because the kernel looks at up to 512 entries. If an IOMMU is in use, all calls that change something for a device also wait for its answer.
 
 ## Example: taking memory back
 

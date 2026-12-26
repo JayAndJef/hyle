@@ -123,9 +123,9 @@ Deleting or revoking one capability for an Endpoint does not end the wait of a T
 
 ## Who runs next
 
-A Thread that is woken goes to the front of the queue of its priority and keeps the rest of its turn. If nothing is left of its turn, it goes to the back with a new one. So if a client calls a server, the server runs next, unless a Thread with a higher priority is Ready. If the woken Thread has a higher priority than the one that woke it, it runs at once. If `reply_recv` answers a client and returns a signal, the server goes on, unless the client has a higher priority.
+A Thread that is woken goes to the front of the queue of its priority and keeps the rest of its turn. If nothing is left of its turn, it goes to the back with a new one. So if a client calls a server, the server runs next, unless a [better](processor-time.md#who-runs) Thread is Ready. If the woken Thread is better than the one that woke it, it runs at once. If `reply_recv` answers a client and returns a signal, the server goes on, unless the client is better.
 
-A server should have a higher priority than its clients. Otherwise a client with a higher one, which never waits, can keep the server from answering others. The other way round, the time a server spends on a client counts for the server. So a client with a low priority can use up time at a high one.
+A server should have a higher priority than its clients. Otherwise a client with a higher one, which never waits, can keep the server from answering others. The time that a server spends on a client [counts for the client](processor-time.md#requests).
 
 ## Advice for servers
 

@@ -49,9 +49,14 @@ A [slot name](syscalls.md#naming-a-slot) `table:index` is one 64-bit number: `ta
 | 22 | `narrow` | source, target, first, count |
 | 23 | `bind` | interrupts, number, notification |
 | 24 | `acknowledge` | interrupts, number |
-| 25 | `message_of` | interrupts, number |
+| 25 | `message_of` | interrupts, number, devices, place |
 | 26 | `port_in` | ports, port, size |
 | 27 | `port_out` | ports, port, size, value |
+| 28 | `set_timer` | interrupts, number, nanoseconds |
+| 29 | `set_share` | shares, number, amount |
+| 30 | `use_share` | thread, shares, number |
+| 31 | `time_used` | shares, number |
+| 32 | `connect_device` | devices, place, space |
 | 0xd000 | `debug_write` | one byte |
 | 0xd001 | `debug_exit` | 0 for success, anything else for failure |
 
@@ -83,7 +88,7 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 
 `r12` becomes 0 so that a server that calls `reply_recv` in a loop does not send a capability by accident. A call ignores the registers for parts that it does not have, such as the label for `recv`.
 
-`wait` returns the bits in `rdi`, and `port_in` the value that it has read. `message_of` returns the address in `rdi` and the value in `rsi`.
+`wait` returns the bits in `rdi`, `port_in` the value that it has read, and `time_used` the time in nanoseconds. `message_of` returns the address in `rdi` and the value in `rsi`.
 
 ## Errors
 
@@ -118,10 +123,15 @@ If the call fails, only `rax` changes. After `send` and `reply`, too.
 | 27 | `OutOfRange` |
 | 28 | `InvalidInterrupt` |
 | 29 | `NotificationInUse` |
+| 30 | `InvalidAmount` |
+| 31 | `NoIommu` |
+| 32 | `NotConnected` |
+| 33 | `InvalidDevice` |
+| 34 | `TooManyDevices` |
 
 ## The first program
 
-The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it, with priority 63, the highest. When it starts:
+The bootloader loads the first program from the disc together with the kernel. It is an ELF file, the usual format of programs on Linux, with fixed addresses from `0x1000` up to `0x7fff_0000_0000`. The kernel builds one Thread for it, with priority 63, the highest. The Thread uses no [share](processor-time.md), so whoever gets one later comes before it. When it starts:
 
 - `rdi` holds the address of the **boot information**, two Pages in a row that the program can only read.
 - `rsp` points to the end of a stack of 64 KiB, and is a multiple of 16. A compiled function expects 8 less than that, as after a `call`, so a program starts with a few instructions of its own. The Page below the stack is not mapped, so using too much stack is a fault.
@@ -141,7 +151,9 @@ Its CapTable has one slot for every 4 KiB of RAM, rounded down to a power of two
 | 3 | Its AddressSpace |
 | 4 | Interrupts, for all numbers |
 | 5 | Ports, for all ports |
-| 6 and up | One Untyped for each block of free RAM, largest first. At most 200, and the smallest are left out |
+| 6 | [Shares](processor-time.md), for all numbers |
+| 7 | [Devices](device-spaces.md#connecting-a-device), for all places |
+| 8 and up | One Untyped for each block of free RAM, largest first. At most 200, and the smallest are left out |
 | After those | One Untyped for each block of device memory, by address. At most 150, and the smallest are left out |
 
 The remaining slots are empty.
@@ -154,7 +166,7 @@ Every field is a 64-bit number, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6c6f_634f_5300_0004`: "locOS" and the version of this layout |
+| `magic` | `0x6c6f_634f_5300_0006`: "locOS" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
@@ -163,6 +175,7 @@ Every field is a 64-bit number, in this order:
 | `archive_size` | Its size in bytes, or 0 |
 | `clock_rate` | How often the processor's counter counts in one second. Programs read it with `rdtsc`. The number comes from the processor, or from a measurement of 10 ms, which is not exact. It is never 0: the kernel does not start if it cannot find out |
 | `clock_is_steady` | 1 if the processor promises that the counter always runs at the same speed ("invariant TSC"). Otherwise 0 |
+| `iommu` | What limits [the reach of devices](device-spaces.md): 0 for nothing, 1 for an IOMMU of AMD, 2 for one of Intel |
 | `pci` | 3 numbers that say where [the settings of the PCI devices](#the-settings-of-pci-devices) are. All are 0 if the firmware does not say it |
 | `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
 | `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
@@ -170,11 +183,11 @@ Every field is a 64-bit number, in this order:
 
 The rest of the two Pages is 0.
 
-The Untyped at position 0 of `untyped` is in slot 6, the next one in slot 7, and so on. Those of device memory follow: the first is in slot 6 + `untyped_count`.
+The Untyped at position 0 of `untyped` is in slot 8, the next one in slot 9, and so on. Those of device memory follow: the first is in slot 8 + `untyped_count`.
 
-The physical addresses are for drivers whose devices read and write RAM. `retype` places objects in order, so a server can work out where each of its Pages is. The addresses give no access to anything.
+The physical addresses are for drivers whose devices read and write RAM without an IOMMU. `retype` places objects in order, so a server can work out where each of its Pages is. The addresses give no access to anything.
 
-**Example:** a computer with 512 MiB might give `untyped_count` 9 and an `untyped` that starts with the pairs (`0x1000_0000`, 28), (`0x800_0000`, 27). Slot 6 then holds an Untyped of 2^28 bytes, which is 256 MiB. Slot 15 holds the first one of device memory.
+**Example:** a computer with 512 MiB might give `untyped_count` 9 and an `untyped` that starts with the pairs (`0x1000_0000`, 28), (`0x800_0000`, 27). Slot 8 then holds an Untyped of 2^28 bytes, which is 256 MiB. Slot 17 holds the first one of device memory.
 
 ### The archive
 

@@ -1,10 +1,10 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 3.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 4.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), an environment as text, handing over a running program to another creator, and a file with settings: the largest number of programs, and which program gets which ports and interrupts. For now, ports, interrupts and device memory are in the code of `init`. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. **Nothing limits processor time:** Threads of one priority take turns, so a program with 100 busy children gets about 100 times as many turns as one without.
+**Not done:** several Threads in one program, copying a running program (`fork`), an environment as text, handing over a running program to another creator, and a file with settings: the largest number of programs, and which program gets which ports and interrupts. For now, ports, interrupts and device memory are in the code of `init`. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. Only `init` can give [processor time](#processor-time) to a program. A program cannot divide its own among those that it starts.
 
 ## The life of a program
 
@@ -41,6 +41,25 @@ So a family never has more than the limit of its first program.
 | 6 ends, and 7 with it | 1,000, until both are gone | |
 | Both are gone | 80 for the result of 6 | |
 | 5 asks for the result | 0 | |
+
+### Processor time
+
+Each program uses one [share](processor-time.md) of the processor's time. The amounts are in thousandths:
+
+| Who | Amount |
+|---|---|
+| The root program | 50 |
+| `init` | 20 |
+| Programs that get one from `init` with [`give_share`](#give_share) | At most 920 together |
+| Nobody. The kernel itself needs some time | 10 |
+
+**A program that has got no share uses that of its creator.** So a shell and all that is started from it have one share together, however many programs that are. A program can go on when the share is used up, but only with time that nobody else with some share left wants.
+
+The share of a program ends with it, when its family is stopped and it is cleaned up itself. Then `init` can give the amount to another one.
+
+**When the root program works for somebody,** [the client pays](processor-time.md#requests). What it does after its answer, such as cleaning up after a family, counts for the root program itself.
+
+**Only `init` hands out shares,** because each new amount for a share also starts it afresh. If every program could take a part of its own share for others and get it back, it could have more than its amount by doing that all the time.
 
 ### What a program starts with
 
@@ -82,7 +101,7 @@ In all three cases, the whole family ends, in two rounds. From the start on, the
 
 1. It takes back all capabilities that it has given to the program, with every copy.
 2. It takes back the program's services and Endpoint. Whoever waits for an answer gets `Gone`. Until then, others can still connect to the services, and nobody else can offer their names.
-3. It ends its shares, and frees its memory.
+3. It ends its shares of memory and its [share of the processor's time](#processor-time), and frees its memory.
 4. It tells everybody who has asked to [hear of it](#hearing-that-a-program-has-ended).
 
 When the last one is gone, the first program of the family is Ended, and its creator gets its answer if it waits. Nobody gets a result for the others.
@@ -95,7 +114,7 @@ If the root program still keeps a request with the number of the ended program, 
 
 ## Looking at other programs
 
-Normally, a program cannot find out which others run. **The permission `inspect`** lets it do that: [`next_program`](#next_program), [`name_of`](#name_of) and [`memory`](#memory) work only with it. `init` has it. A program that has it can pass it on with [`allow_inspect`](#allow_inspect), and nobody else can. It lets a program look, and change nothing.
+Normally, a program cannot find out which others run. **The permission `inspect`** lets it do that: [`next_program`](#next_program), [`name_of`](#name_of), [`time_of`](#time_of) and [`memory`](#memory) work only with it. `init` has it. A program that has it can pass it on with [`allow_inspect`](#allow_inspect), and nobody else can. It lets a program look, and change nothing.
 
 ## Services
 
@@ -151,10 +170,12 @@ A server does this for its clients, and a client that waits for signals for its 
 | 43 | `0x2_002b` | [`pci_area`](#pci_area) | Says where the settings of the PCI devices are |
 | 44 | `0x2_002c` | [`allow_device_pages`](#allow_device_pages) | Lets a new program have RAM that a device can use |
 | 45 | `0x2_002d` | [`device_is_off`](#device_is_off) | Frees the RAM that a device has used |
+| 46 | `0x2_002e` | [`give_share`](#give_share) | Gives a new program a share of the processor's time |
+| 47 | `0x2_002f` | [`time_of`](#time_of) | Says how much time a program has used |
 
 There is no operation 30 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
-**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `allow_device_pages`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
+**Whose program:** `fill`, `allow`, `give_ports`, `give_interrupt`, `give_memory`, `set_name`, `allow_inspect`, `allow_device_pages`, `give_share`, `begin`, `stop` and `wait` name a program of the caller. If the caller is not its creator, the answer is `NotFound`, whether or not there is such a program.
 
 ## create
 
@@ -375,7 +396,7 @@ The program connects the interrupt itself, with `bind` and a Notification from [
 
 Errors, in order:
 
-1. The number is above 175: `InvalidArgument` with 2.
+1. The number is above 176: `InvalidArgument` with 2.
 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
 3. The caller is not `init`: `NotAllowed`.
 4. The program has this interrupt already: `AlreadyExists`.
@@ -521,6 +542,36 @@ Errors, in order: the program is not one of the caller: `NotFound`. It is not ne
 `init` promises that the device of this program writes to no RAM any more. Then the root program can use the Pages from [`device_pages`](memory-server.md#device_pages) for others. The program has ended, and `wait` can have returned its result already.
 
 Errors, in order: the caller is not `init`: `NotAllowed`. The program had no permission for such Pages, or somebody has called this for it before: `NotFound`. It has not ended yet, with all that belongs to it: `NotAllowed`.
+
+## give_share
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | How many thousandths | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+The new program gets a [share](#processor-time) of its own with this amount. All that it starts use it too.
+
+**Only `init` can do this.** It cannot pass on this permission.
+
+Errors, in order:
+
+1. The amount is not from 1 to 1,000: `InvalidArgument` with 2.
+2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
+3. The caller is not `init`: `NotAllowed`.
+4. The program has a share already: `AlreadyExists`.
+5. All programs with a share would have more than 920 together, or 62 have one: `LimitReached`.
+
+## time_of
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The program | 0 | 0 | 0 |
+| Answer | The program whose share it uses, which can be itself | The amount of that share | How long all programs with this share have run since it was given, in nanoseconds | 0 |
+
+The time includes what servers have done for these programs, and spare time. A new program that has not begun yet already names the share that it will use. For a program that has Ended, or that is Ending and has given back all of its memory, all words are 0, because it uses no share any more.
+
+Errors, in order: the caller does not have `inspect`: `NotAllowed`. There is no such program: `NotFound`.
 
 ## Example
 

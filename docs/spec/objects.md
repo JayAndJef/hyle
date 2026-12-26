@@ -15,12 +15,13 @@ Everything a program can ask the kernel for is a kernel object, and every reques
 | PageTable | 8,192 | Yes | No |
 | AddressSpace | 8,192 | Yes | No |
 | Page | 4,096 | Yes | No |
+| DeviceSpace | 8,192 | Yes | No |
 
 Every object starts at a multiple of its own size.
 
-The first 4,096 bytes of a PageTable or AddressSpace are the entries that the processor reads. The rest says, for each entry, which slot holds the capability that is mapped there.
+The first 4,096 bytes of a PageTable, AddressSpace or DeviceSpace are the entries that the processor or the [IOMMU](device-spaces.md) reads. The rest says, for each entry, which slot holds the capability that is mapped there.
 
-Interrupts and Ports are [capabilities without an object](devices.md#permissions-without-an-object).
+Interrupts, Ports, Shares and Devices are [capabilities without an object](devices.md#permissions-without-an-object).
 
 ### Objects that hold slots
 
@@ -110,7 +111,7 @@ An object is live as long as at least one capability names it. What happens when
 - **Reply:** finished at once. If a Thread waits for its answer, that Thread gets an error.
 - **Endpoint, Notification:** finished at once if no Thread is in its queue, and for an Endpoint, if no Thread waits for the answer to a message that came through it. Otherwise it is **dying**, like a container without slots. The kernel [ends the wait](messages.md#when-waiting-ends-early) of its Threads one at a time, and then finishes it. No other Thread can reach it any more. A Thread that [uses](messages.md#waiting-for-a-message-or-a-signal) a Notification in `recv` is not in its queue. It goes on waiting for messages.
 - **Page:** finished at once. Deleting any capability for a Page, not only the last one, first removes its mapping.
-- **PageTable, AddressSpace:** finished at once. Everything mapped directly in it becomes unmapped. A PageTable is first removed from the table above it.
+- **PageTable, AddressSpace, DeviceSpace:** finished at once. Everything mapped directly in it becomes unmapped. A PageTable is first removed from the table above it.
 - **Container:** it becomes **dying**. The kernel empties its slots one at a time, which can make further objects die. The container is finished when all its slots are empty. A dying Thread never runs again, from the moment its last capability is deleted.
 - **Untyped:** it stops existing. Everything made from it stays live and becomes a child of its parent.
 

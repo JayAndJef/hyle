@@ -23,7 +23,7 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 | `df` | Says how much room there is for files, in KiB |
 | `clear` | Clears the terminal |
 | `echo [-n] [words]` | Prints its arguments, as the built-in one does |
-| `ps` | Lists all programs: number, creator, state, memory and name |
+| `ps` | [Lists all programs](#ps) |
 | `free` | Says how much RAM there is, in KiB |
 | `date` | Prints date and time, in [the time zone of the user](clock.md#zone). `ls -l` uses it too |
 | `sleep seconds` | Waits. Parts of a second are allowed, such as `0.5` |
@@ -43,6 +43,19 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 They compare the [numbers](files.md#look_up) of the files for that.
 
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
+
+## ps
+
+One row for each program, with these columns:
+
+| Column | Shows |
+|---|---|
+| `NUMBER`, `CREATOR` | Its number and that of its creator |
+| `STATE` | `new`, `running`, `ending` or `ended` |
+| `KIB` | Its memory |
+| `SHARE` | Its [share of the processor's time](process-server.md#processor-time) in percent, such as `12.5`. A program without one of its own shows whose share it uses, such as `of 14` |
+| `SECONDS` | How long the programs with this share have run together, such as `3.041`. Empty for a program without one of its own. `SHARE` and `SECONDS` are both empty for a program that has ended |
+| `NAME` | Its name |
 
 ## edit
 

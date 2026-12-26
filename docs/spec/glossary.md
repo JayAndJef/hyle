@@ -13,6 +13,8 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Page** | A 4 KiB object that programs can map, read and write | Frame |
 | **PageTable** | An object that holds part of the map from a program's addresses to Pages | Paging structure |
 | **AddressSpace** | The object at the top of that map. A Thread runs in one | VSpace |
+| **IOMMU** | The part of a computer that limits which RAM a device can reach | The same, SMMU on Arm |
+| **[DeviceSpace](device-spaces.md)** | The AddressSpace of a device | IOSpace |
 | **Map, unmap** | To make a Page or PageTable part of an address space, or to undo that | |
 | **Vector registers** | Wide registers that hold several numbers at once: 16 bytes with SSE, 32 with AVX, 64 with AVX-512 | |
 | **Base of `fs` or `gs`** | An address that the processor adds to every access through `fs` or `gs`. Programs keep the data of one Thread there | |
@@ -48,6 +50,9 @@ The names used in the code and in these pages. The last column gives seL4's name
 | **Combine** | A way to map device memory in which the processor collects writes | Write-combining |
 | **Archive** | A file with other programs, which the bootloader loads and the first program can read | |
 | **Interrupts** | A capability for a range of interrupt numbers | IRQHandler |
+| **Share** | A part of the [processor's time](processor-time.md) that some Threads can count on | Similar to a scheduling context |
+| **Shares** | A capability for a range of shares | |
+| **Covered** | A Thread is covered if the share that pays for it has [time left](processor-time.md#who-runs) | |
 | **Ports** | A capability for a range of I/O ports, a small address space of x86 for devices | IOPort |
 | **Line** | A wire on which a device reports an interrupt | |
 | **Message interrupt** | An interrupt that a device sends by writing a number to a certain address, without a wire | MSI, MSI-X |

@@ -4,20 +4,23 @@ A device driver is an ordinary program. It needs three things from the kernel: t
 
 **Not done:**
 
-- **Nothing limits what a device does by itself.** A device that writes to RAM on its own (DMA) can overwrite any RAM, also the kernel's. A device that sends interrupts as messages can send so many that nothing else runs, or one that stops the computer. So whoever controls such a device must be trusted like the kernel. Hardware that could limit this (an IOMMU) is not used.
-- No call returns the physical address of a Page, which DMA needs. A server can work it out from the [boot information](abi.md#boot-information) and the order in which it has made its Pages. The root program [does this](memory-server.md#device_pages) for drivers.
+- **A device can send so many interrupts as messages that nothing else runs.**
+- **On a computer without an [IOMMU](device-spaces.md), nothing limits what a device does by itself.** A device that writes to RAM on its own (DMA) can overwrite any RAM, also the kernel's, and a message can be one that stops the computer. So whoever controls such a device must be trusted like the kernel.
+- No call returns the physical address of a Page, which DMA needs without an IOMMU. A server can work it out from the [boot information](abi.md#boot-information) and the order in which it has made its Pages. The root program [does this](memory-server.md#device_pages) for drivers.
 - Large Pages.
 
 ## Permissions without an object
 
-Two kinds of capability name a range of numbers instead of an object in RAM:
+Four kinds of capability name a range of numbers instead of an object in RAM:
 
 | Kind | Its numbers | The first program gets |
 |---|---|---|
-| Interrupts | 0 to 175, as below | All of them, in slot 4 |
+| Interrupts | 0 to 176, as below | All of them, in slot 4 |
 | Ports | I/O ports 0 to 65,535 | All of them, in slot 5 |
+| Shares | [Shares of the time](processor-time.md) 0 to 63 | All of them, in slot 6 |
+| Devices | [Places of PCI devices](device-spaces.md#connecting-a-device) 0 to 65,535 | All of them, in slot 7 |
 
-`narrow` makes a copy for a smaller range. So a server that holds all ports can give a driver exactly those of its device. Both kinds can be copied, moved, sent, deleted and revoked like others. They have no rights and no badge. Deleting one changes nothing about the device.
+`narrow` makes a copy for a smaller range. So a server that holds all ports can give a driver exactly those of its device. All four kinds can be copied, moved, sent, deleted and revoked like others. They have no rights and no badge. Deleting one changes nothing about the device or the share.
 
 ## Interrupts
 
@@ -25,7 +28,8 @@ Two kinds of capability name a range of numbers instead of an object in RAM:
 |---|---|
 | 0 to 15 | The numbers that the original PC gave to its devices, such as 0 for the old timer, 1 for the keyboard and 4 for the first serial port. The kernel finds out on which line each one arrives |
 | 16 to 127 | The line with this number at the interrupt controllers for devices (I/O APICs). Most PCI devices use these |
-| 128 to 175 | Messages. A modern PCI device sends one by writing a value to an address, instead of using a line. The driver must first allow it to write to memory by itself |
+| 128 to 175 | Messages. A modern PCI device sends one by writing a value to an address, instead of using a line. The driver must first allow it to write to memory by itself. With an IOMMU, a device sends [only the numbers that it was given](device-spaces.md#interrupts-as-messages) |
+| 176 | [The timer](#the-timer), which is a part of the processor |
 
 **The kernel assumes how a line works:** numbers 0 to 15 report changes and are active high, unless the firmware says otherwise, and the others stay active until served and are active low. Some computers have devices on the first 16 lines that work like the others, without the firmware saying so. Their drivers may never hear of them. A call to choose this does not exist yet.
 
@@ -54,6 +58,21 @@ What comes between the signal and `acknowledge` is not lost: if the device needs
 
 **Several devices can share a line.** Then a server must hold the connection, signal all their drivers, wait until each has served its device, and only then `acknowledge`. One driver that never answers silences the others.
 
+## The timer
+
+The processor has a timer that counts in steps of less than a microsecond. The kernel needs it for turns and shares, and lets one program use it besides. That one can offer pauses and alarms to all others.
+
+- `bind` connects number 176 with a Notification, as for any other.
+- `set_timer(interrupts, 176, nanoseconds)` asks for one signal, at the earliest after this time. A new `set_timer` replaces the old one, and 0 ends it without a signal.
+- The time starts when the kernel is entered for this call. It goes on while the processor sleeps, and while nobody is connected.
+- The signal goes to the Notification that is connected when the time is over. If there is none, no signal comes, also not after a later `bind`. `bind` itself does not change the time.
+- The kernel looks at the timer before it handles a call. So a time that is over still gives its signal, even if the call is the next `set_timer`.
+- `acknowledge` is not needed and does nothing: each `set_timer` brings at most one signal.
+- The signal can come later than asked for, but never earlier. It comes when the kernel is entered next, which the timer brings about.
+- The longest time is one hour. A longer one counts as one hour, so a program that waits longer must ask again.
+
+**Example:** a clock has Interrupts 176 to 176 in slot 21, and a Notification with badge 1 in slot 22. After `bind(0:21, 176, 0:22)`, a client wants to sleep for 3 ms, and another one for 5 ms. The clock calls `set_timer(0:21, 176, 3_000_000)` and waits. After the signal, it wakes the first client and asks for what is left of the 5 ms, which is at most 2 ms.
+
 ## Ports
 
 `port_in` and `port_out` read or write 1, 2 or 4 bytes at a port. The kernel only checks that all ports touched are in the range. **It does not check what the access does.** Some ports control the whole computer: with all of them, a program can restart it, or change what the interrupt controller does. So a server should hand out narrow ranges, and know what each port does: the keyboard's port 0x64 can restart the computer too. `port_in` returns a number whose upper bits are 0.
@@ -66,7 +85,9 @@ The first program gets Untypeds of **device memory** for the physical addresses 
 |---|---|
 | RAM that is free, that the kernel or the bootloader uses, or that is broken | No |
 | The registers of the interrupt controllers, and 1 MiB from `0xfee0_0000` on, where a write is an interrupt message | No |
-| The firmware's tables and its own RAM | Yes. The kernel does not need them after boot |
+| The registers of every IOMMU that the firmware names, also if the kernel does not use it. Whoever reaches them could switch it off | No |
+| Areas that [the firmware needs a device to reach](device-spaces.md#what-the-firmware-asks-for) | No |
+| The firmware's tables and its own RAM otherwise | Yes. The kernel does not need them after boot |
 | Everything else that the processor can address, up to 2^47 | Yes |
 
 - The kernel never reads, writes or clears device memory.
