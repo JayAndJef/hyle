@@ -8,6 +8,7 @@
 //! | `src/config.rs` | Reading the settings of the system and of the user |
 //! | `src/search.rs` | Which disk is used: only the decisions, without a system call |
 //! | `src/disk.rs` | Carrying them out, and starting the driver again after a crash |
+//! | `src/home_stick.rs` | Looking for `/home` on a USB stick, if no other disk holds it |
 //! | `src/usb.rs` | Finding the USB controllers, and starting their drivers |
 //! | `src/devices.rs` | What all drivers have in common: getting a device, and what follows their end |
 //! | `src/kernel_text.rs` | What the kernel has written, as lines for the log |
@@ -40,6 +41,7 @@ mod config;
 mod crashes;
 mod devices;
 mod disk;
+mod home_stick;
 mod kernel_text;
 pub mod plan;
 pub mod search;
@@ -57,13 +59,13 @@ use partitions::Id;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::memory::{DeviceRange, Limit};
 use protocol::programs::{
-    Amount, Ending, Interrupt, PciArea, PortRange, PowerOff, Priority, Screen,
+    Amount, Ending, Interrupt, PciArea, Permission, PortRange, PowerOff, Priority, Screen,
 };
 use protocol::start_page::{Stream, Streams};
 use protocol::terminal::{INPUT, OUTPUT, TerminalNumber};
 use protocol::{
     Error, Failure, Name, ProgramNumber, clock, disk as disk_service, files, keyboard, log, pci,
-    screen, terminal,
+    screen, terminal, usb_devices,
 };
 use runtime::calls::SystemCalls;
 use runtime::files::Files;
@@ -77,6 +79,7 @@ use config::{Resources, SYSTEM_FILE, User};
 use crashes::Crashes;
 use devices::Devices;
 use disk::Disk;
+use home_stick::HomeStick;
 use plan::{COUNT, Driver, Program, UsbNumber};
 use usb::Usb;
 
@@ -441,6 +444,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
 
     /// Returns the priority of a program.
     fn priority(&self, program: Program) -> u64 {
+        // Both servers of the drivers for USB have the same, so one rule in `settings` is enough.
+        let program = if self.is_stick_disk(program) {
+            Program::Stick
+        } else {
+            program
+        };
         // Every program has an entry.
         self.resources(program).map_or(1, |entry| entry.priority)
     }
@@ -452,8 +461,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     }
 
     /// Returns whether a program must end with another one. `files` cannot go on if the driver
-    /// ends while it looks for its file system, because it looks only once.
+    /// ends while it looks for its file system, because it looks only once. When `stick-disk`
+    /// serves, it goes on without `pci`: only its stick is gone.
     fn needs(&self, program: Program, other: Program) -> bool {
+        if program == Program::Disk && matches!(self.disk.stick, HomeStick::Serves) {
+            return false;
+        }
         let is_looking = self.files.has_disk && !self.files.has_answered;
         program.needs(other) || (program == Program::Files && other == Program::Disk && is_looking)
     }
@@ -477,6 +490,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             self.has_lost = true;
             self.note_end(program, ending);
             self.stop_dependents(program);
+            self.check_search_for_stick();
         }
     }
 
@@ -490,6 +504,17 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if program == Program::Disk && self.has_disk_changed(ending) {
             self.note("ERROR the disk has changed, so nvme is not started again");
             self.give_up(program);
+            return;
+        }
+        if self.is_stick_disk(program) {
+            // During the search, `check_search_for_stick` follows.
+            if !self.disk.stick.is_looking() {
+                self.note(
+                    "ERROR somebody could have changed the stick with /home, so stick-disk is not \
+                     started again",
+                );
+                self.give_up(program);
+            }
             return;
         }
         let is_crash = match program {
@@ -621,6 +646,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             {
                 return true;
             }
+            // This comes after the drivers for USB, because `stick-disk` waits for them.
+            if program == Program::Files && self.disk.stick.is_looking() && !self.await_stick() {
+                return true;
+            }
             let is_wanted = self
                 .state(program)
                 .is_some_and(|state| state.number.is_none() && !state.is_given_up);
@@ -712,7 +741,19 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let own_file = self.file_of(program);
         let file = self.archive.file(own_file).ok_or(Problem::NoFile)?;
         let mut services = Vec::new();
-        program.services(|name, permission| services.push((name, permission)));
+        let mut add = |name, permission| services.push((name, permission));
+        match program {
+            Program::Disk => self.disk.driver().services(add),
+            Program::Usb(number) => {
+                program.services(&mut add);
+                if self.usb.asks_stick_disk(number)
+                    && let Some(name) = Name::new(usb_devices::DISKS_SERVICE)
+                {
+                    add(name, Permission::Connect);
+                }
+            }
+            _ => program.services(add),
+        }
         let pages = self.pages(program);
         let loaded = self.root.load(
             file,
@@ -780,6 +821,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
 
     /// Returns the interrupts of a program.
     fn interrupts(&self, program: Program) -> Vec<u64> {
+        if self.is_stick_disk(program) {
+            // `disk.interrupts` is for the driver of a device.
+            return Vec::new();
+        }
         let entry = self.resources(program);
         let numbers = entry
             .into_iter()
@@ -814,6 +859,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 let [address, first, count, _] = self.pci_area.ok_or(Error::NotFound)?.words();
                 Vec::from([format!("area={address},{first},{count}")])
             }
+            Program::Disk if self.is_stick_disk(program) => self.stick_disk_settings(),
             Program::Disk => {
                 let interrupts = self.interrupts(program).into_iter().take(1);
                 let first = interrupts.map(|number| format!("interrupt={number}"));
@@ -823,8 +869,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             Program::Usb(number) => {
                 let interrupts = self.interrupts(program).into_iter();
                 let interrupt = interrupts.map(|number| format!("interrupt={number}"));
+                // Without the last one, a driver never asks `stick-disk`.
+                let disks = self.usb.asks_stick_disk(number);
+                let disks = disks.then(|| String::from("disks=yes"));
                 let number = format!("number={}", number.get());
-                [number].into_iter().chain(interrupt).collect()
+                let words = [number].into_iter().chain(interrupt);
+                words.chain(disks).collect()
             }
             Program::Files => {
                 let pages = self.pages(program);
@@ -858,7 +908,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if let Some(time) = self.time(program) {
             root.give_share(number, Amount::new(time).ok_or(Failure::Malformed)?)?;
         }
-        if let Some(ports) = self.resources(program).and_then(|entry| entry.ports) {
+        let ports = self.resources(program).and_then(|entry| entry.ports);
+        // `disk.ports` is for the driver of a device too.
+        if let Some(ports) = ports.filter(|_| !self.is_stick_disk(program)) {
             let range = PortRange::new(ports.first(), ports.count());
             root.give_ports(number, range.ok_or(Failure::Malformed)?)?;
         }
@@ -873,6 +925,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 let range = DeviceRange::new(area.address, pages);
                 root.give_memory(number, range.ok_or(Failure::Malformed)?)?;
             }
+            Program::Disk if self.is_stick_disk(program) => {}
             Program::Disk => self.hand_over_disk(number)?,
             Program::Usb(controller) => self.hand_over_controller(controller, number)?,
             Program::Power => {
@@ -1023,6 +1076,16 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Waits until a server offers its service, for so many thousandths of a second at most.
     /// Returns `false` if it ends before that, or takes too long.
     fn wait_for(&mut self, program: Program, patience: u64) -> bool {
+        self.wait_until(program, patience, |init| init.answers(program))
+    }
+
+    /// Does the same until `is_ready` says so.
+    fn wait_until(
+        &mut self,
+        program: Program,
+        patience: u64,
+        is_ready: impl Fn(&Self) -> bool,
+    ) -> bool {
         let priority = self.priority(program);
         self.system.settle(priority);
         let end = self.system.milliseconds().saturating_add(patience);
@@ -1031,7 +1094,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             if !self.is_still_there(program) {
                 return false;
             }
-            if self.answers(program) {
+            if is_ready(self) {
                 return true;
             }
             // By the clock, because a pause can take longer: a program that computes without end

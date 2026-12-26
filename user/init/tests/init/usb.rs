@@ -95,6 +95,7 @@ impl World {
             assert!(last.is_reset() && last.code == Some(0), "{last:?}");
         }
         let behaviour = notes.usb.get(&place).copied().unwrap_or(GOOD);
+        let asks_stick_disk = run.words.contains(&"disks=yes".to_owned());
         notes.usb_runs.push(run);
         let other = notes.ends_at_usb_reset.take_if(|_| is_reset);
         let another = notes.ends_with_usb_reset.take_if(|_| is_reset);
@@ -102,6 +103,9 @@ impl World {
         if let Some(other) = other {
             // This one hangs, so that the end of the other one comes first.
             return self.end(other, PANICKED);
+        }
+        if asks_stick_disk {
+            self.ask_stick_disk(program);
         }
         let act = if is_reset {
             behaviour.reset

@@ -14,7 +14,7 @@ fn end_stick(world: &World, init: &mut InitOnPaper, code: u64) {
 }
 
 /// The services that a program may use, and whether it can offer them.
-fn services(world: &World, name: &str) -> Vec<(String, bool)> {
+pub fn services(world: &World, name: &str) -> Vec<(String, bool)> {
     let program = world.running()[name];
     let root = world.root.server();
     let names = root.names(program).iter();

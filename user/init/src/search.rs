@@ -201,6 +201,45 @@ impl Finder {
     }
 }
 
+/// Returns the setting that tells `stick-disk` which partition is meant, if a stick can hold `/home`.
+/// `reason` is why no other disk is used.
+///
+/// An NVMe disk that has not said what is on it could be the right one. So a stick counts only if
+/// there is none, or if none of them fits for certain.
+///
+/// # Examples
+/// ```
+/// use init::search::{Reason, stick_setting};
+/// use partitions::Id;
+/// use settings::DiskPartition;
+///
+/// let id = Id::parse("5d1c0a2e-0000-4000-8000-000000000000").unwrap();
+/// let find = |reason| stick_setting(DiskPartition::NotSet, Some(id), reason);
+/// assert_eq!(find(Reason::NoneFits).unwrap(), format!("boot-disk={id}"));
+/// assert_eq!(find(Reason::Unreadable), None);
+/// ```
+#[must_use]
+pub fn stick_setting(
+    setting: DiskPartition,
+    boot_disk: Option<Id>,
+    reason: Reason,
+) -> Option<String> {
+    match reason {
+        Reason::NoVirtio | Reason::NoNvme | Reason::NoneFits => {}
+        Reason::WrongSetting
+        | Reason::UnknownDisk
+        | Reason::UnknownSetting
+        | Reason::NoDriver
+        | Reason::Unreadable
+        | Reason::SeveralFit => return None,
+    }
+    match setting {
+        DiskPartition::Is(id) => Some(format!("partition={id}")),
+        DiskPartition::NotSet => boot_disk.map(|id| format!("boot-disk={id}")),
+        DiskPartition::Wrong | DiskPartition::Unknown => None,
+    }
+}
+
 /// What a driver is started for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
