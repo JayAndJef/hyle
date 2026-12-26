@@ -67,8 +67,8 @@ Everything on this page holds there too, with these differences:
 
 - **[Names](stick.md#names) are the same if only the case differs.** Some characters are not allowed: `NotAllowed`. The server keeps and compares only paths as they are written on the stick, which [`look_up`](stick.md#result) returns, also for the folder in which something new gets its name. So `/usb/A` and `/usb/a` count as the same folder for `admit_to`, for what is open, and for what lies in what.
 - **When the answer comes, the change is stored, but not in one step.** If the stick is pulled out before, a part can be there. If `rename` replaces a file, that one can be gone, and the other one still has its old name.
-- **What is open cannot be removed, renamed, replaced or lie in a folder that is renamed:** `NotAllowed`.
-- **Nothing can be renamed from `/usb` to another place or back:** `OtherPlace`. Then `mv` says that the file must be copied. `/usb` itself can be neither removed nor renamed.
+- **What is open cannot be removed, renamed, replaced or lie in a folder that is removed, renamed or replaced:** `NotAllowed`, which counts before `NotEmpty`.
+- **Nothing can be renamed from `/usb` to another place or back:** `OtherPlace`. Then `mv` says that the file must be copied. `/usb` itself can be neither removed nor renamed: `NotAllowed`, or `OtherPlace` if the new path is outside of it.
 - **If a path leads through `/usb`, the server removes `.` and `..` with the name before it first,** and only then looks whether the folders exist. So `/usb/x/../a` is `/usb/a`, whether there is a folder `x` or not. As everywhere, `..` stops at the top folder of the program.
 - `rename` does not look whether something in a folder gets too long a path. It cannot be reached then until the folder has a shorter one.
 - A file has less than 4 GiB. Beyond that, `write` takes what fits, or fails with `Full`.

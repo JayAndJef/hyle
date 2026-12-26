@@ -8,7 +8,7 @@
            protocol 15      └───────┘  protocol 16
 ```
 
-An arrow goes from the client to its server. The left side is in [Devices on USB for other programs](usb-devices.md), and this page specifies the right side: the service `stick`, protocol 16, version 1. The other service has a name of its own, `usb-devices`. Whoever speaks one of the two protocols cannot use the other one.
+An arrow goes from the client to its server. The left side is in [Devices on USB for other programs](usb-devices.md), and this page specifies the right side: the service `stick`, protocol 16, version 1. The other service has a name of its own, `usb-devices`. Whoever speaks one of the two protocols cannot use the other one: `buffer` and `listen` fail there with `NotAllowed`.
 
 **Why it is a program of its own:** what is on a stick can come from anywhere, and can be damaged or made to do harm. If reading it crashes something, only `stick` ends, and the files in `/home` are not touched.
 
@@ -29,7 +29,7 @@ It then looks for the file system, and uses the first that it finds:
 2. If sector 0 has a table of the kind MBR, the first partition with the type 1, 4, 6, `0x0b`, `0x0c`, `0x0e` or `0x83` whose first sector begins a FAT file system. `0x83` means Linux, and `fdisk` there gives it to every new partition.
 3. If the type in the MBR is `0xee`, the table is a [GPT](partitions.md). Then it is the first partition of the type `ebd0a0a2-b9e5-4433-87c0-68b6b72699c7` ("basic data") or `0fc63daf-8483-4772-8e79-3d69d8477de4` ("Linux filesystem") whose first sector begins a FAT file system. The rules for a valid table are those for [Hyle's own partition](partitions.md). The partition for EFI does not count, because it can hold the files that start a computer.
 
-A partition must lie inside the stick, and the file system inside the partition. **Every write is checked against these limits once more** before it becomes a command. So `stick` never changes anything outside of this file system, and nothing at all on a stick where it finds none.
+**If two partitions share sectors, `stick` does not use the stick at all,** whichever kind of table it has. Writing to one of them could destroy the other. A partition must lie inside the stick, and the file system inside the partition. **Every write is checked against these limits once more** before it becomes a command. So `stick` never changes anything outside of this file system, and nothing at all on a stick where it finds none.
 
 **A changed card is another stick.** Some readers stay connected when somebody changes the card, and only the next command fails, with the sense key 6 and the code `0x28`, or with 2 and `0x3a` if there is none. Then this stick is gone, and nothing that `stick` still has in RAM is written any more. It looks at the device again as if it had arrived now.
 
@@ -37,9 +37,9 @@ A partition must lie inside the stick, and the file system inside the partition.
 
 ## When something is stored
 
-**When the answer to a request comes, everything that it has changed is on the stick.** `stick` has written the data, the entry in the folder and the table, in the order in which the library gives them, and has told the stick to store its cache. It joins only writes that directly follow each other in time and on the stick. Some sticks do not know the command for the cache, and that is no error. If one does not answer it in time, `stick` resets it and never sends the command again. So a stick can be pulled out as soon as the last program that has written to it has ended.
+**When the answer to a request comes, everything that it has changed is on the stick.** `stick` has written the data, the entry in the folder and the table, in the order in which the library gives them, and has told the stick to store its cache. It joins only writes that directly follow each other in time and on the stick. Some sticks do not know the command for the cache, and that is no error. If one does not answer it in time, or refuses it in a way that needs a reset, twice in a row, `stick` resets it and never sends the command again. So a stick can be pulled out as soon as the last program that has written to it has ended.
 
-**1 second after the last change, `stick` also marks the file system as clean,** if it was so before, and if no write has failed since: a part of that write can be on the stick. If the stick is pulled out before that, or the computer is switched off, another computer may offer to check it. Nothing is lost then.
+**Before the first change, `stick` marks the file system as not clean,** and waits until the stick has stored that. So a stick that was pulled out too early always says so. **1 second after the last change, `stick` also marks the file system as clean,** if it was so before, and if no write has failed since: a part of that write can be on the stick. If the stick is pulled out before that, or the computer is switched off, another computer may offer to check it. Nothing is lost then.
 
 **If a stick is pulled out while something is written,** the request fails with `DiskFailed`. FAT has no protection against this: the file that was being written can be incomplete, and some room can be lost until another computer checks the stick. The other files usually stay as they are. That is not certain, because a stick that loses its power while it writes can damage what lies next to it.
 
@@ -64,7 +64,7 @@ Each command has up to three parts: 31 bytes with the command, the data, and 13 
 | The data is refused | Clears this endpoint, and receives the status |
 | The status is refused | Clears the endpoint, and receives it once more. If that fails too, it recovers |
 | The status has not exactly 13 bytes, or the wrong signature or number | Recovers |
-| The status is 2, which means that both sides have lost step | Recovers |
+| The status is 2, which means that both sides have lost step, or above that, which means nothing | Recovers |
 | The status is 1 | Asks for the reason with REQUEST SENSE |
 | The status is 0, but less has moved than ordered | A command to read or write has failed. A stick that says so for a complete answer to INQUIRY does not count right, and `stick` then ignores this number |
 
