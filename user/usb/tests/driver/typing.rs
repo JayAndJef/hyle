@@ -3,7 +3,7 @@
 
 use protocol::Error;
 
-use crate::bus::{Device, Speed};
+use crate::bus::{Device, Speed, Trick};
 use crate::paper::Build;
 use crate::world::Computer;
 
@@ -314,4 +314,23 @@ fn a_driver_with_nothing_to_do_sleeps() {
     computer.wait(100_000);
     assert_eq!(computer.calls, calls);
     assert_eq!(computer.world.get().alarms, alarms);
+}
+
+#[test]
+fn a_device_gets_its_turn_when_the_clock_is_back() {
+    let mut computer = computer(&[5]);
+    let mut silent = Device::keyboard();
+    silent.tricks.insert(3, Trick::Never);
+    computer.plug(&[6], silent);
+    computer.wait(50);
+    computer.plug(&[7], Device::keyboard());
+    computer.wait(500);
+    // While the driver has no clock, the first one goes. So nothing has a time any more.
+    computer.world.get().end_clock();
+    computer.pull(&[6]);
+    computer.wait(1_000);
+    assert!(computer.usb.misses_clock());
+    computer.world.get().has_clock = true;
+    computer.wait(500);
+    computer.try_keyboard(&[7]);
 }

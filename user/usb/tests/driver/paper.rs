@@ -295,14 +295,20 @@ pub struct Paper {
     pub commands_done: Vec<(u32, u8, u8)>,
     /// Every request, with the way to the device.
     pub requests: Vec<(Way, [u8; 8])>,
-    /// Every report that has arrived, with the number of the device.
-    pub reports: Vec<(u64, Vec<u8>)>,
+    /// Every report that has arrived: from where, the number of the device and of its reset, and
+    /// the bytes.
+    pub reports: Vec<(Way, (u64, usize), Vec<u8>)>,
     /// Whether the driver has asked for the reset, and how often it was over.
     pub resets: usize,
     /// How long requests take.
     pub request_time: u64,
     /// How often the driver has written a register.
     pub writes: usize,
+    /// Whether a hub can say something wrong about its ports.
+    pub has_lying_hub: bool,
+    /// If it is there, the controller does nothing by itself any more, and checks nothing. Its
+    /// ports show these values, one after the other, and then nothing.
+    pub ghosts: Option<VecDeque<u32>>,
 }
 
 fn long(low: u32, high: u32) -> u64 {
@@ -376,6 +382,8 @@ impl Paper {
             resets: 0,
             request_time: 300,
             writes: 0,
+            has_lying_hub: false,
+            ghosts: None,
             build,
         }
     }
@@ -567,6 +575,21 @@ impl Paper {
         }
     }
 
+    /// Lets it only do what a test says from now on.
+    pub fn haunt(&mut self, ports: Vec<u32>) {
+        self.ghosts = Some(ports.into());
+        self.owned.clear();
+        self.actions.clear();
+    }
+
+    /// Writes bytes into the RAM of the driver, if there is any.
+    pub fn scribble(&self, address: u64, bytes: &[u8]) {
+        let cells = self.root.server().device_pages(address);
+        for (cell, byte) in cells.into_iter().flatten().zip(bytes) {
+            cell.set(*byte);
+        }
+    }
+
     /// The list of capabilities: one of the maker, the firmware, USB 3, and USB 2.
     fn read_capability(&self, word: usize) -> u32 {
         let build = &self.build;
@@ -595,7 +618,7 @@ impl Paper {
         list[word]
     }
 
-    fn read_operational(&self, place: u64) -> u32 {
+    fn read_operational(&mut self, place: u64) -> u32 {
         if self.status & NOT_READY != 0 {
             assert!(place <= 4, "the controller is not ready");
         }
@@ -606,6 +629,9 @@ impl Paper {
             0x38 => self.configuration,
             0x400.. => {
                 assert_eq!(place % 16, 0, "nobody needs the other registers of a port");
+                if let Some(ghosts) = &mut self.ghosts {
+                    return ghosts.pop_front().unwrap_or(POWER);
+                }
                 self.ports[(place - 0x400) as usize / 16].bits
             }
             _ => panic!("nobody needs to read the operational register {place:#x}"),
@@ -623,6 +649,9 @@ impl Paper {
             return;
         }
         let place = address - REGISTERS;
+        if self.ghosts.is_some() && !(0x2038..0x2040).contains(&place) {
+            return;
+        }
         let operational = self.operational();
         let is_stopped = self.status & HALTED != 0;
         match place {
@@ -784,7 +813,7 @@ impl Paper {
         self.configuration = 1 << 12;
         for port in &mut self.ports {
             // Section 4.19.1.1: whatever is there appears as new.
-            port.bits = port.bits & (LIGHT | WAKES);
+            port.bits &= LIGHT | WAKES;
             if !self.build.switches_power {
                 port.bits |= POWER;
             }
@@ -802,9 +831,9 @@ impl Paper {
     fn begin(&mut self) {
         assert_eq!(self.command & 0b1100, 0b0100, "only its own interrupts");
         assert!(self.resets > 0, "it was not reset");
-        assert_eq!(
-            self.own_message.is_none(),
-            self.table[3] & 1 == 0,
+        let has_table = self.table[3] & 1 == 0;
+        assert!(
+            self.own_message.is_none() == has_table,
             "either the settings or the table"
         );
         if self.own_message.is_none() {
@@ -1426,8 +1455,9 @@ impl Paper {
         (added, contexts.collect())
     }
 
-    /// Checks what the driver says about the device as a whole (section 6.2.2).
-    fn check_slot(&mut self, way: &Way, context: [u32; 8], last: u8) {
+    /// Checks what the driver says about the device as a whole (section 6.2.2). `id` is its number
+    /// if it has an address.
+    fn check_slot(&mut self, way: &Way, id: Option<u64>, context: [u32; 8], last: u8) {
         let [first, second, third, fourth, rest @ ..] = context;
         assert_eq!(
             (fourth, rest),
@@ -1446,7 +1476,9 @@ impl Paper {
         assert_eq!(bits(third, 18, 14), 0);
         let speeds = self.build.speeds.unwrap_or([2, 1, 3]);
         let mut is_there = false;
-        self.each_reachable(&mut |other, _| is_there |= other == way);
+        self.each_reachable(&mut |other, device| {
+            is_there |= other == way && id.is_none_or(|id| device.id == id);
+        });
         if !is_there {
             // Another device can have taken its place. The command fails then.
             return;
@@ -1484,7 +1516,7 @@ impl Paper {
         let (added, contexts) = self.read_input(input);
         assert_eq!(added, 0b11);
         let way = Self::way(contexts[0]);
-        self.check_slot(&way, contexts[0], 1);
+        self.check_slot(&way, None, contexts[0], 1);
         assert_eq!(bits(contexts[0][0], 26, 1), 0, "it is no hub yet");
         assert!(!self.slots[&slot].is_addressed, "it has an address");
         let endpoint = Self::read_control(contexts[1]);
@@ -1508,6 +1540,10 @@ impl Paper {
                 new.push((way.clone(), device.id));
             }
         });
+        if new.len() > 1 && self.has_lying_hub {
+            // Whoever believes such a hub cannot know it. Nobody understands two answers at once.
+            return Some(4);
+        }
         assert!(new.len() <= 1, "several devices answer: {new:?}");
         let Some((found, id)) = new.pop() else {
             // Nobody is there.
@@ -1625,7 +1661,8 @@ impl Paper {
         assert!(index > 1 && self.slots[&slot].is_addressed);
         assert_eq!(self.slots[&slot].endpoints.len(), 1, "it has one already");
         let way = self.slots[&slot].way.clone();
-        self.check_slot(&way, contexts[0], index);
+        let id = self.slots[&slot].device;
+        self.check_slot(&way, Some(id), contexts[0], index);
         let [first, second, low, high, fifth, rest @ ..] = contexts[usize::from(index)];
         assert_eq!((first & !(0xff << 16), rest), (0, [0; 3]));
         assert_eq!(second & 0xff, 3 << 1 | 7 << 3, "3 attempts, and the type 7");
@@ -1641,6 +1678,7 @@ impl Paper {
         let is_hub = bits(contexts[0][0], 26, 1) != 0;
         if let Some(device) = self.device(&way)
             && device.id == id
+            && !device.is_vague
         {
             let (number, size, interval) = device.endpoint;
             let interval = u64::from(interval);
@@ -1813,7 +1851,7 @@ impl Paper {
                 let device = self.device(&way).unwrap();
                 let length = u16::from_le_bytes([g, h]);
                 assert!(
-                    packet == device.packet.into() || length <= 8,
+                    device.is_vague || packet == device.packet.into() || length <= 8,
                     "the packets have the wrong length"
                 );
                 device.ask(request, now)
@@ -1838,7 +1876,8 @@ impl Paper {
                 let left = length - bytes.len() as u32;
                 let code = if left == 0 { 1 } else { 13 };
                 self.end_job(slot, index);
-                self.reports.push((id, bytes));
+                let resets = self.device(&way).unwrap().resets;
+                self.reports.push((way, (id, resets), bytes));
                 self.tell_of_job(slot, index, address, code, left);
             }
             // "Babble": more bytes than there is room for.

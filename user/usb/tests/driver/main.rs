@@ -11,6 +11,8 @@ mod bus;
 mod devices;
 mod errors;
 mod getting_ready;
+mod lies;
 mod paper;
+mod random;
 mod typing;
 mod world;
