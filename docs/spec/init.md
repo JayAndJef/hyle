@@ -10,21 +10,23 @@ This page says which programs there are, and what they may do.
 
 In this order, each with the [ports, interrupts and memory](process-server.md#give_ports) of its device. The numbers are those that are built in. [The settings of the system](settings.md#settings-of-the-system) can change them.
 
-| Program | Priority | May connect to | Devices |
-|---|---|---|---|
-| [`log`](log-server.md) | 58 | | Ports 0x3f8 to 0x3ff |
-| [`clock`](clock.md) | 55 | `log` | Ports 0x70 to 0x71, interrupt 8 |
-| [`pci`](pci.md) | 57 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
-| [`disk`](disk.md) | 54 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [RAM for devices](process-server.md#allow_device_pages) |
-| [`files`](files.md) | 52 | `log`, `clock`, `disk` | |
-| [`pipes`](pipes.md) | 51 | `log` | |
-| [`power`](power.md) | 53 | `log` | Port 0xcf9 |
-| [`keyboard`](keyboard.md) | 56 | `log` | Ports 0x60 to 0x64, interrupt 1 |
-| [`screen`](screen.md) | 54 | `log`, `keyboard` | The memory of the screen |
-| [`terminal`](terminal.md), four times | 50 | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
+| Program | Priority | Time | May connect to | Devices |
+|---|---|---|---|---|
+| [`log`](log-server.md) | 58 | 30 | | Ports 0x3f8 to 0x3ff |
+| [`clock`](clock.md) | 55 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
+| [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
+| [`disk`](disk.md) | 54 | 60 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [RAM for devices](process-server.md#allow_device_pages) |
+| [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk` | |
+| [`pipes`](pipes.md) | 51 | 20 | `log` | |
+| [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9 |
+| [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
+| [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
+| [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
+| [`shell`](shell.md), four times | 40 | 125 each | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
 
+- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
+- **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
 - `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
@@ -74,7 +76,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 **A damaged file system can make `files` crash.** `files` looks through the disk before it offers its service, so `init` waits for it, for 30 seconds at most. After that, it stops `files`, and counts this as a crash. If `files` crashes twice before `init` has filled `/bin` and read the settings of the user, `init` starts it with [`disk=no`](files.md#settings), and writes that to the log. So there is a shell also with a damaged disk, which nobody changes then. It does the same if `files` must be started again while `disk` is left stopped.
 
-**The 30 seconds help only if `files` waits for something.** If it computes without end, `init` never gets to look at the time, and no shell appears.
+**This also works if `files` computes without end.** When its share of the time is used up, `init` runs before it.
 
 ## Example
 
