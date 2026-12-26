@@ -803,3 +803,17 @@ A mistake here can destroy somebody's other system, and nothing brings the files
 - **A virtio disk needs no mark,** because somebody has made it for this virtual computer.
 
 *Added in M13.*
+
+## 105. The driver for USB is a client of the keyboard server
+
+The obvious way is that a driver offers the service `keyboard`, and the screen server asks every such driver for keys. Hyle turns that around: [`usb`](../spec/usb.md) tells [`keyboard`](../spec/keyboard.md#key) which keys are pressed.
+
+- **A driver that hangs holds up nobody.** A client waits for its server, so `screen` would stop with a broken driver for USB, and all terminals with it. `keyboard` never waits for `usb`.
+- **A driver can crash without being missed.** The new one connects to `keyboard`, and nobody else has to notice. If `screen` were the client, it would have to find each new driver.
+- **There is one place for layouts,** and one queue for the keys of all keyboards.
+
+The part for keyboards is in `usb` itself, and not in a program of its own. It is small, and a program between the two would cost one more message for each key, and memory and processor time of its own. For sticks that is different, because they need much more code.
+
+**Each controller has a driver of its own,** because a program can have only one device, and because the crash of one does not touch the others. Many computers have two to four controllers.
+
+*Added in M13.*
