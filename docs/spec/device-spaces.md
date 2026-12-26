@@ -6,14 +6,15 @@ Most computers have a part that can prevent this, the **IOMMU.** It lies between
 
 **The kernel uses all IOMMUs of a computer, or none.** It uses them only if, by what the firmware and the hardware say:
 
-- there is one group of buses, and the firmware does not say that a device is without an IOMMU. If the firmware leaves something out, the kernel does not notice
+- there is one group of buses, and the firmware does not say that a device is without an IOMMU. With Intel's, one is there for all devices that no other one names, or else each PCI device that the kernel finds at boot is named. A device that appears later at a place without an IOMMU is not noticed. With AMD's, the kernel does not notice if the firmware leaves a device out
+- the firmware's table is not damaged, and does not contradict itself
 - they read tables with four levels, and accept all addresses below 2^39
 - they can limit interrupts too, and the firmware says where each interrupt controller is
 - they can wait until everything that a device has begun has arrived
 
 Otherwise the kernel writes the reason to the serial port, and `iommu` in the [boot information](abi.md#boot-information) is 0. **Then nothing limits devices:** whoever controls one can reach all RAM with it.
 
-Some IOMMUs of Intel cannot force the accesses of a device through the processor's caches. Usually that is only the one for the built-in graphics chip. A device behind it could read what was in a Page before the kernel cleared it. So such devices stay blocked, and `connect_device` refuses them with `InvalidDevice`.
+Some IOMMUs of Intel cannot force the accesses of a device through the processor's caches. Usually that is only the one for the built-in graphics chip. A device behind it could read what was in a Page before the kernel cleared it. So such devices stay blocked, and `connect_device` refuses them with `InvalidDevice`. If [the firmware needs](#what-the-firmware-asks-for) one of them, it reaches these areas and nothing else. No program ever has a Page there.
 
 **Not done:**
 
@@ -39,6 +40,8 @@ A **DeviceSpace** is an [AddressSpace](address-spaces.md) for a device. It is th
 | Addresses that are refused | From `0x7fff_ffff_f000` on | From `0x80_0000_0000` (512 GiB) on, and `0xfee0_0000` to `0xfeef_ffff`, where a write is an interrupt |
 | The kernel's half | In every one | None |
 
+Both `map_page` and `map_table` refuse these addresses.
+
 **One capability has one mapping,** as always. A driver and its device both need the Page, so the server that maps it uses two copies of the capability.
 
 **When `unmap`, `delete`, `revoke` or `connect_device` returns, the device cannot use the old mapping any more,** and nothing that it has begun with it is still on its way to RAM. So the RAM can be used for something else at once. In the same way, a new mapping works when `map_page` or `connect_device` returns. If an IOMMU does not answer within 100 ms, the kernel stops the computer.
@@ -57,7 +60,7 @@ The permission **Devices** is a [capability without an object](devices.md#permis
 - The kernel keeps a copy of the capability for the DeviceSpace, as a child of the one given. So *revoking* that one ends the connection, and *deleting* it does not. A connection that has ended in this way does not count any more.
 - The connection stays if the capability for the Devices is deleted or revoked.
 - At most 64 devices can be connected.
-- The kernel does not check whether there is a device at the place. It refuses only the places of the IOMMUs and of the interrupt controllers, and those behind an IOMMU that [cannot protect the caches](#what-a-device-can-reach).
+- The kernel does not check whether there is a device at the place. It refuses only the places of the IOMMUs and of the interrupt controllers, those behind an IOMMU that [cannot protect the caches](#what-a-device-can-reach), and with Intel's IOMMUs those that none covers.
 
 **A driver should not get Devices,** not even for its own place. With them, it could connect its device again after a server has ended the connection. So the server that connects the device also calls `message_of`, and tells the driver the result.
 

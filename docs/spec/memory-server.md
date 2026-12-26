@@ -40,7 +40,7 @@ Every program has a limit, in Pages. It is chosen when the program is made. Towa
 
 `usage` returns the sum. It can reach the limit, but never exceed it. The root program also takes about 10 % of the RAM for itself when it starts. No program pays for that.
 
-A program can have at most 128 ranges. At most 32 of them can be shared by other programs, at most 64 can be device memory, and at most 64 [RAM for a device](#device_pages). Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program, is device memory, or is RAM for a device.
+A program can have at most 128 ranges. At most 32 of them can be shared by other programs, at most 64 can be device memory, and at most 63 [RAM for a device](#device_pages). Stack and archive are not among them. Two neighbouring ranges with the same access are one, and are counted as one, unless one of them belongs to another program, is device memory, or is RAM for a device.
 
 ## Operations
 
@@ -179,21 +179,23 @@ If it fails, nothing has changed.
 | Request | How many Pages, 1 to 4 | The address, or 0 for any | 0 | 0 |
 | Answer | The address | The address for the device | 0 | 0 |
 
-Makes a range of RAM that the program can read and write, and that lies in one piece for the device too. A device needs addresses of its own kind: it knows nothing about AddressSpaces. The second address is meant for the device alone, and is a multiple of 4,096 below 2^47. For now it is the physical one, but a driver should not count on that. Only programs with [the permission](process-server.md#allow_device_pages) can use this.
+Makes a range of RAM that the program can read and write, and that lies in one piece for the device too. A device needs addresses of its own kind: it knows nothing about AddressSpaces. The second address is meant for the device alone, and is a multiple of 4,096 below 2^39. If the device [is limited](process-server.md#give_device), nobody else can use it, and it says nothing about where the Pages are. Otherwise it is the physical one. A driver should not count on either. Only programs with [a device](process-server.md#give_device) can use this.
 
 The Pages are there at once, are full of zeros, and count towards the limit like others. They cannot be shared, or copied with `fill`.
 
-**A device can go on writing after its driver has ended.** So the root program does not use these Pages again, neither after `unmap` nor after the end of the program, until `init` says that [the device is off](process-server.md#device_is_off). Until then, they count for nobody, and [`memory`](process-server.md#memory) shows them as used. `unmap` for a part of the range ends all of it.
+**If the device is limited,** the Pages are free at once after `unmap` and after the end of the program, as others are. The device reaches them no more then.
+
+**Otherwise it can go on writing after its driver has ended.** So the root program does not use these Pages again, neither after `unmap` nor after the end of the program, until `init` says that [the device is off](process-server.md#device_is_off). Until then, they count for nobody, and [`memory`](process-server.md#memory) shows them as used. `unmap` for a part of the range ends all of it.
 
 Errors, in order:
 
 1. `pages` is not from 1 to 4: `InvalidArgument` with 1. The address is not valid, or the range would end too high: 2.
-2. The program has no permission: `NotAllowed`.
+2. The program has no device: `NotAllowed`.
 3. Something in the target range is in use: `AlreadyExists`.
-4. The program would have more than its limit, more than 128 ranges, or more than 64 of this kind, together with those that it has ended with `unmap`: `LimitReached`.
+4. The program would have more than its limit, more than 128 ranges, or more than 63 of this kind: `LimitReached`. If the device is not limited, those that it has ended with `unmap` count too.
 5. There is not enough free RAM in one piece: `OutOfMemory`.
 
-**Example:** a driver asks for 1 Page and gets `0x2000_0000_0000` and `0x1f3_7000`. It writes a command to the first address, and tells the disk to read it from the second one.
+**Example:** a driver asks for 1 Page and gets `0x2000_0000_0000` and `0x1000_0000`. It writes a command to the first address, and tells the disk to read it from the second one.
 
 ## usage
 

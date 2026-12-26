@@ -56,7 +56,7 @@ The kernel looks at `table` first: whether that index exists, then what the slot
 | `InvalidInterrupt` | The computer has no such interrupt, or it cannot be used in this way |
 | `NoIommu` | The kernel uses no IOMMU, so it cannot limit devices |
 | `NotConnected` | The device is not connected with a DeviceSpace |
-| `InvalidDevice` | The place belongs to a part of the computer that the kernel needs itself, or its IOMMU cannot limit it safely |
+| `InvalidDevice` | The place belongs to a part of the computer that the kernel needs itself, or no IOMMU can limit it safely |
 | `TooManyDevices` | 64 devices are connected already |
 
 If several apply, the call returns the first one in this order: errors in the numbers it was given, errors of finding its slots in the order they are listed, then the other checks in the order below. A call that returns an error has changed nothing a program can observe. The exceptions are:
@@ -161,7 +161,7 @@ Checks, in order:
 Checks, in order:
 
 1. `address` is as for `map_page`, but need not be a multiple of 4,096: `InvalidAddress`.
-2. `table` holds a PageTable, and `space` an AddressSpace or a DeviceSpace: `EmptySlot`, `WrongKind`, first for `table`.
+2. `table` holds a PageTable, and `space` an AddressSpace or a DeviceSpace: `EmptySlot`, `WrongKind`, first for `table`. For a DeviceSpace, the address is not one of [those that are refused](device-spaces.md#devicespaces): `InvalidAddress`.
 3. The PageTable is not mapped: `AlreadyMapped`.
 4. The PageTable is empty: `TableNotEmpty`.
 5. A level is missing: `AddressInUse` if all three PageTables exist.
@@ -280,7 +280,7 @@ Checks, in order:
 
 1. `devices` holds Devices (`EmptySlot`, `WrongKind`), and `place` is in its range (`OutOfRange`).
 2. The kernel uses an IOMMU: `NoIommu`.
-3. The place is not that of an IOMMU or an interrupt controller, and the IOMMU for it can force accesses through the processor's caches: `InvalidDevice`.
+3. The place is not that of an IOMMU or an interrupt controller, and there is an IOMMU for it, as far as the kernel knows, that can force accesses through the processor's caches: `InvalidDevice`.
 4. If `space` is not 0, it holds a DeviceSpace: `EmptySlot`, `WrongKind`.
 5. If `space` is not 0, the device is connected already, or fewer than 64 are: `TooManyDevices`.
 
