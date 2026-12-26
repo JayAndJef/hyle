@@ -123,6 +123,14 @@ fn wait_for_log(person: &mut Person, text: &str, count: usize) -> Result {
     }
 }
 
+/// Returns how the driver names a port of QEMU. The controllers there have 4 ports for USB 3
+/// first, and then those for USB 2, which the keyboards and hubs use.
+fn in_log(port: &str) -> Result<String> {
+    let (first, rest) = port.split_at(1);
+    let first: u8 = first.parse().map_err(|e| format!("port {port}: {e}"))?;
+    Ok(format!("port {}{rest}", first + 4))
+}
+
 /// Returns how often the log has this text.
 fn count(person: &Person, text: &str) -> Result<usize> {
     Ok(person.machine.serial()?.matches(text).count())
@@ -130,7 +138,7 @@ fn count(person: &Person, text: &str) -> Result<usize> {
 
 /// Plugs in a keyboard, and waits until it works.
 fn plug_keyboard(person: &mut Person, name: &str, port: &str) -> Result {
-    let line = format!("port {port}: a keyboard, ");
+    let line = format!("{}: a keyboard, ", in_log(port)?);
     let before = count(person, &line)?;
     person.control.plug("usb-kbd", name, "usb", port)?;
     wait_for_log(person, &line, before + 1)
@@ -138,7 +146,7 @@ fn plug_keyboard(person: &mut Person, name: &str, port: &str) -> Result {
 
 /// Pulls out a device, and waits until the driver has noticed.
 fn pull_out(person: &mut Person, name: &str, port: &str) -> Result {
-    let line = format!("port {port}: gone");
+    let line = format!("{}: gone", in_log(port)?);
     let before = count(person, &line)?;
     person.control.pull_out(name)?;
     wait_for_log(person, &line, before + 1)
@@ -166,7 +174,7 @@ fn held_key(person: &mut Person) -> Result {
 /// at the same port and at another one.
 fn unplugged(person: &mut Person) -> Result {
     person.expect("echo ready", &["ready"])?;
-    let gone = "port 1: gone";
+    let gone = &format!("{}: gone", in_log("1")?);
     let before = count(person, gone)?;
     // Shift is still down when the keyboard is gone.
     person.control.press(&["shift", "a"])?;
@@ -184,11 +192,19 @@ fn unplugged(person: &mut Person) -> Result {
 /// Keyboards behind one hub and behind two. If the first hub is gone, everything behind it is too.
 fn hubs(person: &mut Person) -> Result {
     person.control.plug("usb-hub", "hub", "usb", "2")?;
-    wait_for_log(person, "port 2: a hub with 8 ports, ", 1)?;
+    wait_for_log(
+        person,
+        &format!("{}: a hub with 8 ports, ", in_log("2")?),
+        1,
+    )?;
     plug_keyboard(person, "near", "2.5")?;
     person.expect("echo near", &["near"])?;
     person.control.plug("usb-hub", "inner", "usb", "2.1")?;
-    wait_for_log(person, "port 2.1: a hub with 8 ports, ", 1)?;
+    wait_for_log(
+        person,
+        &format!("{}: a hub with 8 ports, ", in_log("2.1")?),
+        1,
+    )?;
     plug_keyboard(person, "far", "2.1.8")?;
     person.expect("echo far", &["far"])?;
     pull_out(person, "far", "2.1.8")?;
