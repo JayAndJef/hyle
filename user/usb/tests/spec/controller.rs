@@ -281,6 +281,9 @@ struct Slot {
     /// Where the controller writes about the device, and what it has written.
     context: u64,
     written: Vec<u8>,
+    /// Whether the controller has refused to stop one of its endpoints. Then the driver can only
+    /// disable it as it is.
+    cannot_stop: bool,
 }
 
 #[derive(Debug)]
@@ -510,7 +513,7 @@ impl Controller {
         // It has a list, and may answer at its registers.
         put(4, 2, 2);
         put(6, 0x10, 2);
-        put(8, 0x0c_0330_10, 4);
+        put(8, 0x0c03_3010, 4);
         put(0x10, low(REGISTERS) | 4, 4);
         put(0x18, low(TABLE), 4);
         // First a part about saving power, then those for interrupts.
@@ -1337,6 +1340,7 @@ impl Controller {
             } else if wrong.code.is_none() {
                 wrong.count -= 1;
                 due = None;
+                self.refuse_to_stop(trb);
             }
         }
         self.command = Some(Command {
@@ -1389,6 +1393,7 @@ impl Controller {
             && let Some(code) = wrong.code
         {
             wrong.count -= 1;
+            self.refuse_to_stop(trb);
             return Some((code, number));
         }
         assert_eq!(trb[2], 0, "reserved bits of the command {kind}");
@@ -1464,6 +1469,7 @@ impl Controller {
                 endpoints: BTreeMap::new(),
                 context: 0,
                 written: Vec::new(),
+                cannot_stop: false,
             },
         );
         (SUCCESS, number)
@@ -1477,7 +1483,20 @@ impl Controller {
             && self.fetch(&mut place, &mut cycle, false).is_some()
     }
 
+    /// Remembers a command for an endpoint that goes wrong, if it is one.
+    fn refuse_to_stop(&mut self, trb: [u32; 4]) {
+        let kind = trb[3] >> 10 & 63;
+        if [STOP_ENDPOINT, RESET_ENDPOINT, SET_DEQUEUE].contains(&kind)
+            && let Some(slot) = self.slots.get_mut(&byte(trb[3], 24))
+        {
+            slot.cannot_stop = true;
+        }
+    }
+
     fn check_idle(&self, number: u8, what: &str) {
+        if self.slots[&number].cannot_stop {
+            return;
+        }
         for (index, endpoint) in &self.slots[&number].endpoints {
             assert!(
                 !self.is_busy(endpoint),
@@ -1603,7 +1622,7 @@ impl Controller {
         let expected = self.bus.translator(place).map(|(hub, port)| {
             let (number, slot) = find(&hub).unwrap();
             let Kind::Hub(real) = &self.bus.devices[&hub].kind else {
-                unreachable!()
+                panic!("only a hub has a translator")
             };
             let is_multi = slot.hub.unwrap().1;
             assert_eq!(is_multi, real.uses_multi, "the translators of {hub:?}");
@@ -1854,7 +1873,7 @@ impl Controller {
         let packet = input[1] >> 16;
         let burst = input[1] >> 8 & 0xff;
         let interval = input[0] >> 16 & 0xff;
-        let address = index / 2 | 0x80;
+        let address = (index / 2) | 0x80;
         assert_ne!(input[4] & 0xffff, 0, "an endpoint has an average length");
         assert_eq!(
             input[4] >> 16,
@@ -2192,7 +2211,7 @@ impl Controller {
             return;
         }
         let Reply::Data(mut bytes) = request.reply.clone() else {
-            unreachable!()
+            panic!("the other replies have ended before")
         };
         request.has_data = true;
         let real = self.bus.device(&place).packet;

@@ -16,7 +16,7 @@ use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, StandIn};
 use usb::{End, Hardware, Page, Settings, Signals, Usb, start};
 
-use crate::bus::{Device, MS};
+use crate::bus::{Device, MS, Port};
 use crate::controller::{Controller, Shape};
 
 /// The interrupt of the driver.
@@ -140,7 +140,25 @@ impl World {
     }
 
     pub fn plug(&mut self, place: &[u8], device: Device) {
-        self.controller.bus.plug(place, device);
+        let is_connected = |port: &Port| port.is_connected;
+        if self
+            .controller
+            .bus
+            .ports
+            .get(place)
+            .is_some_and(is_connected)
+        {
+            // The one before has gone at this very moment. No port misses that.
+            self.swap(place, device);
+        } else {
+            self.controller.bus.plug(place, device);
+        }
+    }
+
+    /// Exchanges a device so fast that its port never looks empty.
+    pub fn swap(&mut self, place: &[u8], device: Device) {
+        self.controller.swap(place, device, self.now);
+        self.happen();
     }
 
     pub fn pull(&mut self, place: &[u8]) -> Option<Device> {
