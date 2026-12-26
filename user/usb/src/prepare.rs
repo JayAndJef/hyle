@@ -491,7 +491,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if self.count_in_use() >= MOST_IN_USE {
             self.put_away(path, State::Ignored(true));
             self.change(path, |device| device.is_known = false);
-            let text = format_args!("there are {MOST_IN_USE} keyboards and hubs already");
+            let text = format_args!("there are {MOST_IN_USE} keyboards, hubs and sticks already");
             self.write(path, true, text);
             return Some(Next::Over);
         }
