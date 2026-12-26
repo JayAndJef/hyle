@@ -633,10 +633,9 @@ fn a_request_of_an_order_can_fail() {
         (Trick::Never, Ending::TookTooLong),
     ];
     for (trick, ending) in faults {
-        for after in 0..3 {
+        // Each request has 1 second, but not more than the order.
+        for (after, limit) in (0..3).flat_map(|after| [(after, LIMIT), (after, 300)]) {
             let mut computer = with_stick();
-            // Each request has 1 second, but not more than the order.
-            let limit = [LIMIT, 300][after % 2];
             {
                 let mut world = computer.world.get();
                 let device = world.paper.device(&[5]).unwrap();

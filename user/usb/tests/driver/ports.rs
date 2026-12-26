@@ -268,6 +268,56 @@ fn the_other_half_can_go_first() {
     }
 }
 
+/// After how many milliseconds port 2 is off. It must stay off for a while then.
+fn time_until_off(computer: &mut Computer) -> u64 {
+    let is_off = |computer: &Computer| computer.world.get().paper.link(2) == 4;
+    let mut time = 0;
+    while !is_off(computer) {
+        computer.wait(5);
+        time += 5;
+        assert!(time < 1_000, "it stays on");
+    }
+    for _ in 0..50 {
+        computer.wait(5);
+        assert!(is_off(computer));
+    }
+    time
+}
+
+/// The driver remembers whether the other half was there while the hub was.
+#[test]
+fn the_other_half_is_remembered() {
+    // It goes before the driver knows that this is a hub. Then the port is on again at once. The
+    // first half is found once more, and now the port is off for 1 second.
+    let mut computer = computer();
+    computer.plug(&[6], Device::hub(Speed::High, 4));
+    computer.plug(&[2], Device::fast_hub());
+    computer.wait(100);
+    computer.pull(&[6]);
+    let time = time_until_off(&mut computer);
+    assert!(time > 200, "{time}");
+
+    // Something else was there before the hub came. That says nothing about the hub.
+    let mut computer = self::computer();
+    computer.plug(&[6], Device::keyboard());
+    computer.wait(500);
+    computer.pull(&[6]);
+    computer.wait(1_500);
+    computer.plug(&[2], Device::fast_hub());
+    computer.wait(100);
+    let time = time_until_off(&mut computer);
+    assert!(time < 200, "{time}");
+
+    // Somebody exchanges the hub for a keyboard, so fast that the port never looks empty.
+    let mut computer = self::computer();
+    plug_hub(&mut computer);
+    computer.pull(&[2]);
+    computer.pull(&[6]);
+    computer.plug(&[6], Device::keyboard());
+    computer.wait(50);
+    assert_eq!(computer.world.get().paper.link(2), 5);
+}
+
 /// The half for USB 2 comes later, or never. Then the port is off for 1 second, so that it can
 /// notice at some time that the hub is pulled out.
 #[test]
