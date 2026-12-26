@@ -52,18 +52,19 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 | Step | What | At most |
 |---|---|---|
 | 1 | The device must stay connected without a break for 100 ms. That runs for all new devices at the same time | |
-| 2 | Its port is reset, and tells how fast the device is. Then `usb` waits 50 ms | 1 s |
+| 2 | `usb` looks at the port once more. If the device is still there and has not changed, its port is reset, and tells how fast the device is. Then `usb` waits 50 ms | 1 s |
 | 3 | The controller gives it an address. `usb` waits 10 ms | 1 s for each command to the controller |
 | 4 | `usb` reads the first 8 bytes of the description of the device. They say how long its packets can be, and `usb` tells the controller | 1 s for each request |
 | 5 | It reads the whole description, and that of the first configuration. Of a long one, it looks only at the first 1,024 bytes | The same |
 | 6 | If it is a hub or a keyboard, `usb` chooses this configuration, and starts to use it | The same |
 
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
-- **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out.
+- **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out. An attempt has also failed if the controller has no room for the device, or not enough time on the bus.
+- **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one.
 - **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
 - **There is room for 16 keyboards and hubs together.** Further ones are ignored until another one is gone, and the log says so.
 
-**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1.
+**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1. The same goes if the controller refuses to forget a device or to stop an endpoint, because nobody knows then which RAM it still uses.
 
 **A request that takes too long can still write to RAM.** So `usb` stops this endpoint of the device, and uses the RAM again only when the controller says that it has stopped. That is a command too, with the same limits.
 
@@ -95,7 +96,7 @@ A report has 8 bytes: one with a bit for each of the keys Ctrl, Shift, Alt and "
 
 **A key that is held down comes again and again.** A USB keyboard does not do that by itself, so `usb` does: the key that was pressed last comes again after 500 ms, and then every 40 ms, until it is let go or another one is pressed. The eight keys with a bit do not come again. `usb` looks at all reports that have arrived before it repeats a key, and never makes up for repetitions that it has missed. So a late `usb` does not repeat a key that is up already.
 
-**If a keyboard is gone,** `usb` lets go of all its keys. After an error in a report, `usb` makes the endpoint usable again and asks for the next one. After 3 errors in a row, it lets go of all keys, and begins with the device as if it were new.
+**If a keyboard is gone,** `usb` lets go of all its keys. After an error in a report, `usb` makes the endpoint usable again and asks for the next one. After 3 errors in a row, it lets go of all keys, and begins with the device as if it were new. The 100 ms of the first step need not pass again.
 
 ## While the keyboard server is missing
 
@@ -113,7 +114,7 @@ The server expects a [start page](start-page.md#settings-for-servers) with these
 
 It also gets its device, this interrupt, and the areas with the registers, as [the driver of a disk](init.md#the-disk) does.
 
-**`usb` watches `clock`,** as [the disk server](disk.md#operations) does. If that ends, it sets its alarm again at the new one, for the full time. Without a clock, it still serves the devices that it knows, but gets no new ones ready and repeats no key.
+**`usb` watches `clock`,** as [the disk server](disk.md#operations) does. If that ends, it sets its alarm again at the new one, for the full time. A limit or a pause always has its full time, and never more than twice that, also on a processor whose counter stands still while it sleeps, and whatever wakes `usb` in the meantime. Without a clock, it still serves the devices that it knows, but gets no new ones ready and repeats no key.
 
 ## How it ends
 
@@ -124,7 +125,7 @@ It also gets its device, this interrupt, and the areas with the registers, as [t
 | 2 | `usb` cannot use this controller. It has never switched it on | No, unless an earlier driver has crashed |
 | 3 | The program cannot start, such as when it does not get its interrupt | Perhaps, if an earlier driver has crashed |
 
-`usb` never tries to repair a controller while it runs. It ends, and `init` [starts it again](init.md#usb-controllers), which resets everything. If all bits of a register are 1, the controller is gone, and that also counts as broken.
+`usb` never tries to repair a controller while it runs. It ends, and `init` [starts it again](init.md#usb-controllers), which resets everything. If all bits of a register are 1, the controller is gone, and that also counts as broken. **A broken controller need not say so with an interrupt.** So while `usb` uses a device, it looks at the state of the controller at least every 2 seconds.
 
 **With `reset=yes`, `usb` does only the steps 2 and 3** of [getting ready](#getting-the-controller-ready). It never switches the device on, and connects no interrupt.
 
