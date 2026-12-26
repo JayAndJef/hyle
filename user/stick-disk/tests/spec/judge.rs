@@ -157,7 +157,7 @@ impl Judge {
     }
 
     /// "One order for the device has 10 seconds, or what is left of the 20 if that is less."
-    pub fn check_time(&self, now: u64, milliseconds: u32) {
+    pub fn check_time(&self, now: u64, milliseconds: u32, had_clock: impl Fn(u64) -> bool) {
         let state = self.0.borrow();
         if state.is_asking {
             // "This has 10 seconds in addition to the 20."
@@ -172,7 +172,8 @@ impl Judge {
             return;
         }
         assert!(milliseconds <= 10_000, "{milliseconds} ms for one order");
-        for since in state.waits.values() {
+        // "Without a clock, an answer can take longer than 20 seconds."
+        for since in state.waits.values().filter(|since| had_clock(**since)) {
             assert!(
                 now + u64::from(milliseconds) * MS <= since + 20_000 * MS + SLACK,
                 "{milliseconds} ms, but somebody waits since {} ms",

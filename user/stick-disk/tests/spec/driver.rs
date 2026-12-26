@@ -287,7 +287,14 @@ impl Driver {
                         .judge()
                         .kill(world.now(), "the driver has said `gone`");
                 }
-                self.ask(Request::Gone { device }).await;
+                let gone = Request::Gone { device };
+                let answer = world.ask(self.0.number, gone).await;
+                if answer != Ok(Answer::Gone) {
+                    // The server has given it up before, because this driver was silent.
+                    assert_eq!(answer, Err(Failure::Error(Error::NotFound)));
+                    let was_given_up = world.count_lines("is gone") > 0;
+                    assert!(was_given_up, "the server does not know the device {device}");
+                }
             }
             Wish::Look => {
                 world.judge().looked();
@@ -325,7 +332,9 @@ impl Driver {
             assert!(order.milliseconds > 0, "{order:?}");
             // The server has given it out when it has signalled, and not when a slow driver comes.
             let given = world.signalled_at(bell);
-            world.judge().check_time(given, order.milliseconds);
+            let had_clock = |since| world.had_clock_since(since);
+            let time = order.milliseconds;
+            world.judge().check_time(given, time, had_clock);
             return Some(self.carry_out(order, stick, buffer));
         }
     }
@@ -453,7 +462,13 @@ impl Driver {
         if reply.ending == Ending::Worked && matches!(order.task, Task::Receive { .. }) {
             buffer.write(0, &reply.bytes).unwrap();
         }
-        world.trace(|| format!("{:?} with {} bytes", reply.ending, reply.moved));
+        world.trace(|| match order.task {
+            Task::Send { bytes: 31 } => {
+                format!("{:?}: {:x?}", reply.ending, stick.borrow().commands.last())
+            }
+            Task::Receive { bytes: 13 | 18 } => format!("{:?}: {:x?}", reply.ending, reply.bytes),
+            _ => format!("{:?} with {} bytes", reply.ending, reply.moved),
+        });
         stick.borrow_mut().is_heard(order.task, &reply, world.now());
         let done = Request::Done {
             order: order.number.get(),
