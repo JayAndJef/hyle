@@ -28,6 +28,11 @@ pub const SMALLEST: u64 = 128;
 /// # Errors
 /// Fails if something cannot be built or written.
 pub fn prepare(size: u64) -> Result {
+    let settings =
+        fs::read_to_string(qemu::SETTINGS).map_err(failed("read", Path::new(qemu::SETTINGS)))?;
+    if let Some(problem) = problem_in(&settings) {
+        return Err(format!("{}: {problem}", qemu::SETTINGS).into());
+    }
     let files = qemu::build_files(Image::System, Build::Release)?;
     let path = make("hyle-stick", &files, size)?;
     println!("{}", instructions(&path, size));
@@ -47,8 +52,8 @@ pub fn make(name: &str, files: &Built, size: u64) -> Result<PathBuf> {
     let mut file = create(&path)?;
     // Zeros take no room on the disk of this computer.
     file.set_len(size << 20).map_err(failed("make", &path))?;
-    // `sfdisk` gives the disk and the partitions new numbers each time. So two sticks never look
-    // like copies of each other.
+    // `sfdisk` gives the disk and the partitions new numbers each time. So sticks with different
+    // images never look like copies of each other. Two with the same image do.
     let table = format!("size={EFI_SIZE}M, type={EFI}\nsize={home}M, type={HYLE}\n");
     write_table(&path, 512, &table)?;
     let [efi, home]: [_; 2] = read_table(&path, 512, 2)?
@@ -66,6 +71,26 @@ pub fn make(name: &str, files: &Built, size: u64) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Returns what in the settings of the system would keep Hyle from using the `/home` on the stick.
+/// It would only say so in the log, and lose all files at the end.
+fn problem_in(settings: &str) -> Option<&'static str> {
+    settings.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or_default();
+        let (name, value) = line.split_once('=')?;
+        match (name.trim(), value.trim()) {
+            ("usb.interrupts", "none") => Some(
+                "with \"usb.interrupts = none\", Hyle uses no USB stick, so /home would be in RAM \
+                 and its files would be lost. Remove this line for a stick",
+            ),
+            ("disk.partition", _) => Some(
+                "\"disk.partition\" names another partition than the one that this image gets, so \
+                 Hyle would not use the /home on the stick. Remove this line for a stick",
+            ),
+            _ => None,
+        }
+    })
+}
+
 /// Returns what the user has to know and to type.
 fn instructions(image: &Path, size: u64) -> String {
     let file = laptop::quoted(image);
@@ -77,11 +102,15 @@ It holds Hyle, and {size} MiB together with an empty /home. It is for a computer
 Secure Boot. Hyle has run only in QEMU so far.
 
 Writing it DELETES EVERYTHING on the stick. Plug the stick in, and look for its name. It is the one
-whose size fits, such as sdb. A wrong name deletes that disk instead:
+whose size fits, such as sdb. It must have at least {size} MiB. A wrong name deletes that disk instead:
     lsblk -d -o NAME,SIZE,MODEL,TRAN
 
-Put this name in the place of sdX:
-    sudo dd if={file} of=/dev/sdX bs=4M conv=fsync status=progress
+Put this name in the place of sdX. The first line may say that nothing is mounted:
+    sudo umount /dev/sdX*
+    sudo dd if={file} of=/dev/sdX bs=4M conv=fsync,nocreat status=progress
+
+Build a new image for each further stick. Hyle takes two sticks with the same one for copies, and
+uses neither if both are plugged in.
 
 Then restart the computer with the stick in it, and choose the stick in the menu of the firmware.
 Leave it plugged in as long as Hyle runs: your files are on it."
@@ -105,7 +134,21 @@ mod tests {
     #[test]
     fn no_line_names_a_real_disk() {
         let text = instructions(Path::new("/a.img"), 512);
-        assert_eq!(text.matches("/dev/").count(), 1);
+        let names = text.matches("/dev/").count();
+        assert_eq!(text.matches("/dev/sdX").count(), names);
         assert!(text.contains("of=/dev/sdX "));
+    }
+
+    #[test]
+    fn settings_that_leave_the_stick_alone_are_refused() {
+        let ours = include_str!("../../user/init/system.conf");
+        assert_eq!(problem_in(ours), None);
+        for line in [
+            "usb.interrupts = none",
+            "  usb.interrupts=none # for the keyboard",
+            "disk.partition = 1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+        ] {
+            assert!(problem_in(&format!("{ours}\n{line}\n")).is_some(), "{line}");
+        }
     }
 }
