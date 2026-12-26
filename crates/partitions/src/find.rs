@@ -16,7 +16,7 @@ pub enum Wanted {
     BootDisk(Id),
 }
 
-/// A partition that Hyle may use.
+/// A partition of a disk. One from [`find`] is one that Hyle may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition {
     /// The number of the disk.
@@ -104,6 +104,53 @@ pub fn find<S: Sectors>(disk: &mut S, wanted: Wanted) -> Result<Partition, Reaso
         id: own.id,
         first_sector: own.first,
         last_sector: own.last,
+    })
+}
+
+/// Passes every partition with one of these types to `each`, in the order of the list, if the
+/// rules for the whole table hold. It is for a disk that is no disk of Hyle, such as a USB stick
+/// with files for other systems.
+///
+/// **What `each` has seen counts only if this succeeds.** Every partition that it gets lies
+/// between the first and the last usable sector, and so on the disk. Others with such a type are
+/// left out. Unlike with [`find`], it can share sectors with another one, and begin anywhere.
+///
+/// It never panics, and writes nothing.
+///
+/// # Errors
+/// Why the table does not count.
+///
+/// # Examples
+/// ```
+/// use partitions::{Id, Reason, Sectors, list};
+///
+/// /// Collects the first sectors of all partitions with files for Windows.
+/// fn starts<S: Sectors>(disk: &mut S) -> Result<Vec<u64>, Reason<S::Error>> {
+///     let kind = Id::parse("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7").unwrap();
+///     let mut starts = Vec::new();
+///     list(disk, &[kind], |partition| starts.push(partition.first_sector))?;
+///     Ok(starts)
+/// }
+/// ```
+pub fn list<S: Sectors>(
+    disk: &mut S,
+    kinds: &[Id],
+    mut each: impl FnMut(Partition),
+) -> Result<(), Reason<S::Error>> {
+    let mut buffer = [0; PIECE];
+    let table = Table::read(disk, &mut buffer)?;
+    table.entries(disk, &mut buffer, |_, entry| {
+        let is_usable = entry.first <= entry.last
+            && entry.first >= table.first_usable
+            && entry.last <= table.last_usable;
+        if is_usable && kinds.contains(&entry.kind) {
+            each(Partition {
+                disk: table.disk,
+                id: entry.id,
+                first_sector: entry.first,
+                last_sector: entry.last,
+            });
+        }
     })
 }
 
