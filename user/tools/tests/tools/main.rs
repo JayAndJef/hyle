@@ -14,6 +14,7 @@ mod listing;
 mod little_memory;
 mod long_paths;
 mod no_reader;
+mod old_lines;
 mod others_on_paper;
 mod printing;
 mod removing;

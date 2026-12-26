@@ -61,6 +61,24 @@ fn a_link_connects_when_it_is_needed_and_again_after_the_end_of_a_server() {
     assert_eq!(buffer.unwrap_err(), Failure::Error(Error::UnknownOperation));
 }
 
+/// So a program can find out whether an error came from the server or from the root program.
+#[test]
+fn a_link_can_connect_again() {
+    let root = StandIn::root();
+    let server = StandIn::new(ExampleServer::<4>::new());
+    let network = Network::new(&root);
+    let links = Links::new(network.root(12));
+    let link = links.get(name("example")).unwrap();
+    assert_eq!(link.connect_again(), failure(Error::NotFound));
+    network.add(7, name("example"), &server).unwrap();
+    for _ in 0..2 {
+        assert_eq!(link.connect_again(), Ok(()));
+        assert_eq!(link.ask(&ADD), Ok(SUM));
+    }
+    network.end(7);
+    assert_eq!(link.connect_again(), failure(Error::NotFound));
+}
+
 #[test]
 fn everybody_gets_the_same_link_and_there_are_eight() {
     let root = StandIn::root();

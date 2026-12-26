@@ -1,11 +1,12 @@
-//! Stand-ins for the console, the clock and the power server.
+//! Stand-ins for the console, the clock, the power server and the log server.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use protocol::memory::Pages;
 use protocol::streams::{self, Direction, Kind};
 use protocol::terminal::{self, Size};
-use protocol::{Error, clock, power};
+use protocol::{Error, clock, log, power};
 use runtime::clients::Clients;
 use runtime::either::Either;
 use runtime::root::RootCalls;
@@ -132,10 +133,14 @@ impl Server for Clock {
     }
 }
 
-/// Counts how often somebody wanted to restart the computer.
+/// Counts how often somebody wanted to restart the computer or to switch it off.
 #[derive(Default)]
 pub struct Power {
     pub restarts: u32,
+    pub switched_off: u32,
+    /// With which error it refuses to switch off. Without one, it is as on a computer that stays
+    /// on.
+    pub refusal: Option<Error>,
 }
 
 impl Server for Power {
@@ -146,9 +151,77 @@ impl Server for Power {
         request: power::Request,
         _: &mut Call<'_, power::Request>,
     ) -> Result<Outcome<power::Answer>, Error> {
-        assert_eq!(request, power::Request::Restart);
-        self.restarts += 1;
-        // As on a computer without the port.
-        Err(Error::NotFound)
+        match request {
+            // As on a computer without the port.
+            power::Request::Restart => {
+                self.restarts += 1;
+                Err(Error::NotFound)
+            }
+            power::Request::SwitchOff => {
+                self.switched_off += 1;
+                Err(self.refusal.unwrap_or(Error::NotFound))
+            }
+            power::Request::Describe => Err(Error::UnknownOperation),
+        }
+    }
+}
+
+/// Has old lines, and gets new ones or drops some at any moment.
+pub struct LogServer<C: RootCalls> {
+    pub clients: Clients<(), 8, C>,
+    /// Everything that was ever written.
+    pub text: Vec<u8>,
+    /// Where the first line begins that is still kept.
+    pub first: usize,
+    /// For each `read` that comes, what happens before it: how many bytes are dropped from the
+    /// start of the whole text on, and what is written.
+    pub meanwhile: VecDeque<(usize, String)>,
+    /// With which error it refuses to read, after so many answers.
+    pub refusal: Option<(usize, Error)>,
+}
+
+impl<C: RootCalls> Server for LogServer<C> {
+    type Request = log::Request;
+
+    fn request(
+        &mut self,
+        request: log::Request,
+        call: &mut Call<'_, log::Request>,
+    ) -> Result<Outcome<log::Answer>, Error> {
+        let client = call.client();
+        Ok(Outcome::Answer(match request {
+            log::Request::Buffer => {
+                let pages = Pages::new(log::BUFFER_PAGES).unwrap();
+                log::Answer::Buffer(self.clients.open_buffer(client, pages)?)
+            }
+            log::Request::Read { place } => {
+                if let Some((after, error)) = &mut self.refusal {
+                    let Some(rest) = after.checked_sub(1) else {
+                        return Err(*error);
+                    };
+                    *after = rest;
+                }
+                if let Some((first, text)) = self.meanwhile.pop_front() {
+                    self.first = self.first.max(first);
+                    self.text.extend(text.as_bytes());
+                }
+                let place = usize::try_from(place).unwrap();
+                assert!(place <= self.text.len());
+                let start = place.max(self.first);
+                let bytes = &self.text[start..];
+                let bytes = &bytes[..bytes.len().min(4_096)];
+                self.clients.buffer(client)?.write(0, bytes).unwrap();
+                log::Answer::Read {
+                    start: start as u64,
+                    length: bytes.len() as u64,
+                    end: self.text.len() as u64,
+                }
+            }
+            _ => return Err(Error::UnknownOperation),
+        }))
+    }
+
+    fn signal(&mut self, _: u64, _: &mut Context<'_, Self::Request>) {
+        self.clients.forget_ended(|_, ()| {});
     }
 }

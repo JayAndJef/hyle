@@ -11,7 +11,7 @@ use runtime::root::RootCalls;
 
 use crate::input::{Input, Inputs, PIECE, STDIN_NAME};
 use crate::output::{Output, Stop};
-use crate::tool::Tool;
+use crate::tool::{Arguments, Tool};
 
 /// How many lines are printed without `-n`.
 const USUAL: usize = 10;
@@ -92,15 +92,10 @@ fn for_each_file<'w, 'a, C: RootCalls>(
     let Some(arguments) = tool.read(words, "n:") else {
         return tool.result(false);
     };
-    let mut most = USUAL;
-    for value in arguments.values_of('n') {
-        let Some(number) = whole_number(value) else {
-            let text = format!("{value}: this is no number of lines");
-            tool.say("-n", &text);
-            return tool.result(false);
-        };
-        most = number;
-    }
+    let Some(most) = number_of_lines(tool, &arguments) else {
+        return tool.result(false);
+    };
+    let most = most.unwrap_or(USUAL);
     let mut paths = arguments.values;
     if paths.is_empty() {
         paths.push("-");
@@ -136,6 +131,24 @@ fn for_each_file<'w, 'a, C: RootCalls>(
     out.end(is_done)
 }
 
+/// Returns the value of the last `-n`, and `Some(None)` without one. If any value is no number,
+/// it says so and returns `None`.
+pub(crate) fn number_of_lines<C: RootCalls>(
+    tool: &Tool<'_, C>,
+    arguments: &Arguments<'_>,
+) -> Option<Option<usize>> {
+    let mut most = None;
+    for value in arguments.values_of('n') {
+        let Some(number) = whole_number(value) else {
+            let text = format!("{value}: this is no number of lines");
+            tool.say("-n", &text);
+            return None;
+        };
+        most = Some(number);
+    }
+    Some(most)
+}
+
 /// Reads a number that has only digits. One that is too large becomes the largest one.
 fn whole_number(text: &str) -> Option<usize> {
     let is_right = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
@@ -153,7 +166,7 @@ struct Part {
 
 /// The end of a file: the last lines, and up to one part more.
 #[derive(Debug, Default)]
-struct Kept {
+pub(crate) struct Kept {
     /// The parts, in the order of the file. All but the last one are full.
     parts: VecDeque<Part>,
     /// How many lines end in all of them together.
@@ -174,7 +187,7 @@ impl Kept {
     ///
     /// # Errors
     /// If there is not enough memory.
-    fn add(&mut self, mut bytes: &[u8], most: usize) -> Result<(), TryReserveError> {
+    pub(crate) fn add(&mut self, mut bytes: &[u8], most: usize) -> Result<(), TryReserveError> {
         while !bytes.is_empty() {
             let is_full = |part: &Part| part.bytes.len() >= PIECE;
             if self.parts.back().is_none_or(is_full) {
@@ -211,7 +224,14 @@ impl Kept {
     }
 
     /// Prints the last `most` lines.
-    fn print<C: RootCalls>(&self, most: usize, out: &mut Output<'_, '_, C>) -> Result<(), Stop> {
+    ///
+    /// # Errors
+    /// [`Stop::NoOutput`].
+    pub(crate) fn print<C: RootCalls>(
+        &self,
+        most: usize,
+        out: &mut Output<'_, '_, C>,
+    ) -> Result<(), Stop> {
         let last = self.parts.back().and_then(|part| part.bytes.last());
         // The last line need not have an end.
         let is_open = last.is_some_and(|byte| *byte != b'\n');

@@ -1,4 +1,4 @@
-//! `ps`, `free`, `date`, `sleep`, `clear`, `reboot`, `crash` and `spin`.
+//! `ps`, `free`, `date`, `sleep`, `clear`, `reboot`, `shutdown`, `crash` and `spin`.
 
 use protocol::memory::Limit;
 use protocol::programs::{Amount, Priority, StartAddress};
@@ -217,9 +217,40 @@ fn reboot_asks_the_power_server() {
 }
 
 #[test]
+fn shutdown_says_what_to_do_if_the_computer_stays_on() {
+    let world = World::new();
+    world.fails(
+        "shutdown",
+        "shutdown: this computer does not switch off by itself. Hold the power button.",
+    );
+    assert_eq!((world.switched_off(), world.restarts()), (1, 0));
+    for (error, reason) in [
+        (Error::NotAllowed, "not allowed"),
+        (Error::LimitReached, "too many programs or files are in use"),
+        (
+            Error::UnknownOperation,
+            "the server does not know this request",
+        ),
+    ] {
+        world.refuse_to_switch_off(error);
+        let message = format!("shutdown: the power server: {reason}. Hold the power button.");
+        world.fails("shutdown", &message);
+    }
+    assert_eq!(world.switched_off(), 4);
+    // The root program says `NotFound` too, but that means something else.
+    world.end(5);
+    world.fails(
+        "shutdown",
+        "shutdown: the power server: not found. Hold the power button.",
+    );
+}
+
+#[test]
 fn a_tool_without_arguments_does_nothing_if_there_is_one() {
     let world = World::new();
-    for tool in ["ps", "free", "date", "clear", "reboot", "crash", "spin"] {
+    for tool in [
+        "ps", "free", "date", "clear", "reboot", "shutdown", "crash", "spin",
+    ] {
         world.fails(
             &format!("{tool} x"),
             &format!("{tool}: x: this tool has no arguments"),
@@ -237,7 +268,7 @@ fn a_tool_without_arguments_does_nothing_if_there_is_one() {
             &format!("{tool}: -x: this tool has no arguments"),
         );
     }
-    assert_eq!(world.restarts(), 0);
+    assert_eq!((world.restarts(), world.switched_off()), (0, 0));
 }
 
 /// The memory on paper stays readable after it was given back. So this shows only that the
