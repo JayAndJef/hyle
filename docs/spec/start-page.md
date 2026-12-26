@@ -18,7 +18,7 @@ All numbers have the lowest byte first.
 
 | Bytes | Hold |
 |---|---|
-| 0 to 7 | `locOSrun` in ASCII |
+| 0 to 7 | `hyle-run` in ASCII |
 | 8 to 11 | The version of this format, 1 |
 | 12 to 15 | How many bytes of the page are used, all parts included |
 | 16 to 19 | How many words there are |
@@ -72,7 +72,7 @@ The shell starts `ls -l` with `stdout` in stream 5 of `files`:
 
 | Bytes | Hold |
 |---|---|
-| 0 | `locOSrun`, 1, 132, 2, 0 |
+| 0 | `hyle-run`, 1, 132, 2, 0 |
 | 24 | `terminal/1`, filled up to 24 bytes, and 1 |
 | 56 | `files`, filled up to 24 bytes, and 5 |
 | 88 | `terminal/1`, filled up to 24 bytes, and 2 |

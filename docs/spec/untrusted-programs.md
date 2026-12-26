@@ -73,7 +73,7 @@ The boot information says in [`protection`](abi.md#boot-information) whether the
 | Case | Reason in the line at boot |
 |---|---|
 | The maker is not AMD or Intel, or the kernel does not know this family of processors. It knows 17h, 19h and 1Ah of AMD, and 6 of Intel | `unknown processor` |
-| It is one of AMD's family 17h, such as Zen 1 and 2. They have flaws that need settings of their own, which the kernel does not make yet. Or it is a virtual one of AMD that does not say that the instruction `lfence` waits for all before it, and the kernel cannot set that there. Or it is one of Intel on which the firmware has switched off a protection that it needs | `the processor needs settings that locOS does not know` |
+| It is one of AMD's family 17h, such as Zen 1 and 2. They have flaws that need settings of their own, which the kernel does not make yet. Or it is a virtual one of AMD that does not say that the instruction `lfence` waits for all before it, and the kernel cannot set that there. Or it is one of Intel on which the firmware has switched off a protection that it needs | `the processor needs settings that Hyle does not know` |
 | It has the flaw Meltdown | `the processor has the flaw Meltdown` |
 | It lacks SMEP | `the processor has no SMEP` |
 | It cannot forget its guesses (IBPB) | `the processor cannot forget its guesses` |
@@ -85,9 +85,9 @@ Then `distrust` fails with `NoProtection`, and whoever wants to start an untrust
 
 The kernel writes one line to the serial port at boot:
 
-- `locOS: untrusted programs are kept apart, and buffers are cleared`
-- `locOS: untrusted programs are kept apart, and buffers need no clearing`
-- `locOS: no protection from untrusted programs: ` and the reason
+- `hyle: untrusted programs are kept apart, and buffers are cleared`
+- `hyle: untrusted programs are kept apart, and buffers need no clearing`
+- `hyle: no protection from untrusted programs: ` and the reason
 
 ## Who is untrusted
 

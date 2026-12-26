@@ -169,7 +169,7 @@ Every field is a 64-bit number, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6c6f_634f_5300_0007`: "locOS" and the version of this layout |
+| `magic` | `0x6879_6c65_0000_0007`: "hyle" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
