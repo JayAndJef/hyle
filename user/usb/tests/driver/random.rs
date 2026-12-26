@@ -245,9 +245,8 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
             return true;
         }
         Step::Command(kind, after, trick) => {
-            // A refusal of these two ends the program, and so do three late ones.
-            let can_end = matches!(*kind, LEAVE_SLOT | STOP_ENDPOINT);
-            if can_end && matches!(trick, CommandTrick::Code(_)) {
+            // A refusal of this one ends the program, and so do three late ones.
+            if *kind == LEAVE_SLOT && matches!(trick, CommandTrick::Code(_)) {
                 return false;
             }
             if *kind != LEAVE_SLOT || paper.command_tricks.iter().all(|other| other.0 != *kind) {

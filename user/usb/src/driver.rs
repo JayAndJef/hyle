@@ -615,8 +615,8 @@ impl<H: Hardware, C> Usb<H, C> {
             }
             Order::AddReports if result.is_ok() => place.reports.flow = Flow::Idle,
             Order::TakeSlot | Order::SetPacketSize | Order::AddReports => {}
-            // Nobody knows which RAM the endpoint still uses.
-            Order::Stop(_) if is_refusal(result) => return Err(Trouble::NotStopped),
+            // If the endpoint does not stop, nobody knows which RAM it still uses. So the
+            // controller forgets the whole device next.
             Order::Reset(side) | Order::Stop(side) => {
                 let next = place.after_stop(side);
                 if !place.pipe(side).has_stopped(result, next) {
@@ -1274,16 +1274,6 @@ impl<H: Hardware, C> Usb<H, C> {
             device.state = State::Preparing(Preparing::new(timer));
         });
         true
-    }
-}
-
-/// Returns whether the controller has refused to stop an endpoint. If it was not running, or the
-/// controller does not know the device any more, it stands still already. And a command that was
-/// given up is no refusal: the device is forgotten next.
-const fn is_refusal(result: Result<(), Fault>) -> bool {
-    match result {
-        Err(Fault::Code(code)) => !matches!(code, code::WRONG_STATE | code::NO_SLOT),
-        _ => false,
     }
 }
 
