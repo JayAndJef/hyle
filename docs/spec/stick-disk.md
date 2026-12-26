@@ -12,7 +12,7 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 
 **Why it is not a part of [`stick`](stick.md):** that one reads whatever somebody plugs in, and can crash on a damaged stick. Then only `/usb` is gone. If it served `/home` too, a second stick could take the files of the user away.
 
-**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, and making the partition.
+**Not done:** a stick that comes back after it was pulled out, sticks with an MBR alone, making the partition, and noticing that Hyle has started from a disk of a kind that it cannot read, such as SATA, of which a stick is a complete copy. It then uses the copy.
 
 ## Which stick
 
@@ -38,7 +38,7 @@ A stick with more than 2 TiB says only that it is larger than READ CAPACITY (10)
 | None fits | It ends with the code 2 |
 | Two fit, or one is unknown | The same. One can be a copy of the other, and nobody knows what is on an unknown one |
 | 20 seconds after its start, a driver has not said that it has looked, or a stick has no result | The same |
-| A driver ends without having said that it has looked | The same, at once |
+| A driver ends without having said that it has looked, also because it [cannot use its controller](usb-devices.md#looked) | The same, at once |
 
 A stick that is pulled out before the decision, or whose driver ends after it has looked, keeps its result if that is "does not fit". Otherwise it counts as unknown.
 
