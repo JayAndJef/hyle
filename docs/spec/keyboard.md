@@ -8,7 +8,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 ## Who may use it
 
-Whoever may connect to the name `keyboard`. `init` allows that only to the screen server and to `usb/1` to `usb/4`. **Whoever may connect can also type,** with [`key`](#key).
+Whoever may connect to the name `keyboard`. `init` allows that only to the screen server and to `usb/1` to `usb/8`. **Whoever may connect can also type,** with [`key`](#key).
 
 The server gives keys to one client, the listener. If it ends, another one can take its place.
 

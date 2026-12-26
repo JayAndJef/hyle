@@ -115,7 +115,7 @@ The caller's own device may read and write RAM from now on, and sends its interr
 | 0 | MSI-X | The driver, in a table among the registers of its device |
 | Not 0 | MSI | The server, because this address and this value belong into the settings. The device sends only this one message. The driver has got both from [`interrupt_message`](process-server.md#interrupt_message) |
 
-The server switches the other way off. It does not check whether the address belongs to an interrupt: a device that is switched on can write anywhere [it is allowed to](device-spaces.md) anyway. Doing it again changes the message, and nothing else.
+The server switches the other way off. A device can hold its message back with a bit in its settings, and the server clears that bit. It does not check whether the address belongs to an interrupt: a device that is switched on can write anywhere [it is allowed to](device-spaces.md) anyway. Doing it again changes the message, and nothing else.
 
 Errors, in order: the address is no multiple of 4: `InvalidArgument` with 1. It is above 2^32 − 1, but the device takes only 32 bits: 1. The value is above 65,535, or not 0 without an address: 2. The device does not have this way: `NoMessages`. Then it stays as it was.
 

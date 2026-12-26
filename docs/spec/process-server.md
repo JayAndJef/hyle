@@ -632,7 +632,7 @@ Errors, in order:
 2. The program is not one of the caller: `NotFound`. It is not new any more: `NotAllowed`.
 3. The caller is not `init`: `NotAllowed`.
 4. The program has a device already, or a program that has not ended completely has this one: `AlreadyExists`.
-5. 16 other programs have or had a device, and nobody has called `device_is_off` for them, or the program would have more than its limit: `LimitReached`.
+5. 32 other programs have or had a device, and nobody has called `device_is_off` for them, or the program would have more than its limit: `LimitReached`.
 6. The kernel [cannot limit this device](device-spaces.md#what-a-device-can-reach), although it limits others, or needs it itself: `NotAllowed`.
 7. There is not enough free RAM: `OutOfMemory`.
 

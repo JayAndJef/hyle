@@ -2,15 +2,23 @@
 
 The program `usb` drives one USB controller and the keyboards that are connected to it, directly or behind a hub. It is an ordinary program. It offers no service: it tells [the keyboard server](keyboard.md#key) which keys are pressed, and is only a client.
 
-Every controller has a driver of its own, called `usb/1` to `usb/4`. [`init`](init.md#usb-controllers) starts them. If one crashes, the others go on.
+Every controller has a driver of its own, called `usb/1` to `usb/8`. [`init`](init.md#usb-controllers) starts them. If one crashes, the others go on.
 
 The controller must speak **xHCI**, the interface of all computers since about 2015. The rules for it are in the public specification "eXtensible Host Controller Interface" by Intel, and those for devices in "Universal Serial Bus 2.0" and "Device Class Definition for Human Interface Devices".
 
-**Not done:** sticks and all other devices apart from keyboards, controllers of the older kinds (UHCI, OHCI, EHCI), the faster half of a USB 3 hub, the lights for Caps Lock, keys for volume and the like, and saving power.
+**Not done:**
+
+- Sticks and all other devices apart from keyboards.
+- Ports of USB 3. Every keyboard works at the USB 2 half of such a port, which the controller shows as a port of its own.
+- Controllers of the older kinds (UHCI, OHCI, EHCI). Some Intel computers from about 2012 to 2014 connect their ports to such a controller until somebody changes the settings of a PCI device, which Hyle does not do.
+- The lights for Caps Lock, keys for volume and the like, and saving power.
+- **Only QEMU has tried it so far.** Its controller needs no memory of its own, and is never used by the firmware when Hyle starts. Its hub is as slow as its keyboard.
 
 ## What it trusts
 
 **It believes nothing that a device or the controller says.** Anybody can plug in a device, and it can send any bytes. Every length and number is checked before it is used, and a wrong one costs only this device.
+
+**A hostile keyboard can disturb the others:** it can type so much that [the 64 places](keyboard.md#next_key) for keys are full, or that its driver uses up its share of the processor's time.
 
 **A new keyboard is accepted at once,** with a line in the log. Whoever can plug in a device can type, as on other systems. A device can also claim to be a keyboard.
 
@@ -18,45 +26,64 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 
 ## Getting the controller ready
 
-1. `usb` checks whether it can use the controller: it has interrupts as messages, Pages with 4,096 bytes, and needs at most 128 Pages for itself. Otherwise `usb` ends with [the code 2](#how-it-ends).
+1. `usb` checks whether it can use the controller. Otherwise it ends with [the code 2](#how-it-ends), and has changed nothing. With `reset=yes`, it leaves this step out.
 2. It takes the controller from the firmware, which often uses it to imitate a PS/2 keyboard. It asks, waits for up to 1 second, and then goes on in any case. It also switches off the interrupts for the firmware.
-3. It stops and resets the controller. For both, it has 5 seconds. It touches no other register while the controller says that it is not ready.
-4. It connects its interrupt, gives the controller its queues, and lets it run.
-5. It looks at every port, because devices can be there already.
+3. It stops the controller, and resets it only when it has stopped. After it has asked for the reset, it touches no register for 1 ms, because some controllers of Intel stop the whole computer otherwise. Then it waits until the controller says that the reset is over and that it is ready. All of this has 5 seconds.
+4. Only now, after the reset, it calls [`switch_on`](pci.md#switch_on). Before, the controller could still use addresses that the firmware has given it, and somebody else may have that RAM by now.
+5. It connects its interrupt, gives the controller its queues, and lets it run.
+6. It switches on the power of every port of USB 2, and looks at each one, because devices can be there already. The controller has a list that says which ports these are.
 
-**After step 2, the firmware does not imitate a PS/2 keyboard any more.** From then on, a USB keyboard works only through `usb`.
+**What the controller says about errors counts only after the reset.** Until then, they can come from the firmware, or from switching off a controller that was still running.
+
+**`usb` can use a controller if** all of this is so:
+
+- It sends interrupts as messages, in one of [the two ways](pci.md#switch_on).
+- Its Pages have 4,096 bytes, and it asks for at most 128 of them for itself. `usb` gets them in pieces of 4, because it can have at most [63 pieces](memory-server.md#device_pages).
+- It takes addresses with 64 bits, or all addresses that `usb` has got for it are below 4 GiB. Four models of ASMedia (`1b21:1042`, `1142`, `2142` and `3242`) say that they take 64 bits, and do not. They count as controllers with 32 bits.
+
+**The firmware does not imitate a PS/2 keyboard any more** as soon as `init` calls [`hand_over`](pci.md#hand_over) for the controller, also if `usb` then ends with the code 2. From then on, a USB keyboard works only through `usb`. Whoever needs the firmware's keyboard can write [`usb.interrupts = none`](settings.md#settings-of-the-system).
+
+**All RAM for the controller** is there from step 1 on, and `usb` gives none of it back while it runs.
 
 ## A new device
 
-`usb` gets one device ready at a time, because every new one answers at the address 0 first. Meanwhile it goes on with all others: no device can hold up the keys of another one.
+`usb` gets one device ready at a time, because every new one answers at the address 0 first. Meanwhile it goes on with all others, so no device can make another one wait for its keys.
 
 | Step | What | At most |
 |---|---|---|
-| 1 | The device must stay connected without a break for 100 ms | |
+| 1 | The device must stay connected without a break for 100 ms. That runs for all new devices at the same time | |
 | 2 | Its port is reset, and tells how fast the device is. Then `usb` waits 50 ms | 1 s |
-| 3 | The controller gives it an address. `usb` waits 10 ms | 5 s, as for every command to the controller |
-| 4 | `usb` reads the description of the device, and that of its first configuration. Of a long one, it looks only at the first 1,024 bytes | 1 s for each request |
-| 5 | If it is a hub or a keyboard, `usb` chooses this configuration, and starts to use it | 1 s for each request |
+| 3 | The controller gives it an address. `usb` waits 10 ms | 1 s for each command to the controller |
+| 4 | `usb` reads the first 8 bytes of the description of the device. They say how long its packets can be, and `usb` tells the controller | 1 s for each request |
+| 5 | It reads the whole description, and that of the first configuration. Of a long one, it looks only at the first 1,024 bytes | The same |
+| 6 | If it is a hub or a keyboard, `usb` chooses this configuration, and starts to use it | The same |
 
-- **Every other device is left alone.** `usb` writes to the log what it is, and gives it no configuration.
-- **If a step fails, `usb` tries this device again,** 3 times in all. Other new devices come first. After that, it ignores the device until somebody pulls it out. One attempt has 5 seconds for everything together.
-- **If the controller itself does not answer a command within 5 seconds,** it is broken, and `usb` ends with the code 1.
-- **There is room for 16 devices,** hubs among them. Further ones are ignored until another one is gone, and the log says so.
+- **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
+- **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out.
+- **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
+- **There is room for 16 keyboards and hubs together.** Further ones are ignored until another one is gone, and the log says so.
+
+**A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1.
+
+**A request that takes too long can still write to RAM.** So `usb` stops this endpoint of the device, and uses the RAM again only when the controller says that it has stopped. That is a command too, with the same limits.
+
+**After an error, an endpoint of the device stands still.** Before `usb` uses it again, it tells the controller to reset it and where to go on. The endpoint for reports also gets the request `ClearFeature(ENDPOINT_HALT)`. If a slow device is behind a fast hub, the hub gets the request `CLEAR_TT_BUFFER` after an error in a control request.
 
 ## Hubs
 
 A hub is a device with ports of its own. `usb` switches on the power of all its ports, waits as long as the hub asks for, and then watches them. The hub reports changes, and `usb` treats a device there as in [the section above](#a-new-device).
 
 - There can be up to 5 hubs one behind the other, as the specification allows. A device behind more is ignored.
-- Only the first 15 ports of a hub count, because the controller cannot name others.
-- A hub of USB 3 has two halves, and appears as two devices. `usb` uses only the half for USB 2, which every keyboard works with.
+- Only the first 15 ports of a hub count. The controller has no way to tell further ones apart.
+- A hub of USB 3 has two halves, and appears as two devices. `usb` sees only the half for USB 2.
+- If a slow device is behind a fast hub, the controller must know which hub and which port that is.
 - **If a hub is gone, all devices behind it are gone too,** also if nobody reports them.
 
 ## Keyboards
 
 `usb` uses the first part of a device that says it is a keyboard with the simple "boot" protocol: class 3, subclass 1, protocol 1, with an endpoint for interrupts towards the computer. Nearly every keyboard has one, because the firmware needs it too. It chooses this protocol, and asks the keyboard to report only changes. A keyboard may refuse the second request.
 
-A report has 8 bytes: one with a bit for each of the keys Ctrl, Shift, Alt and "Windows" on both sides, one without a meaning, and up to six keys that are held down, by [their numbers](keyboard.md#key). A shorter report is ignored.
+A report has 8 bytes: one with a bit for each of the keys Ctrl, Shift, Alt and "Windows" on both sides, one without a meaning, and up to six keys that are held down, by [their numbers](keyboard.md#key). A shorter report is ignored. Some keyboards send more than 8 bytes. So `usb` asks for as many as the largest packet of the endpoint has, up to 64, and uses the first 8.
 
 `usb` compares each report with the one before:
 
@@ -66,13 +93,13 @@ A report has 8 bytes: one with a bit for each of the keys Ctrl, Shift, Alt and "
 
 **If too many keys are held down,** the keyboard sends the number 1 for all six. Then the six keys stay as they were, and only the bits count. The numbers 0, 2 and 3 never stand for a key.
 
-**A key that is held down comes again and again.** A USB keyboard does not do that by itself, so `usb` does: the key that was pressed last comes again after 500 ms, and then every 40 ms, until it is let go or another one is pressed. The eight keys with a bit do not come again.
+**A key that is held down comes again and again.** A USB keyboard does not do that by itself, so `usb` does: the key that was pressed last comes again after 500 ms, and then every 40 ms, until it is let go or another one is pressed. The eight keys with a bit do not come again. `usb` looks at all reports that have arrived before it repeats a key, and never makes up for repetitions that it has missed. So a late `usb` does not repeat a key that is up already.
 
-**If a keyboard is gone,** `usb` lets go of all its keys. After an error in a report, `usb` asks for the next one. After 3 errors in a row, it begins with the device as if it were new.
+**If a keyboard is gone,** `usb` lets go of all its keys. After an error in a report, `usb` makes the endpoint usable again and asks for the next one. After 3 errors in a row, it lets go of all keys, and begins with the device as if it were new.
 
 ## While the keyboard server is missing
 
-`usb` connects to `keyboard` when the first key is pressed. If there is no such service, the key is lost, and `usb` tries it again with the next one. After `Gone`, it does the same. It then also tells the new server which keys are held down already, before the new one.
+`usb` connects to `keyboard` when the first key is pressed. If there is no such service, the key is lost, and `usb` tries it again with the next one. After `Gone`, it does the same. It then first tells the new server which of the eight keys with a bit are held down. It leaves out the others, because the new server would take them for keys that somebody has pressed now.
 
 ## Settings
 
@@ -80,22 +107,26 @@ The server expects a [start page](start-page.md#settings-for-servers) with these
 
 | Name | Means | Built in |
 |---|---|---|
+| `interrupt` | The number of its interrupt, from 128 to 175 | None, so it ends with the code 3 |
+| `number` | Its own number, from 1 to 8, for the log | 1 |
 | `reset` | `yes`: only take the controller from the firmware, stop and reset it, and end. `no`: serve | `no` |
 
-It also gets its device, one interrupt, and the areas with the registers, as [the driver of a disk](init.md#the-disk) does.
+It also gets its device, this interrupt, and the areas with the registers, as [the driver of a disk](init.md#the-disk) does.
+
+**`usb` watches `clock`,** as [the disk server](disk.md#operations) does. If that ends, it sets its alarm again at the new one, for the full time. Without a clock, it still serves the devices that it knows, but gets no new ones ready and repeats no key.
 
 ## How it ends
 
 | Code | Means | Can the controller still write to RAM? |
 |---|---|---|
 | 0 | `reset=yes` has succeeded | No |
-| 1 | The controller has not answered in time, or says that it is broken | Perhaps |
-| 2 | `usb` cannot use this controller | No, if it was off before |
+| 1 | The controller has not stopped or not answered in time, or says that it is broken | Perhaps |
+| 2 | `usb` cannot use this controller. It has never switched it on | No, unless an earlier driver has crashed |
 | 3 | The program cannot start, such as when it does not get its interrupt | Perhaps, if an earlier driver has crashed |
 
 `usb` never tries to repair a controller while it runs. It ends, and `init` [starts it again](init.md#usb-controllers), which resets everything. If all bits of a register are 1, the controller is gone, and that also counts as broken.
 
-**With `reset=yes`, `usb` does not switch the device on,** and connects no interrupt. The controller is reset for certain only if it says so itself.
+**With `reset=yes`, `usb` does only the steps 2 and 3** of [getting ready](#getting-the-controller-ready). It never switches the device on, and connects no interrupt.
 
 ## What it writes to the log
 
@@ -107,7 +138,7 @@ A device is named by its port. `3.2` is port 2 of the hub at port 3. The two num
 | A hub works | `usb/1: port 3: a hub with 4 ports, 05e3:0608` |
 | Another device | `usb/1: port 3: Hyle cannot use this device, 0781:5567, class 8` |
 | All attempts have failed | `WARN usb/1: port 3: the device does not work: ` and the reason |
-| No room | `WARN usb/1: port 3: there are 16 devices already` |
+| No room | `WARN usb/1: port 3: there are 16 keyboards and hubs already` |
 | A keyboard or hub is gone | `usb/1: port 3: gone` |
 | It ends | `ERROR usb/1: ` and the reason |
 
