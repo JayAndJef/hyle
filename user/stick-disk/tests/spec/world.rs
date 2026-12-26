@@ -310,9 +310,11 @@ impl World {
         kernel.bells.get(&bell.raw()).copied().unwrap_or(0)
     }
 
-    /// Returns when a Notification was signalled last.
+    /// Returns when a Notification was signalled for the first time since the last call of this.
+    /// A later signal can be about something else, while the driver has not come for its order.
     pub fn signalled_at(&self, bell: SlotName) -> u64 {
-        self.0.kernel.borrow().rung[&bell.raw()]
+        let rung = self.0.kernel.borrow_mut().rung.remove(&bell.raw());
+        rung.expect("there is an order that nobody has signalled")
     }
 
     /// Lets something else happen at the same time.
@@ -562,7 +564,7 @@ impl ServerCalls for PaperKernel {
         let object = *object.ok_or(abi::Error::EmptySlot)?;
         let bell = kernel.bells.get_mut(&object);
         *bell.ok_or(abi::Error::WrongKind)? += 1;
-        kernel.rung.insert(object, self.0.now());
+        kernel.rung.entry(object).or_insert(self.0.now());
         Ok(())
     }
 
