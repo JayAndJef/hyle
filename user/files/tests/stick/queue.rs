@@ -167,7 +167,7 @@ fn an_admission_during_a_request() {
     world.step();
     assert!(!blocker.is_waiting());
     assert!(waiting.is_waiting());
-    init.admit_to(2, "/usb/top", "/usb/top", 1).unwrap();
+    init.let_into(2, "/usb/top", "/usb/top", 1).unwrap();
     world.work();
     let size = waiting.result().unwrap().unwrap()[1];
     assert!(size == 10 || size == 5, "{size}");

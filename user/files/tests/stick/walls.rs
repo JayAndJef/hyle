@@ -43,18 +43,18 @@ fn admissions_with_other_letters() {
         ("/usb/work", "/usb/work/../workshop"),
     ] {
         assert_eq!(
-            init.admit_to(9, top, current, 1),
+            init.let_into(9, top, current, 1),
             Err(wrong(3)),
             "{top}, {current}"
         );
     }
-    assert_eq!(init.admit_to(9, "/usb/no", "/usb", 1), Err(Error::NotFound));
+    assert_eq!(init.let_into(9, "/usb/no", "/usb", 1), Err(Error::NotFound));
     assert_eq!(
-        init.admit_to(9, "/usb/secret", "/usb", 1),
+        init.let_into(9, "/usb/secret", "/usb", 1),
         Err(NOT_A_FOLDER)
     );
     assert_eq!(
-        init.admit_to(9, "/usb/work", "/usb/work/a", 1),
+        init.let_into(9, "/usb/work", "/usb/work/a", 1),
         Err(NOT_A_FOLDER)
     );
 }
@@ -110,8 +110,8 @@ fn nobody_passes_on_more() {
     let world = World::with(usual());
     let init = world.init();
     let child = world.child(2, &init, "/usb/work", "/usb/work", 1);
-    assert_eq!(child.admit_to(3, "/", "/", 3), Err(Error::NotAllowed));
-    assert_eq!(child.admit_to(3, "/..", "/../..", 1), Ok(()));
+    assert_eq!(child.let_into(3, "/", "/", 3), Err(Error::NotAllowed));
+    assert_eq!(child.let_into(3, "/..", "/../..", 1), Ok(()));
     let grandchild = world.child(3, &child, "/..", "/DEEP", 1);
     assert_eq!(grandchild.folder().unwrap(), "/Deep");
     assert_eq!(grandchild.names("/").unwrap(), ["Deep", "a"]);

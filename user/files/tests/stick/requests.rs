@@ -438,7 +438,7 @@ fn every_job_can_fail() {
         |p| p.open("/usb/readme", 3 | 16).map(drop),
         |p| p.contents("/usb/readme").map(drop),
         |p| p.set_folder("/usb/photos"),
-        |p| p.admit_to(9, "/usb", "/usb/photos", 1),
+        |p| p.let_into(9, "/usb", "/usb/photos", 1),
     ];
     for (index, step) in steps.into_iter().enumerate() {
         for skip in 0..20 {
