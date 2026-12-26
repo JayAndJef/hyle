@@ -68,6 +68,8 @@ pub struct Build {
     /// The numbers of the speeds low, full and high, if it lists them.
     pub speeds: Option<[u8; 3]>,
     pub slot_type: u8,
+    /// Whether a hub is in the controller behind its ports of USB 2.
+    pub has_inner_hub: bool,
     pub switches_power: bool,
     /// Whether it can send messages with a table (MSI-X), and with its settings (MSI).
     pub has_table: bool,
@@ -87,6 +89,8 @@ pub struct Build {
     pub has_late_interrupts: bool,
     /// Whether it tells that a job was stopped.
     pub tells_of_stops: bool,
+    /// Whether it then says that the number of missing bytes means nothing.
+    pub has_vague_stops: bool,
     /// Whether it still runs when the driver finds it.
     pub is_running: bool,
 }
@@ -103,6 +107,7 @@ impl Default for Build {
             ports: 4,
             speeds: None,
             slot_type: 0,
+            has_inner_hub: false,
             switches_power: true,
             has_table: true,
             has_message: true,
@@ -115,6 +120,7 @@ impl Default for Build {
             status_after_reset: 0,
             has_late_interrupts: false,
             tells_of_stops: true,
+            has_vague_stops: false,
             is_running: false,
         }
     }
@@ -675,6 +681,7 @@ impl Paper {
         list[16] = 2 | 0x0200 << 16;
         list[17] = name;
         list[18] = u32::from(build.fast_ports + 1) | u32::from(build.ports) << 8;
+        list[18] |= u32::from(build.has_inner_hub) << 18;
         list[19] = 0xffff_ffe0 | u32::from(build.slot_type);
         if let Some([low, full, high]) = build.speeds {
             list[18] |= 3 << 28;
@@ -1149,8 +1156,8 @@ impl Paper {
         let is_reset = value & RESETS != 0;
         let is_link_reset = value & 1 << 31 != 0;
         let is_off = value & ENABLED != 0;
-        let is_link_write = value & 1 << 16 != 0;
-        let count = [is_reset, is_link_reset, is_off, is_link_write];
+        assert_eq!(value & 1 << 16, 0, "nobody needs another state");
+        let count = [is_reset, is_link_reset, is_off];
         let count = count.iter().filter(|is_set| **is_set).count();
         assert!(count <= 1, "several things at once");
         assert!(
@@ -1158,18 +1165,23 @@ impl Paper {
             "nobody has read this change"
         );
         assert!(count == 0 || old & RESETS == 0, "it is being reset");
-        if is_link_write {
-            assert_eq!(value & LINK, LOOKS, "nobody needs another state");
-            assert_eq!(old & LINK, DISABLED, "it is not off");
+        assert_eq!(value & LINK, 0);
+        assert!(!is_off, "it would not notice that its device goes");
+        if value & POWER == 0 {
+            // Section 4.19.4: the port says nothing any more, also not about this change.
+            assert_eq!(count, 0, "several things at once");
+            assert_eq!(value & CHANGES, 0, "nobody has read this change");
+            self.ports[number].reset = 0;
+            self.ports[number].bits = old
+                & !(CONNECTED | ENABLED | RESETS | CHANGES | POWER | LINK | 0xf << 10)
+                | DISABLED;
+            return;
+        }
+        if old & POWER == 0 {
+            assert_eq!(count, 0, "several things at once");
             bits = bits & !LINK | LOOKS;
-        } else {
-            assert_eq!(value & LINK, 0);
         }
         let is_broken = matches!(old & LINK, INACTIVE | COMPLIANCE);
-        if is_off {
-            bits = bits & !(CONNECTED | ENABLED | LINK | 0xf << 10) | DISABLED;
-            self.ports[number].reset = 0;
-        }
         if is_reset || is_link_reset {
             assert_ne!(old & LINK, DISABLED, "nothing happens there");
             assert_eq!(is_link_reset, is_broken, "the wrong kind of reset");
@@ -1232,12 +1244,12 @@ impl Paper {
     fn write_port(&mut self, number: usize, value: u32) {
         let old = self.ports[number].bits;
         assert_eq!(value & (LIGHT | WAKES), old & (LIGHT | WAKES), "they stay");
-        assert!(value & POWER >= old & POWER, "a port loses its power");
         if self.is_fast(number) {
             assert_eq!(value & (1 << 2 | 1 << 24 | 0b11 << 28), 0, "reserved");
             self.write_fast_port(number, value);
             return;
         }
+        assert!(value & POWER >= old & POWER, "a port loses its power");
         // LWS, the reserved bits, and the reset for USB 3.
         assert_eq!(
             value & (1 << 2 | 1 << 16 | 1 << 24 | 0b11 << 28 | 1 << 31),
@@ -2096,7 +2108,12 @@ impl Paper {
             if self.build.tells_of_stops {
                 let (address, [_, _, length, _]) = job.entries[0];
                 let left = if is_bulk { length - job.moved } else { 0 };
-                self.tell_of_job(slot, index, address, 26, left);
+                if self.build.has_vague_stops {
+                    // Table 6-90: "Stopped - Length Invalid".
+                    self.tell_of_job(slot, index, address, 27, length / 2);
+                } else {
+                    self.tell_of_job(slot, index, address, 26, left);
+                }
             }
         }
         1

@@ -142,6 +142,8 @@ pub(crate) struct Place {
     pub(crate) resuming: Option<Side>,
     /// Whether an endpoint cannot be used any more.
     pub(crate) is_broken: bool,
+    /// Whether that is so because the controller did not stop an endpoint.
+    pub(crate) is_stuck: bool,
     /// The hub that talks to it, if it is slow and the hub is fast.
     pub(crate) translator: Option<Translator>,
 }
@@ -162,6 +164,7 @@ impl Place {
             pair: None,
             resuming: None,
             is_broken: false,
+            is_stuck: false,
             translator: None,
         }
     }
@@ -179,6 +182,7 @@ impl Place {
         self.pair = None;
         self.resuming = None;
         self.is_broken = false;
+        self.is_stuck = false;
         self.translator = translator;
     }
 
@@ -314,6 +318,7 @@ impl Place {
     /// still forget the job.
     pub(crate) fn give_up_pipe(&mut self, side: Side) {
         self.is_broken = true;
+        self.is_stuck = true;
         self.pipe_mut(side).stand_still(Halt::Stopped);
     }
 

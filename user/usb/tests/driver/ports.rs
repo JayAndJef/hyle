@@ -91,6 +91,22 @@ fn a_connection_in_compliance_mode_is_reset() {
     assert_eq!(late.log().len(), 2);
 }
 
+/// "1 second after each event of a port", also if another such second is running.
+#[test]
+fn each_event_has_its_own_look() {
+    let mut computer = computer();
+    computer.plug(&[6], Device::keyboard());
+    computer.wait(960);
+    computer.pull(&[6]);
+    // Its training ends after the first look, and there is no event for that.
+    computer.wait(35);
+    computer.plug(&[2], camera(&[Training::Compliance]));
+    computer.wait(900);
+    assert_eq!(computer.world.get().paper.link_resets.len(), 0);
+    computer.wait(1_300);
+    assert_eq!(computer.world.get().paper.link_resets.len(), 1);
+}
+
 /// "3 times at most until something is connected there"
 #[test]
 fn a_connection_is_reset_3_times_at_most() {
@@ -179,36 +195,102 @@ fn a_hub_works_with_usb_2() {
     }
 }
 
-/// The controller does not say which ports belong together. So another hub that goes gives every
-/// port that is off another attempt, and a hub that is still there is switched off again.
-#[test]
-fn another_hub_can_go_first() {
-    let mut computer = computer();
+/// Plugs in both halves of a hub at the ports 2 and 6, and waits until the first one is off.
+fn plug_hub(computer: &mut Computer) {
     computer.plug(&[2], Device::fast_hub());
     computer.plug(&[6], Device::hub(Speed::High, 4));
+    computer.wait(3_000);
+    assert_eq!(computer.world.get().paper.link(2), 4, "it is off");
+}
+
+/// "Section 4.24.2.2 of xHCI 1.2 says which two ports belong together."
+#[test]
+fn another_hub_changes_nothing() {
+    let mut computer = computer();
+    computer.plug(&[7], Device::hub(Speed::Full, 4));
+    plug_hub(&mut computer);
+    computer.pull(&[7]);
+    computer.wait(100);
+    assert_eq!(computer.world.get().paper.link(2), 4);
+    computer.pull(&[2]);
+    computer.pull(&[6]);
+    computer.wait(100);
+    assert_eq!(computer.world.get().paper.link(2), 5);
+}
+
+/// A controller with a hub inside does not say which ports belong together. So any hub that goes
+/// gives every port that is off another attempt.
+#[test]
+fn with_a_hub_inside_nobody_knows_the_other_half() {
+    let mut computer = Computer::new(Build {
+        has_inner_hub: true,
+        ..Build::default()
+    });
+    computer.plug(&[8], Device::keyboard());
+    computer.plug(&[5], Device::hub(Speed::High, 4));
+    computer.wait(1_000);
+    computer.plug(&[2], Device::fast_hub());
+    computer.plug(&[5, 1], Device::hub(Speed::High, 4));
     computer.plug(&[7], Device::hub(Speed::Full, 4));
     computer.wait(3_000);
-    computer.log();
+    assert_eq!(computer.world.get().paper.link(2), 4);
+    // The hub is still there, so its port is switched off again.
     computer.pull(&[7]);
     computer.wait(100);
     assert_eq!(computer.world.get().paper.link(2), 0, "it is on");
     computer.wait(2_000);
     assert_eq!(computer.world.get().paper.link(2), 4);
-    assert_eq!(computer.log(), ["usb/1: port 7: gone"]);
-    // The other half can go before it has said what it is.
-    computer.pull(&[6]);
-    computer.wait(1_000);
-    assert_eq!(
-        computer.world.get().paper.link(2),
-        4,
-        "the first half is still there"
-    );
-    computer.plug(&[6], Device::hub(Speed::High, 4));
-    computer.wait(110);
     computer.pull(&[2]);
-    computer.pull(&[6]);
-    computer.wait(100);
+    computer.pull(&[5, 1]);
+    computer.wait(500);
     assert_eq!(computer.world.get().paper.link(2), 5);
+}
+
+/// "or at once if that has happened already": the half for USB 2 goes first, at any moment. If the
+/// other one is still there, it is found again and again, once a second.
+#[test]
+fn the_other_half_can_go_first() {
+    for time in (0..400).step_by(9) {
+        let mut computer = computer();
+        computer.plug(&[2], Device::fast_hub());
+        computer.plug(&[6], Device::hub(Speed::High, 4));
+        computer.wait(time);
+        computer.pull(&[6]);
+        computer.wait(700);
+        computer.pull(&[2]);
+        computer.wait(1_200);
+        assert_eq!(computer.world.get().paper.link(2), 5, "{time}");
+        computer.log();
+        computer.plug(&[2], Device::camera(Speed::Super));
+        computer.wait(1_000);
+        assert_eq!(computer.log(), [format!("usb/1: port 2: {CAMERA}")]);
+        computer.try_keyboard(&[8]);
+    }
+}
+
+/// The half for USB 2 comes later, or never. Then the port is off for 1 second, so that it can
+/// notice at some time that the hub is pulled out.
+#[test]
+fn the_other_half_can_be_missing() {
+    for time in [150, 500, 900, 3_300, 10_000] {
+        let mut computer = computer();
+        computer.plug(&[2], Device::fast_hub());
+        computer.wait(time);
+        if time < 10_000 {
+            computer.plug(&[6], Device::hub(Speed::High, 4));
+            computer.wait(2_000);
+            for _ in 0..10 {
+                assert_eq!(computer.world.get().paper.link(2), 4, "{time}");
+                computer.wait(300);
+            }
+            computer.pull(&[6]);
+        }
+        computer.pull(&[2]);
+        computer.wait(1_200);
+        assert_eq!(computer.world.get().paper.link(2), 5, "{time}");
+        let lines = computer.log();
+        assert_eq!(lines.len(), if time < 10_000 { 2 } else { 0 }, "{lines:?}");
+    }
 }
 
 /// A device of USB 3 can go at each moment, and another one takes its place.

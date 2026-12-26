@@ -8,7 +8,8 @@ use runtime::either::Either;
 
 use crate::bus::{Device, Speed, Stick, Trick};
 use crate::paper::{
-    ADD_ENDPOINT, Build, CommandTrick, MOVE_ENDPOINT, REQUEST, RESET_ENDPOINT, STOP_ENDPOINT,
+    ADD_ENDPOINT, Build, CommandTrick, LEAVE_SLOT, MOVE_ENDPOINT, REQUEST, RESET_ENDPOINT,
+    STOP_ENDPOINT,
 };
 use crate::server::Done;
 use crate::world::Computer;
@@ -138,7 +139,7 @@ fn the_example_of_the_specification() {
     computer.pull(&[5]);
     computer.wait(20);
     assert_eq!(computer.world.get().server.gone.len(), 1);
-    assert_eq!(computer.log(), [""; 0]);
+    assert_eq!(computer.log(), ["usb/1: port 5: gone"]);
     assert_eq!(computer.world.get().paper.count_slots(), 1);
 }
 
@@ -562,7 +563,8 @@ fn a_device_that_makes_the_server_end_is_ignored() {
         computer.try_stick(&[6]);
         computer.pull(&[5]);
         computer.wait(100);
-        assert_eq!(computer.log(), ["usb/1: port 6: a stick, 0781:5567"]);
+        let lines = ["usb/1: port 6: a stick, 0781:5567", "usb/1: port 5: gone"];
+        assert_eq!(computer.log(), lines);
         computer.plug(&[5], Device::stick());
         computer.wait(1_000);
         computer.try_stick(&[5]);
@@ -633,18 +635,23 @@ fn a_request_of_an_order_can_fail() {
     for (trick, ending) in faults {
         for after in 0..3 {
             let mut computer = with_stick();
+            // Each request has 1 second, but not more than the order.
+            let limit = [LIMIT, 300][after % 2];
             {
                 let mut world = computer.world.get();
                 let device = world.paper.device(&[5]).unwrap();
                 device.tricks.insert(device.asked + after, trick.clone());
             }
             let start = computer.world.get().now;
-            let done = computer.order(Task::Reset, &[]);
+            computer.world.get().server.give(1, Task::Reset, limit, &[]);
+            computer.wait(2_500);
+            let done = computer.world.get().server.done.remove(0);
             assert_eq!(done.ending, ending, "{after}");
             let time = done.time - start;
             if trick == Trick::Never {
-                // The time of the order counts, and not that of other requests.
-                assert!((2_000_000..2_015_000).contains(&time), "{time}");
+                let time_of_request = u64::from(limit.min(1_000)) * 1_000;
+                let expected = time_of_request..time_of_request + 25_000;
+                assert!(expected.contains(&time), "{time}");
             }
             assert_eq!(computer.order(Task::Reset, &[]).ending, Ending::Worked);
             computer.try_stick(&[5]);
@@ -652,8 +659,9 @@ fn a_request_of_an_order_can_fail() {
     }
 }
 
-/// "If it only refuses to stop an endpoint, … `usb` lets it forget the whole device." For the
-/// server, this one is gone, and another one comes.
+/// "If it only refuses to stop an endpoint, … `usb` lets it forget the whole device, ignores it
+/// until somebody pulls it out, and all others go on." After any other command that fails, the stick
+/// begins anew: for the server, this one is gone, and another one comes.
 #[test]
 fn a_command_can_fail_during_an_order() {
     let tricks = [
@@ -696,12 +704,30 @@ fn a_command_can_fail_during_an_order() {
         } else {
             1
         };
-        assert_eq!(computer.known(), [1 + count], "{context}");
+        let is_stuck = count == 1 && matches!(kind, RESET_ENDPOINT | STOP_ENDPOINT);
+        if is_stuck {
+            assert_eq!(computer.known(), [0; 0], "{context}");
+        } else {
+            assert_eq!(computer.known(), [1 + count], "{context}");
+        }
         assert_eq!(
             computer.world.get().server.gone.len() as u64,
             count,
             "{context}"
         );
+        let lines = computer.log();
+        assert_eq!(
+            lines.iter().any(|line| line.contains("does not work")),
+            is_stuck
+        );
+        if is_stuck {
+            assert_eq!(computer.world.get().paper.count_slots(), 1);
+            computer.pull(&[5]);
+            computer.wait(100);
+            computer.plug(&[5], Device::stick());
+            computer.wait(500);
+        }
+        computer.try_keyboard(&[8]);
         computer.world.get().server.done.clear();
         computer.try_stick(&[5]);
     }
@@ -728,6 +754,10 @@ fn a_server_without_sense_holds_up_nobody() {
     };
     computer.world.get().server.nonsense = Some(order);
     computer.world.get().server.has_signalled = true;
+    computer.world.get().server.fetches = 0;
+    // Nothing else happens now, but the driver still asks again.
+    computer.wait(100);
+    assert!(computer.world.get().server.fetches > 100);
     computer.world.get().server.fetches = 0;
     for _ in 0..20 {
         computer.try_keyboard(&[8]);
@@ -827,4 +857,86 @@ fn a_port_can_switch_itself_off() {
     assert_eq!(computer.world.get().server.gone.len(), 1);
     assert_eq!(computer.known(), [2]);
     computer.try_stick(&[5]);
+}
+
+/// All sticks share the RAM for the data. If one is gone, the controller can still write there, until
+/// it has stopped the endpoint, or forgotten the device. The order for another stick waits for that.
+/// The paper fails the test if two jobs have the same RAM.
+#[test]
+fn the_next_order_waits_for_the_ram() {
+    // Is the stick pulled out, or does its endpoint refuse to stop after the time is over?
+    for is_pulled in [true, false] {
+        let mut computer = with_stick();
+        computer.plug(&[6], Device::stick());
+        computer.wait(500);
+        computer.stick(&[5], |stick| stick.faults[0].push_back((0, Trick::Never)));
+        computer.stick(&[5], |stick| stick.replies.push_back(bytes(9_000)));
+        {
+            let mut world = computer.world.get();
+            world.server.give(1, transfer(0, 9_000), 100, &[]);
+            world
+                .server
+                .give(2, transfer(1, 9_000), LIMIT, &bytes(9_000));
+            let tricks = &mut world.paper.command_tricks;
+            if is_pulled {
+                tricks.push((STOP_ENDPOINT, 0, CommandTrick::Hangs));
+            } else {
+                tricks.push((STOP_ENDPOINT, 0, CommandTrick::Code(5)));
+                tricks.push((LEAVE_SLOT, 0, CommandTrick::Hangs));
+            }
+        }
+        computer.wait(50);
+        if is_pulled {
+            computer.pull(&[5]);
+        }
+        computer.wait(600);
+        assert_eq!(computer.world.get().server.gone.len(), 1);
+        assert_eq!(computer.world.get().server.done, []);
+        assert!(computer.stick(&[6], |stick| stick.received.is_empty()));
+        computer.try_keyboard(&[8]);
+        computer.wait(2_000);
+        let done = computer.world.get().server.done.remove(0);
+        assert_eq!((done.device, done.ending), (2, Ending::Worked));
+    }
+}
+
+/// When a controller stops an endpoint, it can say that the number of missing bytes means nothing.
+#[test]
+fn a_stop_without_a_length() {
+    for has_vague_stops in [false, true] {
+        let build = Build {
+            has_vague_stops,
+            ..Build::default()
+        };
+        let mut computer = Computer::with(build, |world| world.server.start());
+        computer.plug(&[5], Device::stick());
+        computer.wait(500);
+        computer.stick(&[5], |stick| stick.faults[1].push_back((3, Trick::Never)));
+        let done = computer.order(transfer(1, 9_000), &bytes(9_000));
+        assert_eq!(done.ending, Ending::TookTooLong);
+        assert_eq!(done.bytes, if has_vague_stops { 0 } else { 3 * 512 });
+    }
+}
+
+/// "There is room for 16 keyboards, hubs and sticks together."
+#[test]
+fn sticks_need_room_too() {
+    let mut computer = Computer::with(Build::default(), |world| world.server.start());
+    for hub in [5, 6] {
+        computer.plug(&[hub], Device::hub(Speed::High, 7));
+        for port in 1..=7 {
+            computer.plug(&[hub, port], Device::stick());
+        }
+    }
+    computer.wait(8_000);
+    assert_eq!(computer.known().len(), 14);
+    computer.log();
+    computer.plug(&[8], Device::stick());
+    computer.wait(1_000);
+    let line = "WARN usb/1: port 8: there are 16 keyboards and hubs already";
+    assert_eq!(computer.log(), [line]);
+    computer.pull(&[6, 3]);
+    computer.wait(1_000);
+    assert_eq!(computer.known().len(), 14);
+    computer.try_stick(&[8]);
 }
