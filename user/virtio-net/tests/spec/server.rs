@@ -417,6 +417,32 @@ fn it_lies_once() {
     }
 }
 
+/// It has no card, although it has said yes, and answers `exchange` with `NotFound`. The driver has
+/// to offer the card again. Nothing else, such as the cable, tells it.
+#[test]
+fn it_forgets_the_card() {
+    for is_late in [true, false] {
+        let world = Shared::new();
+        if !is_late {
+            world
+                .net()
+                .lies
+                .push_back((0, Lie::Refuses(0, [1, 0, 0, 0])));
+        }
+        let mut program = Program::start(&world).unwrap();
+        if is_late {
+            program.check_traffic(1);
+            world.net().has_lied = true;
+            world.net().known = None;
+            world.card().arrive(&packet(100, 1));
+        }
+        program.pass(2_100 * MS).unwrap();
+        assert!(world.net().known.is_some());
+        assert_eq!(world.net().count_of(ARRIVED), 2);
+        program.check_traffic(2);
+    }
+}
+
 /// It answers nothing right any more. The driver goes on, and does not ask without a pause.
 #[test]
 fn it_lies_always() {
