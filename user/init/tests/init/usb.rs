@@ -97,6 +97,7 @@ impl World {
         let behaviour = notes.usb.get(&place).copied().unwrap_or(GOOD);
         notes.usb_runs.push(run);
         let other = notes.ends_at_usb_reset.take_if(|_| is_reset);
+        let another = notes.ends_with_usb_reset.take_if(|_| is_reset);
         drop(notes);
         if let Some(other) = other {
             // This one hangs, so that the end of the other one comes first.
@@ -109,6 +110,9 @@ impl World {
         };
         if let Act::Exit(code) = act {
             self.end_usb(name, code);
+        }
+        if let Some(another) = another {
+            self.end(another, PANICKED);
         }
     }
 
@@ -689,6 +693,35 @@ fn a_reset_gives_way_to_the_disk() {
             assert!(all[1] < disk && disk < all[2], "{all:?} {disk}");
         }
     }
+}
+
+/// The reset has worked, but `init` hears at the same time that the disk is missing. Then the new
+/// driver for USB comes after the disk too, and without a second reset.
+#[test]
+fn after_a_reset_the_disk_still_comes_first() {
+    for is_limited in [false, true] {
+        let world = computer(2, is_limited);
+        let mut init = start_with(&world, archive(""));
+        world.notes.borrow_mut().ends_with_usb_reset = Some("disk");
+        end_driver(&world, &mut init, "usb/1", 1);
+        assert_eq!(drivers(&world), ["usb/1", "usb/2"]);
+        assert_eq!(story(&world, 1), "serve, back, reset, back, serve");
+        let running = world.running();
+        assert!(running["disk"] < running["usb/1"], "{running:?}");
+    }
+}
+
+/// If the disk ends at the same time as a reset that has failed by itself, that one still counts.
+#[test]
+fn a_failed_reset_is_the_last_one_also_without_the_disk() {
+    let (world, mut init) = start(2);
+    let reset = Act::Exit(1);
+    behave(&world, 1, Behaviour { reset, ..GOOD });
+    world.notes.borrow_mut().ends_with_usb_reset = Some("disk");
+    end_driver(&world, &mut init, "usb/1", 1);
+    assert_eq!(drivers(&world), ["usb/2"]);
+    assert_eq!(story(&world, 1), "serve, back, reset, back");
+    assert!(world.running().contains_key("disk"));
 }
 
 /// Without a disk, there is nothing to wait for.

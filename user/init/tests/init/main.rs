@@ -78,8 +78,10 @@ struct Notes {
     usb: BTreeMap<pci::Place, usb::Behaviour>,
     /// Each run of such a driver.
     usb_runs: Vec<usb::Run>,
-    /// This program ends when the next USB controller is reset.
+    /// This program ends when the next USB controller is reset. The reset itself hangs then.
     ends_at_usb_reset: Option<&'static str>,
+    /// This one ends when the next USB controller is reset, and the reset works all the same.
+    ends_with_usb_reset: Option<&'static str>,
     /// `pci` ends when `nvme` runs for the time with this number, counted from 0.
     pci_ends_at_run: Option<usize>,
     /// `pci` ends each time when `nvme` runs for the disk in this place.
