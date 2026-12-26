@@ -782,6 +782,42 @@ impl Machine {
     ) -> Result<Self> {
         let lock = lock()?;
         let iso = build_iso(image, build)?;
+        let mut boot = vec!["-cdrom".to_owned(), iso.display().to_string()];
+        if let Some((disk, slot)) = disk {
+            boot.extend(disk_arguments(disk, slot, iommu));
+        }
+        Self::turn_on(lock, sockets, iommu, image.ram(Cpu::Host), &boot)
+    }
+
+    /// Turns on a computer with UEFI and without a window, which starts from a folder. The folder
+    /// looks to it like a disk with one partition. Nothing in it changes.
+    ///
+    /// # Errors
+    /// Fails if QEMU does not start, or if another VM of ours is running.
+    pub fn start_from_folder(folder: &Path, socket: &Path) -> Result<Self> {
+        let lock = lock()?;
+        let file = folder.display().to_string().replace(',', ",,");
+        let mut boot = vec![
+            "-drive".to_owned(),
+            format!("if=none,id=folder,format=raw,snapshot=on,file=fat:{file}"),
+            "-device".to_owned(),
+            "ide-hd,drive=folder".to_owned(),
+            // Otherwise the firmware first looks for a system in the network.
+            "-nic".to_owned(),
+            "none".to_owned(),
+        ];
+        boot.extend(firmware_arguments(Firmware::Uefi)?);
+        Self::turn_on(lock, &[socket], Iommu::Amd, "2G", &boot)
+    }
+
+    /// Starts QEMU with the arguments that say from what it boots.
+    fn turn_on(
+        lock: File,
+        sockets: &[&Path],
+        iommu: Iommu,
+        ram: &str,
+        boot: &[String],
+    ) -> Result<Self> {
         let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
         let mut qemu = memory_limited(QEMU);
         // An old log would be mistaken for a new one.
@@ -795,15 +831,11 @@ impl Machine {
         qemu.args(["-M", &iommu.machine(PC, cpu)])
             .args(cpu.arguments())
             .args(iommu.arguments())
-            .args(["-m", image.ram(cpu)])
+            .args(["-m", ram])
             .args(["-display", "none"])
             .arg("-serial")
             .arg(format!("file:{}", serial_log()?.display()))
-            .arg("-cdrom")
-            .arg(&iso);
-        if let Some((disk, slot)) = disk {
-            use_disk(&mut qemu, disk, slot, iommu);
-        }
+            .args(boot);
         let vm = qemu
             .spawn()
             .map_err(|e| format!("cannot start QEMU: {e}"))?;
@@ -851,9 +883,9 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<
         .arg("-cdrom")
         .arg(&iso);
     if let Some(disk) = disk {
-        use_disk(&mut qemu, disk, Slot::FirstBus, iommu);
+        qemu.args(disk_arguments(disk, Slot::FirstBus, iommu));
     }
-    use_firmware(&mut qemu, firmware)?;
+    qemu.args(firmware_arguments(firmware)?);
     let status = qemu
         .status()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
@@ -873,26 +905,29 @@ pub enum Slot {
     BehindBridge,
 }
 
-/// Adds the arguments for QEMU that put a disk into the computer.
-fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot, iommu: Iommu) {
+/// Returns the arguments for QEMU that put a disk into the computer.
+fn disk_arguments(disk: &Path, slot: Slot, iommu: Iommu) -> Vec<String> {
     // A comma would end the name of the file.
     let file = disk.display().to_string().replace(',', ",,");
-    qemu.arg("-drive")
-        .arg(format!("if=none,id=disk,format=raw,file={file}"));
+    let mut arguments = vec![
+        "-drive".to_owned(),
+        format!("if=none,id=disk,format=raw,file={file}"),
+    ];
     let bus = match slot {
         Slot::FirstBus => "",
         Slot::BehindBridge => {
-            qemu.args(["-device", "pcie-root-port,id=bridge"]);
+            arguments.extend(["-device", "pcie-root-port,id=bridge"].map(str::to_owned));
             ",bus=bridge"
         }
     };
     let limits = iommu.of_disk();
-    qemu.arg("-device")
-        .arg(format!(
-            "virtio-blk-pci,drive=disk,disable-legacy=on{limits}{bus}"
-        ))
-        // Otherwise the firmware first looks for a system on this disk.
-        .args(["-boot", "d"]);
+    arguments.push("-device".to_owned());
+    arguments.push(format!(
+        "virtio-blk-pci,drive=disk,disable-legacy=on{limits}{bus}"
+    ));
+    // Otherwise the firmware first looks for a system on this disk.
+    arguments.extend(["-boot", "d"].map(str::to_owned));
+    arguments
 }
 
 /// Reports whether this computer lets us use hardware virtualisation.
@@ -901,16 +936,16 @@ pub fn has_kvm() -> bool {
     kvm.is_ok()
 }
 
-/// Adds the arguments for QEMU that choose the firmware.
-fn use_firmware(qemu: &mut Command, firmware: Firmware) -> Result {
-    if firmware == Firmware::Uefi {
-        let code = fetch_ovmf()?.join("x64/code.fd");
-        qemu.arg("-drive").arg(format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            code.display()
-        ));
+/// Returns the arguments for QEMU that choose the firmware.
+fn firmware_arguments(firmware: Firmware) -> Result<Vec<String>> {
+    if firmware == Firmware::Bios {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let code = fetch_ovmf()?.join("x64/code.fd");
+    Ok(vec![
+        "-drive".to_owned(),
+        format!("if=pflash,format=raw,readonly=on,file={}", code.display()),
+    ])
 }
 
 /// Boots the image once. Only [`Cpu::Host`] uses hardware virtualisation.
@@ -931,7 +966,7 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     .arg(format!("file:{}", serial.display()))
     .arg("-cdrom")
     .arg(iso);
-    use_firmware(&mut qemu, computer.firmware)?;
+    qemu.args(firmware_arguments(computer.firmware)?);
     let mut vm = qemu
         .spawn()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
@@ -1287,17 +1322,21 @@ fn write_archive(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     Ok(archive)
 }
 
-/// Builds the disc image of the whole system for real use, and returns where it is.
+/// What the bootloader loads.
+pub struct Built {
+    /// The file of the kernel.
+    pub kernel: PathBuf,
+    /// The file of the first program.
+    pub first_program: PathBuf,
+    /// The contents of the archive with all others.
+    pub archive: Vec<u8>,
+}
+
+/// Builds the kernel and the programs.
 ///
 /// # Errors
 /// Fails if something cannot be built.
-pub fn system_iso() -> Result<PathBuf> {
-    build_iso(Image::System, Build::Release)
-}
-
-/// Builds the kernel, the programs, and a disc image that boots through BIOS or UEFI.
-fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
-    let limine = fetch_limine()?;
+pub fn build_files(image: Image, build: Build) -> Result<Built> {
     let mut kernel = command("cargo", &["build", "-p", "kernel"]);
     kernel.args(["--target", KERNEL_TARGET]).env(
         "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
@@ -1342,26 +1381,57 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
         logged(log, &mut compile)?;
     }
 
+    let built = |triple| root().join("target").join(triple).join(build.name());
+    let programs = built(PROGRAM_TARGET);
+    Ok(Built {
+        kernel: built(KERNEL_TARGET).join("kernel"),
+        first_program: programs.join(first_program),
+        archive: match image {
+            Image::Ktest(_) => files_for_ktest()?,
+            _ => files_for_system(image, &programs)?,
+        },
+    })
+}
+
+impl Built {
+    /// Copies the files into a folder, with the names from `kernel/limine.conf`.
+    ///
+    /// # Errors
+    /// Fails if a file cannot be written.
+    pub fn copy_to(&self, folder: &Path) -> Result {
+        copy(&self.kernel, &folder.join("kernel.elf"))?;
+        copy(&self.first_program, &folder.join("program.elf"))?;
+        write(&folder.join("programs.archive"), &self.archive)
+    }
+}
+
+/// Makes an empty folder. Leftovers from an earlier image would end up in the new one.
+///
+/// # Errors
+/// Fails if it cannot be created.
+pub fn empty_folder(path: &Path) -> Result {
+    let _ = fs::remove_dir_all(path);
+    fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// Builds the disc image of the whole system for real use, and returns where it is.
+///
+/// # Errors
+/// Fails if something cannot be built.
+pub fn system_iso() -> Result<PathBuf> {
+    build_iso(Image::System, Build::Release)
+}
+
+/// Builds the kernel, the programs, and a disc image that boots through BIOS or UEFI.
+fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
+    let limine = fetch_limine()?;
+    let files = build_files(image, build)?;
     let name = format!("{}-{}", image.name(), build.name());
     let disc = work_dir()?.join(format!("disc-{name}"));
     let boot = disc.join("boot/limine");
-    // Leftovers from an earlier image would end up in this one.
-    let _ = fs::remove_dir_all(&disc);
-    fs::create_dir_all(&boot).map_err(|e| format!("cannot create {}: {e}", boot.display()))?;
-    let built = |triple| root().join("target").join(triple).join(build.name());
-    let kernel = built(KERNEL_TARGET).join("kernel");
-    copy(&kernel, &disc.join("boot/kernel.elf"))?;
-    let programs = built(PROGRAM_TARGET);
-    copy(
-        &programs.join(first_program),
-        &disc.join("boot/program.elf"),
-    )?;
-    let archive = disc.join("boot/programs.archive");
-    let files = match image {
-        Image::Ktest(_) => files_for_ktest()?,
-        _ => files_for_system(image, &programs)?,
-    };
-    fs::write(&archive, files).map_err(|e| format!("cannot write {}: {e}", archive.display()))?;
+    empty_folder(&disc)?;
+    empty_folder(&boot)?;
+    files.copy_to(&disc.join("boot"))?;
     copy(
         &root().join("kernel/limine.conf"),
         &boot.join("limine.conf"),
@@ -1395,7 +1465,10 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
 }
 
 /// Downloads Limine into `vendor/`, in a folder named after the version, unless it is already there.
-fn fetch_limine() -> Result<PathBuf> {
+///
+/// # Errors
+/// Fails if it cannot be downloaded.
+pub fn fetch_limine() -> Result<PathBuf> {
     let dir = root().join(format!("vendor/limine-{LIMINE_COMMIT}"));
     if !dir.join("limine-bios.sys").exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -1412,7 +1485,10 @@ fn fetch_limine() -> Result<PathBuf> {
 }
 
 /// Downloads the UEFI firmware into `vendor/`, in a folder named after its checksum, unless it is already there.
-fn fetch_ovmf() -> Result<PathBuf> {
+///
+/// # Errors
+/// Fails if it cannot be downloaded, or is not the expected file.
+pub fn fetch_ovmf() -> Result<PathBuf> {
     let dir = root().join(format!("vendor/ovmf-{OVMF_SHA256}"));
     if !dir.join("x64/code.fd").exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -1432,8 +1508,19 @@ fn fetch_ovmf() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Writes one file.
+///
+/// # Errors
+/// Fails if the system does not allow it.
+pub fn write(path: &Path, contents: &[u8]) -> Result {
+    fs::write(path, contents).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// Copies one file.
-fn copy(from: &Path, to: &Path) -> Result {
+///
+/// # Errors
+/// Fails if the system does not allow it.
+pub fn copy(from: &Path, to: &Path) -> Result {
     fs::copy(from, to)
         .map(drop)
         .map_err(|e| format!("cannot copy {}: {e}", from.display()))

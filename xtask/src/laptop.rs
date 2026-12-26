@@ -1,0 +1,157 @@
+//! Makes a folder with which a real computer starts Hyle, and says how to use it.
+//!
+//! Nothing here writes outside `target`. The user runs the commands, because they change how the
+//! computer starts.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::Result;
+use crate::qemu::{self, Build, Image};
+use crate::run::{root, work_dir};
+use crate::system::Person;
+
+/// The name of the folder on the EFI partition.
+const FOLDER: &str = "hyle";
+
+/// The bootloader for 64-bit x86 with UEFI. Limine looks for `limine.conf` beside it first.
+const BOOTLOADER: &str = "BOOTX64.EFI";
+
+/// The entry in the menu of GRUB. GRUB searches all partitions for the bootloader, so the entry
+/// does not depend on the names of disks.
+const ENTRY: &str = "\
+# Starts Hyle. GRUB reads this file by itself, so grub.cfg stays as it is.
+menuentry 'Hyle' {
+    insmod part_gpt
+    insmod fat
+    insmod chain
+    search --no-floppy --file --set=root /hyle/BOOTX64.EFI
+    chainloader /hyle/BOOTX64.EFI
+}
+";
+
+/// Builds the folder, and returns where it is. In it are the folder for the EFI partition and the
+/// entry for GRUB.
+fn build(build: Build) -> Result<PathBuf> {
+    let limine = qemu::fetch_limine()?;
+    let files = qemu::build_files(Image::System, build)?;
+    let all = work_dir()?.join("laptop");
+    let folder = all.join(FOLDER);
+    qemu::empty_folder(&all)?;
+    qemu::empty_folder(&folder)?;
+    files.copy_to(&folder)?;
+    qemu::copy(&limine.join(BOOTLOADER), &folder.join(BOOTLOADER))?;
+    let path = root().join("kernel/limine.conf");
+    let settings =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    qemu::write(
+        &folder.join("limine.conf"),
+        settings_for(&settings).as_bytes(),
+    )?;
+    qemu::write(&all.join("custom.cfg"), ENTRY.as_bytes())?;
+    Ok(all)
+}
+
+/// Changes the settings of the bootloader from the folder on our disc to the one on an EFI
+/// partition.
+fn settings_for(disc: &str) -> String {
+    disc.replace("boot():/boot/", &format!("boot():/{FOLDER}/"))
+}
+
+/// Builds the folder and prints the commands for it.
+///
+/// # Errors
+/// Fails if something cannot be built or written.
+pub fn prepare() -> Result {
+    let folder = build(Build::Release)?;
+    println!("{}", instructions(&folder));
+    Ok(())
+}
+
+/// Returns what the user has to know and to type. `folder` is what [`build`] returns.
+fn instructions(folder: &Path) -> String {
+    // A path can have a space or a quote in it.
+    let quoted = |path: PathBuf| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let files = quoted(folder.join(FOLDER));
+    let entry = quoted(folder.join("custom.cfg"));
+    format!(
+        "\
+Built {files}. Nothing outside of target/ has changed.
+
+This is for a computer with UEFI, without Secure Boot, that starts with GRUB and has its EFI
+partition at /boot/efi. Hyle has run only in QEMU so far.
+
+Install it, or replace an older one:
+    sudo rm -rf /boot/efi/{FOLDER}
+    sudo cp -r {files} /boot/efi/
+
+Only the first time, add it to the end of GRUB's menu. The first command must print nothing.
+If it prints a name, you have such a file already: add the text to it instead.
+    ls /boot/grub/custom.cfg 2>/dev/null
+    sudo cp {entry} /boot/grub/custom.cfg
+
+Then restart and choose Hyle. Linux stays the first choice.
+
+Remove it:
+    sudo rm -rf /boot/efi/{FOLDER}
+    sudo rm /boot/grub/custom.cfg"
+    )
+}
+
+/// Starts the folder in QEMU, as from an EFI partition, and uses the shell.
+///
+/// # Errors
+/// Fails if the system does not start or the shell does not answer.
+pub fn test() -> Result<String> {
+    let folder = build(Build::Release)?;
+    // The firmware starts the file with this name from a disk that it does not know. Here it is
+    // its own shell, which takes the place of GRUB and runs `startup.nsh`.
+    let first = folder.join("EFI/BOOT");
+    qemu::empty_folder(&first)?;
+    qemu::copy(
+        &qemu::fetch_ovmf()?.join("x64/shell.efi"),
+        &first.join(BOOTLOADER),
+    )?;
+    let start = format!("fs0:\\{FOLDER}\\{BOOTLOADER}\r\n");
+    qemu::write(&folder.join("startup.nsh"), start.as_bytes())?;
+    let mut person = Person::from_folder(&folder)?;
+    person.wait_for_start()?;
+    person.expect("echo it works", &["it works"])?;
+    Ok("the folder starts with UEFI".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bootloader_finds_all_files_in_the_folder() {
+        let disc = include_str!("../../kernel/limine.conf");
+        let settings = settings_for(disc);
+        let paths: Vec<_> = settings
+            .lines()
+            .filter(|line| line.contains("boot()"))
+            .collect();
+        assert_eq!(paths.len(), 3);
+        for (path, name) in paths
+            .iter()
+            .zip(["kernel.elf", "program.elf", "programs.archive"])
+        {
+            assert!(path.ends_with(&format!("boot():/hyle/{name}")), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_entry_names_the_folder() {
+        assert_eq!(ENTRY.matches(&format!("/{FOLDER}/{BOOTLOADER}")).count(), 2);
+    }
+
+    #[test]
+    fn a_strange_path_stays_one_word() {
+        let text = instructions(Path::new("/a b/it's"));
+        assert!(
+            text.contains("sudo cp -r '/a b/it'\\''s/hyle' /boot/efi/"),
+            "{text}"
+        );
+    }
+}
