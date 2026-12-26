@@ -444,7 +444,7 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 }
 
-/// Returns a hub that has just begun to work. All its ports need power.
+/// Returns a hub that begins to work now. All its ports need power.
 fn hub(plan: Plan, facts: HubFacts) -> State {
     let ports = (1..=facts.ports.min(LAST_PORT)).fold(0, |ports, port| ports | 1 << port);
     State::Hub(Hub {

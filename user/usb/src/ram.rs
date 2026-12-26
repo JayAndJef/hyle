@@ -137,3 +137,15 @@ pub(crate) const fn long(low: u32, high: u32) -> u64 {
     let [e, f, g, h] = high.to_le_bytes();
     u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{halves, long};
+
+    #[test]
+    fn an_address_above_4_gib_has_two_halves() {
+        assert_eq!(halves(0x12_3456_7890), [0x3456_7890, 0x12]);
+        assert_eq!(long(0x3456_7890, 0x12), 0x12_3456_7890);
+        assert_eq!(halves(0xffff_f000), [0xffff_f000, 0]);
+    }
+}

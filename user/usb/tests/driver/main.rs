@@ -1,4 +1,17 @@
-//! Tests of the driver for USB on any system.
+//! Tests of the driver for USB on any system. The controller, the devices and the time are on
+//! paper.
+//!
+//! | Module | Has |
+//! |---|---|
+//! | `paper` | The controller. It checks every access, entry and command, and can misbehave |
+//! | `bus` | Keyboards, hubs and other devices, which can fail at each request |
+//! | `world` | Everything around the driver: time, the clock, the keyboard server and the log |
+//! | `getting_ready` | The controller at the start, and all reasons for an end |
+//! | `devices` | New devices, hubs, and pulling something out at each moment |
+//! | `errors` | Requests, reports and commands that fail or hang |
+//! | `typing` | Which calls a report leads to, and when a key comes again |
+//! | `lies` | Descriptions, registers, settings and events with random contents |
+//! | `random` | Long random sequences, compared with a model |
 #![expect(
     clippy::panic,
     clippy::unwrap_used,

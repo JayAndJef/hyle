@@ -316,7 +316,7 @@ fn fit(calls: &[(u8, bool)], parts: &[Vec<Vec<u8>>]) -> bool {
     let Some((part, others)) = parts.split_first() else {
         return calls.is_empty();
     };
-    // The driver can have given the device up just when the last report arrived.
+    // The driver can have given the device up at the moment when the last report arrived.
     (part.len() - 1..=part.len()).any(|count| {
         let mut held = Held::default();
         let reports = part[..count].iter();
@@ -423,8 +423,8 @@ fn keyboards(computer: &Computer) -> Vec<Way> {
     ways.filter(is_keyboard).collect()
 }
 
-fn run(build: Build, steps: &[Step]) {
-    let mut computer = Computer::new(build);
+fn run(build: Build, is_steady: bool, steps: &[Step]) {
+    let mut computer = Computer::with(build, |world| world.is_steady = is_steady);
     let mut can_fail = false;
     for step in steps {
         can_fail |= act(&mut computer, step);
@@ -475,7 +475,8 @@ fn run(build: Build, steps: &[Step]) {
     computer.wait(10_000);
     assert_eq!(computer.world.get().paper.count_slots(), 0);
     let is_crash = |step: &Step| matches!(step, Step::ClockEnds(_));
-    compare(&computer, steps.iter().any(is_crash));
+    // The driver can also be late without knowing it, if its counter stands still.
+    compare(&computer, !is_steady || steps.iter().any(is_crash));
     // And the driver is as good as new.
     computer.plug(&[5], Device::hub(Speed::High, 4));
     computer.plug(&[5, 3], Device::keyboard());
@@ -489,12 +490,20 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(192))]
 
     #[test]
-    fn every_key_arrives_once(build in build(), steps in vec(quiet_step(), 1..70)) {
-        run(build, &steps);
+    fn every_key_arrives_once(
+        build in build(),
+        is_steady in any::<bool>(),
+        steps in vec(quiet_step(), 1..70),
+    ) {
+        run(build, is_steady, &steps);
     }
 
     #[test]
-    fn everything_can_go_wrong(build in build(), steps in vec(step(), 1..70)) {
-        run(build, &steps);
+    fn everything_can_go_wrong(
+        build in build(),
+        is_steady in any::<bool>(),
+        steps in vec(step(), 1..70),
+    ) {
+        run(build, is_steady, &steps);
     }
 }

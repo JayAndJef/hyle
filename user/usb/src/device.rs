@@ -33,7 +33,7 @@ pub(crate) struct Device {
 /// What happens with a device.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum State {
-    /// It has just come, and must stay for a while.
+    /// It is new, and must stay for a while.
     New(Timer),
     /// It has stayed, and waits for its turn.
     Waiting,
@@ -178,7 +178,7 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    /// Returns whether the driver is just looking at this port.
+    /// Returns whether the driver is looking at this port.
     pub(crate) fn is_looking_at(&self, port: u8) -> bool {
         matches!(self.question, Some(Question::Look(other)) if other == port)
             || self.seen.is_some_and(|seen| seen.port == port)
