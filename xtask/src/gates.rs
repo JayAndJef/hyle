@@ -287,14 +287,19 @@ fn sequences() -> Result<String> {
             passed => Ok(passed),
         }
     };
-    // This also builds everything, so that the others do not wait for each other.
-    let passed = run("sequences", &[])?;
+    // Built once, so that the processes do not wait for each other.
+    let mut build = command("cargo", &[&base[..], &["--no-run"]].concat());
+    logged("sequences", build.env("CARGO_BUILD_JOBS", JOBS))?;
     let results: Vec<Result<u32>> = thread::scope(|scope| {
-        let running: Vec<_> = (1..PROCESSES)
+        let running: Vec<_> = (0..PROCESSES)
             .map(|number| {
-                scope.spawn(move || {
-                    let log = format!("sequences-{number}");
-                    run(&log, &["--test", "spec", "--", "sequences::"])
+                scope.spawn(move || match number {
+                    // The first one runs all other tests too.
+                    0 => run("sequences", &[]),
+                    _ => run(
+                        &format!("sequences-{number}"),
+                        &["--test", "spec", "--", "sequences::"],
+                    ),
                 })
             })
             .collect();
@@ -303,7 +308,7 @@ fn sequences() -> Result<String> {
             .map(|process| process.join().unwrap_or(Err("a thread stopped".to_owned())))
             .collect()
     });
-    results.into_iter().collect::<Result<Vec<_>>>()?;
+    let passed = results.into_iter().collect::<Result<Vec<_>>>()?[0];
     Ok(format!("{passed} passed, {SEQUENCES} random sequences"))
 }
 
