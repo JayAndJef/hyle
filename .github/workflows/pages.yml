@@ -1,7 +1,8 @@
 name: Pages
 
 # Builds the documentation site and publishes it on GitHub Pages, where everybody
-# can read it. That includes the source code, which the API reference shows.
+# can read it. That includes the source code, which the API reference shows, and Hyle
+# itself: in `try/`, it runs in the browser, and its disc image can be downloaded.
 #
 # This does nothing until the repository variable PUBLISH_DOCS is `true`. Without that
 # check, every push would fail as long as Pages is off. With it, GitHub skips the jobs,
@@ -18,6 +19,7 @@ on:
       - kernel/**
       - user/**
       - xtask/**
+      - web/**
       - .cargo/**
       - Cargo.toml
       - Cargo.lock
@@ -38,8 +40,9 @@ env:
 
 jobs:
   build:
-    # A run by hand can name any branch, but only main is published.
-    if: vars.PUBLISH_DOCS == 'true' && github.ref == 'refs/heads/main'
+    # A run by hand can name any branch, to try whether the site can be built there.
+    # Only main is published.
+    if: vars.PUBLISH_DOCS == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -53,6 +56,24 @@ jobs:
       - name: Install mdBook
         run: cargo install --locked mdbook@0.5.4
       - run: cargo xtask gate docs
+      # QEMU for the browser changes rarely, and takes longer to build than all the rest.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/web/qemu/out
+            target/web/qemu/built-from
+          key: web-qemu-${{ hashFiles('web/qemu/**') }}
+      - name: Install what the page to try Hyle needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends xorriso ninja-build autoconf \
+            automake libtool libltdl-dev pkg-config libglib2.0-dev-bin python3-venv
+      - run: cargo xtask web
+      # A page that does not work is not published.
+      - run: node web/test.mjs target/xtask/web-test.png
+      - name: Show why it has failed
+        if: failure()
+        run: tail -n 40 target/xtask/*.log
       - uses: actions/upload-pages-artifact@v5
         with:
           path: target/site
@@ -60,6 +81,7 @@ jobs:
   deploy:
     # Skipped along with `build`.
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       pages: write
