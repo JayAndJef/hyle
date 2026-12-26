@@ -23,6 +23,9 @@ jobs:
         with:
           # The trust report compares with the last milestone tag.
           fetch-depth: 0
+      # Some tests make disks and sticks with `mkfs.fat` and `mcopy`, and check them with `fsck.fat`.
+      - name: Install the tools for FAT
+        run: sudo apt-get update && sudo apt-get install --yes dosfstools mtools
       # The same version as in pages.yml and README.md.
       - name: Install mdBook
         run: cargo install --locked mdbook@0.5.4
