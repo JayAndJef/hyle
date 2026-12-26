@@ -1,5 +1,6 @@
 //! `cp`.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -43,6 +44,7 @@ pub fn cp<'w, C: RootCalls>(command: &Command<C>, words: impl Iterator<Item = &'
         takes_folders: arguments.has('r'),
         done: Vec::new(),
         made: Vec::new(),
+        inside: BTreeSet::new(),
         piece: vec![0; PIECE],
     };
     let mut is_done = true;
@@ -122,6 +124,8 @@ struct Copier<'t, 'a, 'w, C> {
     done: Vec<(NonZeroU64, Option<&'w str>)>,
     /// The numbers of the files that sources have led to.
     made: Vec<NonZeroU64>,
+    /// The numbers of the files that it has made for the folder that it copies now.
+    inside: BTreeSet<NonZeroU64>,
     /// What is on its way from one file to another.
     piece: Vec<u8>,
 }
@@ -155,8 +159,7 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
             }
             // Nobody wants to lose one of two files that have the same name.
             Ok(there) if !is_folder && self.made.contains(&there.number) => {
-                let text = format!("would replace {target}, which is a copy made just now");
-                self.tool.say(source, &text);
+                self.refuse_to_replace(source, target);
                 return false;
             }
             Ok(there) if is_folder && there.kind == EntryKind::File => {
@@ -215,6 +218,7 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
         let (mut from, mut to) = (String::from(source), String::from(target));
         let mut levels = Vec::new();
         let mut is_done = true;
+        self.inside.clear();
         match self.enter(&from, &to) {
             Some(entries) => levels.push(Level {
                 entries,
@@ -239,7 +243,7 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
                 }
                 is_done = false;
             } else {
-                is_done &= self.copy_file(&from, &to).is_some();
+                is_done &= self.add_file(&from, &to);
             }
             from.truncate(before.0);
             to.truncate(before.1);
@@ -270,6 +274,29 @@ impl<'w, C: RootCalls> Copier<'_, '_, 'w, C> {
             return None;
         }
         Some(entries.into_iter())
+    }
+
+    /// Copies a file that lies in a folder. Returns `false` after a message.
+    ///
+    /// The folder can have the files `a` and `A`. In `/usb`, both names mean the same file, and
+    /// nobody wants to lose one of them.
+    fn add_file(&mut self, source: &str, target: &str) -> bool {
+        if !self.inside.is_empty()
+            && let Ok(there) = self.tree.look_up(target)
+            && self.inside.contains(&there.number)
+        {
+            self.refuse_to_replace(source, target);
+            return false;
+        }
+        let number = self.copy_file(source, target);
+        self.inside.extend(number.flatten());
+        number.is_some()
+    }
+
+    /// Says that a file would replace a copy.
+    fn refuse_to_replace(&self, source: &str, target: &str) {
+        let text = format!("would replace {target}, which is a copy made just now");
+        self.tool.say(source, &text);
     }
 
     /// Copies a file, and replaces what the file `target` had before. Returns `None` after a
