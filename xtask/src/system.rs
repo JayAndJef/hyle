@@ -18,6 +18,7 @@ use crate::qemu::{self, Build, Disk, Image, Iommu, Kind, Machine, Slot};
 use crate::run::work_dir;
 
 pub mod nvme;
+pub mod stick;
 pub mod usb;
 
 /// How long the system may take to start.

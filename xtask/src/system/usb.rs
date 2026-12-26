@@ -95,6 +95,15 @@ fn use_computer(
     devices: &[&str],
     parts: &[(&str, Part)],
 ) -> Result<String> {
+    go_through(start(build, iommu, devices)?, parts)
+}
+
+/// Turns on a computer with these devices, one of which is a keyboard on USB, and waits for the
+/// first prompt.
+///
+/// # Errors
+/// Fails if there is none in time, or if the keyboard does not work.
+pub fn start(build: Build, iommu: Iommu, devices: &[&str]) -> Result<Person> {
     let socket = work_dir()?.join("qemu.sock");
     let iso = qemu::build_iso(Image::SystemWithProbe, build)?;
     let machine = Machine::start_from_disc(&iso, &socket, iommu, &[], devices)?;
@@ -103,11 +112,11 @@ fn use_computer(
     person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
     // A key that comes before the keyboard is ready is lost.
     wait_for_log(&mut person, "a keyboard, ", 1)?;
-    go_through(person, parts)
+    Ok(person)
 }
 
 /// Waits until the log has this text so many times.
-fn wait_for_log(person: &mut Person, text: &str, count: usize) -> Result {
+pub fn wait_for_log(person: &mut Person, text: &str, count: usize) -> Result {
     let start = std::time::Instant::now();
     loop {
         let serial = person.machine.serial()?;
@@ -132,7 +141,7 @@ fn in_log(port: &str) -> Result<String> {
 }
 
 /// Returns how often the log has this text.
-fn count(person: &Person, text: &str) -> Result<usize> {
+pub fn count(person: &Person, text: &str) -> Result<usize> {
     Ok(person.machine.serial()?.matches(text).count())
 }
 

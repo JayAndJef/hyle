@@ -135,6 +135,17 @@ impl Control {
         .map(drop)
     }
 
+    /// Plugs in a stick whose contents are at QEMU's node `node`, with sectors of this size.
+    ///
+    /// # Errors
+    /// Fails if QEMU does not know the node or the port.
+    pub fn plug_stick(&mut self, node: &str, controller: &str, port: &str, sector: u64) -> Result {
+        self.execute(&format!(
+            r#"{{"execute":"device_add","arguments":{{"driver":"usb-storage","id":"{node}-stick","bus":"{controller}.0","port":"{port}","drive":"{node}","logical_block_size":{sector},"physical_block_size":{sector}}}}}"#
+        ))
+        .map(drop)
+    }
+
     /// Pulls out the device with this name.
     ///
     /// # Errors
