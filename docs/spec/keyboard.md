@@ -92,7 +92,7 @@ The number is the one that the USB specification gives to the key, in its "HID U
 - A number that this page has no key for is ignored, and so is the end of a key that was not pressed. Both are no errors.
 - **If the caller ends, all its keys count as let go,** and its Caps Lock is off.
 
-The server remembers up to 8 callers.
+The server remembers up to 8 callers, also those of which it has ignored every key. A caller that has ended needs no place, and what it is answered does not matter.
 
 Errors, in order: the number is above 255: `InvalidArgument` with 1. Word 2 is above 1: 2. There are 8 other callers: `LimitReached`.
 
