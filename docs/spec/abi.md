@@ -165,11 +165,11 @@ The remaining slots are empty.
 
 ### Boot information
 
-Every field is a 64-bit number, in this order:
+Every field but the last is made of 64-bit numbers, in this order:
 
 | Field | Meaning |
 |---|---|
-| `magic` | `0x6879_6c65_0000_0007`: "hyle" and the version of this layout |
+| `magic` | `0x6879_6c65_0000_0008`: "hyle" and the version of this layout |
 | `slots` | The last valid index of the CapTable |
 | `untyped_count` | How many Untypeds of RAM there are |
 | `device_count` | How many Untypeds of device memory there are |
@@ -182,8 +182,11 @@ Every field is a 64-bit number, in this order:
 | `protection` | 1 if the kernel can protect others from [untrusted programs](untrusted-programs.md#if-the-processor-cannot-do-this). Otherwise 0 |
 | `pci` | 3 numbers that say where [the settings of the PCI devices](#the-settings-of-pci-devices) are. All are 0 if the firmware does not say it |
 | `screen` | 11 numbers that describe the [screen](#the-screen). All are 0 if there is none |
+| `power_off` | 6 numbers that say how to [switch the computer off](#switching-off). All are 0 if the kernel does not know |
+| `text_size` | How many bytes of `text` are used, 0 to 2,048 |
 | `untyped` | 200 pairs of numbers: for each Untyped of RAM, its physical address, and its size as a power of two. The rest are 0 |
 | `devices` | 150 pairs of numbers: the same for each Untyped of device memory |
+| `text` | 2,048 bytes, and not numbers: [the last lines of the kernel](kernel-text.md#the-text). The rest are 0 |
 
 The rest of the two Pages is 0.
 
@@ -213,6 +216,52 @@ The firmware puts [the settings](pci.md) of all devices into one area, with 1 Mi
 | `bus_count` | How many buses there are, 1 to 256 |
 
 The kernel takes them from the firmware's table MCFG, and only for the first group of buses (segment 0). It does not use the area itself, and does not check what is there. If the table is missing or damaged, or names an address above 2^47, all three are 0 and the kernel starts all the same.
+
+### Switching off
+
+A computer with ACPI switches off when a program writes a certain number to one port or two. The fields, in this order:
+
+| Field | Meaning |
+|---|---|
+| `control_a` | The first port. It has 16 bits |
+| `kind_a` | The number that means "off" there, 0 to 7. It goes into bits 10 to 12 of what is written |
+| `control_b`, `kind_b` | The same for a second port. Both are 0 if there is none |
+| `command` | The port that hands these ports over from the firmware to the system, or 0 if nothing needs to be handed over. It has 8 bits |
+| `enable` | The number to write there for that |
+
+[Power](power.md#how-the-computer-is-switched-off) says how to use them. The kernel itself never does.
+
+**The ports** come from the firmware's table FADT, which has the signature `FACP`. All numbers in it have the lowest byte first:
+
+| Field | Old place | Extended place |
+|---|---|---|
+| `control_a` | 64, 4 bytes | 172, 12 bytes |
+| `control_b` | 68, 4 bytes | 184, 12 bytes |
+| `command` | 48, 4 bytes | |
+| `enable`, and the number that undoes it | 52 and 53, 1 byte each | |
+| The address of the table DSDT | 40, 4 bytes | 140, 8 bytes |
+| Flags | 112, 4 bytes | |
+
+- The extended place counts if the table is long enough for it and the address there is not 0. Otherwise the old one does. In an extended place for a port, byte 0 is the kind of address, which must be 1 for ports, and the address is in bytes 4 to 11.
+- `command` and `enable` are both 0 if the table has 0 for `command`, or 0 for `enable` and for the number that undoes it.
+
+**The numbers for "off"** come from the DSDT and from all tables with the signature `SSDT`. These are programs of the firmware, and the kernel does not run them. It looks for definitions of the name `_S5_`, which are these bytes in a row:
+
+1. `0x08`, then `0x5c` or nothing, then the four letters `_S5_`
+2. `0x12`, which begins a list
+3. The length of the list, which takes 1 byte plus the number in the two highest bits of its first byte
+4. How many entries there are, 1 byte, and then the entries
+
+An entry is a plain number if it is `0x00` or `0x01`, or `0x0a`, `0x0b`, `0x0c` or `0x0e` with the 1, 2, 4 or 8 bytes of the number after it. With two or more entries, the first is `kind_a` and the second `kind_b`. With only one, they are its two lowest bytes. If there is no second port, `kind_b` is 0, whatever stands there. Everything up to the last entry that counts must lie in the table.
+
+**All six are 0** in each of these cases, and the kernel starts all the same:
+
+- The FADT or the DSDT is missing or damaged. A damaged SSDT is left out.
+- Bit 20 of the flags is set. Then the computer has no such ports ("hardware-reduced ACPI").
+- `control_a` is 0, a port is not in the area for ports, a control port is above 65,534, or `command` is above 65,535.
+- There is no definition, one of them has an entry that is no plain number where a number is needed or a number above 7, or two definitions differ.
+
+**Example:** QEMU's computer, as `cargo xtask run` starts it, has the ports `0x604` and 0, the numbers 0 and 0, the command port `0xb2` and the number 2.
 
 ### The screen
 

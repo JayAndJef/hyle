@@ -38,6 +38,7 @@
 - [What a device can reach](spec/device-spaces.md)
 - [System calls](spec/syscalls.md)
 - [Calling the kernel](spec/abi.md)
+- [What the kernel says](spec/kernel-text.md)
 - [Invariants](spec/invariants.md)
 
 # Reference: servers and programs
