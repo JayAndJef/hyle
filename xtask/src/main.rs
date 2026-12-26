@@ -8,6 +8,7 @@ mod control;
 mod disk;
 mod docs;
 mod gates;
+mod laptop;
 mod lexer;
 mod measure;
 mod mermaid;
@@ -105,6 +106,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Iommu::Amd)]
         iommu: Iommu,
     },
+    /// Makes a folder with which a real computer starts Hyle, and prints how to use it. Installs
+    /// nothing
+    Laptop,
 }
 
 fn main() -> ExitCode {
@@ -160,6 +164,7 @@ fn run(command: &Command) -> Result {
             computer.iommu = *iommu;
             qemu::boot(*times, image, build, computer).map(|summary| println!("{summary}"))
         }
+        Command::Laptop => laptop::prepare(),
         Command::Measure {
             programs: false, ..
         } => measure::calls(),

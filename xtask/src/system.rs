@@ -63,10 +63,25 @@ impl Person {
         let socket = work_dir()?.join("qemu.sock");
         let sockets: Vec<_> = [&*socket].into_iter().chain(other_socket).collect();
         let machine = Machine::start(image, build, &sockets, iommu, disk)?;
+        Self::sit_down(machine, iommu, &socket)
+    }
+
+    /// Turns on a computer with UEFI that starts from this folder.
+    ///
+    /// # Errors
+    /// Fails if QEMU does not start.
+    pub fn from_folder(folder: &Path) -> Result<Self> {
+        let socket = work_dir()?.join("qemu.sock");
+        let machine = Machine::start_from_folder(folder, &socket)?;
+        Self::sit_down(machine, Iommu::Amd, &socket)
+    }
+
+    /// Takes the keyboard and the screen of a computer that is on. QEMU listens at `socket`.
+    fn sit_down(machine: Machine, iommu: Iommu, socket: &Path) -> Result<Self> {
         Ok(Self {
             machine,
             iommu,
-            control: Control::connect(&socket)?,
+            control: Control::connect(socket)?,
             font: Font::new()?,
             picture: work_dir()?.join("screen.ppm"),
         })
@@ -175,7 +190,10 @@ impl Person {
     }
 
     /// Runs a line that must print exactly these rows.
-    fn expect(&mut self, line: &str, rows: &[&str]) -> Result {
+    ///
+    /// # Errors
+    /// Fails if it prints anything else, or takes too long.
+    pub fn expect(&mut self, line: &str, rows: &[&str]) -> Result {
         let printed = self.run(line)?;
         if printed == rows {
             Ok(())
