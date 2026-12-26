@@ -197,7 +197,7 @@ impl<'a, C: RootCalls, S: Signals> Shell<'a, C, S> {
             stderr: place(opened.stderr, None, own.stderr),
         };
         let name = words.first().cloned().unwrap_or_default();
-        let program = match self.start(&name, &words, &streams, share) {
+        let program = match self.start(&words, command.permissions, &streams, share) {
             Ok(program) => program,
             Err(problem) => {
                 self.complain(opened.stderr, format_args!("{name}: {problem}"));

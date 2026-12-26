@@ -4,6 +4,7 @@
 //! | File | Has |
 //! |---|---|
 //! | `src/language.rs` | Taking a line apart, or refusing it. It knows nothing of the system |
+//! | `src/allow.rs` | The word `allow`, with the permissions behind it |
 //! | `src/names.rs` | The names of commands that belong to bash, and those that are built in |
 //! | `src/replace.rs` | Replacing `~`, `$?` and `*` in the words of a command |
 //! | `src/editor.rs` | The line that is typed, and the lines before it |
@@ -32,6 +33,7 @@
 
 extern crate alloc;
 
+mod allow;
 mod built_in;
 pub mod completion;
 pub mod editor;
@@ -46,6 +48,7 @@ mod starting;
 mod typing;
 pub mod view;
 
+pub use allow::Permissions;
 pub use ending::{CrashText, meaning};
 pub use running::{Shell, Signals};
 pub use settings::{Ignored, Settings};

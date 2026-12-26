@@ -71,6 +71,10 @@ pub const ONLY_IN_BASH: [&str; 56] = [
 /// The commands that are built into this shell.
 pub const BUILT_IN: [&str; 5] = ["cd", "echo", "exit", "help", "pwd"];
 
+/// The word that gives a program permissions for the network. Only this shell has it, so it is not
+/// among [`BUILT_IN`].
+pub const ALLOW: &str = "allow";
+
 /// Returns whether bash would run something of its own for this first word, also in quotes. A
 /// `%` at the start is for its jobs.
 #[must_use]
@@ -83,4 +87,10 @@ pub fn belongs_to_bash(name: &str) -> bool {
 #[must_use]
 pub fn runs_only_alone(name: &str) -> bool {
     name != "echo" && BUILT_IN.contains(&name)
+}
+
+/// Returns whether a command can run as a program. For `echo`, there is one too.
+#[must_use]
+pub fn is_program(name: &str) -> bool {
+    name != ALLOW && !runs_only_alone(name)
 }

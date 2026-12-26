@@ -86,6 +86,8 @@ pub enum Problem {
     NoProgram(&'static str),
     /// It is untrusted, and the kernel cannot protect others from it on this processor.
     NoProtection,
+    /// It should get this permission for the network, but the shell does not have it either.
+    NothingToGive(&'static str),
     /// A request has failed.
     Failed(&'static str, Failure),
 }
@@ -95,7 +97,9 @@ impl Problem {
     pub const fn result(&self) -> u8 {
         match self {
             Self::NoCommand | Self::NoFile => 127,
-            Self::NoProgram(_) | Self::NoProtection | Self::Failed(..) => NOT_STARTED,
+            Self::NoProgram(_) | Self::NoProtection | Self::NothingToGive(_) | Self::Failed(..) => {
+                NOT_STARTED
+            }
         }
     }
 }
@@ -107,6 +111,11 @@ impl fmt::Display for Problem {
             Self::NoFile => f.write_str("not found"),
             Self::NoProgram(why) => f.write_str(why),
             Self::NoProtection => f.write_str("untrusted, and this processor offers no protection"),
+            Self::NothingToGive(permission) => write!(
+                f,
+                "cannot be started: it needs the permission {permission}, which the shell does not \
+                 have itself"
+            ),
             Self::Failed(step, failure) => write!(f, "{step}: {}", reason(*failure)),
         }
     }
