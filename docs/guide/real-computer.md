@@ -10,7 +10,7 @@
   - PS/2. In most laptops, the one built in is of this kind.
   - [USB](#a-usb-keyboard), at a computer from about 2015 or later.
 
-**Hyle does not touch your disks.** It knows only the disks of virtual computers. So files in `/home` lie in RAM, and are gone when you switch off.
+**Hyle does not write to your disks,** unless one has [a partition with Hyle's own mark](../spec/partitions.md). It does not make one by itself. Without one, files in `/home` lie in RAM, and are gone when you switch off.
 
 ## Install it
 
