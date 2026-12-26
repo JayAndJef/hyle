@@ -189,7 +189,10 @@ impl Server for FakeKeyboard {
             keyboard::Request::NextKey if self.listens => keyboard::Answer::NextKey {
                 key: self.keys.pop_front(),
             },
-            keyboard::Request::NextKey => return Err(Error::NotAllowed),
+            // The screen server never types.
+            keyboard::Request::NextKey | keyboard::Request::Key { .. } => {
+                return Err(Error::NotAllowed);
+            }
         }))
     }
 }

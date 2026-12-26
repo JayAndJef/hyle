@@ -426,16 +426,16 @@ fn one_refused_request_changes_no_rule() {
     }
 }
 
-/// `give_device`: "16 other programs have or had a device, and nobody has called `device_is_off`
-/// for them: `LimitReached`." Two programs for each disk are kept, so the ninth gets nothing.
+/// `give_device`: "32 other programs have or had a device, and nobody has called `device_is_off`
+/// for them: `LimitReached`." Two programs for each disk are kept, so the 17th gets nothing.
 #[test]
 fn disks_that_never_answer_do_not_keep_the_shells_from_starting() {
-    for count in 1..=10_usize {
+    for count in 1..=18_usize {
         for is_limited in [false, true] {
             let setup = Setup::new(&vec![Disk::stuck(); count]).limited(is_limited);
             let started = setup.start();
             started.check_used(None);
-            let tried = if is_limited { count } else { count.min(8) };
+            let tried = if is_limited { count } else { count.min(16) };
             assert_eq!(started.drivers().len(), 2 * tried, "{}", started.report());
             // 30 seconds for each run, and nothing else is waited for.
             let longest = 60_000 * u64::try_from(tried).unwrap() + 1_000;
