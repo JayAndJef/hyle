@@ -3,7 +3,7 @@
 use protocol::files::{DISK_FAILED, EntryKind};
 
 use super::image::{self, FAT12, FAT16, FAT32, Kind};
-use super::paper::Cache;
+use super::paper::{Cache, Stick};
 use super::table::{Table, look_up, make, make_folder, read, remove, rename, values};
 
 /// Returns the byte and the bit that mark a file system as "in use".
@@ -113,4 +113,53 @@ fn writes_that_follow_each_other_are_joined() {
     table.job(read("a", 0, 65_536));
     let results = table.run();
     assert_eq!(results[3].as_ref().unwrap().1, vec![8; 65_536]);
+}
+
+/// `docs/design/stick.md` has these commands as its example.
+#[test]
+fn the_example_of_the_design_page_is_true() {
+    let mut table = Table::new(image::in_mbr(FAT32));
+    table.job(make("notes.txt"));
+    table.change(|stick| stick.commands.clear());
+    table.write("notes.txt", None, b"hello");
+    table.change(|stick| {
+        let expected = [
+            (0x28, 616, 8),
+            (0x2a, 96, 1),
+            (0x2a, 619, 1),
+            (0x2a, 1_143, 1),
+            (0x2a, 1_142, 1),
+            (0x35, 0, 0),
+        ];
+        assert_eq!(numbers(stick), expected);
+        let sector = |number: usize| &stick.bytes[number * 512..][..512];
+        // The file has cluster 3, and that is its last one.
+        assert_eq!(sector(96)[12..16], [0xff, 0xff, 0xff, 0x0f]);
+        assert_eq!(sector(96), sector(619));
+        assert!(sector(1_143).starts_with(b"hello\0"));
+        // The label is the first entry, and the name fits into the short form.
+        let entry = sector(1_142)
+            .chunks(32)
+            .find(|entry| entry.starts_with(b"NOTES   TXT"));
+        assert_eq!(entry.unwrap()[26..], [3, 0, 5, 0, 0, 0]);
+        stick.commands.clear();
+    });
+    table.quiet();
+    assert!(table.run().iter().all(Result::is_ok));
+    let clean = [(0x2a, 65, 1), (0x2a, 64, 1), (0x35, 0, 0)];
+    assert_eq!(numbers(&table.used[0]), clean);
+}
+
+/// The operation, the first sector, and the number of sectors of each command.
+fn numbers(stick: &Stick) -> Vec<(u8, u32, u16)> {
+    let commands = stick.commands.iter();
+    let numbers = commands.map(|command| {
+        let first = u32::from_be_bytes(command[2..6].try_into().unwrap());
+        (
+            command[0],
+            first,
+            u16::from_be_bytes([command[7], command[8]]),
+        )
+    });
+    numbers.collect()
 }
