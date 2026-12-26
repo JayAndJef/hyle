@@ -2,7 +2,7 @@
 
 `stick` makes files out of a USB stick. This page follows five bytes from a program to the sectors of a stick, and explains the parts of the server on the way. [USB sticks](../spec/stick.md) says what it promises, and [How a file gets to the disk](disk-files.md) tells the same story for the files in `/home`.
 
-**Not tested:** no real stick has been used yet, and the server has not run together with the real driver in QEMU. Its tests use a stick on paper that checks each command against the specifications. **Known limits:**
+**Not tested:** no real stick has been used yet, only those that QEMU imitates. Most tests use a stick on paper that checks each command against the specifications. **Known limits:**
 
 - FAT has no protection against a stick that is pulled out during a write.
 - Writing is slow on file systems with small clusters. The library writes the table after each cluster, so few writes can be joined.
