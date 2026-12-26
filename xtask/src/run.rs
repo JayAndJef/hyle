@@ -24,7 +24,8 @@ pub const PROGRAM_PACKAGES: [&str; 38] = [
     "-p",
     "example",
     "-p",
-    "log",
+    // `stick` needs a crate from outside that has the same name.
+    "log@0.1",
     "-p",
     "clock",
     "-p",
