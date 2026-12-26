@@ -875,6 +875,19 @@ impl Machine {
         Ok(Self { vm, _lock: lock })
     }
 
+    /// Returns whether the computer has switched itself off.
+    ///
+    /// # Errors
+    /// Fails if the system does not say it, or if QEMU has ended with an error.
+    pub fn is_off(&mut self) -> Result<bool> {
+        match self.vm.try_wait() {
+            Ok(None) => Ok(false),
+            Ok(Some(status)) if status.success() => Ok(true),
+            Ok(Some(status)) => Err(format!("QEMU {status}")),
+            Err(e) => Err(format!("cannot ask for QEMU: {e}")),
+        }
+    }
+
     /// Returns what the serial port has printed until now.
     ///
     /// # Errors
@@ -1437,6 +1450,15 @@ pub fn build_files(image: Image, build: Build) -> Result<Built> {
 }
 
 impl Built {
+    /// Replaces the archive by one without files, so that the root program finds no `init`.
+    ///
+    /// # Errors
+    /// Fails if the archive cannot be written.
+    pub fn without_init(mut self) -> Result<Self> {
+        self.archive = write_archive(&[])?;
+        Ok(self)
+    }
+
     /// Copies the files into a folder, with the names from `kernel/limine.conf`.
     ///
     /// # Errors

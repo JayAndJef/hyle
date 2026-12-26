@@ -189,6 +189,26 @@ impl Person {
         }
     }
 
+    /// Types `shutdown`, and waits until the computer is off.
+    ///
+    /// # Errors
+    /// Fails if it stays on.
+    pub fn shut_down(&mut self) -> Result {
+        self.type_line("shutdown")?;
+        // QEMU can end before the key is let go, and then the connection breaks. If it breaks for
+        // another reason, the computer stays on, or QEMU ends with an error.
+        let _ = self.control.press(&["ret"]);
+        let start = Instant::now();
+        while !self.machine.is_off()? {
+            if start.elapsed() > COMMAND {
+                let rows = self.look()?.join("\n");
+                return Err(format!("the computer has not switched off:\n{rows}"));
+            }
+            thread::sleep(PAUSE);
+        }
+        Ok(())
+    }
+
     /// Runs a line that must print exactly these rows.
     ///
     /// # Errors
