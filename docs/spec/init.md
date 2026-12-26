@@ -101,18 +101,19 @@ Then it does the following:
 1. It writes to the log `init: looking for /home on a USB stick`.
 2. It starts `stick-disk` with `partition=` or `boot-disk=`, as it would start `nvme`, and with `drivers=` and the number of drivers for USB. It waits until that offers `usb-disks`, for 5 seconds at most. If it does not, or cannot be started, that counts as "not found", as in step 5, and the drivers for USB get `disks=no`.
 3. It starts the drivers for USB with [`disks=yes`](usb.md#settings).
-4. It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most, counted from the start of the last of these drivers. That is more than `stick-disk` needs in the worst case. Usually, it takes one or two seconds.
+4. It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most, counted from the [`begin`](process-server.md#begin) of the last of these drivers. That is more than `stick-disk` needs in the worst case. Usually, it takes one or two seconds.
 5. If `disk` has come, `init` starts `files`, as with every other disk. Otherwise it stops `stick-disk`, writes that to the log, and tells `files` to use RAM.
 
 **After step 5, `init` never looks again.** A stick that is plugged in later is only `/usb`. The drivers for USB go on in both cases.
 
 | Ends before step 5 | What `init` does |
 |---|---|
-| `stick-disk`, whatever its code is, or `pci` | "Not found". `files` uses RAM, and `pci` and the drivers for USB start again as usual, with `disks=no` |
-| A driver for USB, or it cannot be started | `stick-disk` ends by itself if it knew that driver. Otherwise its 20 seconds pass. The driver starts again as usual, with `disks=no` |
+| `stick-disk`, whatever its code is | "Not found". `files` uses RAM. Drivers for USB that run go on |
+| `pci` | The same, but the drivers have ended with it. They start again as usual, with `disks=no` |
+| A driver for USB, or it cannot be started | `stick-disk` ends by itself if it knew that driver. Otherwise its 20 seconds pass. **Only after step 5** does `init` reset the controller and start the driver again, with `disks=no`. A reset that hangs would hold up the search |
 | `clock` or `log` | It starts them again as usual, and goes on waiting. The 25 seconds do not begin again |
 
-**If `stick-disk` ends later, `init` leaves it stopped:** nobody knows whether somebody has changed the stick in between. `files` then goes on with `/bin` alone, as if `disk` were [left stopped](#when-a-program-ends). If `pci` ends later, all drivers for USB end with it, so the stick is [gone](stick-disk.md#when-the-stick-is-gone).
+**If `stick-disk` ends later, `init` leaves it stopped:** nobody knows whether somebody has changed the stick in between. `files` then goes on with `/bin` alone, as if `disk` were [left stopped](#when-a-program-ends). If it was still [looking for its file system](files.md#where-files-are-kept), `init` starts it again with `disk=no`. If `pci` ends later, all drivers for USB end with it, so the stick is [gone](stick-disk.md#when-the-stick-is-gone).
 
 In all other cases, `usb` gets `disks=no`, or no such word, which means the same, and nobody waits for USB.
 
