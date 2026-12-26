@@ -471,6 +471,28 @@ fn if_the_reset_never_ends_only_the_buffer_is_left() {
     assert_eq!(reports[..], [Trouble::TimeOut, Trouble::NoReset]);
 }
 
+/// A read that was over before the disk was given up still brings its blocks.
+#[test]
+fn what_had_ended_before_the_disk_was_given_up_still_counts() {
+    let (computer, buffer) = start(64, |_| {});
+    computer.world.get().disk.reset_takes = 60 * SECOND;
+    let expected = computer.world.get().disk.blocks[3 * BLOCK..5 * BLOCK].to_vec();
+    computer.plan([Act::Work(100), Act::Work(100), Act::Result(1), Act::Never]);
+    computer.at_once(read(3, 2, 1)).unwrap();
+    computer.at_once(write(7, 1, 2)).unwrap();
+    computer.at_once(read(8, 1, 3)).unwrap();
+    computer.at_once(read(9, 1, 4)).unwrap();
+    assert_eq!(computer.ask(finish(4)), error(DISK_FAILED));
+    assert_eq!(computer.ask(Request::Size), error(DISK_FAILED));
+    let reports = computer.world.get().reports.clone();
+    assert_eq!(reports.last(), Some(&Trouble::NoReset));
+    assert_eq!(computer.ask(finish(1)), Ok(Answer::Finish));
+    assert_eq!(at(&buffer, 1, 2), expected);
+    assert_eq!(computer.ask(finish(2)), Ok(Answer::Finish));
+    assert_eq!(computer.ask(finish(3)), error(DISK_FAILED));
+    assert_eq!(computer.ask(finish(3)), error(Error::NotFound));
+}
+
 #[test]
 fn a_new_client_can_end_too_or_give_up() {
     let (computer, _buffer) = start(64, |_| {});
