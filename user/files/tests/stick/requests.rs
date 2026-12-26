@@ -621,13 +621,12 @@ fn errors_that_need_no_stick() {
     assert!(world.stick.get().jobs().is_empty());
 }
 
-/// "The folder is not empty: `NotEmpty`." A folder is not open itself, and the rule for what is open
-/// names only a folder that is renamed.
+/// What is open cannot lie in a folder that is removed: `NotAllowed`, "which counts before
+/// `NotEmpty`".
 #[test]
-#[ignore = "an open question for `docs/spec/files.md`: it is `NotAllowed` now"]
 fn removing_a_folder_with_an_open_file() {
     let world = World::with(usual());
     let init = world.init();
     init.open("/usb/photos/one.jpg", 1).unwrap();
-    assert_eq!(init.remove("/usb/photos", 2), Err(NOT_EMPTY));
+    assert_eq!(init.remove("/usb/photos", 2), Err(Error::NotAllowed));
 }
