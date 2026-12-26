@@ -243,6 +243,27 @@ fn a_newer_disk_has_another_register_for_its_time() {
     }
 }
 
+/// "For both together, `nvme` has 25 seconds."
+#[test]
+fn a_reset_alone_can_wait_longer() {
+    for (on, off, outcome) in [
+        (15, 9, Outcome::Done),
+        (9, 15, Outcome::Done),
+        (16, 10, Outcome::NoAnswer),
+        (26, 0, Outcome::NoAnswer),
+    ] {
+        let (found, _, parts) = start(|world| {
+            world.disk.capabilities |= 255 << 24;
+            // An earlier driver has just switched it on.
+            world.disk.leave(SWITCHED_ON, 0, Some(on * SECOND));
+            world.disk.reset_takes = off * SECOND;
+            world.settings.reset = true;
+        });
+        assert_eq!(found, outcome, "{on} and {off} seconds");
+        assert!(parts.world.get().now <= 26 * SECOND);
+    }
+}
+
 #[test]
 fn the_last_reset_is_short() {
     let slow = |world: &mut World| {
