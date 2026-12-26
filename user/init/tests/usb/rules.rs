@@ -9,6 +9,7 @@ use protocol::pci::Place;
 use protocol::programs::{self, Permission};
 use protocol::{ProgramNumber, log};
 use runtime::either::Either;
+use runtime::stand_in::root::RootStandIn;
 
 use crate::computer::{Computer, Event, How, Setup, areas, number_of, place_of};
 
@@ -113,6 +114,10 @@ struct Judge<'a> {
     /// Who has which device at `pci`.
     owners: BTreeMap<Place, ProgramNumber>,
     runs: BTreeMap<ProgramNumber, Run>,
+    /// Whether `init` has let `stick` begin.
+    has_begun_stick: bool,
+    /// Every program that may offer the service `stick`.
+    sticks: BTreeSet<ProgramNumber>,
     /// The drivers for USB that `init` has let begin, but that have not run yet.
     begun: BTreeMap<ProgramNumber, usize>,
     /// Whether `init` knows that the disk has no driver.
@@ -140,6 +145,8 @@ impl<'a> Judge<'a> {
             given: BTreeMap::new(),
             owners: BTreeMap::new(),
             runs: BTreeMap::new(),
+            has_begun_stick: false,
+            sticks: BTreeSet::new(),
             begun: BTreeMap::new(),
             misses_disk: false,
             had_disk: false,
@@ -236,6 +243,9 @@ impl<'a> Judge<'a> {
                 }
             }
             Event::FilesRuns => {
+                let has_stick = self.has_begun_stick || self.setup.refused.is_some();
+                let is_right = has_stick || !self.setup.has_stick();
+                self.demand(is_right, "`files` starts before `stick`");
                 // "`init` starts them after the driver of the disk, and before `files`."
                 let used = 1..=self.setup.used();
                 let has_all = used.into_iter().all(|number| {
@@ -314,7 +324,18 @@ impl<'a> Judge<'a> {
             programs::Request::GiveDevice { program, place } => {
                 self.given.insert(number(*program), *place);
             }
+            programs::Request::Allow {
+                program,
+                permission,
+                name,
+            } if name.as_str() == "stick" && *permission != Permission::Connect => {
+                self.sticks.extend(*program);
+                // "If Hyle uses no USB controller, there is neither `usb` nor `stick`".
+                let may_exist = self.setup.has_stick();
+                self.demand(may_exist, "`stick` exists without a controller");
+            }
             programs::Request::Begin { program, .. } => {
+                self.has_begun_stick |= self.sticks.contains(&number(*program));
                 let Some(place) = self.given.get(&number(*program)).copied() else {
                     return;
                 };
@@ -559,7 +580,6 @@ pub fn check(computer: &Computer) {
             }
         }
     }
-    drop(root);
     let is_other = |name: &&String| {
         let number = name.strip_prefix("usb/").and_then(|name| name.parse().ok());
         name.starts_with("usb") && number.is_none_or(|number: usize| number > setup.used())
@@ -568,6 +588,34 @@ pub fn check(computer: &Computer) {
         !running.keys().any(|name| is_other(&name)),
         "there is one more",
     );
+
+    // "`stick`, if there is a USB controller".
+    if let Some(program) = running.get("stick").copied() {
+        judge.demand(setup.has_stick(), "`stick` runs without a controller");
+        // "May connect to: `log`, `clock`", and it has no devices. It offers both services.
+        let expected = [
+            ("clock", false),
+            (log::SERVICE, false),
+            ("stick", true),
+            ("usb-devices", true),
+        ];
+        let names = names(&root, program);
+        let is_right = names == expected.map(|(name, can_offer)| (name.to_owned(), can_offer));
+        judge.demand(is_right, &format!("`stick` may use {names:?}"));
+        let has_nothing = root.devices(program).is_empty()
+            && !root.has_device(program)
+            && root.interrupts(program).is_empty()
+            && root.ports(program).is_none();
+        judge.demand(has_nothing, "`stick` has a device");
+    } else {
+        let is_missing = !setup.has_stick() || setup.refused.is_some();
+        judge.demand(is_missing, "`stick` does not run");
+    }
+    if let Some(files) = running.get("files") {
+        let may_connect = names(&root, *files).contains(&("stick".to_owned(), false));
+        judge.demand(may_connect, "`files` cannot connect to `stick`");
+    }
+    drop(root);
 
     // `check` is only for ends that are never too many for these. `pci` and the disk can be
     // missing.
@@ -584,13 +632,22 @@ pub fn check(computer: &Computer) {
     panic!("{problems}\n{}", report(computer));
 }
 
+/// Returns the services that a program may use, and whether it may offer them.
+fn names(root: &RootStandIn, program: ProgramNumber) -> Vec<(String, bool)> {
+    let names = root.names(program).iter();
+    let mut names: Vec<_> = names
+        .map(|(name, permission)| {
+            let can_offer = *permission != Permission::Connect;
+            (name.as_str().to_owned(), can_offer)
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Checks what a driver that serves has got.
-fn rights(
-    root: &runtime::stand_in::root::RootStandIn,
-    setup: &Setup,
-    number: usize,
-    program: ProgramNumber,
-) -> Vec<String> {
+fn rights(root: &RootStandIn, setup: &Setup, number: usize, program: ProgramNumber) -> Vec<String> {
     let mut problems = Vec::new();
     // "`init` gives it the registers and the device as the driver of a disk gets them", and
     // "`init` permits the driver to use all areas of the device."
@@ -615,17 +672,9 @@ fn rights(
     if root.ports(program).is_some() {
         problems.push("it has ports".to_owned());
     }
-    // "May connect to: `log`, `clock`, `pci`, `keyboard`".
-    let names = root.names(program).iter();
-    let mut names: Vec<_> = names
-        .map(|(name, permission)| {
-            let can_offer = *permission != Permission::Connect;
-            (name.as_str().to_owned(), can_offer)
-        })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    let expected = ["clock", "keyboard", log::SERVICE, "pci"];
+    // "May connect to: `log`, `clock`, `pci`, `keyboard`, `usb-devices`".
+    let names = names(root, program);
+    let expected = ["clock", "keyboard", log::SERVICE, "pci", "usb-devices"];
     if names != expected.map(|name| (name.to_owned(), false)) {
         problems.push(format!("it may use {names:?}"));
     }

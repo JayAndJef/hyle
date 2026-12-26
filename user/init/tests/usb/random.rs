@@ -107,7 +107,7 @@ fn device() -> impl Strategy<Value = Device> {
 
 fn setup() -> impl Strategy<Value = Setup> {
     let who = select(vec![
-        "pci", "pci", "usb/1", "usb/2", "disk", "log", "keyboard", "files",
+        "pci", "pci", "usb/1", "usb/2", "disk", "log", "keyboard", "files", "stick",
     ]);
     let fault = (0..200_usize, who).prop_map(|(moment, who)| Fault {
         moment,
@@ -143,7 +143,7 @@ type Round = (Vec<(usize, u64)>, bool, Option<(usize, &'static str)>);
 
 fn round() -> impl Strategy<Value = Round> {
     let code = select(vec![PANICKED, PANICKED, 0, 1, 2]);
-    let later = select(vec!["pci", "usb/1", "disk", "files"]);
+    let later = select(vec!["pci", "usb/1", "disk", "files", "stick"]);
     let later = proptest::option::weighted(0.2, (0..40_usize, later));
     (
         vec((1..=10_usize, code), 0..4),

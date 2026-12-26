@@ -8,6 +8,7 @@
 //! | `rules.rs` | What must be true in every such list, whatever the controllers do |
 //! | `start.rs` | Which controllers are used, and what each driver gets |
 //! | `ends.rs` | Drivers that end in every way, and what `init` does then |
+//! | `stick.rs` | The server for sticks, which is there only with a controller |
 //! | `random.rs` | Any computer and any trouble, with a model that says who must run at the end |
 //!
 //! Every test goes through the rules, because [`Started`](computer::Started) checks them
@@ -24,3 +25,4 @@ mod ends;
 mod random;
 mod rules;
 mod start;
+mod stick;
