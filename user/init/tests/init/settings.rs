@@ -184,12 +184,13 @@ fn a_mistake_in_the_system_file_is_in_the_log() {
 
 #[test]
 fn the_system_file_divides_the_time() {
-    let text = "shell.time = 100\npower.time = 60\nterminal.time = 35\n";
+    let text = "shell.time = 100\npower.time = 50\nterminal.time = 35\n";
     let (world, _init) = with_system_file(text);
     assert_eq!(log(&world), "");
     let times = times(&world);
-    assert_eq!(times["shell/3"], 100);
-    assert_eq!(times["power"], 60);
+    // Without a USB controller, each shell gets a quarter of its 20.
+    assert_eq!(times["shell/3"], 105);
+    assert_eq!(times["power"], 50);
     assert_eq!(times["terminal/4"], 35);
     assert_eq!(times["log"], 30);
 }

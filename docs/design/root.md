@@ -360,7 +360,7 @@ The kernel knows 64 [shares](../spec/processor-time.md) by their numbers. `progr
 
 **`set_share` comes only when a number is handed out or taken back,** because it starts the share afresh and takes it from all its Threads. A number is taken back in the step in which the last memory of its program becomes free. Its whole family is stopped by then, because cleaning goes from the bottom up. The share has the amount 0 until it is handed out again.
 
-Example: `shell/1` has crashed. `init` gives the next one 125 thousandths, and that one starts `spin`.
+Example: `shell/1` has crashed, on a computer without a USB controller. `init` gives the next one 125 thousandths, and that one starts `spin`.
 
 | Step | Calls | Given in all |
 |---|---|---|

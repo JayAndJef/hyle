@@ -34,6 +34,8 @@ sequenceDiagram
 | `terminal/1` | Whether the key goes to a program at once, or joins a line that `read` returns after Enter |
 | `shell/1` | What the key means in its line: a letter, a completion with Tab, or an older line with Up |
 
+**With a USB keyboard, only the beginning is different.** The driver [`usb/1`](../spec/usb.md) hears of the key from the USB controller, and tells `keyboard` with a request. Everything from the signal to `screen` on is the same.
+
 **The letter appears only because the shell prints it.** The way down is the usual way of all text: `write` to the terminal, and `draw` to the screen. On a screen with 1,280 × 800 pixels, a character has 12 × 24 of them, which are 288.
 
 ## Why signals go one way and requests the other

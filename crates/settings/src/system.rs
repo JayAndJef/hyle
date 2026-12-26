@@ -26,8 +26,14 @@ const LAST_INTERRUPT: u64 = 176;
 /// The last I/O port of a computer.
 const LAST_PORT: u64 = 0xffff;
 
-/// The most interrupts that a program can have.
-const MAX_INTERRUPTS: usize = 4;
+/// The most interrupts that a list can name.
+const MAX_LIST: usize = 4;
+
+/// The most interrupts in a range, and so the most that a program can have.
+const MAX_RANGE: usize = 8;
+
+/// The value of a range of interrupts without any.
+const NONE: &str = "none";
 
 /// What one program of the list may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,9 +57,13 @@ pub struct Program<'a> {
     /// `….time`, in thousandths of the processor's time. `None` for a program that uses the
     /// share of `init`.
     pub time: Option<u64>,
+    /// The lowest time that the file can choose, at least 1. If the program stands for several
+    /// that share its time, each of them needs something.
+    pub lowest_time: u64,
     /// `….ports`.
     pub ports: Option<Ports>,
-    /// `….interrupts`.
+    /// `….interrupts`. The file names them in the same way as the value that is built in: as a
+    /// list, or as a range.
     pub interrupts: Interrupts,
 }
 
@@ -139,27 +149,56 @@ impl Ports {
     }
 }
 
-/// Up to four interrupts. The default is none.
+/// Up to four interrupts in a list, or up to eight in a row. The default is a list without any.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Interrupts {
     /// The numbers. The empty places are at the end.
-    numbers: [Option<u64>; MAX_INTERRUPTS],
+    numbers: [Option<u64>; MAX_RANGE],
+    /// Whether they are a range.
+    is_range: bool,
 }
 
 impl Interrupts {
-    /// Returns `None` if there are more than four, if one comes twice, or if a computer has no
-    /// such interrupt.
+    /// A range without any.
+    pub const EMPTY_RANGE: Self = Self {
+        numbers: [None; MAX_RANGE],
+        is_range: true,
+    };
+
+    /// Makes a list. Returns `None` if there are more than four, if one comes twice, or if a
+    /// computer has no such interrupt.
     #[must_use]
     pub fn new(numbers: impl IntoIterator<Item = u64>) -> Option<Self> {
         numbers.into_iter().try_fold(Self::default(), Self::with)
     }
 
-    /// Adds one, under the same conditions.
+    /// Makes a range. Returns `None` if the last interrupt comes before the first one, if there
+    /// are more than eight, or if a computer has no such interrupt.
+    ///
+    /// # Examples
+    /// ```
+    /// use settings::Interrupts;
+    ///
+    /// let interrupts = Interrupts::range(129, 131).unwrap();
+    /// assert!(interrupts.numbers().eq([129, 130, 131]));
+    /// assert_eq!(Interrupts::range(129, 137), None);
+    /// ```
+    #[must_use]
+    pub fn range(first: u64, last: u64) -> Option<Self> {
+        let mut numbers = first..=last;
+        // This ends after nine at most.
+        let range = numbers.try_fold(Self::EMPTY_RANGE, Self::with)?;
+        (range != Self::EMPTY_RANGE).then_some(range)
+    }
+
+    /// Adds one, if the conditions stay true.
     fn with(mut self, number: u64) -> Option<Self> {
         if number > LAST_INTERRUPT || self.numbers().any(|other| other == number) {
             return None;
         }
-        *self.numbers.iter_mut().find(|place| place.is_none())? = Some(number);
+        let most = if self.is_range { MAX_RANGE } else { MAX_LIST };
+        let mut places = self.numbers.iter_mut().take(most);
+        *places.find(|place| place.is_none())? = Some(number);
         Some(self)
     }
 
@@ -209,6 +248,7 @@ struct Lines {
 ///     lowest_priority: 1,
 ///     memory: Memory::Pages(500),
 ///     time: Some(30),
+///     lowest_time: 1,
 ///     ports: None,
 ///     interrupts: Interrupts::default(),
 /// };
@@ -254,12 +294,20 @@ pub fn system<'a, const N: usize>(
                 lines.memory = Some(line);
             }
             "time" => {
-                let time = number(value).filter(|one| (1..=WHOLE_TIME).contains(one));
+                let allowed = program.lowest_time..=WHOLE_TIME;
+                let time = number(value).filter(|one| allowed.contains(one));
                 program.time = Some(time.ok_or(Reason::WrongValue)?);
                 lines.time = Some(line);
             }
             "ports" => program.ports = Some(ports(value).ok_or(Reason::WrongValue)?),
-            "interrupts" => program.interrupts = interrupts(value).ok_or(Reason::WrongValue)?,
+            "interrupts" => {
+                let interrupts = if program.interrupts.is_range {
+                    interrupt_range(value)
+                } else {
+                    interrupt_list(value)
+                };
+                program.interrupts = interrupts.ok_or(Reason::WrongValue)?;
+            }
             _ => return Err(Reason::UnknownName),
         }
         Ok(())
@@ -284,8 +332,17 @@ fn ports(value: &str) -> Option<Ports> {
     Ports::new(number(first)?, number(last)?)
 }
 
+/// Reads the first and the last interrupt, or `none`.
+fn interrupt_range(value: &str) -> Option<Interrupts> {
+    if value == NONE {
+        return Some(Interrupts::EMPTY_RANGE);
+    }
+    let (first, last) = value.split_once('-')?;
+    Interrupts::range(number(first)?, number(last)?)
+}
+
 /// Reads one to four numbers with spaces between them.
-fn interrupts(value: &str) -> Option<Interrupts> {
+fn interrupt_list(value: &str) -> Option<Interrupts> {
     let mut interrupts = Interrupts::default();
     for text in value.split(' ').filter(|text| !text.is_empty()) {
         interrupts = interrupts.with(number(text)?)?;

@@ -8,6 +8,8 @@
 //! | `src/config.rs` | Reading the settings of the system and of the user |
 //! | `src/search.rs` | Which disk is used: only the decisions, without a system call |
 //! | `src/disk.rs` | Carrying them out, and starting the driver again after a crash |
+//! | `src/usb.rs` | Finding the USB controllers, and starting their drivers |
+//! | `src/devices.rs` | What all drivers have in common: getting a device, and what follows their end |
 //! | `src/kernel_text.rs` | What the kernel has written, as lines for the log |
 //! | `src/crashes.rs` | Counting crashes, to give up at some point |
 //! | `src/bin/init.rs` | The program itself |
@@ -36,10 +38,12 @@ extern crate alloc;
 
 mod config;
 mod crashes;
+mod devices;
 mod disk;
 mod kernel_text;
 pub mod plan;
 pub mod search;
+mod usb;
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -71,8 +75,10 @@ use runtime::terminal::Terminal;
 
 use config::{Resources, SYSTEM_FILE, User};
 use crashes::Crashes;
+use devices::Devices;
 use disk::Disk;
-use plan::{COUNT, Driver, Program};
+use plan::{COUNT, Driver, Program, UsbNumber};
+use usb::Usb;
 
 /// What the start of a name in the archive must be, so that the file goes to `/bin`.
 const TOOLS: &str = "bin/";
@@ -92,6 +98,9 @@ const FILES_OWN_PAGES: u64 = 2_500;
 /// larger stack, and about 1,000 for the work of RedoxFS.
 const DISK_PAGES: u64 = 2_300;
 
+/// How many Pages the driver of a USB controller gets at most.
+const MOST_USB_PAGES: u64 = 400;
+
 /// How few Pages for files the file server accepts.
 const LEAST_FILES: u64 = 3;
 
@@ -109,6 +118,9 @@ const EARLY_CRASHES: u32 = 2;
 
 /// How many Pages the settings of one bus take.
 const BUS_PAGES: u64 = PciArea::BUS_SIZE / protocol::memory::PAGE_SIZE;
+
+/// How many shells there are.
+const SHELLS: u64 = TerminalNumber::ALL.len() as u64;
 
 /// The codes of a program that has panicked, and of one with a wrong start page. A shell cannot
 /// end with them when somebody tells it to.
@@ -231,8 +243,12 @@ pub struct Init<'a, S, C = SystemCalls> {
     kernel_lines: String,
     /// Whether the present log server has got all of them.
     log_has_kernel_lines: bool,
-    /// The disk and its drivers.
+    /// The disk.
     disk: Disk,
+    /// The USB controllers.
+    usb: Usb,
+    /// The drivers of all these devices.
+    devices: Devices,
     /// The file server.
     files: FilesState,
     /// The settings of the user, as soon as they are known.
@@ -288,6 +304,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             kernel_lines,
             log_has_kernel_lines: false,
             disk: Disk::new(partition, boot_disk),
+            usb: Usb::default(),
+            devices: Devices::default(),
             files: FilesState::default(),
             user: None,
             clock_has_zone: false,
@@ -309,6 +327,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             init.note("the firmware names no PCI devices, so files are in RAM and will be lost");
             init.give_up(Program::Pci);
             init.give_up(Program::Disk);
+            for number in UsbNumber::ALL {
+                init.give_up(Program::Usb(number));
+            }
         }
         Ok(init)
     }
@@ -452,24 +473,34 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 continue;
             };
             self.forget(program, number);
-            if program == Program::Disk && self.disk.trial.is_some() {
-                // `run_driver` waits for this, and it is no crash.
-                self.disk.trial = Some(Some(ending));
+            if self.devices.note_trial(program, ending) {
+                // `try_driver` waits for this, and it is no crash.
                 continue;
             }
             self.has_lost = true;
-            self.note(&format!(
-                "{} has {}",
-                self.name_of(program),
-                describe(ending)
-            ));
-            if program == Program::Disk && self.has_disk_changed(ending) {
-                self.note("ERROR the disk has changed, so nvme is not started again");
-                self.give_up(program);
-            } else if is_crash(program, ending) {
-                self.count_crash(program);
-            }
+            self.note_end(program, ending);
             self.stop_dependents(program);
+        }
+    }
+
+    /// Writes down why a program has ended, and counts a crash.
+    fn note_end(&mut self, program: Program, ending: Ending) {
+        self.note(&format!(
+            "{} has {}",
+            self.name_of(program),
+            describe(ending)
+        ));
+        if program == Program::Disk && self.has_disk_changed(ending) {
+            self.note("ERROR the disk has changed, so nvme is not started again");
+            self.give_up(program);
+            return;
+        }
+        let is_crash = match program {
+            Program::Usb(number) => self.usb.note_end(number, ending),
+            _ => is_crash(program, ending),
+        };
+        if is_crash {
+            self.count_crash(program);
         }
     }
 
@@ -485,7 +516,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         match program {
             Program::Clock => self.clock_has_zone = false,
             Program::Log => self.log_has_kernel_lines = false,
-            Program::Pci => self.disk.pci_has_ended(),
+            Program::Pci => self.disk.pci_has_ended(&self.devices),
             // A new server knows none of them.
             Program::Files => self.left.clear(),
             Program::Shell(_) => self.left.push(number),
@@ -606,6 +637,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             }
             let result = match program {
                 Program::Disk => self.start_disk(),
+                Program::Usb(number) => self.start_usb(number),
                 _ => self.start(program),
             };
             if let Err(problem) = result {
@@ -622,6 +654,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 // `start_disk` has waited for it. `files` can also do without.
                 Program::Disk => self.is_still_there(program) || self.is_given_up(program),
                 Program::Files => self.prepare_files(),
+                // Nobody waits for it. But a reset takes a while, and the disk comes first.
+                Program::Usb(_) => self.has_everybody(),
                 // The lines of the kernel come before anything else starts.
                 Program::Log => self.await_all(&[Program::Log]),
                 _ => true,
@@ -697,7 +731,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let result = self.prepare(program, number).and_then(|streams| {
             let words = settings.iter().map(String::as_str);
             // Only `prepare` has found this out.
-            let is_limited = own_file == Driver::Virtio.file() && self.disk.is_limited();
+            let is_limited = own_file == Driver::Virtio.file() && self.devices.is_limited();
             let limited = is_limited.then_some("limited=yes");
             let words = [own_file].into_iter().chain(words).chain(limited);
             let argument = self.root.give_words(&loaded, &streams, words)?;
@@ -715,7 +749,44 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     fn pages(&self, program: Program) -> u64 {
         let entry = self.resources(program);
         let pages = entry.map_or(0, |entry| self.resources.pages(entry));
-        pages.max(LEAST_PAGES)
+        match program {
+            Program::Usb(_) => self.part_of_usb(pages).min(MOST_USB_PAGES),
+            _ => pages.max(LEAST_PAGES),
+        }
+    }
+
+    /// Returns how much of the processor's time a program gets, in thousandths. Without a USB
+    /// controller, the shells share the part of its driver.
+    fn time(&self, program: Program) -> Option<u64> {
+        let time = self.resources(program)?.time?;
+        Some(match program {
+            Program::Usb(_) => self.part_of_usb(time),
+            Program::Shell(_) if self.usb.count() == 0 => {
+                let usb = self.resources(Program::Usb(UsbNumber::FIRST));
+                let usb = usb.and_then(|entry| entry.time).unwrap_or(0);
+                time.saturating_add(usb / SHELLS)
+            }
+            _ => time,
+        })
+    }
+
+    /// Returns what each driver of a USB controller gets of something that all of them share.
+    fn part_of_usb(&self, all: u64) -> u64 {
+        let count = u64::try_from(self.usb.count()).ok();
+        count.and_then(|count| all.checked_div(count)).unwrap_or(0)
+    }
+
+    /// Returns the interrupts of a program.
+    fn interrupts(&self, program: Program) -> Vec<u64> {
+        let entry = self.resources(program);
+        let numbers = entry
+            .into_iter()
+            .flat_map(|entry| entry.interrupts.numbers());
+        match program {
+            // Each controller has the one at its position.
+            Program::Usb(number) => numbers.skip(number.index()).take(1).collect(),
+            _ => numbers.collect(),
+        }
     }
 
     /// Returns the settings on the start page of a program.
@@ -742,11 +813,16 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 Vec::from([format!("area={address},{first},{count}")])
             }
             Program::Disk => {
-                let interrupts = self.resources(program).map(|entry| entry.interrupts);
-                let first = interrupts.and_then(|all| all.numbers().next());
-                let first = first.map(|number| format!("interrupt={number}"));
+                let interrupts = self.interrupts(program).into_iter().take(1);
+                let first = interrupts.map(|number| format!("interrupt={number}"));
                 let partition = self.disk.setting().map(String::from);
-                first.into_iter().chain(partition).collect()
+                first.chain(partition).collect()
+            }
+            Program::Usb(number) => {
+                let interrupts = self.interrupts(program).into_iter();
+                let interrupt = interrupts.map(|number| format!("interrupt={number}"));
+                let number = format!("number={}", number.get());
+                [number].into_iter().chain(interrupt).collect()
             }
             Program::Files => {
                 let pages = self.pages(program);
@@ -775,20 +851,18 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if let Some(name) = Name::new(&self.name_of(program)) {
             root.set_name(number, name)?;
         }
-        if let Some(entry) = self.resources(program) {
-            // Each program that had this share before is cleaned up, because `init` always waits
-            // for its end. So the time is free again.
-            if let Some(time) = entry.time {
-                root.give_share(number, Amount::new(time).ok_or(Failure::Malformed)?)?;
-            }
-            if let Some(ports) = entry.ports {
-                let range = PortRange::new(ports.first(), ports.count());
-                root.give_ports(number, range.ok_or(Failure::Malformed)?)?;
-            }
-            for interrupt in entry.interrupts.numbers() {
-                let interrupt = Interrupt::new(interrupt).ok_or(Failure::Malformed)?;
-                root.give_interrupt(number, interrupt)?;
-            }
+        // Each program that had this share before is cleaned up, because `init` always waits
+        // for its end. So the time is free again.
+        if let Some(time) = self.time(program) {
+            root.give_share(number, Amount::new(time).ok_or(Failure::Malformed)?)?;
+        }
+        if let Some(ports) = self.resources(program).and_then(|entry| entry.ports) {
+            let range = PortRange::new(ports.first(), ports.count());
+            root.give_ports(number, range.ok_or(Failure::Malformed)?)?;
+        }
+        for interrupt in self.interrupts(program) {
+            let interrupt = Interrupt::new(interrupt).ok_or(Failure::Malformed)?;
+            root.give_interrupt(number, interrupt)?;
         }
         match program {
             Program::Pci => {
@@ -798,6 +872,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 root.give_memory(number, range.ok_or(Failure::Malformed)?)?;
             }
             Program::Disk => self.hand_over_disk(number)?,
+            Program::Usb(controller) => self.hand_over_controller(controller, number)?,
             Program::Power => {
                 let ranges = self.power_off.into_iter().flat_map(PowerOff::ports);
                 for ports in ranges {
@@ -981,7 +1056,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             Program::Screen => link.ask(&screen::Request::Describe).is_ok(),
             Program::Terminal(_) => link.ask(&terminal::Request::Describe).is_ok(),
             // Nobody waits for these.
-            Program::Pipes | Program::Power | Program::Shell(_) => false,
+            Program::Usb(_) | Program::Pipes | Program::Power | Program::Shell(_) => false,
         }
     }
 

@@ -12,6 +12,7 @@ mod kernel;
 mod nvme;
 mod search;
 mod settings;
+mod usb;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,12 +68,18 @@ struct Notes {
     devices: Vec<pci::Device>,
     /// What `init` has asked `pci`, apart from questions.
     orders: Vec<pci::Request>,
-    /// Who has the disk.
-    driver: Option<ProgramNumber>,
+    /// Who has which device.
+    drivers: BTreeMap<pci::Place, ProgramNumber>,
     /// What `nvme` does at each NVMe disk.
     nvme: BTreeMap<pci::Place, nvme::Behaviour>,
     /// Each run of `nvme`: at which disk, with which words, and which number it had.
     runs: Vec<nvme::Run>,
+    /// What the driver of each USB controller does.
+    usb: BTreeMap<pci::Place, usb::Behaviour>,
+    /// Each run of such a driver.
+    usb_runs: Vec<usb::Run>,
+    /// This program ends when the next USB controller is reset.
+    ends_at_usb_reset: Option<&'static str>,
     /// `pci` ends when `nvme` runs for the time with this number, counted from 0.
     pci_ends_at_run: Option<usize>,
     /// `pci` ends each time when `nvme` runs for the disk in this place.
@@ -295,7 +302,10 @@ impl Server for PciOnPaper {
             }
             pci::Request::Area { place, number } => {
                 assert!(notes.devices.iter().any(|device| device.place == place));
-                assert_eq!(notes.driver, None, "a driver uses the device");
+                assert!(!notes.drivers.contains_key(&place), "a driver uses it");
+                if let Some((address, size)) = usb::area(&notes.devices, place, number) {
+                    return Ok(Outcome::Answer(pci::Answer::Area { address, size }));
+                }
                 // Areas 0 and 2 lie in one Page, and area 4 ends in the middle of one.
                 let (address, size) = match number {
                     0 => (0xfebd_1080, 0x80),
@@ -310,16 +320,16 @@ impl Server for PciOnPaper {
                 if notes.not_handed_over.contains(&place) {
                     return Err(Error::LimitReached);
                 }
-                if notes.driver.is_some() {
+                if notes.drivers.contains_key(&place) {
                     return Err(Error::AlreadyExists);
                 }
-                notes.driver = Some(program);
+                notes.drivers.insert(place, program);
                 notes.orders.push(request);
                 pci::Answer::HandOver
             }
             pci::Request::TakeBack { place } => {
                 assert!(notes.devices.iter().any(|device| device.place == place));
-                notes.driver = None;
+                notes.drivers.remove(&place);
                 notes.orders.push(request);
                 pci::Answer::TakeBack
             }
@@ -599,7 +609,7 @@ impl World {
                 Box::new(StandIn::new(ClockOnPaper(notes)))
             }
             "pci" => {
-                notes.borrow_mut().driver = None;
+                notes.borrow_mut().drivers.clear();
                 Box::new(StandIn::new(PciOnPaper(notes)))
             }
             "disk" => Box::new(StandIn::new(DiskOnPaper)),
@@ -639,6 +649,7 @@ impl World {
                 let server = FileServer::new(root, self.root.notification(), Fixed(clock), 1_000);
                 Box::new(StandIn::new(CheckedFiles(server.unwrap(), self.clone())))
             }
+            _ if name.starts_with("usb/") => return self.run_usb(name, number),
             _ if name.starts_with("terminal/") => {
                 Box::new(StandIn::new(TerminalOnPaper(notes, number.get())))
             }
@@ -728,6 +739,7 @@ impl World {
             }
         }
         self.check_time();
+        self.check_usb();
         // Whoever draws a terminal or controls it is the right one.
         self.clone().settle(1);
         let notes = self.notes.borrow();
@@ -845,7 +857,7 @@ fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
     let mut files: Vec<(String, &[u8])> = Vec::new();
     for name in [
         "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
-        "shell", "nvme",
+        "shell", "nvme", "usb",
     ] {
         if name != missing {
             files.push((name.to_owned(), &program));
@@ -957,7 +969,7 @@ fn everything_starts_in_the_order_of_the_page() {
         _ => None,
     });
     let expected = [
-        58, 55, 57, 54, 52, 51, 53, 56, 54, 50, 50, 50, 50, 40, 40, 40, 40,
+        58, 56, 57, 54, 52, 51, 53, 56, 54, 50, 50, 50, 50, 40, 40, 40, 40,
     ];
     assert!(priorities.eq(expected.map(|number| Priority::new(number).unwrap())));
     assert_eq!(world.notes.borrow().log, "");
@@ -1111,7 +1123,8 @@ fn each_device_goes_to_its_driver() {
         assert_eq!(devices, expected, "{name}");
         assert_eq!(root.has_device(number), name == "disk", "{name}");
     }
-    assert_eq!(world.notes.borrow().driver, Some(running["disk"]));
+    let drivers = world.notes.borrow().drivers.clone();
+    assert_eq!(drivers, BTreeMap::from([(DISK.place, running["disk"])]));
 }
 
 #[test]

@@ -6,7 +6,9 @@
 
 - A 64-bit computer from Intel or AMD that starts through **UEFI**, with **Secure Boot** switched off. The bootloader Limine has no signature that the firmware would accept.
 - Linux on it, which starts through **GRUB**, and its EFI partition at `/boot/efi`.
-- A keyboard that the firmware shows as **PS/2**, as most laptops do for the one built in. There is no driver for USB.
+- A **keyboard** of one of these two kinds. Both have [the same layouts](../spec/settings.md#settings-of-the-user):
+  - PS/2. In most laptops, the one built in is of this kind.
+  - [USB](#a-usb-keyboard), at a computer from about 2015 or later.
 
 **Hyle does not touch your disks.** It knows only the disks of virtual computers. So files in `/home` lie in RAM, and are gone when you switch off.
 
@@ -18,6 +20,23 @@ cargo xtask laptop
 
 This builds a folder with the bootloader, the kernel and all programs. It changes nothing outside of `target`. Then it prints the commands to copy the folder to the EFI partition, to add Hyle to the menu of GRUB, and to remove both again. You run them yourself. Linux stays the first choice in the menu.
 
+## A USB keyboard
+
+[`usb`](../spec/usb.md) is the driver. **Only QEMU has tried it so far,** with a controller and a hub that exist only there. So have a PS/2 keyboard at hand if you can.
+
+| Works | Does not work |
+|---|---|
+| Keyboards in any port, also behind a hub | Mice, sticks and all other devices |
+| Plugging one in or out while Hyle runs | The lights for Caps Lock, and keys for the volume |
+| Up to 8 USB controllers that speak xHCI | Controllers of the older kinds. Some computers from about 2012 to 2014 connect their ports to these |
+
+**Many firmwares imitate a PS/2 keyboard** for one with USB, until a system takes the controller for itself. Hyle does that at each start. If your USB keyboard then does not work, you can leave it to the firmware:
+
+1. Change the line `usb.interrupts` in the file `user/init/system.conf` to `usb.interrupts = none`.
+2. Run `cargo xtask laptop` again, and copy the folder as before.
+
+Hyle then touches no USB controller. Whether the firmware imitates a keyboard, and how well, is up to the firmware.
+
 ## What you see
 
 The kernel writes one line for each step of the boot, until the shell appears. After `starting the first program`, Hyle touches all of the RAM once. In QEMU, that took 0.12 seconds for each GiB, so with 16 GiB expect a pause of about 2 seconds there.
@@ -25,6 +44,7 @@ The kernel writes one line for each step of the boot, until the shell appears. A
 | What happens | What it means | What to do |
 |---|---|---|
 | The shell appears | It works | Type `log` to read what the kernel and the servers have written. `shutdown` switches the computer off |
+| The shell appears, but the USB keyboard does nothing | `usb` does not know the controller or the keyboard, or has crashed | Try another port, and then `usb.interrupts = none`, as above. With a second keyboard, look for `usb/1` in what `log` shows |
 | "Hyle has stopped, and cannot go on." | The kernel has found a mistake, or `init` has ended. The reason is below that line | Take a photo, and hold the power button |
 | The lines of the kernel stay, and no shell comes | A program waits for something, or the driver of the screen does not work. Nobody can say why on the screen | Take a photo of the last line |
 | The screen stays black, or shows only the bootloader | The kernel was not started, or stopped before it knew the screen, or cannot use this screen | Check Secure Boot. If there is a serial port, it has the reason |
