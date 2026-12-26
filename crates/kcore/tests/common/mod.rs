@@ -1396,6 +1396,7 @@ const IOMMU: IommuFormat = IommuFormat {
         refused
     },
     ram: [None; MAX_PIECES],
+    kind: kcore::iommu::Kind::Amd,
 };
 
 /// As [`ODD`] and [`X86`], on a computer whose IOMMUs the kernel uses.

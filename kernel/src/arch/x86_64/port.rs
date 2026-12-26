@@ -84,6 +84,23 @@ pub unsafe fn read_u32(port: u16) -> u32 {
     value
 }
 
+/// Reads four bytes of the settings of a PCI device, from `register` on, which must be a
+/// multiple of 4. If there is no device at this place, all bits are 1.
+///
+/// This is the old way over two ports, which every PC has. The newer one needs a mapping of
+/// up to 256 MiB.
+///
+/// # Safety
+/// Nothing else may use the ports 0xcf8 to 0xcff meanwhile.
+pub unsafe fn read_pci(place: u16, register: u8) -> u32 {
+    let address = 1 << 31 | u32::from(place) << 8 | u32::from(register);
+    // SAFETY: this only chooses what the next access is about, and the caller promises that
+    // nobody else chooses something else.
+    unsafe { write_u32(0xcf8, address) };
+    // SAFETY: reading the first bytes of these settings has no side effect.
+    unsafe { read_u32(0xcfc) }
+}
+
 /// Reads as many bytes as a program has asked for. The upper bits of the result
 /// are 0.
 ///

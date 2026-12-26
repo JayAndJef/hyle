@@ -19,6 +19,7 @@ use abi::{BootInfo, Error, FAULT, SlotName, number, object, rights};
 use ktest::kernel::{self, Message, Received};
 use ktest::say;
 
+use crate::iommu;
 use crate::kit::{DATA, HIGHEST, Kit, MAIN, PAGE, SPACE, TABLE, UNTYPED, is_stopped};
 
 /// Runs all tests of this module.
@@ -36,7 +37,7 @@ pub fn run(info: &BootInfo) {
         what_can_be_used(*size);
         first_values(*size);
         default_settings(*size);
-        every_call(*size, info.iommu == 1);
+        every_call(*size, iommu::Kind::of(info));
     }
     turns();
     yields();
@@ -1475,7 +1476,7 @@ extern "C" fn idle(_: u64) -> ! {
 
 /// No call changes any of the registers, whether it succeeds or fails. This makes every
 /// call that returns at once.
-fn every_call(size: u64, has_iommu: bool) {
+fn every_call(size: u64, iommu: iommu::Kind) {
     let mut kit = Kit::new();
     // SAFETY: no other Thread reads it now.
     let script = unsafe { &mut *SCRIPT.0.get() };
@@ -1546,13 +1547,18 @@ fn every_call(size: u64, has_iommu: bool) {
     script.good(number::BIND, [INTERRUPTS, TIMER, 0, 0, 0]);
     let device_space = kit.object(object::DEVICE_SPACE, 0).raw();
     let connect = |space| plain(number::CONNECT_DEVICE, [DEVICES, NO_DEVICE, space, 0, 0]);
-    let result = if has_iommu {
-        0
-    } else {
-        Error::NoIommu.number()
+    let (result, message) = match iommu {
+        iommu::Kind::Amd => (0, 0),
+        // QEMU's table names only devices that exist.
+        iommu::Kind::Intel | iommu::Kind::RefusesAll => {
+            let refused = Error::InvalidDevice.number();
+            (refused, Error::NotConnected.number())
+        }
+        iommu::Kind::None => (Error::NoIommu.number(), 0),
     };
     script.add(connect(device_space), result);
-    script.good(number::MESSAGE_OF, [INTERRUPTS, 128, DEVICES, NO_DEVICE, 0]);
+    let message_of = plain(number::MESSAGE_OF, [INTERRUPTS, 128, DEVICES, NO_DEVICE, 0]);
+    script.add(message_of, message);
     script.add(connect(0), result);
     // Nobody is connected, and the second one ends the time.
     script.good(number::SET_TIMER, [INTERRUPTS, 176, 1_000_000_000, 0, 0]);

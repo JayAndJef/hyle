@@ -3,39 +3,27 @@
 //! This happens in two parts. As long as the bootloader's page tables are in use, [`Plan`]
 //! reads the firmware's table and takes and fills the RAM. After the clock has started,
 //! [`Plan::switch_on`] does the rest. `docs/design/iommu.md` lists all steps.
+//!
+//! [`amd`] and [`intel`] do what is different for the two kinds.
 
 use kcore::acpi::Controllers;
 use kcore::addr::{PhysAddr, SizeBits};
 use kcore::boot::{Block, BootError, FreeRam};
-use kcore::iommu::areas::{AreaSets, FirstEntries, MAX_SETS};
-use kcore::iommu::ivrs::Description;
-use kcore::iommu::{
-    CONNECTIONS, IommuFormat, MAX_PIECES, MAX_REFUSED, MAX_UNITS, PLACES, Unusable, amd,
-};
+use kcore::iommu::areas::{AreaSets, MAX_SETS};
+use kcore::iommu::ivrs::Area;
+use kcore::iommu::{IommuFormat, MAX_AREAS, MAX_PIECES, MAX_REFUSED, MAX_UNITS, Unusable};
 
 use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::cpu::Features;
-use crate::arch::x86_64::iommu::{
-    Failure, Iommus, OWN_RAM, Part, REGISTER_PAGES, REGISTERS_SIZE, Registers, SharedRam,
-};
+use crate::arch::x86_64::io_apic::IoApics;
+use crate::arch::x86_64::iommu::{Failure, Iommus, Registers, address_of_registers};
 use crate::arch::x86_64::paging::{AddressSpace, BootRam, PAGE};
 use crate::arch::x86_64::serial::report;
 use crate::bootloader::Answers;
 use crate::firmware::IommuTables;
 
-/// The size of the table of devices.
-const DEVICE_TABLE: SizeBits = SizeBits::new(21).unwrap();
-
-const _: () = assert!(DEVICE_TABLE.bytes() == amd::DEVICE_TABLE_SIZE);
-const _: () = assert!(DEVICE_TABLE.bytes() == PLACES as u64 * 32);
-
-/// The size of all tables of messages.
-const MESSAGE_TABLES: SizeBits = SizeBits::new(14).unwrap();
-
-const _: () = assert!(MESSAGE_TABLES.bytes() == CONNECTIONS as u64 * amd::MESSAGE_TABLE_SIZE);
-
-// The kernel takes one piece of RAM for each of these.
-const _: () = assert!(3 + MAX_UNITS + MAX_SETS <= MAX_PIECES);
+mod amd;
+mod intel;
 
 /// What boot uses while the bootloader's page tables are in use.
 pub struct Tools<'a, 'b> {
@@ -49,6 +37,32 @@ pub struct Tools<'a, 'b> {
     pub ram: &'a mut FreeRam,
 }
 
+/// What is known about the computer besides the table about its IOMMUs.
+struct Computer<'a> {
+    /// The interrupt controllers for devices.
+    controllers: &'a Controllers,
+    /// What the CPU can do.
+    features: &'a Features,
+    /// Whether another table names several groups of PCI buses.
+    has_other_groups: bool,
+}
+
+impl Computer<'_> {
+    /// Checks what the kernel needs for the IOMMUs of both kinds.
+    ///
+    /// # Errors
+    /// If something is missing.
+    fn check(&self) -> Result<(), Failure> {
+        if self.has_other_groups {
+            return Err(Unusable::SeveralGroups.into());
+        }
+        if !self.features.cmpxchg16b {
+            return Err(Failure::Other("the CPU cannot write 16 bytes at once"));
+        }
+        Ok(())
+    }
+}
+
 /// What the kernel wants to do with the IOMMUs.
 pub struct Plan {
     /// The registers of each IOMMU that the firmware names, as far as they are mapped.
@@ -58,15 +72,15 @@ pub struct Plan {
 }
 
 /// IOMMUs with all that they need.
-struct Ready {
-    /// What the firmware says about them.
-    description: Description,
-    /// The IOMMUs.
-    parts: [Option<Part>; MAX_UNITS],
-    /// The RAM that they share.
-    shared: SharedRam,
-    /// What the core must know.
-    format: IommuFormat,
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is only one, and the kernel has no heap"
+)]
+enum Ready {
+    /// Those of AMD.
+    Amd(amd::Ready),
+    /// Those of Intel.
+    Intel(intel::Ready),
 }
 
 impl Plan {
@@ -80,19 +94,23 @@ impl Plan {
         features: &Features,
         tools: &mut Tools<'_, '_>,
     ) -> Self {
+        let computer = Computer {
+            controllers,
+            features,
+            has_other_groups: tables.has_other_groups,
+        };
+        // Both functions fill this as early as they can, so that `switch_on` can switch the
+        // IOMMUs off after any failure.
         let mut registers = [None; MAX_UNITS];
-        let ready = read(tables).and_then(|description| {
-            // First of all, so that `switch_on` can switch the IOMMUs off after any failure.
-            map_registers(&description, &mut registers, tools)?;
-            if tables.has_other_groups {
-                return Err(Unusable::SeveralGroups.into());
+        let ready = match (tables.amd, tables.intel) {
+            (Some(ivrs), _) => {
+                amd::Ready::new(ivrs, &computer, &mut registers, tools).map(Ready::Amd)
             }
-            if !features.cmpxchg16b {
-                return Err(Failure::Other("the CPU cannot write 16 bytes at once"));
+            (None, Some(dmar)) => {
+                intel::Ready::new(dmar, &computer, &mut registers, tools).map(Ready::Intel)
             }
-            description.check_controllers(controllers)?;
-            fill(description, &registers, tools)
-        });
+            (None, None) => Err(Failure::Other("the firmware describes no IOMMU")),
+        };
         Self { registers, ready }
     }
 
@@ -107,26 +125,26 @@ impl Plan {
     pub unsafe fn switch_on(
         self,
         processor: u8,
+        io_apics: &mut IoApics,
         clock: &mut KernelClock,
     ) -> Option<(Iommus, IommuFormat)> {
-        let reason = match self.ready {
-            Ok(ready) => {
-                // SAFETY: `fill` has taken the RAM out of the free RAM, all of which the
-                // kernel maps there, and has filled it. The registers are mapped by now.
-                let iommus = unsafe { Iommus::start(&ready.parts, ready.shared, processor, clock) };
-                match iommus {
-                    Ok(iommus) => {
-                        for area in ready.description.areas.iter().flatten() {
-                            report!("locOS: the firmware needs {area}");
-                        }
-                        match iommus.count() {
-                            1 => report!("locOS: 1 IOMMU of AMD limits devices"),
-                            count => report!("locOS: {count} IOMMUs of AMD limit devices"),
-                        }
-                        return Some((iommus, ready.format));
-                    }
-                    Err(reason) => reason,
+        let started = match self.ready {
+            // SAFETY: the caller promises what both need.
+            Ok(Ready::Amd(ready)) => unsafe { ready.switch_on(processor, clock) },
+            // SAFETY: as above.
+            Ok(Ready::Intel(ready)) => unsafe { ready.switch_on(processor, io_apics, clock) },
+            Err(reason) => Err(reason),
+        };
+        let reason = match started {
+            Ok((iommus, format, areas)) => {
+                for area in areas.iter().flatten() {
+                    report!("locOS: the firmware needs {area}");
                 }
+                match iommus.count() {
+                    (1, maker) => report!("locOS: 1 IOMMU of {maker} limits devices"),
+                    (count, maker) => report!("locOS: {count} IOMMUs of {maker} limit devices"),
+                }
+                return Some((iommus, format));
             }
             Err(reason) => reason,
         };
@@ -141,144 +159,73 @@ impl Plan {
     }
 }
 
-/// Reads the table about the IOMMUs of AMD.
-///
-/// # Errors
-/// If there is none, or the kernel cannot use what it describes.
-fn read(tables: IommuTables<'_>) -> Result<Description, Failure> {
-    match tables {
-        IommuTables {
-            amd: Some(ivrs), ..
-        } => Ok(Description::read(ivrs)?),
-        IommuTables { intel: Some(_), .. } => Err(Failure::Other(
-            "the kernel cannot use the IOMMUs of Intel yet",
-        )),
-        _ => Err(Failure::Other("the firmware describes no IOMMU")),
-    }
+/// The areas that the firmware needs for devices.
+type Areas = [Option<Area>; MAX_AREAS];
+
+/// IOMMUs that run, with what the core must know, and the areas that devices reach already.
+type Started = (Iommus, IommuFormat, Areas);
+
+/// The RAM that the kernel has taken for the IOMMUs.
+struct Pieces {
+    /// Each piece.
+    list: [Option<Block>; MAX_PIECES],
 }
 
-/// Maps the registers of all IOMMUs for the kernel.
-///
-/// # Errors
-/// If they lie in RAM, or there is no RAM left for a table.
-fn map_registers(
-    description: &Description,
-    registers: &mut [Option<Registers>; MAX_UNITS],
-    tools: &mut Tools<'_, '_>,
-) -> Result<(), Failure> {
-    let units = description.units.iter().flatten();
-    for (index, (unit, mapped)) in units.zip(registers).enumerate() {
-        let start = unit.registers.raw();
-        if tools
-            .is_kept(|base, len| base < start + REGISTERS_SIZE && start < base.saturating_add(len))
-        {
-            return Err(Failure::Other("the firmware puts an IOMMU into RAM"));
-        }
-        for page in REGISTER_PAGES {
-            let address = Registers::address(index) + page;
-            let page = PhysAddr::new(start + page);
-            tools.space.map_device(tools.ram, address, page)?;
-        }
-        // SAFETY: only `Plan::switch_on` hands this out, when the kernel's page tables are
-        // in use. `find_devices` keeps the registers from programs.
-        *mapped = Some(unsafe { Registers::new(index) });
-    }
-    Ok(())
-}
-
-/// Takes all RAM that the IOMMUs need, and fills the tables in it.
-///
-/// # Errors
-/// If the devices have areas in too many combinations, or there is not enough RAM.
-fn fill(
-    mut description: Description,
-    registers: &[Option<Registers>; MAX_UNITS],
-    tools: &mut Tools<'_, '_>,
-) -> Result<Ready, Failure> {
-    for place in &mut description.areas {
-        if let Some(area) = place
-            && tools.is_kept(|start, len| area.overlaps(start, len))
-        {
-            report!("locOS: the firmware needs {area}, but this RAM is in use");
-            *place = None;
-        }
-    }
-    let sets = AreaSets::new(&description.areas)?;
-
-    // The core looks after this one itself, so it is not in the list.
-    let table = tools.ram.take(SizeBits::CONNECTED_DEVICES)?;
-    let mut pieces = [None; MAX_PIECES];
-    let mut free = pieces.iter_mut();
-    let mut take = |tools: &mut Tools<'_, '_>, size: SizeBits| {
-        let start = tools.boot_ram.take(tools.ram, size)?;
-        let place = free.next().ok_or(BootError::NotEnoughRam)?;
-        let len = size.bytes();
-        *place = Some(Block { start, len });
-        Ok::<_, BootError>(start)
+impl Pieces {
+    /// Nothing yet.
+    const NONE: Self = Self {
+        list: [None; MAX_PIECES],
     };
-    let devices = take(tools, DEVICE_TABLE)?;
-    let messages = take(tools, MESSAGE_TABLES)?;
-    let empty = take(tools, SizeBits::PAGE)?;
-    let mut parts = [None; MAX_UNITS];
-    let units = description.units.iter().zip(registers);
-    for (part, unit) in parts.iter_mut().zip(units) {
-        if let (Some(unit), Some(registers)) = unit {
-            *part = Some(Part {
-                registers: *registers,
-                flags: unit.flags,
-                ram: take(tools, OWN_RAM)?,
-            });
-        }
+
+    /// Takes a piece, and fills it with zeros.
+    ///
+    /// # Errors
+    /// `NotEnoughRam`.
+    fn take(&mut self, tools: &mut Tools<'_, '_>, size: SizeBits) -> Result<PhysAddr, BootError> {
+        let place = self.list.iter_mut().find(|place| place.is_none());
+        let place = place.ok_or(BootError::NotEnoughRam)?;
+        let start = tools.boot_ram.take(tools.ram, size)?;
+        *place = Some(Block {
+            start,
+            len: size.bytes(),
+        });
+        Ok(start)
     }
-    let mut tops = [empty; MAX_SETS];
-    for (set, top) in (0..sets.count()).zip(&mut tops) {
-        let tables = sets.tables(set);
-        *top = take(tools, tables.size())?;
-        for table in 0..tables.count() {
-            for index in 0..512 {
-                let entry = table as u64 * PAGE + u64::from(index) * 8;
-                // SAFETY: the piece has room for all tables of the set.
-                unsafe { tools.write(*top, entry, tables.entry(table, index, *top)) };
+
+    /// Takes RAM for the page tables of all sets of areas, and fills them. Returns the top
+    /// table of each set.
+    ///
+    /// # Errors
+    /// `NotEnoughRam`.
+    fn take_areas(
+        &mut self,
+        tools: &mut Tools<'_, '_>,
+        sets: &AreaSets,
+    ) -> Result<[PhysAddr; MAX_SETS], BootError> {
+        // Nobody asks for the others.
+        let mut tops = [PhysAddr::new(0); MAX_SETS];
+        for (set, top) in (0..sets.count()).zip(&mut tops) {
+            let tables = sets.tables(set);
+            *top = self.take(tools, tables.size())?;
+            for table in 0..tables.count() {
+                for index in 0..512 {
+                    let entry = table as u64 * PAGE + u64::from(index) * 8;
+                    // SAFETY: the piece has room for all tables of the set.
+                    unsafe { tools.write(*top, entry, tables.entry(table, index, *top)) };
+                }
             }
         }
+        Ok(tops)
     }
-    let entries = FirstEntries {
-        sets: &sets,
-        tops: &tops,
-        description: &description,
-        empty,
-    };
-    for place in 0..=u16::MAX {
-        for (word, value) in (0..).zip(entries.of(place)) {
-            // SAFETY: the table has 32 bytes for each place.
-            unsafe { tools.write(devices, u64::from(place) * 32 + word * 8, value) };
-        }
-    }
+}
 
-    let units = description.units.iter().flatten().map(|unit| unit.place);
-    let controllers = description.controllers.iter().flatten();
+/// Puts places into the list of those that nobody can connect.
+fn list_of(places: impl Iterator<Item = u16>) -> [Option<u16>; MAX_REFUSED] {
     let mut refused = [None; MAX_REFUSED];
-    for (entry, place) in refused
-        .iter_mut()
-        .zip(units.chain(controllers.map(|(_, place)| *place)))
-    {
+    for (entry, place) in refused.iter_mut().zip(places) {
         *entry = Some(place);
     }
-    Ok(Ready {
-        parts,
-        shared: SharedRam {
-            devices,
-            messages,
-            empty,
-            areas: sets.count(),
-        },
-        format: IommuFormat {
-            table,
-            refused,
-            ram: pieces,
-        },
-        description,
-    })
+    refused
 }
 
 impl Tools<'_, '_> {
@@ -288,11 +235,48 @@ impl Tools<'_, '_> {
         self.answers.kept().any(|(start, len)| is_true(start, len))
     }
 
+    /// Removes the areas that overlap RAM which is free or in use, and writes a line for each.
+    fn check_areas(&self, areas: &mut Areas) {
+        for place in areas {
+            if let Some(area) = place
+                && self.is_kept(|start, len| area.overlaps(start, len))
+            {
+                report!("locOS: the firmware needs {area}, but this RAM is in use");
+                *place = None;
+            }
+        }
+    }
+
+    /// Maps pages with the registers of IOMMU number `index` for the kernel. `len` is how
+    /// many bytes of registers it has, and `pages` says which of them the kernel needs, by
+    /// their distance from the first.
+    ///
+    /// # Errors
+    /// If they lie in RAM, or there is no RAM left for a table.
+    fn map_registers(
+        &mut self,
+        index: usize,
+        start: PhysAddr,
+        len: u64,
+        pages: impl Iterator<Item = u64>,
+    ) -> Result<(), Failure> {
+        let start = start.raw();
+        if self.is_kept(|base, size| base < start + len && start < base.saturating_add(size)) {
+            return Err(Failure::Other("the firmware puts an IOMMU into RAM"));
+        }
+        for page in pages {
+            let address = address_of_registers(index) + page;
+            let page = PhysAddr::new(start + page);
+            self.space.map_device(self.ram, address, page)?;
+        }
+        Ok(())
+    }
+
     /// Writes to a table.
     ///
     /// # Safety
-    /// The eight bytes `offset` behind `table` must lie in a piece that `fill` has taken, at
-    /// a multiple of 8.
+    /// The eight bytes `offset` behind `table` must lie in a piece that [`Pieces`] has taken,
+    /// at a multiple of 8.
     unsafe fn write(&self, table: PhysAddr, offset: u64, value: u64) {
         let place = PhysAddr::new(table.raw() + offset);
         // SAFETY: the piece was free, so it is mapped here, and nothing else uses it. No IOMMU

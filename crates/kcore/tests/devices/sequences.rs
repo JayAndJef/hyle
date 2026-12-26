@@ -7,6 +7,7 @@
 use std::hash::{BuildHasher, Hasher, RandomState};
 
 use crate::fault::Fault;
+use crate::intel;
 use crate::numbers::*;
 use crate::os::{GOOD_PAGES, Os, Subject, TRIED_PLACES};
 
@@ -55,7 +56,8 @@ fn used(os: &Os, dice: &mut Dice, all: &[u64]) -> u64 {
 
 fn place(dice: &mut Dice) -> u64 {
     if dice.once_in(8) {
-        AREA.0.into()
+        dice.one_of(&[AREA.0, AREA.0, AREA.0, intel::GRAPHICS])
+            .into()
     } else {
         dice.one_of(&TRIED_PLACES).into()
     }
@@ -65,6 +67,8 @@ fn place(dice: &mut Dice) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spaces {
     OfDevices,
+    /// The same with IOMMUs of Intel, on one of the computers of [`intel::scenes`].
+    AtIntel(usize),
     /// AddressSpaces instead, and no call that needs an IOMMU or Devices. This compares all of
     /// the model but the devices with the core.
     OfPrograms,
@@ -192,6 +196,13 @@ fn beginning() -> Vec<(u64, Vec<u64>)> {
     calls
 }
 
+fn scene_with_area() -> Scene {
+    Scene {
+        areas: vec![AREA],
+        ..Scene::with_iommu()
+    }
+}
+
 /// Runs one sequence. What is wrong comes with everything that is needed to repeat it.
 pub fn sequence(
     seed: u64,
@@ -201,10 +212,8 @@ pub fn sequence(
 ) -> Result<(), String> {
     let mut dice = Dice(seed);
     let scene = match spaces {
-        Spaces::OfDevices => Scene {
-            areas: vec![AREA],
-            ..Scene::with_iommu()
-        },
+        Spaces::OfDevices => scene_with_area(),
+        Spaces::AtIntel(computer) => intel::scenes(&scene_with_area()).swap_remove(computer),
         Spaces::OfPrograms => Scene::without_iommu(),
     };
     let mut os = Os::boot(&scene, subject, fault);
@@ -218,7 +227,7 @@ pub fn sequence(
         result.map_err(|problem| {
             let first = log.len().saturating_sub(40);
             let calls = log[first..].join("\n");
-            format!("KCORE_SEED={seed}\n{calls}\n\n{problem}")
+            format!("KCORE_SEED={seed} {spaces:?}\n{calls}\n\n{problem}")
         })
     };
     let start = beginning();
@@ -230,7 +239,7 @@ pub fn sequence(
     for _ in 0..LENGTH {
         if dice.once_in(20) {
             let swept = os.try_to_sweep();
-            swept.map_err(|problem| format!("KCORE_SEED={seed}\nsweep: {problem}"))?;
+            swept.map_err(|problem| format!("KCORE_SEED={seed} {spaces:?}\nsweep: {problem}"))?;
             continue;
         }
         let (number, arguments) = choose(&os, &mut dice);
@@ -269,6 +278,23 @@ fn the_stand_in_behaves_like_the_page() {
 #[test]
 fn the_core_behaves_like_the_page() {
     run_many(Spaces::OfDevices, Subject::Core, 60);
+}
+
+/// The same with IOMMUs of Intel. A seed counts only for one of the computers.
+#[test]
+#[cfg_attr(miri, ignore = "the paper IOMMUs are too slow")]
+fn the_stand_in_behaves_like_the_page_at_intel() {
+    for computer in 0..3 {
+        run_many(Spaces::AtIntel(computer), Subject::Pretend, 8);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "the paper IOMMUs are too slow")]
+fn the_core_behaves_like_the_page_at_intel() {
+    for computer in 0..3 {
+        run_many(Spaces::AtIntel(computer), Subject::Core, 6);
+    }
 }
 
 /// The core and the model agree about capabilities, objects and tables. This needs nothing of

@@ -8,6 +8,7 @@ use core::slice;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::addr::PhysAddr;
+use crate::cap::Reader;
 
 /// One block of RAM and where it can be reached.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +67,9 @@ pub struct Window {
     /// How many places are in use. It is at least 1, because [`Window::new`]
     /// describes a block and nothing removes one.
     count: usize,
+    /// Whether [`Window::write_back`] does something, because an IOMMU does not look into the
+    /// processor's caches.
+    writes_back: bool,
 }
 
 impl Window {
@@ -75,6 +79,10 @@ impl Window {
     /// How many bytes [`Window::retire`] marks at once: the size of the smallest
     /// object.
     const RETIRED: usize = 64;
+
+    /// How many bytes a part of the processor's caches has. The `kernel` crate checks that at
+    /// boot before it uses an IOMMU that needs [`Window::write_back`].
+    pub const CACHE_LINE: u64 = 64;
 
     /// Describes `len` bytes of RAM from the physical address `start` on, which
     /// can be reached through `base`. [`Window::add`] adds more blocks.
@@ -112,7 +120,11 @@ impl Window {
     pub const unsafe fn new(base: *mut u8, start: PhysAddr, len: u64) -> Self {
         let mut blocks = [MappedBlock::NONE; Self::MAX_BLOCKS];
         blocks[0] = MappedBlock { base, start, len };
-        Self { blocks, count: 1 }
+        Self {
+            blocks,
+            count: 1,
+            writes_back: false,
+        }
     }
 
     /// Adds another block. Returns `false` and changes nothing if there are
@@ -246,6 +258,8 @@ impl Window {
     /// Writes the 8 bytes at a multiple of 8.
     pub(crate) fn write_word(&mut self, at: PhysAddr, value: u64) {
         let word = self.locate_word(at);
+        #[cfg(any(test, feature = "events"))]
+        self.note(events::Event::Write(at, 8));
         // SAFETY: `locate_word` checked that the bytes are aligned and inside
         // a block, which the caller of `new` or `add` promised to be writable.
         // Nothing else accesses them meanwhile (point 2 of that promise).
@@ -265,7 +279,23 @@ impl Window {
         entry.load(Ordering::Relaxed)
     }
 
-    /// Writes an entry of a PageTable or AddressSpace. See [`Window::read_entry`].
+    /// Says that an IOMMU reads its tables past the processor's caches. From now on, every
+    /// entry for it is written back to RAM.
+    pub(crate) const fn start_writing_back(&mut self) {
+        self.writes_back = true;
+    }
+
+    /// Writes an entry of a table that this reader uses. For an IOMMU, also does
+    /// [`Window::write_back`].
+    pub(crate) fn write_entry_for(&mut self, reader: Reader, at: PhysAddr, value: u64) {
+        self.write_entry(at, value);
+        if reader == Reader::Iommu {
+            self.write_back(at, 8);
+        }
+    }
+
+    /// Writes an entry of a PageTable or AddressSpace that only the processor reads. See
+    /// [`Window::read_entry`].
     pub(crate) fn write_entry(&mut self, at: PhysAddr, value: u64) {
         let word = self.locate_word(at);
         // SAFETY: as in `read_entry`.
@@ -273,6 +303,36 @@ impl Window {
         // Whoever reads the entry must also find what was written before into
         // the table that it leads to.
         entry.store(value, Ordering::Release);
+        #[cfg(any(test, feature = "events"))]
+        self.note(events::Event::Entry(at, value));
+    }
+
+    /// Writes `len` bytes from the processor's caches back to RAM, if an IOMMU reads its
+    /// tables there. Otherwise does nothing.
+    ///
+    /// They are in RAM before anything that is written afterwards gets there.
+    pub(crate) fn write_back(&mut self, start: PhysAddr, len: u64) {
+        if !self.writes_back {
+            return;
+        }
+        let end = start.raw().saturating_add(len);
+        let mut at = start.raw() & !Self::CACHE_LINE.saturating_sub(1);
+        while at < end {
+            let line = PhysAddr::new(at);
+            write_back_line(self.locate(line, Self::CACHE_LINE));
+            // Always, so that a test finds one that is not needed.
+            #[cfg(any(test, feature = "events"))]
+            events::note(events::Event::Line(line));
+            at = at.saturating_add(Self::CACHE_LINE);
+        }
+    }
+
+    /// Notes for the tests what matters for an IOMMU that does not look into the caches.
+    #[cfg(any(test, feature = "events"))]
+    fn note(&self, event: events::Event) {
+        if self.writes_back {
+            events::note(event);
+        }
     }
 
     /// Lends the `len` bytes at `start` for reading. The slice must not leave this
@@ -301,6 +361,11 @@ impl Window {
         let len = source.len();
         // A `usize` has at most 64 bits, so the length never saturates.
         let target = self.locate(start, u64::try_from(len).unwrap_or(u64::MAX));
+        #[cfg(any(test, feature = "events"))]
+        self.note(events::Event::Write(
+            start,
+            u64::try_from(len).unwrap_or(u64::MAX),
+        ));
         // SAFETY: `locate` checked that the target is inside a block, which
         // the caller of `new` or `add` promised to be writable. That caller also
         // promised that `source` does not overlap it (point 2).
@@ -310,6 +375,8 @@ impl Window {
     /// Sets `len` bytes to zero. They must not be entries that the processor may
     /// still use.
     pub(crate) fn clear(&mut self, start: PhysAddr, len: u64) {
+        #[cfg(any(test, feature = "events"))]
+        self.note(events::Event::Write(start, len));
         let target = self.locate(start, len);
         let len = usize::try_from(len);
         assert!(len.is_ok(), "the length does not fit in a pointer");
@@ -367,6 +434,66 @@ impl Window {
             // Nothing else accesses them meanwhile (point 2 of that promise).
             unsafe { part.write_bytes(0xa5, Self::RETIRED) }
         }
+    }
+}
+
+/// Writes the part of the processor's caches that contains this byte back to RAM.
+///
+/// The instruction for it is ordered with all writes, also with later ones (Intel's manual
+/// for programmers, "CLFLUSH"). So the kernel needs no fence between two entries.
+#[cfg_attr(
+    any(miri, kani, not(target_arch = "x86_64")),
+    expect(clippy::missing_const_for_fn, reason = "it does nothing here")
+)]
+fn write_back_line(line: *mut u8) {
+    // Miri and Kani know no caches.
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
+    // SAFETY: `locate` checked that the byte is inside a block, which the caller of `new` or
+    // `add` promised to be readable. The instruction changes no value.
+    unsafe {
+        core::arch::asm!("clflush [{}]", in(reg) line, options(nostack, preserves_flags));
+    };
+    #[cfg(any(miri, kani, not(target_arch = "x86_64")))]
+    let _ = line;
+}
+
+/// Lets tests see which writes an IOMMU that reads past the processor's caches can find, and
+/// in which order. The feature `events` is for the tests of this crate only.
+#[cfg(any(test, feature = "events"))]
+pub mod events {
+    extern crate std;
+
+    use std::cell::RefCell;
+    use std::vec::Vec;
+
+    use crate::addr::PhysAddr;
+
+    /// Something that matters for such an IOMMU.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Event {
+        /// So many bytes from there on got new values.
+        Write(PhysAddr, u64),
+        /// An entry of a table got this value.
+        Entry(PhysAddr, u64),
+        /// 64 bytes were written back to RAM.
+        Line(PhysAddr),
+    }
+
+    std::thread_local! {
+        /// What has happened in this test since the last [`take`].
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Notes what a window does.
+    pub(super) fn note(event: Event) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+
+    /// Returns what has happened in this thread since the last time, the oldest first. The
+    /// writes are only there if an IOMMU reads its tables past the caches.
+    #[must_use]
+    pub fn take() -> Vec<Event> {
+        EVENTS.take()
     }
 }
 

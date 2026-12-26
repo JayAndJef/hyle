@@ -620,6 +620,38 @@ The cost: a comparison of 64 connections and 48 numbers after each change, and a
 
 *Added in M11.*
 
+## 91. Whoever writes an entry writes it back
+
+Many IOMMUs of Intel read page tables past the processor's caches. If the kernel forgets to write one entry back to RAM, a device can reach a Page that belongs to somebody else by now. QEMU cannot show such a mistake. So the way had to be one where nobody can forget a place.
+
+All entries of page tables are already written by one function in `mem.rs`, which knows [who reads the entry](#87-a-mapping-says-who-reads-it). It now also writes the entry back, if the reader is an IOMMU and one of them needs that. A whole table is written back at the only two places where an IOMMU can get to know it: when an entry leads to it, and when a device gets a DeviceSpace.
+
+| Alternative | Why not |
+|---|---|
+| A list of changes that the kernel writes back before it tells the IOMMUs | Needs a limit. A `revoke` can clear thousands of entries |
+| Write back all tables of all DeviceSpaces after each change | A driver that maps one Page would pay for thousands |
+| Map these tables without caching | The kernel maps all RAM in large pieces, and a table can be any RAM. Every use of it by the kernel would be slow |
+| `wbinvd`, which writes back everything | Takes milliseconds, with interrupts off. Any program that maps something could cause it |
+| Do not use such IOMMUs | Most laptops have at least one |
+
+The cost: `retype` of a PageTable does not know who will read it, so the zeros are written back when the table is connected, which is 64 lines. Without such an IOMMU, there is only one test of a flag for each entry that an IOMMU reads.
+
+*Added in M11.*
+
+## 92. If the firmware uses an interrupt, the IOMMUs of Intel stay off
+
+Some computers have a line in an I/O APIC that interrupts the firmware itself, for example for the fan or for a key. The kernel leaves such a line as it is. An IOMMU of Intel that limits interrupts for an x2APIC blocks every entry in the old format, and this line has one.
+
+| Alternative | Why not |
+|---|---|
+| Give the line an entry in the table | The manual allows it, but no test here could show whether it works. A mistake makes the computer hang or too hot |
+| Limit only accesses to RAM | Then a device could still send any interrupt, and `message_of` would have a third meaning |
+| Block the line | Some computers stop then |
+
+The cost: such a computer runs without limits for devices, and the kernel says why. If one turns up, the first way can be added and tried there.
+
+*Added in M11.*
+
 ## 95. The kernel limits a device through the root program
 
 A driver writes addresses into the registers of its device. Without an IOMMU, a mistake there overwrites any RAM, so a driver has to be trusted like the kernel. With one, the root program makes a DeviceSpace for each driver and [maps its Pages there](../design/root.md#devices-that-the-kernel-limits). `init` only says who gets which device, because it starts the drivers and knows what they are for.

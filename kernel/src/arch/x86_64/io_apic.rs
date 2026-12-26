@@ -6,6 +6,7 @@
 
 use kcore::acpi::{Controllers, Line};
 use kcore::device::Interrupt;
+use kcore::iommu::intel;
 
 use super::apic;
 
@@ -44,6 +45,11 @@ pub struct IoApics {
     wiring: Controllers,
     /// The number of the controller in the processor that gets all interrupts.
     processor: u8,
+    /// Whether an IOMMU looks up each interrupt in a table, so that the entries must name one
+    /// there.
+    names_table: bool,
+    /// Whether the firmware uses a line itself.
+    has_firmware_lines: bool,
 }
 
 impl IoApics {
@@ -59,6 +65,7 @@ impl IoApics {
     /// lines than there can be.
     pub unsafe fn start(mut wiring: Controllers) -> Result<Self, &'static str> {
         let processor = apic::number()?;
+        let mut has_firmware_lines = false;
         let mut index = 0;
         while let Some(base) = registers(&wiring, index) {
             index += 1;
@@ -74,8 +81,11 @@ impl IoApics {
             }
             for pin in 0..=last {
                 let entry = FIRST_ENTRY + 2 * pin;
+                let found = read(base, entry);
                 // Some computers stop working without the firmware's own interrupts.
-                if read(base, entry) & DELIVERY != FOR_FIRMWARE {
+                if found & DELIVERY == FOR_FIRMWARE {
+                    has_firmware_lines |= found & MASKED == 0;
+                } else {
                     // As a line that reports changes, because that also clears a
                     // state that the firmware can have left behind.
                     write(base, entry, MASKED);
@@ -83,7 +93,12 @@ impl IoApics {
             }
             wiring.set_lines(index - 1, last as u8 + 1);
         }
-        Ok(Self { wiring, processor })
+        Ok(Self {
+            wiring,
+            processor,
+            names_table: false,
+            has_firmware_lines,
+        })
     }
 
     /// Returns which interrupt has which line.
@@ -91,23 +106,44 @@ impl IoApics {
         &self.wiring
     }
 
+    /// Reports whether the firmware uses a line itself. An IOMMU of Intel would block it.
+    pub const fn has_firmware_lines(&self) -> bool {
+        self.has_firmware_lines
+    }
+
+    /// Lets [`IoApics::connect`] write what an IOMMU of Intel needs from now on. It must run,
+    /// and no line may be connected yet.
+    pub const fn use_table(&mut self) {
+        self.names_table = true;
+    }
+
     /// Sets a line up for an interrupt and switches it on.
     pub fn connect(&self, interrupt: Interrupt) {
         let Some((base, line)) = self.find(interrupt) else {
             return;
         };
+        let [low, high] = self.entry_for(interrupt, &line);
+        let register = entry_of(&line);
+        // Nothing may come while only one half is written.
+        write(base, register, low | MASKED);
+        write(base, register + 1, high);
+        write(base, register, low);
+    }
+
+    /// Returns the two halves of the entry for a line that is on.
+    fn entry_for(&self, interrupt: Interrupt, line: &Line) -> [u32; 2] {
         let mut low = apic::vector_of(interrupt);
+        if self.names_table {
+            // A line has a number below 128, so both fit into a byte.
+            return intel::line_register(line, interrupt.get() as u8, low as u8);
+        }
         if line.stays_active {
             low |= STAYS_ACTIVE;
         }
         if line.active_low {
             low |= ACTIVE_LOW;
         }
-        let register = entry_of(&line);
-        // Nothing may come while only one half is written.
-        write(base, register, low | MASKED);
-        write(base, register + 1, u32::from(self.processor) << 24);
-        write(base, register, low);
+        [low, u32::from(self.processor) << 24]
     }
 
     /// Switches a line off. When this returns, the controller has done it.

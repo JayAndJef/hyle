@@ -3,6 +3,8 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
 
+use kcore::mem::Window;
+
 use crate::cell::KernelCell;
 
 /// A model-specific register: a setting of the CPU with a number.
@@ -137,6 +139,8 @@ pub struct Features {
     pub fsgsbase: bool,
     /// The CPU has the instruction `cmpxchg16b`, which writes 16 bytes at once.
     pub cmpxchg16b: bool,
+    /// The CPU has the instruction `clflush`, and it is for [`CACHE_LINE`] bytes.
+    pub clflush: bool,
 }
 
 /// How often two things count in one second.
@@ -202,6 +206,21 @@ pub fn end_of_addresses() -> u64 {
         bits -= (read_msr(Msr::TmeActivate) >> 32 & 0xf) as u32;
     }
     1 << bits.min(47)
+}
+
+/// How many bytes [`write_back`] concerns.
+pub const CACHE_LINE: usize = 64;
+
+const _: () = assert!(CACHE_LINE as u64 == Window::CACHE_LINE);
+
+/// Writes the part of the caches that contains this byte back to RAM. It is there before
+/// anything that is written afterwards.
+///
+/// # Safety
+/// The CPU must have [`Features::clflush`], and the byte must be mapped.
+pub unsafe fn write_back(byte: *const u8) {
+    // SAFETY: the caller promises both. The instruction changes no value.
+    unsafe { asm!("clflush [{}]", in(reg) byte, options(nostack, preserves_flags)) };
 }
 
 /// Returns the bases of `fs` and `gs`. Both are 0 if programs cannot set them.
@@ -298,6 +317,8 @@ pub fn features() -> Features {
         avx_512: b & 1 << 16 != 0,
         fsgsbase: b & 1 != 0,
         cmpxchg16b: basic.ecx & 1 << 13 != 0,
+        // The number stands for 8 bytes each.
+        clflush: basic.edx & 1 << 19 != 0 && (basic.ebx >> 8 & 0xff) * 8 == CACHE_LINE as u32,
     }
 }
 

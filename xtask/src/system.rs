@@ -14,7 +14,7 @@ use crate::Result;
 use crate::control::Control;
 use crate::disk;
 use crate::picture::Font;
-use crate::qemu::{Build, IOMMU_IS_ON, Image, Iommu, Machine, Slot};
+use crate::qemu::{Build, Image, Iommu, Machine, Slot};
 use crate::run::work_dir;
 
 /// How long the system may take to start.
@@ -239,9 +239,30 @@ pub fn test(build: Build) -> Result<String> {
     ];
     use_computer(build, seldom, Some((&path, Slot::BehindBridge)), &second)?;
     check_from_outside(&path)?;
+    // Nothing above the kernel knows which kind of IOMMU there is.
+    let third: [(&str, Part); 3] = [
+        ("the start with an IOMMU of Intel", four_terminals),
+        ("what the disk reaches there", limits_of_the_disk),
+        ("a wrong address for the disk there", wrong_address),
+    ];
+    use_computer(build, Iommu::Intel, Some((&path, Slot::FirstBus)), &third)?;
+    // Here, the firmware's table names only the bridge.
+    let fourth: [(&str, Part); 2] = [
+        (
+            "a disk behind a bridge and an IOMMU of Intel",
+            four_terminals,
+        ),
+        ("what that disk reaches", limits_of_the_disk),
+    ];
+    use_computer(
+        build,
+        Iommu::Intel,
+        Some((&path, Slot::BehindBridge)),
+        &fourth,
+    )?;
 
     let others = other_disks(build, seldom)?;
-    let parts = first.len() + second.len() + others;
+    let parts = first.len() + second.len() + third.len() + fourth.len() + others;
     Ok(format!("{} build, {parts} parts", build.name()))
 }
 
@@ -675,9 +696,9 @@ fn hanging_server(person: &mut Person) -> Result {
 fn limits_of_the_disk(person: &mut Person) -> Result {
     let serial = person.machine.serial()?;
     let is_warned = serial.contains("init: WARN the disk can write to all RAM");
-    let is_right = match person.iommu {
-        Iommu::None => serial.contains("locOS: devices are not limited: ") && is_warned,
-        Iommu::Amd => serial.contains(IOMMU_IS_ON) && !is_warned && !serial.contains("blocked: "),
+    let is_right = match person.iommu.report() {
+        None => serial.contains("locOS: devices are not limited: ") && is_warned,
+        Some(report) => serial.contains(report) && !is_warned && !serial.contains("blocked: "),
     };
     check(
         is_right,

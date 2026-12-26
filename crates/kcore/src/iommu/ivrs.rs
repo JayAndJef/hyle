@@ -19,7 +19,7 @@
 //! device, the IOMMU still blocks it. If it leaves out a whole IOMMU, nothing limits the
 //! devices behind that one, and nobody notices.
 
-use super::{MAX_AREAS, MAX_UNITS, Unusable, block_at};
+use super::{MAX_AREAS, MAX_UNITS, Unusable, block_at, check_controllers};
 use crate::acpi::{Controllers, whole_table};
 use crate::addr::{PhysAddr, SizeBits};
 use crate::boot::{Block, BootError};
@@ -157,18 +157,7 @@ impl Description {
     /// # Errors
     /// `HiddenController` with the number of the first one that is missing.
     pub fn check_controllers(&self, controllers: &Controllers) -> Result<(), Unusable> {
-        let mut index = 0;
-        while let Some(number) = controllers.number(index) {
-            let mut is_named = false;
-            for controller in self.controllers.iter().flatten() {
-                is_named |= controller.0 == number;
-            }
-            if !is_named {
-                return Err(Unusable::HiddenController(number));
-            }
-            index = index.saturating_add(1);
-        }
-        Ok(())
+        check_controllers(&self.controllers, controllers)
     }
 
     /// Adds the IOMMU that a block describes. Of several blocks for the same one, the
@@ -279,7 +268,7 @@ impl Description {
 
 /// Puts an item at the end of a list, unless it is there already. Returns `false` if
 /// there is no room.
-fn insert<T: Copy + PartialEq>(list: &mut [Option<T>], new: T) -> bool {
+pub(super) fn insert<T: Copy + PartialEq>(list: &mut [Option<T>], new: T) -> bool {
     for item in list {
         match item {
             Some(old) if *old == new => return true,

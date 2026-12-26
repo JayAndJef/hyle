@@ -263,6 +263,26 @@ impl Model {
             .filter_map(|cap| Some((cap.what.spot()?, cap.what.object().map(|object| object.1)?)))
     }
 
+    /// Returns where all tables are: PageTables, AddressSpaces and DeviceSpaces.
+    pub fn tables(&self) -> BTreeSet<u64> {
+        let table = |cap: &Cap| match cap.what {
+            What::PageTable { at, .. } | What::DeviceSpace { at } => Some(at),
+            // That of the first program is not in the RAM that the model knows.
+            What::AddressSpace { at } if at != 0 => Some(at),
+            _ => None,
+        };
+        self.caps.values().filter_map(table).collect()
+    }
+
+    /// Returns where all Pages of RAM are.
+    pub fn pages(&self) -> BTreeSet<u64> {
+        let page = |cap: &Cap| match cap.what {
+            What::Page { at, is_device, .. } => (!is_device).then_some(at),
+            _ => None,
+        };
+        self.caps.values().filter_map(page).collect()
+    }
+
     /// Returns where the object behind a slot of the first program is.
     pub fn object(&self, slot: u64) -> Option<u64> {
         let id = self.id_at(Place::Slot(TABLE_START, slot))?;
@@ -759,7 +779,7 @@ impl Model {
             return Err(NO_IOMMU);
         }
         let place = u16::try_from(place).unwrap();
-        if self.scene.refused.contains(&place) {
+        if self.scene.is_refused(place) {
             return Err(INVALID_DEVICE);
         }
         let source = match space {

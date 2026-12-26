@@ -8,7 +8,12 @@ publish.workspace = true
 [dependencies]
 abi = { path = "../abi" }
 
+[features]
+# Notes which parts of the caches are written back. Only the tests of this crate use it.
+events = []
+
 [dev-dependencies]
+kcore = { path = ".", features = ["events"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]

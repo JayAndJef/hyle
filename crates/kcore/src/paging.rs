@@ -18,10 +18,10 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
-use crate::cap::{Mapping, Reader};
+use crate::cap::{Cap, Mapping, Reader};
 use crate::machine::{TableFormat, target};
 use crate::mem::Window;
-use crate::slot::{SlotAddr, decode_link, encode_link, load_mapped, store_mapped};
+use crate::slot::{SlotAddr, decode_link, encode_link, load_cap, load_mapped, store_mapped};
 
 /// How many entries a table has.
 pub(crate) const ENTRIES: u64 = 512;
@@ -198,10 +198,18 @@ pub(crate) fn is_table_empty(mem: &Window, table: PhysAddr) -> bool {
 }
 
 /// Maps the capability in `slot` at an empty entry, which gets this value.
+///
+/// An IOMMU can use the new entry at once. If it reads past the processor's caches, all of a
+/// new PageTable must be in RAM before that. Whoever has cleared it did not do that.
 pub(crate) fn connect(mem: &mut Window, slot: SlotAddr, mapping: Mapping, value: u64) {
+    if mapping.reader == Reader::Iommu
+        && let Cap::PageTable { object, .. } = load_cap(mem, slot)
+    {
+        mem.write_back(object, LINKS);
+    }
     store_mapped(mem, slot, Some(mapping));
     store_back_link(mem, mapping.entry, encode_link(Some(slot)));
-    mem.write_entry(mapping.entry, value);
+    mem.write_entry_for(mapping.reader, mapping.entry, value);
 }
 
 /// Undoes [`connect`]. The reader of the entry may still remember it, so the
@@ -211,7 +219,9 @@ pub(crate) fn disconnect(mem: &mut Window, slot: SlotAddr, entry: PhysAddr) {
         owner(mem, entry) == Some(slot),
         "the entry at {entry:?} does not belong to {slot:?}"
     );
-    mem.write_entry(entry, 0);
+    // The assertion says that the slot has a mapping, so the fallback never applies.
+    let reader = load_mapped(mem, slot).map_or(Reader::Iommu, |mapping| mapping.reader);
+    mem.write_entry_for(reader, entry, 0);
     store_back_link(mem, entry, 0);
     store_mapped(mem, slot, None);
 }

@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::hand::*;
 use crate::numbers::Step;
-use crate::paper::{Outcome, Paper, Sent};
+use crate::paper::Paper;
+use crate::unit::{Outcome, Sent};
 
 const DISK: u16 = 24;
 const OTHER: u16 = 25;
@@ -236,10 +237,10 @@ fn old_entries_are_remembered_until_a_wait() {
     assert_eq!(bench.reads(ADDRESS), both);
     bench.commands(&[forget_domain(0)]);
     assert_eq!(bench.reads(ADDRESS), both);
-    assert_eq!(bench.paper.begun().count(), 1);
+    assert_eq!(bench.paper.begun().len(), 1);
     bench.commands(&[wait(0x9000)]);
     assert_eq!(bench.reads(ADDRESS), [Outcome::Blocked]);
-    assert_eq!(bench.paper.begun().count(), 0);
+    assert_eq!(bench.paper.begun().len(), 0);
 }
 
 /// `NpCache`: "software must issue an invalidate after any change to a PDE or PTE."

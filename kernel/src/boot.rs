@@ -10,7 +10,7 @@ use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
 use kcore::elf::{Program, Segment};
 use kcore::invariants::{Violation, check_all};
-use kcore::iommu::{IommuFormat, Kept, amd};
+use kcore::iommu::{IommuFormat, Kept, Kind, amd, intel};
 use kcore::machine::{Machine, TableFormat};
 use kcore::mem::Window;
 use kcore::ops::{BootObject, Core};
@@ -271,17 +271,20 @@ pub fn prepare() -> Result<Booted, Failure> {
     let mut clock = KernelClock::start(speeds, is_steady).map_err(Failure::Cpu)?;
     // SAFETY: `map_controllers` has mapped the registers there, and `find_devices`
     // keeps them from programs.
-    let io_apics =
+    let mut io_apics =
         unsafe { IoApics::start(taken.hardware.firmware.controllers) }.map_err(Failure::Cpu)?;
     let processor = apic::number().map_err(Failure::Cpu)?;
     // SAFETY: the kernel's page tables are in use since the switch above. The RAM of the
     // plan is not free any more, so nothing has written to it.
-    let limits = unsafe { plan.switch_on(processor, &mut clock) };
+    let limits = unsafe { plan.switch_on(processor, &mut io_apics, &mut clock) };
     let (iommus, format): (_, Option<IommuFormat>) = limits.unzip();
     let machine = Machine {
         tables: taken.format,
-        // Also for a computer without an IOMMU, where nobody reads such tables.
-        device_tables: amd::TABLES,
+        device_tables: match format.map(|format| format.kind) {
+            Some(Kind::Intel { .. }) => intel::TABLES,
+            // Without an IOMMU, nobody reads such tables.
+            Some(Kind::Amd) | None => amd::TABLES,
+        },
         iommu: format,
         registers: register_format(),
         vectors: vectors.format(),
@@ -575,7 +578,11 @@ fn build_core(
         archive_size: archive.1,
         clock_rate,
         clock_is_steady: u64::from(cpu::is_counter_steady()),
-        iommu: u64::from(machine.iommu.is_some()),
+        iommu: match machine.iommu.map(|iommu| iommu.kind) {
+            None => 0,
+            Some(Kind::Amd) => 1,
+            Some(Kind::Intel { .. }) => 2,
+        },
         pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],

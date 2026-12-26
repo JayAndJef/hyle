@@ -33,12 +33,13 @@
 
 use core::fmt;
 
-use super::amd::{self, TABLES};
+use super::amd;
 use super::ivrs::{Area, Description};
 use super::reports::Place;
 use super::{MAX_AREAS, Unusable};
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::Rights;
+use crate::machine::DeviceFormat;
 use crate::paging::Level;
 
 /// The most sets of areas. Each needs a [domain](super::amd) of its own.
@@ -73,9 +74,29 @@ impl fmt::Display for Area {
     }
 }
 
+/// How the page tables for areas look.
+#[derive(Clone, Copy, Debug)]
+pub struct AreaFormat {
+    /// The bits of the entries.
+    pub entries: DeviceFormat,
+    /// Added to an entry above level 1 that maps something directly.
+    pub large: u64,
+    /// The most that one entry can map, as a power of 2.
+    pub largest: u32,
+}
+
+impl AreaFormat {
+    /// Reports whether an entry of this level can map something directly.
+    const fn is_direct(&self, level: Level) -> bool {
+        level.shift() <= self.largest
+    }
+}
+
 /// Which places reach which areas.
 #[derive(Clone, Copy, Debug)]
 pub struct AreaSets {
+    /// How the tables look.
+    format: AreaFormat,
     /// All areas.
     areas: [Option<Area>; MAX_AREAS],
     /// The areas of each set, one bit for each. The sets come first, followed by zeros.
@@ -83,12 +104,25 @@ pub struct AreaSets {
 }
 
 impl AreaSets {
-    /// Finds all sets. The list can have gaps.
+    /// Finds all sets, for tables that an IOMMU of AMD reads. The list can have gaps.
     ///
     /// # Errors
     /// `TooManySets` if there are more than [`MAX_SETS`].
     pub fn new(areas: &[Option<Area>; MAX_AREAS]) -> Result<Self, Unusable> {
+        Self::with_format(areas, amd::AREAS)
+    }
+
+    /// Does the same for tables that look like this.
+    ///
+    /// # Errors
+    /// `TooManySets`, and `LargeAreas` if a set needs more than [`MAX_TABLES`]. That cannot
+    /// happen if one entry can map as much as in a table of AMD.
+    pub fn with_format(
+        areas: &[Option<Area>; MAX_AREAS],
+        format: AreaFormat,
+    ) -> Result<Self, Unusable> {
         let mut new = Self {
+            format,
             areas: *areas,
             sets: [0; MAX_SETS],
         };
@@ -98,6 +132,11 @@ impl AreaSets {
             new.insert(new.areas_of(area.first))?;
             if let Some(next) = area.last.checked_add(1) {
                 new.insert(new.areas_of(next))?;
+            }
+        }
+        for set in 0..new.count() {
+            if !new.tables(set).is_complete {
+                return Err(Unusable::LargeAreas);
             }
         }
         Ok(new)
@@ -157,6 +196,16 @@ impl AreaSets {
         None
     }
 
+    /// Reports whether an entry above level 1 maps something directly.
+    #[must_use]
+    pub fn has_large_entries(&self) -> bool {
+        let mut has_large_entries = false;
+        for set in 0..self.count() {
+            has_large_entries |= self.tables(set).has_large_entries();
+        }
+        has_large_entries
+    }
+
     /// Returns the page tables for a set. For a number without a set, they map nothing.
     #[must_use]
     pub fn tables(&self, set: u8) -> AreaTables {
@@ -168,7 +217,7 @@ impl AreaSets {
             }
             wanted = wanted.wrapping_shr(1);
         }
-        AreaTables::new(areas)
+        AreaTables::new(areas, self.format)
     }
 }
 
@@ -186,9 +235,13 @@ struct Table {
 ///
 /// An entry at any level maps everything that it is for, if the areas allow all of it the
 /// same. So a large area does not need many tables: AMD's IOMMUs accept that in each table
-/// (section 2.2.3 of the manual).
+/// (section 2.2.3 of the manual), and most of Intel's in one of level 2.
 #[derive(Clone, Copy, Debug)]
 pub struct AreaTables {
+    /// How the tables look.
+    format: AreaFormat,
+    /// Whether there was room for all tables.
+    is_complete: bool,
     /// The areas of the set.
     areas: [Option<Area>; MAX_AREAS],
     /// The tables.
@@ -197,8 +250,10 @@ pub struct AreaTables {
 
 impl AreaTables {
     /// Finds out which tables these areas need.
-    fn new(areas: [Option<Area>; MAX_AREAS]) -> Self {
+    fn new(areas: [Option<Area>; MAX_AREAS], format: AreaFormat) -> Self {
         let mut new = Self {
+            format,
+            is_complete: true,
             areas,
             tables: [None; MAX_TABLES],
         };
@@ -213,11 +268,22 @@ impl AreaTables {
             let size = 1_u64.wrapping_shl(above.shift());
             for area in areas.iter().flatten() {
                 let start = area.start.raw();
-                for edge in [start, start.saturating_add(area.len)] {
-                    let first = edge & !size.saturating_sub(1);
-                    if new.access(first, size).is_none() {
-                        new.insert(Table { level, first });
+                let end = start.saturating_add(area.len);
+                if format.is_direct(above) {
+                    for edge in [start, end] {
+                        let first = edge & !size.saturating_sub(1);
+                        if new.access(first, size).is_none() {
+                            new.insert(Table { level, first });
+                        }
                     }
+                    continue;
+                }
+                // Everything in the area needs a table. This ends at the latest when there is
+                // no more room.
+                let mut first = start & !size.saturating_sub(1);
+                while first < end && new.is_complete {
+                    new.insert(Table { level, first });
+                    first = first.saturating_add(size);
                 }
             }
             above = level;
@@ -235,6 +301,23 @@ impl AreaTables {
                 return;
             }
         }
+        self.is_complete = false;
+    }
+
+    /// Does the work of [`AreaSets::has_large_entries`] for these tables.
+    fn has_large_entries(&self) -> bool {
+        for (table, item) in self.tables.iter().enumerate() {
+            if item.is_none_or(|item| item.level == Level::One) {
+                continue;
+            }
+            for index in 0..512 {
+                let entry = self.entry(table, index, PhysAddr::new(0));
+                if entry & self.format.large != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Returns what the areas allow in the `size` bytes from `first` on, or `None` if one of
@@ -291,8 +374,13 @@ impl AreaTables {
         let first = first.saturating_add(size.saturating_mul(u64::from(index)));
         match self.access(first, size) {
             Some(access) if !access.read && !access.write => 0,
-            Some(access) => TABLES.page_entry(PhysAddr::new(first), access),
-            None => {
+            Some(access) if self.format.is_direct(level) => {
+                let is_large = level != Level::One;
+                let large = if is_large { self.format.large } else { 0 };
+                let entries = self.format.entries;
+                entries.page_entry(PhysAddr::new(first), access) | large
+            }
+            _ => {
                 let next = level.below().map(|level| Table { level, first });
                 let mut address = start;
                 for table in &self.tables {
@@ -301,7 +389,7 @@ impl AreaTables {
                     }
                     address = address.plus(SizeBits::PAGE.bytes());
                 }
-                TABLES.table_entry(address, level)
+                self.format.entries.table_entry(address, level)
             }
         }
     }
@@ -353,6 +441,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+    use crate::iommu::intel;
     use crate::testing::Numbers;
 
     const PAGE: u64 = 4096;
@@ -562,6 +651,76 @@ mod tests {
         assert_eq!(tables.count(), MAX_TABLES);
         assert_eq!(tables.size().bytes(), 128 * PAGE);
         check(&tables, &areas);
+    }
+
+    /// Follows the tables as an IOMMU of Intel does, by section 9.8 of its manual. Returns
+    /// where the address leads. All areas allow reading and writing.
+    fn translate_for_intel(tables: &AreaTables, address: u64) -> Option<u64> {
+        let (mut table, mut level) = (0, 4_u64);
+        loop {
+            let shift = 12 + 9 * (level - 1);
+            let index = (address >> shift) & 511;
+            let entry = tables.entry(table, u16::try_from(index).unwrap(), START);
+            if entry == 0 {
+                return None;
+            }
+            // R and W, and nothing that is reserved.
+            assert_eq!(entry & 0b11, 0b11);
+            let is_large = entry & 1 << 7 != 0;
+            let target = entry & 0x000f_ffff_ffff_f000;
+            // An entry for a table also names the level of that table.
+            let below = if level == 1 || is_large { 0 } else { level - 1 };
+            let expected = target | below << 52 | u64::from(is_large) << 7 | 0b11;
+            assert_eq!(entry, expected);
+            if level == 1 || is_large {
+                assert_eq!(is_large, level == 2);
+                assert_eq!(target % (1 << shift), 0);
+                return Some(target + address % (1 << shift));
+            }
+            table = usize::try_from((target - START.raw()) / PAGE).unwrap();
+            assert!(0 < table && table < tables.count());
+            level -= 1;
+        }
+    }
+
+    #[test]
+    fn the_tables_for_intel_map_at_most_2_mib_at_once() {
+        const BIG: u64 = 2 << 20;
+        for (start, len, count, is_large) in [
+            (0x1000, PAGE, 4, false),
+            (0x8000_0000, 64 << 20, 3, true),
+            (0x8000_1000, 64 << 20, 5, true),
+            // Each GiB needs a table of its own.
+            (3 << 30, 2 << 30, 4, true),
+            ((1 << 39) - PAGE, 2 * PAGE, 7, false),
+            (0x7000, 90 << 30, 95, true),
+        ] {
+            let area = area(0, 0, start, len);
+            let sets = AreaSets::with_format(&list(&[area]), intel::AREAS).unwrap();
+            assert_eq!(sets.has_large_entries(), is_large, "{start:#x}");
+            let tables = sets.tables(0);
+            assert_eq!(tables.count(), count, "{start:#x}, {len:#x}");
+            let end = start + len;
+            for address in [0, start - PAGE, end, end + BIG, 1 << 46] {
+                assert_eq!(translate_for_intel(&tables, address), None, "{address:#x}");
+            }
+            for distance in [0, PAGE + 5, BIG - 1, BIG, len / 2, len - PAGE, len - 1] {
+                if distance < len {
+                    let address = start + distance;
+                    assert_eq!(translate_for_intel(&tables, address), Some(address));
+                }
+            }
+        }
+        for len in [100 << 30, 1 << 46] {
+            let areas = list(&[area(0, 0, 0x1000, len)]);
+            let result = AreaSets::with_format(&areas, intel::AREAS);
+            assert_eq!(result.map(|_| ()), Err(Unusable::LargeAreas));
+        }
+        let sets = AreaSets::new(&list(&[area(0, 0, 1 << 30, 1 << 30)])).unwrap();
+        assert!(
+            !sets.has_large_entries(),
+            "for AMD, they are nothing special"
+        );
     }
 
     #[test]

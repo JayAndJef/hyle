@@ -18,8 +18,8 @@ fn scene() -> Scene {
 }
 
 fn is_allowed(os: &mut Os, place: u16) {
-    os.reaches(place, AREA, AREA, true);
-    os.reaches(place, LAST_PAGE + 0xfff, LAST_PAGE + 0xfff, true);
+    os.reaches_area(place, AREA);
+    os.reaches_area(place, LAST_PAGE + 0xfff);
     os.is_blocked(place, AREA - 1);
     os.is_blocked(place, LAST_PAGE + 0x1000);
 }

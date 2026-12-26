@@ -12,9 +12,14 @@ const AT: u64 = 0x1000_0000;
 
 /// A short program in which everything happens once that a kernel can get wrong.
 fn tour(subject: Subject, fault: Option<Fault>) -> Result<(), String> {
+    tour_on(&Scene::with_iommu(), subject, fault)
+}
+
+/// The same on another computer.
+pub fn tour_on(scene: &Scene, subject: Subject, fault: Option<Fault>) -> Result<(), String> {
     let scene = Scene {
         areas: vec![(0x0040, 0x3f_f000, 2)],
-        ..Scene::with_iommu()
+        ..scene.clone()
     };
     let mut os = Os::boot(&scene, subject, fault);
     let mut calls: Vec<(u64, Vec<u64>)> = vec![

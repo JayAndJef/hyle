@@ -44,10 +44,10 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask check` | Runs the quick checks |
 | `cargo xtask ci` | Runs every check, including a boot in QEMU |
 | `cargo xtask qemu` | Boots the kernel in QEMU with the program that tests it |
-| `cargo xtask qemu --iommu amd` | The same on a computer with an IOMMU of AMD, where it also tests what a hostile device cannot do |
+| `cargo xtask qemu --iommu amd` | The same on a computer with an IOMMU of AMD, where it also tests what a hostile device cannot do. `--iommu intel` has one of Intel, and `--iommu intel-without-snoop` one behind which nobody can connect a device |
 | `cargo xtask run` | Opens locOS in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
 | `cargo xtask run --new-disk` | The same with a new disk. It asks before it deletes the files on the old one. `--no-disk` runs without one |
-| `cargo xtask run --iommu none` | The same without an IOMMU. Usually, one of AMD keeps the disk from writing to the RAM of others |
+| `cargo xtask run --iommu none` | The same without an IOMMU. Usually, one of AMD keeps the disk from writing to the RAM of others. `--iommu intel` has one of Intel |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
 | `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask measure` | Measures how long system calls, messages, signals and mappings take, in a release build. The numbers come from a virtual computer, where some steps take longer than on a real one. It needs hardware virtualisation, and a computer that does nothing else |
