@@ -51,7 +51,7 @@ const GUARDED: [&str; 26] = [
 
 /// Where unsafe code may be. In every folder that starts with the first text, only files
 /// that end with one of the others may contain it. If there are no others, none may.
-const UNSAFE: [(&str, &[&str]); 18] = [
+const UNSAFE: [(&str, &[&str]); 19] = [
     ("crates", &["mem.rs"]),
     ("user/root", &["window.rs"]),
     (
@@ -79,6 +79,7 @@ const UNSAFE: [(&str, &[&str]); 18] = [
     ("user/files", &["bin/redox_disk.rs"]),
     ("user/pipes", &[]),
     ("user/pci", &[]),
+    ("user/block-server", &[]),
     ("user/disk", &[]),
     ("user/keyboard", &[]),
     ("user/power", &[]),
