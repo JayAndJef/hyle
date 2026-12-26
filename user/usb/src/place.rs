@@ -6,7 +6,7 @@
 
 use crate::descriptors::{Endpoint, HubFacts, MOST};
 use crate::path::Path;
-use crate::pipe::{Flow, Pipe};
+use crate::pipe::{Flow, Halt, Pipe};
 use crate::ram::{Frame, Ram, halves};
 use crate::trouble::Fault;
 
@@ -36,6 +36,11 @@ pub(crate) enum Side {
     Reports,
 }
 
+impl Side {
+    /// All of them, in the order in which they get their commands.
+    pub(crate) const ALL: [Self; 2] = [Self::Control, Self::Reports];
+}
+
 /// A command to the controller, which belongs to one place (section 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
@@ -53,6 +58,8 @@ pub(crate) enum Order {
     Reset(Side),
     /// Stops an endpoint.
     Stop(Side),
+    /// Drops an endpoint and adds it again.
+    Renew(Side),
     /// Sets where an endpoint goes on.
     Move(Side),
 }
@@ -67,7 +74,7 @@ pub(crate) enum Work {
     /// For the answer to a request.
     Request,
     /// It is over. A request has brought this many bytes.
-    Done(Result<u16, Fault>),
+    Done(Result<u32, Fault>),
 }
 
 /// Who uses a place.
@@ -108,8 +115,10 @@ pub(crate) struct Place {
     pub(crate) reports: Pipe,
     /// What the device is waiting for.
     pub(crate) work: Work,
-    /// Whether endpoint 0 is busy with ending the halt of the other one.
-    pub(crate) is_resuming: bool,
+    /// The endpoint for reports, and what kind of hub the device is if it is one.
+    pub(crate) reporter: Option<(Endpoint, Option<HubFacts>)>,
+    /// The endpoint whose halt the device is asked to end.
+    pub(crate) resuming: Option<Side>,
     /// Whether an endpoint cannot be used any more.
     pub(crate) is_broken: bool,
     /// The hub that talks to it, if it is slow and the hub is fast.
@@ -126,7 +135,8 @@ impl Place {
             control: Pipe::new(ram, frame, CONTROL_RING, CONTROL),
             reports: Pipe::new(ram, frame, REPORT_RING, 0),
             work: Work::None,
-            is_resuming: false,
+            reporter: None,
+            resuming: None,
             is_broken: false,
             translator: None,
         }
@@ -137,12 +147,11 @@ impl Place {
     pub(crate) fn take(&mut self, ram: &Ram, translator: Option<Translator>) {
         self.usage = Use::Taken;
         self.slot = 0;
-        self.control.ring.begin_anew(ram);
-        self.reports.ring.begin_anew(ram);
-        self.control.flow = Flow::Off;
-        self.reports.flow = Flow::Off;
+        self.control.begin_anew(ram);
+        self.reports.begin_anew(ram);
         self.work = Work::None;
-        self.is_resuming = false;
+        self.reporter = None;
+        self.resuming = None;
         self.is_broken = false;
         self.translator = translator;
     }
@@ -151,7 +160,7 @@ impl Place {
     pub(crate) const fn leave(&mut self) {
         self.usage = Use::Leaving(0);
         self.work = Work::None;
-        self.is_resuming = false;
+        self.resuming = None;
         self.control.give_up();
         self.reports.give_up();
     }
@@ -161,21 +170,58 @@ impl Place {
         matches!(self.usage, Use::Leaving(_))
     }
 
-    /// Returns the endpoint.
-    pub(crate) const fn pipe(&mut self, side: Side) -> &mut Pipe {
+    /// Returns an endpoint.
+    pub(crate) const fn pipe(&self, side: Side) -> &Pipe {
+        match side {
+            Side::Control => &self.control,
+            Side::Reports => &self.reports,
+        }
+    }
+
+    /// Returns an endpoint, to change it.
+    pub(crate) const fn pipe_mut(&mut self, side: Side) -> &mut Pipe {
         match side {
             Side::Control => &mut self.control,
             Side::Reports => &mut self.reports,
         }
     }
 
-    /// Returns what comes after the reset or the stop of an endpoint.
-    pub(crate) const fn after_stop(&self, side: Side) -> Flow {
-        match side {
-            Side::Control if self.translator.is_some() => Flow::Forget,
-            Side::Reports if !self.is_leaving() => Flow::Resume,
-            _ => Flow::Move,
+    /// Returns the endpoint with this number for the controller.
+    pub(crate) fn side(&self, index: u8) -> Option<Side> {
+        let mut sides = Side::ALL.into_iter();
+        sides.find(|side| index != 0 && self.pipe(*side).index == index)
+    }
+
+    /// Returns what comes next for an endpoint that stands still. `None` if it does not, or if
+    /// nobody needs it.
+    pub(crate) fn next_flow(&self, side: Side) -> Option<Flow> {
+        let pipe = self.pipe(side);
+        let Flow::Still = pipe.flow else {
+            return None;
+        };
+        let is_unused = self.is_leaving() || self.is_broken;
+        let keeps = self.translator.is_some() && !pipe.progress.is_forgotten;
+        if side == Side::Control {
+            // The hub hears of it only after the reset (section 4.6.8).
+            return match pipe.reset() {
+                Some(reset) => Some(reset),
+                None if keeps => Some(Flow::Forget),
+                None => (!is_unused).then_some(Flow::Move),
+            };
         }
+        if is_unused {
+            return None;
+        }
+        if !pipe.progress.is_resumed {
+            return Some(Flow::Resume);
+        }
+        // The command "Reset Endpoint" does not work without an error (section 4.6.8).
+        let next = pipe.reset();
+        Some(next.unwrap_or(if pipe.progress.is_reset {
+            Flow::Move
+        } else {
+            Flow::Renew
+        }))
     }
 
     /// Returns the command that an endpoint, the device or its end needs next.
@@ -183,17 +229,16 @@ impl Place {
         if self.usage == Use::Free {
             return None;
         }
-        for (pipe, side) in [
-            (&self.control, Side::Control),
-            (&self.reports, Side::Reports),
-        ] {
-            match pipe.flow {
+        for side in Side::ALL {
+            match self.pipe(side).flow {
                 Flow::Reset(_) => return Some(Order::Reset(side)),
                 Flow::Stop(_) => return Some(Order::Stop(side)),
                 // The rest means nothing for a device that is gone.
+                Flow::Renew if !self.is_leaving() => return Some(Order::Renew(side)),
                 Flow::Move if !self.is_leaving() => return Some(Order::Move(side)),
                 // The hub is needed before the controller forgets the device.
                 Flow::Forget if self.is_leaving() => return None,
+                _ if self.is_leaving() && self.next_flow(side).is_some() => return None,
                 _ => {}
             }
         }
@@ -202,6 +247,13 @@ impl Place {
             (Use::Taken, Work::Order(order)) => Some(order),
             _ => None,
         }
+    }
+
+    /// Notes that an endpoint does not stop, so nobody can use it any more. Only the hub must
+    /// still forget the job.
+    pub(crate) fn give_up_pipe(&mut self, side: Side) {
+        self.is_broken = true;
+        self.pipe_mut(side).stand_still(Halt::Stopped);
     }
 
     /// Returns where the answers to requests go, for the controller.
@@ -261,9 +313,9 @@ pub(crate) struct Input {
 }
 
 impl Input {
-    /// Writes the contexts with these numbers, and says that they count. All others are 0. The
-    /// controller has no command now.
-    fn write(self, ram: &Ram, contexts: &[(u8, [u32; 5])]) {
+    /// Writes the contexts with these numbers, and says that they count. All others are 0. `dropped`
+    /// has a bit for each endpoint that the controller drops first. It has no command now.
+    fn write(self, ram: &Ram, dropped: u32, contexts: &[(u8, [u32; 5])]) {
         // The first one says which others count, so all of them are one further.
         ram.clear(self.frame, 0, usize::from(33 * self.size / 4));
         let mut added = 0;
@@ -272,30 +324,30 @@ impl Input {
             let place = (u16::from(*number) + 1) * self.size;
             ram.write_all(self.frame, place, words);
         }
-        ram.write(self.frame, 4, added);
+        ram.write_all(self.frame, 0, &[dropped, added]);
     }
 
     /// Describes a new device with its endpoint 0 (section 4.6.5).
     pub(crate) fn describe_device(self, ram: &Ram, place: &Place, facts: Facts) {
         let slot = slot_context(place, facts, CONTROL, None);
         let control = control_context(ram, place, facts.packet);
-        self.write(ram, &[(0, slot), (CONTROL, control)]);
+        self.write(ram, 0, &[(0, slot), (CONTROL, control)]);
     }
 
     /// Describes endpoint 0 with another length of its packets (section 4.6.7).
     pub(crate) fn describe_packets(self, ram: &Ram, place: &Place, packet: u8) {
-        self.write(ram, &[(CONTROL, control_context(ram, place, packet))]);
+        self.write(ram, 0, &[(CONTROL, control_context(ram, place, packet))]);
     }
 
     /// Describes the endpoint for reports, and what kind of hub the device is if it is one
-    /// (section 4.6.6).
+    /// (section 4.6.6). `is_new` is `false` if the controller must drop it first.
     pub(crate) fn describe_reports(
         self,
         ram: &Ram,
         place: &Place,
         facts: Facts,
-        endpoint: Endpoint,
-        hub: Option<HubFacts>,
+        (endpoint, hub): (Endpoint, Option<HubFacts>),
+        is_new: bool,
     ) {
         let index = endpoint.index();
         let slot = slot_context(place, facts, index, hub);
@@ -311,7 +363,8 @@ impl Input {
             high,
             u32::from(endpoint.report_size()) | (packet * (burst + 1)) << 16,
         ];
-        self.write(ram, &[(0, slot), (index, reports)]);
+        let dropped = if is_new { 0 } else { 1 << index };
+        self.write(ram, dropped, &[(0, slot), (index, reports)]);
     }
 }
 

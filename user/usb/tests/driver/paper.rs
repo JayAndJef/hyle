@@ -142,6 +142,8 @@ pub const RESET_ENDPOINT: u32 = 14;
 pub const STOP_ENDPOINT: u32 = 15;
 pub const MOVE_ENDPOINT: u32 = 16;
 const NOTHING: u32 = 23;
+/// In the list of steps, requests have their number plus this.
+pub const REQUEST: u32 = 100;
 
 /// RAM that belongs to the controller now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +215,8 @@ struct Endpoint {
     cycle: bool,
     packet: u16,
     interval: u64,
+    /// The bit that the next packet should have.
+    toggle: bool,
     job: Option<Job>,
 }
 
@@ -299,9 +303,16 @@ pub struct Paper {
     pub commands_done: Vec<(u32, u8, u8)>,
     /// Every request, with the way to the device.
     pub requests: Vec<(Way, [u8; 8])>,
+    /// The types of all commands, and the numbers of all requests plus [`REQUEST`], in the order in
+    /// which they came.
+    pub steps: Vec<u32>,
+    /// Whether an endpoint goes on after an error. Section 4.10.2 allows that for some errors.
+    pub has_soft_errors: bool,
     /// Every report that has arrived: from where, the number of the device and of its reset, and
     /// the bytes.
     pub reports: Vec<(Way, (u64, usize), Vec<u8>)>,
+    /// How many reports the controller has dropped, because it took them for repetitions.
+    pub lost_reports: usize,
     /// Whether the driver has asked for the reset, and how often it was over.
     pub resets: usize,
     /// How long requests take.
@@ -384,7 +395,10 @@ impl Paper {
             command_tricks: Vec::new(),
             commands_done: Vec::new(),
             requests: Vec::new(),
+            steps: Vec::new(),
+            has_soft_errors: false,
             reports: Vec::new(),
+            lost_reports: 0,
             resets: 0,
             request_time: 300,
             port_resets: Vec::new(),
@@ -1371,6 +1385,7 @@ impl Paper {
             _ => (running.entry[3] >> 24) as u8,
         };
         self.commands_done.push((kind, slot, code));
+        self.steps.push(kind);
         let code = u32::from(code) << 24;
         self.post([low, high, code, 33 << 10 | u32::from(slot) << 24]);
         if !self.ring_stops {
@@ -1490,7 +1505,11 @@ impl Paper {
             32
         };
         let [dropped, added, rest @ ..] = self.load::<8>(input);
-        assert_eq!((dropped, rest), (0, [0; 6]));
+        assert_eq!(rest, [0; 6]);
+        assert!(
+            dropped == 0 || dropped == added & !1,
+            "all of them come back"
+        );
         let contexts = (1..33).map(|number| {
             let address = input + number * size;
             if size == 64 {
@@ -1655,6 +1674,7 @@ impl Paper {
             cycle: low & 1 != 0,
             packet: (second >> 16) as u16,
             interval: 0,
+            toggle: false,
             job: None,
         }
     }
@@ -1705,11 +1725,18 @@ impl Paper {
     /// "Configure Endpoint" (section 4.6.6).
     fn add_endpoint(&mut self, slot: u8, input: u64) -> u8 {
         let (added, contexts) = self.read_input(input);
+        let is_known = self.load::<1>(input)[0] != 0;
         assert_eq!(added & 1, 1, "the device as a whole counts too");
         let index = (added >> 1).trailing_zeros() as u8 + 1;
         assert_eq!(added, 1 | 1 << index, "only one endpoint");
         assert!(index > 1 && self.slots[&slot].is_addressed);
-        assert_eq!(self.slots[&slot].endpoints.len(), 1, "it has one already");
+        if is_known {
+            // Section 4.6.8: this is the way to count from 0 on without an error.
+            let old = self.slots[&slot].endpoints[&index].state;
+            assert_eq!(old, EndpointState::Stopped, "the endpoint still works");
+        } else {
+            assert_eq!(self.slots[&slot].endpoints.len(), 1, "it has one already");
+        }
         let way = self.slots[&slot].way.clone();
         let id = self.slots[&slot].device;
         self.check_slot(&way, Some(id), contexts[0], index);
@@ -1722,9 +1749,10 @@ impl Paper {
             cycle: low & 1 != 0,
             packet: (second >> 16) as u16,
             interval: 125 << bits(first, 16, 8),
+            toggle: false,
             job: None,
         };
-        assert!(endpoint.cycle, "a new ring begins with 1");
+        assert!(is_known || endpoint.cycle, "a new ring begins with 1");
         let id = self.slots[&slot].device;
         let is_hub = bits(contexts[0][0], 26, 1) != 0;
         let has_lying_hub = self.has_lying_hub;
@@ -1778,6 +1806,9 @@ impl Paper {
             return 19;
         }
         endpoint.state = EndpointState::Stopped;
+        if needed == EndpointState::Halted {
+            endpoint.toggle = false;
+        }
         let job = endpoint.job.take();
         self.show_again(slot, index);
         if let Some(job) = job {
@@ -1902,6 +1933,7 @@ impl Paper {
             }
             let answer = if is_there {
                 self.requests.push((way.clone(), request));
+                self.steps.push(REQUEST + u32::from(request[1]));
                 let device = self.device(&way).unwrap();
                 let length = u16::from_le_bytes([g, h]);
                 assert!(
@@ -1925,6 +1957,12 @@ impl Paper {
             None | Some(Answer::Never) => {
                 self.later(interval, Action::Job(slot, index, job.number));
             }
+            // The controller takes it for the last one again, and drops it (section 8.6.4 of USB
+            // 2.0).
+            Some(Answer::Bytes(_)) if self.is_repeated(slot, index, &way) => {
+                self.lost_reports += 1;
+                self.later(interval, Action::Job(slot, index, job.number));
+            }
             Some(Answer::Bytes(bytes)) if bytes.len() <= length as usize => {
                 self.store(long(low, high), &bytes);
                 let left = length - bytes.len() as u32;
@@ -1939,6 +1977,19 @@ impl Paper {
             Some(Answer::Stall) => self.halt(slot, index, address, 6),
             Some(Answer::Error(code)) => self.halt(slot, index, address, code),
         }
+    }
+
+    /// Counts a packet of an endpoint for reports on both sides, and returns whether the bits of
+    /// the two did not agree.
+    fn is_repeated(&mut self, slot: u8, index: u8, way: &[u8]) -> bool {
+        let device = self.device(way).unwrap();
+        let sent = device.toggle;
+        device.toggle = !sent;
+        let slot = self.slots.get_mut(&slot).unwrap();
+        let endpoint = slot.endpoints.get_mut(&index).unwrap();
+        let is_new = endpoint.toggle == sent;
+        endpoint.toggle ^= is_new;
+        !is_new
     }
 
     /// Ends a request.
@@ -1987,7 +2038,9 @@ impl Paper {
     fn halt(&mut self, slot: u8, index: u8, address: u64, code: u8) {
         self.end_job(slot, index);
         let entry = self.slots.get_mut(&slot).unwrap();
-        entry.endpoints.get_mut(&index).unwrap().state = EndpointState::Halted;
+        if !self.has_soft_errors {
+            entry.endpoints.get_mut(&index).unwrap().state = EndpointState::Halted;
+        }
         self.show_again(slot, index);
         self.tell_of_job(slot, index, address, code, 8);
     }

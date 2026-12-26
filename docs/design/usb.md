@@ -104,16 +104,24 @@ The keyboard calls its endpoint 1. For the controller, number 1 is the endpoint 
 
 ## After an error
 
-An endpoint stands still after an error. Before the driver can use it again, up to three others must do something:
+An endpoint stands still after an error. Before the driver can use it again, others must do something, one after the other. For the endpoint with the requests:
 
 | Step | Who | Does | When |
 |---|---|---|---|
 | 1 | Controller | Resets the endpoint, or stops it if a request takes too long | Always |
-| 2 | Hub | Forgets the request (`CLEAR_TT_BUFFER`) | For a request to a slow device behind a fast hub |
-| 3 | Device | Ends the halt (`ClearFeature`) | For the endpoint with the reports |
-| 4 | Controller | Goes on behind the entry that has failed | If the device is still there |
+| 2 | Hub | Forgets the request (`CLEAR_TT_BUFFER`) | If a slow device is behind a fast hub |
+| 3 | Controller | Goes on behind the entry that has failed | If the device is still there |
 
-`src/pipe.rs` has a state for each of these steps. A device can be pulled out at each of them. Then only the first two still matter, and after them the controller forgets the device.
+At every other endpoint, both sides count the packets with one bit, and must begin at 0 again. That is [clearing](../spec/usb-devices.md#clearing-an-endpoint):
+
+| Step | Who | Does | When |
+|---|---|---|---|
+| 1 | Controller | Stops the endpoint | If it does not stand still because of an error |
+| 2 | Device | Ends the halt, and counts from 0 on (`ClearFeature`) | Always |
+| 3 | Controller | Counts from 0 on too. It resets the endpoint after an error, and otherwise drops it and adds it again | Always |
+| 4 | Controller | Goes on behind the entry that has failed | After a reset. When it adds an endpoint, it learns that at the same time |
+
+`Place::next_flow` in `src/place.rs` chooses the next step. A device can be pulled out at each of them. Then only the job that the controller still has and the hub matter, and after that the controller forgets the device.
 
 ## The driver believes nothing
 

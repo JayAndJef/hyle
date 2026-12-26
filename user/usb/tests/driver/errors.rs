@@ -4,8 +4,8 @@ use usb::End;
 
 use crate::bus::{Device, PortTrick, Speed, Trick};
 use crate::paper::{
-    ADD_ENDPOINT, Build, CHANGE_DEVICE, CommandTrick, LEAVE_SLOT, MOVE_ENDPOINT, RESET_ENDPOINT,
-    SET_ADDRESS, STOP_ENDPOINT, TAKE_SLOT,
+    ADD_ENDPOINT, Build, CHANGE_DEVICE, CommandTrick, LEAVE_SLOT, MOVE_ENDPOINT, REQUEST,
+    RESET_ENDPOINT, SET_ADDRESS, STOP_ENDPOINT, TAKE_SLOT,
 };
 use crate::world::Computer;
 
@@ -551,4 +551,36 @@ fn a_late_event_of_an_old_device_means_nothing() {
     assert_eq!(computer.world.get().paper.commands_done, []);
     computer.try_keyboard(&[8]);
     assert_eq!(computer.world.get().paper.device(&[8]).unwrap().resets, 1);
+}
+
+/// "The endpoint for reports is cleared on both sides", in the order of "Clearing an endpoint" in
+/// `docs/spec/usb-devices.md`. Afterwards, both sides count alike, so no report is lost.
+#[test]
+fn both_sides_count_from_0_on_after_an_error() {
+    /// `ClearFeature`.
+    const CLEAR: u32 = REQUEST + 1;
+    let cases = [
+        (false, vec![CLEAR, RESET_ENDPOINT, MOVE_ENDPOINT]),
+        // The controller must stop the endpoint before it can drop it.
+        (
+            true,
+            vec![CLEAR, RESET_ENDPOINT, STOP_ENDPOINT, ADD_ENDPOINT],
+        ),
+    ];
+    for (has_soft_errors, steps) in cases {
+        let mut computer = computer();
+        computer.world.get().paper.has_soft_errors = has_soft_errors;
+        computer.plug(&[5], Device::keyboard());
+        computer.wait(500);
+        for _ in 0..3 {
+            computer.try_keyboard(&[5]);
+            let mut world = computer.world.get();
+            world.paper.steps.clear();
+            let device = world.paper.device(&[5]).unwrap();
+            device.errors.push_back(Some(4));
+            drop(world);
+            computer.try_keyboard(&[5]);
+            assert_eq!(computer.world.get().paper.steps, steps);
+        }
+    }
 }

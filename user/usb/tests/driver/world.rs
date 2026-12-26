@@ -449,6 +449,10 @@ impl Computer {
         self.end = self.usb.handle(signals).err();
         let mut world = self.world.get();
         world.paper.check();
+        assert_eq!(
+            world.paper.lost_reports, 0,
+            "the two sides count differently"
+        );
         world.is_asleep = true;
     }
 
