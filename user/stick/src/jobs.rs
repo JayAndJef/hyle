@@ -14,12 +14,12 @@ use protocol::files::{
     NOT_A_FOLDER, NOT_EMPTY, TOO_FAR,
 };
 use protocol::stick::Outcome;
+use stick_common::Line;
+use stick_common::number::{narrow, wide};
 
-use crate::line::Line;
 use crate::names::{
     Entry, Fat, FatError, File, Folder, Found, Match, find, is_allowed, is_dots, name_of,
 };
-use crate::number::{narrow, wide};
 use crate::time::from_date;
 
 /// The most bytes in a file: the size has 32 bits.

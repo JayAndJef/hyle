@@ -23,6 +23,7 @@ lamfat = { version = "=0.5.0", default-features = false, features = ["alloc", "l
 partitions = { path = "../../crates/partitions" }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
+stick-common = { path = "../stick-common" }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

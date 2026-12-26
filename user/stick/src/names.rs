@@ -8,8 +8,8 @@ use alloc::string::String;
 
 use lamfat::{Dir, DirEntry, LossyOemCpConverter};
 use protocol::files::{MAX_NAME, check_name};
+use stick_common::Line;
 
-use crate::line::Line;
 use crate::storage::{Now, Stopped, Storage};
 
 /// The file system on a stick.

@@ -4,24 +4,13 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use protocol::Error;
+use stick_common::{Device, Line, Lost};
 
 use crate::jobs::{Finding, Job};
-use crate::line::{Line, Lost};
 
-/// A device that a driver has offered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Device {
-    /// Who has made it, as it says.
-    pub maker: u16,
-    /// Which model it is, as it says.
-    pub model: u16,
-}
-
-impl fmt::Display for Device {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:04x}:{:04x}", self.maker, self.model)
-    }
-}
+/// How long the driver may take for one order, in thousandths of a second. Sticks can be busy for
+/// that long while they tidy up.
+pub const ORDER_LIMIT: u32 = 30_000;
 
 /// A job, and the memory for its bytes.
 #[derive(Debug)]

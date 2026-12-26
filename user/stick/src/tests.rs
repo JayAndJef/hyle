@@ -10,14 +10,14 @@ use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
+use stick_common::{
+    Broken, Command, Data, Disk, Done, Failed, Line, Lost, Order, Span, Status, Transport, Trouble,
+};
+
 use crate::borders::Borders;
-use crate::command::{Command, Span};
-use crate::disk::{Disk, Failed};
-use crate::line::{Done, Line, Lost, Order};
 use crate::paper::{Misstep, Stick, Wrong};
 use crate::sectors::Volume;
-use crate::transport::{Broken, Data, Status, Transport};
-use crate::trouble::Trouble;
+use crate::work::DEMANDS;
 
 /// Where the byte with the marks is.
 const MARK: usize = 0x25;
@@ -128,7 +128,7 @@ fn data_of_another_size_never_reaches_the_stick() {
 
 #[test]
 fn a_disk_writes_only_inside_of_the_borders() {
-    let mut disk = Disk::begin(Wire::new(100, 512)).unwrap();
+    let mut disk = Disk::begin(Wire::new(100, 512), DEMANDS).unwrap();
     let borders = Borders::of(10, 80, 512);
     let mut write = |first, count: u32| {
         let bytes = vec![9; count as usize * 512];
@@ -154,7 +154,7 @@ fn a_disk_writes_only_inside_of_the_borders() {
 ///
 /// The byte with the marks is where FAT16 has it, and is even at the start.
 fn volume(sector: usize, sectors: usize) -> Volume<Wire> {
-    let disk = Disk::begin(Wire::new(sectors + 20, sector)).unwrap();
+    let disk = Disk::begin(Wire::new(sectors + 20, sector), DEMANDS).unwrap();
     let borders = Borders::of(10, sectors as u64, sector as u32);
     let mut volume = Volume::new(disk, borders, MARK as u64).unwrap();
     volume.begin().unwrap();

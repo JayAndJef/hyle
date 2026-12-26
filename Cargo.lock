@@ -947,6 +947,17 @@ dependencies = [
  "proptest",
  "protocol",
  "runtime",
+ "stick-common",
+]
+
+[[package]]
+name = "stick-common"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "partitions",
+ "protocol",
+ "runtime",
 ]
 
 [[package]]

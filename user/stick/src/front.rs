@@ -3,38 +3,32 @@
 //! [`Front`] is a [`Server`] that only remembers. It answers every request at once, and never
 //! looks at what is on a stick. The work with the stick goes on elsewhere. Whenever something has
 //! happened that the work could wait for, the front calls [`News::set`].
+//!
+//! The half for the drivers is in [`Drivers`].
 
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
-use core::num::NonZeroU64;
+use core::fmt;
 
 use abi::SlotName;
 use protocol::common::Buffer;
 use protocol::files::DISK_FAILED;
 use protocol::memory::Pages;
 use protocol::stick::{self, Outcome};
-use protocol::usb_devices::{self, Ending, Task};
+use protocol::usb_devices;
 use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::calls::SystemCalls;
 use runtime::clients::Clients;
 use runtime::either::Either;
 use runtime::root::{Root, RootCalls};
 use runtime::server::{self, Call, Context, Server};
+use stick_common::number::{narrow, wide};
+use stick_common::{Desk, Device, Drivers, GONE, Leave, News};
 
-use crate::host::{Device, Work};
+use crate::host::{ORDER_LIMIT, Work};
 use crate::jobs::{Finding, Job};
-use crate::line::ORDER_LIMIT;
 use crate::names::check_path;
-use crate::number::{narrow, wide};
-
-/// The bit for the end of a program that the server watches.
-pub const GONE: u64 = 1 << 0;
-
-/// The bit for the alarm at the clock.
-pub const ALARM: u64 = 1 << 1;
 
 /// How many devices the server remembers at once, of all drivers together. With more, it wants no
 /// other.
@@ -50,69 +44,6 @@ pub struct Listeners {
     pub drivers: [SlotName; usb_devices::MAX_CLIENTS],
     /// The one of the file server.
     pub files: SlotName,
-}
-
-/// Says whether something has happened since somebody has looked.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct News(Rc<Cell<bool>>);
-
-impl News {
-    /// Something has happened.
-    pub(crate) fn set(&self) {
-        self.0.set(true);
-    }
-
-    /// Returns whether something has happened.
-    pub(crate) fn is_set(&self) -> bool {
-        self.0.get()
-    }
-
-    /// Everything has been looked at.
-    pub(crate) fn clear(&self) {
-        self.0.set(false);
-    }
-}
-
-/// What a driver has.
-#[derive(Debug, Default)]
-struct Driver {
-    /// The slot of its Notification.
-    listener: Option<SlotName>,
-    /// The order in progress.
-    order: Option<Current>,
-}
-
-/// An order in progress.
-#[derive(Clone, Copy, Debug)]
-struct Current {
-    /// The order, as the driver sees it.
-    order: usb_devices::Order,
-    /// Until when the driver has to say how it has ended.
-    until: u64,
-}
-
-/// What the server does with a device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Use {
-    /// It has not looked at it yet, because it is busy with another one.
-    Waiting,
-    /// This is the one.
-    Chosen,
-    /// The driver shall forget it, and has not heard of that yet.
-    Unwanted,
-}
-
-/// A device that a driver has offered.
-#[derive(Clone, Copy, Debug)]
-struct Known {
-    /// Its driver.
-    driver: ProgramNumber,
-    /// Its number there.
-    number: u64,
-    /// What it says it is.
-    device: Device,
-    /// What the server does with it.
-    state: Use,
 }
 
 /// The one client with jobs.
@@ -137,18 +68,19 @@ enum Progress {
 
 /// Something that must be written to the log.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Note {
+pub enum Note {
     /// A device was ignored, because there is a stick.
     Ignored(Device),
 }
 
-/// How the order of the device in use has ended.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Ended {
-    /// Whether it has worked.
-    pub(crate) ending: Ending,
-    /// How many bytes have moved.
-    pub(crate) bytes: usize,
+impl fmt::Display for Note {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Ignored(device) = self;
+        write!(
+            formatter,
+            "stick: ignored {device}, because there is one already"
+        )
+    }
 }
 
 /// Everything that the clients see.
@@ -156,18 +88,12 @@ pub(crate) struct Ended {
 pub struct Front<C = SystemCalls> {
     /// Says who has ended.
     root: Root<C>,
-    /// The drivers, with their buffers.
-    drivers: Clients<Driver, { usb_devices::MAX_CLIENTS }, C>,
+    /// The drivers, with their devices and orders.
+    drivers: Drivers<C>,
     /// The client with jobs, with its buffer.
     files: Clients<FileServer, 1, C>,
-    /// The slots for Notifications.
-    listeners: Listeners,
-    /// All devices that a driver could still ask about.
-    devices: Vec<Known>,
-    /// The number of the last order.
-    orders: u64,
-    /// How the last order of the device in use has ended.
-    ended: Option<Ended>,
+    /// The slot for the Notification of the file server.
+    files_listener: SlotName,
     /// The number of the last stick.
     sticks: u64,
     /// Whether there is one, and whether it can be written.
@@ -200,143 +126,31 @@ impl<C: RootCalls> Front<C> {
         let mut data = Vec::new();
         data.try_reserve_exact(narrow(stick::MAX_BYTES))
             .map_err(|_| Error::OutOfMemory)?;
+        let drivers = Drivers::new(root, gone, listeners.drivers, MOST_DEVICES)?;
         Ok(Self {
             root,
-            drivers: Clients::new(root, gone)?,
+            news: drivers.news(),
+            drivers,
             files: Clients::new(root, gone)?,
-            listeners,
-            devices: Vec::new(),
-            orders: 0,
-            ended: None,
+            files_listener: listeners.files,
             sticks: 0,
             stick: None,
             progress: Progress::None,
             data,
             notes: Vec::new(),
             signals: 0,
-            news: News::default(),
         })
-    }
-
-    /// Returns what says that something has happened.
-    pub(crate) fn news(&self) -> News {
-        self.news.clone()
-    }
-
-    /// Returns the signals that have come since the last call.
-    pub(crate) const fn take_signals(&mut self) -> u64 {
-        core::mem::replace(&mut self.signals, 0)
-    }
-
-    /// Returns something for the log.
-    pub(crate) fn take_note(&mut self) -> Option<Note> {
-        (!self.notes.is_empty()).then(|| self.notes.remove(0))
-    }
-
-    // The device.
-
-    /// Takes the next device that waits, if none is in use.
-    pub(crate) fn use_next(&mut self) -> Option<Device> {
-        if self.in_use().is_some() {
-            return None;
-        }
-        let mut devices = self.devices.iter_mut();
-        let known = devices.find(|known| known.state == Use::Waiting)?;
-        known.state = Use::Chosen;
-        self.ended = None;
-        Some(known.device)
-    }
-
-    /// Returns the device in use.
-    fn in_use(&self) -> Option<Known> {
-        let mut devices = self.devices.iter();
-        devices.find(|known| known.state == Use::Chosen).copied()
-    }
-
-    /// Returns whether a device is in use.
-    pub(crate) fn has_device(&self) -> bool {
-        self.in_use().is_some()
-    }
-
-    /// Returns until when the driver of the device in use has time for an older order, of a device
-    /// that is not used any more. `None` if it can get another one.
-    pub(crate) fn busy_until(&mut self) -> Option<u64> {
-        let driver = self.in_use()?.driver;
-        self.drivers.find(driver)?.order.map(|order| order.until)
-    }
-
-    /// Gives an order for the device in use. `bytes` go to the buffer before. Returns the
-    /// Notification to signal. `None` if there is no device, or its driver cannot get orders.
-    pub(crate) fn give(&mut self, task: Task, bytes: &[u8], until: u64) -> Option<SlotName> {
-        let known = self.in_use()?;
-        self.orders = self.orders.checked_add(1)?;
-        let order = usb_devices::Order {
-            number: NonZeroU64::new(self.orders)?,
-            device: known.number,
-            task,
-            milliseconds: ORDER_LIMIT,
-        };
-        self.drivers
-            .buffer(known.driver)
-            .ok()?
-            .write(0, bytes)
-            .ok()?;
-        let driver = self.drivers.find(known.driver)?;
-        driver.order = Some(Current { order, until });
-        self.ended = None;
-        driver.listener
-    }
-
-    /// Returns how the last order has ended, once.
-    pub(crate) const fn take_ended(&mut self) -> Option<Ended> {
-        self.ended.take()
-    }
-
-    /// Copies what the driver has received.
-    pub(crate) fn copy_received(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
-        let known = self.in_use().ok_or(Error::Gone)?;
-        let buffer = self.drivers.buffer(known.driver)?;
-        buffer.read(0, bytes).map_err(|_| Error::Gone)
-    }
-
-    /// Ignores the driver of the device in use, because it does not answer. The device counts as
-    /// gone.
-    pub(crate) fn ignore_driver(&mut self) {
-        let Some(known) = self.in_use() else {
-            return;
-        };
-        if let Some(driver) = self.drivers.find(known.driver) {
-            driver.order = None;
-        }
-        // It would not fetch an order for another device either.
-        self.devices.retain(|other| other.driver != known.driver);
-    }
-
-    /// Stops using the device. Returns the Notification to signal if its driver has to hear of
-    /// that.
-    pub(crate) fn release(&mut self) -> Option<SlotName> {
-        let mut devices = self.devices.iter_mut();
-        let known = devices.find(|known| known.state == Use::Chosen)?;
-        known.state = Use::Unwanted;
-        let driver = known.driver;
-        self.ended = None;
-        self.drivers.find(driver)?.listener
     }
 
     /// Refuses all devices that wait, because there is a stick now. Returns the Notifications to
     /// signal.
     fn refuse_waiting(&mut self) -> Vec<SlotName> {
         let mut listeners = Vec::new();
-        for known in &mut self.devices {
-            if known.state != Use::Waiting {
-                continue;
-            }
-            known.state = Use::Unwanted;
+        for (device, listener) in self.drivers.release_others(Leave::Forget) {
             if self.notes.len() < MOST_NOTES {
-                self.notes.push(Note::Ignored(known.device));
+                self.notes.push(Note::Ignored(device));
             }
-            let driver = self.drivers.find(known.driver);
-            listeners.extend(driver.and_then(|driver| driver.listener));
+            listeners.extend(listener);
         }
         listeners
     }
@@ -444,17 +258,6 @@ impl<C: RootCalls> Front<C> {
             return Err(Error::NotAllowed);
         }
         match request {
-            Request::Describe => Ok(Answer::Describe {
-                version: usb_devices::VERSION,
-            }),
-            Request::Buffer => {
-                let pages = Pages::new(usb_devices::BUFFER_PAGES).ok_or(Error::LimitReached)?;
-                self.drivers.open_buffer(client, pages).map(Answer::Buffer)
-            }
-            Request::Listen { .. } => {
-                self.driver_listens(client, call)?;
-                Ok(Answer::Listen)
-            }
             Request::Arrived {
                 device,
                 maker,
@@ -463,58 +266,10 @@ impl<C: RootCalls> Front<C> {
                 let is_wanted = self.arrived(client, device, Device { maker, model })?;
                 Ok(Answer::Arrived { is_wanted })
             }
-            Request::Gone { device } => {
-                self.gone(client, device)?;
-                Ok(Answer::Gone)
-            }
-            Request::Next => {
-                self.drivers.buffer(client)?;
-                Ok(Answer::Next(self.next(client)))
-            }
-            Request::Done {
-                order,
-                ending,
-                bytes,
-            } => {
-                self.done(client, order, ending, bytes)?;
-                self.signal_if_unwanted(client, call);
-                Ok(Answer::Done)
-            }
             // That is for the server that looks for a stick with `/home`.
-            Request::Looked => {
-                let driver = self.drivers.find(client);
-                let listens = driver.is_some_and(|driver| driver.listener.is_some());
-                Err(if listens {
-                    Error::AlreadyExists
-                } else {
-                    Error::NotAllowed
-                })
-            }
+            Request::Looked => self.drivers.looked(client, false).map(|()| Answer::Looked),
+            other => self.drivers.answer(other, call),
         }
-    }
-
-    /// Keeps the Notification of a driver.
-    fn driver_listens(
-        &mut self,
-        client: ProgramNumber,
-        call: &mut Call<'_, Request>,
-    ) -> Result<(), Error> {
-        let used = |slot: &SlotName| {
-            let mut drivers = self.drivers.iter();
-            drivers.any(|driver| driver.listener == Some(*slot))
-        };
-        let free = self.listeners.drivers.iter().find(|slot| !used(slot));
-        let free = free.copied();
-        let is_new = self.drivers.find(client).is_none();
-        let driver = self.drivers.find_or_add(client)?;
-        let slot = driver.listener.or(free).ok_or(Error::LimitReached)?;
-        let result = call.take_notification(slot);
-        if result.is_ok() {
-            driver.listener = Some(slot);
-        } else if is_new {
-            self.drivers.forget(client);
-        }
-        result
     }
 
     /// A driver offers a device. Returns whether the server wants it.
@@ -524,116 +279,13 @@ impl<C: RootCalls> Front<C> {
         number: u64,
         device: Device,
     ) -> Result<bool, Error> {
-        self.drivers.buffer(client)?;
-        let driver = self.drivers.find(client);
-        if driver.is_none_or(|driver| driver.listener.is_none()) {
-            return Err(Error::NotAllowed);
+        let has_stick = self.stick.is_some();
+        let key = self.drivers.arrived(client, number, device, !has_stick)?;
+        if has_stick && self.notes.len() < MOST_NOTES {
+            self.notes.push(Note::Ignored(device));
+            self.news.set();
         }
-        let mut devices = self.devices.iter();
-        if devices.any(|known| known.driver == client && known.number == number) {
-            return Err(Error::AlreadyExists);
-        }
-        if self.stick.is_some() {
-            if self.notes.len() < MOST_NOTES {
-                self.notes.push(Note::Ignored(device));
-                self.news.set();
-            }
-            return Ok(false);
-        }
-        if self.devices.len() >= MOST_DEVICES {
-            return Ok(false);
-        }
-        self.devices.push(Known {
-            driver: client,
-            number,
-            device,
-            state: Use::Waiting,
-        });
-        self.news.set();
-        Ok(true)
-    }
-
-    /// A device was pulled out.
-    fn gone(&mut self, client: ProgramNumber, number: u64) -> Result<(), Error> {
-        let mut devices = self.devices.iter();
-        let is_it = |known: &Known| known.driver == client && known.number == number;
-        let index = devices.position(is_it).ok_or(Error::NotFound)?;
-        self.devices.remove(index);
-        if let Some(driver) = self.drivers.find(client) {
-            driver.order = driver
-                .order
-                .filter(|current| current.order.device != number);
-        }
-        self.news.set();
-        Ok(())
-    }
-
-    /// Returns the order for a driver.
-    fn next(&mut self, client: ProgramNumber) -> Option<usb_devices::Order> {
-        let driver = self.drivers.find(client)?;
-        if let Some(current) = driver.order {
-            return Some(current.order);
-        }
-        let mut devices = self.devices.iter();
-        let is_it = |known: &Known| known.driver == client && known.state == Use::Unwanted;
-        let index = devices.position(is_it)?;
-        self.orders = self.orders.checked_add(1)?;
-        let number = NonZeroU64::new(self.orders)?;
-        let known = self.devices.remove(index);
-        Some(usb_devices::Order {
-            number,
-            device: known.number,
-            task: Task::Forget,
-            milliseconds: ORDER_LIMIT,
-        })
-    }
-
-    /// An order has ended.
-    fn done(
-        &mut self,
-        client: ProgramNumber,
-        number: u64,
-        ending: Ending,
-        bytes: u64,
-    ) -> Result<(), Error> {
-        let too_many = Error::InvalidArgument(Argument::Word3);
-        if bytes > usb_devices::MAX_BYTES {
-            return Err(too_many);
-        }
-        let driver = self.drivers.find(client).ok_or(Error::NotFound)?;
-        let current = driver.order.map(|current| current.order);
-        let current = current.filter(|order| order.number.get() == number);
-        let order = current.ok_or(Error::NotFound)?;
-        if bytes > order.task.bytes() {
-            return Err(too_many);
-        }
-        driver.order = None;
-        let mut devices = self.devices.iter();
-        let is_used = devices.any(|known| {
-            known.state == Use::Chosen && known.driver == client && known.number == order.device
-        });
-        if is_used {
-            self.ended = Some(Ended {
-                ending,
-                bytes: narrow(bytes),
-            });
-        }
-        // Somebody can also wait until the driver is free.
-        self.news.set();
-        Ok(())
-    }
-
-    /// Signals a driver that has to forget a device, but was busy until now.
-    fn signal_if_unwanted(&mut self, client: ProgramNumber, call: &mut Call<'_, Request>) {
-        let mut devices = self.devices.iter();
-        let is_unwanted =
-            devices.any(|known| known.driver == client && known.state == Use::Unwanted);
-        let listener = self.drivers.find(client).and_then(|driver| driver.listener);
-        if let Some(slot) = listener.filter(|_| is_unwanted)
-            && !call.signal(slot)
-        {
-            self.lose_listener(slot);
-        }
+        Ok(key.is_some())
     }
 
     // Requests of the file server.
@@ -662,7 +314,7 @@ impl<C: RootCalls> Front<C> {
             _ => {}
         }
         // A driver must not take the only place.
-        if self.drivers.find(client).is_some() {
+        if self.drivers.is_driver(client) {
             return Err(Error::NotAllowed);
         }
         match request {
@@ -699,7 +351,7 @@ impl<C: RootCalls> Front<C> {
         call: &mut Call<'_, Request>,
     ) -> Result<(), Error> {
         self.check_room(client)?;
-        let slot = self.listeners.files;
+        let slot = self.files_listener;
         let is_new = self.files.find(client).is_none();
         let files = self.files.find_or_add(client)?;
         let result = call.take_notification(slot);
@@ -853,25 +505,10 @@ impl<C: RootCalls> Front<C> {
 
     // The end of others.
 
-    /// A Notification cannot be signalled any more. Its slot is empty.
-    pub(crate) fn lose_listener(&mut self, slot: SlotName) {
-        for (_, driver) in self.drivers.iter_mut() {
-            driver.listener = driver.listener.filter(|own| *own != slot);
-        }
-        for (_, files) in self.files.iter_mut() {
-            files.listener = files.listener.filter(|own| *own != slot);
-        }
-    }
-
     /// Forgets all clients that have ended.
     fn forget_ended(&mut self, context: &mut Context<'_, Request>) {
         while let Ok(Some(ended)) = self.root.next_gone() {
-            if let Some(driver) = self.drivers.forget_one(ended) {
-                if let Some(slot) = driver.listener {
-                    context.delete(slot);
-                }
-                self.devices.retain(|known| known.driver != ended);
-            }
+            self.drivers.forget(ended, context);
             if let Some(files) = self.files.forget_one(ended) {
                 if let Some(slot) = files.listener {
                     context.delete(slot);
@@ -908,6 +545,35 @@ impl<C: RootCalls> Server for Front<C> {
             self.forget_ended(context);
         }
         self.news.set();
+    }
+}
+
+impl<C: RootCalls> Desk for Front<C> {
+    type Calls = C;
+    type Note = Note;
+
+    fn drivers(&mut self) -> &mut Drivers<C> {
+        &mut self.drivers
+    }
+
+    fn take_signals(&mut self) -> u64 {
+        core::mem::take(&mut self.signals)
+    }
+
+    fn take_note(&mut self) -> Option<Note> {
+        (!self.notes.is_empty()).then(|| self.notes.remove(0))
+    }
+
+    fn lose_listener(&mut self, slot: SlotName) {
+        self.drivers.lose_listener(slot);
+        for (_, files) in self.files.iter_mut() {
+            files.listener = files.listener.filter(|own| *own != slot);
+        }
+    }
+
+    /// Always the same, whatever a job still has.
+    fn order_time(&self, _: Option<u64>) -> u32 {
+        ORDER_LIMIT
     }
 }
 

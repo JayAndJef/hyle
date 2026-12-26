@@ -1,23 +1,46 @@
 //! Every command that a stick can get. **Only here can one be built.** They come from the
 //! standards SPC-4 and SBC-3 for SCSI. Numbers in a command have their highest byte first.
 
-use crate::borders::Borders;
-
 /// The most bytes that one command moves, because one order moves no more.
-pub(crate) const MOST_BYTES: u32 = 65_536;
+pub const MOST_BYTES: u32 = 65_536;
 
 /// Sectors in a row on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Span {
+pub struct Span {
     /// The number of the first sector.
-    pub(crate) first: u64,
+    pub first: u64,
     /// How many sectors there are.
-    pub(crate) count: u32,
+    pub count: u32,
+}
+
+/// The sectors of a stick that belong to a program. **It never writes to any other.**
+///
+/// A command that writes cannot be built without them. So each program has exactly one type with
+/// this trait, and only the search on the stick can make a value of it. The check itself is
+/// here, and the same for all.
+pub trait OwnSectors {
+    /// Returns the first sector on the stick.
+    fn first(&self) -> u64;
+
+    /// Returns how many sectors there are.
+    fn count(&self) -> u64;
+
+    /// Returns how many bytes each of them has.
+    fn sector_size(&self) -> u32;
+}
+
+/// Returns whether there is at least one sector, and all of them belong to the program.
+fn contains(own: &impl OwnSectors, span: Span) -> bool {
+    let end = span.first.checked_add(span.count.into());
+    let own_end = own.first().checked_add(own.count());
+    span.count > 0
+        && span.first >= own.first()
+        && end.zip(own_end).is_some_and(|(end, own)| end <= own)
 }
 
 /// What moves between the command and its status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Moves {
+pub enum Moves {
     /// Nothing.
     Nothing,
     /// So many bytes from the device.
@@ -28,7 +51,7 @@ pub(crate) enum Moves {
 
 /// One command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Command {
+pub struct Command {
     /// The command as it goes to the device. What `length` leaves out is 0.
     bytes: [u8; 10],
     /// How many bytes of it count: 6 or 10.
@@ -39,26 +62,26 @@ pub(crate) struct Command {
 
 impl Command {
     /// Asks what the device is.
-    pub(crate) const INQUIRY: Self = Self::short([0x12, 0, 0, 0, 36, 0], Moves::In(36));
+    pub const INQUIRY: Self = Self::short([0x12, 0, 0, 0, 36, 0], Moves::In(36));
 
     /// Asks whether the device is ready.
-    pub(crate) const TEST_UNIT_READY: Self = Self::short([0; 6], Moves::Nothing);
+    pub const TEST_UNIT_READY: Self = Self::short([0; 6], Moves::Nothing);
 
     /// Asks why the last command has failed.
-    pub(crate) const REQUEST_SENSE: Self = Self::short([0x03, 0, 0, 0, 18, 0], Moves::In(18));
+    pub const REQUEST_SENSE: Self = Self::short([0x03, 0, 0, 0, 18, 0], Moves::In(18));
 
     /// Asks for the number of the last sector, and for the size of a sector.
-    pub(crate) const READ_CAPACITY: Self = Self {
+    pub const READ_CAPACITY: Self = Self {
         bytes: [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         length: 10,
         moves: Moves::In(8),
     };
 
     /// Asks for all settings. Only the bit against writing matters.
-    pub(crate) const MODE_SENSE: Self = Self::short([0x1a, 0, 0x3f, 0, 192, 0], Moves::In(192));
+    pub const MODE_SENSE: Self = Self::short([0x1a, 0, 0x3f, 0, 192, 0], Moves::In(192));
 
     /// Tells the device to store its cache, for all sectors.
-    pub(crate) const SYNCHRONIZE_CACHE: Self = Self {
+    pub const SYNCHRONIZE_CACHE: Self = Self {
         bytes: [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         length: 10,
         moves: Moves::Nothing,
@@ -76,19 +99,20 @@ impl Command {
 
     /// Reads sectors of so many bytes. `None` if there are none, too many for one command, or
     /// their numbers do not fit.
-    pub(crate) fn read(span: Span, sector_size: u32) -> Option<Self> {
+    #[must_use]
+    pub fn read(span: Span, sector_size: u32) -> Option<Self> {
         let bytes = Self::size(span, sector_size)?;
         Self::with_span(0x28, span, Moves::In(bytes))
     }
 
     /// Writes sectors. This is the only command that changes something, and **the only way to it
-    /// leads through the borders of the file system:** `None` if one of the sectors lies outside
-    /// of them, and otherwise for the same reasons as for [`read`](Self::read).
-    pub(crate) fn write(borders: &Borders, span: Span) -> Option<Self> {
-        if !borders.contains(span) {
+    /// leads through the sectors of the program:** `None` if one of these is not among them, and
+    /// otherwise for the same reasons as for [`read`](Self::read).
+    pub fn write(own: &impl OwnSectors, span: Span) -> Option<Self> {
+        if !contains(own, span) {
             return None;
         }
-        let bytes = Self::size(span, borders.sector_size())?;
+        let bytes = Self::size(span, own.sector_size())?;
         Self::with_span(0x2a, span, Moves::Out(bytes))
     }
 
@@ -113,13 +137,15 @@ impl Command {
     }
 
     /// Returns what moves.
-    pub(crate) const fn moves(&self) -> Moves {
+    #[must_use]
+    pub const fn moves(&self) -> Moves {
         self.moves
     }
 
     /// Returns the 31 bytes with which "Bulk-Only Transport" wraps a command (section 5.1).
     /// `number` comes back with the status.
-    pub(crate) fn wrap(&self, number: u32) -> [u8; 31] {
+    #[must_use]
+    pub fn wrap(&self, number: u32) -> [u8; 31] {
         let (flags, bytes) = match self.moves {
             Moves::Nothing => (0, 0),
             Moves::In(bytes) => (0x80, bytes),
@@ -145,15 +171,32 @@ impl Command {
 mod tests {
     use super::*;
 
+    /// The first sector, how many there are, and how many bytes each has.
+    struct Own(u64, u64, u32);
+
+    impl OwnSectors for Own {
+        fn first(&self) -> u64 {
+            self.0
+        }
+
+        fn count(&self) -> u64 {
+            self.1
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.2
+        }
+    }
+
     /// 100 sectors from sector 1,000 on.
-    fn borders() -> Borders {
-        Borders::of(1_000, 100, 512)
+    const fn own() -> Own {
+        Own(1_000, 100, 512)
     }
 
     #[test]
-    fn a_write_never_leaves_the_file_system() {
+    fn a_write_never_leaves_the_own_sectors() {
         for (first, count) in [(1_000, 1), (1_000, 100), (1_099, 1), (1_036, 64)] {
-            assert!(Command::write(&borders(), Span { first, count }).is_some());
+            assert!(Command::write(&own(), Span { first, count }).is_some());
         }
         for (first, count) in [
             (999, 1),
@@ -168,7 +211,7 @@ mod tests {
             (u64::MAX, 2),
             (1 << 32 | 1_050, 1),
         ] {
-            assert_eq!(Command::write(&borders(), Span { first, count }), None);
+            assert_eq!(Command::write(&own(), Span { first, count }), None);
         }
     }
 
@@ -177,7 +220,7 @@ mod tests {
         let read = |count, size| Command::read(Span { first: 5, count }, size);
         assert!(read(128, 512).is_some() && read(16, 4_096).is_some());
         assert!(read(129, 512).is_none() && read(17, 4_096).is_none() && read(0, 512).is_none());
-        let large = Borders::of(0, 1 << 32, 4_096);
+        let large = Own(0, 1 << 32, 4_096);
         let write = |count| Command::write(&large, Span { first: 5, count });
         assert!(write(16).is_some() && write(17).is_none());
     }

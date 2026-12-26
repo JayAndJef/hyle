@@ -24,6 +24,8 @@ A request goes from the top to the bottom. Each layer knows only the one below i
 
 Everything apart from the small program in `src/bin/server.rs` makes no system call. So all layers are tested on Linux.
 
+**The lower layers are in a crate of their own,** `user/stick-common`: `disk`, `command`, `transport`, the half of `front` for the drivers, and most of `pump`. [`stick-disk`](../spec/stick-disk.md) uses them too, so each rule for talking to a stick exists once.
+
 ## Example: five bytes
 
 `files` wants to add `hello` to the empty file `/usb/notes.txt`. The stick has a table of partitions, and its file system of the kind FAT32 begins at sector 64. A sector has 512 bytes, and so has a cluster, the unit in which FAT gives away room.
@@ -101,7 +103,7 @@ If everything is in RAM, there is nothing to wait for. So after every 256 sector
 This is the same idea as [for NVMe](nvme.md#no-write-leaves-the-partition):
 
 - Only `command.rs` can build a command, because its fields are private.
-- `Command::write` is the only function there that builds a write, and it needs a value of the type `Borders`. It refuses sectors outside of them.
+- `Command::write` is the only function there that builds a write, and it needs to know which sectors belong to the program. It refuses all others. In `stick`, only the type `Borders` says that.
 - `Borders::find` is the only way to such a value. It has read the first sector of a file system before it returns one. The borders are the smaller one of the partition and of what this sector says.
 - If two partitions share sectors, there are no borders. In a table of the kind MBR, an entry counts if its type is not 0 and it has sectors. An extended partition counts as a whole, because the partitions in it belong there. A GPT also does not count if a partition ends before it begins.
 

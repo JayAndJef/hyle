@@ -6,9 +6,7 @@
 //! | Module | Does |
 //! |---|---|
 //! | `front` | Answers the clients: orders for the drivers, jobs from the file server. It only remembers |
-//! | `pump` | The only place that waits and takes messages, while the work goes on |
-//! | `watch` | The time, the alarm at `clock`, and the date |
-//! | `host` | What the work needs from these three, as a trait |
+//! | `host`, `pump` | What the work needs from the server around it |
 //! | `work` | The life of a stick: getting ready, jobs, marking it as clean, and the end |
 //! | `jobs` | Every job of the file server, with the library for FAT |
 //! | `names` | Which entry of a folder a name means, and which names can be made |
@@ -16,11 +14,10 @@
 //! | `storage` | What the library sees of the stick |
 //! | `sectors` | Keeps sectors in RAM, and joins writes |
 //! | `borders`, `boot` | Finds the file system, and knows its first and last sector |
-//! | `disk` | The commands, and what happens if one fails |
-//! | `command` | The bytes of each command. Only here can a write be built, and only inside of the borders |
-//! | `transport` | One attempt to carry out a command: three transfers |
-//! | `line` | Orders for the driver, as a trait |
-//! | `trouble`, `number` | Text for the log, and small helpers |
+//!
+//! The way from there to the stick is in the crate [`stick_common`], because the server
+//! `stick-disk` needs it too: the commands, the three transfers of each, the orders for the
+//! driver, waiting, and the time.
 //!
 //! The library makes no system call, so all of it is tested on any system. The program around it
 //! is in `src/bin/server.rs`.
@@ -42,26 +39,19 @@ extern crate std;
 
 mod boot;
 mod borders;
-mod command;
-mod disk;
 mod front;
 mod host;
 mod jobs;
-mod line;
 mod names;
-mod number;
 mod pump;
 mod sectors;
 mod storage;
 mod time;
-mod transport;
-mod trouble;
-mod watch;
 mod work;
 
 // The stick on paper belongs to the tests in `tests/`, where this has another path.
 #[cfg(test)]
-use line as api;
+use stick_common as api;
 #[cfg(test)]
 #[path = "../tests/server/paper.rs"]
 #[expect(
@@ -73,11 +63,8 @@ mod paper;
 #[cfg(test)]
 mod tests;
 
-pub use front::{ALARM, Front, GONE, Listeners};
-pub use host::{Device, Host, Release, Work};
+pub use front::{Front, Listeners};
+pub use host::{Host, ORDER_LIMIT, Release, Work};
 pub use jobs::{Finding, Job};
-pub use line::{Done, Line, Lost, ORDER_LIMIT, Order};
-pub use pump::Pump;
-pub use trouble::Trouble;
-pub use watch::{Time, Watch};
+pub use stick_common::{ALARM, Device, Done, GONE, Line, Lost, Order, Pump, Time, Trouble, Watch};
 pub use work::work;

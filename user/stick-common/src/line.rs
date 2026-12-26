@@ -1,9 +1,5 @@
 //! The way to the device, as everything above it sees it.
 
-/// How long the driver may take for one order, in thousandths of a second. Sticks can be busy for
-/// that long while they tidy up.
-pub const ORDER_LIMIT: u32 = 30_000;
-
 /// One order for the driver.
 #[derive(Debug)]
 pub enum Order<'a> {

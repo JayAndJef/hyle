@@ -5,8 +5,8 @@
 //! lies is checked here first. The fields are those of "FAT File System Specification", version
 //! 1.03, by Microsoft.
 
-use crate::number::{number_16, number_32};
-use crate::trouble::Trouble;
+use stick_common::Trouble;
+use stick_common::number::{number_16, number_32};
 
 /// How many bytes an entry of a folder has.
 const ENTRY: u64 = 32;

@@ -11,12 +11,10 @@
 
 use alloc::vec::Vec;
 
+use stick_common::number::{narrow, wide};
+use stick_common::{Disk, Failed, Line, MOST_BYTES, OwnSectors, Trouble};
+
 use crate::borders::Borders;
-use crate::command::MOST_BYTES;
-use crate::disk::{Disk, Failed};
-use crate::line::Line;
-use crate::number::{narrow, wide};
-use crate::trouble::Trouble;
 
 /// How many bytes a piece of the cache has. Every size of a sector divides it.
 const PIECE: usize = 4_096;

@@ -27,6 +27,7 @@ members = [
     "user/screen",
     "user/shell",
     "user/stick",
+    "user/stick-common",
     "user/system-test",
     "user/terminal",
     "user/tools",

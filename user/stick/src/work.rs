@@ -1,26 +1,31 @@
 //! The life of a stick, from the first command to the last one.
 //!
 //! Everything here is written as if there were nobody else: it waits for the device, and calls the
-//! library, which waits too. Meanwhile, [`Host`] and [`Line`](crate::line::Line) answer the clients.
+//! library, which waits too. Meanwhile, [`Host`] and [`Line`](stick_common::Line) answer the clients.
 
 use core::cell::{Cell, RefCell};
-use core::fmt;
 
 use lamfat::{DateTime, FsOptions};
 use protocol::Error;
 use protocol::files::DISK_FAILED;
+use stick_common::number::Thousands;
+use stick_common::{Demands, Device, Disk, Failed, Lost, READY_LIMIT, Trouble};
 
 use crate::boot::Shape;
 use crate::borders::{Borders, NotFound};
-use crate::disk::{Disk, Failed};
-use crate::host::{Device, Host, Release, Work};
+use crate::host::{Host, Release, Work};
 use crate::jobs::Files;
-use crate::line::Lost;
 use crate::names::{Fat, FatError};
 use crate::sectors::Volume;
 use crate::storage::{Now, Storage};
 use crate::time::to_date;
-use crate::trouble::Trouble;
+
+/// What `stick` demands of a stick.
+pub(crate) const DEMANDS: Demands = Demands {
+    ready_limit: READY_LIMIT,
+    card_limit: READY_LIMIT,
+    takes_too_large: false,
+};
 
 /// How long after the last change the file system is marked as clean, in thousandths of a second.
 const CLEAN_AFTER: u32 = 1_000;
@@ -134,7 +139,7 @@ fn use_device<H: Host>(host: &mut H, device: Device, progress: &mut Progress) ->
 
 /// Does the work of [`use_device`]. Success and failure mean the same.
 fn try_device<H: Host>(host: &mut H, device: Device, progress: &mut Progress) -> Result<End, End> {
-    let mut disk = Disk::begin(&mut *host).map_err(End::at_start)?;
+    let mut disk = Disk::begin(&mut *host, DEMANDS).map_err(End::at_start)?;
     let (borders, shape) = Borders::find(&mut disk).map_err(|error| match error {
         NotFound::Failed(failed) => End::at_start(failed),
         NotFound::Trouble(trouble) => End::Broken(trouble),
@@ -298,51 +303,6 @@ impl<H: Host> Stick<'_, H> {
                 return Pause::Doubt;
             }
             volume.forget_failure();
-        }
-    }
-}
-
-/// A number with a `,` after each three digits, as in "14,900".
-struct Thousands(u64);
-
-impl fmt::Display for Thousands {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut unit = 1_u64;
-        while self.0.checked_div(unit).is_some_and(|rest| rest >= 1_000) {
-            unit = unit.saturating_mul(1_000);
-        }
-        let mut is_first = true;
-        while unit > 0 {
-            let part = self.0.checked_div(unit).and_then(|n| n.checked_rem(1_000));
-            let part = part.unwrap_or(0);
-            if is_first {
-                write!(formatter, "{part}")?;
-            } else {
-                write!(formatter, ",{part:03}")?;
-            }
-            is_first = false;
-            unit = unit.checked_div(1_000).unwrap_or(0);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use super::*;
-
-    #[test]
-    fn large_numbers_are_easy_to_read() {
-        for (number, text) in [
-            (0, "0"),
-            (999, "999"),
-            (1_000, "1,000"),
-            (14_900, "14,900"),
-            (2_097_151, "2,097,151"),
-        ] {
-            assert_eq!(Thousands(number).to_string(), text);
         }
     }
 }
