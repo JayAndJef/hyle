@@ -423,13 +423,17 @@ pub fn connect_device(devices: SlotName, place: u64, space: u64) -> Result<(), E
 /// The signal goes to the Notification that is [connected](bind) with the number of the timer,
 /// which is 176. It needs no [`acknowledge`].
 ///
+/// Returns how many billionths of a second have passed since boot, rounded down. The new time
+/// counts from this moment. Unlike [`read_counter`], this works on every computer.
+///
 /// # Errors
 /// As the specification of `set_timer` says.
-pub fn set_timer(interrupts: SlotName, number: u64, nanoseconds: u64) -> Result<(), Error> {
-    call(
+pub fn set_timer(interrupts: SlotName, number: u64, nanoseconds: u64) -> Result<u64, Error> {
+    returning_call(
         number::SET_TIMER,
-        [interrupts.raw(), number, nanoseconds, 0, 0],
+        [interrupts.raw(), number, nanoseconds, 0],
     )
+    .map(|(now, _)| now)
 }
 
 /// Reads 1, 2 or 4 bytes from a port.

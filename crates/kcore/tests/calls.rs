@@ -2006,9 +2006,7 @@ fn the_calls_about_devices_leave_work_for_the_kernel() {
         demand(&mut os, COPY, &[10, 13, 7, 0], 0, None);
         demand(&mut os, SIGNAL, &[13], 0, None);
         demand(&mut os, BIND, &[ALL_INTERRUPTS, 176, 10], 0, None);
-        demand(&mut os, SET_TIMER, &[ALL_INTERRUPTS, 176, 1], 0, None);
         demand(&mut os, ACKNOWLEDGE, &[ALL_INTERRUPTS, 176], 0, None);
-        demand(&mut os, SET_TIMER, &[ALL_INTERRUPTS, 176, 0], 0, None);
         assert_eq!(MESSAGE_OF, abi::number::MESSAGE_OF);
         assert_eq!(CONNECT_DEVICE, abi::number::CONNECT_DEVICE);
         assert_eq!(SET_TIMER, abi::number::SET_TIMER);
@@ -2044,6 +2042,29 @@ fn message_of_returns_two_numbers() {
     // `rax`, `rdi` and `rsi`.
     (registers[0], registers[5], registers[4]) = (0, 0xfee0_3000, 194);
     has_registers(&os, FIRST, registers);
+}
+
+/// abi.md: "`set_timer` [returns] the time since boot in nanoseconds" in `rdi`, and nothing else
+/// changes. No work is left for the kernel.
+#[test]
+fn set_timer_returns_the_time_in_one_register() {
+    // 1,234 ticks after boot, rounded down.
+    for (machine, time) in [(X86, 12_340_000), (ODD, 123_313_680)] {
+        let mut os = Os::boot_with_devices(machine);
+        let format = machine.registers;
+        os.core.charge(1_234);
+        os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 10]);
+        demand(&mut os, BIND, &[ALL_INTERRUPTS, 176, 10], 0, None);
+        for nanoseconds in [1, 0, u64::MAX] {
+            let arguments = [ALL_INTERRUPTS, 176, nanoseconds];
+            let mut registers = prepare(&mut os, SET_TIMER, &arguments);
+            let mut budget = Budget::new(NonZeroU32::MIN);
+            assert_eq!(handle(&mut os.core, &mut budget), None);
+            os.check();
+            (registers[format.number], registers[format.badge]) = (0, time);
+            has_registers(&os, FIRST, registers);
+        }
+    }
 }
 
 /// Finding slots and errors, in the calls about devices. "errors in the numbers it was

@@ -3,7 +3,8 @@
 //! **RAM that a device has used is dangerous.** The device can still write into it when its
 //! driver has ended. So the root program keeps it, until `init` has seen that a reset has worked
 //! and says that the device is off. With an IOMMU, the root program takes this RAM from the
-//! device. Then the reset is only for the next driver, which must not get old answers.
+//! device. Then the reset is only for the next driver, which must not get old answers. `init`
+//! still says it, also after a failed reset, so that the root program can forget the driver.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -124,7 +125,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         ranges.ok_or(Failure::Malformed)
     }
 
-    /// Resets the disk, so that the RAM of all its former drivers is free again.
+    /// Resets the disk, so that the RAM of all its former drivers is free again. If the disk is
+    /// limited, it has been free since their end. Then the root program only forgets them,
+    /// whether or not the reset has worked. It knows at most 16 drivers at once.
     fn reset_disk(&mut self, place: Place) -> Result<(), Problem> {
         self.take_back_disk(place)?;
         let number = self.launch(Program::Disk, &[String::from("reset=yes")])?;
@@ -133,13 +136,16 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         let ending = self.root.wait(number)?;
         // Only now, because until here everything can be tried again.
         let drivers = mem::take(&mut self.disk.drivers);
-        if ending == (Ending::Exited { code: 0 }) {
+        let is_reset = ending == (Ending::Exited { code: 0 });
+        let is_limited = self.disk.is_limited == Some(true);
+        if is_reset || is_limited {
             for driver in drivers {
                 // It fails only if the driver never had the device.
                 let _ = self.root.device_is_off(driver);
             }
-        } else {
-            self.note(if self.disk.is_limited == Some(true) {
+        }
+        if !is_reset {
+            self.note(if is_limited {
                 "ERROR the disk cannot be reset"
             } else {
                 "ERROR the disk cannot be reset, so the RAM of its last driver stays unused"

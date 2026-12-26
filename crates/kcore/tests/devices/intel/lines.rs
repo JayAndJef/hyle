@@ -19,6 +19,7 @@ fn arrives(vector: u64) -> Option<BTreeSet<Sent>> {
 
 /// Section 5.1.5.1: the register and the entry must agree, and no other device can use it.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_register_must_match_its_entry() {
     for stays_active in [false, true] {
         let mut paper = boot(&laptop(&Scene::with_iommu()));
@@ -42,6 +43,7 @@ fn a_register_must_match_its_entry() {
 
 /// The largest index needs bit 11 of the register.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_register_holds_16_bits_of_the_index() {
     let word = register(0x8001, 0, false, false);
     assert_eq!(word, 1 << 49 | 1 << 48 | 1 << 11);
@@ -49,6 +51,7 @@ fn a_register_holds_16_bits_of_the_index() {
 
 /// A device tries all entries of the table at boot. None of them is for it.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn no_device_can_imitate_a_line() {
     let ram = |_| None;
     for scene in scenes(&Scene::with_iommu()) {

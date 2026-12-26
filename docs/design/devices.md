@@ -41,7 +41,7 @@ Number 176 is [the timer that the kernel offers](../spec/devices.md#the-timer) t
 
 | When | What `kcore` does |
 |---|---|
-| `set_timer` | Computes the number of ticks and adds it to the time of this entry. That replaces the old end. With 0, there is none any more |
+| `set_timer` | Computes the number of ticks and adds it to the time of this entry. That replaces the old end. With 0, there is none any more. Returns the time of this entry in billionths of a second |
 | `advance`, at each entry, before the call or the interrupt is handled | If the end is reached, forgets it, and signals the Notification in slot 178 of the kernel's table. If the slot is empty, the signal is lost |
 | `deadline`, before a program runs or the processor sleeps | Returns the end if it comes before the end of the turn, or if nobody runs |
 | `has_connection` | Counts number 176 only while there is an end |
@@ -50,9 +50,13 @@ So the signal needs no interrupt with a number of its own, and the rules for [se
 
 **From billionths of a second to ticks:** the time is cut to one hour first. Whole seconds and the rest are multiplied by the speed of the clock separately, and the rest is rounded up. No product reaches 2^64, because the clock has at most 10,000 million ticks per second.
 
-**Example:** the clock has 3,000 million ticks per second and shows 9,000,000. `set_timer(…, 176, 1_000_001)` waits for 3,000,003 ticks, so the end is 12,000,003. The Thread that runs has 4 ms left, which is until 21,000,000. So the processor's timer is set for 12,000,003. At the next entry after that, the program gets its signal.
+**From ticks to billionths of a second:** `set_timer` returns the time of the last `advance` in this unit, and `time_used` uses the same function. It also computes whole seconds and the rest separately, and rounds the rest down. The result fits into 64 bits for more than 580 years. A clock with 10,000 million ticks per second runs out of ticks before that, after 58 years.
+
+**Example:** the clock has 3,000 million ticks per second and shows 9,000,000. `set_timer(…, 176, 1_000_001)` returns 3,000,000. It waits for 3,000,003 ticks, so the end is 12,000,003. The Thread that runs has 4 ms left, which is until 21,000,000. So the processor's timer is set for 12,000,003. At the next entry after that, the program gets its signal.
 
 **Never too early:** with a steady counter, a program that reads the counter before `set_timer` and after the signal always sees that enough has passed. If the processor's timer is the clock, its ticks are rounded down, which could hide up to one tick. That is about a billionth of a second to a few hundredths of a millionth, and the entry alone takes longer.
+
+**A program that computes with the returned times must round up.** They are rounded down, so up to a billionth of a second can have passed already. If a pause of 5 ms begins at 8,000,000.7, the program gets 8,000,000. At 13,000,000.2, it gets 13,000,000, although a part of a billionth is still missing. So [the clock server](../spec/clock.md) waits until 13,000,001. It does that only if the counter is not steady. Otherwise it reads the counter, which costs no call and leaves the running time alone.
 
 ## Finding the controllers
 
@@ -167,8 +171,8 @@ impl Core {
     pub fn bind(&mut self, interrupts: SlotAddr, number: u64, notification: Option<SlotAddr>) -> Result<Option<DeviceWork>, Error>;
     pub fn acknowledge(&mut self, interrupts: SlotAddr, number: u64) -> Result<Option<DeviceWork>, Error>;
     pub fn message_of(&mut self, interrupts: SlotAddr, number: u64, devices: SlotAddr, place: u64) -> Result<(u64, u64), Error>;
-    /// Asks for one signal of the timer, or for none with 0.
-    pub fn set_timer(&mut self, interrupts: SlotAddr, number: u64, nanoseconds: u64) -> Result<(), Error>;
+    /// Asks for one signal of the timer, or for none with 0. Returns the nanoseconds since boot.
+    pub fn set_timer(&mut self, interrupts: SlotAddr, number: u64, nanoseconds: u64) -> Result<u64, Error>;
     pub fn port_in(&self, ports: SlotAddr, port: u64, size: PortSize) -> Result<DeviceWork, Error>;
     pub fn port_out(&self, ports: SlotAddr, port: u64, size: PortSize, value: u64) -> Result<DeviceWork, Error>;
     /// The value that `PortIn` has read, for the current Thread.

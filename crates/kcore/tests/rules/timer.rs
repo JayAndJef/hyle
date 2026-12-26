@@ -13,7 +13,7 @@ use super::scene::{
     BADGED_BELL, BELL, ENDPOINT, REPLIES, SERVER, SPARE, bits_of, destroy, message, recv, run,
     state, succeeds, wait, waits,
 };
-use crate::common::machine::X86;
+use crate::common::machine::{LONG, X86};
 use crate::common::model::State;
 use crate::common::wires::{TIMER, interrupt};
 use crate::common::{INTERRUPTS, Os, PORTS, Request, check_devices, check_devices_x86, own};
@@ -24,7 +24,7 @@ const TICK: u64 = 1_000_000_000 / X86.ticks_per_second;
 /// Starts a time that takes exactly so many ticks of the clock of `X86`.
 #[track_caller]
 fn start(os: &mut Os, ticks: u64) {
-    assert_eq!(set_timer(os, INTERRUPTS, TIMER, ticks * TICK), Ok(()));
+    set_timer(os, INTERRUPTS, TIMER, ticks * TICK).unwrap();
 }
 
 /// Lets time pass, and returns the bits that the Notification has afterwards.
@@ -43,7 +43,9 @@ fn the_example_with_two_sleepers() {
         assert_eq!(narrow(os, INTERRUPTS, timer, 176, 1), Ok(()));
         assert_eq!(os.copy(own(BELL), own(bell), Rights::ALL, 1), Ok(()));
         assert_eq!(bind(os, timer, 176, bell), Ok(None));
-        assert_eq!(set_timer(os, timer, 176, 3_000_000), Ok(()));
+        // 8 ms after boot. "So the pauses end at 11,000,000 and 13,000,000."
+        os.charge(800);
+        assert_eq!(set_timer(os, timer, 176, 3_000_000), Ok(8_000_000));
         waits(os, clock, wait(bell));
         // 3 ms are 300 ticks.
         os.charge(299);
@@ -51,10 +53,15 @@ fn the_example_with_two_sleepers() {
         os.charge(1);
         assert_eq!(os.schedule(), Some(clock));
         assert_eq!(bits_of(os, clock), 1);
-        // "asks for what is left of the 5 ms, which is at most 2 ms".
-        assert_eq!(set_timer(os, timer, 176, 2_000_000), Ok(()));
+        // The clock handles the signal 0.2 ms later. "It calls `set_timer(0:21, 176, 0)`, which
+        // returns 11,200,000", "and asks for the 1,800,000 that are left of the 5 ms".
+        os.charge(20);
+        assert_eq!(set_timer(os, timer, 176, 0), Ok(11_200_000));
+        assert_eq!(set_timer(os, timer, 176, 1_800_000), Ok(11_200_000));
         waits(os, clock, wait(bell));
-        os.charge(200);
+        os.charge(179);
+        assert!(state(os, clock).waits());
+        os.charge(1);
         assert_eq!(os.schedule(), Some(clock));
         assert_eq!(bits_of(os, clock), 1);
     });
@@ -85,7 +92,7 @@ fn a_signal_never_comes_early() {
             };
             driver_scene(os);
             connect(os, TIMER, BELL);
-            assert_eq!(set_timer(os, INTERRUPTS, TIMER, nanoseconds), Ok(()));
+            assert_eq!(set_timer(os, INTERRUPTS, TIMER, nanoseconds), Ok(0));
             if ticks > 1 {
                 assert_eq!(pass(os, ticks - 1), 0, "{nanoseconds}");
             }
@@ -101,8 +108,9 @@ fn the_longest_time_is_one_hour() {
     check_devices_x86(|os| {
         driver_scene(os);
         connect(os, TIMER, BELL);
-        for nanoseconds in [HOUR, HOUR + 1, u64::MAX] {
-            assert_eq!(set_timer(os, INTERRUPTS, TIMER, nanoseconds), Ok(()));
+        for (hours, nanoseconds) in (0..).zip([HOUR, HOUR + 1, u64::MAX]) {
+            let now = set_timer(os, INTERRUPTS, TIMER, nanoseconds);
+            assert_eq!(now, Ok(hours * HOUR));
             assert_eq!(pass(os, 360_000_000 - 1), 0);
             assert_eq!(pass(os, 1), 1);
             let driver = os.current().unwrap();
@@ -137,6 +145,51 @@ fn a_new_time_replaces_the_old_one() {
         // Without a time, there is nothing to end.
         start(os, 0);
         assert_eq!(pass(os, 100), 0);
+    });
+}
+
+/// "`set_timer` returns the time since boot in nanoseconds", "rounded down". That is the time of
+/// this call, whatever was asked for before, and whether or not anybody is connected.
+#[test]
+fn it_returns_the_time_since_boot() {
+    check_devices(|os| {
+        let per_second = os.model().ticks_per_second();
+        driver_scene(os);
+        let mut passed = 0;
+        for (index, ticks) in [0, 1, 1, 2, 5, 90, 9_908, 1, 100_000, 12_345, LONG]
+            .into_iter()
+            .enumerate()
+        {
+            os.charge(ticks);
+            passed += ticks;
+            let now = u128::from(passed) * 1_000_000_000 / u128::from(per_second);
+            let now = Ok(u64::try_from(now).unwrap());
+            // Nothing passes between two calls here.
+            for nanoseconds in [0, 1, u64::MAX, 0, 3_000 * TICK] {
+                assert_eq!(set_timer(os, INTERRUPTS, TIMER, nanoseconds), now);
+            }
+            if index == 5 {
+                connect(os, TIMER, BELL);
+            }
+        }
+    });
+}
+
+/// It "never goes back", also not after centuries.
+#[test]
+#[cfg_attr(miri, ignore = "it touches no RAM that other tests leave out")]
+fn it_returns_the_time_after_centuries() {
+    check_devices_x86(|os| {
+        driver_scene(os);
+        // Each step is more than 127 days.
+        let step = LONG * TICK;
+        for count in 1..=1_200 {
+            os.charge(LONG);
+            if count % 100 == 0 {
+                let now = set_timer(os, INTERRUPTS, TIMER, count);
+                assert_eq!(now, Ok(count * step));
+            }
+        }
     });
 }
 

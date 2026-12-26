@@ -1389,6 +1389,10 @@ pub enum Bug {
     TimerSignalsAgain,
     /// `set_timer` with 0 changes nothing.
     ZeroKeepsTime,
+    /// `set_timer` leaves the register for its result as it was.
+    TimeIsNotReturned,
+    /// The time that `set_timer` returns is rounded up.
+    TimeIsRoundedUp,
     /// A new time does not replace the old one if that one is over sooner.
     OldTimeStays,
     /// `bind` ends the time that is running.
@@ -1425,7 +1429,7 @@ pub enum Bug {
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 74] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -1482,6 +1486,8 @@ impl Bug {
         Self::TimerIsEarly,
         Self::TimerSignalsAgain,
         Self::ZeroKeepsTime,
+        Self::TimeIsNotReturned,
+        Self::TimeIsRoundedUp,
         Self::OldTimeStays,
         Self::BindEndsTime,
         Self::LostTimeWaits,
@@ -1757,6 +1763,18 @@ impl Pretend {
             }
             (Bug::ZeroKeepsTime, SET_TIMER) if third == 0 => {
                 self.model.sabotage().set_timer(before.timer());
+            }
+            (Bug::TimeIsNotReturned, SET_TIMER) => {
+                let mut change = self.model.sabotage();
+                change.thread(caller).registers[format.badge] = registers[format.badge];
+            }
+            (Bug::TimeIsRoundedUp, SET_TIMER) => {
+                let time = self.model.time();
+                let is_whole = u128::from(time) * u128::from(self.model.ticks_per_second())
+                    % 1_000_000_000
+                    == 0;
+                let mut change = self.model.sabotage();
+                change.thread(caller).registers[format.badge] = time + u64::from(!is_whole);
             }
             (Bug::OldTimeStays, SET_TIMER) if third != 0 => {
                 let times = [before.timer(), self.model.timer()];

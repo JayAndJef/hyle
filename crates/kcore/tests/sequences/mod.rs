@@ -31,7 +31,7 @@ use std::sync::Once;
 
 use abi::Error;
 use kcore::cap::Rights;
-use kcore::machine::REGISTERS;
+use kcore::machine::{Machine, REGISTERS};
 use kcore::ops::Progress;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -171,6 +171,11 @@ const TALK: Layout = Layout {
 /// As [`TALK`], with all interrupts in slot 8, all ports in slot 9 and all places in slot
 /// 10.
 const DRIVE: Layout = Layout {
+    // Its ticks are no whole number of nanoseconds. So it matters how a time is rounded.
+    machine: &Machine {
+        ticks_per_second: 99_991,
+        ..X86
+    },
     blocks: 28,
     devices: Some(BootDevices {
         table: RAM + 0x1_8000,

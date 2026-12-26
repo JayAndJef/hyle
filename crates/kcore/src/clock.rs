@@ -40,6 +40,21 @@ pub(crate) fn ticks_for(nanoseconds: u64, per_second: u64) -> u64 {
     whole.saturating_add(part)
 }
 
+/// Returns how many billionths of a second this many ticks of a clock are, rounded down.
+/// `per_second` must be [possible](Machine::is_speed_possible).
+///
+/// The result fits into 64 bits for more than 580 years. After that, it stays the largest
+/// number. A clock with 10^10 ticks per second runs out of ticks before that, after 58 years.
+pub(crate) fn nanoseconds(ticks: u64, per_second: u64) -> u64 {
+    // The product of all ticks and 10^9 would be too large after a few seconds. The rest
+    // is less than one second, so below 10^10 ticks, and its product is below 2^64.
+    let seconds = ticks.checked_div(per_second).unwrap_or(0);
+    let rest = ticks.checked_rem(per_second).unwrap_or(0);
+    let rest = rest.saturating_mul(BILLION).checked_div(per_second);
+    let seconds = seconds.saturating_mul(BILLION);
+    seconds.saturating_add(rest.unwrap_or(0))
+}
+
 /// What the kernel reads to learn the time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -323,6 +338,52 @@ mod tests {
             let ticks = product.div_ceil(BILLION.into());
             let found = ticks_for(nanoseconds, per_second);
             assert_eq!(u128::from(found), ticks, "{nanoseconds} at {per_second}");
+        }
+    }
+
+    #[test]
+    fn a_clock_can_run_for_centuries() {
+        for (ticks, per_second, expected) in [
+            (0, 10_000, 0),
+            (1, 10_000, 100_000),
+            (1, 3_000_000_000, 0),
+            (2, 3, 666_666_666),
+            (30_000_000_001, 10_000_000_000, 3_000_000_000),
+            (9_999_999_999, 10_000_000_000, 999_999_999),
+            // A hundred years.
+            (
+                3_153_600_000 * 3_000_000_000,
+                3_000_000_000,
+                3_153_600_000 * BILLION,
+            ),
+            (u64::MAX, 10_000, u64::MAX),
+        ] {
+            assert_eq!(nanoseconds(ticks, per_second), expected, "{ticks}");
+        }
+    }
+
+    /// No product is too large, whatever speed the clock has, and whatever it shows.
+    #[test]
+    fn ticks_become_nanoseconds_at_every_speed() {
+        let mut numbers = Numbers(11);
+        for round in 0..if cfg!(miri) { 50 } else { 20_000 } {
+            let per_second = match round % 4 {
+                0 => 10_000,
+                1 => 10_000_000_000,
+                _ => 10_000 + numbers.below(10_000_000_000 - 10_000),
+            };
+            let ticks = numbers.below(u64::MAX) >> numbers.below(40);
+            // Also the last tick of a second, for which the product is the largest.
+            let last = ticks - ticks % per_second + (per_second - 1);
+            for ticks in [ticks, last, u64::MAX] {
+                let exact = u128::from(ticks) * u128::from(BILLION) / u128::from(per_second);
+                let exact = u64::try_from(exact).unwrap_or(u64::MAX);
+                assert_eq!(
+                    nanoseconds(ticks, per_second),
+                    exact,
+                    "{ticks} at {per_second}"
+                );
+            }
         }
     }
 

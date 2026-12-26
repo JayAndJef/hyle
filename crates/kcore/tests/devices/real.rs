@@ -61,9 +61,12 @@ impl Booted {
         for word in 0..512 {
             ram.write(EMPTY + 8 * word, 0);
         }
-        // Only now can it hold something else than the kernel has written.
-        for word in (POOL_START..POOL_START + (1 << POOL_BITS)).step_by(8) {
-            ram.write(word, DIRT);
+        // Only now can it hold something else than the kernel has written. For Miri, this takes
+        // too long, and the dirt that `Ram` starts with is enough.
+        if !cfg!(miri) {
+            for word in (POOL_START..POOL_START + (1 << POOL_BITS)).step_by(8) {
+                ram.write(word, DIRT);
+            }
         }
         let iommu = scene.has_iommu.then(|| format(scene, kind));
         let machine = Machine {

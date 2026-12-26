@@ -44,9 +44,9 @@ impl Device for Computer {
             .unwrap_or(u8::MAX)
     }
 
-    fn set_timer(&mut self, nanoseconds: u64) {
+    fn set_timer(&mut self, nanoseconds: u64) -> u64 {
         // `serve` has connected it, so this does not fail either.
-        let _ = kernel::set_timer(INTERRUPT_SLOT, INTERRUPT, nanoseconds);
+        kernel::set_timer(INTERRUPT_SLOT, INTERRUPT, nanoseconds).unwrap_or(0)
     }
 
     fn counter(&mut self) -> u64 {

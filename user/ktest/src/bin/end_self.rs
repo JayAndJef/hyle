@@ -17,7 +17,7 @@ fn main(_: &'static BootInfo) -> ! {
     let made = kernel::retype(untyped, object::NOTIFICATION, 0, 1, notification);
     let bound = kernel::bind(interrupts, 176, notification.raw());
     let set = kernel::set_timer(interrupts, 176, 20_000_000);
-    if (made, bound, set) != (Ok(()), Ok(()), Ok(())) {
+    if (made, bound) != (Ok(()), Ok(())) || set.is_err() {
         say!("ERROR the timer: {made:?}, {bound:?} and {set:?}");
         kernel::debug_exit(false);
     }

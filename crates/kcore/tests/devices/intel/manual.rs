@@ -125,6 +125,7 @@ fn is_broken(outcomes: &[Outcome]) -> bool {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_device_reaches_its_page() {
     let mut bench = Bench::hard();
     assert_eq!(bench.reads(ADDRESS), REACHED);
@@ -141,6 +142,7 @@ fn a_device_reaches_its_page() {
 
 /// Section 3.7.1: a right must be granted on each level.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn rights_count_on_every_level() {
     for (level, at) in ENTRIES.into_iter().enumerate() {
         let next = TABLES.get(level + 1).copied();
@@ -160,6 +162,7 @@ fn rights_count_on_every_level() {
 
 /// Section 7.1.3, LGN.1: the smaller one of both widths counts.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn an_address_can_be_too_wide() {
     for (width, is_reached) in [(39, false), (48, true)] {
         let mut bench = Bench::new(Unit {
@@ -175,6 +178,7 @@ fn an_address_can_be_too_wide() {
 
 /// Section 9.3. Bits 70:67 are ignored, and all others have one right value.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn every_bit_of_a_context_entry_counts() {
     for bit in 0..128 {
         let mut bench = Bench::hard();
@@ -201,6 +205,7 @@ fn every_bit_of_a_context_entry_counts() {
 
 /// Tables 42 to 47.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn reserved_bits_of_entries_are_noticed() {
     for (level, at) in ENTRIES.into_iter().enumerate() {
         let next = TABLES.get(level + 1).copied();
@@ -224,6 +229,7 @@ fn reserved_bits_of_entries_are_noticed() {
 
 /// `ECAP.SC` = 0: SNP is reserved, so the device can go past the caches.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn an_iommu_may_not_protect_the_caches() {
     let mut bench = Bench::new(Unit {
         controls_snoop: false,
@@ -242,6 +248,7 @@ fn an_iommu_may_not_protect_the_caches() {
 
 /// Section 6.2.7: a translation counts without a look at the context entry.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_translation_outlives_the_context_entry() {
     let mut bench = Bench::hard();
     assert_eq!(bench.reads(ADDRESS), REACHED);
@@ -268,6 +275,7 @@ fn a_translation_outlives_the_context_entry() {
 /// Section 6.2.2.1: "software must serially invalidate the context-cache, […] and the IOTLB."
 /// In the wrong order, a new translation can come from the old context entry.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn the_order_of_commands_matters() {
     let mut bench = Bench::hard();
     bench.reads(ADDRESS);
@@ -282,6 +290,7 @@ fn the_order_of_commands_matters() {
 /// Section 6.2.5: entries that lead to tables are remembered too, and not only with Pages that
 /// were used. The hint (IH) keeps them.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn tables_are_remembered() {
     let next = ADDRESS + 0x1000;
     for (mask, has_hint, is_forgotten) in [(0, false, true), (0, true, false), (1, false, true)] {
@@ -304,6 +313,7 @@ fn tables_are_remembered() {
 
 /// A command for a few Pages leaves the others.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_command_names_a_range() {
     let mut bench = Bench::hard();
     for number in 0..4 {
@@ -324,6 +334,7 @@ fn a_command_names_a_range() {
 /// Section 6.1. What is missing is remembered if CM is 1, and a context entry then has the
 /// domain 0 (section 6.2.2).
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn missing_entries_can_be_remembered() {
     for remembers_missing in [false, true] {
         let mut bench = Bench::new(Unit {
@@ -353,6 +364,7 @@ fn missing_entries_can_be_remembered() {
 
 /// Section 6.5.4: only a command with DR and DW waits for what a device has begun.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_command_waits_for_accesses() {
     let mut bench = Bench::hard();
     bench.reads(ADDRESS);
@@ -370,6 +382,7 @@ fn a_command_waits_for_accesses() {
 
 /// Section 9.3: "must always reference same address translation".
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_domain_has_one_set_of_tables() {
     let mut bench = Bench::hard();
     bench.sets(context_at(OTHER), context(TABLES[0], DOMAIN));
@@ -386,6 +399,7 @@ fn a_domain_has_one_set_of_tables() {
 /// Section 3.10: "These accesses are not required to be snooped if the C field is reported as
 /// 0." A command does not help, because the old entry is read again.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn an_iommu_can_miss_what_was_not_flushed() {
     for is_coherent in [false, true] {
         let mut bench = Bench::new(Unit {
@@ -413,6 +427,7 @@ fn an_iommu_can_miss_what_was_not_flushed() {
 /// The zeros of a new table must arrive before the entry that leads there is written, because
 /// that entry can arrive by itself at any time.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn zeros_must_arrive_before_the_entry_above() {
     let new = POOL_START + 0x8000;
     let entry = Step::Write {
@@ -445,6 +460,7 @@ const VECTOR: u64 = 0xc3;
 
 /// Figure 5-2: the index is the handle, or the handle and the value together.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_message_names_an_entry() {
     let mut bench = Bench::hard();
     bench.sets(interrupt_at(47), interrupt(DISK, VECTOR, PROCESSOR));
@@ -480,6 +496,7 @@ fn a_message_names_an_entry() {
 
 /// Section 9.9.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn every_bit_of_an_entry_for_an_interrupt_counts() {
     let works = Sent::Interrupt {
         vector: VECTOR,
@@ -528,6 +545,7 @@ fn every_bit_of_an_entry_for_an_interrupt_counts() {
 
 /// Section 6.4.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn entries_for_interrupts_are_remembered() {
     let mut bench = Bench::hard();
     bench.sends(DISK, MESSAGE, 5);
@@ -552,6 +570,7 @@ fn entries_for_interrupts_are_remembered() {
 
 /// Section 6.5.2: reserved bits and unknown types stop the queue. So the wait never ends.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn wrong_commands_are_refused() {
     let commands = [
         // The bits that are reserved, or that change the type.
@@ -600,6 +619,7 @@ fn wrong_commands_are_refused() {
 /// Section 6.5.2.1: translations are always forgotten after context entries, by a command that
 /// is not smaller.
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn context_entries_need_a_second_command() {
     let everywhere = |[low, high]: [u64; 2]| [low & !(0b11 << 4) | 0b01 << 4, high];
     let (device, domain) = (forget_context(DISK, DOMAIN), forget_domain(DOMAIN));
@@ -621,6 +641,7 @@ fn context_entries_need_a_second_command() {
 
 /// A command for one device also names those that the mask leaves open (table 21).
 #[test]
+#[cfg_attr(miri, ignore = "the core has no part in this")]
 fn a_mask_names_several_functions() {
     let mut bench = Bench::hard();
     bench.sets(context_at(OTHER), context(TABLES[0], DOMAIN));

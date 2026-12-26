@@ -10,6 +10,7 @@ use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Range};
+use crate::clock::nanoseconds;
 use crate::ops::{Budget, Core, Progress};
 use crate::queue::Queues;
 use crate::slot::{SlotAddr, store_cap};
@@ -26,9 +27,6 @@ const PERIODS_PER_SECOND: u64 = 10;
 
 /// The amount that stands for all of the time.
 const WHOLE: u64 = 1000;
-
-/// How many nanoseconds one second has.
-const NANOSECONDS: u64 = 1_000_000_000;
 
 /// The number of a share, from 0 to 63.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,17 +374,6 @@ impl Shares {
     }
 }
 
-/// Returns how many nanoseconds this many ticks of a clock are, rounded down.
-fn nanoseconds(ticks: u64, per_second: u64) -> u64 {
-    // The product of all ticks and 10^9 would be too large after a few seconds. The rest
-    // is less than one second, so at most 10^10 ticks.
-    let seconds = ticks.checked_div(per_second).unwrap_or(0);
-    let rest = ticks.checked_rem(per_second).unwrap_or(0);
-    let rest = rest.saturating_mul(NANOSECONDS).checked_div(per_second);
-    let seconds = seconds.saturating_mul(NANOSECONDS);
-    seconds.saturating_add(rest.unwrap_or(0))
-}
-
 impl Core {
     /// The size of the RAM that [`Core::boot_shares`] needs: 64 KiB.
     pub const SHARES_RAM: SizeBits = Queues::RAM;
@@ -589,27 +576,6 @@ mod tests {
         // Neither the next number nor a later time is the same share.
         for raw in [new.raw() + 1, new.raw() - 1, new.raw() + SHARES, u64::MAX] {
             assert_ne!(shares.right(Stored::from_raw(raw)), Some(number));
-        }
-    }
-
-    #[test]
-    fn a_share_can_run_for_centuries() {
-        for (ticks, per_second, expected) in [
-            (0, 10_000, 0),
-            (1, 10_000, 100_000),
-            (1, 3_000_000_000, 0),
-            (2, 3, 666_666_666),
-            (30_000_000_001, 10_000_000_000, 3_000_000_000),
-            (9_999_999_999, 10_000_000_000, 999_999_999),
-            // A hundred years.
-            (
-                3_153_600_000 * 3_000_000_000,
-                3_000_000_000,
-                3_153_600_000 * NANOSECONDS,
-            ),
-            (u64::MAX, 10_000, u64::MAX),
-        ] {
-            assert_eq!(nanoseconds(ticks, per_second), expected, "{ticks}");
         }
     }
 

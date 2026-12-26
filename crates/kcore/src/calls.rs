@@ -455,7 +455,10 @@ fn port_out(core: &Core, arguments: [u64; 5]) -> Result<DeviceWork, Error> {
 fn set_timer(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [interrupts, number, nanoseconds, _, _] = arguments;
     let interrupts = core.find(SlotName::from_raw(interrupts))?;
-    core.set_timer(interrupts, number, nanoseconds)
+    let now = core.set_timer(interrupts, number, nanoseconds)?;
+    let badge = core.machine().registers.badge;
+    core.save_register(badge, now);
+    Ok(())
 }
 
 #[cfg(test)]

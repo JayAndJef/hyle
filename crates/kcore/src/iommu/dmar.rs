@@ -883,6 +883,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn a_laptop_is_read_completely() {
         let blocks = laptop();
         let blocks: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
@@ -920,6 +924,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn a_path_leads_over_bridges() {
         let far = scope(1, 0, 0, &[[0x1c, 0], [0, 0], [3, 1]]);
         let bridge = scope(2, 0, 0, &[[0x1d, 0]]);
@@ -968,6 +976,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn a_bridge_that_does_not_work_leads_nowhere() {
         let far = scope(1, 0, 0, &[[0x1c, 0], [0, 0]]);
         let all = scope(2, 0, 0, &[[0x1c, 0]]);
@@ -1007,6 +1019,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn some_devices_must_not_be_forced_through_the_caches() {
         let mut marked = scope(1, 0, 0, &[[5, 0]]);
         marked[2] = 1 << 2;
@@ -1109,6 +1125,10 @@ mod tests {
 
     /// The table of QEMU's computer: one IOMMU that names each device of the first bus.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn a_table_can_name_each_device() {
         let named = [(0, 0), (1, 0), (4, 0), (0x1f, 0), (0x1f, 2), (0x1f, 3)];
         let mut scopes = std::vec![scope(3, 0, 0xff, &[[0, 0]])];
@@ -1131,6 +1151,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "all 65,536 places are too many, and no unsafe code runs"
+    )]
     fn too_many_ranges_refuse_more_and_not_less() {
         // Every second function of the first devices.
         let scopes: Vec<_> = (0..40_u8)

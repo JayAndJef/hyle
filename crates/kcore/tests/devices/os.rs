@@ -125,9 +125,11 @@ impl Os {
             last_message: (0, 0),
             log: Vec::new(),
         };
-        let model = os.model.clone();
-        let tries = os.tries(&model);
-        os.look(&model, &tries, None, true).unwrap();
+        if !cfg!(miri) {
+            let model = os.model.clone();
+            let tries = os.tries(&model);
+            os.look(&model, &tries, None, true).unwrap();
+        }
         os
     }
 
@@ -262,6 +264,15 @@ impl Os {
             Some(fault) => fault.change(steps),
             None => steps,
         };
+        // Miri looks at the memory that the core uses, and is too slow for the rest. A test can
+        // still ask what one device does.
+        if cfg!(miri) {
+            steps.iter().for_each(|step| self.paper.step(step));
+            return self
+                .paper
+                .problem()
+                .map_or(Ok(()), |problem| Err(problem.into()));
+        }
         let tries = self.tries(before);
         self.look(before, &tries, replaced, false)?;
         for step in steps {
@@ -329,8 +340,7 @@ impl Os {
         replaced: Option<u16>,
         is_over: bool,
     ) -> Result<(), String> {
-        // Miri looks at the memory that the core uses, and is too slow for the rest.
-        if !self.scene.has_iommu || cfg!(miri) {
+        if !self.scene.has_iommu {
             return Ok(());
         }
         for (place, address, then, now) in tries {

@@ -72,10 +72,15 @@ pub mod number {
     pub const TIME_USED: u64 = 31;
     /// Lets a device use a DeviceSpace.
     pub const CONNECT_DEVICE: u64 = 32;
+    /// Marks a Thread as untrusted.
+    pub const DISTRUST: u64 = 33;
     /// Sends one byte to the serial port. Only in kernels with the feature `testing`.
     pub const DEBUG_WRITE: u64 = 0xd000;
     /// Ends QEMU and reports a result. Only in kernels with the feature `testing`.
     pub const DEBUG_EXIT: u64 = 0xd001;
+    /// Returns how often the processor has forgotten its guesses, and how often its
+    /// buffers were cleared. Only in kernels with the feature `testing`.
+    pub const DEBUG_FORGOTTEN: u64 = 0xd002;
 }
 
 /// The numbers of object types, as the `type` argument of `retype`.
@@ -265,6 +270,8 @@ pub struct BootInfo {
     /// Whose IOMMUs limit what devices can reach: 0 none, 1 those of AMD, 2 those of
     /// Intel.
     pub iommu: u64,
+    /// 1 if the kernel can protect others from untrusted programs, otherwise 0.
+    pub protection: u64,
     /// Where the settings of the PCI devices are.
     pub pci: PciArea,
     /// The screen.
@@ -278,7 +285,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0006;
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0007;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -386,11 +393,13 @@ pub enum Error {
     InvalidDevice,
     /// 64 other devices are connected.
     TooManyDevices,
+    /// The kernel cannot protect others from untrusted programs on this processor.
+    NoProtection,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -425,6 +434,7 @@ impl Error {
         Self::NotConnected,
         Self::InvalidDevice,
         Self::TooManyDevices,
+        Self::NoProtection,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -463,6 +473,7 @@ mod tests {
             offset_of!(BootInfo, clock_rate),
             offset_of!(BootInfo, clock_is_steady),
             offset_of!(BootInfo, iommu),
+            offset_of!(BootInfo, protection),
             offset_of!(BootInfo, pci.address),
             offset_of!(BootInfo, pci.first_bus),
             offset_of!(BootInfo, pci.bus_count),
@@ -485,10 +496,10 @@ mod tests {
         }
         assert_eq!(offset_of!(UntypedBlock, start), 0);
         assert_eq!(offset_of!(UntypedBlock, size), 8);
-        assert_eq!(offset_of!(BootInfo, untyped), 192);
-        assert_eq!(offset_of!(BootInfo, devices), 192 + 200 * 16);
-        assert_eq!(size_of::<BootInfo>(), 5792);
-        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0006);
+        assert_eq!(offset_of!(BootInfo, untyped), 200);
+        assert_eq!(offset_of!(BootInfo, devices), 200 + 200 * 16);
+        assert_eq!(size_of::<BootInfo>(), 5800);
+        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0007);
     }
 
     #[test]
@@ -498,7 +509,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(35), None);
+        assert_eq!(Error::from_number(36), None);
     }
 
     #[test]
