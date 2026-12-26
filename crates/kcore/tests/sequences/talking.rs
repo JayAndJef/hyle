@@ -226,6 +226,10 @@ impl Run {
             _ => Kind::Endpoint,
         };
         self.need(op, kind, |_, _| true);
+        // The Thread may have died with an Untyped that was emptied for the new object.
+        if self.os.model().current() != Some(caller) {
+            return;
+        }
         // Mostly one that allows this.
         let is_right = |cap: Capability| {
             let right = |rights: Rights| match call {
