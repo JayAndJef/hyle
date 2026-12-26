@@ -47,9 +47,9 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 
 - Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, and `init` says so in the log. The kernel writes why it uses no IOMMU, and `log` shows it.
 - With an IOMMU too, [a device can lie about its place](spec/device-spaces.md#what-a-device-can-reach).
-- The only kind of disk is virtio, which virtual computers have. It gets one request at a time.
+- **NVMe disks work only in QEMU so far.** The driver follows the public specification, but nobody has tried it with a real one. SATA disks do not work.
 - Hyle cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
-- If a disk of the same size takes the place of another one while Hyle runs, nobody notices.
+- If a virtio disk of the same size takes the place of another one while Hyle runs, nobody notices. NVMe disks have a number.
 - Some computers have devices on interrupts 0 to 15 that work in another way than the kernel assumes. Their drivers may never hear of them.
 - If an interrupt is connected but every Thread that could wait for it is gone, the kernel sleeps for ever and reports nothing.
 - A Thread cannot send without waiting, or stop waiting after some time.
@@ -98,7 +98,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **The kernel that the user gets has few tests of its own.** It lacks the feature `testing`, so it cannot report a result. The gate `laptop` starts it with UEFI, and uses the shell, `log` and `shutdown`. The gate `stops` lets it stop because there is no `init`. All other tests use a kernel with that feature.
 - **The text of the kernel on the screen** is read in QEMU with two sizes of the screen, during the start and after a stop. Both sizes are whole numbers of characters, and the start never fills the screen. Tests on the host cover the rest. The tests do not look at the time in which the last program and the kernel could both draw.
 - **Only QEMU has switched off so far.** Tests on the host cover other computers, with tables on paper that were written from the manual. Firmware of real computers may do it in a way that nobody has thought of.
-- **The largest archive tried is the real one,** with 38 files, and one more in the image for tests. Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
+- **The largest archive tried is the real one,** with 39 files, and one more in the image for tests. Archives that the kernel must refuse are not tried. Neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
 - **That a server can be late** because its share is used up is tested on the host: each one offers its service only after a while, and `init` must wait. In QEMU, it depends on the speed of the computer whether that ever happens.
 - **The test that presses keys shows that others go on,** and not that each one gets exactly its share. There are at most 21 programs that compute, in three terminals. Only a terminal hangs there, and no other server.

@@ -15,6 +15,7 @@ mod mermaid;
 mod picture;
 mod prose;
 mod qemu;
+mod real_disk;
 mod run;
 mod samples;
 mod sources;

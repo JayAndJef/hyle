@@ -13,7 +13,7 @@ use crate::disk;
 use crate::qemu::{self, Build, Image, Iommu, Slot};
 use crate::run::work_dir;
 use crate::samples::{self, Marks, Owner, Sample};
-use crate::system::{Person, is_waiting};
+use crate::system::{Person, is_waiting, virtio};
 
 /// What the lines of the program `measure` start with.
 const LINE: &str = "measure: ";
@@ -104,7 +104,7 @@ pub fn programs(iommu: Iommu) -> Result {
     disk::make(&path, disk::TEST_SIZE, &FILES.map(|name| (name, &text[..])))?;
     let socket = work_dir()?.join("samples.sock");
     let build = Build::Release;
-    let disk = Some((&*path, Slot::FirstBus));
+    let disk = &[virtio(&path, Slot::FirstBus)];
     let mut person = Person::new(Image::System, build, Some(&socket), iommu, disk)?;
     let marks = Marks::new(&qemu::programs(build)?)?;
     person.wait_for_start()?;

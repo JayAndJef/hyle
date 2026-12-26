@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::Result;
-use crate::qemu::{self, Build, Image};
+use crate::qemu::{self, Build, Built, Image};
 use crate::run::{root, work_dir};
 use crate::system::Person;
 
@@ -33,11 +33,35 @@ menuentry 'Hyle' {
 /// Builds the folder, and returns where it is. In it are the folder for the EFI partition and the
 /// entry for GRUB.
 fn build(build: Build) -> Result<PathBuf> {
-    let limine = qemu::fetch_limine()?;
     let files = qemu::build_files(Image::System, build)?;
     let all = work_dir()?.join("laptop");
+    fill(&all, &files)?;
+    qemu::write(&all.join("custom.cfg"), ENTRY.as_bytes())?;
+    Ok(all)
+}
+
+/// Makes a folder whose firmware needs no other bootloader: a computer that finds it on the EFI
+/// partition of its first disk starts Hyle at once. Only for tests, because it would take the
+/// place of the bootloader that is there.
+///
+/// # Errors
+/// Fails if something cannot be built or written.
+pub fn build_first(name: &str, files: &Built) -> Result<PathBuf> {
+    let all = work_dir()?.join(name);
+    fill(&all, files)?;
+    let first = all.join("EFI/BOOT");
+    qemu::empty_folder(&first)?;
+    for file in [BOOTLOADER, "limine.conf"] {
+        qemu::copy(&all.join(FOLDER).join(file), &first.join(file))?;
+    }
+    Ok(all)
+}
+
+/// Makes the folder `all`, with a folder for the EFI partition in it.
+fn fill(all: &Path, files: &Built) -> Result {
+    let limine = qemu::fetch_limine()?;
     let folder = all.join(FOLDER);
-    qemu::empty_folder(&all)?;
+    qemu::empty_folder(all)?;
     qemu::empty_folder(&folder)?;
     files.copy_to(&folder)?;
     qemu::copy(&limine.join(BOOTLOADER), &folder.join(BOOTLOADER))?;
@@ -47,9 +71,7 @@ fn build(build: Build) -> Result<PathBuf> {
     qemu::write(
         &folder.join("limine.conf"),
         settings_for(&settings).as_bytes(),
-    )?;
-    qemu::write(&all.join("custom.cfg"), ENTRY.as_bytes())?;
-    Ok(all)
+    )
 }
 
 /// Changes the settings of the bootloader from the folder on our disc to the one on an EFI
