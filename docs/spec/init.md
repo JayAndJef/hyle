@@ -32,7 +32,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 
 - **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **A server for a device that Hyle does not use is not started, and the four shells share its part:** each one has 8 more without a USB controller, or if `usb.interrupts` is `none`, and 8 more without a network card, or if [`network`](settings.md#settings-of-the-system) is `no`. Without both, that is 125.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
-- **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
+- **`init` waits until a server offers its service,** before it starts a program that needs it from the start. That does not go for [the network](#network-cards). It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
 - **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
 - **If nothing limits a device,** `init` writes to the log that its driver must be trusted like the kernel.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
@@ -145,7 +145,8 @@ Whatever depends on it is stopped first, together with all that it has started. 
 
 | Ends | Stopped with it |
 |---|---|
-| `log`, `clock`, `power`, `random` | Nobody. Clients connect again at their next request |
+| `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
+| `random` | Nobody, unless [its code is 2](#network-cards). `net` connects again at its next request |
 | `net` | Nobody. The shells go on, and `virtio-net` connects again |
 | `virtio-net` | Nobody. For `net`, the card is gone until the new driver offers it |
 | `pci` | `disk`, `virtio-net` and all `usb`, because nobody can switch their devices off otherwise |

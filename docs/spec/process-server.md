@@ -685,7 +685,7 @@ Errors, in order: the caller does not have `inspect`: `NotAllowed`. There is no 
 
 It does not matter whether somebody offers the name. The answer for a program never changes after its [`begin`](#begin).
 
-Errors, in order: the name is not valid: `InvalidArgument` with 2. The caller may not offer this name: `NotAllowed`, so a program can find out only what concerns its own services. There is no such program: `NotFound`.
+Errors, in order: the name is not valid: `InvalidArgument` with 2. The caller may not offer this name: `NotAllowed`. The program does not run, or is no client of the caller: `NotFound`. So nobody can find out here which others there are, as with [`creator`](#creator).
 
 ## Example
 
