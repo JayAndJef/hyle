@@ -13,7 +13,7 @@ use crate::Result;
 use crate::control::Control;
 use crate::disk;
 use crate::picture::Font;
-use crate::qemu::{Build, Machine, Slot};
+use crate::qemu::{Build, Image, Machine, Slot};
 use crate::run::work_dir;
 
 /// How long the system may take to start.
@@ -32,11 +32,11 @@ const PAUSE: Duration = Duration::from_millis(40);
 const PROMPT: &str = "/home$";
 
 /// Somebody at the keyboard, who looks at the screen.
-struct Person {
+pub struct Person {
     /// The computer.
     machine: Machine,
     /// Its keyboard and its screen.
-    control: Control,
+    pub control: Control,
     /// To read the screen.
     font: Font,
     /// The last picture.
@@ -44,10 +44,20 @@ struct Person {
 }
 
 impl Person {
-    /// Turns on a computer, with a disk or without one.
-    fn new(build: Build, disk: Option<(&Path, Slot)>) -> Result<Self> {
+    /// Turns on a computer, with a disk or without one. QEMU can open one more control socket, for
+    /// somebody else.
+    ///
+    /// # Errors
+    /// Fails if the image cannot be built or QEMU does not start.
+    pub fn new(
+        image: Image,
+        build: Build,
+        other_socket: Option<&Path>,
+        disk: Option<(&Path, Slot)>,
+    ) -> Result<Self> {
         let socket = work_dir()?.join("qemu.sock");
-        let machine = Machine::start(build, &socket, disk)?;
+        let sockets: Vec<_> = [&*socket].into_iter().chain(other_socket).collect();
+        let machine = Machine::start(image, build, &sockets, disk)?;
         Ok(Self {
             machine,
             control: Control::connect(&socket)?,
@@ -57,7 +67,10 @@ impl Person {
     }
 
     /// Returns the rows on the screen, without the empty ones at the end.
-    fn look(&mut self) -> Result<Vec<String>> {
+    ///
+    /// # Errors
+    /// Fails if QEMU takes no picture, or if it shows something other than text.
+    pub fn look(&mut self) -> Result<Vec<String>> {
         self.control.take_picture(&self.picture)?;
         let picture = fs::read(&self.picture)
             .map_err(|e| format!("cannot read {}: {e}", self.picture.display()))?;
@@ -72,7 +85,7 @@ impl Person {
     ///
     /// # Errors
     /// Fails after `limit`, with `what` and the last rows as the reason.
-    fn wait_for(
+    pub fn wait_for(
         &mut self,
         what: &str,
         limit: Duration,
@@ -99,7 +112,10 @@ impl Person {
     }
 
     /// Types text and waits until it is behind the prompt in the last row.
-    fn type_line(&mut self, text: &str) -> Result {
+    ///
+    /// # Errors
+    /// Fails if it does not appear in time.
+    pub fn type_line(&mut self, text: &str) -> Result {
         self.control.type_text(text)?;
         let line = format!("{PROMPT} {text}");
         self.wait_for(&format!("the line {text:?}"), COMMAND, |rows| {
@@ -108,6 +124,15 @@ impl Person {
             end.is_some_and(|end| rows[end..].concat() == line.trim_end())
         })?;
         Ok(())
+    }
+
+    /// Waits until the system has started, and terminal 1 shows the first prompt.
+    ///
+    /// # Errors
+    /// Fails if that does not happen in time.
+    pub fn wait_for_start(&mut self) -> Result {
+        self.wait_for("the first prompt", START, |rows| rows == [PROMPT])
+            .map(drop)
     }
 
     /// Clears the screen, runs a line in `/home`, and returns what it prints. It must be less
@@ -147,7 +172,7 @@ impl Person {
 }
 
 /// Reports whether the shell waits for a line: the last row is the prompt, and nothing else.
-fn is_waiting(rows: &[String]) -> bool {
+pub fn is_waiting(rows: &[String]) -> bool {
     rows.last().is_some_and(|row| row == PROMPT)
 }
 
@@ -200,7 +225,7 @@ pub fn test(build: Build) -> Result<String> {
 
 /// Turns on a computer, goes through parts of the test, and turns it off without a warning.
 fn use_computer(build: Build, disk: Option<(&Path, Slot)>, parts: &[(&str, Part)]) -> Result {
-    let mut person = Person::new(build, disk)?;
+    let mut person = Person::new(Image::SystemWithProbe, build, None, disk)?;
     for (name, part) in parts {
         part(&mut person).map_err(|reason| format!("{name}: {reason}"))?;
     }
@@ -245,7 +270,7 @@ fn other_disks(build: Build) -> Result<usize> {
 
 /// The system starts into a shell, and each terminal keeps what is on it.
 fn four_terminals(person: &mut Person) -> Result {
-    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    person.wait_for_start()?;
     for number in ["2", "3", "4"] {
         person.switch(number)?;
         person.wait_for("another prompt", COMMAND, |rows| rows == [PROMPT])?;
@@ -583,7 +608,7 @@ fn editing(person: &mut Person) -> Result {
 
 /// What was finished before is there after the power was cut.
 fn after_a_cut(person: &mut Person) -> Result {
-    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    person.wait_for_start()?;
     person.expect("ls", &["kept  text  x"])?;
     person.expect("cat kept text", &[KEPT, "one", "two"])
 }
@@ -620,7 +645,7 @@ fn foreign_disk(person: &mut Person) -> Result {
 
 /// Checks that files are in RAM, and that the log says why.
 fn in_ram(person: &mut Person, reason: &str) -> Result {
-    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    person.wait_for_start()?;
     person.expect("echo a > b; cat b; ls", &["a", "b"])?;
     let serial = person.machine.serial()?;
     let is_logged = serial.contains(reason) && serial.contains("will be lost");
@@ -629,7 +654,7 @@ fn in_ram(person: &mut Person, reason: &str) -> Result {
 
 /// Nothing can be written until something is removed. The settings are on this disk too.
 fn full_disk(person: &mut Person) -> Result {
-    person.wait_for("the first prompt", START, |rows| rows == [PROMPT])?;
+    person.wait_for_start()?;
     let printed = person.run("echo a > b")?;
     let has_failed = printed.concat().contains("no room");
     check(has_failed, "a full disk has taken a file", &printed)?;

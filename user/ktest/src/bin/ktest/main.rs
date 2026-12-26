@@ -14,10 +14,9 @@
 
 use abi::{BootInfo, Error, Screen, SlotName, UntypedBlock, object, rights};
 use archive::Archive;
-use ktest::{kernel, program, say};
+use ktest::{kernel, kit, program, say};
 
 mod devices;
-mod kit;
 mod maps;
 mod messages;
 mod servers;
