@@ -865,3 +865,45 @@ It reads and writes in small pieces, and 4 bytes at a time in its tables. So `st
 - **`init` waits for that,** but only if no other disk fits, and if Hyle knows which one it looks for. Usually, it takes one or two seconds.
 
 The rules for the partition are [those for all disks](#104-hyle-uses-a-partition-only-if-two-things-say-so).
+
+## 109. The network is one server, with TCP/IP from `smoltcp` 0.14.0
+
+[`net`](../spec/network.md) uses the library `smoltcp`, under [the conditions for libraries of others](#68-a-few-libraries-from-others-only-without-adapters).
+
+| Library | Why, or why not |
+|---|---|
+| `smoltcp` 0.14.0 | Works without `std`, has no `unsafe` code of its own, and expects of us only what a server for a card does anyway: receiving and sending packets |
+| lwIP | Written in C. Every mistake with memory in it could be used from outside |
+| Our own | TCP has many special cases that only show between different computers |
+
+**Tried before we chose it,** on Linux, with two of them connected by a queue in RAM and all checks for overflow switched on:
+
+- 100 MiB arrive without a mistake in 0.2 seconds.
+- 4 MiB arrive with 1 % and with 5 % of the packets lost.
+- 226,965 connections in which 30 % of the packets were damaged, half of these with a correct checksum. None led to a panic.
+
+**Its random numbers are not made for secrets:** whoever sees a few can work out the next. It uses them for the first number of a TCP connection, and for questions to name servers. So `net` hands it a new start from [`random`](../spec/random.md) for each of those. For connections from outside, that is not possible without changing the library.
+
+**TCP is in a program and not in the kernel,** unlike in Linux. If somebody takes it over from outside, they get what goes over the network, and no files. `net` also starts again after a crash, but all connections are gone then.
+
+*Added in M14.*
+
+## 110. Permissions for the network come from the creator
+
+Opening connections and accepting them are two permissions. A program gets them from the one that starts it, through [`permit`](../spec/network.md#permit) at `net`, as it gets its files at `files`.
+
+- **The root program need not know what a connection is.** Being allowed to reach the service `network` would not be enough: a program must also reach `net` to use a connection that somebody has handed to it.
+- **There is room for more:** two words of `permit` are free, for a list of addresses.
+- **On Linux, every program may use the network.** There, a program that shall only sort a file can send it away.
+- **`allow` in the shell** says it in the line itself, for one command. A list of trusted files would be forgotten, and somebody could replace a file in it.
+
+*Added in M14.*
+
+## 111. Random numbers come from the processor, checked by one program
+
+[`random`](../spec/random.md) checks the processor's generator, and mixes its numbers with SHA-256 from the library `sha2`. If there is no good source, the network stays off.
+
+- **We trust the maker of the processor.** We do so for everything else that it computes. Linux mixes in the times of interrupts and more. A new source can be added later, and changes nothing for programs.
+- **No weak replacement.** Times and counters alone can be guessed. A network that looks safe and is not would be worse than none.
+
+*Added in M14.*
