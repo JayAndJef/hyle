@@ -53,7 +53,11 @@ The first of these rules that fits decides:
 | The bootloader [knows the disk](process-server.md#boot_disk) from which Hyle has started | All NVMe disks, with `boot-disk=` and its number |
 | None of these | Nothing |
 
-**If there are several NVMe disks, `init` looks at all of them first,** one after another in the order of their places. It starts `nvme` with [`look=yes`](disk.md#settings) for each. If the code is 0 for exactly one, `init` starts the driver for this disk. If two or more fit, one can be a copy of the other. Then `init` uses none, and writes that to the log. With only one disk, it starts the driver at once.
+If `system.conf` cannot be read [as a whole](settings.md#the-format), nobody knows whether it names a partition. Then only the rule for the virtio disk counts.
+
+**If there are several NVMe disks, `init` looks at all of them first,** one after another in the order of their places. It starts `nvme` with [`look=yes`](disk.md#settings) for each. If the code is 0 for exactly one and 2 for all others, `init` starts the driver for this disk. Otherwise it uses none, and writes the reason to the log: if two fit, one can be a copy of the other, and nobody knows what is on a disk that has not answered. With only one disk, it starts the driver at once.
+
+If `pci` ends during the search, the whole search begins again when the new one runs.
 
 **A disk that is not Hyle's must not hold up the start.** So until a driver has offered the service `disk` for the first time, nothing is tried twice:
 
@@ -61,11 +65,11 @@ The first of these rules that fits decides:
 |---|---|
 | Ends with 0 after `look=yes`, or with 2 | Calls `take_back` and `device_is_off`, and goes on with the next disk |
 | Ends with another code, crashes, or has not ended or offered its service after 30 seconds | Stops it, calls `take_back`, and starts it once with `reset=yes`, also for 30 seconds at most. It calls `device_is_off` only as [after a crash](#when-a-program-ends), and goes on with the next disk |
-| Cannot get the device, because `give_device` or `hand_over` fails | Goes on with the next disk |
+| Cannot get the device, because `give_device` or `hand_over` fails | Stops it, calls `device_is_off` if only `hand_over` has failed, and goes on with the next disk |
 
-These ends do not count as crashes. The table is for `nvme`. A virtio disk is there only for Hyle, so for `disk` everything is as after a crash.
+These ends do not count as crashes. "The next disk" means the next one to look at: if the driver for the chosen disk ends like this, `files` uses RAM. The table is for `nvme`. A virtio disk is there only for Hyle, so for `disk` everything is as after a crash.
 
-**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 then, the disk has changed, and `init` leaves the driver stopped.
+**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is.
 
 `init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`.
 

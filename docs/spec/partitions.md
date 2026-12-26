@@ -16,7 +16,7 @@ Each partition in a GPT has a **type**, a number of 128 bits that says which sys
 76a45115-a19f-447e-b77c-79a0b278db7c
 ```
 
-In a GPT, the bytes of the first three groups are in reverse order. So the type begins with the bytes `15 51 a4 76 9f a1 7e 44`, and goes on with `b7 7c 79 a0 b2 78 db 7c`. All numbers of this kind are stored like that. As text, capital and small letters mean the same.
+In a GPT, the bytes of the first three groups are in reverse order. So the type begins with the bytes `15 51 a4 76 9f a1 7e 44`, and goes on with `b7 7c 79 a0 b2 78 db 7c`. All numbers of this kind are stored like that. As text, capital and small letters mean the same. The number 0 names nothing: no disk and no partition fits it.
 
 No other system uses this number, because it was chosen at random. A partition with this type is **marked**. On Linux, `sfdisk --part-type` sets the type. Hyle never sets it.
 
@@ -35,11 +35,11 @@ A mark alone is not enough, because somebody could plug in a disk that belongs t
 
 If the boot disk has several marked partitions, none is used until `disk.partition` names one. If two partitions of one disk have the number that it names, none is used either.
 
-**Two disks can have the same numbers,** if one is a copy of the other, such as a backup. Nobody knows then which one is meant. So [`init`](init.md#the-disk) looks at all NVMe disks first, and if two of them fit, it uses none. The first look writes nothing.
+**Two disks can have the same numbers,** if one is a copy of the other, such as a backup. Nobody knows then which one is meant. So [`init`](init.md#the-disk) looks at all NVMe disks first, and uses one only if it fits and all others certainly do not. A disk that cannot be read could be the original, and the other one its backup. The first look writes nothing.
 
 ## When the table counts
 
-A table can be damaged, or left over from an earlier use of the disk. So all of this must be true, otherwise no partition of the disk is used. A **sector** is the unit of the disk, 512 or 4,096 bytes.
+A table can be damaged, or left over from an earlier use of the disk. So all of this must be true, otherwise no partition of the disk is used. A **sector** is the unit of the disk, 512 or 4,096 bytes. An entry whose type is 0 is empty, whatever else it holds. What this page does not name, such as reserved bytes, does not matter.
 
 1. Sector 0 ends its first 512 bytes with `0x55` and `0xaa`. It has at least one entry of the type `0xee`, which says "this disk has a GPT", and no entry of another type apart from empty ones. Otherwise, an older system may have divided the disk anew.
 2. Sector 1 begins with `EFI PART`, and names the version `0x0001_0000`.

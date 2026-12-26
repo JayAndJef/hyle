@@ -52,7 +52,7 @@ The first part of a name says which program is meant, by its name in [the list](
 | `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 176` |
 | `disk.partition` | The number of [the partition](partitions.md#which-partition-is-used) for `/home`, as Linux shows it. If nothing is set, [`init` looks for a disk](init.md#the-disk) | `disk.partition = 1b4e28ba-2fa1-41d2-883f-0016d3cca427` |
 
-**A mistake in `disk.partition` is an exception** from the rule that the built-in value counts: Hyle then uses no disk at all, and the log says so. Otherwise a typing mistake would lead to a disk that the user has not chosen. The same goes if two lines name different partitions.
+**A mistake in `disk.partition` is an exception** from the rule that the built-in value counts: Hyle then uses no disk at all, and the log says so. Otherwise a typing mistake would lead to a disk that the user has not chosen. The same goes if two lines name different partitions. If all of `system.conf` is ignored, no NVMe disk is used.
 
 Numbers are decimal, or start with `0x`. Four checks look at several settings together:
 

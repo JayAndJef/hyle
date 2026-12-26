@@ -59,7 +59,7 @@ Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The pr
 
 If a protocol does not use a buffer, the answer to `buffer` is `UnknownOperation`. The operations 2 to 15 are kept for later. A protocol's own operations start at 16.
 
-A new version may add operations and errors. It never changes what an operation does that existed before.
+A new version may add operations and errors. It never changes what an operation does that existed before. It can leave one out, and then its number is never used for anything else.
 
 ## An answer
 
