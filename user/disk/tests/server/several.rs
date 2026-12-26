@@ -456,16 +456,17 @@ fn a_new_client_waits_for_the_end_of_the_reset() {
 }
 
 #[test]
-fn a_new_client_gets_no_buffer_if_the_reset_never_ends() {
+fn if_the_reset_never_ends_only_the_buffer_is_left() {
     let (computer, _buffer) = start(64, |_| {});
     computer.world.get().disk.reset_takes = 60 * SECOND;
     computer.plan([Act::Never]);
     computer.at_once(write(5, 1, 0)).unwrap();
     computer.end(CLIENT);
-    for client in [10, 11] {
-        let failure = computer.open_buffer(client).unwrap_err();
-        assert_eq!(failure, protocol::Failure::Error(DISK_FAILED));
+    let _new = computer.open_buffer(10).unwrap();
+    for request in [read(0, 1, 0), write(0, 1, 0), Request::Flush, Request::Size] {
+        assert_eq!(computer.ask_as(10, request), error(DISK_FAILED));
     }
+    assert_eq!(computer.ask_as(10, finish(0)), error(Error::NotFound));
     let reports = &computer.world.get().reports;
     assert_eq!(reports[..], [Trouble::TimeOut, Trouble::NoReset]);
 }
@@ -524,4 +525,91 @@ fn without_a_clock_requests_still_run_and_time_out() {
     assert!(computer.world.get().disk.blocks[3 * BLOCK..4 * BLOCK] == bytes);
     assert_eq!(computer.at_once(finish(4)), error(DISK_FAILED));
     assert_eq!(computer.at_once(Request::Flush), error(DISK_FAILED));
+}
+
+#[test]
+fn the_first_flush_of_a_new_client_tells_of_the_old_one() {
+    for (acts, expected) in [
+        // The write fails, or it works and a reset follows. In the last case, nothing is wrong.
+        (vec![Act::Result(1)], error(DISK_FAILED)),
+        (vec![Act::Work(100), Act::Stop], error(DISK_FAILED)),
+        (vec![Act::Work(100), Act::Work(100)], Ok(Answer::Flush)),
+    ] {
+        let (computer, _buffer) = start(64, |_| {});
+        computer.plan(acts);
+        computer.at_once(write(5, 1, 0)).unwrap();
+        computer.at_once(read(6, 1, 1)).unwrap();
+        computer.end(CLIENT);
+        let _new = computer.open_buffer(10).unwrap();
+        computer.world.get().disk.acts.clear();
+        assert_eq!(computer.ask_as(10, Request::Flush), expected);
+        assert_eq!(computer.ask_as(10, Request::Flush), Ok(Answer::Flush));
+    }
+}
+
+#[test]
+fn a_disk_with_another_size_is_given_up() {
+    let (computer, _buffer) = start(64, |_| {});
+    computer.plan([Act::Stop]);
+    computer.at_once(read(0, 1, 0)).unwrap();
+    assert_eq!(computer.ask(finish(0)), error(DISK_FAILED));
+    computer.world.get().disk.sectors = Some(32 * 8);
+    assert_eq!(computer.ask(Request::Size), error(DISK_FAILED));
+    // Also if it has the old size again.
+    computer.world.get().disk.sectors = None;
+    for request in [read(0, 1, 0), write(0, 1, 0), Request::Flush, Request::Size] {
+        assert_eq!(computer.ask(request), error(DISK_FAILED));
+    }
+    assert!(computer.ask(Request::Describe).is_ok());
+    assert!(computer.ask(Request::Buffer).is_ok());
+    let reports = &computer.world.get().reports;
+    assert_eq!(reports[..], [Trouble::Stopped, Trouble::OtherSize]);
+}
+
+#[test]
+fn a_request_that_ends_in_the_last_moment_has_ended() {
+    let (computer, _buffer) = start(64, |_| {});
+    // Without its interrupt, the server finds it only when the time is over.
+    computer.plan([Act::Silent, Act::Never]);
+    computer.at_once(write(1, 1, 1)).unwrap();
+    computer.at_once(write(2, 1, 2)).unwrap();
+    assert_eq!(computer.ask(finish(2)), error(DISK_FAILED));
+    assert_eq!(computer.at_once(finish(1)), Ok(Answer::Finish));
+}
+
+/// `cargo test -p disk --features testing`.
+#[cfg(feature = "testing")]
+mod mischief {
+    use super::*;
+
+    #[test]
+    fn a_wrong_address_harms_nothing_else() {
+        let (computer, buffer) = start(64, |_| {});
+        fill(&buffer, 0, 0x44);
+        fill(&buffer, 2, 0x55);
+        buffer
+            .write(
+                2 * PLACE as u64 + 5_000,
+                b"send the disk to a wrong address",
+            )
+            .unwrap();
+        computer.plan([Act::Work(SECOND)]);
+        computer.at_once(write(5, 1, 0)).unwrap();
+        computer.at_once(write(8, 2, 2)).unwrap();
+        assert_eq!(computer.world.get().disk.blocked, [0x60_0000]);
+        assert_eq!(computer.ask(Request::Flush), Ok(Answer::Flush));
+        assert_eq!(computer.at_once(finish(0)), Ok(Answer::Finish));
+        assert_eq!(computer.at_once(finish(2)), Ok(Answer::Finish));
+        let world = computer.world.get();
+        assert!(world.disk.blocks[5 * BLOCK..6 * BLOCK] == [0x44; BLOCK]);
+        assert!(world.disk.blocks[8 * BLOCK..].starts_with(&[0x55; 4_096 + 904]));
+    }
+
+    #[test]
+    #[should_panic(expected = "somebody has asked for a crash")]
+    fn a_crash_while_the_disk_works() {
+        let (computer, buffer) = start(64, |_| {});
+        buffer.write(9, b"crash the driver of the disk").unwrap();
+        let _ = computer.at_once(write(5, 1, 0));
+    }
 }

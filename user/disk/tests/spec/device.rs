@@ -478,6 +478,8 @@ impl Device {
         };
         let length = u32::try_from(length.max(0)).unwrap();
         let named = match fault {
+            // Whichever number the driver has chosen, this is another one.
+            Fault::Number(other) if other == u32::from(head) => other + 1,
             Fault::Number(other) => other,
             _ => head.into(),
         };

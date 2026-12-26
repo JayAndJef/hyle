@@ -2,6 +2,10 @@
 //! "Virtual I/O Device (VIRTIO) Version 1.2". They were written before their author had read the
 //! driver, so that a mistake in reading the pages does not appear twice.
 //!
+//! They come from the first version of the protocol. Its `read` and `write` are `begin_read` and
+//! `begin_write` at place 0 here, with a `finish` behind. What the second version adds is in
+//! `tests/server/several.rs`.
+//!
 //! | File | Has |
 //! |---|---|
 //! | `layout.rs` | The settings of a virtio disk on paper |
@@ -28,9 +32,10 @@ mod waiting;
 use std::cell::RefMut;
 
 use abi::SlotName;
-use disk::{Disk, DiskServer, Patience};
-use protocol::Message;
+use block_server::{Disk, Patience};
+use disk::{DiskServer, Virtio};
 use protocol::programs::ClockRate;
+use protocol::{Error, Failure, Message, TypedAnswer, TypedRequest};
 use runtime::root::Mapping;
 use runtime::stand_in::{Network, Node, StandIn};
 
@@ -48,9 +53,10 @@ const FILES: u64 = 9;
 const DESCRIBE: u64 = 0xd_0000;
 const BUFFER: u64 = 0xd_0001;
 const SIZE: u64 = 0xd_0010;
-const READ: u64 = 0xd_0011;
-const WRITE: u64 = 0xd_0012;
 const FLUSH: u64 = 0xd_0013;
+const READ: u64 = 0xd_0014;
+const WRITE: u64 = 0xd_0015;
+const FINISH: u64 = 0xd_0016;
 
 // The errors, by their numbers in the protocol.
 const UNKNOWN_OPERATION: u64 = 1;
@@ -63,7 +69,9 @@ const READ_ONLY: u64 = 101;
 
 /// The size of a block.
 const BLOCK: usize = 4_096;
-/// The size of the buffer in bytes.
+/// How many Pages the buffer has.
+const PAGES: u64 = 128;
+/// The size of a place in the buffer, in bytes. The tests here use the first one.
 const BUFFER_SIZE: usize = 16 * BLOCK;
 
 /// The label and the words of an answer.
@@ -86,12 +94,42 @@ fn wrong(word: u64) -> Answer {
     (INVALID_ARGUMENT, [word, 0, 0, 0])
 }
 
+/// Any message, and any answer. The stand-in passes both on without looking at them.
+#[derive(Debug)]
+struct Raw(Message);
+
+impl TypedRequest for Raw {
+    type Answer = RawAnswer;
+
+    fn encode(&self) -> Message {
+        self.0
+    }
+
+    fn decode(message: &Message) -> Result<Self, Error> {
+        Ok(Self(*message))
+    }
+}
+
+struct RawAnswer(Message);
+
+impl TypedAnswer for RawAnswer {
+    type Request = Raw;
+
+    fn encode(&self) -> Message {
+        self.0
+    }
+
+    fn decode(_: &Raw, message: &Message) -> Result<Self, Failure> {
+        Ok(Self(*message))
+    }
+}
+
 /// The calls of the server.
 type Calls = Node<'static, 'static>;
 
 /// The server and the computer.
 struct World {
-    server: StandIn<DiskServer<Shared, Shared, Calls>, 1>,
+    server: StandIn<DiskServer<Shared, Shared, Calls>, 2>,
     computer: Shared,
     /// The buffer of the client.
     buffer: Option<Mapping>,
@@ -103,12 +141,7 @@ struct World {
 fn parts(
     device: Device,
     has_clock: bool,
-) -> (
-    Shared,
-    Disk<Shared, Calls>,
-    Patience<Shared, Calls>,
-    SlotName,
-) {
+) -> (Shared, Disk<Virtio<Shared, Calls>, Shared, Calls>, SlotName) {
     // Everything lives until the test program ends, because the parts name each other.
     let root = Box::leak(Box::new(StandIn::root()));
     let network = Box::leak(Box::new(Network::new(root)));
@@ -126,8 +159,8 @@ fn parts(
         is_steady: true,
     };
     let patience = Patience::new(calls, computer.clone(), rate, SlotName::own(50), alarm);
-    let disk = Disk::new(calls, computer.clone());
-    (computer, disk, patience, gone)
+    let disk = Disk::new(Virtio::new(calls, computer.clone()), patience);
+    (computer, disk, gone)
 }
 
 impl Drop for World {
@@ -154,9 +187,9 @@ impl World {
 
     /// Only starts the server.
     fn without_buffer(device: Device, has_clock: bool) -> Self {
-        let (computer, disk, patience, gone) = parts(device, has_clock);
+        let (computer, disk, gone) = parts(device, has_clock);
         let calls = computer.0.network.root(SERVER);
-        let server = DiskServer::new(calls, gone, disk, patience).unwrap();
+        let server = DiskServer::new(calls, gone, disk).unwrap();
         Self {
             server: StandIn::with_replies(server),
             computer,
@@ -168,7 +201,7 @@ impl World {
     /// Asks for the buffer of a program, and maps it.
     fn open_buffer(&mut self, program: u64) {
         let (label, [number, pages, ..]) = self.ask(program, BUFFER, []);
-        assert_eq!((label, pages), (0, 16));
+        assert_eq!((label, pages), (0, PAGES));
         let root = self.computer.0.network.root(program);
         self.buffer = Some(root.map_shared(number, None).unwrap());
     }
@@ -199,23 +232,59 @@ impl World {
             words: all,
             capability: None,
         };
-        let answer = self.server.message(program, message).unwrap();
+        let answer = if (1..1 << 48).contains(&program) {
+            let client = self.server.client(program);
+            let waiting = client.begin(Raw(message));
+            loop {
+                if let Some(answer) = waiting.result() {
+                    break answer.unwrap().0;
+                }
+                self.let_something_happen();
+            }
+        } else {
+            // This badge belongs to no program.
+            self.server.message(program, message).unwrap()
+        };
         let now = self.state().now;
         self.took = now - start;
         assert_eq!(answer.capability, None);
         (answer.label, answer.words)
     }
 
+    /// The server sleeps. Wakes it as soon as there is a signal.
+    fn let_something_happen(&self) {
+        self.computer.hear_of_ends();
+        if self.state().bits == 0 {
+            let next = self.computer.next();
+            let next = next.expect("the server sleeps, and nothing will ever wake it");
+            self.computer.advance(next);
+        }
+        self.pass_signals_on();
+    }
+
+    /// Begins to read or write at place 0, and waits until that has finished. Returns the error
+    /// of whichever has failed.
+    fn run(&mut self, program: u64, label: u64, words: [u64; 2]) -> Answer {
+        let answer = self.ask(program, label, words);
+        if answer != success([]) {
+            return answer;
+        }
+        let begin = self.took;
+        let answer = self.ask(program, FINISH, [0]);
+        self.took += begin;
+        answer
+    }
+
     /// Reads blocks as the client, and returns the answer.
     fn read(&mut self, first: u64, count: u64) -> Answer {
-        self.ask(FILES, READ, [first, count])
+        self.run(FILES, READ, [first, count])
     }
 
     /// Fills the start of the buffer, and writes blocks as the client.
     fn write(&mut self, first: u64, bytes: &[u8]) -> Answer {
         self.fill(bytes);
         let count = u64::try_from(bytes.len() / BLOCK).unwrap();
-        self.ask(FILES, WRITE, [first, count])
+        self.run(FILES, WRITE, [first, count])
     }
 
     /// Changes the start of the buffer.

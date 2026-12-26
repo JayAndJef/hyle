@@ -1,6 +1,6 @@
 //! The 5 seconds: with a clock, without one, and with one that ends or refuses.
 
-use disk::{ALARM, GONE as GONE_BIT, INTERRUPT};
+use block_server::{ALARM, GONE as GONE_BIT, INTERRUPT};
 
 use super::computer::{Event, MS};
 use super::device::{Fault, NEVER};
@@ -29,20 +29,27 @@ fn delay(world: &World, time: u64) {
 fn just_in_time_and_too_late() {
     for has_clock in [true, false] {
         for label in [READ, WRITE, FLUSH] {
-            let words = if label == FLUSH { [0, 0] } else { [3, 2] };
+            let ask = |world: &mut World| match label {
+                FLUSH => world.ask(FILES, FLUSH, []),
+                _ => world.run(FILES, label, [3, 2]),
+            };
             for time in [MS, SECOND, 4_950 * MS] {
                 let mut world = ready(has_clock);
                 delay(&world, time);
-                assert_eq!(world.ask(FILES, label, words), success([]));
+                assert_eq!(ask(&mut world), success([]));
                 // It does not answer before the disk does, and not long after it.
                 assert!((time..time + 50 * MS).contains(&world.took));
             }
             for time in [5_300 * MS, 20 * SECOND, NEVER] {
                 let mut world = ready(has_clock);
                 delay(&world, time);
-                assert_eq!(world.ask(FILES, label, words), failure(DISK_FAILED));
+                assert_eq!(ask(&mut world), failure(DISK_FAILED));
                 let took = world.took;
                 assert!((5 * SECOND..LIMIT).contains(&took), "{took}");
+                if label == WRITE {
+                    // The next `flush` tells of it once more.
+                    assert_eq!(world.ask(FILES, FLUSH, []), failure(DISK_FAILED));
+                }
                 world.check_works();
             }
         }

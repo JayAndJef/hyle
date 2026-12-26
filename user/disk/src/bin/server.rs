@@ -111,7 +111,7 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
     };
     let (Ok(end) | Err(end)) = end;
     match end {
-        End::Done | End::NoAnswer => {}
+        End::Done | End::NoAnswer | End::Unusable => {}
         End::Refused(failure) => runtime::println!("ERROR disk: {failure:?}"),
         End::NoInterrupt(error) => {
             runtime::println!("ERROR disk: it cannot use its interrupt: {error:?}");

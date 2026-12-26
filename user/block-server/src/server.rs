@@ -514,7 +514,8 @@ impl<D: Driver, S: Signals, C: RootCalls> BlockServer<D, S, C> {
     }
 
     /// Gives the new client its buffer. Nothing is in progress. Returns `false` if it must wait
-    /// for the end of a reset.
+    /// for the end of a reset. If the disk is given up, it gets a buffer too, and finds out with
+    /// the next request.
     fn let_in(&mut self, context: &mut Context<'_, Request>) -> bool {
         if !self.disk.has_ended_reset() {
             return false;
@@ -522,12 +523,7 @@ impl<D: Driver, S: Signals, C: RootCalls> BlockServer<D, S, C> {
         let Some((client, kept)) = self.newcomer.take() else {
             return true;
         };
-        // Without the end of the reset, a write of the old client can still come.
-        let buffer = if self.disk.is_lost() {
-            Err(DISK_FAILED)
-        } else {
-            self.clients.open_buffer(client, BUFFER)
-        };
+        let buffer = self.clients.open_buffer(client, BUFFER);
         if buffer.is_err() {
             self.clients.forget(client);
         }

@@ -44,8 +44,10 @@ pub enum Trouble {
     Nonsense,
     /// A reset has come between a write and its `flush`.
     CacheLost,
-    /// The disk has not finished its reset in time. It is never used again.
+    /// The disk has not finished its reset in time. It is given up.
     NoReset,
+    /// The disk has another size since a reset. It is given up.
+    OtherSize,
 }
 
 impl From<Common> for Trouble {
@@ -54,6 +56,7 @@ impl From<Common> for Trouble {
             Common::TimeOut => Self::TimeOut,
             Common::CacheLost => Self::CacheLost,
             Common::NoReset => Self::NoReset,
+            Common::OtherSize => Self::OtherSize,
             Common::NoMemory(failure) => Self::NoMemory(failure),
         }
     }
@@ -86,6 +89,7 @@ impl fmt::Display for Trouble {
             Self::NoReset => {
                 "the disk has not finished its reset within 5 seconds, and is not used any more"
             }
+            Self::OtherSize => "the disk has another size now, and is not used any more",
         })
     }
 }

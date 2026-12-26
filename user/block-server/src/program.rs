@@ -64,6 +64,8 @@ pub enum End {
     Done,
     /// The disk has not finished a reset in time. The log has the reason already.
     NoAnswer,
+    /// The disk has nothing for Hyle, or the server cannot use it. The log has the reason already.
+    Unusable,
     /// The root program has refused something, or has taken the Endpoint back.
     Refused(Failure),
     /// The kernel does not let this program use the interrupt.
@@ -77,6 +79,7 @@ impl End {
         match self {
             Self::Done => 0,
             Self::NoAnswer => 1,
+            Self::Unusable => 2,
             Self::Refused(_) | Self::NoInterrupt(_) => 3,
         }
     }
