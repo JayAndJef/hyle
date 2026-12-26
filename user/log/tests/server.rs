@@ -1,17 +1,26 @@
 //! Tests of the log server on any system. The stand-ins take the place of the kernel, of the
 //! root program and of the serial port, which shows each byte.
-#![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "a test fails by panicking"
+)]
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use abi::SlotName;
 use log::{LogServer, Port, TRIES};
 use proptest::prelude::*;
-use protocol::log::{Answer, MAX_LINE, MAX_UNFINISHED, Request, Text, VERSION};
+use protocol::log::{
+    Answer, KEPT, MAX_BUFFERS, MAX_LINE, MAX_UNFINISHED, NUMBER, Request, Text, VERSION,
+};
+use protocol::memory::Limit;
 use protocol::{Argument, Error, Failure, Message, ProgramNumber};
+use runtime::client::Connection;
 use runtime::log::{Log, Printer};
-use runtime::root::{Root, RootCalls};
+use runtime::root::{Mapping, Root, RootCalls};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
 
@@ -142,19 +151,21 @@ fn lines_never_mix() {
 }
 
 #[test]
-fn it_says_which_version_it_speaks_and_has_no_buffer() {
+fn it_says_which_version_it_speaks_and_knows_no_other_operation() {
     let (root, wire) = (StandIn::root(), Shared::default());
     let server = start(&root, &wire);
     let version = VERSION;
     let answer = server.client(7).ask(Request::Describe);
     assert_eq!(answer, Ok(Answer::Describe { version }));
-    let buffer = Message {
-        label: 0x4_0001,
-        words: [0; 4],
-        capability: None,
-    };
     let unknown = Error::UnknownOperation.encode();
-    assert_eq!(server.message(7, buffer), Some(unknown));
+    for label in [0x4_0002, 0x4_0012] {
+        let other = Message {
+            label,
+            words: [0; 4],
+            capability: None,
+        };
+        assert_eq!(server.message(7, other), Some(unknown));
+    }
 }
 
 #[test]
@@ -446,6 +457,251 @@ fn a_printer_of_the_runtime_makes_whole_lines() {
     write!(printer, "{digits} and {}", 42).unwrap();
     writeln!(printer, "\nnext").unwrap();
     assert_eq!(wire.take(), format!("[7] {digits} and 42\n[7] next\n"));
+}
+
+/// Opens the buffer of a program.
+fn open<C: RootCalls>(
+    root: &StandIn<RootStandIn>,
+    server: &StandIn<LogServer<Shared, C>>,
+    client: u64,
+) -> Result<Mapping, Failure> {
+    let connection = Connection::with_calls(server.client(client), SlotName::own(9), None);
+    connection.open_buffer(&Root::with_calls(root.client(client)), NUMBER)
+}
+
+/// Asks for old lines. Returns the place of the first byte, the text, and the end of all.
+fn read<C: RootCalls>(
+    server: &StandIn<LogServer<Shared, C>>,
+    client: u64,
+    buffer: &Mapping,
+    place: u64,
+) -> (u64, String, u64) {
+    let answer = server.client(client).ask(Request::Read { place });
+    let Ok(Answer::Read { start, length, end }) = answer else {
+        panic!("no lines: {answer:?}");
+    };
+    let mut bytes = vec![0; usize::try_from(length).unwrap()];
+    buffer.read(0, &mut bytes).unwrap();
+    (start, String::from_utf8(bytes).unwrap(), end)
+}
+
+/// Reads everything from a place on, as the page describes it.
+fn read_all<C: RootCalls>(
+    server: &StandIn<LogServer<Shared, C>>,
+    client: u64,
+    buffer: &Mapping,
+    mut place: u64,
+) -> String {
+    let mut all = String::new();
+    loop {
+        let (start, text, end) = read(server, client, buffer, place);
+        place = start + text.len() as u64;
+        if text.is_empty() {
+            assert_eq!(place, end);
+            return all;
+        }
+        all += &text;
+    }
+}
+
+/// The last step of the example on the page.
+#[test]
+fn old_lines_can_be_read_again() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    let buffer = open(&root, &server, 9).unwrap();
+    assert_eq!(buffer.pages(), 1);
+    assert_eq!(read(&server, 9, &buffer, 0), (0, String::new(), 0));
+    for (client, text) in [(7, "one, "), (8, "hello\n"), (7, "two\n"), (8, "bye")] {
+        write(&server, client, text).unwrap();
+    }
+    root.end(8);
+    server.signal(1);
+    let all = "[8] hello\n[7] one, two\n[8] bye\n";
+    // The first byte of the port, which no program has written, does not count.
+    assert_eq!(wire.take(), all);
+    assert_eq!(read(&server, 9, &buffer, 0), (0, all.to_owned(), 31));
+    // From the middle of a line, and at the end.
+    let middle = (12, all[12..].to_owned(), 31);
+    assert_eq!(read(&server, 9, &buffer, 12), middle);
+    assert_eq!(read(&server, 9, &buffer, 31), (31, String::new(), 31));
+    // An unfinished line is not there yet.
+    write(&server, 7, "more").unwrap();
+    assert_eq!(read(&server, 9, &buffer, 31), (31, String::new(), 31));
+}
+
+#[test]
+fn reading_has_its_errors_in_order() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    write(&server, 7, "a\n").unwrap();
+    let ask = |client, place| server.client(client).ask(Request::Read { place });
+    let too_far = Err(Error::InvalidArgument(Argument::Word1).into());
+    assert_eq!(ask(9, 7), too_far);
+    assert_eq!(ask(9, u64::MAX), too_far);
+    assert_eq!(ask(9, 0), Err(Error::NotAllowed.into()));
+    let _buffer = open(&root, &server, 9).unwrap();
+    assert_eq!(ask(9, 7), too_far);
+    assert!(ask(9, 6).is_ok());
+    // The buffer of one program is of no use to another.
+    assert_eq!(ask(8, 0), Err(Error::NotAllowed.into()));
+}
+
+/// The port may lose lines, but the server does not.
+#[test]
+fn a_line_is_kept_although_the_port_is_stuck() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    wire.set_room(Some(0));
+    let server = start_with(&root, &wire);
+    let buffer = open(&root, &server, 9).unwrap();
+    write(&server, 7, "one\n").unwrap();
+    wire.set_room(Some(3));
+    write(&server, 7, "two\n").unwrap();
+    write(&server, 7, "three\n").unwrap();
+    wire.set_room(None);
+    write(&server, 7, "four\n").unwrap();
+    assert_eq!(wire.take(), "\n[7\n[7] four\n");
+    let all = "[7] one\n[7] two\n[7] three\n[7] four\n";
+    assert_eq!(read_all(&server, 9, &buffer, 0), all);
+}
+
+#[test]
+fn only_the_last_64_kib_are_kept() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    let buffer = open(&root, &server, 9).unwrap();
+    // 64 bytes with the number and the end, so exactly 1,024 lines are kept.
+    let line = |number: usize| format!("[7] {number:059}\n");
+    let print = |number| print(&server, 7, &line(number)[4..]);
+    (0..1024).for_each(print);
+    let all: String = (0..1024).map(line).collect();
+    assert_eq!(all.len(), KEPT);
+    assert_eq!(read_all(&server, 9, &buffer, 0), all);
+
+    // The oldest line goes, and the next one is whole.
+    print(1024);
+    let (start, text, end) = read(&server, 9, &buffer, 0);
+    assert_eq!((start, end), (64, 65_600));
+    assert_eq!(text, (1..=64).map(line).collect::<String>());
+    let expected: String = (1..=1024).map(line).collect();
+    assert_eq!(read_all(&server, 9, &buffer, 63), expected);
+
+    // One byte more, and the first line is not whole any more. Its rest is still kept.
+    write(&server, 7, "\n").unwrap();
+    let (start, _, end) = read(&server, 9, &buffer, 64);
+    assert_eq!((start, end), (128, 65_605));
+    let (start, text, _) = read(&server, 9, &buffer, 69);
+    assert_eq!((start, &text[..59]), (69, &line(1)[5..]));
+}
+
+#[test]
+fn eight_programs_can_have_a_buffer() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    let mut buffers = Vec::new();
+    for client in 0..MAX_BUFFERS as u64 {
+        buffers.push(open(&root, &server, 10 + client).unwrap());
+    }
+    let full = Err(Error::LimitReached.into());
+    assert_eq!(server.client(20).ask(Request::Buffer), full);
+    assert_eq!(watched(&root), (10..18).collect::<Vec<_>>());
+    // The first ones get the same again.
+    assert!(server.client(10).ask(Request::Buffer).is_ok());
+
+    // A place is free as soon as one of them ends, although it has never written anything.
+    root.end(12);
+    server.signal(1);
+    assert_eq!(watched(&root).len(), 7);
+    let _buffer = open(&root, &server, 20).unwrap();
+    assert_eq!(watched(&root), [10, 11, 13, 14, 15, 16, 17, 20]);
+    let gone = Err(Error::NotAllowed.into());
+    assert_eq!(server.client(12).ask(Request::Read { place: 0 }), gone);
+}
+
+/// The end of a line is no reason to forget a program with a buffer.
+#[test]
+fn a_program_with_a_buffer_stays_watched_when_its_line_ends() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    write(&server, 7, "a").unwrap();
+    let buffer = open(&root, &server, 7).unwrap();
+    write(&server, 7, "b\n").unwrap();
+    assert_eq!(watched(&root), [7]);
+    // Also if the line has to make room for another one.
+    write(&server, 7, "c").unwrap();
+    for client in 100..100 + MAX_UNFINISHED as u64 {
+        write(&server, client, "x").unwrap();
+    }
+    assert_eq!(wire.take(), "[7] ab\n[7] c\n");
+    assert!(watched(&root).contains(&7));
+    assert_eq!(read_all(&server, 7, &buffer, 0), "[7] ab\n[7] c\n");
+
+    // With both, one end takes both away.
+    write(&server, 7, "last").unwrap();
+    wire.take();
+    root.end(7);
+    server.signal(1);
+    assert_eq!(wire.take(), "[7] last\n");
+    assert!(!watched(&root).contains(&7));
+    let gone = Err(Error::NotAllowed.into());
+    assert_eq!(server.client(7).ask(Request::Read { place: 0 }), gone);
+}
+
+#[test]
+fn without_memory_for_a_buffer_nobody_is_watched() {
+    let (root, wire) = (StandIn::root(), Shared::default());
+    let server = start(&root, &wire);
+    let own = ProgramNumber::new(SERVER).unwrap();
+    // As much as the server has now.
+    let used = 80 + 16;
+    root.server().set_limit(own, Limit::new(used).unwrap());
+    let full = Err(Error::LimitReached.into());
+    assert_eq!(server.client(9).ask(Request::Buffer), full);
+    assert_eq!(watched(&root), []);
+    // The unfinished line is still a reason.
+    write(&server, 9, "a").unwrap();
+    assert_eq!(server.client(9).ask(Request::Buffer), full);
+    assert_eq!(watched(&root), [9]);
+    root.server().set_limit(own, Limit::new(used + 1).unwrap());
+    assert!(server.client(9).ask(Request::Buffer).is_ok());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+
+    /// Compares the old lines with all that has ever been written.
+    #[test]
+    fn it_keeps_the_end_of_all_lines(
+        steps in prop::collection::vec((1..=MAX_LINE, 1_usize..60, any::<u64>()), 1..60),
+    ) {
+        let (root, wire) = (StandIn::root(), Shared::default());
+        let server = start(&root, &wire);
+        let buffer = open(&root, &server, 9).unwrap();
+        let mut all = String::new();
+        for (length, count, dice) in steps {
+            for index in 0..count {
+                let length = 1 + (length + index * 7) % MAX_LINE;
+                print(&server, 7, &("x".repeat(length) + "\n"));
+            }
+            all += &wire.take();
+            let first = all.len().saturating_sub(KEPT);
+            // Mostly near the first byte that is kept.
+            let place = match dice % 4 {
+                0 => usize::try_from(dice / 4).unwrap() % (all.len() + 1),
+                _ => (first + usize::try_from(dice / 4 % 400).unwrap()).saturating_sub(200),
+            };
+            let place = place.min(all.len());
+            let whole = || match first {
+                0 => 0,
+                _ => first + all[first - 1..].find('\n').unwrap(),
+            };
+            let expected = if place < first { whole() } else { place };
+            let (start, text, end) = read(&server, 9, &buffer, place as u64);
+            prop_assert_eq!((start, end), (expected as u64, all.len() as u64));
+            let until = all.len().min(expected + 4096);
+            prop_assert_eq!(&text, &all[expected..until]);
+        }
+    }
 }
 
 /// What a program does in the random test.

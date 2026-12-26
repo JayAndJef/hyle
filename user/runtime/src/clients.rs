@@ -205,15 +205,24 @@ impl<T: Default, const PLACES: usize, C: RootCalls> Clients<T, PLACES, C> {
     /// ever.
     pub fn forget_ended(&mut self, mut ended: impl FnMut(ProgramNumber, T)) {
         while let Ok(Some(client)) = self.root.next_gone() {
-            if let Some(entry) = self.remove(client) {
-                if let Some((_, mapping)) = entry.buffer {
-                    // If this fails, the server loses the Pages, but the client has none any
-                    // more.
-                    let _ = self.root.unmap(mapping);
-                }
-                ended(client, entry.kept);
+            if let Some(kept) = self.forget_one(client) {
+                ended(client, kept);
             }
         }
+    }
+
+    /// Does the same for one client, of which the server knows from
+    /// [`Root::next_gone`] that it has ended. Returns `None` if nothing was kept for it.
+    ///
+    /// It is for a server that watches other programs too, for a reason of its own. Such a
+    /// server calls `next_gone` itself, because each end is told only once.
+    pub fn forget_one(&mut self, ended: ProgramNumber) -> Option<T> {
+        let entry = self.remove(ended)?;
+        if let Some((_, mapping)) = entry.buffer {
+            // If this fails, the server loses the Pages, but the client has none any more.
+            let _ = self.root.unmap(mapping);
+        }
+        Some(entry.kept)
     }
 
     /// Returns the entry of a client.
