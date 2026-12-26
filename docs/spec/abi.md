@@ -243,23 +243,25 @@ A computer with ACPI switches off when a program writes a certain number to one 
 | Flags | 112, 4 bytes | |
 
 - The extended place counts if the table is long enough for it and the address there is not 0. Otherwise the old one does. In an extended place for a port, byte 0 is the kind of address, which must be 1 for ports, and the address is in bytes 4 to 11.
-- `command` and `enable` are both 0 if the table has 0 for `command`, or 0 for `enable` and for the number that undoes it.
+- `command` and `enable` are both 0 if the table has 0 for `command`, or 0 for `enable` and for the number that undoes it. Then nothing else about them matters.
+- A table that ends before byte 116 counts as damaged. So does every table whose bytes do not add up to 0, as ACPI wants.
 
-**The numbers for "off"** come from the DSDT and from all tables with the signature `SSDT`. These are programs of the firmware, and the kernel does not run them. It looks for definitions of the name `_S5_`, which are these bytes in a row:
+**The numbers for "off"** come from the DSDT and from all tables with the signature `SSDT`. These are programs of the firmware, and the kernel does not run them. It looks for definitions of the name `_S5_` at every byte behind the header, also within another definition. One consists of these bytes in a row:
 
 1. `0x08`, then `0x5c` or nothing, then the four letters `_S5_`
 2. `0x12`, which begins a list
 3. The length of the list, which takes 1 byte plus the number in the two highest bits of its first byte
 4. How many entries there are, 1 byte, and then the entries
 
-An entry is a plain number if it is `0x00` or `0x01`, or `0x0a`, `0x0b`, `0x0c` or `0x0e` with the 1, 2, 4 or 8 bytes of the number after it. With two or more entries, the first is `kind_a` and the second `kind_b`. With only one, they are its two lowest bytes. If there is no second port, `kind_b` is 0, whatever stands there. Everything up to the last entry that counts must lie in the table.
+An entry is a plain number if it is `0x00` or `0x01`, or `0x0a`, `0x0b`, `0x0c` or `0x0e` with the 1, 2, 4 or 8 bytes of the number after it. With two or more entries, the first is `kind_a` and the second `kind_b`. With only one, they are its two lowest bytes. If there is no second port, `kind_b` is 0, and nobody looks at the second entry of a longer list. Everything up to the last entry that counts must lie in the list, by its own length, and in the table.
 
 **All six are 0** in each of these cases, and the kernel starts all the same:
 
 - The FADT or the DSDT is missing or damaged. A damaged SSDT is left out.
 - Bit 20 of the flags is set. Then the computer has no such ports ("hardware-reduced ACPI").
 - `control_a` is 0, a port is not in the area for ports, a control port is above 65,534, or `command` is above 65,535.
-- There is no definition, one of them has an entry that is no plain number where a number is needed or a number above 7, or two definitions differ.
+- There is no definition, or one of them cannot be used: its list is empty or cut off, or has something else than a plain number where one counts, or a number above 7. A good definition beside it does not help.
+- Two definitions lead to different numbers in `kind_a` or `kind_b`.
 
 **Example:** QEMU's computer, as `cargo xtask run` starts it, has the ports `0x604` and 0, the numbers 0 and 0, the command port `0xb2` and the number 2.
 

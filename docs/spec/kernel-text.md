@@ -34,11 +34,13 @@ Then it draws over the whole screen, whoever has drawn there before. The rows, f
 | At most 8 | The reason, as on the serial port. What does not fit is left out |
 | 1 | Empty |
 | 1 | `The last lines of the kernel:` |
-| The rest | The newest lines that fit completely, in the order in which they were written. Those of the reason are left out |
+| The rest | The newest lines, in the order in which they were written, back to the first one that does not fit completely. Those of the reason are left out. An empty line takes one row |
 | 1 | Empty |
 | 1 | `Hold the power button to switch off.` |
 
-The last row follows directly after the ones before, and is not at the bottom of the screen. If there is no room for at least one old line, or there is none, the heading and the empty row above it are left out too. All other rows fit on every screen that the kernel uses.
+The last row follows directly after the ones before, and is not at the bottom of the screen. A character 10 in the reason begins a new row. A cell without a character is black, so nothing of the old picture stays.
+
+If there is no room for at least one old line, or there is none, the heading and the empty row above it are left out too. All other rows fit on every screen that the kernel uses.
 
 Interrupts stay off, and the processor sleeps for ever.
 
@@ -57,7 +59,7 @@ The root program does this when `init` has ended, when it cannot start it, and w
 ## The text
 
 - **Characters** are 8 × 16 pixels, without space between them, so 1,920 × 1,200 pixels have 240 columns and 75 rows. What is left at the right and at the bottom is black.
-- The kernel can draw the characters from space to `~`. Any other one appears as `?`, also those of a program.
+- The kernel can draw the characters from space to `~`. Any other byte appears as `?`, also those of a program. It remembers and hands over the bytes as they are.
 - A line that is too long goes on in the next row.
 - **The kernel remembers its last 2,048 bytes of text,** with the character 10 after each line. If there is more, whole lines are dropped, the oldest first. A longer line keeps its first 2,047 bytes.
 
@@ -69,7 +71,7 @@ The kernel draws only if all of this holds. Otherwise it writes `hyle: no text o
 2. A pixel has 32 bits, and each colour has 8 of them, which do not overlap.
 3. There are 320 to 16,384 pixels in a row, and 200 to 16,384 rows.
 4. A row has at least 4 bytes for each pixel, and a multiple of 4. The first pixel is at a multiple of 4 too.
-5. All rows together take at most 256 MiB, and end below what the processor can address.
+5. All rows together, each with its full `row_size`, take at most 256 MiB. They can end exactly where the addresses of the processor do, but not after it.
 6. None of it is RAM, tables of the firmware, [the registers of an interrupt controller or an IOMMU](devices.md), or the area for messages from devices from `0xfee0_0000` on.
 
 [The screen server](screen.md) decides for itself which screens it can use.
