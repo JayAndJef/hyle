@@ -16,7 +16,11 @@ mod images;
 mod world;
 
 mod clients;
+mod cuts;
+mod faults;
+mod hostile;
 mod jobs;
 mod names;
+mod random;
 mod start;
 mod tables;

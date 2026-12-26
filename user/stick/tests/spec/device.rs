@@ -43,11 +43,16 @@ pub struct Disk {
 
 impl Disk {
     /// A stick with these bytes. The rest is full of zeros.
-    pub fn new(bytes: Vec<u8>, sector: usize) -> Self {
+    pub fn new(mut bytes: Vec<u8>, sector: usize) -> Self {
         assert!(bytes.len().is_multiple_of(sector));
+        let sectors = (bytes.len() / sector) as u64;
+        // Most of a new file system is empty, and there are many sticks at the same time.
+        let used = bytes.iter().rposition(|byte| *byte != 0);
+        bytes.truncate(used.map_or(0, |last| last + 1).next_multiple_of(sector));
+        bytes.shrink_to_fit();
         Self {
             sector,
-            sectors: (bytes.len() / sector) as u64,
+            sectors,
             base: Rc::new(bytes),
             changes: BTreeMap::new(),
         }
@@ -71,6 +76,9 @@ impl Disk {
     /// Returns everything.
     pub fn bytes(&self) -> Vec<u8> {
         let mut bytes = self.base.to_vec();
+        // A huge stick only shows what is in use.
+        let size = usize::try_from(self.sectors).unwrap() * self.sector;
+        bytes.resize(size.clamp(bytes.len(), 80 << 20), 0);
         for (number, changed) in &self.changes {
             let start = usize::try_from(*number).unwrap() * self.sector;
             if bytes.len() < start + self.sector {
@@ -330,6 +338,18 @@ impl Stick {
         for (number, old) in std::mem::take(&mut self.unstored) {
             self.disk.write(number, &old);
         }
+    }
+
+    /// Begins anew, because somebody has plugged it in.
+    pub fn power_on(&mut self) {
+        self.is_gone = false;
+        self.is_forgotten = false;
+        self.phase = Phase::Command;
+        self.is_sending_halted = false;
+        self.is_receiving_halted = false;
+        self.sense = (0, 0);
+        self.first_command = None;
+        self.commands.clear();
     }
 
     /// Notes one more order. Returns whether somebody pulls the stick out now, and how much of the

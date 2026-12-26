@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const ENTRY: usize = 32;
 
 /// The attributes of an entry.
-pub const READ_ONLY: u8 = 0x01;
 pub const HIDDEN: u8 = 0x02;
 pub const SYSTEM: u8 = 0x04;
 pub const LABEL: u8 = 0x08;

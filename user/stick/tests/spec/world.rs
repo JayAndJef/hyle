@@ -160,11 +160,6 @@ impl World {
         Root::with_calls(self.0.root.client(program))
     }
 
-    /// Returns the root program itself.
-    pub fn root_program(&self) -> &'static StandIn<RootStandIn> {
-        self.0.root
-    }
-
     /// Ends a program. Nobody waits for its answers any more.
     pub fn end(&self, program: u64) {
         self.0.root.end(program);

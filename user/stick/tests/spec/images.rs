@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::device::{Disk, Stick};
 use crate::fat::{Builder, Kind, Tree, put, read};
@@ -24,24 +24,15 @@ fn new_file() -> PathBuf {
 
 /// Returns a new file system of so many KiB from `mkfs.fat` with these words.
 pub fn mkfs(kib: usize, words: &str) -> Vec<u8> {
-    type Images = Mutex<HashMap<(usize, String), Arc<Vec<u8>>>>;
+    type Images = Mutex<HashMap<(usize, String), Vec<u8>>>;
     static IMAGES: std::sync::LazyLock<Images> = std::sync::LazyLock::new(Images::default);
+    if kib > 5 * KIB {
+        // These would need too much memory together.
+        return mkfs_large(kib, words, kib);
+    }
     let mut images = IMAGES.lock().unwrap_or_else(|poison| poison.into_inner());
-    let image = images.entry((kib, words.to_owned())).or_insert_with(|| {
-        let file = new_file();
-        let made = Command::new("mkfs.fat")
-            .args(["--invariant", "-C"])
-            .args(words.split_whitespace())
-            .arg(&file)
-            .arg(kib.to_string())
-            .output()
-            .expect("`mkfs.fat` from the package `dosfstools`");
-        assert!(made.status.success(), "{made:?}");
-        let bytes = std::fs::read(&file).unwrap();
-        std::fs::remove_file(&file).unwrap();
-        Arc::new(bytes)
-    });
-    image.to_vec()
+    let entry = images.entry((kib, words.to_owned()));
+    entry.or_insert_with(|| mkfs_large(kib, words, kib)).clone()
 }
 
 /// Returns the first `kept` KiB of a large file system. All others hold only zeros.
@@ -55,7 +46,7 @@ pub fn mkfs_large(kib: usize, words: &str, kept: usize) -> Vec<u8> {
         .output()
         .expect("`mkfs.fat` from the package `dosfstools`");
     assert!(made.status.success(), "{made:?}");
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(kept * KIB + 1);
     let all = std::fs::File::open(&file).unwrap();
     all.take((kept * KIB) as u64).read_to_end(&mut bytes).unwrap();
     std::fs::remove_file(&file).unwrap();
