@@ -124,7 +124,7 @@ impl Default for Shape {
 impl Shape {
     pub fn is_usb2(&self, port: u8) -> bool {
         let mut parts = self.usb2.iter();
-        parts.any(|(first, count)| (*first..first + count).contains(&port))
+        parts.any(|(first, count)| (*first..=first + (count - 1)).contains(&port))
     }
 
     pub fn speed(&self, speed: Speed) -> u8 {

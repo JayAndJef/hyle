@@ -398,7 +398,7 @@ impl Computer {
         for _ in 0..(1 << 20) / 4 {
             let pages = memory::Pages::new(4).unwrap();
             let lent = other.device_pages(pages).unwrap();
-            drop(lent);
+            other.unmap_device_pages(lent).unwrap();
         }
     }
 
@@ -501,14 +501,14 @@ impl Computer {
             world.is_asleep = true;
             let due = world.due().unwrap_or(u64::MAX).max(now);
             let rest = if misses { now + REST } else { u64::MAX };
-            let next = due.min(rest).min(end);
+            let next = due.min(rest).min(end).max(now);
             world.pass(next - now);
             let is_silent = world.signals == Signals::default();
             drop(world);
-            if is_silent && misses && next == rest {
+            if is_silent && misses && next >= rest {
                 self.wake()?;
             }
-            if next == end && self.get().signals == Signals::default() {
+            if next >= end && self.get().signals == Signals::default() {
                 return Ok(());
             }
         }
