@@ -24,6 +24,7 @@ abi = { path = "../../crates/abi" }
 block-server = { path = "../block-server" }
 protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
+virtio = { path = "../virtio" }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

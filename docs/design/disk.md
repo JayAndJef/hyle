@@ -25,14 +25,15 @@ The driver and the device are two machines that run at the same time. They have 
 
 Registers are slow, because each access travels to the device and back. So all blocks go through RAM, and the processor does not carry them. That is called DMA, direct memory access.
 
-**Most of `disk` knows nothing about virtio.** It consists of two libraries, so that a server for another kind of disk needs only a part of its own:
+**Most of `disk` knows nothing about virtio.** It consists of three libraries, so that a server for another kind of disk, or a driver for another virtio device, needs only a part of its own:
 
 | Library | Knows |
 |---|---|
 | `user/block-server` | The protocol, the client, the 8 places, the times, and when to give up |
-| `user/disk` | Virtio: the registers and the queue |
+| `user/virtio` | What all virtio devices have in common: finding the registers, and getting ready |
+| `user/disk` | Virtio disks: their size and limits, and the queue with its requests |
 
-Between them is the trait `Driver`. The first library says "begin to read these blocks, as number 3" or "begin a reset". The second one says "number 3 has ended well" or "the reset is done". Only the first one ever waits.
+Between the first and the last is the trait `Driver`. The first library says "begin to read these blocks, as number 3" or "begin a reset". The last one says "number 3 has ended well" or "the reset is done". Only the first one ever waits.
 
 ## Finding the registers
 

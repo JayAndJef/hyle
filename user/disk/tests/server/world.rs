@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use abi::SlotName;
 use block_server::{ALARM, Disk, GONE, INTERRUPT, Patience, Signals};
-use disk::{DiskServer, Hardware, Page, Trouble, Virtio};
+use disk::{DiskServer, Hardware, Trouble, Virtio};
 use protocol::clock::{self, Moment};
 use protocol::disk::{Answer, Request};
 use protocol::memory::{self, DeviceAddress, Limit};
@@ -18,6 +18,7 @@ use runtime::root::{Mapping, Root};
 use runtime::server::{Call, Outcome, Server};
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, Node, Pending, StandIn};
+use virtio::Page;
 
 use crate::paper::{MESSAGE, PaperDisk};
 
@@ -253,7 +254,7 @@ impl Signals for Shared {
     }
 }
 
-impl Hardware for Shared {
+impl virtio::Hardware for Shared {
     type Page = PaperPage;
 
     fn setting(&mut self, setting: Setting) -> Option<u32> {
@@ -298,7 +299,9 @@ impl Hardware for Shared {
     fn is_limited(&self) -> bool {
         self.get().is_limited
     }
+}
 
+impl Hardware for Shared {
     fn report(&mut self, trouble: Trouble) {
         self.get().reports.push(trouble);
     }

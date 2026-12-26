@@ -40,6 +40,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
 | `user/pci` | The server for [the settings of devices](spec/pci.md) |
 | `user/block-server`, `user/disk`, `user/nvme` | What all servers for [disks](spec/disk.md) have in common, the one for virtio, and [the one for NVMe](design/nvme.md) |
+| `user/virtio` | What all drivers for virtio devices have in common: finding the registers, and getting a device ready |
 | `user/stick` | [The server for USB sticks](spec/stick.md), which makes files out of [their sectors](design/stick.md) |
 | `user/stick-disk` | [The server for `/home` on a USB stick](spec/stick-disk.md). It serves [the blocks of one partition](design/stick-disk.md) |
 | `user/stick-common` | What `user/stick` and `user/stick-disk` have in common: commands for a stick, orders for `usb`, and waiting for both |

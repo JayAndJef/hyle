@@ -62,6 +62,24 @@ impl From<Common> for Trouble {
     }
 }
 
+impl From<virtio::Trouble> for Trouble {
+    fn from(trouble: virtio::Trouble) -> Self {
+        use virtio::Trouble as Of;
+        match trouble {
+            Of::NoSettings => Self::NoSettings,
+            Of::WrongDevice => Self::WrongDevice,
+            Of::NoRegisters => Self::NoRegisters,
+            Of::Outside => Self::Outside,
+            Of::NotSwitchedOn(failure) => Self::NotSwitchedOn(failure),
+            Of::TooOld => Self::TooOld,
+            Of::Refused => Self::Refused,
+            Of::GoesAround => Self::GoesAround,
+            Of::NoInterrupt => Self::NoInterrupt,
+            Of::Restless => Self::Restless,
+        }
+    }
+}
+
 impl fmt::Display for Trouble {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

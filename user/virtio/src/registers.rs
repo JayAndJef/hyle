@@ -9,10 +9,10 @@ use crate::trouble::Trouble;
 /// How many bytes a Page has.
 const PAGE: u64 = 4_096;
 
-/// How many Pages of registers the driver can need. There are four structures: that for the whole
-/// device, that of the disk, the table for messages, and the one register for notifying. Each of
-/// the first three can reach over the end of a Page.
-const MOST: usize = 7;
+/// How many Pages of registers a driver can need. There are four structures: that for the whole
+/// device, that of its kind, the table for messages, and the registers for notifying. Each of the
+/// first three can reach over the end of a Page, and up to two queues have a register each.
+const MOST: usize = 8;
 
 /// The registers that are mapped, which are found by their physical addresses.
 ///
