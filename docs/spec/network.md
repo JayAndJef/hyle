@@ -11,6 +11,8 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 - Encryption, and so HTTPS. **Everybody on the way can read and change what goes over a connection.**
 - IPv6, UDP for programs, connections within the same computer, and more than one card at a time.
 - Addresses that somebody has typed in: `net` gets its own by DHCP, or has none.
+- Putting fragments of packets together. `net` drops them.
+- A router outside of the own network, as some providers of servers have it (a mask of 32 bits).
 - Noticing that packets are too large for a part of the way ("Path MTU Discovery"). Behind some tunnels, a connection opens and then stands still.
 - Lists of the addresses that a program may reach.
 - Waiting for several connections at once.
@@ -35,7 +37,7 @@ Both names lead to the same server, so a program connects to the one that it has
 
 | What | At most | Above that |
 |---|---|---|
-| Programs that are clients at the same time | 32 | `buffer` fails with `LimitReached`, and so does every operation of a program without a buffer |
+| Programs that are clients at the same time | 32 | `buffer` fails with `LimitReached`, and so does every operation of a program without a buffer, also `describe` |
 | Programs that wait for an answer at the same time | 30 | `LimitReached`. Of these, 8 can wait for a name and 8 for a `ping` |
 | Connections of one program | 16 | `connect` fails with `LimitReached`. From outside, more are refused for this program |
 | Connections together | 32 | The same |
@@ -44,8 +46,10 @@ Both names lead to the same server, so a program connects to the one that it has
 | Listeners together | 4 | `LimitReached` |
 | Connections that wait for one listener | 4 | More are refused |
 | Bytes that wait in one connection, in each direction | 65,535 | `write` waits, and the other computer too |
+| Bytes of one program that have arrived, and that it has not read after the end of the connection | 1,048,560 | `connect` fails with `LimitReached`, and connections from outside are refused, until it reads them or closes a stream |
+| The same, together | 2,097,120 | The same, for all programs |
 
-**A connection counts until both sides have ended it,** for the program that has opened or accepted it. That includes those that wait for an `accept`, those that are not open yet, and those that nobody uses any more, but whose [last bytes or end](#time-limits) are still on the way. After that, TCP keeps the memory of it for 10 more seconds, in case of late packets. This does not count, and the oldest such memory goes first if there is no room.
+**A connection counts until both sides have ended it,** for the program that has opened or accepted it. That includes those that wait for an `accept`, those that are not open yet, those that have ended before somebody has accepted them, and those that nobody uses any more, but whose [last bytes or end](#time-limits) are still on the way. After that, TCP keeps the memory of it for 10 more seconds, in case of late packets. This does not count, and the oldest such memory goes first if there is no room.
 
 **A half-open connection makes room at once.** If somebody wants to connect and a limit is reached, `net` forgets the oldest connection from outside that is only half open, if there is one that counts towards the same limit. Otherwise it refuses. So a stranger who only begins connections cannot keep others out. One who opens them all and then stays silent still can.
 
@@ -55,9 +59,9 @@ Both names lead to the same server, so a program connects to the one that it has
 
 An address is a number of 32 bits, with the first part in the highest byte: 10.0.2.15 is `0x0a00_020f`. A port is a number from 1 to 65,535.
 
-`net` asks for an address with DHCP as soon as there is a card whose cable is plugged in, and asks for it again before it runs out. **If the address changes or runs out, or the card is gone, all connections end** with `NoNetwork`.
+`net` asks for an address with DHCP as soon as there is a card whose cable is plugged in, and asks for it again before it runs out. It takes only an answer with a mask. If the answer does not say how long the address holds, that is 1 hour. **If the address changes or runs out, or the card is gone, all connections end** with `NoNetwork`.
 
-**If the cable is pulled out, `net` waits for 5 seconds.** Requests are taken as before in this time, and wait. If it is back by then, nothing has happened. Otherwise the address is gone, as with a missing card: it can be another network when the cable comes back. Then DHCP begins from the start.
+**If the cable is pulled out, `net` waits for 5 seconds.** Requests are taken as before in this time, and wait. The driver gets no packets to send. If it is back by then, nothing has happened. Otherwise the address is gone, as with a missing card: it can be another network when the cable comes back. Then DHCP begins from the start.
 
 `net` uses the first three name servers that DHCP names. It opens connections only to addresses of single computers: not to 0.0.0.0/8, 127.0.0.0/8, or from 224.0.0.0 on, nor to its own address or that of all computers in its own network. For those, the answer is `InvalidArgument` with 1.
 
@@ -79,7 +83,7 @@ If the answer says that the name stands for another one, the addresses of that o
 - **`net` believes nothing that comes from outside.** Every packet can have been made by somebody who means harm. A wrong one is dropped. If one makes `net` crash all the same, that is a mistake in Hyle. `init` then starts it again, but after 5 crashes within a minute, the network stays off.
 - **Nobody can guess the next connection.** The first number of each connection, also of those from outside, the own port, and the number and port of each question for a name come from [`random`](random.md), separately each time. Otherwise somebody who sees one connection could work out the next one, and send forged packets into it. Own ports lie from 49,152 to 65,535, and no two connections have the same one.
 - **It listens to DHCP only while it has asked something,** and drops every such packet whose sender is not the address of a single computer. Still, **everybody in the same network can answer DHCP,** and so become the router and the name server. That is so for nearly all systems. Only encryption helps.
-- **It answers a stranger only** to ARP, to `ping` at its own address, at a port at which somebody listens, and to say that it does not take a packet: at every other port, and for unknown protocols. It answers nothing that was sent to all computers, apart from ARP.
+- **It answers a stranger only** to ARP, to `ping` at its own address, at a port at which somebody listens, and to say that it does not take a packet: at every other port except that of DHCP (68), and for unknown protocols. It answers nothing that was sent to all computers, apart from ARP.
 - `net` has no permission for files or devices. Whoever takes it over can read and forge what goes over the network, and make programs wait that use it. `init` and the shells ask it nothing.
 
 ## Time limits
@@ -210,7 +214,7 @@ Errors, in order: the length is 0 or above 254: `InvalidArgument` with 1. The ca
 | Request | The address | How many bytes, up to 548 | How many milliseconds to wait at most, 1 to 10,000 | 0 |
 | Answer | How many microseconds the answer took | 0 | 0 | 0 |
 
-`net` sends one packet, and waits for the answer with the same bytes. Errors, in order: as for `connect`, with 2 for too many bytes and 3 for the time. 8 other programs wait for an answer: `LimitReached`. Then `NoNetwork` and `TimedOut`. If a computer on the way says that the packet cannot arrive, `net` goes on waiting, because everybody can forge that.
+`net` sends one packet, and waits for the answer with the same bytes. The time of the answer runs from when the packet goes to the card, so finding out which computer comes next (ARP) does not count. Errors, in order: as for `connect`, with 2 for too many bytes and 3 for the time. 8 other programs wait for an answer: `LimitReached`. Then `NoNetwork` and `TimedOut`. If a computer on the way says that the packet cannot arrive, `net` goes on waiting, because everybody can forge that.
 
 ## state
 
@@ -240,7 +244,7 @@ None. `init` starts `net` with an empty [start page](start-page.md#settings-for-
 |---|---|
 | `net` | All connections and listeners are gone, and its clients get [`Gone`](protocol.md#errors). `init` starts it again, and they can go on with new ones |
 | The driver of the card | [The card is gone](network-cards.md#gone). When it comes back, DHCP begins from the start |
-| `clock` | `net` sets its alarms again at the new one, for the full time. Without a clock, no time limit works, and nothing is sent again that got lost |
+| `clock` | `net` sets its alarms again at the new one, for the full time. Without a clock, no time limit works, and nothing is sent again that got lost. `net` looks for a new one with the next message or signal |
 | `random` | `net` connects to the new one at the next request that needs it. Until then, `connect` and `look_up` fail, and connections from outside are refused. If there is no good source any more, `init` [ends the network](init.md#network-cards), with all connections |
 
 **At the start, `net` takes no card before `random` is there.** It tries to connect each time a driver offers one, which is once each second. Until then, `state` returns 0. `net` itself never waits, and serves everybody meanwhile.
