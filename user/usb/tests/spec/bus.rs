@@ -160,6 +160,9 @@ pub struct Device {
     pub packet: usize,
     /// The address of its endpoint for interrupts.
     pub endpoint: u8,
+    /// Whether it says about itself what is true. Otherwise the driver must believe it, and
+    /// nobody can check what it does then.
+    pub is_honest: bool,
     pub faults: Vec<Fault>,
     /// What its endpoint for interrupts will send.
     pub queue: VecDeque<Packet>,
@@ -220,6 +223,7 @@ impl Device {
             configuration: configuration(1, 1, &[interface(0, 0, [8, 6, 80])]),
             packet: usize::from(packet),
             endpoint: 0x81,
+            is_honest: true,
             faults: Vec::new(),
             queue: VecDeque::new(),
             is_halted: false,
@@ -875,7 +879,10 @@ impl Bus {
     pub fn poll(&mut self, place: &[u8], endpoint: u8, is_odd: bool, now: u64) -> Option<Packet> {
         let news = self.news(place);
         let device = self.device(place);
-        assert_eq!(device.endpoint, endpoint, "this endpoint is not described");
+        if device.endpoint != endpoint {
+            assert!(!device.is_honest, "this endpoint is not described");
+            return Some(Packet::Silent);
+        }
         assert_ne!(device.configured, 0, "the device has no configuration");
         if device.is_halted {
             return Some(Packet::Stall);

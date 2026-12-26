@@ -652,6 +652,7 @@ proptest! {
         device.description = first;
         device.configuration = second;
         device.packet = usize::from(packet);
+        device.is_honest = false;
         computer.plug(&[3], device);
         type_for(&mut computer, 1_000);
         for report in reports {
