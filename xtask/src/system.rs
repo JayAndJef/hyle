@@ -17,6 +17,7 @@ use crate::picture::Font;
 use crate::qemu::{self, Build, Disk, Image, Iommu, Kind, Machine, Slot};
 use crate::run::work_dir;
 
+pub mod home_stick;
 pub mod nvme;
 pub mod stick;
 pub mod usb;
@@ -84,12 +85,14 @@ impl Person {
 
     /// Takes the keyboard and the screen of a computer that is on. QEMU listens at `socket`.
     fn sit_down(machine: Machine, iommu: Iommu, disks: &[Disk], socket: &Path) -> Result<Self> {
-        let is_nvme = |disk: &Disk| matches!(disk.kind, Kind::Nvme { .. });
+        let has = |fits: fn(Kind) -> bool| disks.iter().any(|disk| fits(disk.kind));
         Ok(Self {
             machine,
             iommu,
-            driver: if disks.iter().any(is_nvme) {
+            driver: if has(|kind| matches!(kind, Kind::Nvme { .. })) {
                 "nvme"
+            } else if has(|kind| matches!(kind, Kind::Usb { .. })) {
+                "stick-disk"
             } else {
                 "disk"
             },
