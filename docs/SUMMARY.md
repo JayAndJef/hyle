@@ -92,6 +92,7 @@
 - [From the disk into a program](design/disk.md)
 - [From an NVMe disk into a program](design/nvme.md)
 - [From `write` to a USB stick](design/stick.md)
+- [From a USB keyboard to a key](design/usb.md)
 - [How a file gets to the disk](design/disk-files.md)
 - [Pipes](design/pipes.md)
 - [Decisions](decisions/index.md)
