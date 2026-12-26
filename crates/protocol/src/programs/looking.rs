@@ -361,3 +361,113 @@ impl PciArea {
         [self.address.get(), first, count, 0]
     }
 }
+
+/// How to switch the computer off: which ports there are for that, and what to write there.
+///
+/// # Examples
+/// The numbers of QEMU.
+/// ```
+/// use protocol::programs::PowerOff;
+///
+/// let power_off = PowerOff::from_words([0x604, 0, 0x2_00b2, 0]).unwrap();
+/// assert_eq!((power_off.control_a, power_off.kind_a), (0x604, 0));
+/// // There is no second port.
+/// assert_eq!((power_off.control_b, power_off.kind_b), (0, 0));
+/// assert_eq!((power_off.command, power_off.enable), (0xb2, 2));
+/// assert_eq!(power_off.words(), [0x604, 0, 0x2_00b2, 0]);
+///
+/// // Without a first port.
+/// assert_eq!(PowerOff::from_words([0, 0, 0x2_00b2, 0]), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PowerOff {
+    /// The first port. It has 16 bits, so this is never the last port of the computer.
+    pub control_a: u16,
+    /// The number that means "off" there, 0 to 7.
+    pub kind_a: u8,
+    /// The second port, or 0 if there is none.
+    pub control_b: u16,
+    /// The number that means "off" there. 0 if there is no such port.
+    pub kind_b: u8,
+    /// The port that hands the others over from the firmware to the system, or 0 if nothing needs
+    /// to be handed over. It has 8 bits.
+    pub command: u16,
+    /// The number to write there for that. 0 if there is no such port.
+    pub enable: u8,
+}
+
+/// Puts a port and a number for it into one word.
+fn join_port(port: u16, number: u8) -> u64 {
+    u64::from(port) | (u64::from(number) << u16::BITS)
+}
+
+/// Undoes [`join_port`].
+fn split_port(word: u64) -> Option<(u16, u8)> {
+    let port = u16::try_from(word & 0xffff).ok()?;
+    Some((port, u8::try_from(word >> u16::BITS).ok()?))
+}
+
+impl PowerOff {
+    /// The highest number that can mean "off".
+    const MAX_KIND: u8 = 7;
+
+    /// Reads what the kernel says. Returns `None` if it does not know how, or if the numbers
+    /// cannot be right.
+    #[must_use]
+    pub fn from_boot(power_off: &abi::PowerOff) -> Option<Self> {
+        let port = |port| u16::try_from(port).ok();
+        let number = |number| u8::try_from(number).ok();
+        Self {
+            control_a: port(power_off.control_a)?,
+            kind_a: number(power_off.kind_a)?,
+            control_b: port(power_off.control_b)?,
+            kind_b: number(power_off.kind_b)?,
+            command: port(power_off.command)?,
+            enable: number(power_off.enable)?,
+        }
+        .checked()
+    }
+
+    /// Returns the four words of the answer. The first three are also the settings `off_a`,
+    /// `off_b` and `command` of the power server.
+    #[must_use]
+    pub fn words(self) -> [u64; 4] {
+        [
+            join_port(self.control_a, self.kind_a),
+            join_port(self.control_b, self.kind_b),
+            join_port(self.command, self.enable),
+            0,
+        ]
+    }
+
+    /// Undoes [`PowerOff::words`]. Returns `None` if there is no first port, or if the numbers
+    /// cannot be right.
+    #[must_use]
+    pub fn from_words([first, second, third, fourth]: [u64; 4]) -> Option<Self> {
+        let (control_a, kind_a) = split_port(first)?;
+        let (control_b, kind_b) = split_port(second)?;
+        let (command, enable) = split_port(third)?;
+        let power_off = Self {
+            control_a,
+            kind_a,
+            control_b,
+            kind_b,
+            command,
+            enable,
+        };
+        power_off.checked().filter(|_| fourth == 0)
+    }
+
+    /// Returns it if the first port exists, both have room for 16 bits, and the numbers are in
+    /// their range. A port that does not exist has the number 0.
+    fn checked(self) -> Option<Self> {
+        let is_possible = self.control_a != 0
+            && self.control_a != u16::MAX
+            && self.control_b != u16::MAX
+            && self.kind_a <= Self::MAX_KIND
+            && self.kind_b <= Self::MAX_KIND
+            && (self.control_b != 0 || self.kind_b == 0)
+            && (self.command != 0 || self.enable == 0);
+        is_possible.then_some(self)
+    }
+}

@@ -175,19 +175,21 @@ fn power_messages_are_those_of_the_page() {
         message(0xb_0000, [0; 4]),
         0,
         describe,
-        [11, 1, 0, 0],
+        [11, 2, 0, 0],
         2,
     );
-    let sent = message(0xb_0010, [0; 4]);
-    assert_eq!(Request::Restart.encode(), sent);
-    assert_eq!(Request::decode(&sent), Ok(Request::Restart));
-    let decoded = Request::decode(&message(0xb_0010, [0, 0, 1, 0]));
-    assert_eq!(decoded, wrong(Argument::Unused));
-    let decoded = Answer::decode(&Request::Restart, &Error::NotFound.encode());
-    assert_eq!(decoded, Err(Failure::Error(Error::NotFound)));
-    // After a restart, nobody is there to say that it has worked.
-    check_malformed(&Request::Restart, &[[0; 4]]);
-    check_unknown::<Request>(&[0, 0xa_0010, 0xb_0001, 0xb_000f, 0xb_0011, 0x1_000b_0010]);
+    for (request, label) in [(Request::Restart, 0xb_0010), (Request::SwitchOff, 0xb_0011)] {
+        let sent = message(label, [0; 4]);
+        assert_eq!(request.encode(), sent);
+        assert_eq!(Request::decode(&sent), Ok(request));
+        let decoded = Request::decode(&message(label, [0, 0, 1, 0]));
+        assert_eq!(decoded, wrong(Argument::Unused));
+        let decoded = Answer::decode(&request, &Error::NotFound.encode());
+        assert_eq!(decoded, Err(Failure::Error(Error::NotFound)));
+        // Afterwards, nobody is there to say that it has worked.
+        check_malformed(&request, &[[0; 4]]);
+    }
+    check_unknown::<Request>(&[0, 0xa_0010, 0xb_0001, 0xb_000f, 0xb_0012, 0x1_000b_0010]);
 }
 
 #[test]
@@ -195,7 +197,7 @@ fn constants_are_those_of_the_pages() {
     let numbers = [keyboard::NUMBER, clock::NUMBER, power::NUMBER].map(|number| number.get());
     assert_eq!(numbers, [9, 10, 11]);
     let versions = [keyboard::VERSION, clock::VERSION, power::VERSION];
-    assert_eq!(versions.map(|version| version.get()), [1, 2, 1]);
+    assert_eq!(versions.map(|version| version.get()), [1, 2, 2]);
     let services = [keyboard::SERVICE, clock::SERVICE, power::SERVICE];
     assert_eq!(services, ["keyboard", "clock", "power"]);
     let ports = keyboard::FIRST_PORT..keyboard::FIRST_PORT + keyboard::PORT_COUNT;
