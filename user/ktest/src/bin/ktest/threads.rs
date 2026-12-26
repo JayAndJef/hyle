@@ -14,6 +14,7 @@ pub fn run(info: &BootInfo) {
     taking_turns();
     registers_survive();
     segments_are_cleared();
+    computing_ends_with_the_turn(info.clock_rate);
     unfair_yielding();
     faults();
     ending();
@@ -194,6 +195,34 @@ fn segments_after_call() -> u64 {
 /// No Thread can leave a message for another one in a segment register.
 fn segments_are_cleared() {
     assert_eq!(segments_after_call(), 0);
+}
+
+/// A Thread that computes and never enters the kernel is interrupted when its turn is over:
+/// after 10 ms, and not at some time after that. `second` is how often the processor's
+/// counter counts in one second.
+fn computing_ends_with_the_turn(second: u64) {
+    let mut kit = Kit::new();
+    let thread = kit.thread(HIGHEST, count, 0);
+    assert_eq!(kernel::start(thread), Ok(()));
+    // This Thread has a whole turn after this, so its turn does not end below.
+    kernel::yield_now();
+    // Other programs of the host can only make a turn look longer. So the shortest counts.
+    let mut shortest = u64::MAX;
+    for _ in 0..10 {
+        // SAFETY: every processor with 64-bit mode has this counter.
+        let start = unsafe { _rdtsc() };
+        kernel::yield_now();
+        // SAFETY: as above.
+        shortest = shortest.min(unsafe { _rdtsc() } - start);
+    }
+    // In thousandths of a millisecond. The speed of the counter is not exact.
+    let turn = shortest / (second / 1_000_000).max(1);
+    say!("ktest: a Thread that computes was interrupted after {turn} us");
+    assert!(
+        (8_000..15_000).contains(&turn),
+        "a turn does not take 10 ms"
+    );
+    kit.finish();
 }
 
 /// Uses most of its turn and then yields, for ever.

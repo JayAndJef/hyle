@@ -2,6 +2,7 @@
 //! fills them.
 
 use kcore::machine::{Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
+use kcore::ops::Core;
 
 use super::mem::Ram;
 
@@ -61,6 +62,7 @@ pub const X86: Machine = Machine {
         // The control word of x87 and `mxcsr`.
         initial: [(0, 0x037f), (3, 0x1f80)],
     },
+    ticks_per_second: 100_000,
     turn: 1000,
     // The controller of this processor has the number 3.
     message_address: 0xfee0_3000,
@@ -117,10 +119,11 @@ pub const ODD: Machine = Machine {
     },
     // No multiples of 16, and almost all that fits.
     vectors: VectorFormat {
-        small: 1464,
-        large: 3512,
-        initial: [(182, 0xabcd_ef01_2345_6789), (1, u64::MAX)],
+        small: 1400,
+        large: 3448,
+        initial: [(174, 0xabcd_ef01_2345_6789), (1, u64::MAX)],
     },
+    ticks_per_second: 10_007,
     turn: 97,
     message_address: 0x9_abc0_1230,
     first_vector: 0x700,
@@ -161,5 +164,29 @@ pub fn fill_boot_tables(ram: &Ram, format: &TableFormat, space: &BootSpace) {
         ram.write(upper + index(30), middle | format.table);
         ram.write(middle + index(21), lowest | format.table);
         ram.write(lowest + index(12), page | format.pages[*access]);
+    }
+}
+
+/// The most that [`Charge::charge`] lets pass: far more than any turn. After the largest
+/// number of 64 bits, no time could pass any more.
+pub const LONG: u64 = 1 << 40;
+
+/// The time as a difference. [`Core`] itself gets the time since boot.
+pub trait Charge {
+    /// Lets this much time pass, which the current Thread uses.
+    fn charge(&mut self, used: u64);
+
+    /// Returns the time until the deadline: the rest of the current Thread's turn, or the
+    /// time until the timer signals if that is less.
+    fn time_left(&self) -> Option<u64>;
+}
+
+impl Charge for Core {
+    fn charge(&mut self, used: u64) {
+        self.advance(self.now() + used.min(LONG));
+    }
+
+    fn time_left(&self) -> Option<u64> {
+        self.deadline().map(|deadline| deadline - self.now())
     }
 }

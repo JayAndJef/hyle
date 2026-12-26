@@ -79,7 +79,7 @@ prop_compose! {
         (memory, memory_text) in memory(),
         first in 0_u64..=0xffff,
         last in 0_u64..=0xffff,
-        interrupts in prop::collection::btree_set(0_u64..=175, 1..=4),
+        interrupts in prop::collection::btree_set(0_u64..=176, 1..=4),
         hexadecimal in any::<bool>(),
     ) -> (Memory, Ports, Interrupts, [String; 3]) {
         let (first, last) = (first.min(last), first.max(last));
@@ -104,12 +104,15 @@ prop_compose! {
     fn system_file()(
         resources in prop::collection::vec(resources(), 11),
         priorities in priorities(),
+        // With 17 programs, that is at most 918.
+        times in prop::collection::vec(1_u64..=54, 11),
     ) -> ([Program<'static>; 11], Vec<Setting>) {
         let mut programs = table();
         let mut settings = Vec::new();
-        for ((program, resources), priority) in
-            programs.iter_mut().zip(resources).zip(priorities)
+        for (((program, resources), priority), time) in
+            programs.iter_mut().zip(resources).zip(priorities).zip(times)
         {
+            program.time = Some(time);
             let (memory, ports, interrupts, [a, b, c]) = resources;
             program.priority = priority;
             program.memory = memory;
@@ -118,6 +121,7 @@ prop_compose! {
             for (setting, value) in [
                 ("priority", priority.to_string()),
                 ("memory", a),
+                ("time", time.to_string()),
                 ("ports", b),
                 ("interrupts", c),
             ] {
@@ -163,8 +167,9 @@ fn broken() -> impl Strategy<Value = String> {
         "x[a-z./-]{0,9} = [ -~]{0,20}",
         "(keyboard|font|colours|time-zone) = [?-]{0,5}",
         "prompt = a{101,200}",
-        "(files|shell)\\.(priority|memory|ports|interrupts) = [a-z/-]{0,9}",
+        "(files|shell)\\.(priority|memory|time|ports|interrupts) = [a-z/-]{0,9}",
         "(files|shell|log)\\.priority = (0|62|999)",
+        "(files|shell|log)\\.time = (0|1001)",
         "keyboard = a{1014,1100}",
         "#a{1024,1100}",
     ]
@@ -192,7 +197,7 @@ proptest! {
                 "\\PC{0,3}",
                 prop::sample::select(&[
                     "keyboard", "font", "colours", "time-zone", "prompt", "files", "shell",
-                    "log", "screen", ".priority", ".memory", ".ports", ".interrupts", " = ",
+                    "log", "screen", ".priority", ".memory", ".time", ".ports", ".interrupts", " = ",
                     "\n", "0x", "18446744073709551615", "/18446744073709551557", "+14:00",
                 ][..]).prop_map(String::from),
             ],
@@ -257,12 +262,13 @@ proptest! {
         prop_assert_eq!(lines, [line]);
     }
 
-    /// Whatever priorities and shares a file has, what comes out keeps the rules. What does not
+    /// Whatever priorities, shares and amounts of time a file has, what comes out keeps the rules. What does not
     /// count is reported, and all the rest counts.
     #[test]
     fn the_result_always_keeps_the_rules(
         priorities in prop::collection::btree_map(0..11_usize, 1_u64..=61, 0..6),
         shares in prop::collection::btree_map(0..11_usize, (1_u64..=4, 4_u64..=60), 0..6),
+        times in prop::collection::btree_map(0..11_usize, 1_u64..=150, 0..6),
     ) {
         let mut lines = Vec::new();
         for (index, priority) in &priorities {
@@ -270,6 +276,9 @@ proptest! {
         }
         for (index, (parts, whole)) in &shares {
             lines.push(format!("{}.memory = {parts}/{whole}", NAMES[*index]));
+        }
+        for (index, time) in &times {
+            lines.push(format!("{}.time = {time}", NAMES[*index]));
         }
         let (programs, mistakes) = read_system(lines.join("\n").as_bytes());
         check_rules(&programs)?;
@@ -294,12 +303,22 @@ proptest! {
         // All of them, or none.
         dropped_shares.dedup();
         prop_assert!(dropped_shares.len() <= 1);
+        let mut dropped_times = Vec::new();
+        for (index, time) in times {
+            dropped_times.push(dropped());
+            let is_dropped = dropped_times.ends_with(&[true]);
+            let expected = if is_dropped { table()[index].time } else { Some(time) };
+            prop_assert_eq!(programs[index].time, expected);
+        }
+        dropped_times.dedup();
+        prop_assert!(dropped_times.len() <= 1);
     }
 }
 
-/// Checks the two rules across several settings in another way than the crate does.
+/// Checks the three rules across several settings in another way than the crate does.
 fn check_rules(programs: &[Program<'_>]) -> Result<(), TestCaseError> {
     let mut sum = 0.0;
+    let mut time = 0;
     for client in programs {
         prop_assert!((client.lowest_priority..=61).contains(&client.priority));
         for server in programs {
@@ -307,10 +326,14 @@ fn check_rules(programs: &[Program<'_>]) -> Result<(), TestCaseError> {
                 prop_assert!(client.priority < server.priority);
             }
         }
+        for _ in 0..client.count {
+            time += client.time.unwrap_or(0);
+        }
         if let Memory::Share(share) = client.memory {
             sum += share.of(1 << 40) as f64 / (1_u64 << 40) as f64 * f64::from(client.count);
         }
     }
     prop_assert!(sum <= 1.0 + 1e-9, "{}", sum);
+    prop_assert!(time <= MAX_TIME, "{}", time);
     Ok(())
 }

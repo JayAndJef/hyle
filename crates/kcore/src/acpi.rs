@@ -407,11 +407,11 @@ impl Controllers {
     }
 
     /// Returns where the line of an interrupt is, or `None` if it has none: it is a
-    /// message, no controller has this line, the line is reserved, or it has another
-    /// number.
+    /// message or the timer, no controller has this line, the line is reserved, or it has
+    /// another number.
     #[must_use]
     pub fn line(&self, interrupt: Interrupt) -> Option<Line> {
-        if interrupt.is_message() {
+        if interrupt.is_message() || interrupt == Interrupt::TIMER {
             return None;
         }
         let wire = self.wire(u32::try_from(interrupt.get()).ok()?)?;
@@ -438,6 +438,9 @@ impl Controllers {
 
     /// Returns the kind of source of one interrupt.
     fn source(&self, interrupt: Interrupt) -> Source {
+        if interrupt == Interrupt::TIMER {
+            return Source::Timer;
+        }
         if interrupt.is_message() {
             return Source::Message;
         }
@@ -707,7 +710,7 @@ mod tests {
         assert_eq!(line(&controllers, 15), Some((0, 15, false, false)));
         assert_eq!(line(&controllers, 16), Some((0, 16, true, true)));
         assert_eq!(line(&controllers, 23), Some((0, 23, true, true)));
-        for number in [24, 127, 128, 175] {
+        for number in [24, 127, 128, 175, 176] {
             assert_eq!(line(&controllers, number), None);
         }
         let sources = controllers.sources();
@@ -716,7 +719,8 @@ mod tests {
                 2 | 24..128 => Source::Missing,
                 5 | 9 | 10 | 11 | 16..24 => Source::StaysActive,
                 0..16 => Source::Changes,
-                _ => Source::Message,
+                128..176 => Source::Message,
+                _ => Source::Timer,
             };
             assert_eq!(source, expected, "interrupt {number}");
         }
@@ -784,7 +788,7 @@ mod tests {
             let entries: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
             let controllers = read(&entries);
             let mut pins = [false; 24];
-            for number in 0..176 {
+            for number in 0..177 {
                 if let Some((_, pin, _, _)) = line(&controllers, number) {
                     let is_used = &mut pins[usize::from(pin)];
                     assert!(!*is_used, "two numbers for {pin} in {entries:?}");

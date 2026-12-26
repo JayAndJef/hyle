@@ -6,7 +6,9 @@
 //! moment.
 
 use protocol::ProgramNumber;
-use protocol::programs::{Interrupt, ObjectKind, PortRange, Priority, StartAddress};
+use protocol::programs::{
+    Amount, Interrupt, MAX_GIVEN_SHARES, ObjectKind, PortRange, Priority, StartAddress,
+};
 
 use crate::machine::{Frame, Machine, Place};
 
@@ -19,6 +21,50 @@ pub struct NewThread {
     pub priority: Priority,
     /// Whether it has 4,096 bytes, and so can use AVX-512. Otherwise it has 2,048.
     pub avx512: bool,
+}
+
+/// The number of one of the kernel's shares of the processor's time, from 0 to 63.
+///
+/// # Examples
+/// ```
+/// use root::program_machine::ShareNumber;
+///
+/// assert_eq!((ShareNumber::ROOT.get(), ShareNumber::INIT.get()), (0, 1));
+/// // The 62 others are for programs that get one from `init`.
+/// assert_eq!(ShareNumber::to_give(0).unwrap().get(), 2);
+/// assert_eq!(ShareNumber::to_give(61).unwrap().get(), 63);
+/// assert_eq!(ShareNumber::to_give(62), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ShareNumber(u8);
+
+impl ShareNumber {
+    /// The one of the root program itself.
+    pub const ROOT: Self = Self(0);
+
+    /// The one of `init`.
+    pub const INIT: Self = Self(1);
+
+    /// How many come before the first one for other programs.
+    const OWN: u8 = 2;
+
+    /// Returns the one with this index among those for other programs.
+    #[must_use]
+    pub fn to_give(index: usize) -> Option<Self> {
+        let index = u8::try_from(index).ok()?;
+        (usize::from(index) < MAX_GIVEN_SHARES).then_some(Self(index.checked_add(Self::OWN)?))
+    }
+
+    /// Undoes [`to_give`](Self::to_give). Returns `None` for the first two.
+    pub(crate) fn index_to_give(self) -> Option<usize> {
+        self.0.checked_sub(Self::OWN).map(usize::from)
+    }
+
+    /// Returns the number itself.
+    #[must_use]
+    pub fn get(self) -> u64 {
+        u64::from(self.0)
+    }
 }
 
 /// Where the root program keeps its own capability for the connection of a client with a
@@ -93,6 +139,20 @@ pub trait ProgramMachine: Machine {
     /// Undoes [`give_interrupt`](Self::give_interrupt) for one index, and takes away every
     /// copy.
     fn take_interrupt(&mut self, place: Place, index: usize);
+
+    /// Gives a share this amount, and starts it afresh. No Thread uses it.
+    fn set_share(&mut self, share: ShareNumber, amount: Amount);
+
+    /// Takes the amount of a share away. No Thread uses it any more.
+    fn end_share(&mut self, share: ShareNumber);
+
+    /// Lets the Thread of a new program use a share. This comes once, before
+    /// [`start`](Self::start). Otherwise the kernel would give it the one of the root program.
+    fn use_share(&mut self, place: Place, share: ShareNumber);
+
+    /// Returns how long all Threads with this share have run since
+    /// [`set_share`](Self::set_share), in nanoseconds.
+    fn time_used(&self, share: ShareNumber) -> u64;
 
     /// Starts the Thread of a new program with these values in `rip`, `rsp` and `rdi`.
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64);

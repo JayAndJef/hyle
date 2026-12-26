@@ -6,14 +6,17 @@
 use abi::{BootInfo, COMBINE, SlotName, object, rights};
 use protocol::memory::{Access, DeviceAccess};
 use protocol::programs::{
-    INTERRUPT_SLOTS, Interrupt, ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, StartAddress,
+    Amount, INTERRUPT_SLOTS, Interrupt, ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, ROOT_TIME,
+    StartAddress,
 };
 use protocol::{Badge, ProgramNumber, ThreadNumber};
 use root::frames::{Run, address_of};
 use root::machine::{
     Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
-use root::program_machine::{CannotSignal, Capability, Connection, NewThread, ProgramMachine};
+use root::program_machine::{
+    CannotSignal, Capability, Connection, NewThread, ProgramMachine, ShareNumber,
+};
 use runtime::kernel;
 
 use crate::window;
@@ -25,6 +28,9 @@ const ALL: u64 = rights::READ | rights::WRITE | rights::EXTRA;
 const SEND: u64 = rights::WRITE | rights::EXTRA;
 /// The size of a Page.
 const PAGE: usize = 4096;
+
+/// The capability for all shares of the processor's time.
+const SHARES: SlotName = SlotName::own(BootInfo::SHARES);
 
 /// The kernel.
 pub struct Real {
@@ -80,6 +86,15 @@ impl Real {
     fn device(&self, node: DeviceNode) -> SlotName {
         slots::device_node(node, self.untypeds)
     }
+}
+
+/// Gives the root program its own share of the processor's time. All Threads that it starts
+/// use it too, unless it says something else before.
+pub fn take_own_share() {
+    let thread = SlotName::own(BootInfo::THREAD);
+    let share = ShareNumber::ROOT.get();
+    must(kernel::set_share(SHARES, share, ROOT_TIME.get()));
+    must(kernel::use_share(thread, SHARES, share));
 }
 
 /// Puts a copy of a kept capability into the CapTable of a new program, into the slot that
@@ -320,6 +335,25 @@ impl ProgramMachine for Real {
 
     fn take_interrupt(&mut self, place: Place, index: usize) {
         take_back(slots::interrupt(place, index));
+    }
+
+    fn set_share(&mut self, share: ShareNumber, amount: Amount) {
+        must(kernel::set_share(SHARES, share.get(), amount.get()));
+    }
+
+    fn end_share(&mut self, share: ShareNumber) {
+        must(kernel::set_share(SHARES, share.get(), 0));
+    }
+
+    fn use_share(&mut self, place: Place, share: ShareNumber) {
+        let thread = slots::part(place, Part::Thread);
+        must(kernel::use_share(thread, SHARES, share.get()));
+    }
+
+    fn time_used(&self, share: ShareNumber) -> u64 {
+        let time = kernel::time_used(SHARES, share.get());
+        must(time.map(drop));
+        time.unwrap_or(0)
     }
 
     fn start(&mut self, place: Place, start: StartAddress, stack: u64, argument: u64) {

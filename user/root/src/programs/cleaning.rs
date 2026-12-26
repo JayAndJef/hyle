@@ -84,7 +84,8 @@ impl Programs<'_> {
     ///   root program, its ports, its interrupts and its Notification.
     /// - It ends the services of one program, and destroys its Endpoint and its objects.
     /// - It forgets 64 connections of clients.
-    /// - It does one step of [`MemoryServer::end`], which is at most 256 Pages.
+    /// - It does one step of [`MemoryServer::end`], which is at most 256 Pages. With the last one, it
+    ///   also ends the share of the processor's time.
     /// - It signals 64 programs that have watched one, and gives its creator the result.
     pub fn step(
         &mut self,
@@ -282,8 +283,9 @@ impl Programs<'_> {
                 if !outside.memory.end(outside.machine, place) {
                     return;
                 }
-                // From here on, `init` can permit others to use it.
+                // From here on, `init` can permit others to use it, and give others the time.
                 self.table.remove_grants(place);
+                self.end_share(outside, place);
                 Phase::Watchers
             }
             Phase::Watchers => {

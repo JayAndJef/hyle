@@ -109,7 +109,8 @@ For a PageTable or AddressSpace, the mark goes into the second half, which the p
 | `calls.rs` | Turning the registers of a system call into an operation, and its result into a number | No |
 | `boot.rs` | Which RAM becomes what at boot: arithmetic only | No |
 | `elf.rs` | Reading the file of the first program | No |
-| `machine.rs`, `thread.rs`, `paging.rs` | [Threads and address spaces](threads.md) | No |
+| `machine.rs`, `thread.rs`, `queue.rs`, `ring.rs`, `paging.rs`, `clock.rs` | [Threads and address spaces](threads.md) | No |
+| `share.rs`, `request.rs` | [Processor time](processor-time.md) | No |
 | `message.rs` | [Messages](messages.md) | No |
 | `device.rs`, `acpi.rs`, `bytes.rs` | [Devices](devices.md) | No |
 | `invariants.rs` | `check_all` | No |

@@ -36,7 +36,7 @@ use kcore::ops::{BootObject, Budget, Core, Progress};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
-use machine::{BootSpace, X86, fill_boot_tables};
+use machine::{BootSpace, Charge, X86, fill_boot_tables};
 use mem::Ram;
 use wires::{interrupt, sources};
 

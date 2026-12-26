@@ -11,7 +11,7 @@ use kcore::cap::Rights;
 
 use super::{Capability, Held, Kind, Model, SLOT};
 use crate::common::device::{PORTS, Work, fitting};
-use crate::common::wires::{FIRST_MESSAGE, INTERRUPTS, Wire, wire};
+use crate::common::wires::{FIRST_MESSAGE, INTERRUPTS, TIMER, Wire, wire};
 
 /// What the kernel knows about interrupts besides the connections.
 #[derive(Clone, Debug, Default)]
@@ -25,6 +25,17 @@ pub(super) struct Lines {
     /// The lines that are switched on. This is what the hardware does with the work
     /// that the kernel is asked for. All are off at first.
     on: BTreeSet<u64>,
+    /// How many ticks must still pass until the timer signals, if somebody has asked for
+    /// that.
+    pub(super) timer: Option<u64>,
+}
+
+/// "asks for one signal, at the earliest after this time": the smallest number of ticks
+/// that take at least so long. "The longest time is one hour."
+fn ticks_for(nanoseconds: u64, per_second: u64) -> u64 {
+    let hour = 3_600_000_000_000;
+    let product = u128::from(nanoseconds.min(hour)) * u128::from(per_second);
+    u64::try_from(product.div_ceil(1_000_000_000)).unwrap()
 }
 
 /// Reports whether the numbers `first` to `first + count - 1` all lie in a range.
@@ -70,9 +81,41 @@ impl Model {
         self.cap(self.connection_slot(number)?)
     }
 
-    /// Reports whether any interrupt is connected.
+    /// Reports whether any interrupt is connected. "The timer counts only while a time is
+    /// running that somebody has asked for."
     pub fn has_connection(&self) -> bool {
-        (0..INTERRUPTS).any(|number| self.connection(number).is_some())
+        let is_silent = |number| number == TIMER && self.lines.timer.is_none();
+        (0..INTERRUPTS).any(|number| self.connection(number).is_some() && !is_silent(number))
+    }
+
+    /// Returns how many ticks must still pass until the timer signals.
+    pub fn timer(&self) -> Option<u64> {
+        self.lines.timer
+    }
+
+    /// Returns the time until the kernel must look again. "It comes when the kernel is
+    /// entered next, which the timer brings about": also while nobody runs.
+    pub(super) fn time_left(&self) -> Option<u64> {
+        let turn = self.current().and_then(|thread| self.thread(thread)?.left);
+        [turn, self.lines.timer].into_iter().flatten().min()
+    }
+
+    /// Lets time pass. "The signal goes to the Notification that is connected when the time
+    /// is over. If there is none, no signal comes, also not after a later `bind`."
+    pub(super) fn time_passes(&mut self, ticks: u64) {
+        let Some(left) = self.lines.timer else {
+            return;
+        };
+        self.lines.timer = Some(left.saturating_sub(ticks)).filter(|left| *left > 0);
+        if self.lines.timer.is_some() {
+            return;
+        }
+        if self.connection(TIMER).is_some() {
+            self.happened("the time is over".to_owned());
+            self.signal_connection(TIMER);
+        } else {
+            self.happened("the time is over without a connection".to_owned());
+        }
     }
 
     /// Reports whether a driver has heard of this interrupt and must acknowledge it.
@@ -88,11 +131,12 @@ impl Model {
         match wire(number) {
             Wire::Missing => false,
             Wire::StaysActive => !(self.is_waiting(number) && self.connection(number).is_some()),
-            Wire::Changes | Wire::Message => true,
+            // Any device that sends messages can send one with the number of the timer.
+            Wire::Changes | Wire::Message | Wire::Timer => true,
         }
     }
 
-    /// Makes one of the calls 22 to 27 for the current Thread.
+    /// Makes one of the calls 22 to 28 for the current Thread.
     pub(super) fn device_call(&mut self, caller: u64, number: u64) -> Result<Option<Work>, Error> {
         let format = self.rules.format;
         let registers = self.threads[&caller].registers;
@@ -147,7 +191,7 @@ impl Model {
                 if !lies_in(second, 1, cap.range.unwrap()) {
                     return Err(Error::OutOfRange);
                 }
-                if second < FIRST_MESSAGE {
+                if !(FIRST_MESSAGE..TIMER).contains(&second) {
                     return Err(Error::InvalidInterrupt);
                 }
                 let (address, value) = self.rules.message;
@@ -172,6 +216,25 @@ impl Model {
                     let value = fitting(fourth, size);
                     Work::Out { port, size, value }
                 }))
+            }
+            // set_timer(interrupts, number, nanoseconds)
+            28 => {
+                let slot = self.named(caller, first)?;
+                self.usable_interrupt(slot, second)?;
+                if second != TIMER {
+                    return Err(Error::InvalidInterrupt);
+                }
+                let ticks = ticks_for(third, self.rules.ticks_per_second);
+                let old = self.lines.timer;
+                self.lines.timer = (third > 0).then_some(ticks);
+                let does = match (old, third) {
+                    (None, 0) => "finds no time to end",
+                    (Some(_), 0) => "ends a time",
+                    (None, _) => "starts a time",
+                    (Some(_), _) => "replaces a time",
+                };
+                self.happened(format!("set_timer {does}"));
+                Ok(None)
             }
             other => panic!("the model does not know call {other}"),
         }
@@ -254,6 +317,11 @@ impl Model {
     /// must be masked.
     pub fn interrupt(&mut self, number: u64) -> bool {
         let wire = wire(number);
+        if wire == Wire::Timer {
+            // "each `set_timer` brings at most one signal", whatever a device sends.
+            self.happened("a device sends the number of the timer".to_owned());
+            return false;
+        }
         let is_masked = if self.connection(number).is_none() {
             self.happened(format!("{wire:?} comes without a connection"));
             // "Without a connection, a line is switched off, and a message is ignored."
@@ -361,7 +429,7 @@ impl Model {
             let silent = match wire(number) {
                 Wire::StaysActive => self.is_waiting(number),
                 Wire::Changes => self.lines.again.contains(&number),
-                Wire::Missing | Wire::Message => false,
+                Wire::Missing | Wire::Message | Wire::Timer => false,
             };
             let on = self.lines.on.contains(&number);
             if on == silent || (silent && !self.is_waiting(number)) {

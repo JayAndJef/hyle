@@ -11,6 +11,7 @@ use kcore::device::{DeviceWork, Interrupt};
 use kcore::machine::PROGRAM_END;
 use kcore::ops::{Budget, Core, Progress};
 
+use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::debug_exit::{self, exit};
 use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe, fault_words};
 use crate::arch::x86_64::io_apic::IoApics;
@@ -32,10 +33,12 @@ struct State {
     loaded: PhysAddr,
     /// A top page table without any program.
     kernel_table: PhysAddr,
-    /// The length of a turn, in units of the timer.
+    /// The length of a turn, in ticks of the clock.
     turn: u64,
-    /// The time that programs have used since the last [`Core::sweep`].
-    since_sweep: u64,
+    /// The time, and the timer.
+    clock: KernelClock,
+    /// When [`State::sweep_sometimes`] last emptied something.
+    swept: u64,
     /// The interrupt controllers for devices.
     io_apics: IoApics,
     /// The registers for floating point and vectors.
@@ -59,10 +62,14 @@ pub fn start(booted: Booted) -> Registers {
         loaded: booted.kernel_table,
         kernel_table: booted.kernel_table,
         turn: booted.turn,
-        since_sweep: 0,
+        clock: booted.clock,
+        swept: 0,
         io_apics: booted.io_apics,
         vectors: booted.vectors,
     });
+    // Boot took a while. The first Thread does not pay for that.
+    let now = state.clock.now();
+    state.core.advance(now);
     state.choose()
 }
 
@@ -98,12 +105,12 @@ pub extern "C" fn enter(registers: &mut Registers) {
     };
     let words = returnable(*registers).to_words(cpu::bases());
     state.core.save_registers(&words);
-    let used = apic::elapsed();
+    let now = state.clock.now();
     // Before the cause is handled: a Thread that starts to wait is not the
     // current one any more, and would get its time for nothing.
-    state.core.charge(used);
+    state.core.advance(now);
     state.handle(registers);
-    state.sweep_sometimes(used);
+    state.sweep_sometimes(now);
     *registers = state.choose();
 }
 
@@ -129,8 +136,8 @@ impl State {
     /// Handles an interrupt with this number for the CPU.
     fn handle_interrupt(&mut self, vector: u64) {
         match vector {
-            // The time that has passed is handled after every entry.
-            apic::TIMER => {}
+            // The time that has passed is handled at every entry.
+            apic::TIMER => self.clock.fired(),
             // A false one must not be acknowledged.
             apic::SPURIOUS => return apic::acknowledge_if_real(),
             _ => {
@@ -168,15 +175,14 @@ impl State {
         }
     }
 
-    /// Empties some slots of dying containers, once for each turn's worth of time
-    /// that programs have used.
+    /// Empties some slots of dying containers, if a whole turn has passed since the last
+    /// time.
     ///
-    /// This must not wait for the timer: it never fires if every Thread gives up
+    /// This must not wait for the end of a turn: there is none if every Thread gives up
     /// its turn early.
-    fn sweep_sometimes(&mut self, used: u64) {
-        self.since_sweep += used;
-        if self.since_sweep >= self.turn {
-            self.since_sweep = 0;
+    fn sweep_sometimes(&mut self, now: u64) {
+        if now - self.swept >= self.turn {
+            self.swept = now;
             // What is left is emptied on later occasions.
             let (Progress::Done | Progress::Unfinished) = self.core.sweep(&mut Budget::new(STEPS));
         }
@@ -196,22 +202,14 @@ impl State {
         };
         self.vectors.exchange(&mut self.core);
         self.load_address_space();
-        self.set_timer();
+        // This comes for every Thread that is about to run, because the turn of this one
+        // can end earlier than that of the last one. And a call can have asked for a
+        // signal of the timer.
+        self.clock.arm(self.core.deadline());
         let (registers, bases) = Registers::from_words(&words);
         cpu::clear_segments();
         cpu::set_bases(bases);
         registers
-    }
-
-    /// Makes the timer fire at the end of the current Thread's turn.
-    fn set_timer(&self) {
-        // The timer goes on by itself if the same Thread continues. Setting it
-        // again each time would lose a part of a unit.
-        if let Some(time) = self.core.time_left()
-            && time != apic::last_shown()
-        {
-            apic::set_timer_again(time);
-        }
     }
 
     /// Does something that can wake a Thread, while none can run: empties dying
@@ -225,6 +223,9 @@ impl State {
             report!("ERROR no Thread is left to run");
             exit(debug_exit::Outcome::Failure);
         }
+        // No turn can end now, but a program may wait for the timer. And if the timer is
+        // the clock, it must always run.
+        self.clock.arm(self.core.deadline());
         // A device must not have to wait until everything is empty.
         let interrupt = if is_clean {
             Some(halt::until_interrupt())
@@ -234,9 +235,9 @@ impl State {
         if let Some(vector) = interrupt {
             self.handle_interrupt(vector);
         }
-        // Nobody pays for this time. But the timer may have run out meanwhile, so the
-        // kernel must know what it shows now.
-        apic::elapsed();
+        // No Thread is current, so nobody pays for this time.
+        let now = self.clock.now();
+        self.core.advance(now);
     }
 
     /// Makes the CPU use the page tables of the current Thread, and forget old

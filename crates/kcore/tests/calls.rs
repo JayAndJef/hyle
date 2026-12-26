@@ -35,7 +35,7 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 
 use device::{PORTS, Work};
-use machine::{ADDRESS, BootSpace, ODD, X86, fill_boot_tables};
+use machine::{ADDRESS, BootSpace, Charge, ODD, X86, fill_boot_tables};
 use mem::Ram;
 use wires::{INTERRUPTS, Wire, interrupt, sources, wire};
 
@@ -66,6 +66,7 @@ const ACKNOWLEDGE: u64 = 24;
 const MESSAGE_OF: u64 = 25;
 const PORT_IN: u64 = 26;
 const PORT_OUT: u64 = 27;
+const SET_TIMER: u64 = 28;
 
 const SUCCESS: Outcome = Outcome::Return(0);
 const INVALID_CALL: Outcome = Outcome::Return(1);
@@ -458,7 +459,7 @@ fn unknown_numbers_are_refused() {
     let mut os = Os::boot();
     // The two debug calls belong to another crate.
     let debug = [0xd000, 0xd001];
-    let others = [0, 28, 1 << 32 | DELETE, u64::MAX];
+    let others = [0, 32, 1 << 32 | DELETE, u64::MAX];
     for number in debug.into_iter().chain(others) {
         os.fails(number, &[2, 3, 4, 5, 6], INVALID_CALL);
     }
@@ -596,7 +597,7 @@ fn a_caller_without_a_table_can_name_nothing() {
         os.fails(RETYPE, &[name, PAGE, 0, 1, name], EMPTY_SLOT);
     }
     os.fails(RETYPE, &[4, 9, 0, 1, 10], INVALID_TYPE);
-    os.fails(28, &[4], INVALID_CALL);
+    os.fails(32, &[4], INVALID_CALL);
 }
 
 // Calls that end their caller.
@@ -1964,7 +1965,7 @@ fn demand(os: &mut Os, number: u64, arguments: &[u64], result: u64, work: Option
     has_registers(os, caller, registers);
 }
 
-/// abi.md, "Calls": the numbers 22 to 27 and the order of their arguments. The work is
+/// abi.md, "Calls": the numbers 22 to 28 and the order of their arguments. The work is
 /// what `docs/design/devices.md` lists.
 #[test]
 fn the_calls_about_devices_leave_work_for_the_kernel() {
@@ -2000,7 +2001,12 @@ fn the_calls_about_devices_leave_work_for_the_kernel() {
         // No other call leaves work.
         demand(&mut os, COPY, &[10, 13, 7, 0], 0, None);
         demand(&mut os, SIGNAL, &[13], 0, None);
+        demand(&mut os, BIND, &[ALL_INTERRUPTS, 176, 10], 0, None);
+        demand(&mut os, SET_TIMER, &[ALL_INTERRUPTS, 176, 1], 0, None);
+        demand(&mut os, ACKNOWLEDGE, &[ALL_INTERRUPTS, 176], 0, None);
+        demand(&mut os, SET_TIMER, &[ALL_INTERRUPTS, 176, 0], 0, None);
         assert_eq!(MESSAGE_OF, abi::number::MESSAGE_OF);
+        assert_eq!(SET_TIMER, abi::number::SET_TIMER);
     }
 }
 
@@ -2056,27 +2062,34 @@ fn the_calls_about_devices_report_errors_in_order() {
         (NARROW, [through_empty, past, u64::MAX, 1], empty_slot),
         (NARROW, [1, past, u64::MAX, 1], invalid_slot),
         (NARROW, [1, 1, u64::MAX, 1], wrong_kind),
-        (NARROW, [all, 1, 176, 1], out_of_range),
-        (NARROW, [all, 1, 175, 1], slot_in_use),
-        (BIND, [past, 176, through_empty, 0], invalid_slot),
-        (BIND, [through_empty, 176, past, 0], empty_slot),
-        (BIND, [1, 176, past, 0], invalid_slot),
-        (BIND, [1, 176, 20, 0], wrong_kind),
-        (BIND, [all, 176, 20, 0], out_of_range),
+        (NARROW, [all, 1, 177, 1], out_of_range),
+        (NARROW, [all, 1, 176, 1], slot_in_use),
+        (BIND, [past, 177, through_empty, 0], invalid_slot),
+        (BIND, [through_empty, 177, past, 0], empty_slot),
+        (BIND, [1, 177, past, 0], invalid_slot),
+        (BIND, [1, 177, 20, 0], wrong_kind),
+        (BIND, [all, 177, 20, 0], out_of_range),
         (BIND, [all, 2, 20, 0], invalid_interrupt),
         (BIND, [all, 1, 20, 0], empty_slot),
         (BIND, [all, 1, 1, 0], wrong_kind),
         (BIND, [all, 1, 11, 0], missing_right),
-        (ACKNOWLEDGE, [past, 176, 0, 0], invalid_slot),
-        (ACKNOWLEDGE, [20, 176, 0, 0], empty_slot),
-        (ACKNOWLEDGE, [1, 176, 0, 0], wrong_kind),
-        (ACKNOWLEDGE, [all, 176, 0, 0], out_of_range),
+        (ACKNOWLEDGE, [past, 177, 0, 0], invalid_slot),
+        (ACKNOWLEDGE, [20, 177, 0, 0], empty_slot),
+        (ACKNOWLEDGE, [1, 177, 0, 0], wrong_kind),
+        (ACKNOWLEDGE, [all, 177, 0, 0], out_of_range),
         (ACKNOWLEDGE, [all, 2, 0, 0], invalid_interrupt),
-        (MESSAGE_OF, [past, 176, 0, 0], invalid_slot),
-        (MESSAGE_OF, [20, 176, 0, 0], empty_slot),
-        (MESSAGE_OF, [1, 176, 0, 0], wrong_kind),
-        (MESSAGE_OF, [all, 176, 0, 0], out_of_range),
+        (MESSAGE_OF, [past, 177, 0, 0], invalid_slot),
+        (MESSAGE_OF, [20, 177, 0, 0], empty_slot),
+        (MESSAGE_OF, [1, 177, 0, 0], wrong_kind),
+        (MESSAGE_OF, [all, 177, 0, 0], out_of_range),
         (MESSAGE_OF, [all, 1, 0, 0], invalid_interrupt),
+        (MESSAGE_OF, [all, 176, 0, 0], invalid_interrupt),
+        (SET_TIMER, [past, 177, 0, 0], invalid_slot),
+        (SET_TIMER, [20, 177, 0, 0], empty_slot),
+        (SET_TIMER, [1, 177, 0, 0], wrong_kind),
+        (SET_TIMER, [all, 177, 0, 0], out_of_range),
+        (SET_TIMER, [all, 1, 1000, 0], invalid_interrupt),
+        (SET_TIMER, [all, 175, 1000, 0], invalid_interrupt),
         (PORT_IN, [past, PORTS, 3, 0], invalid_size),
         (PORT_IN, [past, PORTS, 4, 0], invalid_slot),
         (PORT_IN, [all, PORTS, 4, 0], wrong_kind),
@@ -2092,7 +2105,7 @@ fn the_calls_about_devices_report_errors_in_order() {
     }
     // Without a table, nothing can be found, and wrong numbers still come first.
     os.succeeds(REVOKE, &[1]);
-    for number in NARROW..=PORT_OUT {
+    for number in NARROW..=SET_TIMER {
         demand(&mut os, number, &[all, 1, 1, 1], empty_slot, None);
     }
     demand(&mut os, NARROW, &[all, 1, 1, 0], invalid_count, None);
@@ -2130,7 +2143,7 @@ fn the_operations_on_devices_can_be_called_directly() {
         [ALL_INTERRUPTS, ALL_PORTS, 10, 11, 12].map(|index| slot(&os, index));
     let core = &mut os.core;
     assert_eq!(core.narrow(all, part, 0, 0), Err(Error::InvalidCount));
-    assert_eq!(core.narrow(all, part, 176, 1), Err(Error::OutOfRange));
+    assert_eq!(core.narrow(all, part, 177, 1), Err(Error::OutOfRange));
     assert_eq!(core.narrow(all, part, 0, 21), Ok(()));
     let work = |done: Result<Option<DeviceWork>, Error>| done.map(|work| work.map(Work::from));
     let bound = core.bind(part, 1, Some(bell));
@@ -2326,7 +2339,7 @@ fn any_device_call() -> impl Strategy<Value = Event> {
     };
     let last = prop_oneof![4 => 0..5_u64, 2 => Just(13), 1 => any::<u64>()];
     (
-        NARROW..=PORT_OUT,
+        NARROW..=SET_TIMER,
         range,
         number(),
         number(),

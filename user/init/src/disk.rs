@@ -15,7 +15,7 @@ use protocol::{Failure, ProgramNumber};
 use runtime::root::RootCalls;
 
 use crate::plan::Program;
-use crate::{Init, Problem, System, Tries};
+use crate::{DISK_PATIENCE, Init, Problem, System};
 
 /// The maker of all virtio devices.
 const MAKER: u16 = 0x1af4;
@@ -45,7 +45,6 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
     /// Starts the driver of the disk. If there was one before, the disk is reset first. Without
     /// a disk, it only notes that.
     pub(crate) fn start_disk(&mut self) -> Result<(), Problem> {
-        self.settle_for(Program::Pci);
         let place = match &self.disk.found {
             Some(found) => found.place,
             None => {
@@ -62,7 +61,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         }
         self.start(Program::Disk)?;
         // `files` connects at once, or never.
-        self.wait_for(Program::Disk, Tries::DISK);
+        self.wait_for(Program::Disk, DISK_PATIENCE);
         Ok(())
     }
 

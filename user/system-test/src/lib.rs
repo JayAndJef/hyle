@@ -136,6 +136,8 @@ pub enum Order {
     UseDevicePages,
     /// Reads the settings of the first PCI device, which lie at this address.
     ReadPci(u64),
+    /// Computes without end.
+    Compute,
     /// Uses AVX-512, and ends with 0 if the registers hold what was put there.
     UseAvx512,
 }
@@ -185,6 +187,7 @@ impl Order {
             Self::BindNothing => (35, 0),
             Self::UseDevicePages => (36, 0),
             Self::ReadPci(address) => (37, address),
+            Self::Compute => (38, 0),
         };
         number | (parameter << PARAMETER)
     }
@@ -231,6 +234,7 @@ impl Order {
             35 => Self::BindNothing,
             36 => Self::UseDevicePages,
             37 => Self::ReadPci(parameter),
+            38 => Self::Compute,
             _ => return None,
         })
     }

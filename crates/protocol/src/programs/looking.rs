@@ -3,6 +3,8 @@
 use crate::badge::ProgramNumber;
 use crate::memory::{DEVICE_END, DeviceAddress, DeviceRange, PAGE_SIZE};
 
+use super::Amount;
+
 /// Which bits of a pixel hold one colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Colour {
@@ -266,6 +268,36 @@ impl Overview {
             programs,
             places,
         })
+    }
+}
+
+/// The share of the processor's time that a program uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimeNote {
+    /// The program that has got the share: the one that was asked for, or one above it.
+    pub owner: ProgramNumber,
+    /// How much of the time the share has.
+    pub amount: Amount,
+    /// How long all programs with this share have run since it was given, in nanoseconds.
+    pub nanoseconds: u64,
+}
+
+impl TimeNote {
+    /// Returns the four words of the answer.
+    pub(super) const fn words(&self) -> [u64; 4] {
+        [self.owner.get(), self.amount.get(), self.nanoseconds, 0]
+    }
+
+    /// Undoes [`TimeNote::words`]. The last word is 0.
+    pub(super) const fn from_words([owner, amount, nanoseconds]: [u64; 3]) -> Option<Self> {
+        match (ProgramNumber::new(owner), Amount::new(amount)) {
+            (Some(owner), Some(amount)) => Some(Self {
+                owner,
+                amount,
+                nanoseconds,
+            }),
+            _ => None,
+        }
     }
 }
 

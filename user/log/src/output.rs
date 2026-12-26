@@ -9,7 +9,8 @@ use protocol::ProgramNumber;
 ///
 /// A byte takes 87 millionths of a second, so the longest line with its number takes about
 /// 13 thousandths. Asking takes the kernel and the device about one millionth, so there is
-/// time for about 15 such lines. No program with a lower priority runs meanwhile.
+/// time for about 15 such lines. Programs with a lower priority
+/// run meanwhile only if the server has used up its share of the time.
 pub const TRIES: u32 = 200_000;
 
 /// A serial port. The binary has the real one, and tests have one that keeps each byte.
@@ -63,8 +64,8 @@ impl<P: Port> Output<P> {
     /// Ends the line in which the port may be, and then lets `line` send its bytes.
     ///
     /// After the port was stuck, it gets one chance before each further line. If it is still
-    /// stuck, the whole line is lost at once, because no program with a lower priority runs
-    /// while the server waits.
+    /// stuck, the whole line is lost at once, because waiting uses up the server's share of the
+    /// time, and keeps programs with a lower priority from running.
     fn write(&mut self, line: impl FnOnce(&mut Bytes<'_, P>) -> fmt::Result) {
         if self.is_stuck && !self.port.can_take() {
             return;

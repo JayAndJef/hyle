@@ -28,6 +28,8 @@ pub enum Reason {
     WrongValue,
     /// All shares of the memory together are more than 1.
     TooManyShares,
+    /// All amounts of the processor's time together are more than 920 thousandths.
+    TooMuchTime,
     /// A program would not have a lower priority than a server that it uses.
     WrongOrder,
 }
@@ -42,6 +44,7 @@ impl fmt::Display for Reason {
             Self::UnknownName => "unknown name",
             Self::WrongValue => "wrong value",
             Self::TooManyShares => "all shares of the memory together are more than 1",
+            Self::TooMuchTime => "all amounts of the time together are more than 920 thousandths",
             Self::WrongOrder => "a program needs a lower priority than each server that it uses",
         })
     }

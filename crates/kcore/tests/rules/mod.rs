@@ -38,6 +38,7 @@ mod sending;
 mod signals;
 mod start;
 mod threads;
+mod timer;
 mod turns;
 mod vectors;
 mod waking;

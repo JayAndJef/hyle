@@ -22,7 +22,7 @@ fn message(label: u64, words: [u64; 4]) -> Message {
 fn describe_names_the_protocol_and_its_version() {
     let mut world = World::new();
     let answer = world.send(1, 0x2_0000, [0; 4]);
-    assert_eq!(answer, Message::success([2, 3, 0, 0]));
+    assert_eq!(answer, Message::success([2, 4, 0, 0]));
     // The memory server speaks another one, at the same Endpoint.
     let answer = world.send(1, 0x1_0000, [0; 4]);
     assert_eq!(answer, Message::success([1, 3, 0, 0]));
@@ -42,7 +42,7 @@ fn other_labels_are_unknown_operations() {
         0x2_0001,
         0x2_000f,
         0x2_001e,
-        0x2_002e,
+        0x2_0030,
         0x3_0000,
         0x1_0002_0000,
         u64::MAX,
@@ -60,7 +60,7 @@ fn words_that_are_not_used_have_to_be_0() {
     // The number of words that each operation uses, from 16 to 29.
     let used = [3, 4, 4, 3, 1, 1, 1, 1, 3, 3, 3, 0, 1, 0];
     let others = [(0x2_001f, 3), (0x2_0020, 1), (0x2_0021, 2)];
-    let newer = [0, 3, 4, 1, 1, 1, 0, 0, 1, 0, 1, 1];
+    let newer = [0, 3, 4, 1, 1, 1, 0, 0, 1, 0, 1, 1, 2, 1];
     let newer = (0x2_0022..)
         .zip(newer)
         .chain([(0x1_0015, 3), (0x1_0016, 2)]);

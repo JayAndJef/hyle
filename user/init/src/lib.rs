@@ -18,8 +18,11 @@
 //!
 //! **To give a terminal to a new program, `init` has to ask `screen`,** which must have offered
 //! its service by then. With `connect_later`, `init` would wait for ever if `screen` crashes
-//! before that. So it waits until all programs with a higher priority have nothing to do, see
-//! [`System::settle`], and then a service that is not there is a failure.
+//! before that. So it tries to connect again and again, and lets the server work in between.
+//! [`Program::waits_for`] says who has to wait for whom.
+//!
+//! A priority is not enough for this. A server with a high one starts first, but when its share
+//! of the processor's time is used up, all others come before it.
 //!
 //! **Files come first,** because the settings of the user are in one. So everything after
 //! `files` in the list waits until `init` has read them, or until `files` is given up.
@@ -43,10 +46,13 @@ use abi::SlotName;
 use archive::Archive;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::memory::{DeviceRange, Limit};
-use protocol::programs::{Ending, Interrupt, PciArea, PortRange, Priority, Screen};
+use protocol::programs::{Amount, Ending, Interrupt, PciArea, PortRange, Priority, Screen};
 use protocol::start_page::{Stream, Streams};
 use protocol::terminal::{INPUT, OUTPUT, TerminalNumber};
-use protocol::{Error, Failure, Name, ProgramNumber, clock, disk as disk_service, files, screen};
+use protocol::{
+    Error, Failure, Name, ProgramNumber, clock, disk as disk_service, files, keyboard, log, pci,
+    screen, terminal,
+};
 use runtime::calls::SystemCalls;
 use runtime::files::Files;
 use runtime::links::Links;
@@ -108,7 +114,8 @@ pub trait System {
     /// Returns how many thousandths of a second have passed since any fixed moment.
     fn milliseconds(&mut self) -> u64;
 
-    /// Waits until no program with this priority or a higher one can go on by itself.
+    /// Waits until no program with this priority or a higher one can go on by itself. Those
+    /// whose share of the processor's time is used up do not count.
     fn settle(&mut self, priority: u64);
 
     /// Lets all programs with this priority or a higher one work for so many thousandths of a
@@ -116,17 +123,13 @@ pub trait System {
     fn pause(&mut self, milliseconds: u64, priority: u64);
 }
 
-/// How often `init` looks whether a server offers its service, with [`PAUSE`] in between.
-#[derive(Clone, Copy, Debug)]
-struct Tries(u32);
+/// How many thousandths of a second `init` waits for the driver of the disk. It offers its
+/// service before it does anything else.
+const DISK_PATIENCE: u64 = 5_000;
 
-impl Tries {
-    /// For the driver of the disk: 5 seconds. It offers its service before it does anything else.
-    const DISK: Self = Self(500);
-
-    /// For `files`: 30 seconds. It looks through the disk first, which can also be broken.
-    const FILES: Self = Self(3_000);
-}
+/// The same for every other server. `files` looks through the disk first, which can also be
+/// broken.
+const PATIENCE: u64 = 30_000;
 
 /// How many thousandths of a second pass between two tries.
 const PAUSE: u64 = 10;
@@ -136,6 +139,8 @@ const PAUSE: u64 = 10;
 struct State {
     /// Its number, if it runs.
     number: Option<ProgramNumber>,
+    /// Whether `init` has waited for its service, also if that was in vain.
+    was_awaited: bool,
     /// When it has crashed.
     crashes: Crashes,
     /// Whether `init` does not start it any more.
@@ -223,6 +228,9 @@ pub struct Init<'a, S, C = SystemCalls> {
     /// Shells that have ended. If one of them has never asked `files` for anything, an admission
     /// is left there.
     left: Vec<ProgramNumber>,
+    /// Whether a program has ended since the start of the present round. The root program names
+    /// each one only once, so there must be another round for it.
+    has_lost: bool,
     /// What has happened, until there is a log server to write it down.
     messages: VecDeque<String>,
 }
@@ -261,6 +269,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             clock_has_zone: false,
             home: TOP,
             left: Vec::new(),
+            has_lost: false,
             messages: VecDeque::new(),
         };
         init.note_all(&mistakes);
@@ -291,13 +300,15 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     pub fn step(&mut self) {
         loop {
             self.look_who_has_ended();
-            let has_failed = self.start_all();
+            self.has_lost = false;
+            // `init` itself asks the last two. This also fails if anybody else has ended meanwhile.
+            let has_failed = self.start_all() || !self.await_all(&[Program::Log, Program::Clock]);
             self.set_zone();
             self.write_messages();
             if !has_failed {
                 return;
             }
-            // It has crashed or was refused something. Each round counts, so this ends.
+            // Somebody has crashed or was refused something. Each round counts, so this ends.
         }
     }
 
@@ -321,8 +332,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if self.number(Program::Log).is_none() {
             return;
         }
-        // It connects again by itself, but the new server must have offered its service.
-        self.settle_for(Program::Log);
+        // It connects again by itself.
         let log = Log::with_calls(self.root.calls());
         while let Some(message) = self.messages.front() {
             // If the log server has ended, `next_gone` will name it. The new one gets the rest.
@@ -389,6 +399,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 continue;
             };
             self.forget(program, number);
+            self.has_lost = true;
             self.note(&format!("{} has {}", name_of(program), describe(ending)));
             if is_crash(program, ending) {
                 self.count_crash(program);
@@ -401,6 +412,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     fn forget(&mut self, program: Program, number: ProgramNumber) {
         if let Some(state) = self.state_mut(program) {
             state.number = None;
+            state.was_awaited = false;
         }
         if let Some(name) = program.name() {
             self.links.reset(name);
@@ -488,8 +500,6 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
 
     /// Starts every program that does not run and could. Returns whether one has failed.
     fn start_all(&mut self) -> bool {
-        // Those after which `init` has started nobody yet need not be waited for.
-        let mut last_priority = None;
         for program in Program::ALL {
             if program.waits_for_settings() && self.user.is_none() {
                 // `files` is given up, or it would have run by now.
@@ -504,13 +514,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             if !is_wanted || self.lacks_a_server(program) {
                 continue;
             }
-            // Before `init` asks the servers of this program.
-            if matches!(program, Program::Terminal(_) | Program::Shell(_)) {
-                let priority = self.priority(program).saturating_add(1);
-                if last_priority != Some(priority) {
-                    self.system.settle(priority);
-                    last_priority = Some(priority);
-                }
+            let mut servers = Program::ALL.to_vec();
+            servers.retain(|other| program.waits_for(*other));
+            if !self.await_all(&servers) {
+                return true;
             }
             let result = match program {
                 Program::Disk => self.start_disk(),
@@ -665,6 +672,11 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             root.set_name(number, name)?;
         }
         if let Some(entry) = self.resources(program) {
+            // Each program that had this share before is cleaned up, because `init` always waits
+            // for its end. So the time is free again.
+            if let Some(time) = entry.time {
+                root.give_share(number, Amount::new(time).ok_or(Failure::Malformed)?)?;
+            }
             if let Some(ports) = entry.ports {
                 let range = PortRange::new(ports.first(), ports.count());
                 root.give_ports(number, range.ok_or(Failure::Malformed)?)?;
@@ -733,7 +745,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Waits for `files`, fills `/bin`, and reads the settings of the user. Returns whether
     /// `files` still runs.
     fn prepare_files(&mut self) -> bool {
-        if !self.wait_for(Program::Files, Tries::FILES) {
+        if !self.wait_for(Program::Files, PATIENCE) {
             if let Some(number) = self.number(Program::Files) {
                 self.stop(number);
                 self.note("ERROR files does not answer, and was stopped");
@@ -767,12 +779,41 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         self.files.is_prepared
     }
 
-    /// Waits until a server offers its service. Returns `false` if it ends before that, or takes
-    /// too long.
-    fn wait_for(&mut self, program: Program, tries: Tries) -> bool {
+    /// Waits until each of these servers offers its service, if it runs. Returns `false` if any
+    /// program has ended meanwhile. Then it must be started again before anything else: without
+    /// `disk`, for example, nobody may ask `files`.
+    ///
+    /// It waits only once for each. If one takes too long, `init` goes on, and what it asks the
+    /// server for fails. Otherwise a server that hangs would keep it for minutes.
+    fn await_all(&mut self, servers: &[Program]) -> bool {
+        for server in servers {
+            let is_new = self
+                .state(*server)
+                .is_some_and(|state| state.number.is_some() && !state.was_awaited);
+            if !is_new {
+                continue;
+            }
+            if !self.wait_for(*server, PATIENCE) {
+                if self.number(*server).is_none() {
+                    return false;
+                }
+                let name = name_of(*server);
+                self.note(&format!("ERROR {name} does not answer"));
+            }
+            if let Some(state) = self.state_mut(*server) {
+                state.was_awaited = true;
+            }
+        }
+        !self.has_lost
+    }
+
+    /// Waits until a server offers its service, for so many thousandths of a second at most.
+    /// Returns `false` if it ends before that, or takes too long.
+    fn wait_for(&mut self, program: Program, patience: u64) -> bool {
         let priority = self.priority(program);
         self.system.settle(priority);
-        for _ in 0..tries.0 {
+        let end = self.system.milliseconds().saturating_add(patience);
+        loop {
             // This comes first. If the driver of the disk has ended, nobody may ask `files`.
             if !self.is_still_there(program) {
                 return false;
@@ -780,19 +821,31 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             if self.answers(program) {
                 return true;
             }
+            // By the clock, because a pause can take longer: a program that computes without end
+            // leaves `init` only a part of the time.
+            if self.system.milliseconds() >= end {
+                return false;
+            }
             self.system.pause(PAUSE, priority);
         }
-        false
     }
 
-    /// Returns whether `disk` or `files` answers.
+    /// Returns whether a server answers.
     fn answers(&self, program: Program) -> bool {
         let Ok(link) = self.link(program) else {
             return false;
         };
         match program {
+            Program::Log => link.ask(&log::Request::Describe).is_ok(),
+            Program::Clock => link.ask(&clock::Request::Describe).is_ok(),
+            Program::Pci => link.ask(&pci::Request::Describe).is_ok(),
             Program::Disk => link.ask(&disk_service::Request::Describe).is_ok(),
-            _ => link.ask(&files::Request::Describe).is_ok(),
+            Program::Files => link.ask(&files::Request::Describe).is_ok(),
+            Program::Keyboard => link.ask(&keyboard::Request::Describe).is_ok(),
+            Program::Screen => link.ask(&screen::Request::Describe).is_ok(),
+            Program::Terminal(_) => link.ask(&terminal::Request::Describe).is_ok(),
+            // Nobody waits for these.
+            Program::Pipes | Program::Power | Program::Shell(_) => false,
         }
     }
 
@@ -816,7 +869,6 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if self.clock_has_zone || self.number(Program::Clock).is_none() {
             return;
         }
-        self.settle_for(Program::Clock);
         let request = clock::Request::SetZone(zone);
         let result = self
             .link(Program::Clock)

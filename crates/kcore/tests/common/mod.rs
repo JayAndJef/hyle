@@ -283,8 +283,9 @@ pub const ACKNOWLEDGE: u64 = 24;
 pub const MESSAGE_OF: u64 = 25;
 pub const PORT_IN: u64 = 26;
 pub const PORT_OUT: u64 = 27;
+pub const SET_TIMER: u64 = 28;
 
-/// One of the calls 22 to 27, which are about devices and never wait. Slots are
+/// One of the calls 22 to 28, which are about devices and never wait. Slots are
 /// named as a program names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Demand {
@@ -323,6 +324,7 @@ impl Demand {
             MESSAGE_OF => "message_of",
             PORT_IN => "port_in",
             PORT_OUT => "port_out",
+            SET_TIMER => "set_timer",
             other => panic!("{other} is no call about devices"),
         }
     }

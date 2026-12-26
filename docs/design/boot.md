@@ -85,6 +85,8 @@ Interrupts are on while a program runs, and off in the kernel. Before the first 
 
 Programs read the time with `rdtsc`, which the processor allows them. The boot information says how fast this counter runs. The kernel gets the number in the same way as the speed of its timer: from the processor (`cpuid` leaf `0x15`), if that says all of it, and otherwise by measuring both in the same 10 ms of the old PC timer. As for the timer, the middle one of three results counts. A leaf that gives only a part is ignored.
 
+If the processor promises that this counter is steady, it is also [the clock of the kernel](threads.md#the-clock).
+
 ## Kernels for tests
 
 The feature `testing` of the `kernel` crate adds what only tests may do: the two debug calls, and the write to QEMU's exit port when the kernel stops. Without it, the kernel only halts then, because on a real computer another device could be at that port. The feature does not depend on the kind of build, so the tests run on a debug and on a release kernel.

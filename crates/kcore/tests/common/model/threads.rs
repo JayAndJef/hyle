@@ -8,6 +8,7 @@ use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 
 use super::{Capability, Held, Kind, Model, PAGE, SLOT};
 use crate::common::Deed;
+use crate::common::machine::LONG;
 
 /// "A Thread has a priority from 0 to 63."
 const HIGHEST: u64 = 63;
@@ -153,6 +154,8 @@ pub(super) struct Rules {
     pub(super) format: RegisterFormat,
     /// The address for interrupt messages, and the value for interrupt 0.
     pub(super) message: (u64, u64),
+    /// How often the clock ticks in a second.
+    pub(super) ticks_per_second: u64,
 }
 
 impl Rules {
@@ -161,6 +164,7 @@ impl Rules {
             turn: machine.turn,
             format: machine.registers,
             message: (machine.message_address, machine.first_vector),
+            ticks_per_second: machine.ticks_per_second,
         }
     }
 
@@ -274,6 +278,7 @@ impl Model {
                     let left = thread.left.unwrap();
                     thread.left = Some(left.saturating_sub(used.max(1)));
                 }
+                self.time_passes(used.min(LONG));
                 Ok(())
             }
             Deed::Save(registers) => {
@@ -341,7 +346,7 @@ impl Model {
         queue.push(address);
     }
 
-    fn leave_queue(&mut self, address: u64) {
+    pub(super) fn leave_queue(&mut self, address: u64) {
         for queue in self.queues.values_mut() {
             queue.retain(|other| *other != address);
         }
@@ -351,6 +356,7 @@ impl Model {
     /// Makes a Thread Stopped, whatever its state. If it waits, the wait ends, and
     /// `why` says for the tally what has happened.
     pub(super) fn halt(&mut self, address: u64, why: &str) {
+        self.end_request(address);
         self.end_wait(address, why);
         self.leave_queue(address);
         self.set_state(address, State::Stopped);
@@ -365,6 +371,8 @@ impl Model {
         thread.state = state;
         if state == State::Stopped {
             thread.left = None;
+            // "when somebody stops the caller or the server".
+            self.end_request(address);
         }
     }
 

@@ -86,7 +86,7 @@ fn every_number_up_to_175_can_be_given() {
     }
     let child = world.child(1);
     // Some of these would be fine with 8 or 32 bits.
-    for number in [176, 255, 256, 1 << 32, u64::MAX] {
+    for number in [177, 255, 256, 1 << 32, u64::MAX] {
         let answer = error_of(&mut world, 1, [child, number, 0, 0]);
         let expected = Error::InvalidArgument(Argument::Word2);
         assert_eq!(answer, Some(expected), "{number}");
@@ -101,19 +101,19 @@ fn give_interrupt_has_its_errors_in_order() {
     let new = world.child(creator);
     let own_running = world.spawn(1, &[]);
     let own = world.child(1);
-    for number in [1, 12, 0, 175] {
+    for number in [1, 12, 0, 176] {
         world.ok(1, give_interrupt(own, number));
     }
     let cases = [
         // The words count first, also for somebody other than `init`.
         (
             creator,
-            [99, 176, 0, 1],
+            [99, 177, 0, 1],
             Error::InvalidArgument(Argument::Unused),
         ),
         (
             creator,
-            [99, 176, 0, 0],
+            [99, 177, 0, 0],
             Error::InvalidArgument(Argument::Word2),
         ),
         // Then whose program it is, and whether it is new.
@@ -127,7 +127,7 @@ fn give_interrupt_has_its_errors_in_order() {
         (creator, [new, 1, 0, 0], Error::NotAllowed),
         // The program has this one already. That counts before the number of them.
         (1, [own, 1, 0, 0], Error::AlreadyExists),
-        (1, [own, 175, 0, 0], Error::AlreadyExists),
+        (1, [own, 176, 0, 0], Error::AlreadyExists),
         // A fifth one.
         (1, [own, 2, 0, 0], Error::LimitReached),
     ];
@@ -135,7 +135,7 @@ fn give_interrupt_has_its_errors_in_order() {
         let error = error_of(&mut world, program, words);
         assert_eq!(error, Some(expected), "{program} {words:?}");
     }
-    assert_eq!(world.seen().interrupts[&own], [1, 12, 0, 175]);
+    assert_eq!(world.seen().interrupts[&own], [1, 12, 0, 176]);
     // It is not new any more.
     world.ok(1, begin(own));
     for number in [1, 2] {

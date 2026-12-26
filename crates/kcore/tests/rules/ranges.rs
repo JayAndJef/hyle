@@ -32,7 +32,7 @@ fn ports(first: u64, count: u64) -> Capability {
 #[test]
 fn boot_hands_out_all_interrupts_and_ports() {
     check_devices(|os| {
-        assert_eq!(os.cap(at(INTERRUPTS)), interrupts(0, 176));
+        assert_eq!(os.cap(at(INTERRUPTS)), interrupts(0, 177));
         assert_eq!(os.cap(at(PORTS)), ports(0, 65_536));
         // The kernel's own table was made after them, and still comes before them.
         let table = CONNECTIONS + 64;
@@ -80,7 +80,7 @@ fn a_range_ends_where_its_numbers_end() {
     check_devices(|os| {
         driver_scene(os);
         let far = u64::MAX;
-        for (source, limit) in [(INTERRUPTS, 176), (PORTS, 65_536)] {
+        for (source, limit) in [(INTERRUPTS, 177), (PORTS, 65_536)] {
             for (first, count) in [
                 (0, 1),
                 (limit - 1, 1),
@@ -141,7 +141,7 @@ fn a_part_can_only_become_smaller() {
                 (106, 1),
                 (105, 2),
                 (0, 1),
-                (0, 176),
+                (0, 177),
                 (100, 8),
                 (0, 4),
             ] {
@@ -315,7 +315,7 @@ fn revoking_a_range_takes_back_all_parts() {
         assert_eq!(os.cap(at(SPARE + 1)), interrupts(0, 16));
         assert_eq!(os.revoke(own(INTERRUPTS)), Ok(()));
         assert!(os.is_empty(SPARE) && os.is_empty(SPARE + 1));
-        assert_eq!(os.cap(at(INTERRUPTS)), interrupts(0, 176));
+        assert_eq!(os.cap(at(INTERRUPTS)), interrupts(0, 177));
     });
 }
 

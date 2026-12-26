@@ -59,6 +59,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 /// Prepares everything, starts `init`, and then serves requests.
 fn main(info: &'static BootInfo) -> ! {
     assert_eq!(info.magic, BootInfo::MAGIC, "the kernel is a different one");
+    // Before the cleaner starts, which uses the same share.
+    real::take_own_share();
     let archive = window::archive(info);
     // More than `init` can ever get, because the root program needs some of it.
     let Some(limit) = Limit::new(all_pages(info)) else {

@@ -64,13 +64,13 @@ fn replacing_breaks(os: &Os, to: u64, from: u64, rules: &[u8]) {
     assert_eq!(os.check_all(), Ok(()), "after the change");
 }
 
-/// Rule 13: "A range of Interrupts lies within 0 to 175, one of Ports within 0 to 65,535,
+/// Rule 13: "A range of Interrupts lies within 0 to 176, one of Ports within 0 to 65,535,
 /// and neither is empty."
 #[test]
 #[cfg_attr(miri, ignore = "`check_all` takes Miri minutes, and it only reads")]
 fn an_impossible_range_breaks_rule_13() {
     on_core_with_devices(|os| {
-        for (slot, limit) in [(INTERRUPTS, 176), (PORTS, 65_536)] {
+        for (slot, limit) in [(INTERRUPTS, 177), (PORTS, 65_536)] {
             let count = word_with(os, at(slot), limit);
             for wrong in [0, limit + 1, 1 << 32, u64::MAX] {
                 breaks(os, count, wrong, &[13]);
@@ -225,7 +225,7 @@ fn a_connection_with_something_else_breaks_rule_25() {
     on_core_with_devices(|os| {
         driver_scene(os);
         connect(os, KEYBOARD, BADGED_BELL);
-        connect(os, 175, BELL);
+        connect(os, 176, BELL);
         assert_eq!(os.check_all(), Ok(()));
         // Copies into a slot of the table, so that everything else is right.
         make(os, Kind::Reply, 1, SPARE + 5);

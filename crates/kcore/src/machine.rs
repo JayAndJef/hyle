@@ -14,10 +14,10 @@ pub const REGISTERS: usize = 24;
 
 /// How many bytes of vector registers a Thread of 4,096 bytes has room for. The
 /// buffer that the kernel and the core exchange has this size.
-pub const VECTOR_BYTES: usize = 3520;
+pub const VECTOR_BYTES: usize = 3456;
 
 /// The same for a Thread of 2,048 bytes.
-const SMALL_VECTOR_BYTES: usize = 1472;
+const SMALL_VECTOR_BYTES: usize = 1408;
 
 /// The first address that programs cannot use.
 ///
@@ -38,7 +38,9 @@ pub struct Machine {
     pub registers: RegisterFormat,
     /// How the processor saves its registers for floating point and vectors.
     pub vectors: VectorFormat,
-    /// The length of a turn, in units of the timer.
+    /// How often the kernel's clock ticks in one second: from 10,000 to 10,000 million.
+    pub ticks_per_second: u64,
+    /// The length of a turn, in ticks of this clock.
     pub turn: u64,
     /// The address to which a device writes to send an interrupt as a message.
     pub message_address: u64,
@@ -154,12 +156,20 @@ impl VectorFormat {
 }
 
 impl Machine {
+    /// Reports whether a clock can tick this often in one second: at least 10,000 times,
+    /// so that a turn of 10 ms is not a rough guess, and at most 10,000 million times. With
+    /// that, 64 bits are enough for 58 years.
+    #[must_use]
+    pub const fn is_speed_possible(per_second: u64) -> bool {
+        10_000 <= per_second && per_second <= 10_000_000_000
+    }
+
     /// Stops the kernel if a number cannot be right.
     ///
     /// # Panics
     /// If a position is out of range, if a format uses bits of the address, if the
-    /// vector registers do not fit in a Thread, if a turn has no length, or if the
-    /// value for an interrupt does not fit in 64 bits.
+    /// vector registers do not fit in a Thread, if the clock has an impossible speed, if
+    /// a turn has no length, or if the value for an interrupt does not fit in 64 bits.
     pub(crate) fn assert_valid(&self) {
         let registers = &self.registers;
         for position in [
@@ -193,6 +203,11 @@ impl Machine {
         let bits = tables.table | tables.set_by_processor | pages;
         assert!(bits & ADDRESS == 0, "{bits:#x} overlaps the address");
         self.vectors.assert_valid();
+        assert!(
+            Self::is_speed_possible(self.ticks_per_second),
+            "no clock ticks {} times per second",
+            self.ticks_per_second
+        );
         assert!(self.turn > 0, "a turn needs a length");
         assert!(
             self.first_vector.checked_add(INTERRUPTS).is_some(),
@@ -320,6 +335,24 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_can_be_slow_or_fast() {
+        check(|machine| machine.ticks_per_second = 10_000);
+        check(|machine| machine.ticks_per_second = 10_000_000_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "no clock ticks 9999 times")]
+    fn a_clock_that_is_too_slow_is_refused() {
+        check(|machine| machine.ticks_per_second = 9_999);
+    }
+
+    #[test]
+    #[should_panic(expected = "no clock ticks 10000000001 times")]
+    fn a_clock_that_is_too_fast_is_refused() {
+        check(|machine| machine.ticks_per_second = 10_000_000_001);
+    }
+
+    #[test]
     fn the_largest_vector_registers_fit() {
         check(|machine| machine.vectors.large = 0);
         check(|machine| {
@@ -329,13 +362,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a small Thread cannot save 1480 bytes")]
+    #[should_panic(expected = "a small Thread cannot save 1416 bytes")]
     fn vector_registers_larger_than_a_small_thread_are_refused() {
         check(|machine| machine.vectors.small = SMALL_VECTOR_BYTES + 8);
     }
 
     #[test]
-    #[should_panic(expected = "a large Thread cannot save 3528 bytes")]
+    #[should_panic(expected = "a large Thread cannot save 3464 bytes")]
     fn vector_registers_larger_than_a_large_thread_are_refused() {
         check(|machine| machine.vectors.large = VECTOR_BYTES + 8);
     }

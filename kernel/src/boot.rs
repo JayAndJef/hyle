@@ -16,6 +16,7 @@ use kcore::ops::{BootObject, Core};
 use kcore::slot::SlotAddr;
 use kcore::thread::Priority;
 
+use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::entry::register_format;
 use crate::arch::x86_64::io_apic::{self, IoApics};
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
@@ -40,6 +41,9 @@ const MESSAGES: u64 = 0xfee0_0000;
 
 /// How many addresses from there on lead to interrupt controllers.
 const MESSAGES_SIZE: u64 = 1024 * 1024;
+
+/// How many turns fit into a second: one takes 10 ms.
+const TURNS_PER_SECOND: u64 = 100;
 
 /// Where the first program finds the boot information.
 const INFO: u64 = 0x7fff_8000_0000;
@@ -145,6 +149,8 @@ struct Taken {
     archive: Option<Archive>,
     /// The kernel's table with the Notifications for interrupts.
     connections: PhysAddr,
+    /// The RAM for the kernel's queues of Threads that use a share.
+    queues: PhysAddr,
     /// What is known about the computer.
     hardware: Hardware,
     /// The address of the first instruction.
@@ -157,8 +163,10 @@ pub struct Booted {
     pub core: Core,
     /// A top page table without any program.
     pub kernel_table: PhysAddr,
-    /// The length of a turn, in units of the timer.
+    /// The length of a turn, in ticks of the clock.
     pub turn: u64,
+    /// The time, and the timer.
+    pub clock: KernelClock,
     /// The interrupt controllers for devices.
     pub io_apics: IoApics,
     /// The registers for floating point and vectors.
@@ -246,7 +254,9 @@ pub fn prepare() -> Result<Booted, Failure> {
     report!("locOS: programs can use {vectors}");
     cpu::set_caching_types();
     pic::disable();
-    let time = apic::start().map_err(Failure::Cpu)?;
+    let speeds = apic::start().map_err(Failure::Cpu)?;
+    let is_steady = cpu::is_counter_steady();
+    let clock = KernelClock::start(speeds, is_steady).map_err(Failure::Cpu)?;
     // SAFETY: `map_controllers` has mapped the registers there, and `find_devices`
     // keeps them from programs.
     let io_apics =
@@ -256,17 +266,19 @@ pub fn prepare() -> Result<Booted, Failure> {
         tables: taken.format,
         registers: register_format(),
         vectors: vectors.format(),
-        turn: time.turn,
+        ticks_per_second: clock.ticks_per_second(),
+        turn: clock.ticks_per_second() / TURNS_PER_SECOND,
         message_address: MESSAGES | processor << 12,
         first_vector: apic::FIRST_DEVICE,
     };
     let wiring = io_apics.wiring();
     Ok(Booted {
-        core: build_core(&taken, &mut ram, blocks, machine, wiring, time.clock_rate)?,
+        core: build_core(&taken, &mut ram, blocks, machine, wiring, speeds.counter)?,
         io_apics,
         vectors,
         kernel_table: taken.kernel_table,
         turn: machine.turn,
+        clock,
     })
 }
 
@@ -395,6 +407,7 @@ fn load_program(
         info,
         archive: answers.archive,
         connections: ram.take(SizeBits::CONNECTIONS)?,
+        queues: ram.take(Core::SHARES_RAM)?,
         hardware,
         entry: ProgramAddr::new(program.entry())?,
     })
@@ -511,6 +524,7 @@ fn build_core(
     core.boot_interrupts(taken.connections, wiring.sources());
     let [interrupts, ports] = [BootInfo::INTERRUPTS, BootInfo::PORTS];
     core.boot_ranges(slot(&core, interrupts)?, slot(&core, ports)?);
+    core.boot_shares(slot(&core, BootInfo::SHARES)?, taken.queues);
 
     let archive = taken.archive.map_or((0, 0), |file| (ARCHIVE, file.size));
     let pci = taken.hardware.firmware.pci.map(|area| PciArea {

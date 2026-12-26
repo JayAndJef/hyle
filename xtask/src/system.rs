@@ -1,8 +1,8 @@
 //! Tests the whole system as a person uses it: by pressing keys and reading the screen.
 //!
 //! locOS has no special code for this, apart from three things in the image
-//! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, and ways to make a
-//! terminal and the driver of the disk crash.
+//! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, ways to make a
+//! terminal and the driver of the disk crash, and one to let a terminal compute without end.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,8 @@ const START: Duration = Duration::from_secs(60);
 /// How long a usual command may take.
 const COMMAND: Duration = Duration::from_secs(15);
 
-/// How long the shell may take to react to a key that stops a program.
+/// How long the shell may take to react to a key that stops a program, and how long a small tool
+/// may take while others compute.
 const REACTION: Duration = Duration::from_secs(1);
 
 /// The time between two pictures.
@@ -191,14 +192,14 @@ type Part = fn(&mut Person) -> Result;
 /// What the user writes into a file that must stay on the disk.
 const KEPT: &str = "this stays";
 
-/// Uses the system once in every way that the plans for M9 and M10 name.
+/// Uses the system once in every way that the plans for M9 to M11 name.
 ///
 /// # Errors
 /// Says what was different from what a person expects.
 pub fn test(build: Build) -> Result<String> {
     let path = work_dir()?.join("test-disk.img");
     disk::make(&path, disk::TEST_SIZE, &[])?;
-    let first: [(&str, Part); 12] = [
+    let first: [(&str, Part); 14] = [
         ("four terminals", four_terminals),
         ("typing", typing),
         ("files", files),
@@ -208,7 +209,10 @@ pub fn test(build: Build) -> Result<String> {
         ("permissions", permissions),
         ("tools", tools),
         ("pipelines", pipelines),
+        ("programs that compute", busy_terminals),
         ("the crash of the disk's driver", crash_of_the_driver),
+        // From here on, terminal 2 is of no use. The restart brings it back.
+        ("a server that hangs", hanging_server),
         ("restart", restart),
         ("editing", editing),
     ];
@@ -541,6 +545,108 @@ fn pipelines(person: &mut Person) -> Result {
     person.expect("rm n", &[])
 }
 
+/// As many programs that never wait as one line of the shell can have.
+const SPINS: usize = 7;
+
+/// The terminals in which these run.
+const BUSY: [&str; 3] = ["1", "3", "4"];
+
+/// In three terminals, as many programs compute as the shells can start. The fourth one still
+/// answers at once, and `ps` says who uses whose share.
+fn busy_terminals(person: &mut Person) -> Result {
+    let line = ["spin"; SPINS].join(" | ");
+    for number in BUSY {
+        person.switch(number)?;
+        person.wait_for("another terminal", COMMAND, is_waiting)?;
+        person.type_line(&line)?;
+        person.control.press(&["ret"])?;
+    }
+    person.switch("2")?;
+    person.wait_for("terminal 2", COMMAND, is_waiting)?;
+    // All of them have started and used some time by then.
+    thread::sleep(Duration::from_secs(1));
+    for _ in 0..5 {
+        let printed = person.run_within("ls", REACTION)?;
+        check(printed == ["x"], "`ls` prints something else", &printed)?;
+    }
+    let shells = person.run("ps | grep shell")?;
+    let spins = person.run("ps | grep spin")?;
+    check_shares(&shells, &spins)?;
+    for number in BUSY {
+        person.switch(number)?;
+        person.wait_for("the line that computes", COMMAND, |rows| {
+            rows.last().is_some_and(|row| row.contains(&line))
+        })?;
+        person.control.press(&["ctrl", "c"])?;
+        person.wait_for("the prompt after Ctrl+C", REACTION, is_waiting)?;
+    }
+    person.switch("1")?;
+    person.wait_for("terminal 1", COMMAND, is_waiting)?;
+    person.expect("echo $?", &["130"])
+}
+
+/// Checks the rows of `ps` for the four shells, and for the programs that compute in three of
+/// them. Each shell has a share of its own, which its programs use too.
+fn check_shares(shells: &[String], spins: &[String]) -> Result {
+    let split = |rows: &[String]| -> Vec<Vec<String>> {
+        let words = |row: &String| row.split_whitespace().map(String::from).collect();
+        rows.iter().map(words).collect()
+    };
+    let mut busy = Vec::new();
+    let split_shells = split(shells);
+    for row in &split_shells {
+        let [number, _, _, _, share, seconds, _] = &row[..] else {
+            return check(false, "a shell has no share of its own", shells);
+        };
+        check(share == "12.5", "a shell has another share", shells)?;
+        // The programs have computed for a second at least, and an eighth of that is theirs.
+        if seconds.parse().is_ok_and(|seconds: f64| seconds >= 0.1) {
+            busy.push(number);
+        }
+    }
+    check(split_shells.len() == 4, "there are not four shells", shells)?;
+    let mut counts = vec![0; busy.len()];
+    for row in split(spins) {
+        let [_, creator, _, _, of, owner, _] = &row[..] else {
+            return check(false, "a program has a share of its own", spins);
+        };
+        let place = busy.iter().position(|shell| *shell == owner);
+        let count = place.and_then(|place| counts.get_mut(place));
+        let is_right = of == "of" && owner == creator;
+        check(
+            is_right && count.is_some(),
+            "a program uses a wrong share",
+            spins,
+        )?;
+        if let Some(count) = count {
+            *count += 1;
+        }
+    }
+    let used = counts.iter().filter(|count| **count == SPINS).count();
+    let all: usize = counts.iter().sum();
+    let is_right = used == BUSY.len() && all == BUSY.len() * SPINS;
+    check(is_right, "not every program that computes is there", spins)
+}
+
+/// A server with a higher priority than all shells and tools computes without end. The others go
+/// on, although nobody stops it.
+fn hanging_server(person: &mut Person) -> Result {
+    person.switch("2")?;
+    person.wait_for("terminal 2", COMMAND, is_waiting)?;
+    person.type_line("probe hang-terminal")?;
+    person.control.press(&["ret"])?;
+    thread::sleep(Duration::from_millis(500));
+    person.switch("1")?;
+    person.wait_for("terminal 1", COMMAND, is_waiting)?;
+    // Nobody but the shell and its tools has to wait for the time of terminal 1.
+    for number in ["one", "two", "three"] {
+        person.expect(&format!("echo {number} | cat"), &[number])?;
+    }
+    let printed = person.run("ps | grep terminal/2")?;
+    let is_running = matches!(&printed[..], [row] if row.contains("running"));
+    check(is_running, "terminal 2 does not run", &printed)
+}
+
 /// After a crash of the driver, files work again without a restart, and the shell goes on.
 fn crash_of_the_driver(person: &mut Person) -> Result {
     person.expect(&format!("echo {KEPT} > kept"), &[])?;
@@ -670,4 +776,71 @@ fn full_disk(person: &mut Person) -> Result {
         "the log does not name the mistake",
         &[serial],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(text: &str) -> Vec<String> {
+        text.lines().map(String::from).collect()
+    }
+
+    /// What `ps` prints for the shells and the programs that compute in three of them.
+    fn example() -> (String, String) {
+        let shells = "\
+            15  1  running  3000  12.5  1.250  shell/1\n\
+            16  1  running   700  12.5  0.050  shell/2\n\
+            17  1  running  3000  12.5  1.150  shell/3\n\
+            18  1  running  3000  12.5  1.050  shell/4\n";
+        let mut spins = String::new();
+        for (index, shell) in [15, 17, 18].into_iter().enumerate() {
+            for number in 0..SPINS {
+                let number = 30 + index * SPINS + number;
+                spins += &format!("{number}  {shell}  running  320  of {shell}    spin\n");
+            }
+        }
+        (shells.into(), spins)
+    }
+
+    #[test]
+    fn the_shares_of_the_example_are_right() {
+        let (shells, spins) = example();
+        assert_eq!(check_shares(&rows(&shells), &rows(&spins)), Ok(()));
+    }
+
+    #[test]
+    fn wrong_shares_are_noticed() {
+        let (shells, spins) = example();
+        for (old, new) in [
+            ("12.5  1.150", "of 1"),
+            ("12.5  1.150", "12.0  1.150"),
+            ("1.150", "0.010"),
+            ("18  1  running  3000  12.5  1.050  shell/4\n", ""),
+        ] {
+            assert!(shells.contains(old));
+            let shells = shells.replace(old, new);
+            assert!(
+                check_shares(&rows(&shells), &rows(&spins)).is_err(),
+                "{new}"
+            );
+        }
+        for (old, new) in [
+            ("30  15  running  320  of 15    spin\n", ""),
+            ("30  15  running  320  of 15", "30  15  running  320  of 1"),
+            ("30  15  running  320  of 15", "30  15  running  320  of 16"),
+            (
+                "30  15  running  320  of 15",
+                "30  15  running  320  2.0  0.1",
+            ),
+            ("30  15  running  320  of 15", "30  17  running  320  of 17"),
+        ] {
+            assert!(spins.contains(old));
+            let spins = spins.replace(old, new);
+            assert!(
+                check_shares(&rows(&shells), &rows(&spins)).is_err(),
+                "{new}"
+            );
+        }
+    }
 }

@@ -1,9 +1,9 @@
 //! `ps`, `free`, `date`, `sleep`, `clear`, `reboot`, `crash` and `spin`.
 
-use protocol::Error;
 use protocol::memory::Limit;
-use protocol::programs::{Priority, StartAddress};
+use protocol::programs::{Amount, Priority, StartAddress};
 use protocol::start_page::Streams;
+use protocol::{Error, ProgramNumber};
 use runtime::root::Root;
 
 use crate::others_on_paper::{ERRORS, OUTPUT};
@@ -14,34 +14,48 @@ fn ps_lists_all_programs() {
     let world = World::new();
     let init = Root::with_calls(world.root.client(1));
     let create = |text| {
-        let limit = Limit::new(100).unwrap();
+        let limit = Limit::new(200).unwrap();
         let program = init
             .create(limit, Priority::new(5).unwrap(), false)
             .unwrap();
         init.set_name(program, name(text)).unwrap();
         program
     };
-    let (_, running, ended) = (create("new-one"), create("a-long-name"), create("ended"));
+    let (new, running, ended) = (create("new-one"), create("a-long-name"), create("ended"));
+    let amount = |amount| Amount::new(amount).unwrap();
+    init.give_share(new, amount(1)).unwrap();
+    init.give_share(running, amount(125)).unwrap();
+    init.give_share(ended, amount(794)).unwrap();
     let start = StartAddress::new(0x40_0000).unwrap();
     init.begin(running, start, 0).unwrap();
     init.begin(ended, start, 0).unwrap();
     init.stop(ended).unwrap();
+    let limit = Limit::new(80).unwrap();
+    let child = Root::with_calls(world.root.client(running.get()));
+    let child = child.create(limit, Priority::new(5).unwrap(), false);
+    // All with the same share together. What is less than a thousandth does not show.
+    world.root.server().run(running, 2_000_000_000);
+    world.root.server().run(child.unwrap(), 1_041_999_999);
+    // `ps` uses the share of `init` here.
+    let ps = ProgramNumber::new(100).unwrap();
+    world.root.server().run(ps, 61_002_000_000);
     // 1 is `init`, 2 to 5 are the servers, and 100 is `ps`. How much `init` has depends on the
     // buffers of the servers.
     let ran = world.run("ps");
     let pages = init.next_program(0).unwrap().unwrap().pages;
     let table = format!(
         "\
-NUMBER  CREATOR  STATE     KIB  NAME
-     1        0  running  {:>4}  init
-     2        1  running   384  -
-     3        1  running   320  -
-     4        1  running   320  -
-     5        1  running   320  -
-   100        1  running   320  -
-  1000        1  new       320  new-one
-  1001        1  running   320  a-long-name
-  1002        1  ended     320  ended
+NUMBER  CREATOR  STATE     KIB    SHARE  SECONDS  NAME
+     1        0  running  {:>4}      2.0   61.002  init
+     2        1  running   384     of 1           -
+     3        1  running   320     of 1           -
+     4        1  running   320     of 1           -
+     5        1  running   320     of 1           -
+   100        1  running   320     of 1           -
+  1000        1  new       320      0.1    0.000  new-one
+  1001        1  running   640     12.5    3.041  a-long-name
+  1002        1  ended     320                    ended
+  1003     1001  new       320  of 1001           -
 ",
         pages * 4
     );
@@ -83,10 +97,12 @@ fn an_error_of_the_root_program_is_no_empty_table() {
         stdout: stream_at("terminal/1", OUTPUT),
         stderr: stream_at("terminal/1", ERRORS),
     };
-    // `ps` has asked for the first program and its name when the second one fails.
+    // `ps` has asked for the first program, its name and its time when the second one fails.
     for (tool, after, what) in [
         ("ps", 0, "the list of programs"),
+        ("ps", 1, "the list of programs"),
         ("ps", 2, "the list of programs"),
+        ("ps", 3, "the list of programs"),
         ("free", 0, "the RAM"),
     ] {
         world.root.server().refuse_after(after, Error::NotAllowed);

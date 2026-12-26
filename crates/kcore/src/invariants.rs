@@ -25,6 +25,9 @@ use crate::machine::target;
 use crate::message;
 use crate::ops::Core;
 use crate::paging::{self, ENTRIES, LINKS, Level, MADE_AT_BOOT, PROGRAM_ENTRIES, Walk};
+use crate::queue::{self, Group, Queues};
+use crate::request::{self, MOST_SERVERS, RawRequest};
+use crate::share::Number;
 use crate::slot::{SlotAddr, encode_address, encode_link};
 use crate::thread::{self, Priority, State};
 
@@ -58,11 +61,45 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
     check_dying_list(core, contents.dying)?;
     let threads = check_threads(core)?;
     check_vector_owner(core)?;
+    check_shares(core)?;
     check_queues(core, threads.ready)?;
     check_waiting(core, threads)?;
+    check_requests(core)?;
     check_tables(core)?;
     check_device_memory(core)?;
     check_connections(core)
+}
+
+/// Checks what holds only while a program runs, or while the processor sleeps: the parts
+/// of rules 27 and 28 about the current period and the current Thread. Call it after
+/// [`Core::schedule`], and before any other method.
+///
+/// # Errors
+/// Fails if one of them does not hold.
+///
+/// # Panics
+/// As [`check_all`].
+pub fn check_running(core: &Core) -> Result<(), Violation> {
+    let threads = core.threads();
+    let is_in_period = threads.shares().is_in_period(threads.now());
+    ensure(is_in_period, 27, core.root())?;
+    let current = threads.current();
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        if let Cap::Thread { object, .. } = core.cap(at.slot)
+            && thread::load_state(core.mem(), object) == State::Ready
+        {
+            let is_better = match current {
+                Some(current) => {
+                    threads.rank(core.mem(), object) > threads.rank(core.mem(), current)
+                }
+                None => true,
+            };
+            ensure(!is_better, 28, SlotAddr::in_container(object, 0))?;
+        }
+        place = next_position(core, at)?;
+    }
+    Ok(())
 }
 
 /// Fails with `rule` at `slot` if `holds` is false.
@@ -96,10 +133,14 @@ impl Extent {
 }
 
 /// Returns what a capability or a dying header covers, or `None` for an empty
-/// slot, the root, and a range of interrupts or ports.
+/// slot, the root, and a range of interrupts, ports or shares.
 const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
     let (start, size, device) = match cap {
-        Cap::Empty | Cap::Root | Cap::Interrupts { .. } | Cap::Ports { .. } => return None,
+        Cap::Empty
+        | Cap::Root
+        | Cap::Interrupts { .. }
+        | Cap::Ports { .. }
+        | Cap::Shares { .. } => return None,
         // The header is where the object itself starts.
         Cap::Dying { container, .. } => (slot.address(), container_size(container), None),
         Cap::Untyped {
@@ -125,9 +166,10 @@ const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
     })
 }
 
-/// Reports whether a capability is for interrupts or ports, which are no objects.
+/// Reports whether a capability is for interrupts, ports or shares, which are no
+/// objects.
 const fn is_range(cap: Cap) -> bool {
-    matches!(cap, Cap::Interrupts { .. } | Cap::Ports { .. })
+    cap.range().is_some()
 }
 
 /// Returns the size of a Thread in bytes.
@@ -376,10 +418,13 @@ fn check_object(core: &Core, slot: SlotAddr) -> Result<(), Violation> {
     let cap = core.cap(slot);
     match cap {
         Cap::Interrupts { first, count } => {
-            return ensure(is_range_within(first, count, 0, 176), 13, slot);
+            return ensure(is_range_within(first, count, 0, 177), 13, slot);
         }
         Cap::Ports { first, count } => {
             return ensure(is_range_within(first, count, 0, 65_536), 13, slot);
+        }
+        Cap::Shares { first, count } => {
+            return ensure(is_range_within(first, count, 0, 64), 13, slot);
         }
         _ => {}
     }
@@ -427,7 +472,7 @@ fn is_range_within(first: u64, count: u64, outer: u64, outer_count: u64) -> bool
     count > 0 && first >= outer && end <= outer_end
 }
 
-/// Checks a range of interrupts or ports against its parent (rules 10 and 11).
+/// Checks a range of interrupts, ports or shares against its parent (rules 10 and 11).
 fn check_range_below_parent(cap: Cap, parent: Cap, slot: SlotAddr) -> Result<(), Violation> {
     match (parent, cap) {
         // `check_neighbours` checks that it comes after all objects.
@@ -447,6 +492,13 @@ fn check_range_below_parent(cap: Cap, parent: Cap, slot: SlotAddr) -> Result<(),
                 count: outer_count,
             },
             Cap::Ports { first, count },
+        )
+        | (
+            Cap::Shares {
+                first: outer,
+                count: outer_count,
+            },
+            Cap::Shares { first, count },
         ) => ensure(is_range_within(first, count, outer, outer_count), 10, slot),
         _ => ensure(false, 10, slot),
     }
@@ -556,7 +608,8 @@ const fn power(cap: Cap) -> (Rights, u64) {
         | Cap::PageTable { .. }
         | Cap::AddressSpace { .. }
         | Cap::Interrupts { .. }
-        | Cap::Ports { .. } => (Rights::NONE, 0),
+        | Cap::Ports { .. }
+        | Cap::Shares { .. } => (Rights::NONE, 0),
     }
 }
 
@@ -674,7 +727,7 @@ struct Threads {
     receivers: u64,
 }
 
-/// Checks every Thread by itself (rules 13 and 16 to 18), and counts them.
+/// Checks every Thread by itself (rules 13, 16 to 18 and 28), and counts them.
 fn check_threads(core: &Core) -> Result<Threads, Violation> {
     let mut threads = Threads {
         ready: 0,
@@ -691,6 +744,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
                 check_size(core, object, size)?;
                 let state = check_thread(core, object)?;
                 check_wait(core, object, state, &mut threads)?;
+                check_ticket(core, object, state)?;
                 state
             }
             Cap::Dying {
@@ -702,6 +756,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
                 let state = check_thread(core, thread)?;
                 ensure(state == State::Stopped, 16, at.slot)?;
                 check_wait(core, thread, state, &mut threads)?;
+                check_ticket(core, thread, state)?;
                 state
             }
             _ => State::Stopped,
@@ -761,6 +816,96 @@ fn check_thread(core: &Core, thread: PhysAddr) -> Result<State, Violation> {
     Ok(state)
 }
 
+/// Checks that only a Ready Thread has a place in a queue (rule 28). What that is,
+/// [`check_group`] checks.
+fn check_ticket(core: &Core, thread: PhysAddr, state: State) -> Result<(), Violation> {
+    let stored = queue::load_raw_ticket(core.mem(), thread);
+    let is_clear = stored.ticket == 0 && stored.group == 0;
+    let header = SlotAddr::in_container(thread, 0);
+    ensure(is_clear || state == State::Ready, 28, header)
+}
+
+/// Checks the request of every Thread and the server of every Reply (rule 29). The other
+/// links of these objects have been checked already.
+fn check_requests(core: &Core) -> Result<(), Violation> {
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let cap = core.cap(at.slot);
+        match cap {
+            Cap::Thread { object, .. } => check_request(core, object)?,
+            Cap::Dying {
+                container: Container::Thread(_),
+                ..
+            } => check_request(core, at.slot.address())?,
+            Cap::Reply { object } => check_server(core, object)?,
+            _ => {}
+        }
+        place = next_position(core, at)?;
+    }
+    Ok(())
+}
+
+/// Checks the request that a live or dying Thread works on, or that it has none
+/// (rule 29).
+fn check_request(core: &Core, thread: PhysAddr) -> Result<(), Violation> {
+    let header = SlotAddr::in_container(thread, 0);
+    let request = request::load_raw_request(core.mem(), thread);
+    if request == RawRequest::NONE {
+        return Ok(());
+    }
+    let state = thread::load_state(core.mem(), thread);
+    // This also refuses a dying Thread, because that is Stopped.
+    let can_work = state != State::Stopped && state != State::Receiving;
+    ensure(can_work, 29, header)?;
+    let is_place = 1 <= request.place && request.place <= MOST_SERVERS;
+    ensure(is_place && request.pays_itself <= 1, 29, header)?;
+    let Some(reply) = linked(request.reply) else {
+        return ensure(false, 29, header);
+    };
+    let is_live =
+        matches!(covering(core, reply.raw()), Some(Cap::Reply { object }) if object == reply);
+    ensure(is_live, 29, header)?;
+    let server = request::load_raw_server(core.mem(), reply);
+    ensure(server == encode_address(Some(thread)), 29, header)?;
+    // `check_server` sees whether that is a Thread that waits for the answer.
+    let Some(caller) = linked(message::load_raw_waiting(core.mem(), reply)) else {
+        return ensure(false, 29, header);
+    };
+    if request.place > 1 {
+        let is_live = is_thread(covering(core, caller.raw()), caller);
+        ensure(is_live, 29, header)?;
+        let above = request::load_raw_request(core.mem(), caller);
+        let is_next = above.place.saturating_add(1) == request.place;
+        ensure(is_next && above.client == request.client, 29, header)?;
+    }
+    Ok(())
+}
+
+/// Checks that the server that a live Reply names, if any, works on this request, and that
+/// somebody waits for the answer (rule 29).
+fn check_server(core: &Core, reply: PhysAddr) -> Result<(), Violation> {
+    let place = SlotAddr::new(reply);
+    let stored = request::load_raw_server(core.mem(), reply);
+    if stored == 0 {
+        return Ok(());
+    }
+    let names_back = match linked(stored) {
+        Some(server) => {
+            is_thread(covering(core, server.raw()), server)
+                && request::load_raw_request(core.mem(), server).reply
+                    == encode_address(Some(reply))
+        }
+        None => false,
+    };
+    ensure(names_back, 29, place)?;
+    // `check_reply` has seen that this Thread is live, if there is one.
+    let has_caller = match linked(message::load_raw_waiting(core.mem(), reply)) {
+        Some(caller) => is_caller(thread::load_state(core.mem(), caller)),
+        None => false,
+    };
+    ensure(has_caller, 29, place)
+}
+
 /// Checks that the fields about waiting are those that belong to the state
 /// (rules 17 and 18), and counts the Thread if it names a Reply or a Notification.
 fn check_wait(
@@ -807,6 +952,32 @@ const fn is_at_object(state: State) -> bool {
         || matches!(state, State::Receiving | State::AwaitingSignal)
 }
 
+/// Checks the limits and the marks of each share (rule 27), and that the RAM for the
+/// queues of shares is apart from every object (rule 21).
+fn check_shares(core: &Core) -> Result<(), Violation> {
+    let shares = core.threads().shares();
+    let mut raw = 0;
+    while let Some(number) = Number::new(raw) {
+        let left = shares.left(number);
+        let amount = shares.amount(number).get();
+        ensure(amount <= 1000, 27, core.root())?;
+        // Rule 28 says this.
+        let is_unfinished = shares.is_unfinished(number);
+        ensure(amount == 0 || !is_unfinished, 28, core.root())?;
+        ensure(left <= shares.most(number), 27, core.root())?;
+        ensure(shares.covers(number) == (left > 0), 27, core.root())?;
+        let is_awaited = shares.is_awaited(number);
+        ensure(is_awaited == (amount > 0), 27, core.root())?;
+        raw = raw.saturating_add(1);
+    }
+    if let Some(ram) = core.threads().queues().ram() {
+        let is_whole = in_ram(core, ram.raw(), Queues::RAM.bytes());
+        let is_apart = is_apart(core, ram.raw(), Queues::RAM);
+        ensure(is_whole && is_apart, 21, SlotAddr::new(ram))?;
+    }
+    Ok(())
+}
+
 /// Checks that the queues hold the `expected` Ready Threads, each once and in the
 /// queue of its priority (rule 16).
 fn check_queues(core: &Core, expected: u64) -> Result<(), Violation> {
@@ -819,8 +990,8 @@ fn check_queues(core: &Core, expected: u64) -> Result<(), Violation> {
     ensure(found == expected, 16, core.root())
 }
 
-/// Checks the queue of one priority. `found` Threads were in the queues before,
-/// and the result includes those of this one.
+/// Checks the queue of one priority: a ring for each group (rules 16 and 28). `found`
+/// Threads were in the queues before, and the result includes those of this one.
 fn check_queue(
     core: &Core,
     priority: Priority,
@@ -828,15 +999,58 @@ fn check_queue(
     expected: u64,
 ) -> Result<u64, Violation> {
     let queues = core.threads().queues();
-    let queue = queues.queue(priority);
-    let is_marked = queues.is_marked(priority);
-    ensure(is_marked == queue.first.is_some(), 16, core.root())?;
+    let mut is_empty = true;
+    let mut next = Some(Group::FIRST);
+    while let Some(group) = next {
+        let first = queues.first(core.mem(), priority, group);
+        let is_marked = queues.filled(priority).contains(group);
+        ensure(is_marked == first.is_some(), 28, core.root())?;
+        if let Some(first) = first {
+            is_empty = false;
+            found = check_group(core, priority, group, first, found, expected)?;
+        }
+        next = group.next();
+    }
+    ensure(queues.is_marked(priority) != is_empty, 16, core.root())?;
+    Ok(found)
+}
+
+/// Reports whether the ring of a group can have Threads that belong to another one: a
+/// `set_share` is unfinished, or servers still have to be moved. If the share of a client
+/// is used up, only a mark tells the kernel that there are servers to move. `first` is the
+/// first Thread of the ring.
+fn can_have_others(core: &Core, group: Group, first: PhysAddr) -> Result<bool, Violation> {
+    let shares = core.threads().shares();
+    match group.share() {
+        None => Ok(false),
+        Some((share, false)) => Ok(shares.is_unfinished(share)),
+        Some((share, true)) => {
+            let is_to_move = shares.is_to_move(share);
+            let is_right = shares.covers(share) || is_to_move;
+            ensure(is_right, 28, SlotAddr::in_container(first, 0))?;
+            Ok(is_to_move)
+        }
+    }
+}
+
+/// Checks the ring of one group in a queue. `found` counts as in [`check_queue`].
+fn check_group(
+    core: &Core,
+    priority: Priority,
+    group: Group,
+    first: PhysAddr,
+    mut found: u64,
+    expected: u64,
+) -> Result<u64, Violation> {
+    let (lowest, end) = core.threads().queues().tickets();
+    let has_others = can_have_others(core, group, first)?;
     let mut previous: Option<PhysAddr> = None;
-    let mut entry = queue.first;
-    while let Some(thread) = entry {
+    let mut last_ticket: Option<u64> = None;
+    let mut thread = first;
+    loop {
         let header = SlotAddr::in_container(thread, 0);
-        // The queue starts at a Thread without a previous one, and every link is
-        // checked in both directions, so no Thread can appear twice.
+        // Every link is checked in both directions, so the walk can only come back to
+        // where it started. No Thread can appear twice before that.
         ensure(found < expected, 16, header)?;
         found = found.saturating_add(1);
         let cap = covering(core, thread.raw());
@@ -844,11 +1058,28 @@ fn check_queue(
         let place = thread::load_raw_place(core.mem(), thread);
         ensure(place.state == 1, 16, header)?;
         ensure(place.priority == priority.get(), 16, header)?;
-        ensure(place.previous == encode_address(previous), 16, header)?;
+        if previous.is_some() {
+            ensure(place.previous == encode_address(previous), 16, header)?;
+        }
+        let stored = queue::load_raw_ticket(core.mem(), thread);
+        ensure(stored.group == group.stored(), 28, header)?;
+        let belongs_here = core.threads().group_of(core.mem(), thread) == group;
+        ensure(belongs_here || has_others, 28, header)?;
+        ensure(lowest <= stored.ticket && stored.ticket < end, 28, header)?;
+        // `None` is less than any ticket.
+        ensure(last_ticket < Some(stored.ticket), 28, header)?;
+        last_ticket = Some(stored.ticket);
         previous = Some(thread);
-        entry = linked(place.next);
+        ensure(place.next != 0, 16, header)?;
+        let next = linked(place.next).unwrap_or(first);
+        if next == first {
+            break;
+        }
+        thread = next;
     }
-    ensure(queue.last == previous, 16, core.root())?;
+    let last = thread::load_raw_place(core.mem(), first).previous;
+    let header = SlotAddr::in_container(first, 0);
+    ensure(last == encode_address(previous), 16, header)?;
     Ok(found)
 }
 
@@ -863,13 +1094,13 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
         let cap = core.cap(at.slot);
         match cap {
             Cap::Endpoint { object, .. } if is_first_for_object(core, at, cap) => {
-                ensure_unused(core, object, false)?;
+                ensure_unused(core, object)?;
                 for ring in [Ring::Endpoint, Ring::Callers] {
                     waiting = check_ring(core, object, ring, waiting, expected.waiting)?;
                 }
             }
             Cap::Notification { object, .. } if is_first_for_object(core, at, cap) => {
-                ensure_unused(core, object, false)?;
+                ensure_unused(core, object)?;
                 let is_empty = message::load_raw_waiting(core.mem(), object) == 0;
                 let has_bits = message::load_bits(core.mem(), object) != 0;
                 ensure(is_empty || !has_bits, 17, SlotAddr::new(object))?;
@@ -898,7 +1129,7 @@ fn check_waiting(core: &Core, expected: Threads) -> Result<(), Violation> {
                 waiting = check_ring(core, object, ring, waiting, expected.waiting)?;
             }
             Cap::Reply { object } if is_first_for_object(core, at, cap) => {
-                ensure_unused(core, object, true)?;
+                ensure_unused(core, object)?;
                 let is_connected = check_reply(core, object)?;
                 connected = connected.saturating_add(u64::from(is_connected));
             }
@@ -928,13 +1159,9 @@ fn receiver_names(core: &Core, notification: PhysAddr) -> Option<u64> {
 }
 
 /// Checks that the bytes that a live Endpoint, Notification or Reply does not use
-/// are zero (rule 15). Only a Reply does not use the last word: a Notification has its
-/// bits there, and an Endpoint its list of callers.
-fn ensure_unused(core: &Core, object: PhysAddr, also_last_word: bool) -> Result<(), Violation> {
-    let place = SlotAddr::new(object);
-    ensure(core.mem().is_zero(object, 48), 15, place)?;
-    let is_last_zero = last_word(core, object) == 0;
-    ensure(is_last_zero || !also_last_word, 15, place)
+/// are zero (rule 15). All of them use the last two words.
+fn ensure_unused(core: &Core, object: PhysAddr) -> Result<(), Violation> {
+    ensure(core.mem().is_zero(object, 48), 15, SlotAddr::new(object))
 }
 
 /// Reads the last word of an Endpoint, Notification or Reply, as it is stored.
@@ -1413,9 +1640,10 @@ mod tests {
     use crate::mem::testing::{with_blocks, with_window};
     use crate::message::{Wait, start_wait};
     use crate::ops::{Budget, Count, Progress};
+    use crate::share::Amount;
     use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
     use crate::testing::{
-        BOOT_TABLES, INTERRUPTS, MACHINE, PORTS, Program, RAM, steps, with_program,
+        BOOT_TABLES, INTERRUPTS, MACHINE, PORTS, Program, RAM, SHARES, steps, with_program,
     };
 
     const START: u64 = 0x10_0000;
@@ -2117,10 +2345,12 @@ mod tests {
                 (first, next, link(first)),
                 (first, next, link(current)),
                 (first, next, 0x40 + 1),
-                (first, previous, link(second)),
+                (first, previous, 0),
+                (first, previous, link(first)),
                 (second, previous, 0),
                 (second, previous, link(second)),
-                (second, next, link(first)),
+                (second, next, 0),
+                (second, next, link(second)),
             ] {
                 breaks(&mut program, thread.plus(field), value, 16);
             }
@@ -2337,13 +2567,120 @@ mod tests {
                     breaks(&mut program, object.plus(offset), 1, 15);
                 }
             }
-            // Only a Reply does not use the last word.
+            // The last word of a Reply names a server.
             for index in [24, 25, 26] {
                 let last = program.object(index).plus(BITS);
-                breaks(&mut program, last, 1, 15);
+                breaks(&mut program, last, 1, 29);
             }
             let bits = program.object(23).plus(BITS);
             changes_nothing(&mut program, bits, 5);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_29_a_request_and_its_caller_disagree() {
+        with_waiting(|mut program| {
+            // The Thread in slot 13 calls the first program. That asks the one in slot 12
+            // on, with a share, so there is a chain.
+            program.add_shares();
+            let shares = program.slot(SHARES);
+            program.core.use_share(program.slot(13), shares, 5).unwrap();
+            let words = [0; crate::machine::REGISTERS];
+            program.core.save_registers(&words);
+            // This lets the first program work on a request whose client uses a share.
+            let [endpoint, reply] = [20, 25].map(|index| program.slot(index));
+            program.core.stop(program.slot(13)).unwrap();
+            for index in [10, 11, 15] {
+                program.core.stop(program.slot(index)).unwrap();
+            }
+            run(&mut program, 13);
+            program.core.call(endpoint, None).unwrap();
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+            program.core.recv(endpoint, Some(reply), None).unwrap();
+            program.core.call(program.slot(21), None).unwrap();
+            assert_eq!(program.core.schedule(), Some(program.object(12)));
+            assert_eq!(program.broken_rule(), None);
+
+            let [client, first, second] = [13, 2, 12].map(|index| program.object(index));
+            let [share, request, place, pays_itself] = [568, 576, 584, 592];
+            let [free, other] = [26, 24].map(|index| program.object(index));
+            for (thread, field, value) in [
+                // Its client's share, its Reply, its place, and who pays.
+                (second, share, 0),
+                (second, share, 6 + 64),
+                (first, share, 0),
+                (second, request, 0),
+                (second, request, link(free)),
+                (second, request, link(program.object(25))),
+                (second, request, link(program.object(20))),
+                (second, request, 1),
+                (second, place, 0),
+                (second, place, 3),
+                (second, place, 9),
+                (first, place, 0),
+                (first, place, 2),
+                (first, place, 9),
+                (second, pays_itself, 2),
+                // This one works on nothing.
+                (client, share, 5 + 64),
+                (client, request, link(other)),
+                (client, place, 1),
+                (client, pays_itself, 1),
+            ] {
+                breaks(&mut program, thread.plus(field), value, 29);
+            }
+            for (reply, value) in [
+                (free, link(first)),
+                (free, link(second)),
+                (other, 0),
+                (other, link(first)),
+                (other, link(client)),
+                (other, link(free)),
+            ] {
+                breaks(&mut program, reply.plus(BITS), value, 29);
+            }
+        });
+    }
+
+    /// "A Stopped or dying Thread, and one that waits to receive, works on no request."
+    #[test]
+    fn rule_29_a_thread_that_cannot_work_has_a_request() {
+        with_waiting(|mut program| {
+            // The Thread in slot 13 awaits the answer of the first program. Another one takes
+            // that request over: it is Stopped, dying, or waits to receive.
+            let reply = program.object(25);
+            let first = program.object(2);
+            program.retype(ObjectType::Thread(ThreadSize::Small), 1, 17);
+            let stopped = program.object(17);
+            let receiver = program.object(12);
+            for thread in [stopped, receiver] {
+                let mem = program.core.mem_mut();
+                for (field, value) in [(576, link(reply)), (584, 1), (592, 1)] {
+                    mem.write_word(thread.plus(field), value);
+                    mem.write_word(first.plus(field), 0);
+                }
+                mem.write_word(reply.plus(BITS), link(thread));
+                assert_eq!(program.broken_rule(), Some(29));
+                let mem = program.core.mem_mut();
+                for field in [576, 584, 592] {
+                    mem.write_word(thread.plus(field), 0);
+                }
+                mem.write_word(reply.plus(BITS), 0);
+                assert_eq!(
+                    program.broken_rule(),
+                    None,
+                    "a server can forget its request"
+                );
+            }
+            program.core.delete(program.slot(17));
+            for (field, value) in [(576, link(reply)), (584, 1), (592, 1)] {
+                program
+                    .core
+                    .mem_mut()
+                    .write_word(stopped.plus(field), value);
+            }
+            assert_eq!(program.broken_rule(), Some(29));
         });
     }
 
@@ -2687,9 +3024,212 @@ mod tests {
     #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
     fn rule_16_the_kernel_remembers_the_wrong_end_of_a_queue() {
         with_mappings(|mut program| {
-            let priority = thread::load_priority(program.core.mem(), program.object(10));
-            program.core.threads_mut().forget_last(priority);
-            assert_eq!(program.broken_rule(), Some(16));
+            let [first, second] = [10, 11].map(|index| program.object(index));
+            let running = program.object(2);
+            let priority = thread::load_priority(program.core.mem(), first);
+            for (thread, rule) in [
+                (None, 28),
+                (Some(second), 28),
+                (Some(running), 16),
+                (Some(PhysAddr::new(1 << 40)), 16),
+            ] {
+                let queues = program.core.threads_mut().queues_mut();
+                queues.break_first(priority, thread);
+                assert_eq!(program.broken_rule(), Some(rule), "{thread:?}");
+            }
+            let queues = program.core.threads_mut().queues_mut();
+            queues.break_first(priority, Some(first));
+            assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_28_a_mark_of_a_queue_is_wrong() {
+        with_mappings(|mut program| {
+            let filled = thread::load_priority(program.core.mem(), program.object(10));
+            for raw in 0..64 {
+                let priority = Priority::new(raw).unwrap();
+                program
+                    .core
+                    .threads_mut()
+                    .queues_mut()
+                    .break_ready(priority);
+                assert_eq!(program.broken_rule(), Some(16), "{raw}");
+                let queues = program.core.threads_mut().queues_mut();
+                queues.break_ready(priority);
+                let has_threads = priority == filled;
+                queues.break_marks(priority, Group::NOBODY, !has_threads);
+                assert_eq!(program.broken_rule(), Some(28), "{raw}");
+                let queues = program.core.threads_mut().queues_mut();
+                queues.break_marks(priority, Group::NOBODY, has_threads);
+            }
+            assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_28_a_ticket_or_a_group_is_wrong() {
+        with_mappings(|mut program| {
+            let [first, second] = [10, 11].map(|index| program.object(index));
+            let current = program.core.current().unwrap();
+            let (lowest, end) = program.core.threads().queues().tickets();
+            let [one, two] =
+                [first, second].map(|at| queue::load_raw_ticket(program.core.mem(), at).ticket);
+            assert!(lowest <= one && one < two && two < end);
+            for (thread, field, value) in [
+                (first, 600, two),
+                (first, 600, lowest - 1),
+                (first, 600, 0),
+                (second, 600, one),
+                (second, 600, end),
+                (second, 600, u64::MAX),
+                (first, 608, 0),
+                (first, 608, 1),
+                (first, 608, 130),
+                (current, 600, one),
+                (current, 608, 129),
+            ] {
+                breaks(&mut program, thread.plus(field), value, 28);
+            }
+        });
+    }
+
+    /// Lets two Threads with priority 7 use share 5, which has an amount.
+    fn with_shares(test: impl FnOnce(Program)) {
+        with_mappings(|mut program| {
+            program.add_shares();
+            let shares = program.slot(SHARES);
+            let amount = Amount::new(200).unwrap();
+            let run = program.core.set_share(shares, 5, amount, &mut steps(1));
+            assert_eq!(run, Ok(Progress::Done));
+            for index in [10, 11] {
+                let thread = program.slot(index);
+                program.core.use_share(thread, shares, 5).unwrap();
+            }
+            program.check_rules();
+            test(program);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_27_a_share_breaks_its_limits() {
+        with_shares(|mut program| {
+            let most = MACHINE.ticks_per_second / 50;
+            let [used, new] = [5, 6].map(|number| Number::new(number).unwrap());
+            for (number, left, amount, expected) in [
+                (used, 1, 200, None),
+                (used, most + 1, 200, Some(27)),
+                (used, u64::MAX, 200, Some(27)),
+                // Its mark is wrong then.
+                (used, 0, 200, Some(27)),
+                (used, most, 1000, None),
+                (used, most, 1001, Some(27)),
+                (used, most, 199, Some(27)),
+                (new, 1, 0, Some(27)),
+                (new, 0, 1, Some(27)),
+            ] {
+                let shares = program.core.threads_mut().shares_mut();
+                let old = (shares.left(number), shares.amount(number).get());
+                shares.break_left(number, left);
+                shares.break_amount(number, amount);
+                assert_eq!(program.broken_rule(), expected, "{left} of {amount}");
+                let shares = program.core.threads_mut().shares_mut();
+                shares.break_left(number, old.0);
+                shares.break_amount(number, old.1);
+                program.check_rules();
+            }
+            for bit in 0..64 {
+                for marks in [[1 << bit, 0, 0], [0, 1 << bit, 0]] {
+                    program.core.threads_mut().shares_mut().break_marks(marks);
+                    assert_eq!(program.broken_rule(), Some(27), "{bit}");
+                    program.core.threads_mut().shares_mut().break_marks(marks);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rule_27_the_period_is_not_the_current_one() {
+        with_shares(|mut program| {
+            let period = MACHINE.ticks_per_second / 10;
+            program.core.advance(3 * period + 5);
+            let _ = program.core.schedule();
+            assert_eq!(check_running(&program.core), Ok(()));
+            for (end, is_right) in [
+                (4 * period, true),
+                (3 * period + 6, true),
+                (3 * period + 5, false),
+                (4 * period + 5, true),
+                (4 * period + 6, false),
+            ] {
+                program.core.threads_mut().shares_mut().break_period(end);
+                let broken = check_running(&program.core).err();
+                let expected = (!is_right).then_some(27);
+                assert_eq!(broken.map(|violation| violation.rule), expected, "{end}");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_28_a_thread_is_in_the_ring_of_another_share() {
+        with_shares(|mut program| {
+            let [first, second] = [10, 11].map(|index| program.object(index));
+            for value in [0, 5, 6 + 64, 5 + 64, 5 + 3 * 64] {
+                // The Thread names another share or none, but stays where it is.
+                breaks(&mut program, second.plus(560), value, 28);
+            }
+            breaks(&mut program, first.plus(608), 7, 28);
+            breaks(&mut program, first.plus(608), 6 + 64, 28);
+            // While `set_share` is unfinished, others can be there.
+            let (shares, number) = (program.slot(SHARES), 5);
+            let amount = Amount::new(0).unwrap();
+            for expected in [Progress::Unfinished, Progress::Done] {
+                let budget = &mut steps(1);
+                let run = program.core.set_share(shares, number, amount, budget);
+                assert_eq!(run, Ok(expected));
+                program.check_rules();
+                if expected == Progress::Unfinished {
+                    breaks(&mut program, second.plus(608), 7, 28);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rule_28_a_better_thread_waits() {
+        with_shares(|mut program| {
+            // The first Thread still runs, although two others are covered.
+            let running = |program: &Program| {
+                check_running(&program.core)
+                    .err()
+                    .map(|violation| violation.rule)
+            };
+            assert_eq!(running(&program), Some(28));
+            assert_eq!(program.core.schedule(), Some(program.object(10)));
+            assert_eq!(running(&program), None);
+            // Without any time left, the priority decides.
+            let number = Number::new(5).unwrap();
+            let left = program.core.threads().shares().left(number);
+            program.core.advance(left);
+            assert_eq!(running(&program), Some(28));
+            assert_eq!(program.core.schedule(), Some(program.object(2)));
+            assert_eq!(running(&program), None);
+            program.core.stop(program.slot(2)).unwrap();
+            assert_eq!(running(&program), Some(28), "nobody runs");
+        });
+    }
+
+    #[test]
+    fn rule_21_an_object_overlaps_the_queues() {
+        with_program(|mut program| {
+            // This is where an Untyped starts.
+            let slot = program.slot(SHARES);
+            program.core.boot_shares(slot, PhysAddr::new(RAM));
+            assert_eq!(program.broken_rule(), Some(21));
         });
     }
 
@@ -2826,16 +3366,19 @@ mod tests {
     }
 
     /// A program with all interrupts and ports. Slots 10 to 12 hold interrupts 8 to
-    /// 17, 10 to 11 and a copy of the latter, and slot 13 the ports 0x60 to 0x64.
+    /// 17, 10 to 11 and a copy of the latter, and slot 13 the ports 0x60 to 0x64. Slot 15
+    /// holds the shares 4 and 5.
     /// Interrupt 1 is connected with the Notification in slot 14.
     fn with_ranges(test: impl FnOnce(Program)) {
         with_program(|mut program| {
             program.add_devices();
+            program.add_shares();
             for (source, target, first, count) in [
                 (INTERRUPTS, 10, 8, 10),
                 (10, 11, 10, 2),
                 (11, 12, 10, 2),
                 (PORTS, 13, 0x60, 5),
+                (SHARES, 15, 4, 2),
             ] {
                 let (source, target) = (program.slot(source), program.slot(target));
                 program.core.narrow(source, target, first, count).unwrap();
@@ -2887,7 +3430,7 @@ mod tests {
     fn rule_10_a_range_leaves_the_one_above() {
         with_ranges(|mut program| {
             let [below, ports] = [11, 13].map(|index| program.slot(index));
-            for (first, count) in [(7, 2), (17, 2), (8, 11), (18, 1), (0, 176)] {
+            for (first, count) in [(7, 2), (17, 2), (8, 11), (18, 1), (0, 177)] {
                 let cap = Cap::Interrupts { first, count };
                 breaks_with(&mut program, below, cap, 10);
             }
@@ -2901,6 +3444,20 @@ mod tests {
                 count: 5,
             };
             breaks_with(&mut program, ports, other_kind, 10);
+            let shares = program.slot(15);
+            for cap in [
+                Cap::Ports { first: 4, count: 2 },
+                Cap::Interrupts { first: 4, count: 2 },
+            ] {
+                breaks_with(&mut program, shares, cap, 10);
+            }
+            // Not even all shares may leave a smaller range.
+            let some = Cap::Shares { first: 4, count: 2 };
+            for (first, count) in [(3, 1), (3, 3), (5, 2), (6, 1), (0, 64)] {
+                let cap = Cap::Shares { first, count };
+                breaks_as_child(&mut program, cap, shares, None, 10);
+            }
+            assert_eq!(program.core.cap(shares), some);
             // An object below a range, and a range below an object.
             let endpoint = Cap::Endpoint {
                 object: PhysAddr::new(RAM),
@@ -2941,13 +3498,18 @@ mod tests {
     fn rule_13_a_range_that_is_empty_or_too_long() {
         with_ranges(|mut program| {
             let (interrupts, ports) = (program.slot(12), program.slot(PORTS));
-            for (first, count) in [(10, 0), (175, 2), (176, 1), (1, u64::MAX), (u64::MAX, 1)] {
+            for (first, count) in [(10, 0), (176, 2), (177, 1), (1, u64::MAX), (u64::MAX, 1)] {
                 let cap = Cap::Interrupts { first, count };
                 breaks_with(&mut program, interrupts, cap, 13);
             }
             for (first, count) in [(0, 0), (0, 65_537), (65_536, 1), (u64::MAX, u64::MAX)] {
                 let cap = Cap::Ports { first, count };
                 breaks_with(&mut program, ports, cap, 13);
+            }
+            let shares = program.slot(SHARES);
+            for (first, count) in [(0, 0), (0, 65), (63, 2), (64, 1), (u64::MAX, 1)] {
+                let cap = Cap::Shares { first, count };
+                breaks_with(&mut program, shares, cap, 13);
             }
         });
     }

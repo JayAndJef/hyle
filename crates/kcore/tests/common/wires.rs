@@ -7,11 +7,14 @@
 
 use kcore::device::{Interrupt, Source};
 
-/// How many interrupts there are: "0 to 175".
-pub const INTERRUPTS: u64 = 176;
+/// How many interrupts there are: "0 to 176".
+pub const INTERRUPTS: u64 = 177;
 
 /// The first number that stands for a message.
 pub const FIRST_MESSAGE: u64 = 128;
+
+/// The number of the timer.
+pub const TIMER: u64 = 176;
 
 /// Returns the interrupt with this number.
 pub fn interrupt(number: u64) -> Interrupt {
@@ -28,6 +31,8 @@ pub enum Wire {
     /// A line that reports a change.
     Changes,
     Message,
+    /// The processor's own timer. No device sends it.
+    Timer,
 }
 
 impl Wire {
@@ -37,6 +42,7 @@ impl Wire {
             Self::StaysActive => Source::StaysActive,
             Self::Changes => Source::Changes,
             Self::Message => Source::Message,
+            Self::Timer => Source::Timer,
         }
     }
 
@@ -52,6 +58,7 @@ impl From<Source> for Wire {
             Source::StaysActive => Self::StaysActive,
             Source::Changes => Self::Changes,
             Source::Message => Self::Message,
+            Source::Timer => Self::Timer,
         }
     }
 }
@@ -63,12 +70,13 @@ pub fn wire(number: u64) -> Wire {
         2 => Wire::Missing,
         5 | 9 | 10 | 11 | 16..=23 => Wire::StaysActive,
         0..=15 => Wire::Changes,
-        FIRST_MESSAGE.. => Wire::Message,
+        FIRST_MESSAGE..TIMER => Wire::Message,
+        TIMER => Wire::Timer,
         _ => Wire::Missing,
     }
 }
 
 /// Returns [`wire`] for every number, as the core is told.
-pub fn sources() -> [Source; 176] {
+pub fn sources() -> [Source; 177] {
     std::array::from_fn(|number| wire(u64::try_from(number).unwrap()).source())
 }

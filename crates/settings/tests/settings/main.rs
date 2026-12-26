@@ -6,7 +6,7 @@ mod random;
 mod system;
 mod user;
 
-use settings::{Interrupts, Memory, Mistake, Ports, Program, Reason, Share, User};
+use settings::{Interrupts, MAX_TIME, Memory, Mistake, Ports, Program, Reason, Share, User};
 
 /// Reads settings of the user, and returns the lines of the mistakes with their reasons.
 fn read_user(file: &[u8]) -> (User<'_>, Vec<(u32, Reason)>) {
@@ -39,49 +39,51 @@ fn table() -> [Program<'static>; 11] {
     let ports = |first, last| Some(Ports::new(first, last).unwrap());
     let interrupts = |number| Interrupts::new([number]).unwrap();
     let share = |parts| Memory::Share(Share::new(parts, 6).unwrap());
-    let server = |name, priority, uses| Program {
+    let server = |name, priority, time, uses| Program {
         name,
         count: 1,
         uses,
         priority,
         lowest_priority: 1,
         memory: Memory::Pages(500),
+        time: Some(time),
         ports: None,
         interrupts: Interrupts::default(),
     };
     [
         Program {
             ports: ports(0x3f8, 0x3ff),
-            ..server("log", 58, &[])
+            ..server("log", 58, 30, &[])
         },
         Program {
             ports: ports(0x70, 0x71),
-            interrupts: interrupts(8),
-            ..server("clock", 55, &["log"])
+            interrupts: interrupts(176),
+            ..server("clock", 55, 30, &["log"])
         },
-        server("pci", 57, &["log"]),
+        server("pci", 57, 10, &["log"]),
         Program {
             interrupts: interrupts(128),
-            ..server("disk", 54, &["log", "clock", "pci"])
+            ..server("disk", 54, 60, &["log", "clock", "pci"])
         },
         Program {
             memory: share(2),
-            ..server("files", 52, &["log", "clock", "disk"])
+            ..server("files", 52, 70, &["log", "clock", "disk"])
         },
-        server("pipes", 51, &["log"]),
+        server("pipes", 51, 20, &["log"]),
         Program {
+            time: None,
             ports: ports(0xcf9, 0xcf9),
-            ..server("power", 53, &["log"])
+            ..server("power", 53, 0, &["log"])
         },
         Program {
             ports: ports(0x60, 0x64),
             interrupts: interrupts(1),
-            ..server("keyboard", 56, &["log"])
+            ..server("keyboard", 56, 40, &["log"])
         },
-        server("screen", 54, &["log", "keyboard"]),
+        server("screen", 54, 60, &["log", "keyboard"]),
         Program {
             count: 4,
-            ..server("terminal", 50, &["log", "screen"])
+            ..server("terminal", 50, 25, &["log", "screen"])
         },
         Program {
             count: 4,
@@ -90,6 +92,7 @@ fn table() -> [Program<'static>; 11] {
             ..server(
                 "shell",
                 40,
+                125,
                 &["log", "files", "clock", "pipes", "power", "terminal"],
             )
         },

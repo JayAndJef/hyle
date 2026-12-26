@@ -1,4 +1,4 @@
-//! Threads: the fields in their RAM, the queues they wait in, and the choice of
+//! Threads: the fields in their RAM, what `start` and `stop` do, and the choice of
 //! who runs next.
 //!
 //! | Bytes of a Thread | Hold |
@@ -8,11 +8,14 @@
 //! | 264 | The [`Priority`] |
 //! | 272, 280 | The next and the previous Thread in the queue where it is |
 //! | 288 to 479 | The saved registers |
-//! | 480 | The rest of its turn, in units of the timer |
+//! | 480 | The rest of its turn, in ticks of the clock |
 //! | 488 to 551 | What it waits for: see `message` |
 //! | 552 | The [`ThreadSize`]: 0 for 2,048 bytes, 1 for 4,096 |
-//! | 560 to 575 | Not used, all zero |
-//! | 576 to the end | The vector registers, and zeros after them |
+//! | 560 | The share that it uses, as a [`Stored`] |
+//! | 568 to 599 | The request that it works on. `request` describes them |
+//! | 600, 608 | Its place in the queue while it is Ready: see `queue` |
+//! | 616 to 639 | Not used, all zero |
+//! | 640 to the end | The vector registers, and zeros after them |
 //!
 //! `docs/spec/threads.md` specifies the order in which Threads run. The functions
 //! here keep rule 16 of the invariants. They take the address of a live Thread:
@@ -23,9 +26,13 @@ use abi::Error;
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::ThreadSize;
-use crate::machine::{REGISTERS, RegisterFormat, VectorFormat};
+use crate::machine::{Machine, REGISTERS, RegisterFormat, VectorFormat};
 use crate::mem::Window;
 use crate::message;
+use crate::ops::{Budget, Progress};
+use crate::queue::{self, End, Group, Groups, Queues};
+use crate::request;
+use crate::share::{Amount, Number, Shares, Stored};
 use crate::slot::{decode_address, encode_address};
 
 /// Where in a Thread its state is.
@@ -45,11 +52,15 @@ const REST: u64 = 480;
 /// Where its size is. The links between Threads lead only to addresses, so the Thread
 /// itself has to say it.
 const SIZE: u64 = 552;
-/// Where the vector registers start.
-const FIRST_VECTOR: u64 = 576;
+/// How many servers the kernel moves at each entry when a share is used up.
+const MOST_MOVES: u64 = 64;
+/// How often in a second it does so while servers are left: every 50 microseconds.
+const MOVES_PER_SECOND: u64 = 20_000;
 
-/// How many priorities there are, and so how many queues.
-const PRIORITIES: usize = 64;
+/// Where the share is that it uses.
+const OWN: u64 = 560;
+/// Where the vector registers start.
+const FIRST_VECTOR: u64 = 640;
 
 /// How urgent a Thread is: from 0 to 63. The highest one runs first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,13 +89,13 @@ impl Priority {
     }
 
     /// Returns the position of the queue for this priority.
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         // At most 63, so it always fits.
         usize::try_from(self.0).unwrap_or(0)
     }
 
     /// Returns the bit that stands for this priority.
-    const fn bit(self) -> u64 {
+    pub(crate) const fn bit(self) -> u64 {
         1 << self.0
     }
 }
@@ -278,6 +289,16 @@ pub(crate) fn store_size(mem: &mut Window, thread: PhysAddr, size: ThreadSize) {
     mem.write_word(thread.plus(SIZE), stored);
 }
 
+/// Reads which share a Thread uses, whether or not it still is the same one.
+pub(crate) fn load_own_share(mem: &Window, thread: PhysAddr) -> Stored {
+    Stored::from_raw(mem.read_word(thread.plus(OWN)))
+}
+
+/// Changes which share a Thread uses, and nothing else.
+fn store_own_share(mem: &mut Window, thread: PhysAddr, share: Stored) {
+    mem.write_word(thread.plus(OWN), share.raw());
+}
+
 /// Copies the vector registers of a Thread to the start of `buffer`.
 pub(crate) fn load_vectors(
     mem: &Window,
@@ -324,126 +345,22 @@ pub(crate) fn store_first_vectors(mem: &mut Window, thread: PhysAddr, format: &V
     }
 }
 
-/// The two ends of one queue. The links between them are in the Threads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Queue {
-    /// The Thread that runs next.
-    pub first: Option<PhysAddr>,
-    /// The Thread that runs last.
-    pub last: Option<PhysAddr>,
-}
-
-impl Queue {
-    /// A queue without Threads.
-    const EMPTY: Self = Self {
-        first: None,
-        last: None,
-    };
-}
-
-/// The Threads that are Ready: one queue for each priority.
-#[derive(Debug)]
-pub(crate) struct Queues {
-    /// The ends of each queue, in the order of the priorities.
-    ends: [Queue; PRIORITIES],
-    /// Bit `n` is set if the queue of priority `n` is not empty. So the highest
-    /// one is found in one instruction.
-    ready: u64,
-}
-
-impl Queues {
-    /// No Thread is Ready.
-    const EMPTY: Self = Self {
-        ends: [Queue::EMPTY; PRIORITIES],
-        ready: 0,
-    };
-
-    /// Returns the ends of the queue of a priority.
-    pub(crate) fn queue(&self, priority: Priority) -> Queue {
-        self.ends
-            .get(priority.index())
-            .copied()
-            .unwrap_or(Queue::EMPTY)
-    }
-
-    /// Reports whether the queue of a priority is marked as not empty.
-    pub(crate) const fn is_marked(&self, priority: Priority) -> bool {
-        self.ready & priority.bit() != 0
-    }
-
-    /// Changes the ends of a queue, and its mark with them. Nothing else changes
-    /// either of the two.
-    fn set_queue(&mut self, priority: Priority, queue: Queue) {
-        if let Some(ends) = self.ends.get_mut(priority.index()) {
-            *ends = queue;
-        }
-        if queue.first.is_some() {
-            self.ready |= priority.bit();
-        } else {
-            self.ready &= !priority.bit();
-        }
-    }
-
-    /// Returns the highest priority whose queue is not empty.
-    fn highest(&self) -> Option<Priority> {
-        let bit = self.ready.checked_ilog2()?;
-        Some(Priority(u64::from(bit)))
-    }
-
-    /// Adds a Thread at the back of a queue. It must not be in any queue.
-    fn push_back(&mut self, mem: &mut Window, priority: Priority, thread: PhysAddr) {
-        let mut queue = self.queue(priority);
-        store_link(mem, thread, NEXT, None);
-        store_link(mem, thread, PREVIOUS, queue.last);
-        match queue.last {
-            Some(last) => store_link(mem, last, NEXT, Some(thread)),
-            None => queue.first = Some(thread),
-        }
-        queue.last = Some(thread);
-        self.set_queue(priority, queue);
-    }
-
-    /// Adds a Thread at the front of a queue. It must not be in any queue.
-    fn push_front(&mut self, mem: &mut Window, priority: Priority, thread: PhysAddr) {
-        let mut queue = self.queue(priority);
-        store_link(mem, thread, PREVIOUS, None);
-        store_link(mem, thread, NEXT, queue.first);
-        match queue.first {
-            Some(first) => store_link(mem, first, PREVIOUS, Some(thread)),
-            None => queue.last = Some(thread),
-        }
-        queue.first = Some(thread);
-        self.set_queue(priority, queue);
-    }
-
-    /// Takes a Thread out of the queue it is in, and clears its links.
-    fn remove(&mut self, mem: &mut Window, priority: Priority, thread: PhysAddr) {
-        let mut queue = self.queue(priority);
-        let next = load_link(mem, thread, NEXT);
-        let previous = load_link(mem, thread, PREVIOUS);
-        match previous {
-            Some(other) => store_link(mem, other, NEXT, next),
-            None => queue.first = next,
-        }
-        match next {
-            Some(other) => store_link(mem, other, PREVIOUS, previous),
-            None => queue.last = previous,
-        }
-        store_link(mem, thread, NEXT, None);
-        store_link(mem, thread, PREVIOUS, None);
-        self.set_queue(priority, queue);
-    }
-}
-
-/// Who runs, who is Ready, and how long a turn is.
+/// Who runs, who is Ready, how long a turn is, and what time it is.
 #[derive(Debug)]
 pub(crate) struct Scheduler {
     /// The Thread that is Running.
     current: Option<PhysAddr>,
     /// The Threads that are Ready.
     queues: Queues,
-    /// The length of a turn, in units of the timer. Never 0.
+    /// How much time each share has left.
+    shares: Shares,
+    /// The length of a turn, in ticks of the clock. Never 0.
     turn: u64,
+    /// How long the kernel can wait before it moves further servers, in the same ticks.
+    /// Never 0.
+    soon: u64,
+    /// The time until which everything is charged, in the same ticks. Never goes back.
+    now: u64,
     /// The position of the register that takes the result of a call. A Thread can
     /// be stopped while it waits in a call, and must find an error there later.
     result: usize,
@@ -451,20 +368,35 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     /// Starts without any Thread.
-    pub(crate) const fn new(turn: u64, result: usize) -> Self {
+    pub(crate) const fn new(machine: &Machine) -> Self {
         Self {
             current: None,
             queues: Queues::EMPTY,
-            turn,
-            result,
+            shares: Shares::new(machine.ticks_per_second),
+            turn: machine.turn,
+            soon: match machine.ticks_per_second / MOVES_PER_SECOND {
+                0 => 1,
+                soon => soon,
+            },
+            now: 0,
+            result: machine.registers.number,
         }
     }
 
-    /// Forgets which Thread is the last one in a queue, to test that somebody
-    /// notices.
+    /// Returns the shares, for `check_all` and `time_used`.
+    pub(crate) const fn shares(&self) -> &Shares {
+        &self.shares
+    }
+
+    /// Returns the shares, to break them.
     #[cfg(test)]
-    pub(crate) fn forget_last(&mut self, priority: Priority) {
-        self.queues.ends[priority.index()].last = None;
+    pub(crate) const fn shares_mut(&mut self) -> &mut Shares {
+        &mut self.shares
+    }
+
+    /// Returns the queues, to give them RAM at boot or to break them in a test.
+    pub(crate) const fn queues_mut(&mut self) -> &mut Queues {
+        &mut self.queues
     }
 
     /// Returns the Thread that is Running.
@@ -482,16 +414,131 @@ impl Scheduler {
         &self.queues
     }
 
-    /// Makes a Stopped Thread Ready, with a new turn. Leaves any other as it is.
+    /// Makes a Stopped Thread Ready, with a new turn. If it uses no share, it gets the one
+    /// that the current Thread uses itself. Leaves any other Thread as it is.
     pub(crate) fn start(&mut self, mem: &mut Window, thread: PhysAddr) {
-        if load_state(mem, thread) == State::Stopped {
-            self.join_with_new_turn(mem, thread);
+        if load_state(mem, thread) != State::Stopped {
+            return;
         }
+        let has_share = self.own_share(mem, thread).is_some();
+        if let Some(caller) = self.current
+            && !has_share
+        {
+            let share = load_own_share(mem, caller);
+            store_own_share(mem, thread, share);
+        }
+        self.join_with_new_turn(mem, thread);
+    }
+
+    /// Returns the share that a Thread uses, if any.
+    pub(crate) fn own_share(&self, mem: &Window, thread: PhysAddr) -> Option<Number> {
+        self.shares.right(load_own_share(mem, thread))
+    }
+
+    /// Returns the share that pays for a Thread, if any.
+    fn payer(&self, mem: &Window, thread: PhysAddr) -> Option<Number> {
+        let (share, _) = request::payer(mem, &self.shares, thread)?;
+        Some(share)
+    }
+
+    /// Returns the group of a Thread: who pays for it, and as what.
+    pub(crate) fn group_of(&self, mem: &Window, thread: PhysAddr) -> Group {
+        match request::payer(mem, &self.shares, thread) {
+            Some((client, true)) => Group::servers(client),
+            Some((own, false)) => Group::own(own),
+            None => Group::NOBODY,
+        }
+    }
+
+    /// Returns the groups whose Threads are covered.
+    pub(crate) const fn covered(&self) -> Groups {
+        Groups::covered(self.shares.has_time())
+    }
+
+    /// Lets a Thread use a share. A Ready one goes to the back of its queue, unless a
+    /// client pays for it.
+    pub(crate) fn use_share(&mut self, mem: &mut Window, thread: PhysAddr, share: Number) {
+        store_own_share(mem, thread, self.shares.stored(share));
+        if load_state(mem, thread) == State::Ready && !self.queues.is_among_servers(mem, thread) {
+            self.queues.leave(mem, thread);
+            self.join(mem, thread, End::Back);
+        }
+    }
+
+    /// Decides again who pays for a Thread, after its request or its client has changed. A
+    /// Ready one goes to the front of its queue. For one that waits, this is decided when
+    /// it wakes.
+    pub(crate) fn change_payer(&mut self, mem: &mut Window, thread: PhysAddr) {
+        match load_state(mem, thread) {
+            State::Ready => {
+                self.queues.leave(mem, thread);
+                request::decide(mem, &self.shares, thread);
+                self.join(mem, thread, End::Front);
+            }
+            State::Running => request::decide(mem, &self.shares, thread),
+            _ => {}
+        }
+    }
+
+    /// Lets Ready servers pay for themselves if the share of their client is used up: at
+    /// most this many, and those with the highest priority first. They go to the front of
+    /// their queues and keep their order there.
+    pub(crate) fn move_servers(&mut self, mem: &mut Window, most: u64) {
+        let mut left = most;
+        while left > 0 && self.shares.to_move() != 0 {
+            let Some(thread) = self.queues.last_server(mem, self.shares.to_move()) else {
+                break;
+            };
+            self.move_server(mem, thread);
+            left = left.saturating_sub(1);
+        }
+        self.shares.keep_to_move(self.queues.servers());
+    }
+
+    /// Moves one server for [`Scheduler::move_servers`]. The last one of a queue has to be
+    /// the first to move.
+    fn move_server(&mut self, mem: &mut Window, thread: PhysAddr) {
+        self.queues.leave(mem, thread);
+        request::leave_empty_client(mem, &self.shares, thread);
+        self.join(mem, thread, End::Front);
+    }
+
+    /// Takes a share from all Threads that use it, and then gives it this amount. The
+    /// Ready ones go to the back of their queues, and the servers that it has paid for to
+    /// the front. That takes one step for each.
+    pub(crate) fn set_share(
+        &mut self,
+        mem: &mut Window,
+        share: Number,
+        amount: Amount,
+        budget: &mut Budget,
+    ) -> Progress {
+        // Each run does this, so nobody can get the share between two runs and keep it.
+        self.shares.take_away(share);
+        while let Some(thread) = self.queues.last_server(mem, share.bit()) {
+            if !budget.take() {
+                return Progress::Unfinished;
+            }
+            self.move_server(mem, thread);
+        }
+        // No server is left, so the kernel need not look for them any more.
+        self.shares.keep_to_move(self.queues.servers());
+        while let Some(thread) = self.queues.first_of(mem, Group::own(share)) {
+            if !budget.take() {
+                return Progress::Unfinished;
+            }
+            self.queues.leave(mem, thread);
+            self.join(mem, thread, End::Back);
+        }
+        self.shares.give(share, amount);
+        Progress::Done
     }
 
     /// Lets a Thread go on whose wait is over. It goes to the front of the queue
     /// of its priority and keeps the rest of its turn. If nothing is left of that,
     /// it goes to the back with a new one.
+    ///
+    /// If it works on a request, this decides again who pays.
     ///
     /// Does nothing for the current Thread, which goes on anyway. So whoever passes
     /// a message can call this for both sides.
@@ -503,25 +550,22 @@ impl Scheduler {
             load_state(mem, thread) == State::Stopped,
             "{thread:?} would be in two queues"
         );
+        request::decide(mem, &self.shares, thread);
         if mem.read_word(thread.plus(REST)) == 0 {
             self.join_with_new_turn(mem, thread);
             return;
         }
         store_state(mem, thread, State::Ready);
-        let priority = load_priority(mem, thread);
-        self.queues.push_front(mem, priority, thread);
+        self.join(mem, thread, End::Front);
     }
 
     /// Makes a Thread Stopped, whatever it did before. If it waited in a call, that
-    /// call has the error as its result when somebody starts the Thread again.
+    /// call has the error as its result when somebody starts the Thread again. If it worked
+    /// on a request, that is over.
     pub(crate) fn stop(&mut self, mem: &mut Window, thread: PhysAddr) {
+        request::end(mem, self, thread);
         match load_state(mem, thread) {
-            State::Stopped => {}
-            State::Ready => {
-                let priority = load_priority(mem, thread);
-                self.queues.remove(mem, priority, thread);
-            }
-            State::Running => self.current = None,
+            State::Stopped | State::Ready | State::Running => self.pause(mem, thread),
             State::Sending
             | State::Calling
             | State::Faulting
@@ -530,8 +574,18 @@ impl Scheduler {
             | State::AwaitingFaultAnswer
             | State::AwaitingSignal => {
                 // It is Stopped in any case, whether it waited in a call or not.
-                let _was_in_a_call = message::end_wait(mem, thread, self.result);
+                let _was_in_a_call = message::end_wait(mem, self, thread);
             }
+        }
+    }
+
+    /// Makes a Thread Stopped that waits for nothing, because it is about to wait. It goes
+    /// on working on its request.
+    pub(crate) fn pause(&mut self, mem: &mut Window, thread: PhysAddr) {
+        match load_state(mem, thread) {
+            State::Ready => self.queues.leave(mem, thread),
+            State::Running => self.current = None,
+            _ => {}
         }
         store_state(mem, thread, State::Stopped);
     }
@@ -541,12 +595,11 @@ impl Scheduler {
     pub(crate) fn set_priority(&mut self, mem: &mut Window, thread: PhysAddr, priority: Priority) {
         let is_ready = load_state(mem, thread) == State::Ready;
         if is_ready {
-            let old = load_priority(mem, thread);
-            self.queues.remove(mem, old, thread);
+            self.queues.leave(mem, thread);
         }
         mem.write_word(thread.plus(PRIORITY), priority.get());
         if is_ready {
-            self.queues.push_back(mem, priority, thread);
+            self.join(mem, thread, End::Back);
         }
     }
 
@@ -558,50 +611,117 @@ impl Scheduler {
         }
     }
 
-    /// Takes `used` units off the turn of the current Thread, at least 1. It stays
-    /// current even if nothing is left, so that its call can still be handled.
+    /// Returns the time of the last [`Scheduler::advance`].
+    pub(crate) const fn now(&self) -> u64 {
+        self.now
+    }
+
+    /// Takes the time from the last call until `now` off the turn of the current Thread and
+    /// off the share that pays for it, and at least 1. If the share is used up now, its
+    /// servers pay for themselves. Then begins a new period, if it is time for that. The
+    /// Thread stays current even if nothing is left, so that its call can
+    /// still be handled. Without a current Thread, nobody pays.
     ///
-    /// Two Threads that wake each other can both run for less than one unit each
+    /// Two Threads that wake each other can both run for less than one tick each
     /// time. Without the least charge, their turns would never end.
-    pub(crate) fn charge(&self, mem: &mut Window, used: u64) {
+    pub(crate) fn advance(&mut self, mem: &mut Window, now: u64) {
+        let used = now.saturating_sub(self.now);
+        self.now = self.now.max(now);
         if let Some(thread) = self.current {
+            let used = used.max(1);
             let rest = mem.read_word(thread.plus(REST));
-            mem.write_word(thread.plus(REST), rest.saturating_sub(used.max(1)));
+            mem.write_word(thread.plus(REST), rest.saturating_sub(used));
+            let payer = self.payer(mem, thread);
+            if let Some(payer) = payer {
+                self.shares.charge(payer, used);
+            }
+            // A client that has nothing left pays no more. And a server that has no time
+            // of its own asks whether the client has some again.
+            if !payer.is_some_and(|payer| self.shares.covers(payer)) {
+                request::decide(mem, &self.shares, thread);
+            }
+        }
+        self.move_servers(mem, MOST_MOVES);
+        self.shares.begin_period(self.now);
+    }
+
+    /// Returns when something changes, if the current Thread goes on until then: its turn
+    /// ends, the share that pays for it is used up, or a new period begins. If servers are
+    /// left to move, that is soon.
+    pub(crate) fn deadline(&self, mem: &Window) -> Option<u64> {
+        let mut left = self.rest(mem)?;
+        if let Some(payer) = self.payer(mem, self.current?)
+            && self.shares.covers(payer)
+        {
+            left = left.min(self.shares.left(payer));
+        }
+        if self.shares.to_move() != 0 {
+            left = left.min(self.soon);
+        }
+        let end = self.now.saturating_add(left);
+        match self.shares.next_period() {
+            Some(period) => Some(end.min(period)),
+            None => Some(end),
         }
     }
 
     /// Returns the rest of the current Thread's turn. It can be 0 between
-    /// [`Scheduler::charge`] and [`Scheduler::schedule`].
-    pub(crate) fn time_left(&self, mem: &Window) -> Option<u64> {
+    /// [`Scheduler::advance`] and [`Scheduler::schedule`].
+    fn rest(&self, mem: &Window) -> Option<u64> {
         Some(mem.read_word(self.current?.plus(REST)))
     }
 
     /// Chooses who runs now. If nothing is left of the current Thread's turn, it
     /// first goes to the back of its queue with a new one.
     ///
-    /// Otherwise it stays, unless one with a higher priority is Ready. It then goes
-    /// to the front of its queue and keeps the rest of its turn.
+    /// Otherwise it stays, unless a better one is Ready: one that is covered, if the
+    /// current one is not, or one with a higher priority, if both are covered or neither
+    /// is. It then goes to the front of its queue and keeps the rest of its turn.
     pub(crate) fn schedule(&mut self, mem: &mut Window) -> Option<PhysAddr> {
-        if self.time_left(mem) == Some(0) {
+        if self.rest(mem) == Some(0) {
             self.end_turn(mem);
         }
-        let highest = self.queues.highest();
+        let best = self.best(mem);
         if let Some(current) = self.current {
-            let own = load_priority(mem, current);
-            // `None` is less than any priority.
-            if highest <= Some(own) {
+            let is_better = match best {
+                Some(next) => self.rank(mem, next) > self.rank(mem, current),
+                None => false,
+            };
+            if !is_better {
                 return Some(current);
             }
             self.current = None;
             store_state(mem, current, State::Ready);
-            self.queues.push_front(mem, own, current);
+            self.join(mem, current, End::Front);
         }
-        let priority = highest?;
-        let next = self.queues.queue(priority).first?;
-        self.queues.remove(mem, priority, next);
+        let next = best?;
+        self.queues.leave(mem, next);
+        // It can be a server that the kernel has not moved yet.
+        request::leave_empty_client(mem, &self.shares, next);
         store_state(mem, next, State::Running);
         self.current = Some(next);
         Some(next)
+    }
+
+    /// Returns the Ready Thread that runs next: a covered one, if there is one.
+    fn best(&self, mem: &Window) -> Option<PhysAddr> {
+        let (_, thread) = match self.queues.best(mem, self.covered()) {
+            Some(covered) => covered,
+            None => self.queues.best(mem, Groups::ALL)?,
+        };
+        Some(thread)
+    }
+
+    /// Returns how good a Thread is. The higher one of two is
+    /// [better](Scheduler::schedule). A server that the kernel still has to move is not
+    /// covered before that, whatever share it uses itself.
+    pub(crate) fn rank(&self, mem: &Window, thread: PhysAddr) -> (bool, Priority) {
+        let group = match load_state(mem, thread) {
+            State::Ready => queue::load_group(mem, thread),
+            _ => self.group_of(mem, thread),
+        };
+        let is_covered = self.covered().contains(group);
+        (is_covered, load_priority(mem, thread))
     }
 
     /// Puts a Thread that is in no queue at the back of the one of its priority,
@@ -609,8 +729,13 @@ impl Scheduler {
     fn join_with_new_turn(&mut self, mem: &mut Window, thread: PhysAddr) {
         mem.write_word(thread.plus(REST), self.turn);
         store_state(mem, thread, State::Ready);
-        let priority = load_priority(mem, thread);
-        self.queues.push_back(mem, priority, thread);
+        self.join(mem, thread, End::Back);
+    }
+
+    /// Puts a Thread that is in no queue at one end of the one of its priority.
+    fn join(&mut self, mem: &mut Window, thread: PhysAddr, end: End) {
+        let group = self.group_of(mem, thread);
+        self.queues.join(mem, thread, group, end);
     }
 }
 
@@ -618,13 +743,13 @@ impl Scheduler {
 mod tests {
     extern crate std;
 
+    use std::collections::VecDeque;
     use std::vec::Vec;
 
     use super::*;
     use crate::cap::ObjectType;
     use crate::machine::PROGRAM_END;
-    use crate::mem::testing::with_window;
-    use crate::testing::{MACHINE, Program, START, with_program};
+    use crate::testing::{Charge, MACHINE, Numbers, Program, START, with_program};
 
     /// The first program's Thread, which has priority 40.
     const FIRST: PhysAddr = PhysAddr::new(START + 0x800);
@@ -632,13 +757,9 @@ mod tests {
     /// Returns the Threads in the queue of a priority, from the first to the last.
     fn queue(program: &Program, priority: u64) -> [Option<PhysAddr>; 3] {
         let priority = Priority::new(priority).unwrap();
-        let mem = program.core.mem();
-        let mut next = program.core.threads().queues().queue(priority).first;
-        [(); 3].map(|()| {
-            let thread = next?;
-            next = load_link(mem, thread, NEXT);
-            Some(thread)
-        })
+        let queues = program.core.threads().queues();
+        let mut order = queues.order(program.core.mem(), priority).into_iter();
+        [(); 3].map(|()| order.next())
     }
 
     fn time_left(program: &Program, thread: PhysAddr) -> u64 {
@@ -718,6 +839,155 @@ mod tests {
             assert_eq!(queue(&program, 40), [Some(FIRST), None, None]);
             program.check_rules();
         });
+    }
+
+    #[test]
+    fn everybody_pays_for_the_time_from_choice_to_choice() {
+        with_program(|mut program| {
+            let turn = MACHINE.turn;
+            let core = &mut program.core;
+            assert_eq!((core.now(), core.deadline()), (0, Some(turn)));
+            core.advance(300);
+            assert_eq!((core.now(), core.deadline()), (300, Some(turn)));
+            // The clock shows the same again. The least charge is 1.
+            core.advance(300);
+            assert_eq!((core.now(), core.deadline()), (300, Some(turn - 1)));
+            // It never goes back, so nobody pays twice for the time from 200 to 300.
+            core.advance(200);
+            assert_eq!((core.now(), core.deadline()), (300, Some(turn - 2)));
+
+            // Nobody pays for the time in which nobody runs.
+            let first = program.slot(2);
+            program.core.stop(first).unwrap();
+            assert_eq!(program.core.schedule(), None);
+            program.core.advance(5000);
+            assert_eq!((program.core.now(), program.core.deadline()), (5000, None));
+            program.core.start(first).unwrap();
+            assert_eq!(program.core.deadline(), None, "it is only Ready");
+            assert_eq!(program.core.schedule(), Some(FIRST));
+            assert_eq!(program.core.deadline(), Some(5000 + turn));
+            // The last moment that a clock can show.
+            program.core.advance(u64::MAX);
+            assert_eq!(program.core.deadline(), Some(u64::MAX));
+            assert_eq!(program.core.schedule(), Some(FIRST));
+            assert_eq!(program.core.deadline(), Some(u64::MAX));
+            program.check_rules();
+        });
+    }
+
+    /// The order and the turns of Threads on paper, as `docs/spec/threads.md` says.
+    struct Model {
+        now: u64,
+        current: Option<usize>,
+        /// The Threads that are Ready, for each priority.
+        ready: [VecDeque<usize>; 3],
+        /// The priority of each Thread, and the rest of its turn.
+        threads: [(usize, u64); COUNT],
+    }
+
+    /// How many Threads the random test has.
+    const COUNT: usize = 5;
+
+    impl Model {
+        fn is_stopped(&self, thread: usize) -> bool {
+            let is_ready = self.ready.iter().any(|queue| queue.contains(&thread));
+            !is_ready && self.current != Some(thread)
+        }
+
+        fn new_turn(&mut self, thread: usize) {
+            self.threads[thread].1 = MACHINE.turn;
+            self.ready[self.threads[thread].0].push_back(thread);
+        }
+
+        fn schedule(&mut self) {
+            if let Some(thread) = self.current.take() {
+                if self.threads[thread].1 == 0 {
+                    self.new_turn(thread);
+                } else {
+                    self.ready[self.threads[thread].0].push_front(thread);
+                }
+            }
+            self.current = self.ready.iter_mut().rev().find_map(VecDeque::pop_front);
+        }
+
+        fn deadline(&self) -> Option<u64> {
+            Some(self.now + self.threads[self.current?].1)
+        }
+    }
+
+    /// Random steps with 5 Threads and 3 priorities. After each one, the same Thread runs
+    /// as on paper, and its turn ends at the same moment.
+    #[test]
+    fn turns_end_when_the_model_says() {
+        let mut numbers = Numbers(0x2545_f491_4f6c_dd1d);
+        let [mut ended, mut idle] = [0_u64; 2];
+        for _ in 0..if cfg!(miri) { 1 } else { 60 } {
+            with_program(|mut program| {
+                program.core.stop(program.slot(2)).unwrap();
+                let threads: Vec<_> = (0..COUNT as u64)
+                    .map(|index| program.make_thread(10 + index, index % 3))
+                    .collect();
+                let mut model = Model {
+                    now: 0,
+                    current: None,
+                    ready: Default::default(),
+                    threads: [0, 1, 2, 3, 4].map(|index| (index % 3, 0)),
+                };
+                for step in 0..if cfg!(miri) { 40 } else { 400 } {
+                    let index = numbers.below(COUNT as u64);
+                    let slot = program.slot(10 + index);
+                    let index = index as usize;
+                    match numbers.below(8) {
+                        0..4 => {
+                            let left = model.current.map_or(9, |thread| model.threads[thread].1);
+                            let passed = numbers.one_of(&[0, 1, 90, 700, left, 3000]);
+                            // Sometimes the clock goes back.
+                            let back = numbers.one_of(&[0, 0, 0, 50]).min(model.now);
+                            program.core.advance(model.now - back + passed);
+                            let used = passed.saturating_sub(back);
+                            model.now += used;
+                            match model.current {
+                                Some(thread) => {
+                                    let rest = &mut model.threads[thread].1;
+                                    *rest = rest.saturating_sub(used.max(1));
+                                    ended += u64::from(*rest == 0);
+                                }
+                                None => idle += used,
+                            }
+                        }
+                        4 | 5 => {
+                            program.core.start(slot).unwrap();
+                            if model.is_stopped(index) {
+                                model.new_turn(index);
+                            }
+                        }
+                        6 => {
+                            program.core.stop(slot).unwrap();
+                            model.current = model.current.filter(|thread| *thread != index);
+                            for queue in &mut model.ready {
+                                queue.retain(|thread| *thread != index);
+                            }
+                        }
+                        _ => {
+                            program.core.yield_now();
+                            if let Some(thread) = model.current.take() {
+                                model.new_turn(thread);
+                            }
+                        }
+                    }
+                    assert_eq!(program.core.deadline(), model.deadline(), "step {step}");
+                    let chosen = program.core.schedule();
+                    model.schedule();
+                    assert_eq!(chosen, model.current.map(|thread| threads[thread]));
+                    assert_eq!(program.core.now(), model.now);
+                    assert_eq!(program.core.deadline(), model.deadline(), "step {step}");
+                    let is_later = model.deadline().is_none_or(|deadline| deadline > model.now);
+                    assert!(is_later, "the timer would fire at once, for ever");
+                }
+                program.check_rules();
+            });
+        }
+        assert!(cfg!(miri) || ended > 100 && idle > 10_000);
     }
 
     #[test]
@@ -947,111 +1217,5 @@ mod tests {
             program.core.mem_mut().write_word(FIRST.plus(STATE), 10);
             program.core.fault([0; 4]);
         });
-    }
-
-    /// Three Threads that are only RAM. No capability names them.
-    const THREE: [PhysAddr; 3] = [
-        PhysAddr::new(0x1000),
-        PhysAddr::new(0x1800),
-        PhysAddr::new(0x2000),
-    ];
-
-    /// Checks that a queue holds exactly `expected`, in this order, with links that
-    /// agree, and is marked as it should be.
-    fn check_queue(mem: &Window, queues: &Queues, priority: Priority, expected: &[PhysAddr]) {
-        let ends = Queue {
-            first: expected.first().copied(),
-            last: expected.last().copied(),
-        };
-        assert_eq!(queues.queue(priority), ends);
-        assert_eq!(queues.is_marked(priority), !expected.is_empty());
-        let mut previous = None;
-        for (position, thread) in expected.iter().enumerate() {
-            let next = expected.get(position + 1).copied();
-            assert_eq!(load_link(mem, *thread, PREVIOUS), previous);
-            assert_eq!(load_link(mem, *thread, NEXT), next);
-            previous = Some(*thread);
-        }
-    }
-
-    /// Adds three Threads, each at either end, and takes any one out again. These are
-    /// all ways to do that with a queue of up to three.
-    ///
-    /// All of this has one priority: the next test shows that the queues do not
-    /// disturb each other.
-    #[test]
-    fn a_queue_keeps_its_order() {
-        let priority = Priority::HIGHEST;
-        for (ends, taken) in (0..8).flat_map(|ends| [(ends, 0), (ends, 1), (ends, 2)]) {
-            with_window(0x1000, 2, |mut mem| {
-                let mut queues = Queues::EMPTY;
-                let mut order = Vec::new();
-                for (number, thread) in THREE.into_iter().enumerate() {
-                    if ends >> number & 1 == 0 {
-                        queues.push_back(&mut mem, priority, thread);
-                        order.push(thread);
-                    } else {
-                        queues.push_front(&mut mem, priority, thread);
-                        order.insert(0, thread);
-                    }
-                    check_queue(&mem, &queues, priority, &order);
-                }
-                let gone = order.remove(taken);
-                queues.remove(&mut mem, priority, gone);
-                check_queue(&mem, &queues, priority, &order);
-                assert_eq!(load_link(&mem, gone, NEXT), None);
-                assert_eq!(load_link(&mem, gone, PREVIOUS), None);
-            });
-        }
-    }
-
-    /// The marks and the ends agree for every queue after any change, and only the
-    /// queue that was changed differs. Tries every pair of priorities.
-    #[test]
-    fn a_mark_says_whether_its_queue_is_empty() {
-        let some = Queue {
-            first: Some(THREE[0]),
-            last: Some(THREE[1]),
-        };
-        for (one, other) in (0..64).flat_map(|one| (0..64).map(move |other| (one, other))) {
-            let [one, other] = [one, other].map(|raw| Priority::new(raw).unwrap());
-            let mut queues = Queues::EMPTY;
-            queues.set_queue(one, some);
-            assert!(queues.is_marked(one));
-            assert_eq!(queues.highest(), Some(one));
-            assert!(other == one || !queues.is_marked(other));
-            queues.set_queue(other, some);
-            assert!(queues.is_marked(one) && queues.is_marked(other));
-            assert_eq!(queues.highest(), Some(one.max(other)));
-            queues.set_queue(one, Queue::EMPTY);
-            assert!(!queues.is_marked(one));
-            assert_eq!(queues.is_marked(other), one != other);
-            assert_eq!(queues.queue(other).first.is_some(), one != other);
-        }
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// The highest mark is found whatever other marks there are.
-    #[kani::proof]
-    fn the_highest_queue_is_found() {
-        let queues = Queues {
-            ready: kani::any(),
-            ..Queues::EMPTY
-        };
-        let any = Priority::new(kani::any());
-        // TRUST: `Priority::new` makes every priority there is.
-        kani::assume(any.is_ok());
-        let any = any.unwrap_or(Priority::HIGHEST);
-        match queues.highest() {
-            Some(highest) => {
-                assert!(queues.is_marked(highest));
-                assert!(any <= highest || !queues.is_marked(any));
-            }
-            None => assert!(!queues.is_marked(any)),
-        }
     }
 }

@@ -237,7 +237,7 @@ impl Container {
     }
 }
 
-/// Neighbouring numbers of interrupts or ports.
+/// Neighbouring numbers of interrupts, ports or shares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
     /// The first of them.
@@ -364,6 +364,13 @@ pub enum Cap {
         /// How many there are.
         count: u64,
     },
+    /// Permission to give out neighbouring shares of the processor's time.
+    Shares {
+        /// The number of the first one.
+        first: u64,
+        /// How many there are.
+        count: u64,
+    },
 }
 
 /// A capability as a slot stores it: one byte or one 64-bit word per field. A
@@ -376,7 +383,7 @@ pub enum Cap {
 /// | Endpoint, Notification | `object` | `badge` | 0 |
 /// | PageTable, Page | `object` | 0 | `mapped` |
 /// | Other objects | `object` | 0 | 0 |
-/// | Interrupts, Ports | `first` | `count` | 0 |
+/// | Interrupts, Ports, Shares | `first` | `count` | 0 |
 /// | Empty, Root | 0 | 0 | 0 |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fields {
@@ -507,7 +514,8 @@ impl Cap {
             | Self::Root
             | Self::Dying { .. }
             | Self::Interrupts { .. }
-            | Self::Ports { .. } => None,
+            | Self::Ports { .. }
+            | Self::Shares { .. } => None,
             Self::Untyped { start, size, .. } => Some((start, size)),
             Self::CapTable { object, size } => Some((object, size)),
             Self::Thread { object, size } => Some((object, size.bits())),
@@ -541,12 +549,12 @@ impl Cap {
     }
 
     /// Returns the numbers that this capability is for, or `None` if it is not one
-    /// for interrupts or ports.
+    /// for interrupts, ports or shares.
     pub(crate) const fn range(self) -> Option<Range> {
         match self {
-            Self::Interrupts { first, count } | Self::Ports { first, count } => {
-                Some(Range { first, count })
-            }
+            Self::Interrupts { first, count }
+            | Self::Ports { first, count }
+            | Self::Shares { first, count } => Some(Range { first, count }),
             _ => None,
         }
     }
@@ -554,8 +562,8 @@ impl Cap {
     /// Returns a capability of the same kind for a part of the range.
     ///
     /// # Errors
-    /// `EmptySlot` or `WrongKind` if this is not a capability for interrupts or
-    /// ports, `OutOfRange` if `part` is not in its range.
+    /// `EmptySlot` or `WrongKind` if this is not a capability for interrupts, ports
+    /// or shares, `OutOfRange` if `part` is not in its range.
     pub(crate) const fn narrow(self, part: Range) -> Result<Self, Error> {
         let Range { first, count } = part;
         let (range, narrowed) = match self {
@@ -566,6 +574,9 @@ impl Cap {
             ),
             Self::Ports { first: f, count: c } => {
                 (Range { first: f, count: c }, Self::Ports { first, count })
+            }
+            Self::Shares { first: f, count: c } => {
+                (Range { first: f, count: c }, Self::Shares { first, count })
             }
             _ => return Err(Error::WrongKind),
         };
@@ -638,7 +649,8 @@ impl Cap {
             | Self::PageTable { .. }
             | Self::AddressSpace { .. }
             | Self::Interrupts { .. }
-            | Self::Ports { .. } => self,
+            | Self::Ports { .. }
+            | Self::Shares { .. } => self,
         }
     }
 
@@ -751,6 +763,7 @@ impl Cap {
             Self::AddressSpace { object } => Fields::object(11, object),
             Self::Interrupts { first, count } => Fields::range(12, first, count),
             Self::Ports { first, count } => Fields::range(13, first, count),
+            Self::Shares { first, count } => Fields::range(14, first, count),
         }
     }
 
@@ -817,6 +830,10 @@ impl Cap {
                 count: fields.second,
             },
             13 => Self::Ports {
+                first: fields.first,
+                count: fields.second,
+            },
+            14 => Self::Shares {
                 first: fields.first,
                 count: fields.second,
             },
@@ -990,6 +1007,7 @@ mod tests {
                 first: 0,
                 count: 65_536,
             },
+            Cap::Shares { first: 3, count: 1 },
         ];
         for cap in caps {
             assert_eq!(Cap::decode(cap.encode()), cap);
@@ -1077,6 +1095,7 @@ mod tests {
         let ranges = [
             Cap::Interrupts { first, count },
             Cap::Ports { first, count },
+            Cap::Shares { first, count },
         ];
         for range in ranges {
             assert_eq!((range.object(), range.mapped()), (None, None));
@@ -1096,6 +1115,13 @@ mod tests {
         for (first, count) in [(0x40, 4), (0x40, 1), (0x43, 1), (0x41, 2)] {
             assert_eq!(narrow(first, count), Ok(Cap::Ports { first, count }));
         }
+        let shares = Cap::Shares { first: 1, count: 2 };
+        let one = Range { first: 2, count: 1 };
+        assert_eq!(shares.narrow(one), Ok(Cap::Shares { first: 2, count: 1 }));
+        assert_eq!(
+            Cap::Reply { object: OBJECT }.narrow(one),
+            Err(Error::WrongKind)
+        );
         for (first, count) in [
             (0x3f, 1),
             (0x3f, 9),
@@ -1242,6 +1268,10 @@ mod proofs {
                 count: kani::any(),
             },
             12 => Cap::Ports {
+                first: kani::any(),
+                count: kani::any(),
+            },
+            13 => Cap::Shares {
                 first: kani::any(),
                 count: kani::any(),
             },

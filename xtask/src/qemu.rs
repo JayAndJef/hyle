@@ -72,7 +72,9 @@ impl Cpu {
             Self::Max => &["-cpu", "max"],
             Self::NoAvx => &["-cpu", "max,-avx"],
             Self::NoXsave => &["-cpu", "max,-xsave"],
-            Self::Host => &["-enable-kvm", "-cpu", "host"],
+            // QEMU hides the promise of a steady counter, unless the computer can never move
+            // to another host.
+            Self::Host => &["-enable-kvm", "-cpu", "host,migratable=no,+invtsc"],
         }
     }
 
@@ -87,6 +89,26 @@ impl Cpu {
             Self::Host => None,
         }
     }
+
+    /// Returns the end of the line in which the kernel says how fast the clock counts. The
+    /// kernel measures time in two ways, and both have to be tested. QEMU never promises a
+    /// steady counter if it imitates the processor. With hardware virtualisation, it does
+    /// if this computer has one.
+    fn clock(self) -> &'static str {
+        let info = || fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        if self == Self::Host && has_steady_counter(&info()) {
+            "steady, says the CPU"
+        } else {
+            "maybe not steady, so the kernel uses the timer"
+        }
+    }
+}
+
+/// Reports whether the processor promises a steady counter. `info` is the text of
+/// `/proc/cpuinfo`, where Linux divides the promise into two words.
+fn has_steady_counter(info: &str) -> bool {
+    ["constant_tsc", "nonstop_tsc"].map(|flag| info.split_whitespace().any(|word| word == flag))
+        == [true; 2]
 }
 
 /// What an image has besides the kernel.
@@ -99,8 +121,8 @@ pub enum Image {
     SystemTest,
     /// The whole system, as people use it.
     System,
-    /// The same with [`PROBE`] in `/bin`, and with ways to make a terminal and the
-    /// driver of the disk crash.
+    /// The same with [`PROBE`] in `/bin`, with ways to make a terminal and the driver of the disk
+    /// crash, and with one to let a terminal compute without end.
     SystemWithProbe,
 }
 
@@ -171,7 +193,10 @@ impl Image {
 /// How the kernel's line about the vector registers starts.
 const REPORT: &str = "locOS: programs can use ";
 
-/// What that line ends with if programs can use AVX-512.
+/// How the kernel's line about the speed of the clock starts.
+const CLOCK: &str = "locOS: the clock counts ";
+
+/// What the line about the registers ends with if programs can use AVX-512.
 const AVX_512: &str = "AVX and AVX-512";
 
 /// How long a boot of `ktest` may take before it counts as a hang.
@@ -389,7 +414,7 @@ pub fn boot_all() -> Result<String> {
                 .map_err(|reason| format!("with AVX-512: {reason}"))?;
             "with AVX-512 on this computer's processor".to_owned()
         }
-        Some(reason) => format!("AVX-512 NOT TESTED ({reason})"),
+        Some(reason) => format!("AVX-512 and a steady clock NOT TESTED ({reason})"),
     };
 
     let stopped = |program, start, end, cpu: Cpu, registers| {
@@ -748,6 +773,14 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         if expected.has_log_server {
             check_lines(&text)
                 .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
+        }
+        let clock = computer.cpu.clock();
+        let mut clocks = text.lines().filter(|line| line.starts_with(CLOCK));
+        if !clocks.any(|line| line.ends_with(clock)) {
+            return Err(format!(
+                "the clock should have been {clock} (serial log: {})",
+                serial.display()
+            ));
         }
         let mut reports = text.lines().filter_map(|line| line.strip_prefix(REPORT));
         return match expected.registers {
@@ -1129,7 +1162,21 @@ fn copy(from: &Path, to: &Path) -> Result {
 mod tests {
     use archive::Archive;
 
-    use super::{check_lines, files_for_ktest, init_has_ended};
+    use super::{check_lines, files_for_ktest, has_steady_counter, init_has_ended};
+
+    #[test]
+    fn a_steady_counter_needs_both_words() {
+        let flags = |words| format!("model name : x\nflags\t\t: fpu {words} sse\n");
+        assert!(has_steady_counter(&flags("constant_tsc nopl nonstop_tsc")));
+        for words in [
+            "",
+            "constant_tsc",
+            "nonstop_tsc",
+            "constant_tsc nonstop_tsc_s3",
+        ] {
+            assert!(!has_steady_counter(&flags(words)), "{words}");
+        }
+    }
 
     /// The test in `ktest` relies on these files.
     #[test]

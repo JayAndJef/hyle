@@ -1,5 +1,5 @@
-//! The steps of random sequences that are about devices: the calls 22 to 27,
-//! interrupts at any moment, and connections that end.
+//! The steps of random sequences that are about devices: the calls 22 to 28,
+//! interrupts at any moment, the timer, and connections that end.
 //!
 //! What the kernel remembers of a line does not show in any slot. The comparison sees
 //! it in what the next interrupt and the next `acknowledge` do, so
@@ -9,12 +9,17 @@ use super::talking::Dice;
 use super::{Op, Run};
 use crate::common::device::Work;
 use crate::common::model::{Capability, Kind};
-use crate::common::wires::{INTERRUPTS, Wire, wire};
-use crate::common::{ACKNOWLEDGE, BIND, Call, Demand, MESSAGE_OF, NARROW, RECV, Request, WAIT};
+use crate::common::wires::{INTERRUPTS, TIMER, Wire, wire};
+use crate::common::{
+    ACKNOWLEDGE, BIND, Call, Deed, Demand, MESSAGE_OF, NARROW, RECV, Request, SET_TIMER, WAIT,
+};
 
 /// Few numbers, so that the steps meet each other: three lines that report changes,
-/// three that stay active, two messages, and two numbers without a line.
-const NUMBERS: [u64; 10] = [0, 1, 4, 5, 9, 20, 130, 175, 2, 100];
+/// three that stay active, two messages, the timer, and two numbers without a line.
+const NUMBERS: [u64; 11] = [0, 1, 4, 5, 9, 20, 130, 175, TIMER, 2, 100];
+
+/// How many of them exist. They come first.
+const REAL: usize = 9;
 
 /// Ports of a real computer, and both ends.
 const REAL_PORTS: [u64; 7] = [0, 0x40, 0x43, 0x64, 0x3f8, 0xcfc, 0xffff];
@@ -66,7 +71,7 @@ impl Run {
             ACKNOWLEDGE | MESSAGE_OF => {
                 let (name, range) = self.range_of(caller, Kind::Interrupts, dice);
                 let model = self.os.model();
-                let mut liked = NUMBERS[..8].to_vec();
+                let mut liked = NUMBERS[..REAL].to_vec();
                 if call == ACKNOWLEDGE {
                     let connected = |number: &u64| model.connection(*number).is_some();
                     let connected: Vec<u64> = liked.iter().copied().filter(connected).collect();
@@ -77,6 +82,22 @@ impl Run {
                     liked.retain(|number| wire(*number) == Wire::Message);
                 }
                 [name, Self::number_in(range, &liked, dice), 0, 0]
+            }
+            SET_TIMER => {
+                let model = self.os.model();
+                let has_timer = |cap: Capability| {
+                    cap.kind == Kind::Interrupts
+                        && cap
+                            .range
+                            .is_some_and(|(first, count)| first + count > TIMER)
+                };
+                let name = self.name_of(caller, dice, has_timer).unwrap_or(1);
+                [
+                    name,
+                    TIMER,
+                    Self::nanoseconds(model.ticks_per_second(), dice),
+                    0,
+                ]
             }
             _ => {
                 let (name, range) = self.range_of(caller, Kind::Ports, dice);
@@ -102,6 +123,30 @@ impl Run {
         }
     }
 
+    /// Picks a time for the timer: mostly less than a turn, sometimes exactly a number of
+    /// ticks or a little more, and sometimes none or very long.
+    fn nanoseconds(per_second: u64, dice: &mut Dice) -> u64 {
+        let tick = 1_000_000_000_u64.div_ceil(per_second);
+        let some = dice.roll(120) * tick;
+        let choices = [0, 1, some, some + 1, some + 1, tick * 40_000, u64::MAX];
+        dice.one_of(&choices).unwrap()
+    }
+
+    /// Time passes, mostly about as much as is missing until the timer signals.
+    pub(super) fn pass_time(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        if self.os.model().timer().is_none() || dice.roll(8) == 0 {
+            self.demand_alone(SET_TIMER, op);
+        }
+        let left = self.os.model().timer().unwrap_or(1);
+        let ticks = dice.one_of(&[1, left - 1, left, left, left, left + 1]);
+        let _ = self.os.act(&Deed::Charge(ticks.unwrap()));
+        if dice.roll(3) == 0 {
+            // It must not come a second time.
+            let _ = self.os.act(&Deed::Charge(dice.roll(3)));
+        }
+    }
+
     fn narrow_arguments(&self, caller: u64, dice: &mut Dice) -> [u64; 4] {
         let kind = dice.one_of(&[Kind::Interrupts, Kind::Interrupts, Kind::Ports]);
         let (name, range) = self.range_of(caller, kind.unwrap(), dice);
@@ -124,7 +169,7 @@ impl Run {
 
     fn bind_arguments(&mut self, caller: u64, dice: &mut Dice) -> [u64; 4] {
         let (name, range) = self.range_of(caller, Kind::Interrupts, dice);
-        let number = Self::number_in(range, &NUMBERS[..8], dice);
+        let number = Self::number_in(range, &NUMBERS[..REAL], dice);
         if dice.roll(6) == 0 {
             return [name, number, 0, 0];
         }
@@ -149,7 +194,7 @@ impl Run {
             all[0] = self.wrong_name(caller, dice);
             return;
         }
-        let far = dice.one_of(&[176, 65_536, u64::MAX, u64::MAX - 1, 1 << 32]);
+        let far = dice.one_of(&[INTERRUPTS, 65_536, u64::MAX, u64::MAX - 1, 1 << 32]);
         let far = far.unwrap();
         match call {
             NARROW => match dice.roll(5) {
@@ -162,7 +207,7 @@ impl Run {
             },
             BIND => match dice.roll(5) {
                 0 => all[1] = far,
-                1 => all[1] = dice.one_of(&NUMBERS[8..]).unwrap(),
+                1 => all[1] = dice.one_of(&NUMBERS[REAL..]).unwrap(),
                 2 => all[2] = self.wrong_name(caller, dice),
                 3 if all[2] != 0 => all[2] = self.weak_copy(caller, all[2], dice),
                 _ => {
@@ -170,7 +215,7 @@ impl Run {
                     all[2] = self.name_of(caller, dice, others).unwrap_or(1);
                 }
             },
-            ACKNOWLEDGE | MESSAGE_OF => {
+            ACKNOWLEDGE | MESSAGE_OF | SET_TIMER => {
                 let near = dice.one_of(&NUMBERS).unwrap();
                 all[1] = if dice.roll(2) == 0 { far } else { near };
             }
@@ -209,6 +254,10 @@ impl Run {
         });
         let [name, number, bell, _] = self.bind_arguments(caller, dice);
         self.demand(BIND, [name, number, bell, 0], dice);
+        if number == TIMER {
+            let nanoseconds = 1 + Self::nanoseconds(self.os.model().ticks_per_second(), dice) / 2;
+            self.demand(SET_TIMER, [name, number, nanoseconds, 0], dice);
+        }
         for _ in 0..=dice.roll(3) {
             if self.os.model().can_come(number) {
                 self.os.interrupt(number);
@@ -226,6 +275,11 @@ impl Run {
                 };
             }
             let _ = self.os.ask(&request);
+        }
+        if number == TIMER {
+            // Also while nobody runs.
+            let left = self.os.model().timer().unwrap_or(1);
+            let _ = self.os.act(&Deed::Charge(left));
         }
         if self.os.model().can_come(number) && dice.roll(2) == 0 {
             self.os.interrupt(number);

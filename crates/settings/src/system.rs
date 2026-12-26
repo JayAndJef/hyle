@@ -10,8 +10,15 @@ use crate::number::number;
 /// The highest priority that a program can have. `init` itself has the next one.
 const MAX_PRIORITY: u64 = 61;
 
+/// How many thousandths of the processor's time all programs can have together. The others are
+/// for the root program, `init` and the kernel, see `docs/spec/process-server.md`.
+pub const MAX_TIME: u64 = 920;
+
+/// The whole time of the processor, in thousandths.
+const WHOLE_TIME: u64 = 1_000;
+
 /// The last interrupt of a computer, as in `docs/spec/process-server.md`.
-const LAST_INTERRUPT: u64 = 175;
+const LAST_INTERRUPT: u64 = 176;
 
 /// The last I/O port of a computer.
 const LAST_PORT: u64 = 0xffff;
@@ -25,7 +32,8 @@ pub struct Program<'a> {
     /// Its name in the list, such as `files`. All terminals together have the name `terminal`,
     /// and all shells `shell`.
     pub name: &'a str,
-    /// How many programs have this name. Each of them gets [`memory`](Self::memory).
+    /// How many programs have this name. Each of them gets [`memory`](Self::memory)
+    /// and [`time`](Self::time).
     pub count: u32,
     /// The names of the servers that it uses. It must have a lower priority than each of them.
     /// A name that is not in the table does not count.
@@ -37,6 +45,9 @@ pub struct Program<'a> {
     pub lowest_priority: u64,
     /// `….memory`.
     pub memory: Memory,
+    /// `….time`, in thousandths of the processor's time. `None` for a program that uses the
+    /// share of `init`.
+    pub time: Option<u64>,
     /// `….ports`.
     pub ports: Option<Ports>,
     /// `….interrupts`.
@@ -163,6 +174,8 @@ struct Lines {
     priority: Option<u32>,
     /// The one with the memory.
     memory: Option<u32>,
+    /// The one with the time.
+    time: Option<u32>,
 }
 
 /// Reads `system.conf`. `built_in` has all programs with the values that count without a file.
@@ -172,10 +185,11 @@ struct Lines {
 ///
 /// - **If all shares together are more than 1,** no share of the file counts. Numbers of Pages in
 ///   the file still do. If a sum has more than 128 bits below the line, it counts as more than 1.
+/// - **If all amounts of time together are more than [`MAX_TIME`],** no amount of the file counts.
 /// - **If a program does not have a lower priority than a server that it uses,** the priorities of
 ///   both do not count, as far as they are from the file. This repeats until the order is right.
 ///
-/// Both checks rely on a `built_in` that has no such mistake itself.
+/// All three checks rely on a `built_in` that has no such mistake itself.
 ///
 /// # Examples
 /// ```
@@ -188,16 +202,17 @@ struct Lines {
 ///     priority: 58,
 ///     lowest_priority: 1,
 ///     memory: Memory::Pages(500),
+///     time: Some(30),
 ///     ports: None,
 ///     interrupts: Interrupts::default(),
 /// };
 /// let clock = Program { name: "clock", uses: &["log"], priority: 55, ..log };
 ///
-/// let file = b"clock.interrupts = 8\nclock.priority = 60\nlog.memory = 0x200\n";
+/// let file = b"clock.interrupts = 176\nclock.priority = 60\nlog.memory = 0x200\n";
 /// let mut mistakes = Vec::new();
 /// let [log, clock] = settings::system(file, &[log, clock], |mistake| mistakes.push(mistake));
 /// assert_eq!(log.memory, Memory::Pages(512));
-/// assert!(clock.interrupts.numbers().eq([8]));
+/// assert!(clock.interrupts.numbers().eq([176]));
 /// // `log` has only 58.
 /// assert_eq!(clock.priority, 55);
 /// assert_eq!(mistakes[0].line, Some(2));
@@ -226,6 +241,11 @@ pub fn system<'a, const N: usize>(
                 program.memory = memory(value).ok_or(Reason::WrongValue)?;
                 lines.memory = Some(line);
             }
+            "time" => {
+                let time = number(value).filter(|one| (1..=WHOLE_TIME).contains(one));
+                program.time = Some(time.ok_or(Reason::WrongValue)?);
+                lines.time = Some(line);
+            }
             "ports" => program.ports = Some(ports(value).ok_or(Reason::WrongValue)?),
             "interrupts" => program.interrupts = interrupts(value).ok_or(Reason::WrongValue)?,
             _ => return Err(Reason::UnknownName),
@@ -233,6 +253,7 @@ pub fn system<'a, const N: usize>(
         Ok(())
     });
     check_shares(&mut programs, built_in, &mut lines, &mut report);
+    check_time(&mut programs, built_in, &mut lines, &mut report);
     check_order(&mut programs, built_in, &mut lines, &mut report);
     programs
 }
@@ -319,6 +340,31 @@ fn common_divisor(mut a: u128, mut b: u128) -> u128 {
         (a, b) = (b, rest);
     }
     a
+}
+
+/// Takes all amounts of time of the file back if they are too much together with the others.
+fn check_time<const N: usize>(
+    programs: &mut [Program<'_>; N],
+    built_in: &[Program<'_>; N],
+    lines: &mut [Lines; N],
+    report: &mut impl FnMut(Mistake),
+) {
+    let time = programs.iter().fold(0, |sum: u64, program| {
+        let each = program.time.unwrap_or(0);
+        sum.saturating_add(each.saturating_mul(program.count.into()))
+    });
+    if time <= MAX_TIME {
+        return;
+    }
+    for ((program, built_in), lines) in programs.iter_mut().zip(built_in).zip(lines) {
+        if let Some(line) = lines.time.take() {
+            program.time = built_in.time;
+            report(Mistake {
+                line: Some(line),
+                reason: Reason::TooMuchTime,
+            });
+        }
+    }
 }
 
 /// Takes back each priority of the file that breaks the order, until none does.

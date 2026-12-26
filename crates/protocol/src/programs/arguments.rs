@@ -79,7 +79,7 @@ impl PortRange {
     }
 }
 
-/// The number of an interrupt, from 0 to 175.
+/// The number of an interrupt, from 0 to 176.
 ///
 /// `docs/spec/devices.md` says what each one stands for. Some do not exist on a computer. Only
 /// the kernel knows which, and `bind` then fails.
@@ -90,20 +90,55 @@ impl PortRange {
 ///
 /// // The keyboard.
 /// assert_eq!(Interrupt::new(1).unwrap().get(), 1);
-/// assert_eq!(Interrupt::new(176), None);
+/// assert_eq!(Interrupt::new(177), None);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Interrupt(u64);
 
 impl Interrupt {
     /// The last interrupt of a computer.
-    pub const LAST: u64 = 175;
+    pub const LAST: u64 = 176;
 
     /// Returns `None` for numbers above [`Interrupt::LAST`].
     #[must_use]
     pub const fn new(number: u64) -> Option<Self> {
         if number <= Self::LAST {
             Some(Self(number))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the number itself.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// How much of the processor's time a share has, in thousandths: from 1 to 1,000.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::Amount;
+///
+/// // An eighth.
+/// assert_eq!(Amount::new(125).unwrap().get(), 125);
+/// assert_eq!(Amount::new(0), None);
+/// assert_eq!(Amount::new(1001), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Amount(u64);
+
+impl Amount {
+    /// The whole time.
+    pub const MAX: u64 = 1000;
+
+    /// Returns `None` for 0, and for numbers above [`Amount::MAX`].
+    #[must_use]
+    pub const fn new(amount: u64) -> Option<Self> {
+        if amount > 0 && amount <= Self::MAX {
+            Some(Self(amount))
         } else {
             None
         }

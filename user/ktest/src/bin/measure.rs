@@ -10,10 +10,11 @@
 //! the last column has the time as it was. An interrupt or another program of the host can make
 //! single rounds much longer. That is why the table has no average.
 //!
-//! **A virtual computer makes some steps slower.** At each entry the kernel reads the timer,
-//! and when it changes to another Thread, it reads and sets it again. The host has to carry
-//! out each of these, which a real computer does not need. The row about `cpuid` shows about
-//! how much one such trip to the host costs, because that instruction always needs one.
+//! **A virtual computer makes some steps slower.** The host has to carry out each access to the
+//! timer, which a real computer does not need. If the counter is not steady, the kernel reads
+//! the timer at each entry. In any case it sets the timer now and then. The row about `cpuid`
+//! shows about how much one such trip to the host costs, because that instruction always needs
+//! one.
 #![no_std]
 #![no_main]
 #![expect(

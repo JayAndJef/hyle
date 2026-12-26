@@ -18,6 +18,7 @@ use crate::cap::{ObjectType, Rights};
 use crate::device::{DeviceWork, PortSize, check_range_count};
 use crate::machine::REGISTERS;
 use crate::ops::{Budget, Core, Count, Progress, check_attach_index};
+use crate::share::Amount;
 use crate::slot::SlotAddr;
 use crate::thread::Priority;
 
@@ -115,13 +116,16 @@ fn carry_out(
     let result = match number {
         abi::number::RETYPE => retype(core, arguments, budget),
         abi::number::REVOKE => revoke(core, arguments, budget),
-        abi::number::NARROW..=abi::number::PORT_OUT => match device_call(core, number, arguments) {
-            Ok(needed) => {
-                work = needed;
-                Ok(Progress::Done)
+        abi::number::SET_SHARE => set_share(core, arguments, budget),
+        abi::number::NARROW..=abi::number::SET_TIMER => {
+            match device_call(core, number, arguments) {
+                Ok(needed) => {
+                    work = needed;
+                    Ok(Progress::Done)
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
+        }
         _ => {
             let result = match number {
                 abi::number::SEND..=abi::number::WAIT => message_call(core, number, names),
@@ -159,6 +163,8 @@ fn call_in_one_run(core: &mut Core, number: u64, arguments: [u64; 5]) -> Result<
         abi::number::SET_PRIORITY => set_priority(core, arguments),
         abi::number::START => start(core, arguments),
         abi::number::STOP => stop(core, arguments),
+        abi::number::USE_SHARE => use_share(core, arguments),
+        abi::number::TIME_USED => time_used(core, arguments),
         abi::number::YIELD => {
             core.yield_now();
             Ok(())
@@ -238,6 +244,7 @@ fn device_call(
         abi::number::MESSAGE_OF => message_of(core, arguments).map(|()| None),
         abi::number::PORT_IN => port_in(core, arguments).map(Some),
         abi::number::PORT_OUT => port_out(core, arguments).map(Some),
+        abi::number::SET_TIMER => set_timer(core, arguments).map(|()| None),
         _ => Err(Error::InvalidCall),
     }
 }
@@ -260,6 +267,32 @@ fn retype(core: &mut Core, arguments: [u64; 5], budget: &mut Budget) -> Result<P
     let target = SlotName::from_raw(target);
     let target = core.slots(core.find_table(target)?, target.index(), count)?;
     core.retype(source, kind, target, budget)
+}
+
+/// `set_share(shares, number, amount)`
+fn set_share(core: &mut Core, arguments: [u64; 5], budget: &mut Budget) -> Result<Progress, Error> {
+    let [shares, number, amount, _, _] = arguments;
+    let amount = Amount::new(amount)?;
+    let shares = core.find(SlotName::from_raw(shares))?;
+    core.set_share(shares, number, amount, budget)
+}
+
+/// `use_share(thread, shares, number)`
+fn use_share(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [thread, shares, number, _, _] = arguments;
+    let thread = core.find(SlotName::from_raw(thread))?;
+    let shares = core.find(SlotName::from_raw(shares))?;
+    core.use_share(thread, shares, number)
+}
+
+/// `time_used(shares, number)`
+fn time_used(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [shares, number, _, _, _] = arguments;
+    let shares = core.find(SlotName::from_raw(shares))?;
+    let used = core.time_used(shares, number)?;
+    let badge = core.machine().registers.badge;
+    core.save_register(badge, used);
+    Ok(())
 }
 
 /// `copy(source, target, rights, badge)`
@@ -408,13 +441,21 @@ fn port_out(core: &Core, arguments: [u64; 5]) -> Result<DeviceWork, Error> {
     core.port_out(ports, port, size, value)
 }
 
+/// `set_timer(interrupts, number, nanoseconds)`
+fn set_timer(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [interrupts, number, nanoseconds, _, _] = arguments;
+    let interrupts = core.find(SlotName::from_raw(interrupts))?;
+    core.set_timer(interrupts, number, nanoseconds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::addr::PhysAddr;
     use crate::cap::{Cap, ThreadSize};
+    use crate::invariants::check_running;
     use crate::machine::PROGRAM_END;
-    use crate::testing::{MACHINE, Numbers, Program, steps, with_program};
+    use crate::testing::{Charge, MACHINE, Numbers, Program, SHARES, steps, with_program};
     use abi::number;
 
     /// Where the instruction after the `syscall` is.
@@ -656,7 +697,8 @@ mod tests {
             });
             let thread = self.slot(program, |cap| matches!(cap, Cap::Thread { .. }));
             let address = self.one_of(&ADDRESSES);
-            let number = 1 + self.below(14);
+            let share = self.below(4);
+            let number = self.one_of(&CHOSEN);
             let arguments = match number {
                 number::RETYPE => {
                     let kind = self.one_of(&[1, 2, 2, 3, 6, 6, 6, 6, 7, 7, 7, 8]);
@@ -678,12 +720,18 @@ mod tests {
                 }
                 number::SET_PRIORITY => [thread, self.below(41), 0, 0, 0],
                 number::START | number::SET_REGISTERS => [thread, 0x1000, 0, 0, 0],
+                number::SET_SHARE => [SHARES, share, self.one_of(&[0, 5, 50, 1000]), 0, 0],
+                number::USE_SHARE => [thread, SHARES, share, 0, 0],
+                number::TIME_USED => [SHARES, share, 0, 0, 0],
                 // `unmap`, and `yield`, which has no arguments.
                 _ => [mapped, 0, 0, 0, 0],
             };
             (number, arguments)
         }
     }
+
+    /// The calls that a random sequence makes.
+    const CHOSEN: [u64; 17] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 29, 30, 31];
 
     /// Two addresses in tables of boot, and three that need more tables.
     const ADDRESSES: [u64; 5] = [0x3000, 0x4000, 1 << 21, 1 << 40, (1 << 40) + 0x1000];
@@ -722,8 +770,9 @@ mod tests {
     /// the calls that succeeded in `successes`, by their number.
     ///
     /// An unfinished call is made again, perhaps by another Thread.
-    fn run_random_calls(seed: u64, calls: u32, successes: &mut [u32; 15]) {
+    fn run_random_calls(seed: u64, calls: u32, successes: &mut [u32; 32]) {
         with_program(|mut program| {
+            program.add_shares();
             let mut numbers = Numbers(seed);
             let top = program.object(3).raw();
             let mut call = numbers.call(&program);
@@ -742,7 +791,8 @@ mod tests {
                 for (old, new) in before.into_iter().zip(after) {
                     assert!(old == 0 || old == new || flush, "{number} {arguments:?}");
                 }
-                program.core.charge(numbers.below(400));
+                let most = numbers.one_of(&[400, 400, 400, 12_000]);
+                program.core.charge(numbers.below(most));
                 let _ = program.core.sweep(&mut steps(1));
                 // A Thread without a table can make no call that does anything.
                 while program.core.schedule().is_some()
@@ -753,6 +803,7 @@ mod tests {
                 if !cfg!(miri) {
                     assert_eq!(program.broken_rule(), None, "{number} {arguments:?}");
                 }
+                assert_eq!(check_running(&program.core), Ok(()));
                 if program.core.current().is_none() && !restart(&mut program) {
                     return;
                 }
@@ -765,7 +816,7 @@ mod tests {
 
     #[test]
     fn random_calls_keep_the_rules() {
-        let mut successes = [0; 15];
+        let mut successes = [0; 32];
         let (seeds, calls) = if cfg!(miri) { (1, 12) } else { (80, 60) };
         for seed in 1..=seeds {
             run_random_calls(0x9e37_79b9_7f4a_7c15 ^ seed, calls, &mut successes);
@@ -773,8 +824,12 @@ mod tests {
         // `yield` and `stop` of oneself leave no caller, so only `yield` never
         // counts.
         if !cfg!(miri) {
-            for number in 1..14 {
-                assert!(successes[number] >= 10, "call {number}: {successes:?}");
+            for number in CHOSEN.map(|number| usize::try_from(number).unwrap()) {
+                let is_yield = number == 14;
+                assert!(
+                    is_yield || successes[number] >= 10,
+                    "call {number}: {successes:?}"
+                );
             }
         }
     }

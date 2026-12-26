@@ -10,7 +10,7 @@ use super::scene::{run, scene};
 use crate::common::device::Work;
 use crate::common::model::{Capability, SLOT};
 use crate::common::{
-    ACKNOWLEDGE, BIND, CONNECTIONS, Demand, MESSAGE_OF, NARROW, Os, PORT_IN, PORT_OUT,
+    ACKNOWLEDGE, BIND, CONNECTIONS, Demand, MESSAGE_OF, NARROW, Os, PORT_IN, PORT_OUT, SET_TIMER,
 };
 
 /// Numbers for each kind of source, from `wire` in `common/wires.rs`.
@@ -91,6 +91,21 @@ pub(super) fn message_of(os: &mut Os, interrupts: u64, number: u64) -> Result<(u
     })
 }
 
+/// `set_timer(interrupts, number, nanoseconds)`
+pub(super) fn set_timer(
+    os: &mut Os,
+    interrupts: u64,
+    number: u64,
+    nanoseconds: u64,
+) -> Result<(), Error> {
+    let (result, work) = os.demand(&Demand {
+        number: SET_TIMER,
+        arguments: [interrupts, number, nanoseconds, 0xbad],
+    });
+    assert_eq!(work, None);
+    result
+}
+
 /// `port_in(ports, port, size)`
 pub(super) fn port_in(os: &mut Os, ports: u64, port: u64, size: u64) -> Result<Work, Error> {
     let (result, work) = os.demand(&Demand {
@@ -115,7 +130,7 @@ pub(super) fn port_out(
     result.map(|()| work.unwrap())
 }
 
-/// Connects a line, which must succeed.
+/// Connects an interrupt, which must succeed.
 #[track_caller]
 pub(super) fn connect(os: &mut Os, number: u64, notification: u64) {
     let work = (number < 128).then_some(Work::Connect(number));

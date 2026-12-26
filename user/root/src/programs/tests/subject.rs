@@ -104,6 +104,8 @@ pub(super) struct Thread {
     pub(super) avx512: bool,
     /// `rip`, `rsp` and `rdi`, after it has started.
     pub(super) started: Option<(u64, u64, u64)>,
+    /// The number of its share of the processor's time.
+    pub(super) share: Option<u64>,
 }
 
 /// What the kernel has at the moment. Programs are named by their numbers.
@@ -123,6 +125,9 @@ pub(super) struct Seen {
     pub(super) ports: BTreeMap<u64, (u64, u64)>,
     /// The numbers of the interrupts, from slot 3 on.
     pub(super) interrupts: BTreeMap<u64, Vec<u64>>,
+    /// The amount of each share of the processor's time that has one, by its number. Without
+    /// that of the root program.
+    pub(super) amounts: BTreeMap<u64, u64>,
     /// Who has an AddressSpace.
     pub(super) memory: BTreeSet<u64>,
     /// The Pages of devices that each program can use, by their addresses.
@@ -209,6 +214,9 @@ pub(super) trait Subject: Debug {
 
     /// What the Page of RAM with this physical address is used for.
     fn ram_at(&self, physical: u64) -> RamUse;
+
+    /// Lets the Thread of a program run for so many nanoseconds, if there is one.
+    fn run(&mut self, program: u64, nanoseconds: u64);
 
     /// The next program gets this number.
     fn set_next_number(&mut self, number: u64);

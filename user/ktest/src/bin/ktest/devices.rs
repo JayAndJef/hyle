@@ -63,7 +63,7 @@ fn refused() {
     // The old timer arrives on line 2, so there is no interrupt 2.
     let missing = kernel::acknowledge(INTERRUPTS, 2);
     assert_eq!(missing, Err(Error::InvalidInterrupt));
-    assert_eq!(kernel::acknowledge(INTERRUPTS, 176), outside);
+    assert_eq!(kernel::acknowledge(INTERRUPTS, 177), outside);
     assert_eq!(kernel::delete(some), Ok(()));
     kit.finish();
 }

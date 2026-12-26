@@ -193,8 +193,9 @@ fn a_wrong_thread_breaks_rule_16() {
         ] {
             wrong(thread, field, &[0, thread + 1, stopped + 1, runs + 1]);
         }
-        wrong(first, offset::PREVIOUS, &[last + 1, stopped + 1]);
-        wrong(last, offset::NEXT, &[first + 1, stopped + 1]);
+        // The last one leads to the first one, and the other way round.
+        wrong(first, offset::PREVIOUS, &[0, middle + 1, stopped + 1]);
+        wrong(last, offset::NEXT, &[0, middle + 1, stopped + 1]);
         // "A Thread in no queue and in no list of callers has no links."
         for thread in [runs, stopped] {
             for field in [offset::NEXT, offset::PREVIOUS] {

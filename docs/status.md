@@ -8,6 +8,8 @@
 
 A second image boots the kernel with a program that tests the kernel alone.
 
+**M11 has begun.** The kernel divides the processor's time into [shares](design/processor-time.md). `init` gives one to [each server and each shell](spec/init.md#what-it-starts), and all that a shell starts uses that of the shell. So `spin` in one terminal, or a server that hangs, leaves time for the others. `ps` shows who has how much, and who has used it.
+
 | Milestone | Adds |
 |---|---|
 | M0 | Code organisation, quality checks and documentation |
@@ -36,25 +38,29 @@ A second image boots the kernel with a program that tests the kernel alone.
 - A handler learns about a fault, but cannot read the registers of the Thread. Nobody can set all registers of a Thread either.
 - The kernel tells nobody when a Thread ends.
 - If the root program crashes, nobody can go on for long: each program stops at its next request or its next new Page. One that only computes goes on. If `init` ends, all other programs end too.
-- **Nothing limits processor time.** A program that always computes keeps all with a lower priority from running, and one that always prints holds up those with [the same priority](spec/log-server.md#write).
+- **Only `init` can give away [processor time](spec/process-server.md#processor-time).** A shell cannot divide its own among its tools. So a line that computes slows down the other programs of the same terminal.
+- What `init` can give away is all given. A new server needs a part of what another one has.
 - A program has one Thread, and cannot learn its own number.
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
-- If a server with a high priority hangs while locOS starts, `init` waits for it for ever.
+- If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
 - locOS needs 96 MiB of RAM. With 64 MiB, the shell appears, but cannot start a program.
 - A shell that ends at once without a crash is started again without limit.
 - The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
-- [A disk with very many gaps](design/disk-files.md#what-it-costs) stops all programs below `files` for seconds at a time.
+- [A disk with very many gaps](design/disk-files.md#what-it-costs) holds up all who use `files` for seconds at a time.
 - If the file server has only a few MiB of RAM left, it can refuse to read or remove files on a disk with many gaps.
 - One program can use up all of the room for files, and all pipes. The file server also never gives back the memory for names and admissions, so it can serve fewer programs after somebody has used much of it.
 - `sleep` begins again if the clock server crashes meanwhile.
-- When no Thread can run and no interrupt is connected, the kernel stops the computer.
+- When no Thread can run and no interrupt is connected, the kernel stops the computer. The timer counts only while a time is running.
 
 ## What the checks do not cover
 
 - **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, and how a capability is stored. It also covers parts of planning RAM and of reading a program's file. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
 - **One step about device memory is an argument, not a proof.** Kani proves that keeping a range takes exactly its pages away, and that each piece of the rest starts where the last one ended. A comment in `boot.rs` argues that therefore no device memory touches RAM. The proofs also allow at most three gaps before each range, while the kernel allows 128. Tests try the whole.
+- **Shares are tested, not proven.** Random tests compare the kernel with a model on paper: 14 Threads, 3 shares and 7 Endpoints, with `check_all` after each step. No proof covers who pays or who runs.
+- **Tests of shares in real time have wide limits:** a share of 200 thousandths must get 120 to 350. They run for up to 1 s each. So a mistake of a few thousandths would show only in the tests of `kcore`, which use a clock on paper.
+- **More than 64 servers of a used up share** appear only in the tests of `kcore`, and there with a smaller limit than 64. No test in QEMU has so many.
 - **Trees and queues are tested up to a size:** every derivation tree of up to 6 slots, and every way to fill a queue with 3 Threads and take one out. Larger ones appear only in single examples and in random tests.
 - **The random tests are small:** 28 KiB of RAM and at most 60 calls in a row, or 256 KiB and 80 calls with Threads and address spaces. Under Miri there is one sequence of up to 12 calls, without Threads. They try only what their authors thought of. A fuzzer that watches which code it reaches could find more.
 - **Use of an object after its end** shows only in debug builds and under Miri, not in release builds.
@@ -63,18 +69,21 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
 - **Some of M7 is tested only on a computer with AVX-512,** in one boot with hardware virtualisation: AVX-512 itself, fault 19, most cases of fault 16, and bad bases of `fs` and `gs`. QEMU cannot imitate them. Without such a processor, the last line of the gate says that AVX-512 was not tested.
+- **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation, which need a processor with AVX-512. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.
 - **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried is the real one,** with 37 files. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
+- **That a server can be late** because its share is used up is tested on the host: each one offers its service only after a while, and `init` must wait. In QEMU, it depends on the speed of the computer whether that ever happens.
+- **The test that presses keys shows that others go on,** and not that each one gets exactly its share. There are at most 21 programs that compute, in three terminals. Only a terminal hangs there, and no other server.
 - **The test of the root program has 160 MiB of RAM,** and the one that presses keys has 512 MiB, always with BIOS, and with hardware virtualisation if the computer allows it. The real system was tried by hand with 96 MiB to 4 GiB, with UEFI, and without virtualisation. It was never tried with 4,096 programs at once.
 - **The test that presses keys** knows only the characters on the screen, and not their colours. It tries each part once in each build, and nothing that happens at a bad moment, such as a crash while another program starts. Only tests on the host cover that. Its power cut only ends QEMU, so what the disk still had in its cache is not lost there. Of the settings of the user, it tries `time-zone` and a wrong `font`.
 - **GitHub runs only `cargo xtask check`,** and only after a merge into `main`. Miri, the proofs, the random sequences and QEMU run only when somebody starts `cargo xtask ci` locally.
 - **The random test of the runtime uses a stand-in for the kernel,** with 3 Replies, 4 programs and up to 40 steps. It knows no priorities and no rights. In QEMU, a server on the runtime runs in one fixed sequence. A Thread that ends in the middle of its request appears there once.
 - **Miri does not run the tests of the runtime.** Its unsafe code is assembly, which Miri cannot run.
 - **Fast access to the memory of the screen is tested only for the right bits** in the PageTables, and that what was written can be read back. QEMU ignores caching, so whether it is fast shows only on a real computer.
-- **The speed of the clock is not exact:** the kernel measures it at boot, against another timer.
+- **The speed of the clock is not exact:** the kernel measures it at boot, against another timer. All pauses are too long or too short by the same part.
 - No check runs Verus. [Decision 28](decisions/index.md) describes a trial.
 
 ## Assumed

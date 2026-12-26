@@ -9,7 +9,7 @@
 //! What programs print, no program can check. `xtask` does that with the text of the serial
 //! port, and compares the number of lines.
 //!
-//! **No check depends on time.** `init` has the highest priority that a program can have, and
+//! **No check depends on how fast the computer is.** `init` has the highest priority that a program can have, and
 //! gives each helper the priority that its test needs. To let all others go on until they
 //! wait for something, it [starts a program with the lowest priority](Init::settle) and waits
 //! for its end.
@@ -31,6 +31,7 @@ mod log;
 mod memory;
 mod services;
 mod starting;
+mod time;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -112,7 +113,7 @@ fn main(archive_size: u64) -> u64 {
     let Some(log) = init.start_log() else {
         return NO_LOG;
     };
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 3)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 4)));
     passed!(
         "archive with {} files, protocols 1 and 2",
         archive.files().count()
@@ -145,6 +146,7 @@ fn main(archive_size: u64) -> u64 {
     init.change_notification();
     init.lend_endpoint();
     init.share();
+    init.give_time();
     let example = init.end_server(example);
     // `init` itself, the log server, the post and the example server.
     init.reach_count_of_programs(4);
@@ -244,6 +246,9 @@ impl Init {
     /// The kernel always runs the Thread with the highest priority that can run. So a program
     /// with the lowest one can only end when all others wait. This one has no file, because
     /// that would take most of the time, and crashes at its first instruction.
+    ///
+    /// All programs here use the share of `init`, so none of them comes before the others when
+    /// it is used up. Only [`Init::give_time`] changes that.
     fn settle(&self) {
         let limit = Limit::new(PROGRAM_PAGES).unwrap();
         let lowest = Priority::new(LOWEST).unwrap();

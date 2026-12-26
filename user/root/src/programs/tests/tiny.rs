@@ -218,10 +218,38 @@ pub(super) enum Mistake {
     PciForEverybody,
     /// `pci_area` says that there is none.
     PciIsMissing,
+    /// Everybody can hand out shares of the processor's time.
+    EverybodyGivesTime,
+    /// A second share replaces the first.
+    TimeTwice,
+    /// Programs can have more than 920 thousandths together.
+    TooMuchTime,
+    /// The amount of a program can be given again as soon as it is stopped.
+    TimeComesBackEarly,
+    /// The amount of a program can never be given again.
+    TimeIsLost,
+    /// The amount of the kernel's share stays after the end of its program.
+    KeepsAmount,
+    /// Two programs get the same share.
+    OneShareForTwo,
+    /// A program without a share uses that of `init`.
+    TimeOfInit,
+    /// A program uses the share of its creator, although it has got one.
+    TimeOfTheCreator,
+    /// A program uses the share that the root program itself has.
+    TimeOfTheRoot,
+    /// Everybody can ask for the time of others.
+    TimeForEverybody,
+    /// `time_of` always names the program that was asked for.
+    TimeNamesNobody,
+    /// `time_of` says only what the program itself has used.
+    TimeOfOneProgram,
+    /// `time_of` still names a share after the end of a program.
+    TimeOfTheDead,
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 99] = [
+    pub(super) const ALL: [Self; 113] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -321,6 +349,20 @@ impl Mistake {
         Self::OffTwice,
         Self::PciForEverybody,
         Self::PciIsMissing,
+        Self::EverybodyGivesTime,
+        Self::TimeTwice,
+        Self::TooMuchTime,
+        Self::TimeComesBackEarly,
+        Self::TimeIsLost,
+        Self::KeepsAmount,
+        Self::OneShareForTwo,
+        Self::TimeOfInit,
+        Self::TimeOfTheCreator,
+        Self::TimeOfTheRoot,
+        Self::TimeForEverybody,
+        Self::TimeNamesNobody,
+        Self::TimeOfOneProgram,
+        Self::TimeOfTheDead,
     ];
 }
 
@@ -404,6 +446,14 @@ fn overlap((a, a_count): (u64, u64), (b, b_count): (u64, u64)) -> bool {
     a < b + b_count && b < a + a_count
 }
 
+/// A share of the processor's time that a program has got.
+#[derive(Clone, Copy, Debug)]
+struct Time {
+    amount: u64,
+    /// The number of the kernel's share.
+    number: u64,
+}
+
 #[derive(Clone, Debug)]
 struct Program {
     creator: u64,
@@ -418,6 +468,9 @@ struct Program {
     servers: BTreeSet<u64>,
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
+    time: Option<Time>,
+    /// How long its Thread has run.
+    has_run: u64,
     interrupts: Vec<u64>,
     notification: Option<u64>,
     watched: BTreeSet<u64>,
@@ -462,6 +515,8 @@ impl Program {
             servers: BTreeSet::new(),
             objects: Vec::new(),
             ports: None,
+            time: None,
+            has_run: 0,
             interrupts: Vec::new(),
             notification: None,
             watched: BTreeSet::new(),
@@ -591,6 +646,12 @@ pub(super) struct Tiny {
     init_ending: Option<Ending>,
     /// All programs that were stopped, in this order.
     stopped: Vec<u64>,
+    /// How long the Threads with each share of the time have run.
+    used_time: BTreeMap<u64, u64>,
+    /// The shares of programs that are gone, by mistake.
+    lost_time: Vec<Time>,
+    /// The amounts of such shares by their numbers, by another mistake.
+    old_amounts: BTreeMap<u64, u64>,
     /// The device memory of programs that are gone, by mistake.
     old_grants: Vec<(u64, u64)>,
     /// The programs with the permission for RAM for a device, until that is off.
@@ -619,6 +680,9 @@ impl Tiny {
             events: Vec::new(),
             init_ending: None,
             stopped: Vec::new(),
+            used_time: BTreeMap::new(),
+            lost_time: Vec::new(),
+            old_amounts: BTreeMap::new(),
             old_grants: Vec::new(),
             drivers: BTreeMap::new(),
             off: BTreeSet::new(),
@@ -959,6 +1023,14 @@ impl Tiny {
         if self.does(Mistake::FreesTwice) {
             self.computer.pages += 1;
         }
+        let time = self.at(number).time;
+        if self.does(Mistake::TimeIsLost) {
+            self.lost_time.extend(time);
+        }
+        if self.does(Mistake::KeepsAmount) {
+            self.old_amounts
+                .extend(time.map(|time| (time.number, time.amount)));
+        }
         self.events.push(Event::FreeMemory(number));
         true
     }
@@ -1106,7 +1178,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 3, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 4, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1147,6 +1219,7 @@ impl Tiny {
                     priority: priority.get(),
                     avx512,
                     started: None,
+                    share: None,
                 };
                 Ok(Some(([self.add(who, limit, thread)?, 0, 0, 0], None)))
             }
@@ -1239,10 +1312,20 @@ impl Tiny {
                 argument,
             } => {
                 self.new_child(who, program)?;
+                let owner = match self.time_owner(program) {
+                    _ if self.does(Mistake::TimeOfInit) && self.at(program).time.is_none() => 1,
+                    _ if self.does(Mistake::TimeOfTheCreator) => self.time_owner(who).unwrap(),
+                    owner => owner.unwrap(),
+                };
+                let share = match self.at(owner).time.unwrap().number {
+                    _ if self.does(Mistake::TimeOfTheRoot) => 0,
+                    number => number,
+                };
                 let program = self.at(program);
                 program.state = State::Running;
                 let started = (start.get(), protocol::memory::STACK_END, argument);
-                program.thread.as_mut().unwrap().started = Some(started);
+                let thread = program.thread.as_mut().unwrap();
+                (thread.started, thread.share) = (Some(started), Some(share));
                 nothing
             }
             Request::Exit { code } => {
@@ -1469,7 +1552,85 @@ impl Tiny {
                 self.off.insert(program);
                 Ok(Some(([pages, 0, 0, 0], None)))
             }
+            Request::GiveShare { program, amount } => {
+                self.new_child(who, program)?;
+                if who != 1 && !self.does(Mistake::EverybodyGivesTime) {
+                    return Err(Error::NotAllowed);
+                }
+                self.give_time(program, amount.get())?;
+                nothing
+            }
+            Request::TimeOf { program } => {
+                if !self.may_inspect(who) && !self.does(Mistake::TimeForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                Ok(Some((self.time_of(program)?, None)))
+            }
         }
+    }
+
+    /// The programs whose share of the time counts towards the 920.
+    fn with_time(&self) -> impl Iterator<Item = Time> {
+        let is_early = self.does(Mistake::TimeComesBackEarly);
+        let programs = self.programs.iter().filter(|(number, _)| **number != 1);
+        let living = programs.filter(move |(_, own)| match is_early {
+            true => own.thread.is_some(),
+            false => own.has_memory,
+        });
+        let lost = self.lost_time.iter().copied();
+        living.filter_map(|(_, own)| own.time).chain(lost)
+    }
+
+    /// Gives a new program a share of the processor's time.
+    fn give_time(&mut self, program: u64, amount: u64) -> Result<(), Error> {
+        if self.at(program).time.is_some() && !self.does(Mistake::TimeTwice) {
+            return Err(Error::AlreadyExists);
+        }
+        let given: Vec<Time> = self.with_time().collect();
+        let sum = amount + given.iter().map(|time| time.amount).sum::<u64>();
+        if (sum > 920 && !self.does(Mistake::TooMuchTime)) || given.len() == 62 {
+            return Err(Error::LimitReached);
+        }
+        // The one that was free for the longest time.
+        let is_new = |number: &u64| given.iter().all(|time| time.number != *number);
+        let number = match given.first() {
+            Some(first) if self.does(Mistake::OneShareForTwo) => first.number,
+            _ => (2..64).find(is_new).unwrap(),
+        };
+        self.used_time.insert(number, 0);
+        self.at(program).time = Some(Time { amount, number });
+        Ok(())
+    }
+
+    /// Whose share of the time a program uses, unless one of the two is cleaned up.
+    fn time_owner(&self, program: u64) -> Option<u64> {
+        let mut owner = program;
+        while self.programs[&owner].time.is_none() {
+            owner = self.programs[&owner].creator;
+        }
+        let is_there = |number: u64| self.programs[&number].has_memory;
+        let is_there = is_there(program) && is_there(owner);
+        (is_there || self.does(Mistake::TimeOfTheDead)).then_some(owner)
+    }
+
+    /// The words of the answer to `time_of`.
+    fn time_of(&self, program: u64) -> Result<[u64; 4], Error> {
+        let own = self.programs.get(&program).ok_or(Error::NotFound)?;
+        let Some(owner) = self.time_owner(program) else {
+            return Ok([0; 4]);
+        };
+        let Time { amount, number } = self.programs[&owner].time.unwrap();
+        let used = if self.does(Mistake::TimeOfOneProgram) {
+            own.has_run
+        } else {
+            self.used_time.get(&number).copied().unwrap_or(0)
+        };
+        let owner = if self.does(Mistake::TimeNamesNobody) {
+            program
+        } else {
+            owner
+        };
+        Ok([owner, amount, used, 0])
     }
 
     /// Makes a range of RAM for a device.
@@ -1986,8 +2147,13 @@ impl Subject for Tiny {
             priority: 62,
             avx512: false,
             started: None,
+            share: None,
         };
         self.add(0, limit, thread)?;
+        self.at(1).time = Some(Time {
+            amount: 20,
+            number: 1,
+        });
         self.change(1, |init| init.archive = pages)
     }
 
@@ -1996,7 +2162,8 @@ impl Subject for Tiny {
         match self.programs.get_mut(&1) {
             Some(init) if init.state == State::New => {
                 init.state = State::Running;
-                init.thread.as_mut().unwrap().started = Some(started);
+                let thread = init.thread.as_mut().unwrap();
+                (thread.started, thread.share) = (Some(started), Some(1));
                 Ok(())
             }
             _ => Err(Error::NotAllowed),
@@ -2122,6 +2289,11 @@ impl Subject for Tiny {
                 seen.devices.insert(number, pages);
             }
         }
+        let programs = self.programs.values().filter(|own| own.has_memory);
+        let times = programs.filter_map(|own| own.time);
+        let amounts = times.map(|time| (time.number, time.amount));
+        seen.amounts = self.old_amounts.clone();
+        seen.amounts.extend(amounts);
         seen.device_pieces = self.pieces(None);
         seen
     }
@@ -2191,6 +2363,15 @@ impl Subject for Tiny {
             RamUse::Unmapped
         } else {
             RamUse::Mapped(users)
+        }
+    }
+
+    fn run(&mut self, program: u64, nanoseconds: u64) {
+        let program = self.at(program);
+        program.has_run += nanoseconds;
+        let share = program.thread.and_then(|thread| thread.share);
+        if let Some(share) = share {
+            *self.used_time.entry(share).or_default() += nanoseconds;
         }
     }
 

@@ -367,7 +367,7 @@ mod tests {
         assert!(last.index() <= u64::try_from(DEVICE_SLOTS).unwrap());
         assert!((DEVICE_SLOTS + 1).is_power_of_two());
         // The last slot that the kernel can use.
-        assert_eq!(device_node(DeviceNode::Boot(149), 200).index(), 355);
-        assert_eq!(device_node(DeviceNode::Boot(0), 9).index(), 15);
+        assert_eq!(device_node(DeviceNode::Boot(149), 200).index(), 356);
+        assert_eq!(device_node(DeviceNode::Boot(0), 9).index(), 16);
     }
 }

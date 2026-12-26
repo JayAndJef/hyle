@@ -50,7 +50,7 @@ pub mod number {
     pub const SIGNAL: u64 = 20;
     /// Waits until bits are set in a Notification.
     pub const WAIT: u64 = 21;
-    /// Makes a capability for a part of a range of interrupts or ports.
+    /// Makes a capability for a part of a range of interrupts, ports or shares.
     pub const NARROW: u64 = 22;
     /// Connects an interrupt with a Notification.
     pub const BIND: u64 = 23;
@@ -62,6 +62,14 @@ pub mod number {
     pub const PORT_IN: u64 = 26;
     /// Writes to an I/O port.
     pub const PORT_OUT: u64 = 27;
+    /// Asks for one signal from the timer after some time.
+    pub const SET_TIMER: u64 = 28;
+    /// Gives a share of the processor's time its amount.
+    pub const SET_SHARE: u64 = 29;
+    /// Lets a Thread use a share.
+    pub const USE_SHARE: u64 = 30;
+    /// Returns how much time the Threads of a share have used.
+    pub const TIME_USED: u64 = 31;
     /// Sends one byte to the serial port. Only in kernels with the feature `testing`.
     pub const DEBUG_WRITE: u64 = 0xd000;
     /// Ends QEMU and reports a result. Only in kernels with the feature `testing`.
@@ -263,7 +271,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0004;
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0005;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -276,8 +284,10 @@ impl BootInfo {
     pub const INTERRUPTS: u32 = 4;
     /// The slot with the capability for all I/O ports.
     pub const PORTS: u32 = 5;
+    /// The slot with the capability for all shares of the processor's time.
+    pub const SHARES: u32 = 6;
     /// The slot with the largest Untyped of RAM.
-    pub const FIRST_UNTYPED: u32 = 6;
+    pub const FIRST_UNTYPED: u32 = 7;
     /// The most Untypeds of RAM that fit into the list.
     pub const MAX_UNTYPED: usize = 200;
     /// The most Untypeds of device memory that fit into the list.
@@ -357,11 +367,13 @@ pub enum Error {
     /// Another Thread waits for signals of this Notification, in a way that excludes
     /// this call.
     NotificationInUse,
+    /// A share cannot be more than 1,000 thousandths.
+    InvalidAmount,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -391,6 +403,7 @@ impl Error {
         Self::OutOfRange,
         Self::InvalidInterrupt,
         Self::NotificationInUse,
+        Self::InvalidAmount,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -453,7 +466,7 @@ mod tests {
         assert_eq!(offset_of!(BootInfo, untyped), 184);
         assert_eq!(offset_of!(BootInfo, devices), 184 + 200 * 16);
         assert_eq!(size_of::<BootInfo>(), 5784);
-        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0004);
+        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0005);
     }
 
     #[test]
@@ -463,7 +476,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(30), None);
+        assert_eq!(Error::from_number(31), None);
     }
 
     #[test]

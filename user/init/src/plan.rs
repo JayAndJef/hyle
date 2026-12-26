@@ -153,6 +153,23 @@ impl Program {
         }
     }
 
+    /// Returns whether the other one must offer its service before `init` starts this program.
+    /// Either this program connects to it at once and does not try again, or `init` has to ask
+    /// it for something.
+    ///
+    /// `files` is not here, because `init` waits for it and for `disk` in any case.
+    #[must_use]
+    pub fn waits_for(self, other: Self) -> bool {
+        match self {
+            Self::Log => false,
+            Self::Disk => [Self::Log, Self::Clock, Self::Pci].contains(&other),
+            Self::Screen => [Self::Log, Self::Keyboard].contains(&other),
+            Self::Terminal(_) => [Self::Log, Self::Screen].contains(&other),
+            Self::Shell(number) => [Self::Log, Self::Terminal(number)].contains(&other),
+            _ => other == Self::Log,
+        }
+    }
+
     /// Returns whether the program is of any use without a screen.
     #[must_use]
     pub const fn works_without_screen(self) -> bool {
@@ -202,16 +219,19 @@ impl Program {
 /// A shell needs most of its share for the tools. A terminal keeps 1,000 old lines and two
 /// screens, with up to 16 bytes for each character. The smallest characters are 8 pixels wide,
 /// so that is 0.6 Pages for each pixel of a row.
+///
+/// **Time:** together, this is all that `init` can give away. The tools use that of their shell.
 #[must_use]
 pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
     let [number, ..] = TerminalNumber::ALL;
-    let entry = |program: Program, priority, memory| settings::Program {
+    let entry = |program: Program, priority, time, memory| settings::Program {
         name: program.file(),
         count: 1,
         uses: program.uses(),
         priority,
         lowest_priority: 1,
         memory,
+        time: Some(time),
         ports: None,
         interrupts: Interrupts::default(),
     };
@@ -221,42 +241,43 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
     [
         settings::Program {
             ports: ports(log::FIRST_PORT, log::PORT_COUNT),
-            ..entry(Program::Log, 58, Memory::Pages(500))
+            ..entry(Program::Log, 58, 30, Memory::Pages(500))
         },
         settings::Program {
             ports: ports(clock::FIRST_PORT, clock::PORT_COUNT),
             interrupts: interrupt(clock::INTERRUPT),
-            ..entry(Program::Clock, 55, Memory::Pages(500))
+            ..entry(Program::Clock, 55, 30, Memory::Pages(500))
         },
-        entry(Program::Pci, 57, Memory::Pages(500)),
+        entry(Program::Pci, 57, 10, Memory::Pages(500)),
         settings::Program {
             interrupts: interrupt(DISK_INTERRUPT),
-            ..entry(Program::Disk, 54, Memory::Pages(500))
+            ..entry(Program::Disk, 54, 60, Memory::Pages(500))
         },
-        entry(Program::Files, 52, Memory::Share(FILES_SHARE)),
-        entry(Program::Pipes, 51, Memory::Pages(2_000)),
+        entry(Program::Files, 52, 70, Memory::Share(FILES_SHARE)),
+        entry(Program::Pipes, 51, 20, Memory::Pages(2_000)),
         settings::Program {
             ports: ports(power::PORT, 1),
-            ..entry(Program::Power, 53, Memory::Pages(500))
+            ..entry(Program::Power, 53, 10, Memory::Pages(500))
         },
         settings::Program {
             ports: ports(keyboard::FIRST_PORT, keyboard::PORT_COUNT),
             interrupts: interrupt(keyboard::INTERRUPT),
-            ..entry(Program::Keyboard, 56, Memory::Pages(500))
+            ..entry(Program::Keyboard, 56, 30, Memory::Pages(500))
         },
-        entry(Program::Screen, 54, Memory::Pages(1_500)),
+        entry(Program::Screen, 54, 60, Memory::Pages(1_500)),
         settings::Program {
             count: 4,
             ..entry(
                 Program::Terminal(number),
                 50,
+                25,
                 Memory::Pages(terminal.saturating_add(1_600)),
             )
         },
         settings::Program {
             count: 4,
             lowest_priority: TOOL_PRIORITY + 1,
-            ..entry(Program::Shell(number), 40, Memory::Share(SHELL_SHARE))
+            ..entry(Program::Shell(number), 40, 125, Memory::Share(SHELL_SHARE))
         },
     ]
 }
@@ -265,6 +286,8 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
 mod tests {
     use alloc::format;
 
+    use protocol::programs::{MAX_GIVEN_SHARES, MAX_GIVEN_TIME};
+
     use super::*;
 
     #[test]
@@ -272,6 +295,7 @@ mod tests {
         for (index, program) in Program::ALL.into_iter().enumerate() {
             for other in Program::ALL.into_iter().skip(index) {
                 assert!(!program.needs(other), "{program:?} needs {other:?}");
+                assert!(!program.waits_for(other), "{program:?} waits for {other:?}");
             }
         }
     }
@@ -285,6 +309,30 @@ mod tests {
             assert_eq!(count, usize::try_from(entry.count).unwrap(), "{entry:?}");
         }
         assert_eq!(table.iter().map(|one| one.count).sum::<u32>(), 17);
+    }
+
+    #[test]
+    fn a_program_uses_whomever_it_waits_for() {
+        for program in Program::ALL {
+            for other in Program::ALL {
+                if program.waits_for(other) {
+                    assert!(program.uses().contains(&other.file()), "{program:?}");
+                }
+            }
+        }
+    }
+
+    /// The column "Time" of the page.
+    #[test]
+    fn the_time_is_all_that_init_can_give_away() {
+        let table = built_in(1_280);
+        let times = table.map(|one| one.time.unwrap_or(0));
+        assert_eq!(times, [30, 30, 10, 60, 70, 20, 10, 30, 60, 25, 125]);
+        let all = table.map(|one| one.time.unwrap_or(0) * u64::from(one.count));
+        assert_eq!(all.iter().sum::<u64>(), MAX_GIVEN_TIME);
+        // The two crates do not know each other.
+        assert_eq!(settings::MAX_TIME, MAX_GIVEN_TIME);
+        assert!(Program::ALL.len() <= MAX_GIVEN_SHARES);
     }
 
     #[test]
@@ -307,6 +355,7 @@ mod tests {
         // Without its values, only the file counts.
         let empty = table.map(|entry| settings::Program {
             memory: Memory::Pages(1),
+            time: None,
             ports: None,
             interrupts: Interrupts::default(),
             ..entry
@@ -317,6 +366,7 @@ mod tests {
                 assert_eq!(program.memory, Memory::Pages(1));
                 assert_eq!(entry(TERMINAL).memory, Memory::Pages(2_368));
                 assert!(text.contains("# terminal.memory = 2368\n"));
+                assert_eq!(program.time, entry(TERMINAL).time);
             } else {
                 assert_eq!(program, *entry(program.name));
             }

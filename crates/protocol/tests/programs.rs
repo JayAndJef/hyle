@@ -9,9 +9,9 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 use protocol::memory::{Access, Address, DeviceAddress, DeviceRange, Limit, Pages, Range};
 use protocol::programs::{
-    self, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, ObjectKind, Overview,
-    Permission, PortRange, Priority, ProgramNote, ProgramState, Request, Screen, SourceAddress,
-    StartAddress, VERSION,
+    self, Amount, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, ObjectKind,
+    Overview, Permission, PortRange, Priority, ProgramNote, ProgramState, Request, Screen,
+    SourceAddress, StartAddress, TimeNote, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -45,8 +45,10 @@ const CREATOR: u64 = 0x2_002a;
 const PCI_AREA: u64 = 0x2_002b;
 const ALLOW_DEVICE_PAGES: u64 = 0x2_002c;
 const DEVICE_IS_OFF: u64 = 0x2_002d;
+const GIVE_SHARE: u64 = 0x2_002e;
+const TIME_OF: u64 = 0x2_002f;
 
-const LABELS: [u64; 30] = [
+const LABELS: [u64; 32] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -77,6 +79,8 @@ const LABELS: [u64; 30] = [
     PCI_AREA,
     ALLOW_DEVICE_PAGES,
     DEVICE_IS_OFF,
+    GIVE_SHARE,
+    TIME_OF,
 ];
 
 /// The part that is free for `map`.
@@ -126,7 +130,7 @@ fn wrong(number: u64) -> Error {
 
 /// Values for a word: both sides of every limit, parts of names and text, and Pages
 /// together with access.
-const WORDS: [u64; 38] = [
+const WORDS: [u64; 40] = [
     0,
     1,
     2,
@@ -140,8 +144,11 @@ const WORDS: [u64; 38] = [
     START,
     0x2000_0000_0800,
     // The last interrupt, and the one after it.
-    175,
     176,
+    177,
+    // The whole time of the processor, and more than that.
+    1000,
+    1001,
     // The number of all buses, and the settings of the first one.
     256,
     0xb000_0000,
@@ -209,9 +216,9 @@ fn expected_error(message: &Message) -> Option<Error> {
         DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE | PCI_AREA => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
-        ALLOW_DEVICE_PAGES | DEVICE_IS_OFF => 1,
+        ALLOW_DEVICE_PAGES | DEVICE_IS_OFF | TIME_OF => 1,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
-        GIVE_INTERRUPT => 2,
+        GIVE_INTERRUPT | GIVE_SHARE => 2,
         FILL | ALLOW | SET_NAME => 4,
         _ => return Some(Error::UnknownOperation),
     };
@@ -244,7 +251,8 @@ fn expected_error(message: &Message) -> Option<Error> {
             (2, second <= 0xffff),
             (3, third > 0 && third <= 0x1_0000 - second.min(0xffff)),
         ]),
-        GIVE_INTERRUPT => first_wrong(&[(2, second <= 175)]),
+        GIVE_INTERRUPT => first_wrong(&[(2, second <= 176)]),
+        GIVE_SHARE => first_wrong(&[(2, (1..=1000).contains(&second))]),
         GIVE_MEMORY => first_wrong(&[
             (2, second.is_multiple_of(4096) && second < DEVICE_END),
             (
@@ -332,6 +340,10 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
             (3, words[..3] == [0; 3] || (is_place && ends))
         }
         DEVICE_IS_OFF => (1, true),
+        TIME_OF => {
+            let is_share = (1..=HIGHEST).contains(&first) && (1..=1000).contains(&second);
+            (3, words[..3] == [0; 3] || is_share)
+        }
         _ => (0, true),
     };
     right && words[used..].iter().all(|word| *word == 0)
@@ -412,6 +424,13 @@ fn give_interrupt(program: u64, interrupt: u64) -> Request {
     Request::GiveInterrupt {
         program,
         interrupt: Interrupt::new(interrupt).unwrap(),
+    }
+}
+
+fn give_share(program: u64, amount: u64) -> Request {
+    Request::GiveShare {
+        program,
+        amount: Amount::new(amount).unwrap(),
     }
 }
 
@@ -534,9 +553,9 @@ fn requests() -> Vec<(Request, Message)> {
         (give_interrupt(4, 12), GIVE_INTERRUPT, [4, 12, 0, 0]),
         (give_interrupt(0, 0), GIVE_INTERRUPT, [0; 4]),
         (
-            give_interrupt(u64::MAX, 175),
+            give_interrupt(u64::MAX, 176),
             GIVE_INTERRUPT,
-            [u64::MAX, 175, 0, 0],
+            [u64::MAX, 176, 0, 0],
         ),
         (Request::Screen, SCREEN, [0; 4]),
         // The example of `map_device`.
@@ -614,6 +633,13 @@ fn requests() -> Vec<(Request, Message)> {
             DEVICE_IS_OFF,
             [u64::MAX, 0, 0, 0],
         ),
+        (give_share(9, 1), GIVE_SHARE, [9, 1, 0, 0]),
+        (
+            give_share(u64::MAX, 1000),
+            GIVE_SHARE,
+            [u64::MAX, 1000, 0, 0],
+        ),
+        (Request::TimeOf { program: 14 }, TIME_OF, [14, 0, 0, 0]),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -646,7 +672,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 3));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 4));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -677,14 +703,16 @@ fn the_constants_are_those_of_the_page() {
         programs::PCI_AREA,
         programs::ALLOW_DEVICE_PAGES,
         programs::DEVICE_IS_OFF,
+        programs::GIVE_SHARE,
+        programs::TIME_OF,
     ];
     // There is no operation 30.
-    assert!(operations.into_iter().eq((16..=29).chain(31..=45)));
+    assert!(operations.into_iter().eq((16..=29).chain(31..=47)));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
     let interrupts = programs::INTERRUPT_SLOTS.map(SlotName::raw);
     assert_eq!(interrupts, [3, 4, 5, 6]);
-    assert_eq!((programs::MAX_INTERRUPTS, Interrupt::LAST), (4, 175));
+    assert_eq!((programs::MAX_INTERRUPTS, Interrupt::LAST), (4, 176));
     assert_eq!(programs::LAST_SLOT.raw(), 255);
     assert_eq!(programs::ROOT_PRIORITY, 63);
     assert_eq!((Priority::MAX, Priority::INIT.get()), (62, 62));
@@ -698,6 +726,9 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(programs::MAX_DEVICE_GRANTS, 8);
     assert_eq!(programs::MAX_DEVICE_PROGRAMS, 16);
     assert_eq!(programs::INIT_NAME, "init");
+    let own = [programs::ROOT_TIME, programs::INIT_TIME].map(Amount::get);
+    assert_eq!((own, programs::MAX_GIVEN_TIME), ([50, 20], 920));
+    assert_eq!((programs::MAX_GIVEN_SHARES, Amount::MAX), (62, 1000));
 }
 
 /// For each word of each request, every kind of wrong value and its number.
@@ -779,8 +810,11 @@ fn every_wrong_value_gives_its_number() {
     check_word(GIVE_PORTS, valid_ports, 2, &too_many, 3);
     let valid_interrupt = [4, 12, 0, 0];
     // The third one would be fine with 8 bits, and the fourth one with 32.
-    let too_high = [176, 255, 256 + 12, (1 << 32) + 12, u64::MAX];
+    let too_high = [177, 255, 256 + 12, (1 << 32) + 12, u64::MAX];
     check_word(GIVE_INTERRUPT, valid_interrupt, 1, &too_high, 2);
+    let valid_share = [9, 125, 0, 0];
+    let amounts = [0, 1001, 1024 + 125, (1 << 32) + 125, u64::MAX];
+    check_word(GIVE_SHARE, valid_share, 1, &amounts, 2);
     let valid_memory = [9, 0x8000_0000, 1000, 0];
     let addresses = [
         1,
@@ -818,6 +852,8 @@ fn every_wrong_value_gives_its_number() {
         (UNWATCH, [2, 0, 0, 0], 1..4),
         (GIVE_PORTS, valid_ports, 3..4),
         (GIVE_INTERRUPT, valid_interrupt, 2..4),
+        (GIVE_SHARE, valid_share, 2..4),
+        (TIME_OF, [2, 0, 0, 0], 1..4),
         (NEXT_GONE, [0; 4], 0..4),
         (SCREEN, [0; 4], 0..4),
         (GIVE_MEMORY, valid_memory, 3..4),
@@ -838,7 +874,7 @@ fn every_wrong_value_gives_its_number() {
 }
 
 #[test]
-fn every_permission_every_priority_and_every_interrupt() {
+fn every_permission_priority_interrupt_and_amount() {
     for what in 0..=0xffff_u64 {
         let result = Request::decode(&message(ALLOW, [(what << 48) + 2, ECHO, 0, 0]));
         assert_eq!(result.is_ok(), (1..=3).contains(&what));
@@ -855,8 +891,12 @@ fn every_permission_every_priority_and_every_interrupt() {
             (what <= 62).then_some(what)
         );
         assert_eq!(
+            Amount::new(what).map(Amount::get),
+            (1..=1000).contains(&what).then_some(what)
+        );
+        assert_eq!(
             Interrupt::new(what).map(Interrupt::get),
-            (what <= 175).then_some(what)
+            (what <= 176).then_some(what)
         );
     }
 }
@@ -901,8 +941,10 @@ fn the_first_of_two_errors_counts() {
         (CONNECT_LATER, [0, 0, 0, 1], 0),
         (GIVE_PORTS, [2, 0x1_0000, 0, 0], 2),
         (GIVE_PORTS, [2, 0x1_0000, 0, 1], 0),
-        (GIVE_INTERRUPT, [2, 176, 1, 0], 0),
-        (GIVE_INTERRUPT, [2, 176, 0, 1], 0),
+        (GIVE_INTERRUPT, [2, 177, 1, 0], 0),
+        (GIVE_INTERRUPT, [2, 177, 0, 1], 0),
+        (GIVE_SHARE, [2, 0, 1, 0], 0),
+        (GIVE_SHARE, [2, 1001, 0, 1], 0),
         (GIVE_MEMORY, [2, 1, 0, 0], 2),
         (GIVE_MEMORY, [2, 1, 0, 1], 0),
         (GIVE_MEMORY, [2, DEVICE_END, 1, 0], 2),
@@ -998,7 +1040,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 3, 0, 0]),
+            without([2, 4, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1183,6 +1225,34 @@ fn every_answer_of_the_page_has_its_numbers() {
                 creator: Some(number(HIGHEST)),
             },
             without([HIGHEST, 0, 0, 0]),
+        ),
+        (give_share(9, 125), Answer::GiveShare, without([0; 4])),
+        (
+            Request::TimeOf { program: 21 },
+            Answer::TimeOf {
+                time: Some(TimeNote {
+                    owner: number(14),
+                    amount: Amount::new(125).unwrap(),
+                    nanoseconds: 3_041_000_000,
+                }),
+            },
+            without([14, 125, 3_041_000_000, 0]),
+        ),
+        (
+            Request::TimeOf { program: 1 },
+            Answer::TimeOf {
+                time: Some(TimeNote {
+                    owner: number(1),
+                    amount: Amount::new(1).unwrap(),
+                    nanoseconds: 0,
+                }),
+            },
+            without([1, 1, 0, 0]),
+        ),
+        (
+            Request::TimeOf { program: 2 },
+            Answer::TimeOf { time: None },
+            without([0; 4]),
         ),
     ] {
         assert_eq!(answer.encode(), sent);
