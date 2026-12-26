@@ -104,6 +104,10 @@ struct Notes {
     ends_at_home: bool,
     /// What `stick-disk` does.
     stick_disk: home_stick::Behaviour,
+    /// When the first file server began.
+    files_began: Option<u64>,
+    /// How many thousandths of a second `pci` needs to hand over a device.
+    hand_over_takes: u64,
     /// Each run of `stick-disk`.
     stick_runs: Vec<home_stick::Run>,
     /// Programs that end while `stick-disk` runs: after how many thousandths of a second, which
@@ -364,6 +368,7 @@ impl Server for PciOnPaper {
                 }
                 notes.drivers.insert(place, program);
                 notes.orders.push(request);
+                self.1.time.set(self.1.time.get() + notes.hand_over_takes);
                 pci::Answer::HandOver
             }
             pci::Request::TakeBack { place } => {
@@ -674,6 +679,7 @@ impl World {
             "files" => {
                 {
                     let mut notes = notes.borrow_mut();
+                    notes.files_began.get_or_insert(self.time.get());
                     if notes.silent > 0 {
                         notes.silent -= 1;
                         return;

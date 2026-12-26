@@ -625,8 +625,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         }
     }
 
-    /// Starts every program that does not run and could. Returns whether one has failed.
+    /// Starts every program that does not run and could. Returns whether one has failed, or must
+    /// wait for the next round.
     fn start_all(&mut self) -> bool {
+        let mut has_postponed = false;
         for program in Program::ALL {
             if program.waits_for_settings() && self.user.is_none() {
                 // `files` is given up, or it would have run by now.
@@ -654,6 +656,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 .state(program)
                 .is_some_and(|state| state.number.is_none() && !state.is_given_up);
             if !is_wanted || self.lacks_a_server(program) {
+                continue;
+            }
+            if self.postpones(program) {
+                has_postponed = true;
                 continue;
             }
             let mut servers = Program::ALL.to_vec();
@@ -689,7 +695,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 return true;
             }
         }
-        false
+        // Everything else runs, so the next round can take its time for these.
+        self.disk.is_stick_first = false;
+        has_postponed
     }
 
     /// Returns whether a program cannot start, because one that it needs does not run. If `pipes`

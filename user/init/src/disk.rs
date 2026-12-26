@@ -69,6 +69,9 @@ pub(crate) struct Disk {
     failures: u32,
     /// The search for a stick, if no other disk is used.
     pub(crate) stick: HomeStick,
+    /// Whether `init` has begun to look for a stick, and not started everything else since. Until
+    /// then, it resets no USB controller.
+    pub(crate) is_stick_first: bool,
 }
 
 impl Disk {
@@ -84,6 +87,7 @@ impl Disk {
             has_warned: false,
             failures: 0,
             stick: HomeStick::Unused,
+            is_stick_first: false,
         }
     }
 
