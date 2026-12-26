@@ -20,7 +20,7 @@ This builds a folder with the bootloader, the kernel and all programs. It change
 
 ## What you see
 
-The kernel writes one line for each step of the boot, until the shell appears. With much RAM, `checking … of RAM` stays for a moment.
+The kernel writes one line for each step of the boot, until the shell appears. After `starting the first program`, Hyle touches all of the RAM once. In QEMU, that took 0.12 seconds for each GiB, so with 16 GiB expect a pause of about 2 seconds there.
 
 | What happens | What it means | What to do |
 |---|---|---|
