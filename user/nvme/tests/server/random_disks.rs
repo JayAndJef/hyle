@@ -66,8 +66,12 @@ proptest! {
             for (place, value) in changes {
                 world.disk.settings[place] = value;
             }
-            // Then the registers are not where the driver looks.
-            world.disk.is_gone = world.disk.settings[0x10..0x18] != before[0x10..0x18];
+            // Another address, or another list of capabilities, can lead the driver to registers
+            // that the disk on paper does not have. Then none answers.
+            let has_moved = |place: std::ops::Range<usize>| {
+                world.disk.settings[place.clone()] != before[place]
+            };
+            world.disk.is_gone = has_moved(0x10..0x28) || has_moved(0x34..0xbc);
         });
     }
 
