@@ -1,0 +1,32 @@
+/* Pictures in the pages. docs/style.md says how to make them. */
+
+.picture {
+    margin: 1.5em 0;
+    text-align: center;
+    overflow-x: auto;
+}
+
+.picture svg {
+    max-width: 100%;
+    height: auto;
+}
+
+/* The text of a picture that the library could not draw. */
+.broken-picture {
+    outline: 2px dashed #c0392b;
+}
+
+/* A picture from a file knows nothing of the theme of the site. It has a light background of its
+   own, so it can be read everywhere. The dark themes turn light and dark round, and
+   turn the colours back. */
+.content img[src*="pictures/"] {
+    display: block;
+    margin: 1.5em auto;
+    border-radius: 6px;
+}
+
+.coal .content img[src*="pictures/"],
+.navy .content img[src*="pictures/"],
+.ayu .content img[src*="pictures/"] {
+    filter: invert(0.9) hue-rotate(180deg);
+}

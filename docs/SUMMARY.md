@@ -1,12 +1,21 @@
 # Summary
 
-[What locOS is](index.md)
+# Start here
 
+- [What locOS is](index.md)
 - [Status](status.md)
 
-# Specification
+# How it works
 
-- [Glossary](spec/glossary.md)
+- [From a key to the screen](how/key-to-screen.md)
+
+# Guides
+
+- [Write your first tool](guide/first-tool.md)
+- [Write your first server](guide/first-server.md)
+
+# Reference: the kernel
+
 - [Objects and capabilities](spec/objects.md)
 - [Address spaces](spec/address-spaces.md)
 - [Threads](spec/threads.md)
@@ -17,30 +26,40 @@
 - [What a device can reach](spec/device-spaces.md)
 - [System calls](spec/syscalls.md)
 - [Calling the kernel](spec/abi.md)
-- [The archive](spec/archive.md)
 - [Invariants](spec/invariants.md)
+
+# Reference: servers and programs
+
 - [The protocol for servers](spec/protocol.md)
-- [The example server](spec/example-server.md)
 - [The memory server](spec/memory-server.md)
 - [The process server](spec/process-server.md)
-- [The log server](spec/log-server.md)
 - [The first program](spec/init.md)
 - [Streams](spec/streams.md)
-- [The start page](spec/start-page.md)
 - [The file server](spec/files.md)
-- [Terminals](spec/terminal.md)
 - [Pipes](spec/pipes.md)
-- [The screen](spec/screen.md)
+- [Terminals](spec/terminal.md)
+- [The shell](spec/shell.md)
+- [The tools](spec/tools.md)
+- [The log server](spec/log-server.md)
+- [The example server](spec/example-server.md)
+
+# Reference: servers for devices
+
 - [The keyboard](spec/keyboard.md)
+- [The screen](spec/screen.md)
 - [The clock](spec/clock.md)
 - [Power](spec/power.md)
 - [PCI Express](spec/pci.md)
 - [The disk](spec/disk.md)
-- [Settings](spec/settings.md)
-- [The shell](spec/shell.md)
-- [The tools](spec/tools.md)
 
-# Design
+# Reference: formats, settings and words
+
+- [The archive](spec/archive.md)
+- [The start page](spec/start-page.md)
+- [Settings](spec/settings.md)
+- [Glossary](spec/glossary.md)
+
+# Inside
 
 - [Capabilities and RAM](design/capabilities.md)
 - [Booting into the first program](design/boot.md)
@@ -55,13 +74,5 @@
 - [From the disk into a program](design/disk.md)
 - [How a file gets to the disk](design/disk-files.md)
 - [Pipes](design/pipes.md)
-
-# Guide
-
-- [Write your first tool](guide/first-tool.md)
-- [Write your first server](guide/first-server.md)
-
-# Working on locOS
-
 - [Decisions](decisions/index.md)
 - [Writing guide](style.md)
