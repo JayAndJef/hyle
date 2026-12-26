@@ -22,6 +22,10 @@
 //!
 //! The checks see only what the core has told the kernel about the IOMMUs, and not what is in
 //! their tables or what they remember (rule 31).
+//!
+//! What the processor has forgotten is not visible at all (rule 32). The checks see only that
+//! the last Thread that ran is live. If a dead one stayed there, a new Thread at its address
+//! would run without the forgetting that this rule asks for.
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::{Cap, Container, ObjectType, Reader, Rights, ThreadSize};
@@ -66,6 +70,7 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
     check_dying_list(core, contents.dying)?;
     let threads = check_threads(core)?;
     check_vector_owner(core)?;
+    check_last(core)?;
     check_shares(core)?;
     check_queues(core, threads.ready)?;
     check_waiting(core, threads)?;
@@ -764,6 +769,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
         let state = match cap {
             Cap::Thread { object, size } if is_first_for_object(core, at, cap) => {
                 check_size(core, object, size)?;
+                check_mark(core, object)?;
                 let state = check_thread(core, object)?;
                 check_wait(core, object, state, &mut threads)?;
                 check_ticket(core, object, state)?;
@@ -775,6 +781,7 @@ fn check_threads(core: &Core) -> Result<Threads, Violation> {
             } => {
                 let thread = at.slot.address();
                 check_size(core, thread, size)?;
+                check_mark(core, thread)?;
                 let state = check_thread(core, thread)?;
                 ensure(state == State::Stopped, 16, at.slot)?;
                 check_wait(core, thread, state, &mut threads)?;
@@ -807,6 +814,23 @@ fn check_size(core: &Core, thread: PhysAddr, size: ThreadSize) -> Result<(), Vio
     };
     let stored = thread::load_raw_size(core.mem(), thread);
     ensure(stored == expected, 13, SlotAddr::in_container(thread, 0))
+}
+
+/// Checks that a live or dying Thread has a mark only if the kernel can protect others from
+/// it, and that the mark is 0 or 1 (rule 33).
+fn check_mark(core: &Core, thread: PhysAddr) -> Result<(), Violation> {
+    let most = u64::from(core.machine().can_protect);
+    let stored = thread::load_raw_mark(core.mem(), thread);
+    ensure(stored <= most, 33, SlotAddr::in_container(thread, 0))
+}
+
+/// Checks that the last Thread that ran is live, if the core remembers one (rule 32).
+fn check_last(core: &Core) -> Result<(), Violation> {
+    let Some(last) = core.watched().last else {
+        return Ok(());
+    };
+    let is_live = is_thread(covering(core, last.raw()), last);
+    ensure(is_live, 32, SlotAddr::in_container(last, 0))
 }
 
 /// Checks that the Thread whose vector registers the processor holds is live
@@ -2627,6 +2651,53 @@ mod tests {
             program.core.parts().1.owner = Some(dying);
             assert_eq!(program.broken_rule(), Some(26));
         });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_32_the_last_thread_that_ran_is_no_live_thread() {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::Thread(ThreadSize::Small), 1, 20);
+            let [live, dying] = [10, 20].map(|index| program.object(index));
+            program.core.delete(program.slot(20));
+            let page = program.object(16);
+            for (last, broken) in [(live, None), (dying, Some(32)), (page, Some(32))] {
+                program.core.parts().1.last = Some(last);
+                assert_eq!(program.broken_rule(), broken, "{last:?}");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_33_a_mark_means_protection() {
+        /// Where a Thread has its mark.
+        const MARK: u64 = 616;
+
+        for can_protect in [true, false] {
+            let machine = Machine {
+                can_protect,
+                ..MACHINE
+            };
+            with_program_on(machine, |mut program| {
+                program.retype(ObjectType::Thread(ThreadSize::Small), 1, 20);
+                program.retype(ObjectType::Thread(ThreadSize::Large), 1, 21);
+                let threads = [2, 20, 21].map(|index| program.object(index));
+                // The last one is dying from now on.
+                program.core.delete(program.slot(21));
+                for thread in threads {
+                    let mark = thread.plus(MARK);
+                    if can_protect {
+                        changes_nothing(&mut program, mark, 1);
+                    } else {
+                        breaks(&mut program, mark, 1, 33);
+                    }
+                    for value in [2, 1 << 32, u64::MAX] {
+                        breaks(&mut program, mark, value, 33);
+                    }
+                }
+            });
+        }
     }
 
     /// Where a Thread has the rest of its turn, the object where it waits, its Reply,
