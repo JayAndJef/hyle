@@ -1,12 +1,14 @@
 # Status
 
-**M0 to M12 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [24 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
+**M0 to M13 are finished.** Hyle starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [24 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU. [Start Hyle on a real computer](guide/real-computer.md) says how to try it elsewhere.
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again. `log` shows what the kernel and the servers have written, and `shutdown` switches the computer off.
 
 **If Hyle has to stop, the screen says why.** The kernel [draws the reason](spec/kernel-text.md) and its last lines there, also if the root program or `init` has ended.
 
-**Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. Each worktree of git has a disk of its own, and `git worktree remove` deletes it without a question. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
+**Files in `/home` stay on the disk,** also after a power cut. `cargo xtask run` keeps them in `disk.img` in the main folder. Each worktree of git has a disk of its own, and `git worktree remove` deletes it without a question. With `--nvme`, the disk is of the kind NVMe instead, as in most computers of today, with [a partition for Hyle](spec/partitions.md) between others. With `edit /home/settings.conf`, you can change [the font, the colours and more](spec/settings.md#settings-of-the-user).
+
+**USB keyboards and sticks work,** also behind a hub, and while Hyle runs. The files of [a stick](how/usb-stick.md) with the file system FAT are in `/usb`. Try it with `cargo xtask run --usb --stick FILE`.
 
 A second image boots the kernel with a program that tests the kernel alone.
 
@@ -31,6 +33,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M10 | Files on [a disk](design/disk.md), which survive [a power cut](design/disk-files.md). The servers for [PCI Express](spec/pci.md) and [pipes](design/pipes.md), pipelines in the shell, [an editor](spec/tools.md#edit), more tools, and [settings](spec/settings.md) in text files |
 | M11 | Hardening: guaranteed [shares of the processor's time](spec/processor-time.md), [a timer for one program](spec/devices.md#the-timer) that is exact to 2 ms, protection from [untrusted programs](spec/untrusted-programs.md), and [limits for devices](spec/device-spaces.md) by the IOMMUs of AMD and Intel |
 | M12 | Ready for a real computer: [text of the kernel on the screen](spec/kernel-text.md), old lines of [the log](spec/log-server.md) with `log`, [switching off](spec/power.md) with `shutdown`, and [a folder for the EFI partition](guide/real-computer.md) |
+| M13 | Drivers: [NVMe disks](design/nvme.md) with [partitions](spec/partitions.md), [USB](design/usb.md) with keyboards, hubs and [sticks](design/stick.md). Disks take several requests at once |
 
 **How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
 
@@ -67,7 +70,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **Switching off** works only on computers that name the numbers for it in [a simple form](spec/abi.md#switching-off). The kernel does not run the program of the firmware. On all others, you hold the power button.
 - If a server or `init` waits for ever before the shell appears, the screen shows only the last line of the kernel.
 - **USB keyboards work only in QEMU so far.** [The driver](spec/usb.md) follows the public specifications, but nobody has tried it with a real controller. It knows only controllers with xHCI, and besides keyboards only [sticks](spec/stick.md). There are [six layouts](spec/settings.md#settings-of-the-user) for all keyboards.
-- **Nobody has tried a real USB stick.** Only one at a time works, only with the file system FAT, and its files are in `/usb`.
+- **Nobody has tried a real USB stick.** Only one at a time works, and only with the file system FAT. A stick cannot hold `/home` yet. Many small writes are slow, because each one is stored at once. [The page about it](spec/stick.md) lists which tables of partitions Hyle does not read.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
 - [A disk with very many gaps](design/disk-files.md#what-it-costs) holds up all who use `files` for seconds at a time.
@@ -91,6 +94,8 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
 - **Nobody can test that nothing leaks** to an untrusted program. The tests show that the processor forgets at the right moments, and only with hardware virtualisation. So far, that was one processor of AMD, with Zen 4. The list of processors that are [good enough](spec/untrusted-programs.md#if-the-processor-cannot-do-this) is tested on paper only.
+- **The tests of USB use controllers and sticks on paper,** written from the specifications, and stricter than QEMU. Random tests compare the driver with a model: 300 runs with 400 cases each before the merge. What a real controller or stick does differently, nobody knows yet.
+- **The gates `nvme`, `usb` and `stick` cut the power by ending QEMU,** or pull out the stick there. What QEMU has written by then survives. That a missing command for the cache would lose files shows only in the tests on the host.
 - **No real IOMMU has been tried.** QEMU imitates one of AMD and one of Intel, and it is laxer than the manuals. It never shows that the kernel has not written a table back to RAM, it has only one IOMMU, and its tables from the firmware name no areas of RAM for devices. Tests on the host cover that, with IOMMUs on paper that were written from the manuals.
 - **Some of M7 is tested only on a computer with AVX-512,** in the boots with hardware virtualisation: AVX-512 itself, fault 19, most cases of fault 16, and bad bases of `fs` and `gs`. QEMU cannot imitate them. Without such a processor, the last line of the gate says that AVX-512 was not tested.
 - **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
@@ -117,6 +122,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 
 Nothing waits for this, but only a real computer can show it:
 
+- Whether NVMe disks, USB keyboards, hubs and sticks work there.
 - Whether Hyle starts there at all, and whether the screen, the keyboard, `log` and `shutdown` work.
 - Whether the kernel finds the numbers for switching off in the tables of real firmware. Such tables can contain serial numbers, so they stay out of the repository.
 - How long a call takes there. Until then, nobody [optimises](decisions/index.md) calls any further.
