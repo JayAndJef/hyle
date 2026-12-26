@@ -60,6 +60,8 @@ pub enum Trick {
     Stall,
     /// The controller reports this code.
     Error(u8),
+    /// It takes its address, but the answer is lost on the way.
+    Lost,
     /// It says nothing.
     Never,
     /// It sends these bytes, as many as it was asked for.
@@ -183,6 +185,7 @@ impl Stick {
                 self.is_halted[side] = true;
                 Some(Packet::Stall)
             }
+            Trick::Lost => Some(Packet::Error(4)),
             Trick::Error(code) => {
                 // The packet has come, and the answer to it is lost. So the two sides do not agree
                 // any more (section 8.6.4 of USB 2.0).
@@ -546,7 +549,12 @@ impl Device {
                 self.ready_at = now + REST_AFTER_ADDRESS;
                 Answer::Bytes(Vec::new())
             }
-            Some(trick) => trick.answer(),
+            Some(trick) => {
+                if let Trick::Lost = trick {
+                    self.address = address;
+                }
+                trick.answer()
+            }
         }
     }
 
@@ -749,6 +757,7 @@ impl Trick {
         match self {
             Self::Stall => Answer::Stall,
             Self::Error(code) => Answer::Error(code),
+            Self::Lost => Answer::Error(4),
             Self::Never => Answer::Never,
             Self::Lie(bytes) => Answer::Bytes(bytes),
         }

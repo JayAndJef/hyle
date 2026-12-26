@@ -31,6 +31,8 @@ pub(crate) struct Device {
     /// answer in the place of another one. And such a port says that nothing is connected while it
     /// is off, so nobody would hear when the device is pulled out.
     pub(crate) is_on: bool,
+    /// Until when the port of the controller may take to go off, after the driver has said so.
+    pub(crate) switching: Option<Timer>,
     /// Whether nobody has used it since it was connected. Then a port of USB 3 needs no reset.
     pub(crate) is_fresh: bool,
     /// Whether the log says when it is gone.

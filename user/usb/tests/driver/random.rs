@@ -87,6 +87,7 @@ fn trick() -> impl Strategy<Value = Trick> {
     prop_oneof![
         Just(Trick::Stall),
         Just(Trick::Error(4)),
+        Just(Trick::Lost),
         Just(Trick::Never),
         vec(any::<u8>(), 0..40).prop_map(Trick::Lie),
     ]
@@ -154,8 +155,10 @@ fn step() -> impl Strategy<Value = Step> {
 
 fn build() -> impl Strategy<Value = Build> {
     let flags = any::<(bool, bool, bool, bool)>();
-    (flags, 0..5_u32, 0..2_000_u64).prop_map(|((large, late, tells, message), own_pages, _)| {
+    let off_time = prop::sample::select(vec![0, 0, 700, 15_000]);
+    (flags, 0..5_u32, off_time).prop_map(|((large, late, tells, message), own_pages, off_time)| {
         Build {
+            off_time,
             has_large_contexts: large,
             has_late_interrupts: late,
             tells_of_stops: tells,

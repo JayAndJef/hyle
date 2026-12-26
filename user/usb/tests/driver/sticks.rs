@@ -51,7 +51,7 @@ fn bytes(count: usize) -> Vec<u8> {
 
 impl Computer {
     /// Changes the stick at this port.
-    fn stick<T>(&mut self, way: &[u8], change: impl FnOnce(&mut Stick) -> T) -> T {
+    pub fn stick<T>(&mut self, way: &[u8], change: impl FnOnce(&mut Stick) -> T) -> T {
         let mut world = self.world.get();
         change(world.paper.device(way).unwrap().as_stick())
     }

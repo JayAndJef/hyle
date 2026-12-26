@@ -146,6 +146,13 @@ pub(crate) struct Place {
     pub(crate) is_stuck: bool,
     /// The hub that talks to it, if it is slow and the hub is fast.
     pub(crate) translator: Option<Translator>,
+    /// Whether the controller has got the command that gives the device an address. Whatever came of
+    /// it, the device may have that address.
+    pub(crate) may_have_address: bool,
+    /// While nobody uses the place any more: the port that must be off before the controller
+    /// forgets the device. Otherwise the device could still answer at its address, and the
+    /// controller gives that to the next one.
+    pub(crate) open_port: Option<Path>,
 }
 
 impl Place {
@@ -166,6 +173,8 @@ impl Place {
             is_broken: false,
             is_stuck: false,
             translator: None,
+            may_have_address: false,
+            open_port: None,
         }
     }
 
@@ -184,10 +193,14 @@ impl Place {
         self.is_broken = false;
         self.is_stuck = false;
         self.translator = translator;
+        self.may_have_address = false;
+        self.open_port = None;
     }
 
-    /// Notes that the device does not use it any more.
-    pub(crate) fn leave(&mut self) {
+    /// Notes that the device does not use it any more. If a port is given, the device is still there,
+    /// and hears everything until this port is off.
+    pub(crate) fn leave(&mut self, open_port: Option<Path>) {
+        self.open_port = open_port.filter(|_| self.may_have_address);
         self.usage = Use::Leaving(0);
         self.work = Work::None;
         self.resuming = None;
@@ -308,7 +321,9 @@ impl Place {
             }
         }
         match (self.usage, self.work) {
-            (Use::Leaving(_), _) if self.slot != 0 => Some(Order::LeaveSlot),
+            (Use::Leaving(_), _) if self.slot != 0 && self.open_port.is_none() => {
+                Some(Order::LeaveSlot)
+            }
             (Use::Taken, Work::Order(order)) => Some(order),
             _ => None,
         }

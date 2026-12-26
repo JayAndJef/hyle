@@ -218,7 +218,7 @@ impl<H: Hardware, C> Usb<H, C> {
             Question::Forget(..) | Question::Reset(_) => {}
             Question::Disable(port) => {
                 if let Some(path) = path.behind(port) {
-                    self.change(path, |device| device.is_on = false);
+                    self.note_port_off(path);
                 }
             }
             Question::Power(port) => {
