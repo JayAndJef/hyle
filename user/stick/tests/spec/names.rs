@@ -206,7 +206,7 @@ fn short_names_lead_to_nothing() {
         let names = files.names("").await.unwrap();
         assert_eq!(names, ["SHORT.TXT", "a long folder", "a long name.text"]);
 
-        // Somebody can want a file with just this name. It must not become the old one.
+        // Somebody can want a file with exactly this name. It must not become the old one.
         match files.copy("ALONGN~1.TEX", b"mine").await {
             Ok(()) => assert_eq!(files.read_all("alongn~1.tex").await.unwrap(), b"mine"),
             Err(error) => assert_eq!(error, DISK_FAILED),

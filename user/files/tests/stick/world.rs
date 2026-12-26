@@ -228,7 +228,7 @@ impl World {
             ProgramNumber::new(number).unwrap(),
             ProgramNumber::new(by.number).unwrap(),
         );
-        assert_eq!(by.admit_to(number, top, current, rights), Ok(()));
+        assert_eq!(by.let_into(number, top, current, rights), Ok(()));
         self.program(number, by.number)
     }
 
@@ -396,7 +396,7 @@ impl Program<'_> {
         Ok(size)
     }
 
-    pub fn admit_to(
+    pub fn let_into(
         &self,
         program: u64,
         top: &str,
