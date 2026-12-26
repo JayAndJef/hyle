@@ -12,7 +12,7 @@ Adding proofs to finished code usually means rewriting it. Two tools check proof
 
 ## 3. New code follows strict lint and documentation rules
 
-`legacy/` is exempt, because it is being replaced.
+No crate is exempt. Until [the old kernel was deleted](#99-the-old-kernel-is-deleted-and-the-system-is-called-hyle), it was.
 
 ## 4. The USB code is deleted
 
@@ -20,11 +20,11 @@ Nothing called it. It stays in git under the tag `legacy-monolith`.
 
 ## 5. The new kernel is written beside the old one
 
-Almost nothing in the old kernel can be swapped for a new part one piece at a time, because every part assumes a shared kernel heap.
+Almost nothing in the old kernel could be swapped for a new part one piece at a time, because every part assumed a shared kernel heap. *Finished:* the old one is [deleted](#99-the-old-kernel-is-deleted-and-the-system-is-called-hyle).
 
 ## 6. The old kernel gets only build fixes
 
-Known bugs in `legacy/` stay. Effort goes into the replacement.
+Its known bugs stayed, and the effort went into the replacement. *No longer needed,* since it is [deleted](#99-the-old-kernel-is-deleted-and-the-system-is-called-hyle).
 
 ## 7. One kernel stack, one CPU, and no interrupts inside the kernel
 
@@ -56,7 +56,7 @@ The highest priority runs first, and threads of equal priority take turns. No th
 
 ## 14. New crates use stable Rust
 
-The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use other compilers, so they test the same source but not the same compiled program: Miri, which finds undefined behaviour, needs a nightly one, and Kani brings its own beta. The old kernel keeps its own nightly.
+The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use other compilers, so they test the same source but not the same compiled program: Miri, which finds undefined behaviour, needs a nightly one, and Kani brings its own beta.
 
 ## 15. CPU-specific code lives only in `kernel/src/arch`
 
@@ -64,7 +64,7 @@ The workspace uses Rust 1.100.1, the version Verus is built for. Two checks use 
 
 ## 16. seL4's manual is a reference; its kernel source is not copied
 
-seL4's kernel code is licensed under GPLv2, and locOS under GPLv3 or later. The two cannot be mixed. The licence was confirmed on 2026-12-23.
+seL4's kernel code is licensed under GPLv2, and Hyle under GPLv3 or later. The two cannot be mixed. The licence was confirmed on 2026-12-23.
 
 ## 17. Memory allocators belong in the future memory server
 
@@ -459,15 +459,15 @@ With shared memory, two programs can pass on text without a third one. Here, [`p
 
 *Added in M10.*
 
-## 77. Settings never keep locOS from starting
+## 77. Settings never keep Hyle from starting
 
 There are two files. [`system.conf`](../spec/settings.md) is part of the boot image and says what each server gets. `/home/settings.conf` belongs to the user. Both have lines of the form `name = value`, because everybody can read and correct that without a tool. A line that is wrong is named in the log, and the built-in value counts instead. The other way would be to stop with an error, but then a typing mistake could lock out the user, who needs a running system to correct it.
 
 *Added in M10.*
 
-## 78. locOS does not format a disk by itself
+## 78. Hyle does not format a disk by itself
 
-If the disk has no file system that `files` knows, it stays as it is, files are in RAM, and the log says so. A disk with an unknown file system looks the same as an empty one, so formatting could destroy the files of another system. `xtask` makes the disk on the host, with the same library and its feature `std`. That brings along more crates, but none of them is in locOS. The cost is that a new disk needs one more step.
+If the disk has no file system that `files` knows, it stays as it is, files are in RAM, and the log says so. A disk with an unknown file system looks the same as an empty one, so formatting could destroy the files of another system. `xtask` makes the disk on the host, with the same library and its feature `std`. That brings along more crates, but none of them is in Hyle. The cost is that a new disk needs one more step.
 
 *Added in M10.*
 
@@ -480,7 +480,7 @@ The kernel looks at the time at each entry, to charge the Thread that ran. [Both
 | The counter that `rdtsc` reads | One instruction | Processors that promise a steady speed |
 | The timer in the processor's interrupt controller, which counts down | About 7,000 cycles in a virtual machine | All others |
 
-Before M11, the kernel had only the second way, and used the timer three times for each change of Thread. In a virtual machine, that was about 42,000 of the 60,000 cycles of a call with its answer. Now it sets the timer only if it would fire too late. A third way was left out: a timer that waits for a value of the counter ("TSC deadline"). The laptop on which locOS is developed has a processor of AMD, which does not offer it. The cost of two ways is that each needs its own tests.
+Before M11, the kernel had only the second way, and used the timer three times for each change of Thread. In a virtual machine, that was about 42,000 of the 60,000 cycles of a call with its answer. Now it sets the timer only if it would fire too late. A third way was left out: a timer that waits for a value of the counter ("TSC deadline"). The laptop on which Hyle is developed has a processor of AMD, which does not offer it. The cost of two ways is that each needs its own tests.
 
 *Added in M11.*
 
@@ -504,7 +504,7 @@ A Thread is chosen only if its [share](../spec/processor-time.md) has time left,
 | Move all Threads of a share to another list when it is used up | The same, once for each period |
 | [One ring for each share](../design/processor-time.md#finding-the-next-thread) in each queue, and a number for each Thread that says where it is in the whole queue | A look at up to 129 rings. 64 KiB of RAM, and 16 bytes in each Thread |
 
-locOS does the third. What a share has left changes one bit, however many Threads use it. The tickets keep the order of the queue, as if there was one list. Only two things still need steps for each Thread: `set_share`, which is a long call, and the servers of a used up share, of which the kernel moves 64 at a time.
+Hyle does the third. What a share has left changes one bit, however many Threads use it. The tickets keep the order of the queue, as if there was one list. Only two things still need steps for each Thread: `set_share`, which is a long call, and the servers of a used up share, of which the kernel moves 64 at a time.
 
 *Added in M11.*
 
@@ -514,7 +514,7 @@ A server works for others. If its own share paid for that, one client that asks 
 
 It ends with the answer, or when the client stops waiting. Until then, the client gets something for its time, and afterwards it does not. If the client's share is used up, the server goes on with its own. Otherwise, a server could be stuck in the middle of a request that other clients wait behind.
 
-seL4's version for real-time systems (MCS) passes an object for the time from the client to the server, and back with the answer. If it is used up in the middle of a request, the server waits for the next amount, or a handler decides what happens. In locOS, the server goes on by itself, so it needs no code for this. The cost is a rule with many cases, and a walk of up to 7 steps when a request ends in the middle of a chain.
+seL4's version for real-time systems (MCS) passes an object for the time from the client to the server, and back with the answer. If it is used up in the middle of a request, the server waits for the next amount, or a handler decides what happens. In Hyle, the server goes on by itself, so it needs no code for this. The cost is a rule with many cases, and a walk of up to 7 steps when a request ends in the middle of a chain.
 
 *Added in M11.*
 
@@ -534,7 +534,7 @@ Spare time goes by priority, and then from Thread to Thread. So a program with m
 
 ## 85. Only `init` hands out shares of the processor's time
 
-A program that starts others could want to divide its own share among them, as it does with its [limit of memory](../spec/process-server.md). locOS does not allow this. Each new amount for a share also [starts it afresh](../spec/processor-time.md#shares), with everything left for this period. So a program could give a part of its share to a child, let the child use it up, take it back, and do this again and again. It would get more than its amount, and nobody else could rely on theirs.
+A program that starts others could want to divide its own share among them, as it does with its [limit of memory](../spec/process-server.md). Hyle does not allow this. Each new amount for a share also [starts it afresh](../spec/processor-time.md#shares), with everything left for this period. So a program could give a part of its share to a child, let the child use it up, take it back, and do this again and again. It would get more than its amount, and nobody else could rely on theirs.
 
 `init` could do that too, but everybody trusts it anyway. It needs only one amount for each program that it starts, and these are [settings](../spec/settings.md#settings-of-the-system).
 
@@ -726,3 +726,13 @@ The library is one file in `docs/pictures`, and only pages with a picture load i
 The cost is 3.6 MB in the repository, and that nobody here has read them. The file runs only in the browser of a reader. It makes no request to the network, as far as a search for the usual functions can show.
 
 *Added after M11.*
+
+## 99. The old kernel is deleted, and the system is called Hyle
+
+**The old kernel** in `legacy/` was still built by one check, but nothing used it. Hyle now does most of what it did, in another way. It stays in git under the tag `legacy-monolith`, with its code for NVMe and USB. The cost is that nobody notices any more if a new compiler cannot build it.
+
+**The old name** was locOS. It also belongs to that older kernel, which has a repository of its own, so the two were easy to mix up. Hyle is Aristotle's word for matter that has not taken a form yet, like RAM that no program has turned into an object. A search on 2026-12-25 found no other operating system with this name.
+
+The numbers that mark the boot information, the archive and the start page spell the name, so they changed too. A kernel and an archive from before and after the change do not work together. Two things keep the old name: the tag, and the file that stops a second virtual machine from starting, because older worktrees use it as well.
+
+*Added before M12.*
