@@ -71,6 +71,9 @@
 - [A stick for `/home`](spec/stick-disk.md)
 - [The disk](spec/disk.md)
 - [Partitions](spec/partitions.md)
+- [Network cards](spec/network-cards.md)
+- [The network](spec/network.md)
+- [Random numbers](spec/random.md)
 
 # Reference: formats, settings and words
 

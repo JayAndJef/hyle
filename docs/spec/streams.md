@@ -2,7 +2,7 @@
 
 A stream is a row of bytes that a program reads or writes in pieces: the text that somebody types, the contents of a file, or what a program prints. This page specifies the requests for that, protocol 5, version 2.
 
-There is no server only for streams. [The file server](files.md), [the terminals](terminal.md) and [the pipes](pipes.md) each speak this protocol, next to one of their own. So a program that can print does not need to know whether its text goes to a screen or into a file.
+There is no server only for streams. [The file server](files.md), [the terminals](terminal.md), [the pipes](pipes.md) and [the network](network.md) each speak this protocol, next to one of their own. So a program that can print does not need to know whether its text goes to a screen or into a file.
 
 What holds for all servers is in [The protocol for servers](protocol.md).
 
@@ -128,7 +128,7 @@ Ends everything that the caller has admitted this program to and that the progra
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
 | Request | The stream | 0 | 0 | 0 |
-| Answer | 1 for a file, 2 for a terminal, 3 for a pipe | 1 for reading, 2 for writing, 3 for both | For a file its [number](files.md#look_up), otherwise 0 | 0 |
+| Answer | 1 for a file, 2 for a terminal, 3 for a pipe, 4 for [a connection](network.md#the-connection-as-a-stream) | 1 for reading, 2 for writing, 3 for both | For a file its [number](files.md#look_up), otherwise 0 | 0 |
 
 A program can use this to leave out colours in a file, or to notice that it reads from the file into which it writes. It must expect other numbers in word 1 later.
 

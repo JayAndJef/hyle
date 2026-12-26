@@ -28,6 +28,10 @@ The tools are the programs in `/bin`. Each one is a small program with a [start 
 | `date` | Prints date and time, in [the time zone of the user](clock.md#zone). `ls -l` uses it too |
 | `sleep seconds` | Waits. Parts of a second are allowed, such as `0.5` |
 | `log [-n number]` | [Prints what the servers have reported](#log) |
+| `net` | [Shows the network](#the-network) |
+| `ping [-c number] computer` | [Asks another computer for answers](#the-network) |
+| `host name` | [Shows the addresses for a name](#the-network) |
+| `fetch [-o file] address` | [Gets a page or a file](#fetch) over HTTP |
 | `reboot` | Restarts the computer |
 | `shutdown` | [Switches the computer off](#shutdown) |
 | `crash` | Reads memory that it does not have, to show what happens then |
@@ -76,6 +80,28 @@ Asks [`power`](power.md) to switch the computer off. Unlike on Linux, it takes n
 If the computer does not switch off, it prints `shutdown: this computer does not switch off by itself. Hold the power button.`, and the result is 1. That can take 8 seconds. If it cannot reach `power`, or gets any other answer, it prints `shutdown: the power server: ` with the reason and `. Hold the power button.`, and the result is 1 too.
 
 **What a finished tool has written to the disk survives.** Text in `edit` that is not saved is lost, and a tool that still runs in another terminal is cut off. Without a disk that Hyle can use, all files are in RAM, and are lost too.
+
+## The network
+
+These three and `fetch` have the permission [`network`](network.md#who-may-do-what). If something fails, they print the reason to `stderr`, and the result is 1.
+
+| Tool | Prints |
+|---|---|
+| `net` | One line each: `state`, `address`, `router`, `names`, `card`, `received`, `sent` and `dropped`, with a space before the value. The state is `ready`, `no card`, `no cable` or `no address`. Without an address, the lines that need one are missing, and without a card those that need that. If there is a network, the result is 0, otherwise 1 |
+| `ping` | For each answer `56 bytes from 10.0.2.2: 0.231 ms`, and for a missing one `no answer from 10.0.2.2`. It asks 4 times, or as often as `-c` says, from 1 to 1,000. It begins once each second, and waits for 1 second at most. If at least one answer has come, the result is 0 |
+| `host` | One address in each line |
+
+A computer is an address such as `10.0.2.2`, or a name.
+
+## fetch
+
+`fetch http://example.org/a.txt` prints what is there to `stdout`. With `-o file`, it writes it to this file. `http://` can be left out, and a port can follow the name, as in `10.0.2.2:8080/a`.
+
+- **HTTPS does not work yet.** An address with `https://` leads to `fetch: https is not possible yet`, and the result 1. If a server sends `fetch` on to such an address, the same happens.
+- It asks with HTTP/1.1 and `Connection: close`, and understands answers with a length, in pieces (`chunked`), or up to the end of the connection. It follows up to 5 answers that name another address.
+- If the status is not 200, it prints it to `stderr`, such as `fetch: 404 Not Found`, and the result is 1. The page is not printed.
+- **If the connection breaks off before the end,** the result is 1. With `-o`, the text goes into a new file with `.new` at the end of its name first, as [with `edit`](#edit), so an old file stays as it is then.
+- **It prints what comes, without a check.** Bytes from outside can also contain [codes for the terminal](terminal.md#what-can-be-printed). They can change colours and the cursor, but type nothing.
 
 ## edit
 
