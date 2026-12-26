@@ -220,10 +220,12 @@ pub(crate) struct Seen {
     pub(crate) port: u8,
     /// How it is.
     pub(crate) status: u16,
-    /// What has changed since the last look.
+    /// What has changed since the driver has acted on it the last time.
     pub(crate) changes: u16,
     /// Those changes of which the hub has not heard yet that the driver knows them.
     pub(crate) to_clear: u16,
+    /// How often the driver has looked, because something has changed each time.
+    pub(crate) looks: u8,
 }
 
 /// A request to a hub that works.

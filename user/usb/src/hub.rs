@@ -39,6 +39,9 @@ const RESET_OVER: u16 = 1 << 4;
 /// All five changes that there are.
 const PORT_CHANGES: u16 = 0b1_1111;
 
+/// How often the driver looks at a port in a row, as long as something changes there.
+const MOST_LOOKS: u8 = 8;
+
 /// In the status of a hub (table 11-19): it has lost its own power, or gives too much.
 const HUB_TROUBLE: u16 = 0b11;
 /// The changes of a hub (table 11-20), for the same two.
@@ -102,7 +105,10 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Chooses what to ask a hub next.
     fn next_question(&self, path: Path, hub: Hub) -> Option<Question> {
         if let Some(seen) = hub.seen {
-            return Some(Question::Clear(first_bit(seen.to_clear)));
+            return Some(match seen.to_clear {
+                0 => Question::Look(seen.port),
+                changes => Question::Clear(first_bit(changes)),
+            });
         }
         // Before anything new begins at the same translator.
         let mut places = self.places.iter().enumerate();
@@ -229,32 +235,42 @@ impl<H: Hardware, C> Usb<H, C> {
                 let [a, b, c, d] = answer;
                 let changes = u16::from_le_bytes([c, d]);
                 let known = if port == 0 { HUB_CHANGES } else { PORT_CHANGES };
+                // If this is not the first look, everything from the earlier ones still counts.
+                let (earlier, looks) = hub.seen.map_or((0, 0), |seen| (seen.changes, seen.looks));
                 let seen = Seen {
                     port,
                     status: u16::from_le_bytes([a, b]),
-                    changes,
+                    changes: changes | earlier,
                     to_clear: changes & known,
+                    looks: looks + 1,
                 };
                 self.change_hub(path, |hub| hub.unseen &= !(1 << port));
-                self.go_on_with(path, seen);
+                if seen.to_clear == 0 {
+                    self.act_on(path, seen);
+                } else {
+                    self.change_hub(path, |hub| hub.seen = Some(seen));
+                }
             }
             Question::Clear(change) => {
                 if let Some(mut seen) = hub.seen {
                     seen.to_clear &= !(1 << change);
-                    self.go_on_with(path, seen);
+                    if seen.to_clear == 0 && seen.looks >= MOST_LOOKS {
+                        self.act_on(path, seen);
+                    } else {
+                        self.change_hub(path, |hub| hub.seen = Some(seen));
+                    }
                 }
             }
         }
     }
 
-    /// Acts on what was seen, as soon as the hub has heard that the driver knows of all changes.
-    /// If something changes after that, the hub reports it again.
-    fn go_on_with(&mut self, path: Path, seen: Seen) {
-        let is_open = seen.to_clear != 0;
-        self.change_hub(path, |hub| hub.seen = is_open.then_some(seen));
-        if is_open {
-            return;
-        }
+    /// Acts on what was seen. The hub has heard that the driver knows of all changes, and after that
+    /// the driver has looked once more. If something changes now, the hub reports it again.
+    ///
+    /// Without the second look, a device could come after the first one, and before the driver
+    /// clears the change. The hub would never report it.
+    fn act_on(&mut self, path: Path, seen: Seen) {
+        self.change_hub(path, |hub| hub.seen = None);
         let Seen {
             port,
             status,
