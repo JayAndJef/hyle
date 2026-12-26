@@ -20,15 +20,15 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`stick`](stick.md), if there is a USB controller | 55 | 12 | `log`, `clock` | |
 | [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices`, and `usb-disks` if it gets `disks=yes` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk`, `stick` | |
-| [`random`](random.md), if there is a [network card](#network-cards) | 57 | 2 | `log`, `clock` | |
-| [`net`](network.md), if there is a good source of random numbers | 53 | 20 | `log`, `clock`, `random` | |
-| [`virtio-net`](network-cards.md#virtio-net), if there is a network card | 52 | 10 | `log`, `clock`, `pci`, `network-cards` | The registers of the card, interrupt 137, the card itself |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
 | [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | 109 each | `log`, `files`, `clock`, `pipes`, `power`, `network`, its terminal | |
+| [`shell`](shell.md), four times | 40 | 109 each | `log`, `files`, `clock`, `pipes`, `power`, `network`, `network-listen`, its terminal | |
+| [`random`](random.md), if there is a [network card](#network-cards) | 57 | 2 | `log` | |
+| [`net`](network.md), the same | 53 | 20 | `log`, `clock`, `random` | |
+| [`virtio-net`](network-cards.md#virtio-net), if there is a network card | 52 | 10 | `log`, `clock`, `pci`, `network-cards` | The registers of the card, interrupt 137, the card itself |
 
 - **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **A server for a device that Hyle does not use is not started, and the four shells share its part:** each one has 8 more without a USB controller, or if `usb.interrupts` is `none`, and 8 more without a network card, or if [`network`](settings.md#settings-of-the-system) is `no`. Without both, that is 125.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
@@ -135,14 +135,9 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 
 `init` asks `pci` for a device of the maker `0x1af4` with the model `0x1041` or `0x1000`, which is a network card of a virtual computer. It uses the first one, and the log says if there are others. If `system.conf` has `network = no`, or the archive lacks one of the files `random`, `net` and `virtio-net`, it uses none.
 
-**Nobody waits for the network.** These steps come after the shells have started, and what fails here is only written to the log:
+**Nobody waits for the network.** As soon as the shells have started, `init` starts `random`, `net` and `virtio-net`, and waits for none of them: they find each other by themselves. It gives `virtio-net` the registers and the device as [the driver of a disk](#the-disk) gets them. What fails here is only written to the log. `init` also never asks `net` anything.
 
-1. `init` starts `random`, and waits until it offers its service or ends, for 5 seconds at most.
-2. If it has ended with [the code 2](random.md#where-the-numbers-come-from), the processor has no good source of random numbers. Then the network stays off, and the log says why. The same goes if `random` has not offered its service. `init` stops it then.
-3. It starts `net`, waits until that offers `network` and `network-cards`, for 5 seconds at most, and calls [`permit`](network.md#permit) for each shell with both permissions.
-4. It starts `virtio-net`, and gives it the registers and the device as [the driver of a disk](#the-disk) gets them.
-
-The shares of the time are given out at the start, before `init` knows whether step 2 works. If it does not, the 32 thousandths stay unused.
+**If `random` ends with [the code 2](random.md#where-the-numbers-come-from),** the processor has no good source of random numbers. Then `init` stops `net`, stops `virtio-net` and resets its card, and leaves all three stopped until the computer restarts. The log says why. Their shares of the time stay unused.
 
 ## When a program ends
 
@@ -151,7 +146,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 | Ends | Stopped with it |
 |---|---|
 | `log`, `clock`, `power`, `random` | Nobody. Clients connect again at their next request |
-| `net` | Nobody. The shells go on. `init` calls `permit` for them again at the new one, and `virtio-net` connects again |
+| `net` | Nobody. The shells go on, and `virtio-net` connects again |
 | `virtio-net` | Nobody. For `net`, the card is gone until the new driver offers it |
 | `pci` | `disk`, `virtio-net` and all `usb`, because nobody can switch their devices off otherwise |
 | `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go, and its sticks as pulled out, also [the one with `/home`](stick-disk.md#when-the-stick-is-gone) |
@@ -163,7 +158,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 | `keyboard` | `screen`, all terminals, all shells |
 | `screen` | All terminals and shells |
 | A terminal | Its shell |
-| A shell | Nobody. Its terminal gets the new one with `control`, and `net` with `permit` |
+| A shell | Nobody. Its terminal gets the new one with `control` |
 
 `init` writes to the log what has ended and why.
 

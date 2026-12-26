@@ -10,19 +10,19 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 **The processor has a generator of its own,** which measures noise in its circuits: the instructions `RDSEED` and `RDRAND`. Nearly all processors since 2015 have it. Every program can use them, but not every processor gets them right: some of AMD have returned the same number again and again after sleeping. So one program checks them for all others.
 
-1. `random` checks with `CPUID` which of the two there are. It prefers `RDSEED`.
+1. `random` checks with `CPUID` which of the two there are. It tries `RDSEED` first, and `RDRAND` if there is no `RDSEED` or if that is not good.
 2. It takes 64 numbers with 64 bits each. The processor can say that it has none at the moment. Then `random` tries again, up to 1,000 times for each number.
 3. The source is **good** if it has delivered all 64, no two are equal, and none is 0 or has all bits set. In real noise, two equal ones are so rare that nobody will ever see it.
-4. The first state is the SHA-256 of these numbers, the time from [`clock`](clock.md) and [the counter of the processor](process-server.md#clock_rate).
+4. The first state is the SHA-256 of these numbers and the counter of the processor.
 
-**Without a good source, `random` writes the reason to the log and ends with the code 2.** Then `init` [leaves the network off](init.md#network-cards). The times and counters go in as well, but never count as a source of their own: an attacker could guess them.
+**Without a good source, `random` writes the reason to the log and ends with the code 2.** Then `init` [leaves the network off](init.md#network-cards). That also goes for a later start after a crash. The counter never counts as a source of its own: an attacker could guess it.
 
 For each request:
 
 1. The answer is the SHA-256 of the byte 1 and the state.
 2. The new state is the SHA-256 of the byte 2, the old state, four new numbers of the processor and its counter.
 
-So nobody can work out earlier or later answers from one answer. Somebody who learns the state cannot work out earlier ones. If the processor has no new number at the moment, or one that is 0, has all bits set or equals the one before, the counter alone goes in. The state is still secret then, so the answers stay good.
+All inputs have a fixed length, and all numbers go in with the lowest byte first. So nobody can work out earlier or later answers from one answer. Somebody who learns the state cannot work out earlier ones. If the processor has no new number at the moment, or one that is 0, has all bits set or equals the one before, the counter alone goes in. The state is still secret then, so the answers stay good.
 
 ## Operations
 
@@ -38,7 +38,7 @@ There is no `buffer`, no operation waits, and the protocol has no errors of its 
 | Request | 0 | 0 | 0 | 0 |
 | Answer | 8 random bytes | 8 more | 8 more | 8 more |
 
-Nobody else gets the same bytes. If a word of the request is not 0, the answer is `InvalidArgument` with 0.
+Nobody else gets the same bytes. On [some processors of Intel](untrusted-programs.md), another program could see what the generator has delivered last. The answers stay secret even then, unless it sees all of the first 64 numbers. If a word of the request is not 0, the answer is `InvalidArgument` with 0.
 
 **Who may use it:** whoever may connect to the name `random`. Today that is `net` alone. Asking tells nobody anything about others, so later every program can have it.
 
@@ -47,5 +47,5 @@ Nobody else gets the same bytes. If a word of the request is not 0, the answer i
 | Step | Program | Request | Answer |
 |---|---|---|---|
 | 1 | 14, `net` | `draw()` | Four words |
-| 2 | 14 | Takes the first number of a new TCP connection from word 1, and its port from word 2 | |
+| 2 | 14 | Uses word 1 as the start for the numbers of a new connection, and word 2 for its port | |
 | 3 | 40, `cat` | `connect("random")` | `NotAllowed` |

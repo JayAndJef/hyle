@@ -120,8 +120,8 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | `inspect` | Only `/bin/ps` and `/bin/free` |
 | The service `power` | Only `/bin/reboot` and `/bin/shutdown` |
 | The service `log` | Only `/bin/log` |
-| The service `network`, with the permission [`network`](network.md#who-may-do-what) | Only `/bin/net`, `/bin/ping`, `/bin/host` and `/bin/fetch`, and what [`allow`](#programs-that-may-use-the-network) starts |
-| The permission `listen` | Only what `allow` starts |
+| The service [`network`](network.md#who-may-do-what) | Only `/bin/net`, `/bin/ping`, `/bin/host` and `/bin/fetch`, and what [`allow`](#programs-that-may-use-the-network) starts |
+| The service `network-listen` | Only what `allow` starts |
 | Priority | 20 |
 | Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
 | Trust | If its file is not in `/bin`, it is [untrusted](untrusted-programs.md) |
@@ -145,9 +145,7 @@ A program of the user can reach no other computer, unless the line says so:
 - `allow` counts for one command. In a pipeline, it stands in front of each command that needs it. Unlike the other built-in commands, it is allowed there.
 - The rest of the line is a command as usual, but a program: a built-in one is refused with the result 2, apart from `echo`. So is a line in which the permissions are missing, are given twice or are not one of these two, or in which no command follows.
 - For the four tools that have `network` anyway, `allow listen` adds the other one.
-- If `net` does not run, the program starts all the same, and gets an error at its first request.
-
-The shell calls [`permit`](network.md#permit) before the program begins, and [`take_back`](streams.md#take_back) after its end.
+- If `net` does not run, the program starts all the same, and finds no such service.
 
 ## Results
 

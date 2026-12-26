@@ -1,6 +1,6 @@
 # The process server
 
-The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 8.
+The process server starts programs, ends them, and connects them with each other. It is a part of the root program and speaks protocol 2, version 9.
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
@@ -125,7 +125,8 @@ A service is a name under which clients find a server. A program can offer up to
 
 - `init` may connect to everything and offer everything.
 - Every program may offer names that start with its own number and `/`, such as `4/shell` for program 4.
-- No name has a special meaning. Every program can use `create`, because it can only give away what it has.
+- **A server can use names as permissions.** It offers several, and asks with [`may_connect`](#may_connect) which of them a client may use. [The network](network.md#who-may-do-what) does that.
+- No name has a special meaning for the root program. Every program can use `create`, because it can only give away what it has.
 
 ## Hearing that a program has ended
 
@@ -180,6 +181,7 @@ A server does this for its clients, and a client that waits for signals for its 
 | 53 | `0x2_0035` | [`kernel_text`](#kernel_text) | Returns a part of what the kernel has written at the start |
 | 54 | `0x2_0036` | [`give_more_ports`](#give_more_ports) | Hands another range of I/O ports to a new program |
 | 55 | `0x2_0037` | [`boot_disk`](#boot_disk) | Says from which disk Hyle has started |
+| 56 | `0x2_0038` | [`may_connect`](#may_connect) | Says whether a program may use a service of the caller |
 
 There are no operations 30 and 44 and no `buffer`, and the protocol has no errors of its own. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The sections below list the other errors in the order in which they count. "0" for an answer means that all words are 0.
 
@@ -673,6 +675,17 @@ After the second error, the program has no mark. Its creator should `stop` it.
 | Answer | 1 if it is [untrusted](untrusted-programs.md), otherwise 0 | 0 | 0 | 0 |
 
 Errors, in order: the caller does not have `inspect`: `NotAllowed`. There is no such program: `NotFound`.
+
+## may_connect
+
+| | Word 1 | Words 2 to 4 |
+|---|---|---|
+| Request | The program | The name |
+| Answer | 1 if the program may connect to this name, otherwise 0 | 0 |
+
+It does not matter whether somebody offers the name. The answer for a program never changes after its [`begin`](#begin).
+
+Errors, in order: the name is not valid: `InvalidArgument` with 2. The caller may not offer this name: `NotAllowed`, so a program can find out only what concerns its own services. There is no such program: `NotFound`.
 
 ## Example
 
