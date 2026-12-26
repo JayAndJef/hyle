@@ -25,8 +25,10 @@ An arrow goes from the client to its server. The left side is in [Devices on USB
 | Result | When |
 |---|---|
 | Fits | [All rules](partitions.md) are true, and the number is the right one |
-| Does not fit | Everything that was needed could be read, and a rule is broken or the number is another one. Also a reader without a card, a device that is no disk, and sectors of another size |
+| Does not fit | Everything that was needed could be read, and a rule is broken or the number is another one. Also a device that is no disk, sectors of another size, and a reader that still says after 2 seconds that it has no card (sense key 2 with `0x3a`) |
 | Unknown | An error, or the 5 seconds are over |
+
+A stick with more than 2 TiB says only that it is larger than READ CAPACITY (10) can tell. Its table is read all the same. It does not fit, whatever the number is, because Hyle cannot use all of it.
 
 4. It decides as soon as every driver has [said that it has looked](usb-devices.md#looked), and every stick has its result. The setting `drivers` says how many drivers there are.
 
@@ -51,13 +53,13 @@ The protocol is that of [the disk](disk.md), with the same buffer, places and er
 - **It carries out one request after another,** in the order in which they began. A client must not rely on that.
 - **Nobody waits for longer than 20 seconds.** That is the time from the moment at which a request of the client begins to wait until its answer, for everything that has to happen before. When it is over, `stick-disk` gives the stick up. One order for the device has 10 seconds, or what is left of the 20 if that is less.
 - **After an error on the line or a time limit, it [recovers](stick.md#commands-for-the-stick),** looks at the table again as below, and tries the command once more. If the second attempt fails in the same way, or the recovery itself, it gives the stick up. An error that only concerns a sector, such as one that cannot be read, fails only this request.
-- **`flush` sends SYNCHRONIZE CACHE.** If the stick has never carried out this command and says that it does not know it, `flush` succeeds as soon as all writes have ended. Everything else that is said about [this command](stick.md#when-something-is-stored) counts here too.
+- **`flush` sends SYNCHRONIZE CACHE.** If the stick has never carried out this command and says that it does not know it, `flush` succeeds as soon as all writes have ended. If the stick does not answer it in time, or refuses it in a way that needs a reset, once is enough here: `stick-disk` recovers, never sends it again, and does not give the stick up for this. That holds only as long as the stick has never carried it out.
 - **Every write is checked right before it becomes a command:** its first and its last sector must lie in the partition.
 
-**After each recovery, and after each sense key 6,** two things hold before any other command that reads or writes blocks:
+**After each recovery, and after each sense key 6,** two things hold before the next command that reads, writes or stores blocks, also if that is a repeated one:
 
 1. `stick-disk` reads the table again. The number of the disk must be the same, and also the number, the type, the first and the last sector of the partition. If they differ, or cannot be read, the stick is gone. Otherwise a write could land on a card that somebody has changed.
-2. The stick may have lost its cache. So if a write has succeeded that no `flush` has covered yet, the next `flush` fails, even if everything works again. This is [the same rule as for other disks](disk.md#flush).
+2. The stick may have lost its cache. So if a write has succeeded that no `flush` has covered yet, the `flush` in progress fails, or otherwise the next one, even if everything works again. A SYNCHRONIZE CACHE that is repeated after such an event proves nothing: the cache can be empty by then. This is [the same rule as for other disks](disk.md#flush).
 
 **It takes messages while it waits for a device.** `describe`, `buffer` and the operations for `usb` never wait for the stick, apart from what [an earlier client](disk.md#who-may-use-it) has begun. For its times, it uses `clock` as [every disk server](disk.md#operations) does, and counts with the counter of the processor if there is none.
 
