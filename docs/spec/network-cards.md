@@ -51,7 +51,7 @@ It follows [the rules for signals](protocol.md#hearing-of-something-later). Erro
 | Request | The number of the card | 1 if the cable is plugged in, otherwise 0 | The size of the largest packet that this network takes, from 590 to 1,514 | 0 |
 | Answer | 1 if `net` wants it, otherwise 0 | 0 | 0 | 0 |
 
-The number of the card is the one that its maker has given it, with 6 bytes: the first one is the highest. `net` takes the first card, and no other one as long as that is there. If the answer is 0, the driver can offer it again, but not more than once each second.
+The number of the card is the one that its maker has given it, with 6 bytes: the first one is the highest. `net` takes the first card, and no other one as long as that is there. If the answer is 0, the driver can offer it again, but not more than once each second. `net` also answers 0 as long as there is no `random`.
 
 Errors, in order: the number is 0, 2^48 or more, or one for groups, with bit 40 set: `InvalidArgument` with 1. Word 2 is above 1: 2. Word 3 is no such size: 3. The caller has not called `listen` or has no buffer: `NotAllowed`. `net` has a card of this caller: `AlreadyExists`.
 
@@ -82,7 +82,7 @@ The same happens if the driver ends. `net` forgets its address, and [all connect
 
 `net` copies the packets that have arrived before it answers, and answers what they lead to in the same request, if it can. The packets to send stay in the buffer until the next `exchange` of this driver.
 
-**When the driver calls it:** when packets have arrived, after a signal, and when it can send again after the last answer had a 1 in word 2. The signal comes when there is something to send, and the last answer has not said so.
+**When the driver calls it:** when packets have arrived, after a signal, and when it can send again after the last answer had a 1 in word 2. If a card has fewer places than there are packets to send, the rest stays at `net`. The signal comes when there is something to send, and the last answer has not said so.
 
 A length below 14 or above 1,514 costs only this packet, on both sides.
 
@@ -98,12 +98,13 @@ Errors, in order: word 1 is above 64: `InvalidArgument` with 1. Word 2: 2. `net`
 
 The program `virtio-net` drives the network card of virtual computers, as "Virtual I/O Device (VIRTIO) Version 1.2" describes it in section 5.1. [`init`](init.md#network-cards) starts it, and gives it the registers of the card, an interrupt, and the card itself, as for [`disk`](disk.md#who-may-use-it). It offers no service.
 
-- It uses queue 0 to receive and queue 1 to send, with 64 places each, or as many as the card has if that is less. A place has 2,048 bytes in RAM that the program has got [for the device](memory-server.md#device_pages).
+- It uses queue 0 to receive and queue 1 to send, with 64 places each, or as many as the card has if that is less. A place has 2,048 bytes in RAM that the program has got [for the device](memory-server.md#device_pages). To receive, it offers the card exactly 1,526 bytes of each.
 - **Before each packet stand 12 bytes** (`virtio_net_hdr`), in both directions. The driver sends them as zeros, and passes them on to nobody. The length that the card reports includes them.
 - Both queues and changes of the settings of the card, such as the cable, lead to the same interrupt. After each one, the driver looks at all three.
-- It asks for the features `VIRTIO_F_VERSION_1`, `VIRTIO_NET_F_MAC`, `VIRTIO_NET_F_STATUS` and `VIRTIO_NET_F_MTU`, and with `limited=yes` for `VIRTIO_F_ACCESS_PLATFORM`. Without the first two, it cannot use the card. Without the third, the cable counts as plugged in, and without the fourth, the largest packet has 1,514 bytes. The fourth gives the size without the 14 bytes at the start of a packet. If it is below 576, the driver cannot use the card. It takes no other feature, so each packet stands alone and has complete checksums.
-- **It believes nothing that the card writes into RAM.** A place that does not belong to the card at this moment, or a length below 26 or above 1,526 bytes, means that the card is broken. Then the driver resets it, and ends with the code 1.
-- If the card asks for a reset, or 64 packets wait to be sent and none of them leaves within 5 seconds, it does the same.
+- It asks for the features `VIRTIO_F_VERSION_1`, `VIRTIO_NET_F_MAC` and `VIRTIO_NET_F_STATUS`, and with `limited=yes` for `VIRTIO_F_ACCESS_PLATFORM`. Without the first two, it cannot use the card. Without the third, the cable counts as plugged in, and changes never come. Apart from the next point, it takes no other feature, so each packet stands alone and has complete checksums.
+- **The largest packet** has 1,514 bytes. If the card offers `VIRTIO_NET_F_MTU` and names a size from 576 to 1,500, the driver takes this feature too, and the largest packet has 14 bytes more than this size. Below 576, it cannot use the card. Above 1,500, it leaves the feature out, because whoever takes it must also have room for packets of that size.
+- **It believes nothing that the card writes into RAM.** A place that does not belong to the card at this moment, or a length below 12 or above 1,526 bytes, means that the card is broken. From 12 to 25, only this packet is dropped: another computer can have sent it. Then the driver resets it, and ends with the code 1.
+- If the card asks for a reset, or all places for sending are full and none gets free within 5 seconds while the cable is plugged in, it does the same.
 
 | Setting | Means | Built in |
 |---|---|---|
