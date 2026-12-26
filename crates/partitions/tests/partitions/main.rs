@@ -583,8 +583,7 @@ fn a_disk_without_a_number_is_not_the_boot_disk() {
 /// The number 0 names nothing, also if a partition has it.
 #[test]
 fn a_partition_without_a_number_cannot_be_named() {
-    let nothing = id(0);
-    assert_eq!(nothing.bytes(), [0; 16]);
+    let nothing = Id::from_bytes([0; 16]);
     let mut paper = laptop();
     for entry in &mut paper.entries {
         if entry.id == MINE {
@@ -593,6 +592,9 @@ fn a_partition_without_a_number_cannot_be_named() {
     }
     let result = find(&mut paper, Wanted::Partition(nothing));
     assert_eq!(result, Err(Reason::NotFound));
+    // On the boot disk, only the number of the disk is compared.
+    let found = find(&mut paper, Wanted::BootDisk(DISK)).unwrap();
+    assert_eq!(found.id, nothing);
 }
 
 #[test]
