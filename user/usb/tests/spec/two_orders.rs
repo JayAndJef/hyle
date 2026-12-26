@@ -300,6 +300,92 @@ fn requests_that_hang() {
     }
 }
 
+/// Such a request has the time of its own order, and not that of the other server.
+#[test]
+fn requests_and_the_time_of_the_other_one() {
+    for (service, other) in [(Disks, Devices), (Devices, Disks)] {
+        for (order, step) in [
+            (Task::Reset, Step::MassReset),
+            (Task::ClearSending, Step::ClearHalt),
+        ] {
+            let mut computer = with_two();
+            let bytes = pattern(1, 3_000);
+            let (model, port) = stick_of(service);
+            // The other order is over soon, and this request takes longer than that, but works.
+            stick(&mut computer.get(), &[stick_of(other).1]).upset(Way::Send, 1, Upset::Hang);
+            begin(&computer, other, stick_of(other), Way::Send, &bytes, 300);
+            let late = Reply::Late(700 * MS, Box::new(Reply::Data(Vec::new())));
+            let fault = |reply| Fault {
+                step,
+                skip: 0,
+                count: 1,
+                reply,
+            };
+            let device = |computer: &Computer, reply| {
+                let mut world = computer.get();
+                let device = world.controller.bus.device(&[port]);
+                device.faults.push(fault(reply));
+            };
+            device(&computer, late);
+            computer.service = service;
+            let done = computer.order(model, order, &[], 3_000);
+            assert_eq!(done.ending, Ending::Worked, "{service:?}, {order:?}");
+            assert!(done.time >= 700 * MS);
+            // The other order lasts, and this one is over soon.
+            computer.get().server_of(other).drop_plans();
+            let (own, place) = stick_of(other);
+            computer.service = other;
+            let done = computer.order(own, Task::Reset, &[], 1_000);
+            assert_eq!(done.ending, Ending::Worked);
+            stick(&mut computer.get(), &[place]).upset(Way::Send, 1, Upset::Hang);
+            begin(&computer, other, (own, place), Way::Send, &bytes, 20_000);
+            device(&computer, Reply::Hang);
+            computer.service = service;
+            let done = computer.order(model, order, &[], 200);
+            assert_eq!(done.ending, Ending::TookTooLong, "{service:?}, {order:?}");
+            assert!(done.time < 450 * MS, "{} microseconds", done.time);
+        }
+    }
+}
+
+/// Somebody pulls out a stick that hangs, and its server gives an order for its second one at once.
+/// The controller can still use the RAM of the first order, if it does not notice that the stick is
+/// gone. It stops the test if somebody uses that RAM too early. Meanwhile the other server works.
+#[test]
+fn the_next_stick_of_the_same_server() {
+    for (service, other) in [(Disks, Devices), (Devices, Disks)] {
+        for way in WAYS {
+            for delay in [0, 4, 30] {
+                let mut computer = with_two();
+                give(&mut computer, service, 4, Speed::High, 8);
+                {
+                    let mut world = computer.get();
+                    world.controller.trouble.is_quiet = true;
+                    world.controller.trouble.delay = delay * MS;
+                }
+                let bytes = [1, 2, 3].map(|seed| pattern(seed, 9_000));
+                let (model, port) = stick_of(service);
+                stick(&mut computer.get(), &[port]).upset(way, 1, Upset::Hang);
+                begin(&computer, service, (model, port), way, &bytes[0], 9_000);
+                begin(&computer, service, (8, 4), way, &bytes[1], 1_000);
+                computer.run(50);
+                for _ in 0..5 {
+                    begin(&computer, other, stick_of(other), way, &bytes[2], 1_000);
+                }
+                computer.pull(&[port]);
+                computer.run(2_000);
+                let done = dones(&news_of(&mut computer, service));
+                assert_eq!(done.len(), 1, "{service:?}, {way:?}, {delay}");
+                assert_eq!((done[0].ending, done[0].bytes), (Ending::Worked, 9_000));
+                let done = dones(&news_of(&mut computer, other));
+                assert_eq!(done.len(), 5);
+                assert!(done.iter().all(|done| done.ending == Ending::Worked));
+                check_at(&mut computer, service, &[4], 8);
+            }
+        }
+    }
+}
+
 /// Both refuse a packet, or do not answer, at the same time or one after the other. Each server hears
 /// only of its own stick.
 #[test]
