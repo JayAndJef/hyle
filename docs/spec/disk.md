@@ -51,10 +51,12 @@ The buffer has 128 Pages. They are 8 **places** with 16 Pages each, numbered fro
 | 0 | `0xd_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
 | 1 | `0xd_0001` | `buffer` | The same. The buffer has 128 Pages |
 | 16 | `0xd_0010` | [`size`](#size) | Says how large the disk is |
-| 17 | `0xd_0011` | [`begin_read`](#begin_read-and-begin_write) | Begins to read blocks |
-| 18 | `0xd_0012` | [`begin_write`](#begin_read-and-begin_write) | Begins to write blocks |
 | 19 | `0xd_0013` | [`flush`](#flush) | Waits until everything written is stored |
-| 20 | `0xd_0014` | [`finish`](#finish) | Waits for the request at one place |
+| 20 | `0xd_0014` | [`begin_read`](#begin_read-and-begin_write) | Begins to read blocks |
+| 21 | `0xd_0015` | [`begin_write`](#begin_read-and-begin_write) | Begins to write blocks |
+| 22 | `0xd_0016` | [`finish`](#finish) | Waits for the request at one place |
+
+There are no operations 17 and 18. In version 1, they read and wrote blocks at once.
 
 **No operation waits for a program,** but some wait for the disk:
 
@@ -67,11 +69,13 @@ The buffer has 128 Pages. They are 8 **places** with 16 Pages each, numbered fro
 
 **If the disk does not answer within 5 seconds, a request fails with `DiskFailed`.** For a read or write, the time counts from its begin, also if nobody has called `finish` yet. A `flush` has 5 seconds from the moment at which all writes before it are finished.
 
-Getting ready also has 5 seconds. An NVMe disk can ask for more in its registers, and then gets what it asks for, but at most 20 seconds.
+Getting ready also has 5 seconds, with the reset before it. An NVMe disk can ask for more in its registers, and then gets what it asks for, but at most 20 seconds. That includes reading the table of the partitions.
 
-**After that, the disk can still write into the RAM of the old request.** So the server resets it, and waits until it says that this is done. Only then does it use this RAM again, and gets the disk ready for the next request. A reset ends every other request in progress too, and each of them fails with `DiskFailed`. If the disk does not finish the reset within the time for getting ready, every later request fails with `DiskFailed`.
+**After that, the disk can still write into the RAM of the old request.** So the server resets it, and waits until it says that this is done. Only then does it use this RAM again, and gets the disk ready for the next request. A reset ends every other request in progress too, and each of them fails with `DiskFailed`. If the disk does not finish the reset in that time, every later request fails with `DiskFailed`.
 
 For these times, the server sets an [alarm](clock.md#alarm). It also watches `clock`. If that ends, it sets the alarm again at the new one, for the full time. Without a clock, it counts with [the counter of the processor](process-server.md#clock_rate) and looks at the disk again and again.
+
+**If the server itself ends,** the client gets [`Gone`](protocol.md#errors). Everything that it had begun, and every write since the last successful `flush`, can be lost then. At the new server, all places are free. So the client must not call `flush` there for writes that the old one had taken, because the new one knows nothing of them and would succeed.
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The protocol has these errors of its own:
 
@@ -134,9 +138,11 @@ Errors, in order:
 
 The server waits for all writes that have begun, and then tells the disk to store everything. After the answer, all of them are stored. Their places stay taken until `finish`.
 
+**When the answer comes, no write is in progress any more, also if it is an error.** Otherwise a write from before could land on a block that the client has used for something else since.
+
 **So a client can begin many writes and look at one answer:** `flush` fails if any write has failed that began after the last `flush`. The client learns with `finish` which one it was.
 
-If the server has had to reset the disk since the last `flush`, nobody knows whether its cache has survived. So the next `flush` fails, even if the disk works again. **After a `flush` that has failed,** the next one counts only for writes that have begun since.
+If the server has had to reset the disk after a write that no `flush` has covered yet, nobody knows whether the cache of the disk has survived. So the next `flush` fails, even if the disk works again. That is not so for a disk without a cache. **After a `flush` that has failed,** the next one counts only for writes that have begun since.
 
 Errors, in order: the caller has no buffer: `NotAllowed`. A write has failed, or the disk does not store everything: `DiskFailed`. Then nobody knows which blocks are stored.
 
@@ -147,7 +153,8 @@ The server expects a [start page](start-page.md#settings-for-servers) with these
 | Name | For | Means | Built in |
 |---|---|---|---|
 | `interrupt` | Both | The number of its interrupt, from 128 to 175 | 128 |
-| `reset` | Both | `yes`: only reset the disk, and end. `no`: serve | `no` |
+| `reset` | Both | `yes`: only [reset the disk](#after-a-crash), and end. `no`: serve | `no` |
+| `look` | `nvme` | `yes`: only say with [the code at the end](#how-a-disk-server-ends) whether the disk has a partition to use. `no`: serve | `no` |
 | `limited` | `disk` | `yes`: an [IOMMU](device-spaces.md) translates every address that the disk uses. `no`: the disk uses physical addresses | `no` |
 | `partition` | `nvme` | The number of [the partition to use](partitions.md#which-partition-is-used), such as `1b4e28ba-2fa1-41d2-883f-0016d3cca427` | None |
 | `boot-disk` | `nvme` | The number of the disk from which Hyle has started, in the same form | None |
@@ -158,20 +165,22 @@ It finds out from [the settings of its device](pci.md#read_setting) where the re
 
 ## NVMe
 
-`nvme` gets the disk ready and [looks for the partition](partitions.md#which-partition-is-used) before it offers its service. It uses the first namespace, which is what NVMe calls a disk within a disk. Most have only one.
+`nvme` gets the disk ready and [looks for the partition](partitions.md#which-partition-is-used) before it offers its service. For all of that, it has 25 seconds.
 
 | What it finds | What it does |
 |---|---|
-| One partition that it may use | It offers `disk`, and serves this partition |
-| None | It writes the reason to the log, resets the disk, and ends with the code 2. The disk uses no RAM any more then |
-| A disk that it cannot use | The same |
-| No answer in time | It ends with the code 1, without knowing whether the disk still writes to RAM |
+| One partition that it may use | It offers `disk`, and serves this partition. With `look=yes`, it resets the disk and ends with the code 0 |
+| None | It writes the reason to the log, resets the disk, and ends with the code 2 |
+| A disk that it cannot use, or an error while it reads the table | The same |
+| No answer in time, also to a reset | It ends with the code 1 |
+
+It uses the active namespace with the lowest number. A namespace is what NVMe calls a disk within a disk, and most have only one. `size` says that it cannot be written if the disk reports it as protected.
 
 It cannot use a disk whose sectors have neither 512 nor 4,096 bytes, or carry additional bytes for checks, or that needs memory in pieces larger than 4,096 bytes.
 
 **The server adds the start of the partition to each block itself,** and checks every command once more before it reaches the disk: its first and its last sector must lie in the partition. It reads the table of the partitions, and never writes there.
 
-After each reset later on, it looks for the partition again. If the table has changed, every later request fails with `DiskFailed`.
+After each reset later on, it reads the table again. All rules must still hold, and the number of the disk must be the same, and also the number, the type, the first and the last sector of the partition. Otherwise, every later request fails with `DiskFailed`.
 
 ## After a crash
 
@@ -180,6 +189,19 @@ If the driver crashes, the disk can still be writing into its RAM. Switching the
 So `init` starts the same program once with `reset=yes`, before the real one. It does nothing but this reset, never switches the device on, and ends with the code 0. If the device does not answer [in time](#operations), the code is 1. Then the RAM of the old driver [stays unused](init.md#when-a-program-ends), if the device is not limited.
 
 **An IOMMU does not make this reset superfluous.** The new driver has the same device. A command from the old one that is still in the device would write to an address that means something else for the new one.
+
+**A reset must not begin too early.** For NVMe, nobody knows what happens if a driver switches a disk off that is still being switched on. So if the old driver has crashed in between, the new one first waits until the disk is ready or reports a fatal error, and only then resets it.
+
+## How a disk server ends
+
+| Code | Means | Can the disk still write to RAM? |
+|---|---|---|
+| 0 | `reset=yes` or `look=yes` has succeeded | No |
+| 1 | The disk has not answered in time | Perhaps |
+| 2 | `nvme` has found nothing for Hyle, or cannot use the disk | No |
+| 3 | The server cannot start, such as when it does not get its interrupt | Perhaps, if an earlier driver has crashed |
+
+After a crash, it is always "perhaps". [`init`](init.md#the-disk) says what follows from each.
 
 ## Example
 

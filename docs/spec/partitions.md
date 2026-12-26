@@ -16,6 +16,8 @@ Each partition in a GPT has a **type**, a number of 128 bits that says which sys
 76a45115-a19f-447e-b77c-79a0b278db7c
 ```
 
+In a GPT, the bytes of the first three groups are in reverse order. So the type begins with the bytes `15 51 a4 76 9f a1 7e 44`, and goes on with `b7 7c 79 a0 b2 78 db 7c`. All numbers of this kind are stored like that. As text, capital and small letters mean the same.
+
 No other system uses this number, because it was chosen at random. A partition with this type is **marked**. On Linux, `sfdisk --part-type` sets the type. Hyle never sets it.
 
 Each partition and each disk also has a random number of its own. `lsblk -o NAME,PARTUUID,PTUUID` shows both on Linux.
@@ -31,9 +33,9 @@ A mark alone is not enough, because somebody could plug in a disk that belongs t
 | Both | | Only `partition` counts |
 | Neither | | None |
 
-If the boot disk has several marked partitions, none is used until `disk.partition` names one.
+If the boot disk has several marked partitions, none is used until `disk.partition` names one. If two partitions of one disk have the number that it names, none is used either.
 
-**Two disks can have the same numbers,** if one is a copy of the other. Hyle does not notice that, and uses the one with the lower [place](pci.md#places).
+**Two disks can have the same numbers,** if one is a copy of the other, such as a backup. Nobody knows then which one is meant. So [`init`](init.md#the-disk) looks at all NVMe disks first, and if two of them fit, it uses none. The first look writes nothing.
 
 ## When the table counts
 
@@ -44,16 +46,17 @@ A table can be damaged, or left over from an earlier use of the disk. So all of 
 3. Its header has at least 92 bytes and at most one sector, and its checksum is right.
 4. The header names sector 1 as its own place.
 5. The list of partitions has 1 to 1,024 entries of 128, 256 or 512 bytes each. It begins at sector 2 or later, ends before the first sector that the header calls usable, and its checksum is right.
-6. The usable sectors lie on the disk.
+6. The last sector that the header calls usable is not before the first usable one.
+7. The header names a place for the second header, and it lies on the disk. Between the last usable sector and this place is room for a second list of the same size.
 
-The end of the disk has a second copy of the table. Hyle does not read it. If only the first one is damaged, a tool on Linux can restore it.
+The end of the disk has a second copy of the table. Hyle does not read it, but rule 7 keeps it out of every partition. If only the first copy is damaged, a tool on Linux can restore it.
 
 ## When a partition counts
 
 Even in a table with a right checksum, a tool can have made a mistake. A marked partition is used only if
 
 1. its last sector is not before its first one, and both are usable,
-2. it shares no sector with any other partition of the table,
+2. it shares no sector with any other partition of the table. If the last sector of another one is before its first one, nobody knows what it covers, and no partition of the disk is used,
 3. it begins at a multiple of 4,096 bytes, and has room for at least one block of 4,096 bytes.
 
 A marked partition that breaks one of these rules still counts as marked. So if the boot disk has a good one and a bad one, neither is used.
