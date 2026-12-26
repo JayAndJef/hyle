@@ -12,6 +12,7 @@
 //! | `src/crashes.rs` | Counting crashes, to give up at some point |
 //! | `src/bin/init.rs` | The program itself |
 //! | `tests/init` | Its tests, for any system, with real servers |
+//! | `tests/search` | Tests of the search for the disk, written from the specification alone |
 //!
 //! **[`Init::step`] does everything that there is to do,** and the program calls it after each
 //! signal. It has two parts that repeat until nothing changes: it looks who has ended, and
@@ -161,7 +162,9 @@ struct FilesState {
     has_disk: bool,
     /// Whether it has answered a request. Before that, it may still look through the disk.
     has_answered: bool,
-    /// Whether `init` has filled `/bin` and read the settings of the user.
+    /// Whether `init` has filled `/bin`.
+    has_tools: bool,
+    /// Whether `init` has also looked at `/home` and read the settings of the user.
     is_prepared: bool,
     /// How often it has crashed in a row before that.
     early_crashes: u32,
@@ -482,6 +485,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         match program {
             Program::Clock => self.clock_has_zone = false,
             Program::Log => self.log_has_kernel_lines = false,
+            Program::Pci => self.disk.pci_has_ended(),
             // A new server knows none of them.
             Program::Files => self.left.clear(),
             Program::Shell(_) => self.left.push(number),
@@ -490,8 +494,15 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     }
 
     /// Takes back what shells have left at `files`. `init` asks `files` only when the driver of
-    /// the disk runs or is given up. So the two never wait for each other.
+    /// the disk runs or is given up. So the two never wait for each other. If somebody has ended,
+    /// the shells stay noted until that one runs again.
     fn take_back_admissions(&mut self) {
+        if self.left.is_empty() {
+            return;
+        }
+        if !self.has_everybody() {
+            return;
+        }
         let left = core::mem::take(&mut self.left);
         if self.number(Program::Files).is_some()
             && let Ok(link) = self.link(Program::Files)
@@ -571,6 +582,17 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             if matches!(program, Program::Shell(_)) {
                 self.take_back_admissions();
             }
+            if self.has_lost {
+                // It comes first. Without `disk`, for example, nobody may ask `files`.
+                return true;
+            }
+            if program == Program::Files
+                && self.number(program).is_some()
+                && !self.files.is_prepared
+                && !self.prepare_files()
+            {
+                return true;
+            }
             let is_wanted = self
                 .state(program)
                 .is_some_and(|state| state.number.is_none() && !state.is_given_up);
@@ -637,6 +659,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         if program == Program::Files {
             self.files.has_disk = !self.files.stays_in_ram && self.number(Program::Disk).is_some();
             self.files.has_answered = false;
+            self.files.has_tools = false;
             self.files.is_prepared = false;
         }
         let settings = self.settings(program)?;
@@ -674,8 +697,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let result = self.prepare(program, number).and_then(|streams| {
             let words = settings.iter().map(String::as_str);
             // Only `prepare` has found this out.
-            let is_limited =
-                own_file == Driver::Virtio.file() && self.disk.is_limited == Some(true);
+            let is_limited = own_file == Driver::Virtio.file() && self.disk.is_limited();
             let limited = is_limited.then_some("limited=yes");
             let words = [own_file].into_iter().chain(words).chain(limited);
             let argument = self.root.give_words(&loaded, &streams, words)?;
@@ -830,9 +852,50 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         })
     }
 
-    /// Waits for `files`, fills `/bin`, and reads the settings of the user. Returns whether
-    /// `files` still runs.
+    /// Waits for `files`, fills `/bin`, and reads the settings of the user. Returns `false` if any
+    /// program has ended meanwhile.
+    ///
+    /// Without its driver, `files` can say nothing about the disk. So what `init` has learned then
+    /// does not count. If `files` still runs, the next round asks it again.
     fn prepare_files(&mut self) -> bool {
+        if !self.files.has_tools {
+            if !self.wait_for_files() {
+                return false;
+            }
+            self.fill_folder();
+            self.files.has_tools = true;
+            if !self.has_everybody() {
+                return false;
+            }
+        }
+        let home = if self.has_home() { HOME } else { TOP };
+        if !self.has_everybody() {
+            return false;
+        }
+        self.home = home;
+        if self.user.is_none()
+            && let Ok(link) = self.link(Program::Files)
+        {
+            let (user, mistakes) = User::read(Files::new(link));
+            if !self.has_everybody() {
+                return false;
+            }
+            self.user = Some(user);
+            self.note_all(&mistakes);
+        }
+        self.files.is_prepared = true;
+        self.files.early_crashes = 0;
+        true
+    }
+
+    /// Looks who has ended, and returns whether that is nobody since the start of this round.
+    fn has_everybody(&mut self) -> bool {
+        self.look_who_has_ended();
+        !self.has_lost
+    }
+
+    /// Waits until `files` has found its file system, and stops it if that takes too long.
+    fn wait_for_files(&mut self) -> bool {
         if !self.wait_for(Program::Files, PATIENCE) {
             if let Some(number) = self.number(Program::Files) {
                 self.stop(number);
@@ -847,24 +910,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             return false;
         }
         self.files.has_answered = true;
-        self.fill_folder();
-        self.home = if self.has_home() { HOME } else { TOP };
-        if self.user.is_none()
-            && let Ok(link) = self.link(Program::Files)
-        {
-            let (user, mistakes) = User::read(Files::new(link));
-            // If `files` has ended meanwhile, the next one may be able to read them.
-            if self.is_still_there(Program::Files) {
-                self.user = Some(user);
-                self.note_all(&mistakes);
-            }
-        }
-        // Damage on the disk can also show when it is used for the first time.
-        self.files.is_prepared = self.is_still_there(Program::Files);
-        if self.files.is_prepared {
-            self.files.early_crashes = 0;
-        }
-        self.files.is_prepared
+        true
     }
 
     /// Waits until each of these servers offers its service, if it runs. Returns `false` if any
@@ -894,7 +940,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 state.was_awaited = true;
             }
         }
-        !self.has_lost
+        self.has_everybody()
     }
 
     /// Waits until a server offers its service, for so many thousandths of a second at most.
@@ -947,7 +993,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let files = Files::new(link);
         match files.look_up(HOME) {
             Ok(found) => found.kind == EntryKind::Folder,
-            Err(_) => files.make_folder(HOME).is_ok(),
+            Err(Failure::Error(Error::NotFound)) => files.make_folder(HOME).is_ok(),
+            // Then nobody knows what is there.
+            Err(_) => false,
         }
     }
 
