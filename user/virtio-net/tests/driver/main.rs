@@ -16,7 +16,7 @@ mod world;
 use protocol::network_cards::Request;
 use virtio_net::End;
 
-use crate::world::{MS, Program, SECOND, Shared};
+use crate::world::{Act, MS, Program, SECOND, Shared};
 
 /// Returns a packet with so many bytes, which differ from those of the others.
 fn packet(number: usize, length: usize) -> Vec<u8> {
@@ -264,14 +264,62 @@ fn a_new_clock_gets_the_alarm() {
 }
 
 #[test]
-fn without_a_clock_and_a_server_it_sleeps_after_a_while() {
+fn without_a_clock_it_never_stops_trying() {
     let (world, mut program) = begin();
     world.get().end_clock();
     world.get().end_net();
-    program.pass(20 * SECOND).unwrap();
+    program.settle().unwrap();
+    world.get().attempts.clear();
+    program.pass(1_000 * SECOND).unwrap();
+    let attempts = world.get().attempts.clone();
+    // It looks every 20 ms, so each attempt can be a little late.
+    assert!((980..=1_000).contains(&attempts.len()));
+    assert!(attempts.windows(2).all(|two| two[1] - two[0] >= SECOND));
+    // With a server, nothing is due any more. So it sleeps, also without a clock.
+    world.get().start_net();
+    program.pass(2 * SECOND).unwrap();
+    assert!(world.net().card.is_some());
     program.rounds = 0;
     program.pass(1_000 * SECOND).unwrap();
     assert_eq!(program.rounds, 0);
+}
+
+#[test]
+fn the_last_look_at_the_card_counts() {
+    // While `net` takes its time, the card sends something, loses its cable, or does nothing.
+    let acts: [(Act, bool); 3] = [
+        (
+            |card| {
+                card.send(3);
+            },
+            true,
+        ),
+        (|card| card.plug(false), true),
+        (|_| (), false),
+    ];
+    for (act, goes_on) in acts {
+        let (world, mut program) = begin();
+        world.card().is_slow = true;
+        for number in 0..70 {
+            world.net().send(&packet(number, 60));
+        }
+        program.settle().unwrap();
+        world.get().slow_exchange = Some((6 * SECOND, act));
+        world.card().receive(&packet(1, 60));
+        let result = program.settle();
+        assert_eq!(result, if goes_on { Ok(()) } else { Err(End::Broken) });
+    }
+}
+
+#[test]
+fn the_length_of_a_packet_that_was_sent_means_nothing() {
+    let (world, mut program) = begin();
+    for (number, length) in [0, 1, 11, 25, 1_527, u32::MAX].into_iter().enumerate() {
+        world.card().sent_length = length;
+        world.net().send(&packet(number, 60));
+        program.settle().unwrap();
+        assert_eq!(world.card().sent.len(), number + 1);
+    }
 }
 
 #[test]

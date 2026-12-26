@@ -121,6 +121,22 @@ fn the_largest_packet() {
 }
 
 #[test]
+fn packets_that_are_larger_than_the_network_takes() {
+    let world = Shared::new();
+    world.card().features |= MTU;
+    world.card().mtu = 576;
+    let mut program = Program::start(&world, 12).unwrap();
+    for size in [591, 590, 1_514] {
+        world.net().send(&packet(size, size));
+        world.card().receive(&packet(size, size));
+    }
+    program.settle().unwrap();
+    assert_eq!(world.card().sent, [packet(590, 590)]);
+    // One that has arrived is there already, so `net` gets it.
+    assert_eq!(world.net().arrived.len(), 3);
+}
+
+#[test]
 fn a_card_without_a_word_about_its_cable() {
     for is_offered in [false, true] {
         let world = Shared::new();
