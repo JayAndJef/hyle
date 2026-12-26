@@ -20,13 +20,15 @@ use runtime::root::Root;
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Client, Network, Node, Reachable, StandIn};
 
+use crate::on_stick::OnStick;
 use crate::others_on_paper::{Clock, Console, ERRORS, INPUT, LogServer, OUTPUT, Power};
+use crate::paper_stick::Paper;
 
 /// The time of every file: midnight on 28 June 2026.
 pub const TIME: u64 = 1_782_604_800;
 
 /// A clock for the file server that stands still.
-struct FixedTime;
+pub struct FixedTime;
 
 impl files::Clock for FixedTime {
     fn seconds(&mut self) -> u64 {
@@ -38,7 +40,7 @@ impl files::Clock for FixedTime {
 pub type Calls = Node<'static, 'static>;
 
 /// What a server reaches the root program with.
-type ServerCalls = Client<'static, RootStandIn>;
+pub type ServerCalls = Client<'static, RootStandIn>;
 
 /// How a tool has ended, and what it has printed.
 #[derive(Debug, PartialEq, Eq)]
@@ -110,7 +112,7 @@ pub struct World {
     rights: Cell<Rights>,
 }
 
-fn keep<T>(value: T) -> &'static T {
+pub fn keep<T>(value: T) -> &'static T {
     Box::leak(Box::new(value))
 }
 
@@ -127,12 +129,30 @@ impl World {
     /// Does the same with so many Pages for files.
     pub fn with_limit(limit: u64) -> Self {
         let root = keep(StandIn::root());
-        let network = keep(Network::new(root));
-        let server_root = |number| Root::with_calls(root.client(number));
-
-        let files = FileServer::new(server_root(2), root.notification(), FixedTime, limit);
+        let files = FileServer::new(
+            Root::with_calls(root.client(2)),
+            root.notification(),
+            FixedTime,
+            limit,
+        );
         let files = keep(StandIn::new(files.unwrap()));
+        Self::with_server(root, keep(Network::new(root)), files)
+    }
 
+    /// Has only the folders `/bin` and `/home`, and a stick with these files in `/usb`.
+    pub fn with_stick(paths: &[&str]) -> Self {
+        let root = keep(StandIn::root());
+        let network = keep(Network::new(root));
+        let files = keep(OnStick::new(root, network, Paper::with(paths)));
+        Self::with_server(root, network, files)
+    }
+
+    fn with_server(
+        root: &'static StandIn<RootStandIn>,
+        network: &'static Network<'static>,
+        files: &'static dyn Reachable,
+    ) -> Self {
+        let server_root = |number| Root::with_calls(root.client(number));
         let files = keep(Watched {
             server: files,
             labels: RefCell::default(),

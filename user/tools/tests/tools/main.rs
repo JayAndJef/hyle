@@ -16,7 +16,11 @@ mod log_lines;
 mod long_paths;
 mod no_reader;
 mod old_lines;
+mod on_stick;
 mod others_on_paper;
+#[path = "../../../files/tests/usb/paper_stick.rs"]
+#[expect(dead_code, reason = "the tests of the file server need more of it")]
+mod paper_stick;
 mod printing;
 mod removing;
 mod renaming;
