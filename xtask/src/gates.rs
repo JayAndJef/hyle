@@ -48,7 +48,7 @@ fn test_system() -> Result<String> {
 }
 
 /// Every gate.
-const GATES: [Gate; 17] = [
+const GATES: [Gate; 18] = [
     Gate {
         name: "fmt",
         stage: Stage::Quick,
@@ -118,6 +118,11 @@ const GATES: [Gate; 17] = [
         name: "usb",
         stage: Stage::Last,
         run: system::usb::test,
+    },
+    Gate {
+        name: "stick",
+        stage: Stage::Last,
+        run: system::stick::test,
     },
     Gate {
         name: "laptop",

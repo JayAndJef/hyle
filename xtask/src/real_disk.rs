@@ -204,20 +204,20 @@ impl RealDisk {
 }
 
 /// Says what was being done with a file when something has failed.
-fn failed(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> String {
+pub fn failed(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> String {
     let text = format!("cannot {what} {}", path.display());
     move |error| format!("{text}: {error}")
 }
 
 /// Makes an empty file that can also be read.
-fn create(path: &Path) -> Result<File> {
+pub fn create(path: &Path) -> Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(true);
     options.open(path).map_err(failed("make", path))
 }
 
 /// Copies a whole file to a place in another one, and removes the first.
-fn put(part: &Path, file: &mut File, place: u64) -> Result {
+pub fn put(part: &Path, file: &mut File, place: u64) -> Result {
     let mut source = File::open(part).map_err(failed("open", part))?;
     file.seek(SeekFrom::Start(place))
         .and_then(|_| std::io::copy(&mut source, file))
@@ -303,7 +303,7 @@ fn make_efi(part: &Path, sector: u64, place: Range<u64>, folder: &Path) -> Resul
 }
 
 /// Runs a tool, and returns what it prints if it fails.
-fn run(tool: &mut std::process::Command) -> Result {
+pub fn run(tool: &mut std::process::Command) -> Result {
     let name = tool.get_program().to_string_lossy().into_owned();
     let output = tool
         .output()
