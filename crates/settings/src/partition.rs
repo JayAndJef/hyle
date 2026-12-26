@@ -44,7 +44,9 @@ pub fn disk_partition(file: &[u8]) -> DiskPartition {
     };
     let mut found = DiskPartition::NotSet;
     for line in text.split('\n') {
-        let start = line.trim_start().get(..NAME.len());
+        // Some editors write a mark of the byte order first. Then the name is not right either.
+        let start = line.trim_start_matches('\u{feff}').trim_start();
+        let start = start.get(..NAME.len());
         if !start.is_some_and(|start| start.eq_ignore_ascii_case(NAME)) {
             continue;
         }
