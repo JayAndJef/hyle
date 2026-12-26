@@ -136,6 +136,8 @@ struct Hardware {
     devices: DeviceMemory,
     /// The screen.
     screen: Screen,
+    /// The number of the disk from which Hyle has started.
+    boot_disk: [u64; 2],
 }
 
 /// RAM taken for the first program.
@@ -296,6 +298,7 @@ pub fn prepare() -> Result<Booted, Failure> {
             firmware,
             devices,
             screen: answers.screen,
+            boot_disk: answers.boot_disk,
         };
         let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
         (taken, plan, count, screen, free_ram)
@@ -717,6 +720,7 @@ fn build_core(
         pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
         power_off: taken.hardware.firmware.power_off.unwrap_or_default(),
+        boot_disk: taken.hardware.boot_disk,
         text_size: 0,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],
         devices: [UntypedBlock::default(); BootInfo::MAX_DEVICES],

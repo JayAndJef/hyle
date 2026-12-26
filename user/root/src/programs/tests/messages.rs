@@ -22,7 +22,7 @@ fn message(label: u64, words: [u64; 4]) -> Message {
 fn describe_names_the_protocol_and_its_version() {
     let mut world = World::new();
     let answer = world.send(1, 0x2_0000, [0; 4]);
-    assert_eq!(answer, Message::success([2, 7, 0, 0]));
+    assert_eq!(answer, Message::success([2, 8, 0, 0]));
     // The memory server speaks another one, at the same Endpoint.
     let answer = world.send(1, 0x1_0000, [0; 4]);
     assert_eq!(answer, Message::success([1, 3, 0, 0]));
@@ -43,7 +43,7 @@ fn other_labels_are_unknown_operations() {
         0x2_000f,
         0x2_001e,
         0x2_002c,
-        0x2_0037,
+        0x2_0038,
         0x3_0000,
         0x1_0002_0000,
         u64::MAX,

@@ -749,7 +749,7 @@ impl Model {
         let fails = |error| Some(Err(error));
         let done = Some(NOTHING);
         match request {
-            Request::Describe => Self::check(reply, &[Some(Ok(([2, 7, 0, 0], None)))]),
+            Request::Describe => Self::check(reply, &[Some(Ok(([2, 8, 0, 0], None)))]),
             Request::Create {
                 limit,
                 priority,
@@ -1050,6 +1050,14 @@ impl Model {
                 let own = self.computer.power_off;
                 let expected = match who {
                     1 => Ok((own.map_or([0; 4], |own| own.words()), None)),
+                    _ => Err(Error::NotAllowed),
+                };
+                Self::check(reply, &[Some(expected)]);
+            }
+            Request::BootDisk => {
+                let [first, second] = self.computer.boot_disk;
+                let expected = match who {
+                    1 => Ok(([first, second, 0, 0], None)),
                     _ => Err(Error::NotAllowed),
                 };
                 Self::check(reply, &[Some(expected)]);

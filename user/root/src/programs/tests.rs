@@ -120,6 +120,9 @@ const POWER_OFF: PowerOff = PowerOff {
     enable: 0xf0,
 };
 
+/// The disk from which Hyle has started. All 16 bytes differ.
+const BOOT_DISK: [u64; 2] = [0x1716_1514_1312_1110, 0x2726_2524_2322_2120];
+
 /// What the kernel has written: 1,003 different bytes in a row, so the last part is short.
 const TEXT: &[u8] = &{
     let mut text = [0; 1_003];
@@ -159,6 +162,7 @@ const fn computer(pages: u64, given: u64) -> Computer {
         clock: CLOCK,
         pci: Some(PCI),
         power_off: Some(POWER_OFF),
+        boot_disk: BOOT_DISK,
         kernel_text: TEXT,
         iommu: None,
     }

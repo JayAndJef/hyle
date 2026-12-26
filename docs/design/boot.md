@@ -12,7 +12,7 @@ Limine, the bootloader, loads the kernel, the first program and the [archive](..
 
 1. Set up the serial port, so that errors can be reported.
 2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
-3. Read what Limine left: the list of RAM, where the kernel is, the two files, and the screen.
+3. Read what Limine left: the list of RAM, where the kernel is, the two files, the screen, and [from which disk](#the-boot-disk) the files are.
 4. Read [the tables of the firmware](devices.md#finding-the-controllers): where the interrupt controllers, the IOMMUs and the settings of the PCI devices are, and [how to switch the computer off](../spec/abi.md#switching-off). Then [use the screen](#text-on-the-screen), and only after that stop if a table is damaged.
 5. Take RAM for the kernel's own page tables, and build them.
 6. If the firmware describes IOMMUs, [take and fill the RAM for them](iommu.md#switching-them-on).
@@ -26,6 +26,10 @@ Limine, the bootloader, loads the kernel, the first program and the [archive](..
 Steps 5 to 7 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 7, because it is the hardest to find room for.
 
 Step 7 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 7. Everything after that uses only the kernel's own mappings. What Limine left has the type `Answers`, whose lifetime ends before the switch. So the compiler refuses a later use.
+
+## The boot disk
+
+Limine says for each file which number the disk has from which it comes, if the disk has a [GPT](../spec/partitions.md). The kernel looks at its own file and at the two others. If none has a number, or if two of them have different ones, it passes on 0, which means "not known". It keeps the order of the 16 bytes, and does not look at any disk itself.
 
 ## The archive
 

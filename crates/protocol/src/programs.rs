@@ -34,7 +34,7 @@ use crate::pci;
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(7).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(8).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -146,6 +146,9 @@ pub const KERNEL_TEXT: u16 = 53;
 
 /// The number of [`Request::GiveMorePorts`].
 pub const GIVE_MORE_PORTS: u16 = 54;
+
+/// The number of [`Request::BootDisk`].
+pub const BOOT_DISK: u16 = 55;
 
 /// How much of the processor's time the root program has for itself.
 pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
@@ -469,6 +472,8 @@ pub enum Request {
         /// The ports.
         ports: PortRange,
     },
+    /// Asks from which disk Hyle has started.
+    BootDisk,
 }
 
 /// Reads the arguments of [`Request::GivePorts`] and [`Request::GiveMorePorts`].
@@ -611,6 +616,7 @@ impl TypedRequest for Request {
                 let words = [*program, ports.first(), ports.count(), 0];
                 (GIVE_MORE_PORTS, words)
             }
+            Self::BootDisk => (BOOT_DISK, [0; 4]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -806,6 +812,10 @@ impl TypedRequest for Request {
                 let (program, ports) = decode_ports(message)?;
                 Ok(Self::GiveMorePorts { program, ports })
             }
+            BOOT_DISK => {
+                let [] = message.arguments()?;
+                Ok(Self::BootDisk)
+            }
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -978,6 +988,12 @@ pub enum Answer {
     },
     /// The new program has the ports.
     GiveMorePorts,
+    /// From which disk Hyle has started.
+    BootDisk {
+        /// The 16 bytes of its number in the order of its GPT, with the first one lowest. Both
+        /// words are 0 if nobody knows it.
+        id: [u64; 2],
+    },
 }
 
 /// Puts a part of the kernel's text into the words behind its length.
@@ -1085,6 +1101,9 @@ impl TypedAnswer for Answer {
                 Message::success(power_off.map_or([0; 4], PowerOff::words))
             }
             Self::KernelText { length, bytes } => Message::success(text_words(*length, bytes)),
+            Self::BootDisk {
+                id: [first, second],
+            } => Message::success([*first, *second, 0, 0]),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -1267,6 +1286,10 @@ impl TypedAnswer for Answer {
             }
             Request::KernelText { .. } => decode_text(message),
             Request::GiveMorePorts { .. } => done(Self::GiveMorePorts),
+            Request::BootDisk => {
+                let id = message.results()?;
+                Ok(Self::BootDisk { id })
+            }
         }
     }
 }

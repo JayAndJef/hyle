@@ -13,7 +13,9 @@ const BEFORE: usize = 11 + 3 + 11;
 fn the_new_fields_are_where_the_table_says() {
     assert_eq!(offset_of!(BootInfo, power_off), BEFORE * 8);
     assert_eq!(size_of::<PowerOff>(), 6 * 8);
-    let text_size = (BEFORE + 6) * 8;
+    let boot_disk = (BEFORE + 6) * 8;
+    assert_eq!(offset_of!(BootInfo, boot_disk), boot_disk);
+    let text_size = boot_disk + 2 * 8;
     assert_eq!(offset_of!(BootInfo, text_size), text_size);
     let untyped = text_size + 8;
     assert_eq!(offset_of!(BootInfo, untyped), untyped);
@@ -50,7 +52,7 @@ fn the_numbers_for_switching_off_have_the_order_of_the_table() {
 
 #[test]
 fn the_numbers_spell_what_they_should() {
-    assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0008);
+    assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0009);
     assert_eq!(BootInfo::MAGIC.to_be_bytes()[..4], *b"hyle");
     assert_eq!(BootInfo::TEXT, 2048);
     // `docs/spec/kernel-text.md`, "If the first program stops".

@@ -123,6 +123,7 @@ fn make_service(
         pages: all,
         pci: PciArea::from_words([info.pci.address, info.pci.first_bus, info.pci.bus_count]),
         power_off: PowerOff::from_boot(&info.power_off),
+        boot_disk: info.boot_disk,
         kernel_text: usize::try_from(info.text_size)
             .ok()
             .and_then(|size| info.text.get(..size))

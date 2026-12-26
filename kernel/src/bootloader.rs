@@ -8,12 +8,12 @@
 use abi::Screen;
 use kcore::addr::{PhysAddr, SizeBits};
 use limine::BaseRevision;
-use limine::file::File;
+use limine::file::{File, Uuid};
 use limine::framebuffer::{Framebuffer, MemoryModel};
 use limine::memory_map::{Entry, EntryType};
 use limine::request::{
-    ExecutableAddressRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
-    RequestsEndMarker, RequestsStartMarker, RsdpRequest,
+    ExecutableAddressRequest, ExecutableFileRequest, FramebufferRequest, HhdmRequest,
+    MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
 
 /// Marks where the requests start.
@@ -45,6 +45,11 @@ static RAM: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static KERNEL: ExecutableAddressRequest = ExecutableAddressRequest::new();
+
+/// Asks for the file of the kernel, which says from which disk it is.
+#[used]
+#[unsafe(link_section = ".requests")]
+static KERNEL_FILE: ExecutableFileRequest = ExecutableFileRequest::new();
 
 /// Asks for the files that `limine.conf` lists as modules.
 #[used]
@@ -147,6 +152,8 @@ pub struct Answers<'a> {
     /// The first screen. All fields are 0 if there is none that the kernel can
     /// describe.
     pub screen: Screen,
+    /// The number of the disk from which Hyle has started, or 0 if nobody knows it.
+    pub boot_disk: [u64; 2],
     /// The physical address of the firmware's root table.
     pub firmware: Option<PhysAddr>,
     /// The list of RAM.
@@ -232,7 +239,10 @@ pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
     let ram = RAM.get_response();
     let kernel = KERNEL.get_response();
     let files = FILES.get_response();
-    let mut files = files.map_or(&[][..], |files| files.modules()).iter();
+    let files = files.map_or(&[][..], |files| files.modules());
+    let kernel_file = KERNEL_FILE.get_response().map(|answer| answer.file());
+    let boot_disk = boot_disk(kernel_file.into_iter().chain(files.iter().copied()));
+    let mut files = files.iter();
     let program = files
         .next()
         .ok_or("the bootloader did not load a first program")?;
@@ -258,6 +268,7 @@ pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
     Ok(Answers {
         ram_offset,
         firmware,
+        boot_disk,
         archive: archive.transpose()?.flatten(),
         screen: screen.unwrap_or_default(),
         kernel_start: kernel
@@ -265,6 +276,25 @@ pub fn read(_limine: &Limine) -> Result<Answers<'_>, &'static str> {
             .physical_base(),
         program,
         ram,
+    })
+}
+
+/// Returns the number of the disk from which these files come: its 16 bytes as they are in its
+/// GPT, with the first one lowest. Returns 0 if no file names one, or if two files come from
+/// different disks. Then nobody can say which one is meant.
+fn boot_disk<'a>(files: impl Iterator<Item = &'a File>) -> [u64; 2] {
+    let mut found = None;
+    for number in files.filter_map(File::gpt_disk_id) {
+        if found.is_some_and(|other| other != number) {
+            return [0; 2];
+        }
+        found = Some(number);
+    }
+    // Limine copies the 16 bytes as they are. Its type has numbers in place of the first 8, of
+    // which the first byte is the lowest one.
+    found.map_or([0; 2], |Uuid { a, b, c, d }| {
+        let first = u64::from(a) | u64::from(b) << 32 | u64::from(c) << 48;
+        [first, u64::from_le_bytes(d)]
     })
 }
 

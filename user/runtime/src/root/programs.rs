@@ -789,6 +789,18 @@ impl<C: RootCalls> Root<C> {
         }
     }
 
+    /// Returns the number of the disk from which Hyle has started: 16 bytes in the order of its
+    /// GPT, with the first one lowest. Both words are 0 if nobody knows it.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if this program is not `init`.
+    pub fn boot_disk(&self) -> Result<[u64; 2], Failure> {
+        match self.connection.ask(&Request::BootDisk)? {
+            Answer::BootDisk { id } => Ok(id),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
     /// Returns a part of what the kernel has written at the start: how many bytes there are, and
     /// the bytes, which start at this place of the text. At the end of the text there are none.
     ///
