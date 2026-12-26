@@ -232,7 +232,7 @@ fn shutdown_says_what_to_do_if_the_computer_stays_on() {
             "the server does not know this request",
         ),
     ] {
-        world.refuse_to_switch_off(error);
+        world.answer_switch_off(Some(error));
         let message = format!("shutdown: the power server: {reason}. Hold the power button.");
         world.fails("shutdown", &message);
     }

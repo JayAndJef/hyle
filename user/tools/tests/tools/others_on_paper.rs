@@ -133,14 +133,23 @@ impl Server for Clock {
     }
 }
 
-/// Counts how often somebody wanted to restart the computer or to switch it off.
-#[derive(Default)]
+/// Counts how often somebody wanted to restart the computer, or to switch it off.
 pub struct Power {
     pub restarts: u32,
     pub switched_off: u32,
-    /// With which error it refuses to switch off. Without one, it is as on a computer that stays
-    /// on.
+    /// The answer to `switch_off`. Without it, that is an answer to another request.
     pub refusal: Option<Error>,
+}
+
+impl Default for Power {
+    /// As on a computer that cannot do either.
+    fn default() -> Self {
+        Self {
+            restarts: 0,
+            switched_off: 0,
+            refusal: Some(Error::NotFound),
+        }
+    }
 }
 
 impl Server for Power {
@@ -151,6 +160,8 @@ impl Server for Power {
         request: power::Request,
         _: &mut Call<'_, power::Request>,
     ) -> Result<Outcome<power::Answer>, Error> {
+        let version = power::VERSION;
+        let described = Outcome::Answer(power::Answer::Describe { version });
         match request {
             // As on a computer without the port.
             power::Request::Restart => {
@@ -159,9 +170,10 @@ impl Server for Power {
             }
             power::Request::SwitchOff => {
                 self.switched_off += 1;
-                Err(self.refusal.unwrap_or(Error::NotFound))
+                self.refusal.map_or(Ok(described), Err)
             }
-            power::Request::Describe => Err(Error::UnknownOperation),
+            // This is how a tool can find out whether there is a server.
+            power::Request::Describe => Ok(described),
         }
     }
 }
