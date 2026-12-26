@@ -56,7 +56,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 | 3 | The controller gives it an address. `usb` waits 10 ms | 1 s for each command to the controller |
 | 4 | `usb` reads the first 8 bytes of the description of the device. They say how long its packets can be, and `usb` tells the controller | 1 s for each request |
 | 5 | It reads the whole description, and that of the first configuration. Of a long one, it looks only at the first 1,024 bytes | The same |
-| 6 | If it is a hub or a keyboard, `usb` chooses this configuration, and starts to use it | The same |
+| 6 | If it is a hub, a keyboard or a stick, `usb` chooses this configuration, and starts to use it | The same |
 
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
 - **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out. An attempt has also failed if the controller has no room for the device, or not enough time on the bus.
