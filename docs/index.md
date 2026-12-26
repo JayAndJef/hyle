@@ -61,6 +61,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask run --iommu none` | The same without an IOMMU. Usually, one of AMD keeps the disk from writing to the RAM of others. `--iommu intel` has one of Intel |
 | `cargo xtask laptop` | Builds a folder with which [a real computer](guide/real-computer.md) starts Hyle, and prints how to install it |
 | `cargo xtask gate system` | Uses the whole system in QEMU, by pressing keys and reading the screen |
+| `cargo xtask gate nvme` | Does that on computers with NVMe disks, where Hyle has one partition among others, and compares every byte outside of it afterwards |
 | `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask measure` | Measures how long system calls, messages, signals and mappings take, in a release build, also for an [untrusted](spec/untrusted-programs.md) program. The numbers come from a virtual computer, where some steps take longer than on a real one. It needs hardware virtualisation, and a computer that does nothing else |
 | `cargo xtask measure --programs` | Measures how much of the processor's time each program of the whole system uses, at rest and during six activities. It asks QEMU several hundred times per second which program runs, and takes about two minutes |

@@ -14,8 +14,10 @@ use crate::Result;
 use crate::control::Control;
 use crate::disk;
 use crate::picture::Font;
-use crate::qemu::{self, Build, Image, Iommu, Machine, Slot};
+use crate::qemu::{self, Build, Disk, Image, Iommu, Kind, Machine, Slot};
 use crate::run::work_dir;
+
+pub mod nvme;
 
 /// How long the system may take to start.
 const START: Duration = Duration::from_secs(60);
@@ -39,6 +41,8 @@ pub struct Person {
     machine: Machine,
     /// What limits its devices.
     iommu: Iommu,
+    /// The name of the program for its disk.
+    driver: &'static str,
     /// Its keyboard and its screen.
     pub control: Control,
     /// To read the screen.
@@ -48,7 +52,7 @@ pub struct Person {
 }
 
 impl Person {
-    /// Turns on a computer, with a disk or without one. QEMU can open one more control socket, for
+    /// Turns on a computer with these disks, which starts from a disc. QEMU can open one more control socket, for
     /// somebody else.
     ///
     /// # Errors
@@ -58,12 +62,12 @@ impl Person {
         build: Build,
         other_socket: Option<&Path>,
         iommu: Iommu,
-        disk: Option<(&Path, Slot)>,
+        disks: &[Disk],
     ) -> Result<Self> {
         let socket = work_dir()?.join("qemu.sock");
         let sockets: Vec<_> = [&*socket].into_iter().chain(other_socket).collect();
-        let machine = Machine::start(image, build, &sockets, iommu, disk)?;
-        Self::sit_down(machine, iommu, &socket)
+        let machine = Machine::start(image, build, &sockets, iommu, disks)?;
+        Self::sit_down(machine, iommu, disks, &socket)
     }
 
     /// Turns on a computer with UEFI that starts from this folder.
@@ -73,14 +77,20 @@ impl Person {
     pub fn from_folder(folder: &Path) -> Result<Self> {
         let socket = work_dir()?.join("qemu.sock");
         let machine = Machine::start_from_folder(folder, &socket)?;
-        Self::sit_down(machine, Iommu::Amd, &socket)
+        Self::sit_down(machine, Iommu::Amd, &[], &socket)
     }
 
     /// Takes the keyboard and the screen of a computer that is on. QEMU listens at `socket`.
-    fn sit_down(machine: Machine, iommu: Iommu, socket: &Path) -> Result<Self> {
+    fn sit_down(machine: Machine, iommu: Iommu, disks: &[Disk], socket: &Path) -> Result<Self> {
+        let is_nvme = |disk: &Disk| matches!(disk.kind, Kind::Nvme { .. });
         Ok(Self {
             machine,
             iommu,
+            driver: if disks.iter().any(is_nvme) {
+                "nvme"
+            } else {
+                "disk"
+            },
             control: Control::connect(socket)?,
             font: Font::new()?,
             picture: work_dir()?.join("screen.ppm"),
@@ -260,6 +270,8 @@ const KEPT: &str = "this stays";
 pub fn test(build: Build) -> Result<String> {
     let path = work_dir()?.join("test-disk.img");
     disk::make(&path, disk::TEST_SIZE, &[])?;
+    let first_bus = [virtio(&path, Slot::FirstBus)];
+    let behind_bridge = [virtio(&path, Slot::BehindBridge)];
     // Each way once in each build. The user's system is a release build with an IOMMU.
     let (often, seldom) = match build {
         Build::Debug => (Iommu::None, Iommu::Amd),
@@ -285,7 +297,7 @@ pub fn test(build: Build) -> Result<String> {
         ("restart", restart),
         ("editing", editing),
     ];
-    let serial = use_computer(build, often, Some((&path, Slot::FirstBus)), &first)?;
+    let serial = use_computer(build, often, &first_bus, &first)?;
     let untested = if serial.contains(qemu::PROTECTED) {
         ""
     } else {
@@ -296,7 +308,7 @@ pub fn test(build: Build) -> Result<String> {
         ("after the power was cut", after_a_cut),
         ("what this disk reaches", limits_of_the_disk),
     ];
-    use_computer(build, seldom, Some((&path, Slot::BehindBridge)), &second)?;
+    use_computer(build, seldom, &behind_bridge, &second)?;
     check_from_outside(&path)?;
     // Nothing above the kernel knows which kind of IOMMU there is.
     let third: [(&str, Part); 3] = [
@@ -304,7 +316,7 @@ pub fn test(build: Build) -> Result<String> {
         ("what the disk reaches there", limits_of_the_disk),
         ("a wrong address for the disk there", wrong_address),
     ];
-    use_computer(build, Iommu::Intel, Some((&path, Slot::FirstBus)), &third)?;
+    use_computer(build, Iommu::Intel, &first_bus, &third)?;
     // Here, the firmware's table names only the bridge.
     let fourth: [(&str, Part); 2] = [
         (
@@ -313,12 +325,7 @@ pub fn test(build: Build) -> Result<String> {
         ),
         ("what that disk reaches", limits_of_the_disk),
     ];
-    use_computer(
-        build,
-        Iommu::Intel,
-        Some((&path, Slot::BehindBridge)),
-        &fourth,
-    )?;
+    use_computer(build, Iommu::Intel, &behind_bridge, &fourth)?;
 
     let others = other_disks(build, seldom)?;
     let parts = first.len() + second.len() + third.len() + fourth.len() + others;
@@ -330,10 +337,25 @@ pub fn test(build: Build) -> Result<String> {
 fn use_computer(
     build: Build,
     iommu: Iommu,
-    disk: Option<(&Path, Slot)>,
+    disks: &[Disk],
     parts: &[(&str, Part)],
 ) -> Result<String> {
-    let mut person = Person::new(Image::SystemWithProbe, build, None, iommu, disk)?;
+    let person = Person::new(Image::SystemWithProbe, build, None, iommu, disks)?;
+    go_through(person, parts)
+}
+
+/// Returns a virtio disk in this file.
+pub const fn virtio(path: &Path, slot: Slot) -> Disk<'_> {
+    Disk {
+        path,
+        slot,
+        kind: Kind::Virtio,
+    }
+}
+
+/// Goes through parts of the test with a computer that is on, and turns it off without a warning.
+/// Returns what the computer has written to its serial port.
+fn go_through(mut person: Person, parts: &[(&str, Part)]) -> Result<String> {
     for (name, part) in parts {
         part(&mut person).map_err(|reason| format!("{name}: {reason}"))?;
     }
@@ -348,10 +370,10 @@ fn other_disks(build: Build, iommu: Iommu) -> Result<usize> {
         fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
     };
     let read = || fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()));
-    let disk = Some((&*path, Slot::FirstBus));
+    let disk = &[virtio(&path, Slot::FirstBus)];
     let size = usize::try_from(disk::TEST_SIZE).map_err(|e| e.to_string())?;
 
-    use_computer(build, iommu, None, &[("without a disk", without_a_disk)])?;
+    use_computer(build, iommu, &[], &[("without a disk", without_a_disk)])?;
 
     let empty = vec![0; size];
     write(&empty)?;
@@ -810,6 +832,14 @@ fn limits_of_the_disk(person: &mut Person) -> Result {
     )
 }
 
+/// Returns whether the log says that the driver of the disk has ended after it was in use. While
+/// `init` looks for the right disk, a driver ends for each of them, and that line names the disk.
+fn has_ended(person: &Person, serial: &str) -> bool {
+    let start = format!("init: {} has ", person.driver);
+    let mut lines = serial.lines();
+    lines.any(|line| line.contains(&start) && !line.contains(" at the disk "))
+}
+
 /// With an IOMMU, a disk cannot write to an address that does not belong to its driver, and the log
 /// names both. Then everything goes on. Without one, the disk would reach it, so this does nothing.
 fn wrong_address(person: &mut Person) -> Result {
@@ -824,7 +854,7 @@ fn wrong_address(person: &mut Person) -> Result {
         line.starts_with("blocked: device 00:") && line.ends_with(&format!(" {WRONG_ADDRESS:#x}"))
     };
     check(
-        serial.lines().any(is_named) && !serial.contains("init: disk has "),
+        serial.lines().any(is_named) && !has_ended(person, &serial),
         "the log does not name the device and the address, or the driver has ended",
         &[serial],
     )
@@ -844,7 +874,7 @@ fn crash_of_the_driver(person: &mut Person) -> Result {
     person.expect("cat kept", &[KEPT])?;
     person.expect("echo more > new; cat new; rm new", &["more"])?;
     let serial = person.machine.serial()?;
-    let is_logged = serial.contains("init: disk has ") && !serial.contains("cannot be reset");
+    let is_logged = has_ended(person, &serial) && !serial.contains("cannot be reset");
     check(
         is_logged,
         "the log does not say it, or says more",

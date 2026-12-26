@@ -778,15 +778,55 @@ impl Machine {
         build: Build,
         sockets: &[&Path],
         iommu: Iommu,
-        disk: Option<(&Path, Slot)>,
+        disks: &[Disk],
     ) -> Result<Self> {
         let lock = lock()?;
         let iso = build_iso(image, build)?;
         let mut boot = vec!["-cdrom".to_owned(), iso.display().to_string()];
-        if let Some((disk, slot)) = disk {
-            boot.extend(disk_arguments(disk, slot, iommu));
-        }
+        boot.extend(disk_arguments(disks, iommu));
+        // Otherwise the firmware first looks for a system on these disks.
+        boot.extend(["-boot", "d"].map(str::to_owned));
         Self::turn_on(lock, sockets, iommu, image.ram(Cpu::Host), true, &boot)
+    }
+
+    /// Turns on a computer that starts from this disc.
+    ///
+    /// # Errors
+    /// Fails if QEMU does not start.
+    pub fn start_from_disc(
+        iso: &Path,
+        socket: &Path,
+        iommu: Iommu,
+        disks: &[Disk],
+    ) -> Result<Self> {
+        let lock = lock()?;
+        let mut boot = vec!["-cdrom".to_owned(), iso.display().to_string()];
+        boot.extend(disk_arguments(disks, iommu));
+        boot.extend(["-boot", "d"].map(str::to_owned));
+        Self::turn_on(lock, &[socket], iommu, "2G", true, &boot)
+    }
+
+    /// Turns on a computer with UEFI and without a disc, so it starts from the first of these
+    /// disks on which the firmware finds a bootloader.
+    ///
+    /// # Errors
+    /// Fails if QEMU does not start.
+    pub fn start_from_disk(socket: &Path, iommu: Iommu, disks: &[Disk]) -> Result<Self> {
+        let lock = lock()?;
+        let mut boot = disk_arguments(disks, iommu);
+        // Otherwise the firmware first looks for a system in the network.
+        boot.extend(["-nic", "none"].map(str::to_owned));
+        boot.extend(firmware_arguments(Firmware::Uefi)?);
+        // A memory for its settings, as in every real computer. Without it, this firmware puts a
+        // file `NvVars` into the EFI partition, and nobody could tell that from a mistake of Hyle.
+        let settings = work_dir()?.join("firmware-settings.fd");
+        copy(&fetch_ovmf()?.join("x64/vars.fd"), &settings)?;
+        let file = settings.display().to_string().replace(',', ",,");
+        boot.extend([
+            "-drive".to_owned(),
+            format!("if=pflash,format=raw,file={file}"),
+        ]);
+        Self::turn_on(lock, &[socket], iommu, "2G", true, &boot)
     }
 
     /// Turns on a computer with UEFI and without a window, which starts from a folder. The folder
@@ -930,7 +970,13 @@ pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<
         .arg("-cdrom")
         .arg(&iso);
     if let Some(disk) = disk {
-        qemu.args(disk_arguments(disk, Slot::FirstBus, iommu));
+        let disk = Disk {
+            path: disk,
+            slot: Slot::FirstBus,
+            kind: Kind::Virtio,
+        };
+        qemu.args(disk_arguments(&[disk], iommu))
+            .args(["-boot", "d"]);
     }
     qemu.args(firmware_arguments(firmware)?);
     let status = qemu
@@ -952,8 +998,31 @@ pub enum Look {
     Laptop,
 }
 
+/// A disk of the virtual computer.
+#[derive(Clone, Copy, Debug)]
+pub struct Disk<'a> {
+    /// The file with its contents.
+    pub path: &'a Path,
+    /// Where it is.
+    pub slot: Slot,
+    /// How the computer speaks with it.
+    pub kind: Kind,
+}
+
+/// How a computer speaks with a disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// As with most disks of virtual computers.
+    Virtio,
+    /// As with the disks of today's laptops.
+    Nvme {
+        /// How many bytes a sector has: 512 or 4,096.
+        sector: u64,
+    },
+}
+
 /// Where the disk is in the virtual computer.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     /// Directly on the first bus.
     FirstBus,
@@ -962,27 +1031,31 @@ pub enum Slot {
 }
 
 /// Returns the arguments for QEMU that put a disk into the computer.
-fn disk_arguments(disk: &Path, slot: Slot, iommu: Iommu) -> Vec<String> {
-    // A comma would end the name of the file.
-    let file = disk.display().to_string().replace(',', ",,");
-    let mut arguments = vec![
-        "-drive".to_owned(),
-        format!("if=none,id=disk,format=raw,file={file}"),
-    ];
-    let bus = match slot {
-        Slot::FirstBus => "",
-        Slot::BehindBridge => {
-            arguments.extend(["-device", "pcie-root-port,id=bridge"].map(str::to_owned));
-            ",bus=bridge"
-        }
-    };
-    let limits = iommu.of_disk();
-    arguments.push("-device".to_owned());
-    arguments.push(format!(
-        "virtio-blk-pci,drive=disk,disable-legacy=on{limits}{bus}"
-    ));
-    // Otherwise the firmware first looks for a system on this disk.
-    arguments.extend(["-boot", "d"].map(str::to_owned));
+fn disk_arguments(disks: &[Disk], iommu: Iommu) -> Vec<String> {
+    let mut arguments = Vec::new();
+    for (index, disk) in disks.iter().enumerate() {
+        // A comma would end the name of the file.
+        let file = disk.path.display().to_string().replace(',', ",,");
+        arguments.push("-drive".to_owned());
+        arguments.push(format!("if=none,id=disk{index},format=raw,file={file}"));
+        let bus = match disk.slot {
+            Slot::FirstBus => String::new(),
+            Slot::BehindBridge => {
+                arguments.push("-device".to_owned());
+                // Each bridge needs a number of its own.
+                arguments.push(format!("pcie-root-port,id=bridge{index},chassis={index}"));
+                format!(",bus=bridge{index}")
+            }
+        };
+        let device = match disk.kind {
+            Kind::Virtio => format!("virtio-blk-pci,disable-legacy=on{}", iommu.of_disk()),
+            Kind::Nvme { sector } => format!(
+                "nvme,serial=disk{index},logical_block_size={sector},physical_block_size={sector}"
+            ),
+        };
+        arguments.push("-device".to_owned());
+        arguments.push(format!("{device},drive=disk{index}{bus}"));
+    }
     arguments
 }
 
@@ -1341,8 +1414,8 @@ const SETTINGS: &str = "user/init/system.conf";
 const PROBE: &str = "probe";
 
 /// Returns the archive for an image with the root program. `built` is the folder with the
-/// programs.
-fn files_for_system(image: Image, built: &Path) -> Result<Vec<u8>> {
+/// programs. `more_settings` goes to the end of `system.conf`.
+fn files_for_system(image: Image, built: &Path, more_settings: &str) -> Result<Vec<u8>> {
     let mut names: Vec<(String, &str)> = Vec::new();
     let own = |(name, program): &(&str, &'static str)| ((*name).to_owned(), *program);
     if image == Image::SystemTest {
@@ -1362,7 +1435,9 @@ fn files_for_system(image: Image, built: &Path) -> Result<Vec<u8>> {
     }
     if image != Image::SystemTest {
         let path = root().join(SETTINGS);
-        let file = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut file =
+            fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        file.extend_from_slice(more_settings.as_bytes());
         files.push(("system.conf", file));
     }
     let files: Vec<(&str, &[u8])> = files
@@ -1395,6 +1470,14 @@ pub struct Built {
 /// # Errors
 /// Fails if something cannot be built.
 pub fn build_files(image: Image, build: Build) -> Result<Built> {
+    build_files_with(image, build, "")
+}
+
+/// Does the same with these lines at the end of `system.conf`.
+///
+/// # Errors
+/// Fails if something cannot be built.
+pub fn build_files_with(image: Image, build: Build, more_settings: &str) -> Result<Built> {
     let mut kernel = command("cargo", &["build", "-p", "kernel"]);
     kernel.args(["--target", KERNEL_TARGET]).env(
         "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
@@ -1446,7 +1529,7 @@ pub fn build_files(image: Image, build: Build) -> Result<Built> {
         first_program: programs.join(first_program),
         archive: match image {
             Image::Ktest(_) => files_for_ktest()?,
-            _ => files_for_system(image, &programs)?,
+            _ => files_for_system(image, &programs, more_settings)?,
         },
     })
 }
@@ -1497,7 +1580,7 @@ fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
 
 /// Makes a disc image with these files that boots through BIOS or UEFI. `more` is added to the
 /// settings of the bootloader for the kernel.
-fn make_iso(name: &str, files: &Built, more: &str) -> Result<PathBuf> {
+pub fn make_iso(name: &str, files: &Built, more: &str) -> Result<PathBuf> {
     let limine = fetch_limine()?;
     let disc = work_dir()?.join(format!("disc-{name}"));
     let boot = disc.join("boot/limine");
