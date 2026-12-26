@@ -755,3 +755,23 @@ So `web/qemu` builds [`qemu-wasm`](https://github.com/ktock/qemu-wasm) at a fixe
 **Licence:** QEMU is under the GNU General Public License, version 2, and parts of it under later ones. Whoever offers the program must offer its source code. So the build packs all of it, with the libraries, our changes and the script, into one file that is published next to the page.
 
 *Added before M12.*
+
+## 101. The kernel draws text itself, with a font of its own
+
+If the kernel cannot start, no program can say why, and a real computer often has no serial port. So the kernel [writes on the screen](../spec/kernel-text.md): until the first program runs, and when the computer stops. In between, the screen belongs to the screen server.
+
+The font is a file with the 95 characters from space to `~`, 16 bytes each, taken from [Spleen](https://github.com/fcambus/spleen), which the screen server uses as well. A library would bring code into the kernel that nobody here has read, for something that takes one loop. Linux does the same with fonts of its own.
+
+If the root program gives up, it leaves its reason in its registers, because the kernel [never follows a pointer from a program](#8-the-kernel-never-follows-a-pointer-from-a-program). The cost is that the reason has at most 80 characters. A new system call for text would let every program write over the screen.
+
+*Added in M12.*
+
+## 102. The kernel searches for the numbers that switch the computer off
+
+The firmware describes how to switch off in a program for a virtual machine (AML). Linux runs it, with an interpreter of many thousand lines that also gets access to all devices. Hyle only searches for [the one definition that it needs](../spec/abi.md#switching-off), and runs nothing.
+
+The cost is that some computers stay on, because the definition looks different there, or because the firmware wants to be told first. `shutdown` then says that the user must hold the power button.
+
+The kernel reads these tables because only it can: they lie in RAM of the firmware. It never uses the numbers itself. [The power server](../spec/power.md) gets exactly the ports that it needs.
+
+*Added in M12.*
