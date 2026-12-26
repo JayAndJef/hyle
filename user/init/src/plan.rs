@@ -40,7 +40,7 @@ pub enum Program {
     Clock,
     /// The server that finds the devices.
     Pci,
-    /// The driver of the disk.
+    /// The driver of the disk. [`Driver`] says which one.
     Disk,
     /// The file server.
     Files,
@@ -204,6 +204,27 @@ impl Program {
             && let Some(name) = self.name()
         {
             each(name, Permission::Offer);
+        }
+    }
+}
+
+/// The two programs that can be [`Program::Disk`]. Only one of them ever serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    /// For virtio disks.
+    Virtio,
+    /// For NVMe disks.
+    Nvme,
+}
+
+impl Driver {
+    /// Returns the name of its file in the archive, which is also its name in lists. Its service
+    /// and its settings have the name `disk` in both cases.
+    #[must_use]
+    pub const fn file(self) -> &'static str {
+        match self {
+            Self::Virtio => disk::SERVICE,
+            Self::Nvme => "nvme",
         }
     }
 }

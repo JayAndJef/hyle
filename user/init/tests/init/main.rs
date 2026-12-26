@@ -9,6 +9,8 @@
 
 mod disk;
 mod kernel;
+mod nvme;
+mod search;
 mod settings;
 
 use std::cell::{Cell, RefCell};
@@ -67,6 +69,16 @@ struct Notes {
     orders: Vec<pci::Request>,
     /// Who has the disk.
     driver: Option<ProgramNumber>,
+    /// What `nvme` does at each NVMe disk.
+    nvme: BTreeMap<pci::Place, nvme::Behaviour>,
+    /// Each run of `nvme`: at which disk, with which words, and which number it had.
+    runs: Vec<nvme::Run>,
+    /// `pci` ends when `nvme` runs for the time with this number, counted from 0.
+    pci_ends_at_run: Option<usize>,
+    /// `pci` ends each time when `nvme` runs for the disk in this place.
+    pci_ends_at_disk: Option<pci::Place>,
+    /// The devices that `pci` hands over to nobody.
+    not_handed_over: Vec<pci::Place>,
     /// The code with which a driver ends that only resets the disk.
     reset: u64,
     /// The time zone of the present clock server.
@@ -75,6 +87,8 @@ struct Notes {
     settings: Option<Vec<u8>>,
     /// How often the driver of the disk ends while `files` looks for its file system.
     ends_early: u32,
+    /// With which code it does so, if it does not panic.
+    early_code: Option<u64>,
     /// Programs that do nothing the first few times when `init` settles, by name, and how often.
     late: BTreeMap<String, u32>,
     /// A late server and another program, which ends while `init` waits for the first one.
@@ -276,7 +290,7 @@ impl Server for PciOnPaper {
                 pci::Answer::NextDevice(device.copied())
             }
             pci::Request::Area { place, number } => {
-                assert_eq!(place, DISK.place);
+                assert!(notes.devices.iter().any(|device| device.place == place));
                 assert_eq!(notes.driver, None, "a driver uses the device");
                 // Areas 0 and 2 lie in one Page, and area 4 ends in the middle of one.
                 let (address, size) = match number {
@@ -288,7 +302,10 @@ impl Server for PciOnPaper {
                 pci::Answer::Area { address, size }
             }
             pci::Request::HandOver { place, program } => {
-                assert_eq!(place, DISK.place);
+                assert!(notes.devices.iter().any(|device| device.place == place));
+                if notes.not_handed_over.contains(&place) {
+                    return Err(Error::LimitReached);
+                }
                 if notes.driver.is_some() {
                     return Err(Error::AlreadyExists);
                 }
@@ -297,7 +314,7 @@ impl Server for PciOnPaper {
                 pci::Answer::HandOver
             }
             pci::Request::TakeBack { place } => {
-                assert_eq!(place, DISK.place);
+                assert!(notes.devices.iter().any(|device| device.place == place));
                 notes.driver = None;
                 notes.orders.push(request);
                 pci::Answer::TakeBack
@@ -359,7 +376,9 @@ impl Server for CheckedFiles {
                 }
             }
             if !self.1.notes.borrow().may_lack_disk {
-                assert!(self.1.running().contains_key("disk"), "{request:?}");
+                let running = self.1.running();
+                let has_driver = running.contains_key("disk") || running.contains_key("nvme");
+                assert!(has_driver, "{request:?}");
             }
             // `init` uses these two for `/home` alone.
             let home = self.1.notes.borrow().home;
@@ -411,6 +430,8 @@ struct World {
     time: Rc<Cell<u64>>,
     /// The programs that have begun to run.
     awake: Rc<RefCell<BTreeSet<ProgramNumber>>>,
+    /// What [`World::running`] has found, and how many requests there were then.
+    known: Rc<RefCell<(usize, BTreeMap<String, ProgramNumber>)>>,
 }
 
 impl World {
@@ -433,6 +454,7 @@ impl World {
             notes: Rc::new(RefCell::new(notes)),
             time: Rc::default(),
             awake: Rc::default(),
+            known: Rc::default(),
         }
     }
 
@@ -453,7 +475,27 @@ impl World {
     }
 
     /// The programs that run, by name, without `init`.
+    ///
+    /// The root program notes all requests, and `init` can wait for 30 seconds in steps of 10 ms.
+    /// So this asks again only if something else than a question has reached the root program.
     fn running(&self) -> BTreeMap<String, ProgramNumber> {
+        let (count, known) = self.known.borrow().clone();
+        let is_same = {
+            let root = self.root.server();
+            let mut new = root.requests().iter().skip(count);
+            count > 0
+                && new.all(|(_, request)| {
+                    matches!(
+                        request,
+                        Either::Second(
+                            programs::Request::NextGone | programs::Request::Connect { .. }
+                        )
+                    )
+                })
+        };
+        if is_same {
+            return known;
+        }
         let root = self.network.root(VISITOR);
         let mut found = BTreeMap::new();
         let mut last = 0;
@@ -467,6 +509,8 @@ impl World {
                 assert_eq!(earlier, None, "{name:?} runs twice");
             }
         }
+        let count = self.root.server().requests().len();
+        *self.known.borrow_mut() = (count, found.clone());
         found
     }
 
@@ -541,6 +585,12 @@ impl World {
                 Box::new(StandIn::new(PciOnPaper(notes)))
             }
             "disk" => Box::new(StandIn::new(DiskOnPaper)),
+            "nvme" => {
+                if !self.run_nvme(number) {
+                    return;
+                }
+                Box::new(StandIn::new(DiskOnPaper))
+            }
             "keyboard" => {
                 notes.borrow_mut().keyboard = Some(number);
                 Box::new(StandIn::new(KeyboardOnPaper))
@@ -561,8 +611,9 @@ impl World {
                     }
                     if notes.ends_early > 0 {
                         notes.ends_early -= 1;
+                        let code = notes.early_code.unwrap_or(PANICKED);
                         drop(notes);
-                        self.end("disk", PANICKED);
+                        self.end(&name_in(&self.running(), Program::Disk), code);
                     }
                 }
                 let root = self.network.root(number.get());
@@ -575,7 +626,7 @@ impl World {
             }
             _ => return,
         };
-        let service = Name::new(name).unwrap();
+        let service = Name::new(if name == "nvme" { "disk" } else { name }).unwrap();
         let server: &'static dyn Reachable = Box::leak(server);
         self.network.add(number.get(), service, server).unwrap();
         if name == "files" {
@@ -648,8 +699,8 @@ impl World {
         let end = "init: ERROR pipes crashes too often, and is not started again\n";
         let goes_without_pipes = self.notes.borrow().log.contains(end);
         for program in Program::ALL {
-            let name = program.name().unwrap();
-            assert_eq!(running.get(name.as_str()).copied(), init.number(program));
+            let name = name_in(&running, program);
+            assert_eq!(running.get(&name).copied(), init.number(program));
             for other in Program::ALL {
                 let is_alone = init.number(program).is_some() && init.number(other).is_none();
                 if other == Program::Pipes && goes_without_pipes {
@@ -704,9 +755,9 @@ impl System for World {
         }
         awake.retain(|number| running.values().any(|other| other == number));
         for program in Program::ALL {
-            let name = program.name().unwrap();
+            let name = name_in(&running, program);
             if priority_of(program) >= priority
-                && let Some(number) = running.get(name.as_str())
+                && let Some(number) = running.get(&name)
                 && !awake.contains(number)
             {
                 // `init` waits for the end of this one, which here would not let it run.
@@ -726,6 +777,14 @@ impl System for World {
         self.time.set(self.time.get() + milliseconds);
         self.settle(priority);
     }
+}
+
+/// The name of a program in the list of those that run. There are two drivers for disks.
+fn name_in(running: &BTreeMap<String, ProgramNumber>, program: Program) -> String {
+    if program == Program::Disk && running.contains_key("nvme") {
+        return "nvme".to_owned();
+    }
+    program.name().unwrap().as_str().to_owned()
 }
 
 /// The priority that is built in.
@@ -768,7 +827,7 @@ fn archive_with(missing: &str, system: Option<&str>) -> Archive<'static> {
     let mut files: Vec<(String, &[u8])> = Vec::new();
     for name in [
         "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
-        "shell",
+        "shell", "nvme",
     ] {
         if name != missing {
             files.push((name.to_owned(), &program));

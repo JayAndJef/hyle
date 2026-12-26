@@ -395,6 +395,7 @@ dependencies = [
  "abi",
  "archive",
  "files",
+ "partitions",
  "proptest",
  "protocol",
  "runtime",
