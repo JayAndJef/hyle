@@ -5,7 +5,7 @@ A new computer has no files yet. Where does `/bin/ls` come from? It travels in t
 ```mermaid
 flowchart TB
     source["user/tools<br/>src/bin/ls.rs"] -->|"cargo builds"| elf["The program ls<br/>an ELF file"]
-    elf -->|"xtask packs"| archive["The archive<br/>36 files, one is bin/ls"]
+    elf -->|"xtask packs"| archive["The archive<br/>38 files, one is bin/ls"]
     archive -->|"xtask makes"| image["Disc image<br/>kernel, root program, archive"]
     image -->|"Limine loads"| ram["The archive in RAM"]
     ram -->|"root program<br/>hands over"| init["init"]

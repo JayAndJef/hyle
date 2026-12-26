@@ -6,11 +6,11 @@
 //! | `src/lib.rs` | The server as a `struct`, which makes no system call |
 //! | `src/settings.rs` | What `init` tells it |
 //! | `src/bin/server.rs` | The program around the server, with the real ports |
-//! | `tests/server.rs` | Its tests, for any system |
+//! | `tests/server.rs`, `tests/switching_off.rs` | Its tests, for any system |
 //!
 //! While it waits for the computer to go off, it uses the processor without a pause. That takes
-//! 100 ms at most for a restart, and 8 seconds for switching off. Others go on meanwhile as soon
-//! as its small share of the time is used up.
+//! 100 ms at most for a restart, and 8 seconds for switching off. Others still
+//! get their shares of the time meanwhile, but not what is left over.
 #![no_std]
 #![forbid(unsafe_code)]
 
