@@ -15,7 +15,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`log`](log-server.md) | 58 | 30 | | Ports 0x3f8 to 0x3ff |
 | [`clock`](clock.md) | 55 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
 | [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
-| [`disk`](disk.md) | 54 | 60 | `log`, `clock`, `pci` | The registers of the first virtio disk, interrupt 128, [the disk itself](process-server.md#give_device) |
+| [`disk`](disk.md) or [`nvme`](disk.md#nvme) | 54 | 60 | `log`, `clock`, `pci` | The registers of [one disk](#the-disk), interrupt 128, [the disk itself](process-server.md#give_device) |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
@@ -37,15 +37,33 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 
 ### The disk
 
-`init` asks [`pci`](pci.md#next_device) for all devices, and takes the first one with the maker `0x1af4` and the model `0x1042` or `0x1001`. It then permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example).
+`init` asks [`pci`](pci.md#next_device) for all devices. Two kinds of them can hold `/home`:
+
+| Kind | Known by | Driver |
+|---|---|---|
+| Virtio disk | The maker `0x1af4` and the model `0x1042` or `0x1001` | `disk` |
+| NVMe disk | The class `0x01_0802` | `nvme` |
+
+The first of these rules that fits decides:
+
+| If | `init` tries |
+|---|---|
+| `disk.partition` in [`system.conf`](settings.md#settings-of-the-system) names a partition | All NVMe disks, with `partition=` and this number. No virtio disk |
+| There is a virtio disk | The first one |
+| The bootloader [knows the disk](process-server.md#boot_disk) from which Hyle has started | All NVMe disks, with `boot-disk=` and its number |
+| None of these | Nothing |
+
+**NVMe disks are tried one after another,** in the order of their places. If `nvme` ends with [the code 2](disk.md#nvme), the disk has nothing for Hyle and is reset already. Then `init` calls `take_back` and `device_is_off` for it, and tries the next one. As soon as one offers the service `disk`, no other is tried. [After a crash](#when-a-program-ends), `init` starts the driver again for the same disk only.
+
+`init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`.
 
 | What is missing | What `init` does |
 |---|---|
-| The area with the settings | It starts neither `pci` nor `disk`, tells `files` to use RAM, and writes that to the log |
-| A virtio disk | It starts no `disk`, tells `files` to use RAM, and writes that to the log |
-| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM |
+| The area with the settings | It starts neither `pci` nor a driver, tells `files` to use RAM, and writes that to the log |
+| A disk that Hyle may use | It tells `files` to use RAM, and writes that to the log |
+| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM. For `nvme`, `init` finds out |
 
-**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
+**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for each NVMe disk for 30 seconds. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
 ## When a program ends
 

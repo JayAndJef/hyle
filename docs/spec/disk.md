@@ -1,14 +1,23 @@
 # The disk
 
-The server `disk` reads and writes the blocks of one disk. It is an ordinary program, offers the service `disk`, and speaks protocol 13, version 1. It knows nothing about files: [the file server](files.md) makes them out of the blocks.
+A disk server reads and writes the blocks of one disk, or of one [partition](partitions.md). It is an ordinary program, offers the service `disk`, and speaks protocol 13, version 2. It knows nothing about files: [the file server](files.md) makes them out of the blocks.
 
-What holds for all servers is in [The protocol for servers](protocol.md).
+There are two, and [`init`](init.md#the-disk) starts the one that fits:
 
-**Not done:** disks other than virtio, which only virtual computers have. Several disks, several requests at the same time, and telling the disk which blocks are free.
+| Program | For | What it serves |
+|---|---|---|
+| `disk` | Virtio disks, which only virtual computers have | The whole disk |
+| [`nvme`](#nvme) | NVMe disks, which most computers have today | One partition, and never anything outside of it |
+
+This page says "the server" for both. What holds for all servers is in [The protocol for servers](protocol.md).
+
+**Not done:** other kinds of disks, several disks at the same time, and telling the disk which blocks are free.
 
 ## Who may use it
 
-Whoever may connect to the name `disk`, which is only `files`. The server has room for one client. For another one, `buffer` fails with `LimitReached` until the first has ended. Before the server answers that, it asks [`next_gone`](process-server.md#next_gone), so a new `files` gets the place of a crashed one at once.
+Whoever may connect to the name `disk`, which is only `files`. The server has room for one client. For another one, `buffer` fails with `LimitReached` until the first has ended. Before the server answers that, it asks [`next_gone`](process-server.md#next_gone), so a new `files` gets the place of a crashed one.
+
+**What a client has begun goes on after its end.** So a new client gets its buffer only when the disk has finished all of that, or has been reset. Otherwise, a late `begin_write` of the old one could replace a block that the new one has written since.
 
 `init` gives the server all areas with registers of the disk, and one [interrupt](devices.md#interrupts) from 128 on. It makes it [the driver of the device](process-server.md#give_device), also at [`pci`](pci.md).
 
@@ -16,32 +25,59 @@ Whoever may connect to the name `disk`, which is only `files`. The server has ro
 
 ## Blocks
 
-A block has 4,096 bytes. The first one has the number 0. If the size of the disk is no multiple of 4,096, the rest at its end is not used.
+A block has 4,096 bytes. The first one of the disk or partition has the number 0. If the size is no multiple of 4,096, the rest at the end is not used.
 
-**A disk can lie about being finished.** It keeps what was written in a cache at first, and stores it later in any order. If the power fails, some blocks are new then, and others still old, even if they were written earlier. Only `flush` makes sure that everything before it is stored. A disk without such a cache needs no `flush`, and the server answers it at once.
+**A disk can lie about being finished.** It keeps what was written in a cache at first, and stores it later in any order. If the power fails, some blocks are new then, and others still old, even if they were written earlier. Only `flush` makes sure that everything before it is stored. A disk without such a cache needs no `flush`, and the server answers it as soon as all writes before it are finished.
+
+## Several requests at the same time
+
+A fast disk works on many requests at once. So a client does not wait for each one: it **begins** a request, does something else, and **finishes** it later.
+
+The buffer has 128 Pages. They are 8 **places** with 16 Pages each, numbered from 0. Place 3 begins at byte 196,608. Each request uses one place:
+
+| State of a place | Until |
+|---|---|
+| Free | `begin_read` or `begin_write` names it, and succeeds |
+| Taken | `finish` names it, and gets its answer, also `DiskFailed` |
+
+- **Requests that are not finished have no order.** The disk can carry them out in any order, also at the same time. If two of them name the same block and one is a write, a read can bring the old block, the new one or a mixture, and either write can win. A client that needs an order calls `finish` for the first one before it begins the second.
+- **A write takes its blocks at once.** The server has copied them out of the buffer before it answers `begin_write`. The client can change the place then, but not use it for another request before `finish`.
+- **A read brings its blocks with `finish`.** Before that, the place can hold anything.
 
 ## Operations
 
 | Number | Label | Operation | Does |
 |---|---|---|---|
 | 0 | `0xd_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
-| 1 | `0xd_0001` | `buffer` | The same. The buffer has 16 Pages |
+| 1 | `0xd_0001` | `buffer` | The same. The buffer has 128 Pages |
 | 16 | `0xd_0010` | [`size`](#size) | Says how large the disk is |
-| 17 | `0xd_0011` | [`read`](#read-and-write) | Reads blocks into the buffer |
-| 18 | `0xd_0012` | [`write`](#read-and-write) | Writes blocks from the buffer |
+| 17 | `0xd_0011` | [`begin_read`](#begin_read-and-begin_write) | Begins to read blocks |
+| 18 | `0xd_0012` | [`begin_write`](#begin_read-and-begin_write) | Begins to write blocks |
 | 19 | `0xd_0013` | [`flush`](#flush) | Waits until everything written is stored |
+| 20 | `0xd_0014` | [`finish`](#finish) | Waits for the request at one place |
 
-**No operation waits for a program,** but all apart from `describe` and `buffer` wait for the disk. The server offers its service at once and gets the disk ready afterwards, so the first request can take longer. If the disk does not answer within 5 seconds, the request fails with `DiskFailed`. The time counts from the start of the request and covers everything that it needs, also getting the disk ready.
+**No operation waits for a program,** but some wait for the disk:
 
-**After that, the disk can still write into the RAM of the old request.** So the server resets it, and waits until it says that this is done. Only then does it use this RAM again, and gets the disk ready for the next request. If the disk does not finish the reset within 5 seconds either, every later request fails with `DiskFailed`.
+| Operation | Waits for |
+|---|---|
+| `describe` | Nothing |
+| `size`, `begin_read`, `begin_write` | The disk to become ready, if it is not |
+| `buffer` | What an earlier client has begun |
+| `flush`, `finish` | What this client has begun, and `flush` also until it is stored |
 
-For the 5 seconds, the server sets an [alarm](clock.md#alarm). It also watches `clock`. If that ends, it sets the alarm again at the new one, for the full time. Without a clock, it counts with [the counter of the processor](process-server.md#clock_rate) and looks at the disk again and again.
+**If the disk does not answer within 5 seconds, a request fails with `DiskFailed`.** For a read or write, the time counts from its begin, also if nobody has called `finish` yet. A `flush` has 5 seconds from the moment at which all writes before it are finished.
+
+Getting ready also has 5 seconds. An NVMe disk can ask for more in its registers, and then gets what it asks for, but at most 20 seconds.
+
+**After that, the disk can still write into the RAM of the old request.** So the server resets it, and waits until it says that this is done. Only then does it use this RAM again, and gets the disk ready for the next request. A reset ends every other request in progress too, and each of them fails with `DiskFailed`. If the disk does not finish the reset within the time for getting ready, every later request fails with `DiskFailed`.
+
+For these times, the server sets an [alarm](clock.md#alarm). It also watches `clock`. If that ends, it sets the alarm again at the new one, for the full time. Without a clock, it counts with [the counter of the processor](process-server.md#clock_rate) and looks at the disk again and again.
 
 Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0. The protocol has these errors of its own:
 
 | Number | Name | Means |
 |---|---|---|
-| 100 | `DiskFailed` | The disk reports an error, or does not answer. After `write`, each of the blocks can be old, new or a mixture |
+| 100 | `DiskFailed` | The disk reports an error, or does not answer. After a write, each of the blocks can be old, new or a mixture |
 | 101 | `ReadOnly` | The disk cannot be written |
 
 ## size
@@ -49,27 +85,45 @@ Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that 
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
 | Request | 0 | 0 | 0 | 0 |
-| Answer | How many blocks the disk has | 1 if it can be written, otherwise 0 | 0 | 0 |
+| Answer | How many blocks the disk or partition has | 1 if it can be written, otherwise 0 | 0 | 0 |
 
 Error: `DiskFailed`.
 
-## read and write
+## begin_read and begin_write
 
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
-| Request | The first block | How many blocks, 1 to 16 | 0 | 0 |
+| Request | The first block | How many blocks, 1 to 16 | The place, 0 to 7 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The first block is at the start of the buffer, and the others follow.
+The first block is at the start of the place, and the others follow. The answer says that the request has begun, and nothing about its success.
+
+Errors, in order. After each of them, the place is as it was before:
+
+1. The caller has no buffer: `NotAllowed`.
+2. The number of blocks is not from 1 to 16: `InvalidArgument` with 2. The place is above 7: 3.
+3. The place is taken: `AlreadyExists`.
+4. The disk does not become ready: `DiskFailed`.
+5. A block lies behind the end of the disk or partition: `InvalidArgument` with 1.
+6. For `begin_write`: `ReadOnly`.
+
+## finish
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The place, 0 to 7 | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Waits until the request at this place has ended, and frees the place. After a read, its blocks are in the buffer.
 
 Errors, in order:
 
 1. The caller has no buffer: `NotAllowed`.
-2. The number of blocks is not from 1 to 16: `InvalidArgument` with 2.
-3. The disk does not become ready: `DiskFailed`.
-4. A block lies behind the end of the disk: `InvalidArgument` with 1.
-5. For `write`: `ReadOnly`.
-6. `DiskFailed`. After `read`, the buffer can hold anything.
+2. The place is above 7: `InvalidArgument` with 1.
+3. The place is free: `NotFound`.
+4. The request has failed: `DiskFailed`. The place is free then too. After a read, it can hold anything.
+
+**A write that has finished is not stored for certain.** Only `flush` does that.
 
 ## flush
 
@@ -78,43 +132,66 @@ Errors, in order:
 | Request | 0 | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-After the answer, everything is stored for which `write` has been answered before.
+The server waits for all writes that have begun, and then tells the disk to store everything. After the answer, all of them are stored. Their places stay taken until `finish`.
 
-If the server has had to reset the disk since then, such as after 5 seconds without an answer, nobody knows whether its cache has survived. So the next `flush` fails, even if the disk works again. **After a `flush` that has failed,** the next one counts only for what has been written since.
+**So a client can begin many writes and look at one answer:** `flush` fails if any write has failed that began after the last `flush`. The client learns with `finish` which one it was.
 
-Errors, in order: the caller has no buffer: `NotAllowed`. The disk does not store it: `DiskFailed`. Then nobody knows which blocks are stored.
+If the server has had to reset the disk since the last `flush`, nobody knows whether its cache has survived. So the next `flush` fails, even if the disk works again. **After a `flush` that has failed,** the next one counts only for writes that have begun since.
+
+Errors, in order: the caller has no buffer: `NotAllowed`. A write has failed, or the disk does not store everything: `DiskFailed`. Then nobody knows which blocks are stored.
 
 ## Settings
 
 The server expects a [start page](start-page.md#settings-for-servers) with these settings:
 
-| Name | Means | Built in |
-|---|---|---|
-| `interrupt` | The number of its interrupt, from 128 to 175 | 128 |
-| `reset` | `yes`: only reset the disk, and end. `no`: serve | `no` |
-| `limited` | `yes`: an [IOMMU](device-spaces.md) translates every address that the disk uses. `no`: the disk uses physical addresses | `no` |
+| Name | For | Means | Built in |
+|---|---|---|---|
+| `interrupt` | Both | The number of its interrupt, from 128 to 175 | 128 |
+| `reset` | Both | `yes`: only reset the disk, and end. `no`: serve | `no` |
+| `limited` | `disk` | `yes`: an [IOMMU](device-spaces.md) translates every address that the disk uses. `no`: the disk uses physical addresses | `no` |
+| `partition` | `nvme` | The number of [the partition to use](partitions.md#which-partition-is-used), such as `1b4e28ba-2fa1-41d2-883f-0016d3cca427` | None |
+| `boot-disk` | `nvme` | The number of the disk from which Hyle has started, in the same form | None |
 
 It finds out from [the settings of its device](pci.md#read_setting) where the registers are.
 
-**A virtual disk can go around the IOMMU.** Then it takes each address as a physical one, and would write into the RAM of somebody else. A disk that does not do this offers the feature `VIRTIO_F_ACCESS_PLATFORM`. With `limited=yes`, the server uses only such a disk. It never switches another one on, and every request that needs it fails with `DiskFailed`.
+**A virtual disk can go around the IOMMU.** Then it takes each address as a physical one, and would write into the RAM of somebody else. A virtio disk that does not do this offers the feature `VIRTIO_F_ACCESS_PLATFORM`. With `limited=yes`, `disk` uses only such a disk. It never switches another one on, and every request that needs it fails with `DiskFailed`. NVMe has no such feature: its disks always use the addresses that the IOMMU translates.
+
+## NVMe
+
+`nvme` gets the disk ready and [looks for the partition](partitions.md#which-partition-is-used) before it offers its service. It uses the first namespace, which is what NVMe calls a disk within a disk. Most have only one.
+
+| What it finds | What it does |
+|---|---|
+| One partition that it may use | It offers `disk`, and serves this partition |
+| None | It writes the reason to the log, resets the disk, and ends with the code 2. The disk uses no RAM any more then |
+| A disk that it cannot use | The same |
+| No answer in time | It ends with the code 1, without knowing whether the disk still writes to RAM |
+
+It cannot use a disk whose sectors have neither 512 nor 4,096 bytes, or carry additional bytes for checks, or that needs memory in pieces larger than 4,096 bytes.
+
+**The server adds the start of the partition to each block itself,** and checks every command once more before it reaches the disk: its first and its last sector must lie in the partition. It reads the table of the partitions, and never writes there.
+
+After each reset later on, it looks for the partition again. If the table has changed, every later request fails with `DiskFailed`.
 
 ## After a crash
 
-If the driver crashes, the disk can still be writing into its RAM. Switching the device off keeps it from beginning something new, but not every device says when it has finished the rest. A reset ends everything: the driver writes 0 to the status of the device, and the device answers with 0 when nothing is on its way any more.
+If the driver crashes, the disk can still be writing into its RAM. Switching the device off keeps it from beginning something new, but not every device says when it has finished the rest. A reset ends everything: the driver writes 0 to a register of the device, and the device says when nothing is on its way any more.
 
-So `init` starts the program `disk` once with `reset=yes`, before the real one. It does nothing but this reset, never switches the device on, and ends with the code 0. If the device does not answer within 5 seconds, the code is 1. Then the RAM of the old driver [stays unused](init.md#when-a-program-ends), if the device is not limited.
+So `init` starts the same program once with `reset=yes`, before the real one. It does nothing but this reset, never switches the device on, and ends with the code 0. If the device does not answer [in time](#operations), the code is 1. Then the RAM of the old driver [stays unused](init.md#when-a-program-ends), if the device is not limited.
 
 **An IOMMU does not make this reset superfluous.** The new driver has the same device. A command from the old one that is still in the device would write to an address that means something else for the new one.
 
 ## Example
 
-Program 9, `files`, replaces block 700. Block 0 says where the current version is.
+Program 9, `files`, replaces the blocks 700 to 731. Block 0 says where the current version is. All places are free at first.
 
 | Step | Request | In the buffer | Answer |
 |---|---|---|---|
-| 1 | `buffer(…)` | | 16 Pages |
+| 1 | `buffer(…)` | | 128 Pages |
 | 2 | `size()` | | 262,144 blocks, which is 1 GiB, and 1 |
-| 3 | `write(9000, 1)` | The new version, at an unused place | Success |
-| 4 | `flush()` | | Success. The new version is stored for certain |
-| 5 | `write(0, 1)` | "The current version is in block 9000" | Success |
-| 6 | `flush()` | | Success. After a power cut before this point, one of the two versions counts, and never a mixture |
+| 3 | `begin_write(9000, 16, 0)` | The first half of the new version, at an unused part of the disk | Success. Place 0 is taken |
+| 4 | `begin_write(9016, 16, 1)` | The second half | Success. The disk works on both |
+| 5 | `flush()` | | Success. Both writes have ended well, and are stored for certain |
+| 6 | `finish(0)`, `finish(1)` | | Success at once. Both places are free |
+| 7 | `begin_write(0, 1, 0)` | "The current version begins at block 9000" | Success |
+| 8 | `flush()`, `finish(0)` | | Success. After a power cut before this point, one of the two versions counts, and never a mixture |
