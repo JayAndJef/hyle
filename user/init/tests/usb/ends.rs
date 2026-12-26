@@ -222,12 +222,12 @@ fn pci_ends() {
         for _ in 0..3 {
             let story = end(&mut started, "pci", 101);
             for number in 0..=3 {
-                let own = story
-                    .iter()
-                    .filter(|line| line.ends_with(&format!(" {number}")));
-                let own: Vec<_> = own.filter(|line| !line.starts_with("off")).collect();
-                let expected = ["stop", "back", "reset", "back", "serve"];
-                let expected = expected.map(|step| format!("{step} {number}"));
+                // The code of an end comes behind the number.
+                let is_own = |line: &&String| line.split(' ').nth(1) == Some(&number.to_string());
+                let own: Vec<_> = story.iter().filter(is_own).collect();
+                let [stop, back, reset, end, serve] = ["stop", "back", "reset", "end", "serve"]
+                    .map(|step| format!("{step} {number}"));
+                let expected = [stop, back.clone(), reset, end + " 0", back, serve];
                 assert_eq!(own, expected.iter().collect::<Vec<_>>(), "{story:?}");
             }
             let position = |line: &str| story.iter().position(|other| other == line).unwrap();
@@ -310,8 +310,13 @@ fn the_disk_comes_first() {
 /// are treated as if they were alone.
 #[test]
 fn the_disk_crashes_during_a_reset() {
-    for (act, comes_back) in [(HANGS, false), (exits(0).late(3_000), true)] {
-        let device = Device::good().resets(&[act, exits(0)]);
+    for (acts, comes_back) in [
+        (vec![HANGS], false),
+        // "That is no reset that has failed."
+        (vec![HANGS, exits(0)], true),
+        (vec![exits(0).late(3_000)], true),
+    ] {
+        let device = Device::good().resets(&acts);
         let mut started = Setup::new(&[device, Device::good()]).start();
         started.pass(60_000);
         let now = started.computer.notes.borrow().moments;

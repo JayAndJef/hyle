@@ -76,6 +76,8 @@ struct Run {
     is_alive: bool,
     /// Whether `pci` has ended since it began.
     is_without_pci: bool,
+    /// When the disk has ended since then, if `init` had to start that again.
+    without_disk: Option<u64>,
 }
 
 /// What the rules know about one controller.
@@ -85,6 +87,8 @@ struct Controller {
     risky: BTreeSet<ProgramNumber>,
     /// Whether it must be reset before anything else happens with it.
     needs_reset: bool,
+    /// Whether it may be reset once more, because `init` cannot know that this is not needed.
+    may_reset: bool,
     /// Whether `init` has switched it off since the last end of its driver.
     is_back: bool,
     /// Whether its driver must stay stopped.
@@ -93,6 +97,9 @@ struct Controller {
     is_unsure: bool,
     /// When its driver has crashed.
     crashes: Vec<u64>,
+    /// Those of them that `init` must have noticed. If `pci` has ended too, `init` can hear of
+    /// that first, and stop the driver.
+    noticed: Vec<u64>,
 }
 
 /// What the rules remember while they go through the list.
@@ -106,12 +113,16 @@ struct Judge<'a> {
     /// Who has which device at `pci`.
     owners: BTreeMap<Place, ProgramNumber>,
     runs: BTreeMap<ProgramNumber, Run>,
+    /// The drivers for USB that `init` has let begin, but that have not run yet.
+    begun: BTreeMap<ProgramNumber, usize>,
     /// Whether `init` knows that the disk has no driver.
     misses_disk: bool,
     /// Whether the disk has had a driver.
     had_disk: bool,
     /// When that has ended.
     disk_ends: Vec<u64>,
+    /// Whether it has no driver, also if `init` has not heard of that.
+    has_lost_disk: bool,
     /// Whether `init` has asked `files` for something meanwhile.
     has_asked: bool,
     /// The drivers whose RAM must be free as soon as `init` has nothing to do.
@@ -129,9 +140,11 @@ impl<'a> Judge<'a> {
             given: BTreeMap::new(),
             owners: BTreeMap::new(),
             runs: BTreeMap::new(),
+            begun: BTreeMap::new(),
             misses_disk: false,
             had_disk: false,
             disk_ends: Vec::new(),
+            has_lost_disk: false,
             has_asked: false,
             must_be_free: BTreeSet::new(),
             problems: Vec::new(),
@@ -206,6 +219,7 @@ impl<'a> Judge<'a> {
                 words,
             } => {
                 let controller = number_of(*place);
+                let is_without_disk = self.has_lost_disk && !self.is_disk_given_up();
                 self.runs.insert(
                     *program,
                     Run {
@@ -214,6 +228,7 @@ impl<'a> Judge<'a> {
                         since: self.now,
                         is_alive: true,
                         is_without_pci: self.pci.is_none(),
+                        without_disk: is_without_disk.then_some(self.now),
                     },
                 );
                 if let Some(number) = controller {
@@ -260,12 +275,17 @@ impl<'a> Judge<'a> {
             self.demand(is_right, "a driver does not hear its interrupt");
         }
 
+        self.begun.remove(&program);
+        // "A driver that never began has not used the controller […]. A reset is not needed then,
+        // but `init` may do it".
+        let never_ran = self.begun.values().any(|other| *other == number);
         let controller = self.controller(number);
         let before = std::mem::replace(
             controller,
             Controller {
                 needs_reset: controller.needs_reset && how == How::Serve,
                 is_back: false,
+                may_reset: false,
                 ..controller.clone()
             },
         );
@@ -281,7 +301,9 @@ impl<'a> Judge<'a> {
             // the new one runs."
             How::Reset => {
                 self.demand(before.is_back, "a reset without `take_back`");
-                self.demand(before.needs_reset, "a reset without a reason");
+                let has_reason = before.needs_reset || before.may_reset || never_ran;
+                self.demand(has_reason, "a reset without a reason");
+                self.begun.retain(|_, other| *other != number);
             }
         }
     }
@@ -296,11 +318,10 @@ impl<'a> Judge<'a> {
                 let Some(place) = self.given.get(&number(*program)).copied() else {
                     return;
                 };
-                if number_of(place).is_some() {
+                if let Some(controller) = number_of(place) {
+                    self.begun.insert(number(*program), controller);
                     // "So it starts `disk` again before everything else, also before `usb`."
-                    let recent = self.disk_ends.iter().rev().nth(MOST - 1);
-                    let is_given_up = recent.is_some_and(|first| self.now - first < MINUTE + SLACK);
-                    let misses_disk = self.misses_disk && !is_given_up
+                    let misses_disk = self.misses_disk && !self.is_disk_given_up()
                         || self.setup.disk.is_some()
                             && !self.had_disk
                             && self.setup.refused.is_none();
@@ -311,6 +332,7 @@ impl<'a> Judge<'a> {
                 let has_asked = std::mem::take(&mut self.has_asked);
                 self.demand(!has_asked, "`init` has asked `files` without a disk");
                 self.had_disk = true;
+                self.has_lost_disk = false;
                 self.misses_disk = false;
             }
             programs::Request::Stop { program } => self.stopped(number(*program)),
@@ -324,6 +346,12 @@ impl<'a> Judge<'a> {
             programs::Request::DeviceIsOff { program } => self.is_off(number(*program)),
             _ => {}
         }
+    }
+
+    /// Whether the disk has crashed so often that `init` can leave it stopped.
+    fn is_disk_given_up(&self) -> bool {
+        let recent = self.disk_ends.iter().rev().nth(MOST - 1);
+        recent.is_some_and(|first| self.now - first < MINUTE + SLACK)
     }
 
     /// `init` says that the device of this program writes to no RAM any more.
@@ -364,8 +392,17 @@ impl<'a> Judge<'a> {
         }
         let time = self.now - run.since;
         self.demand(time <= PATIENCE + SLACK, "`init` waits too long");
-        let is_patient = run.is_without_pci || time >= PATIENCE;
-        self.demand(is_patient, "`init` does not wait long enough");
+        // "If `disk` or `pci` ends while a controller is being reset, `init` stops this reset,
+        // starts `pci` and `disk` first, and then resets the controller again, with the full 10
+        // seconds. That is no reset that has failed."
+        let is_quick = run.without_disk.is_none_or(|end| self.now - end <= SLACK);
+        self.demand(is_quick, "a reset holds up the disk");
+        if time < PATIENCE {
+            let is_interrupted = run.is_without_pci || run.without_disk.is_some();
+            self.demand(is_interrupted, "`init` does not wait long enough");
+            self.controller(number).needs_reset = true;
+            return;
+        }
         self.reset_failed(number, &run);
     }
 
@@ -408,12 +445,24 @@ impl<'a> Judge<'a> {
         let run = run.clone();
         let now = self.now;
         let Some(number) = run.controller else {
+            if run.how == How::Reset {
+                return;
+            }
             self.disk_ends.push(now);
+            self.has_lost_disk = true;
+            if !self.is_disk_given_up() {
+                for run in self.runs.values_mut().filter(|run| run.is_alive) {
+                    run.without_disk.get_or_insert(now);
+                }
+            }
             return;
         };
         match (run.how, code) {
             (How::Reset, 0) => {
-                self.controller(number).risky.clear();
+                let controller = self.controller(number);
+                controller.risky.clear();
+                // `init` can hear of `pci` first. Then it does not know that this has worked.
+                controller.may_reset = run.is_without_pci;
                 if !run.is_without_pci {
                     self.free_all(number);
                 }
@@ -444,9 +493,14 @@ impl<'a> Judge<'a> {
                 let controller = self.controller(number);
                 controller.needs_reset = true;
                 controller.crashes.push(now);
-                let recent = controller.crashes.iter().rev().nth(MOST - 1);
-                if let Some(first) = recent {
+                if !run.is_without_pci {
+                    controller.noticed.push(now);
+                }
+                let recent = |crashes: &[u64]| crashes.iter().rev().nth(MOST - 1).copied();
+                if let Some(first) = recent(&controller.noticed) {
                     controller.is_over |= now - first + SLACK < MINUTE;
+                }
+                if let Some(first) = recent(&controller.crashes) {
                     controller.is_unsure |= now - first < MINUTE + SLACK;
                 }
                 controller.is_unsure |= run.is_without_pci;
