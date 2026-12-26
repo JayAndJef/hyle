@@ -71,6 +71,8 @@ If the server went on now, the next change would write into free blocks, as seen
 
 The server also does this at its start. If it has crashed before, what it reads can still be on its way to the disk.
 
+**Nothing from before may still be on its way.** So after any failure, `files` first calls [`finish`](../spec/disk.md#finish) for every place that is taken, and only then writes again. An old write that came later could otherwise replace a block of the new change.
+
 **After a failed read, nothing is written** in the same change. Some functions of the library take it for a name that does not exist, and would go on.
 
 ## What else can go wrong
