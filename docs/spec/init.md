@@ -69,7 +69,7 @@ If `pci` ends during the search, or while the driver for the chosen disk gets re
 
 These ends do not count as crashes. "The next disk" means the next one to look at: if the driver for the chosen disk ends like this, `files` uses RAM. The table is for `nvme`. A virtio disk is there only for Hyle, so for `disk` everything is as after a crash.
 
-**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is. An offer counts from the moment at which `init` has seen it. If `nvme` ends 5 times in a row without a new offer, it is left stopped too, because each attempt can take so long that there are never 5 crashes within a minute.
+**Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is. An offer counts from the moment at which `init` has seen it. If 5 attempts in a row to start `nvme` again bring no new offer, it is left stopped too, because each attempt can take so long that there are never 5 crashes within a minute.
 
 `init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`.
 
@@ -79,7 +79,7 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 | A disk that Hyle may use | It tells `files` to use RAM, and writes that to the log |
 | An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM. `nvme` offers its service only when its disk has answered |
 
-**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for `nvme` for 30 seconds. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
+**`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for `nvme` for 30 seconds. If `disk` still runs then, `init` writes to the log that it does not answer, and starts `files` all the same: `files` finds out itself. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
 ## When a program ends
 
@@ -102,8 +102,8 @@ Whatever depends on it is stopped first, together with all that it has started. 
 **After the end of `disk`,** the device must first forget what the old driver has told it. Without an [IOMMU](device-spaces.md), the RAM of the driver can also be used again only then:
 
 1. `init` calls [`take_back`](pci.md#take_back) at `pci`. If `pci` has ended too, it does so as soon as the new one runs.
-2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end.
-3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until a later reset works.
+2. It starts `disk` with [`reset=yes`](disk.md#after-a-crash), and waits for its end, for 30 seconds at most.
+3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until a later reset works, or until `nvme` ends with 0 or 2 after a look at this disk, because it has reset the disk then too.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.
