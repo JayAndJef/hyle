@@ -88,19 +88,21 @@ fn crash_twice(world: &World, mut init: InitOnPaper) {
 }
 
 #[test]
-fn if_the_reset_fails_the_ram_stays_unused() {
+fn the_ram_stays_unused_until_a_reset_works() {
     let (world, mut init) = started_without_limits();
     world.notes.borrow_mut().reset = 1;
-    crash_driver(&world, &mut init);
+    let first = crash_driver(&world, &mut init);
     assert!(world.running().contains_key("disk"));
     assert_eq!(freed(&world), []);
+    let first_reset = world.running()["disk"].get() - 1;
     let line = "ERROR the disk cannot be reset, so the RAM of its last driver stays unused";
     assert!(logged(&world, line));
 
-    // Also after a later reset that works.
+    // A later reset that works is for all earlier drivers of the disk, and for the program that
+    // could not reset it.
     world.notes.borrow_mut().reset = 0;
     let old = crash_driver(&world, &mut init);
-    assert_eq!(freed(&world), [old, old + 1]);
+    assert_eq!(freed(&world), [first, first_reset, old, old + 1]);
 }
 
 #[test]

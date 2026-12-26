@@ -7,8 +7,8 @@
 //! device. Then the reset is only for the next driver, which must not get old answers. `init`
 //! still says it, also after a failed reset, so that the root program can forget the driver.
 //!
-//! **If `pci` ends during the search, the search begins again.** Until then, nobody can say to
-//! whom a device belongs.
+//! **If `pci` ends during the search, the search begins again.** First, the new `pci` helps to
+//! reset the disk whose driver was stopped.
 //!
 //! **During the search, no end of a driver counts as a crash.** [`Init::run_driver`] waits for
 //! it. As soon as a driver serves, it is a program like the others.
@@ -62,6 +62,8 @@ pub(crate) struct Disk {
     search: Option<Search>,
     /// The disk that is used or tried.
     found: Option<Found>,
+    /// The NVMe disk that must be reset before the search begins again.
+    to_reset: Option<Place>,
     /// How often the search has begun again.
     searches: u32,
     /// Whether `pci` has handed the disk over to the last driver, and not taken it back.
@@ -87,6 +89,7 @@ impl Disk {
             boot_disk,
             search: None,
             found: None,
+            to_reset: None,
             searches: 0,
             is_handed_over: false,
             drivers: Vec::new(),
@@ -102,6 +105,7 @@ impl Disk {
         match self.search.as_ref().map(Search::step) {
             Some(Step::Run { .. } | Step::TakeBack { .. }) => Driver::Nvme,
             Some(Step::Use { driver, .. }) => driver,
+            None if self.to_reset.is_some() => Driver::Nvme,
             Some(Step::Nothing(_)) | None => Driver::Virtio,
         }
     }
@@ -109,6 +113,11 @@ impl Disk {
     /// Returns the setting that says which partition is meant.
     pub(crate) fn setting(&self) -> Option<&str> {
         self.search.as_ref()?.setting()
+    }
+
+    /// Returns whether an IOMMU limits the disk, as far as `init` knows.
+    fn has_limit(&self) -> bool {
+        self.is_limited == Some(true)
     }
 
     /// Returns whether the disk in this place has had a driver whose RAM is not free yet.
@@ -130,6 +139,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 self.give_up(Program::Disk);
                 return Ok(());
             }
+            if !self.reset_after_pci() {
+                return Ok(());
+            }
             self.disk.search = Some(self.find_disks()?);
         }
         while let Some(search) = &self.disk.search {
@@ -142,11 +154,12 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 }
                 Step::Run { place, how } => {
                     let end = self.try_disk(place, how);
-                    if !self.is_still_there(Program::Pci) {
+                    // From an offer on, the end of `pci` is no matter of the search any more.
+                    if end != End::Serves && !self.is_still_there(Program::Pci) {
                         self.forget_search();
                         return Ok(());
                     }
-                    let is_limited = self.disk.is_limited == Some(true);
+                    let is_limited = self.disk.has_limit();
                     if let Some(search) = &mut self.disk.search {
                         search.run_ended(end, is_limited);
                     }
@@ -176,10 +189,32 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         Ok(())
     }
 
-    /// Forgets which disk was tried, so that the search begins again.
+    /// Resets the disk whose driver was stopped with `pci` during the search. Whether that works
+    /// changes nothing for the new search. Returns `false` if something has ended meanwhile.
+    fn reset_after_pci(&mut self) -> bool {
+        let Some(place) = self.disk.to_reset else {
+            return true;
+        };
+        let _ = self.take_back_disk(place);
+        let end = self.try_disk(place, How::Reset);
+        if !self.is_still_there(Program::Pci) {
+            self.forget_search();
+            return false;
+        }
+        if end == End::Ended(0) || self.disk.has_limit() {
+            self.free_drivers(place);
+        }
+        let _ = self.take_back_disk(place);
+        self.disk.to_reset = None;
+        !self.has_lost
+    }
+
+    /// Forgets which disk was tried, because `pci` has ended. The search begins again.
     fn forget_search(&mut self) {
         self.disk.search = None;
-        self.disk.found = None;
+        let found = self.disk.found.take();
+        let place = found.map(|found| found.place);
+        self.disk.to_reset = place.filter(|place| self.disk.had_driver(*place));
         self.disk.searches = self.disk.searches.saturating_add(1);
     }
 
@@ -409,12 +444,9 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 end == End::Ended(0)
             }
         };
-        // Only now, because until here everything can be tried again.
-        if is_reset || self.disk.is_limited == Some(true) {
+        // Otherwise their RAM stays unused, until a later reset works.
+        if is_reset || self.disk.has_limit() {
             self.free_drivers(place);
-        } else {
-            // Their RAM stays unused.
-            self.disk.drivers.retain(|(other, _)| *other != place);
         }
         if !is_reset {
             self.note_failed_reset();
@@ -425,7 +457,7 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
 
     /// Notes that a reset has failed.
     fn note_failed_reset(&mut self) {
-        self.note(if self.disk.is_limited == Some(true) {
+        self.note(if self.disk.has_limit() {
             "ERROR the disk cannot be reset"
         } else {
             "ERROR the disk cannot be reset, so the RAM of its last driver stays unused"
