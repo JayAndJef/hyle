@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use protocol::usb_devices::{Answer, Ending, MAX_BYTES, Order, Request, Task};
+use protocol::usb_devices::{Answer, Ending, MAX_BYTES, NEXT, Order, Request, Task};
 use protocol::{Error, Failure};
 
 use crate::bus::{Bus, Place};
@@ -85,11 +85,22 @@ pub struct Crash {
     pub has_answered: bool,
 }
 
+/// How a server breaks the rules of the page, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lie {
+    /// It answers `next` with this order, whatever its state is.
+    Order(Order),
+    /// It refuses this operation, and does nothing.
+    Error(u16, Error),
+}
+
 #[derive(Debug, Default)]
 pub struct Server {
     pub is_there: bool,
     /// Whether the driver is connected to it.
     pub is_connected: bool,
+    /// How many have ended before the one that runs now, or ran last.
+    pub ends: usize,
     /// When the driver has tried to connect.
     pub attempts: Vec<u64>,
     buffer: Vec<u8>,
@@ -105,6 +116,12 @@ pub struct Server {
     pub delay: u64,
     ready_at: u64,
     pub crashes: Vec<Crash>,
+    /// What it says instead of the truth.
+    pub lies: Vec<Lie>,
+    /// The numbers of the orders that it has made up.
+    lied: BTreeSet<u64>,
+    /// With which error it, or the root program, refuses a new client.
+    pub refuses: Option<Error>,
     /// Everything that has happened, with the times.
     pub news: Vec<(u64, News)>,
     /// Whether it has signalled, or has ended while the driver watched it.
@@ -212,6 +229,7 @@ impl Server {
 
     /// The server ends, and forgets everything. The orders that the test wants stay.
     pub fn end(&mut self) {
+        self.ends += usize::from(self.is_there);
         self.has_ended |= self.is_connected;
         self.is_there = false;
         self.is_connected = false;
@@ -230,7 +248,14 @@ impl Server {
 
     pub fn connect(&mut self, now: u64) -> Result<(), Failure> {
         self.attempts.push(now);
+        assert!(
+            !self.is_disks || self.attempts.len() == 1,
+            "\"If `usb-disks` is not there or ends, `usb` does not ask for it again\""
+        );
         self.is_connected = false;
+        if let Some(error) = self.refuses {
+            return Err(error.into());
+        }
         if !self.is_there {
             return Err(Error::NotFound.into());
         }
@@ -353,6 +378,9 @@ impl Server {
             Request::Looked if self.is_disks => protocol::usb_devices::LOOKED,
             other => panic!("the driver has no reason for {other:?}"),
         };
+        if let Some(answer) = self.lie(operation, &request) {
+            return answer;
+        }
         let crash = self.crash(operation);
         if crash.is_some_and(|crash| !crash.has_answered) {
             if let Request::Arrived { device, .. } = request {
@@ -368,6 +396,33 @@ impl Server {
             self.end();
         }
         answer
+    }
+
+    /// Breaks a rule, if it is time for that.
+    fn lie(&mut self, operation: u16, request: &Request) -> Option<Result<Answer, Failure>> {
+        if let Request::Done { order, .. } = request
+            && self.lied.remove(order)
+        {
+            return Some(Ok(Answer::Done));
+        }
+        let is_now = |lie: &Lie| match lie {
+            // It keeps the order in progress, and lies before or after that.
+            Lie::Order(_) => operation == NEXT && self.current.is_none(),
+            Lie::Error(other, _) => *other == operation,
+        };
+        let index = self.lies.iter().position(is_now)?;
+        Some(match self.lies.remove(index) {
+            Lie::Order(order) => {
+                self.lied.insert(order.number.get());
+                Ok(Answer::Next(Some(order)))
+            }
+            Lie::Error(_, error) => {
+                if let Request::Arrived { device, .. } = request {
+                    self.note_number(*device);
+                }
+                Err(error.into())
+            }
+        })
     }
 
     /// "The driver chooses the number, from 1 on, and never uses one twice."
@@ -420,12 +475,11 @@ impl Server {
                 Ok(Answer::Arrived { is_wanted })
             }
             Request::Gone { device } => {
-                if self.devices.remove(&device).is_none() {
-                    // The page does not say whether the driver may ask this for a device that the
-                    // server does not want, or has let it forget.
-                    assert!(self.used.contains(&device), "the unknown device {device}");
-                    return Err(Error::NotFound.into());
-                }
+                assert!(
+                    self.devices.remove(&device).is_some(),
+                    "\"`usb` does not call it for a device that the server did not want, has ordered \
+                     to forget, or has passed on\": {device}"
+                );
                 let current = self.current.as_ref();
                 if current.is_some_and(|current| current.order.device == device) {
                     self.current = None;

@@ -614,11 +614,35 @@ impl Device {
     }
 }
 
+/// Something that came to a stick or from it. `Watch` looks for whom that was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Traffic {
+    /// The stick has taken a packet, or the controller has.
+    Packet {
+        place: Place,
+        way: Way,
+        bytes: Vec<u8>,
+        /// Whether the stick was waiting for the data of a command before, and whether it is now.
+        waited: bool,
+        waits: bool,
+    },
+    /// One of the control requests that belong to an order.
+    Request { place: Place, step: Step },
+}
+
 /// A port, of the controller or of a hub.
 #[derive(Clone, Debug, Default)]
 pub struct Port {
     /// Since when its power is good.
     power: Option<u64>,
+    /// When the driver has switched its power on. If it was on before, that is when the reset was.
+    pub on_since: Option<u64>,
+    /// When the driver has switched off a port of USB 3, for the last time.
+    pub off_since: Option<u64>,
+    /// Since when its connection has failed also after three warm resets.
+    pub gave_up: Option<u64>,
+    /// When the driver has looked at it last, and since when the device was there that it saw.
+    pub looked: Option<(u64, Option<u64>)>,
     /// Whether it shows a device.
     pub is_connected: bool,
     /// Since when it does or does not.
@@ -648,6 +672,18 @@ impl Port {
 
     pub fn has_power(&self) -> bool {
         self.power.is_some()
+    }
+
+    /// Since when the second runs that the driver has to wait before it says that it has looked. "The
+    /// second begins anew whenever the driver switches off the USB 3 half of a hub, or when a port of
+    /// USB 3 gives up".
+    pub fn begun(&self) -> Option<u64> {
+        self.on_since.max(self.off_since).max(self.gave_up)
+    }
+
+    /// Since when it shows a device, or none.
+    pub fn since(&self) -> u64 {
+        self.since
     }
 
     /// When something happens at it by itself.
@@ -680,6 +716,8 @@ pub struct Bus {
     /// How long a port needs for a reset, and whether it never ends.
     pub reset_time: u64,
     pub is_reset_stuck: bool,
+    /// What has moved since somebody has taken this list.
+    pub traffic: Vec<Traffic>,
 }
 
 fn starts_with(place: &Place, start: &[u8]) -> bool {
@@ -723,17 +761,19 @@ impl Bus {
         })
     }
 
-    pub fn set_power(&mut self, place: &[u8], is_on: bool, good: u64) {
+    pub fn set_power(&mut self, place: &[u8], is_on: bool, now: u64, wait: u64) {
         let port = self.ports.get_mut(place).unwrap();
         if !is_on {
             *port = Port {
                 link: port.link.map(|_| Link::Detects),
                 resets: std::mem::take(&mut port.resets),
+                off_since: port.link.map(|_| now),
                 ..Port::default()
             };
             self.forget_behind(place);
         } else if port.power.is_none() {
-            port.power = Some(good);
+            port.power = Some(now + wait);
+            port.on_since = Some(now);
         }
     }
 
@@ -752,6 +792,13 @@ impl Bus {
             if starts_with(other, place) {
                 *port = Port::default();
             }
+        }
+    }
+
+    /// The driver looks at a port of the controller.
+    pub fn look(&mut self, place: &[u8], now: u64) {
+        if let Some(port) = self.ports.get_mut(place) {
+            port.looked = Some((now, port.is_connected.then_some(port.since)));
         }
     }
 
@@ -864,6 +911,11 @@ impl Bus {
         }
         port.changes |= u16::from(was_connected != port.is_connected) * CONNECTION;
         port.since = now;
+        let has_failed = matches!(port.link, Some(Link::Compliance | Link::Inactive));
+        let warm = port.resets.iter().filter(|(_, is_warm)| *is_warm).count();
+        if has_failed && warm >= 3 && port.gave_up.is_none() {
+            port.gave_up = Some(now);
+        }
     }
 
     pub fn due(&self) -> Option<u64> {
@@ -1019,6 +1071,14 @@ impl Bus {
             "the device at {place:?} needs 10 ms after it has got its address"
         );
         device.requests.push(setup);
+        let step = Step::of(setup);
+        if matches!(device.kind, Kind::Stick(_))
+            && matches!(step, Step::MassReset | Step::ClearHalt)
+        {
+            let place = place.to_vec();
+            self.traffic.push(Traffic::Request { place, step });
+        }
+        let device = self.device(place);
         match device.fault(setup) {
             None => self.answer(place, setup, now),
             Some(Reply::Late(late, reply)) => {
@@ -1053,7 +1113,7 @@ impl Bus {
         };
         let count = hub.count;
         let wanted = usize::from(setup.length);
-        let good = now + u64::from(hub.power_good) * 2 * MS;
+        let wait = u64::from(hub.power_good) * 2 * MS;
         match (setup.kind, setup.request) {
             (0xa0, 6) if setup.value >> 8 == 0x29 => {
                 let bytes = usize::from(count) / 8 + 1;
@@ -1099,15 +1159,16 @@ impl Bus {
         if port == 0 || port > count || high != 0 {
             return Reply::Stall;
         }
-        self.hub_port(&[place, &[port]].concat(), setup, now, good)
+        self.hub_port(&[place, &[port]].concat(), setup, now, wait)
     }
 
     /// Answers a request that belongs to a port of a hub.
-    fn hub_port(&mut self, place: &Place, setup: Setup, now: u64, good: u64) -> Reply {
+    fn hub_port(&mut self, place: &Place, setup: Setup, now: u64, wait: u64) -> Reply {
         let state = self.ports.get_mut(place).unwrap();
         match (setup.kind, setup.request, setup.value) {
             (0xa3, 0, 0) => {
                 state.shown = state.is_connected.then_some((now, state.since));
+                state.looked = Some((now, state.is_connected.then_some(state.since)));
                 let mut status = u16::from(state.is_connected);
                 status |= u16::from(state.is_enabled) << 1;
                 status |= u16::from(state.reset.is_some()) << 4;
@@ -1126,12 +1187,12 @@ impl Bus {
                 bytes.truncate(usize::from(setup.length));
                 return Reply::Data(bytes);
             }
-            (0x23, 3, 8) => self.set_power(place, true, good),
+            (0x23, 3, 8) => self.set_power(place, true, now, wait),
             // Without power or a device, a hub ignores this.
             (0x23, 3, 4) if !state.is_connected => {}
             (0x23, 3, 4) => self.reset(place, now),
             (0x23, 1, 1) => self.disable(place),
-            (0x23, 1, 8) => self.set_power(place, false, 0),
+            (0x23, 1, 8) => self.set_power(place, false, now, 0),
             (0x23, 1, change @ 16..=20) => state.changes &= !(1 << (change - 16)),
             (0x23, 1 | 3, 2 | 22) => {}
             _ => return Reply::Stall,
@@ -1192,7 +1253,24 @@ impl Bus {
                 Way::Receive => &stick.receiving,
             };
             if side.address == address {
-                return stick.work(way, count, bytes, now);
+                let (waited, taken) = (stick.is_waiting(), stick.packets.len());
+                let moved = stick.work(way, count, bytes, now);
+                let waits = stick.is_waiting();
+                let bytes = match &moved {
+                    // Also if the controller does not hear that it has arrived.
+                    _ if way == Way::Send && stick.packets.len() > taken => bytes.to_vec(),
+                    Moved::Packet(bytes) if way == Way::Receive => bytes.clone(),
+                    _ => return moved,
+                };
+                let place = place.to_vec();
+                self.traffic.push(Traffic::Packet {
+                    place,
+                    way,
+                    bytes,
+                    waited,
+                    waits,
+                });
+                return moved;
             }
         }
         assert!(!is_honest, "the endpoint {address:#x} is not described");
