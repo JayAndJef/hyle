@@ -1,7 +1,7 @@
 //! The program around the [shell](shell). Its [start page](protocol::start_page) says which
 //! terminal it reads from and prints to, and can have the setting `prompt`. It needs the
-//! permission to connect to that one, and to `files`, `clock`, `pipes` and `power`, and `inspect`
-//! to pass it on. With the one for `log`, it writes there what is wrong with its settings.
+//! permission to connect to that one, and to `files`, `clock`, `pipes`, `power` and `log`, and `inspect`
+//! to pass it on. It also writes to `log` what is wrong with its settings.
 //!
 //! It ends with the code of `exit`, or with 1 if the terminal does not answer.
 #![no_std]
