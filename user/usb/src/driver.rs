@@ -1,26 +1,189 @@
-//! The driver as a whole.
+//! The driver as a whole: getting the controller ready, events, commands, time, and the list of
+//! devices. How a device gets ready is in `prepare.rs`, and what a hub does in `hub.rs`. All
+//! sections named here are of xHCI 1.2.
+//!
+//! **Nothing here waits for a device.** Each call of [`Usb::handle`] notes what has happened, and
+//! then does everything that can be done now. What is still missing then comes with another event,
+//! or with the alarm.
 
+use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
+
+use protocol::Failure;
+use protocol::pci::NO_MESSAGES;
 use runtime::calls::SystemCalls;
 use runtime::root::{Root, RootCalls};
 
+use crate::controller::{Controller, Look, Tables};
+use crate::descriptors::Names;
+use crate::device::{Device, Preparing, State};
 use crate::hardware::{Hardware, Signals};
+use crate::keys::{Keys, REPORT, modifier_bit};
+use crate::layout::Layout;
+use crate::log::Log;
 use crate::outcome::End;
+use crate::path::{LAST_PORT, Path};
+use crate::pipe::{Flow, check, code};
+use crate::place::{Input, Order, Place, Side, Use, Work};
+use crate::ram::{Frame, Ram};
+use crate::request::Request;
+use crate::ring::{Event, Events, Ring, entry};
 use crate::settings::Settings;
+use crate::speed::Speed;
+use crate::timer::Timer;
+use crate::trouble::{Fault, Trouble};
+use crate::typing::Typing;
+
+/// How many keyboards and hubs there can be.
+pub(crate) const MOST_IN_USE: usize = 16;
+/// One more place, for the device that is being made ready.
+const PLACES: u8 = 17;
+
+/// The Page that starts with the addresses of the devices, 8 bytes each (section 6.1).
+const LISTS: Frame = Frame::new(0);
+/// Behind that, the addresses of the Pages for the controller itself (section 6.6).
+const OWN_LIST: u16 = 2_048;
+/// Behind that, the table with the one piece of the ring for events (section 6.5).
+const PIECE_TABLE: u16 = 3_072;
+/// Behind that, the ring for commands.
+const COMMAND_RING: u16 = 3_584;
+/// How many entries it has, without the last one.
+const COMMANDS: u16 = 31;
+/// The Page with what a command says about a device.
+const INPUT: Frame = Frame::new(1);
+/// The Page with the ring for events.
+const EVENTS: Frame = Frame::new(2);
+/// The first Page for a device.
+const FIRST_PLACE: u16 = 3;
+/// The first Page for the controller itself.
+const FIRST_OWN: u16 = FIRST_PLACE + PLACES as u16;
+/// How many Pages the controller may want for itself.
+const MOST_OWN: u32 = 128;
+
+/// The types of commands, in bits 10 to 15 (table 6-91).
+const TAKE_SLOT: u32 = 9 << 10;
+/// "Disable Slot".
+const LEAVE_SLOT: u32 = 10 << 10;
+/// "Address Device".
+const SET_ADDRESS: u32 = 11 << 10;
+/// "Configure Endpoint".
+const ADD_ENDPOINT: u32 = 12 << 10;
+/// "Evaluate Context".
+const CHANGE_DEVICE: u32 = 13 << 10;
+/// "Reset Endpoint".
+const RESET_ENDPOINT: u32 = 14 << 10;
+/// "Stop Endpoint".
+const STOP_ENDPOINT: u32 = 15 << 10;
+/// "Set TR Dequeue Pointer".
+const MOVE_ENDPOINT: u32 = 16 << 10;
+
+/// The type of an event about a job of an endpoint.
+const JOB: u32 = 32;
+/// The type of an event about a command.
+const COMMAND: u32 = 33;
+/// The type of an event about a port.
+const PORT: u32 = 34;
+/// The type of an event about the controller.
+const CONTROLLER: u32 = 37;
+/// ED: the event has a number that software has chosen, and no address (section 6.4.2.1).
+const HAS_NO_ADDRESS: u32 = 1 << 2;
+
+/// How long a new device must stay, in thousandths of a second.
+const STAY_TIME: u32 = 100;
+/// How long the controller may take for a command.
+const COMMAND_TIME: u32 = 1_000;
+/// How long it may take to give a command up.
+const ABORT_TIME: u32 = 5_000;
+/// How often the controller may fail to forget a device.
+const MOST_REFUSALS: u8 = 3;
+/// How many reports in a row may fail.
+pub(crate) const MOST_ERRORS: u8 = 3;
+/// How many attempts a new device has.
+const MOST_FAILURES: u8 = 3;
+/// How often one call of [`Usb::handle`] looks for new events. So even a keyboard that types
+/// without end does not keep the program from hearing its other signals.
+const ROUNDS: usize = 64;
+
+/// The command that the controller has. It never gets a second one before the first is over.
+#[derive(Clone, Copy, Debug)]
+struct Command {
+    /// The number of the place to which it belongs.
+    place: usize,
+    /// What it does.
+    order: Order,
+    /// The address of its entry.
+    entry: u64,
+    /// Until when it must be over, or given up.
+    timer: Timer,
+    /// Whether the controller must give it up.
+    is_aborted: bool,
+    /// Whether it is over, and only the ring has not stopped yet.
+    is_over: bool,
+}
 
 /// The driver of one controller, and of all devices behind it.
 ///
 /// [`start`] makes one. After that, the program sleeps until something signals, and calls
 /// [`handle`](Self::handle) each time.
 #[derive(Debug)]
-pub struct Usb<H, C = SystemCalls> {
-    /// Gives RAM.
-    root: Root<C>,
-    /// The controller, and everything else from outside.
-    hardware: H,
+pub struct Usb<H: Hardware, C = SystemCalls> {
+    /// Everything from outside, apart from the RAM.
+    pub(crate) hardware: H,
+    /// The controller.
+    pub(crate) controller: Controller<H::Page>,
+    /// The RAM that it can use too.
+    pub(crate) ram: Ram,
+    /// The log.
+    pub(crate) log: Log,
+    /// The ring for commands.
+    commands: Ring,
+    /// The command that is in progress.
+    command: Option<Command>,
+    /// The ring for events.
+    events: Events,
+    /// The places for devices. There are always 17.
+    pub(crate) places: Vec<Place>,
+    /// Whose turn it is to have a command.
+    turn: usize,
+    /// The devices that are connected, in no particular order.
+    pub(crate) devices: Vec<Device>,
+    /// Makes the order of the devices.
+    count: u64,
+    /// The connection to the keyboard server.
+    typing: Typing,
+    /// Whether there is a clock, as far as the driver knows. Without one, no time is ever over.
+    has_clock: bool,
+    /// When the alarm comes, if one is set.
+    alarm: Option<u64>,
+    /// Which kernel has the root program that has given the RAM.
+    calls: PhantomData<fn() -> C>,
+}
+
+/// What [`get_ready`] has made.
+#[derive(Debug)]
+struct Ready<P> {
+    /// The controller, which runs.
+    controller: Controller<P>,
+    /// Its RAM.
+    ram: Ram,
+    /// The ring for commands.
+    commands: Ring,
+    /// The ring for events.
+    events: Events,
+}
+
+/// How the controller sends its interrupt.
+#[derive(Clone, Copy, Debug)]
+enum Message {
+    /// With the table among its registers, whose first entry is here (MSI-X).
+    Table(u64),
+    /// With its settings (MSI). The address and the value.
+    Settings(u64, u16),
 }
 
 /// Gets the controller ready, as "Getting the controller ready" in `docs/spec/usb.md` says. Only
-/// this may wait, for up to 6 seconds. With `reset=yes`, it only takes the controller from the
+/// this may wait, for up to 7 seconds. With `reset=yes`, it only takes the controller from the
 /// firmware, stops it and resets it.
 ///
 /// It also looks at each port, and sets the alarm for the devices that are there already. After
@@ -31,14 +194,153 @@ pub struct Usb<H, C = SystemCalls> {
 /// reason already.
 pub fn start<H: Hardware, C: RootCalls>(
     root: Root<C>,
-    hardware: H,
+    mut hardware: H,
     settings: &Settings,
 ) -> Result<Usb<H, C>, End> {
-    let _ = (Usb { root, hardware }, settings);
-    Err(End::CannotStart)
+    let log = Log::new(settings.number);
+    let ready = get_ready(&root, &mut hardware, settings).map_err(|trouble| {
+        log.error(&mut hardware, trouble);
+        trouble.end()
+    })?;
+    let Ready {
+        controller,
+        ram,
+        commands,
+        events,
+    } = ready.ok_or(End::Done)?;
+    let frames = FIRST_PLACE..FIRST_OWN;
+    let places = frames.map(|frame| Place::new(&ram, Frame::new(frame)));
+    let mut usb = Usb {
+        hardware,
+        controller,
+        places: places.collect(),
+        ram,
+        log,
+        commands,
+        command: None,
+        events,
+        turn: 0,
+        devices: Vec::new(),
+        count: 0,
+        typing: Typing::new(),
+        has_clock: true,
+        alarm: None,
+        calls: PhantomData,
+    };
+    let result = usb.look_at_all_ports();
+    usb.end(result)?;
+    // Events can have come already, and their interrupts too.
+    usb.handle(Signals::default())?;
+    Ok(usb)
 }
 
-impl<H: Hardware, C: RootCalls> Usb<H, C> {
+/// Does everything up to the point where the controller runs. Returns `None` after `reset=yes`.
+fn get_ready<H: Hardware>(
+    root: &Root<impl RootCalls>,
+    hardware: &mut H,
+    settings: &Settings,
+) -> Result<Option<Ready<H::Page>>, Trouble> {
+    let interrupt = settings.interrupt.ok_or(Trouble::NoNumber)?;
+    let layout = Layout::find(hardware)?;
+    let mut controller = Controller::find(hardware, layout.registers)?;
+    if settings.reset {
+        controller.take_from_firmware(hardware);
+        controller.reset(hardware)?;
+        return Ok(None);
+    }
+
+    // Step 1: can the driver use it? Until here, it has changed nothing.
+    if !controller.has_right_pages()? {
+        return Err(Trouble::OtherPages);
+    }
+    let own = controller.own_pages;
+    let own = u16::try_from(own).ok().filter(|_| own <= MOST_OWN);
+    let own = own.ok_or(Trouble::ManyPages(controller.own_pages))?;
+    let (address, value) = hardware.message(interrupt).map_err(Trouble::NoMessage)?;
+    let message = choose_message(hardware, &mut controller, layout, address, value)?;
+    let ram = Ram::new(root, FIRST_OWN + own).map_err(Trouble::NoMemory)?;
+    let has_long_addresses = controller.has_long_addresses() && !layout.is_short_sighted;
+    if !has_long_addresses && !ram.is_low() {
+        return Err(Trouble::HighMemory);
+    }
+
+    // Steps 2 to 5.
+    controller.take_from_firmware(hardware);
+    controller.reset(hardware)?;
+    let (word, half) = match message {
+        Message::Table(entry) => {
+            let value = u32::try_from(value).map_err(|_| Trouble::NoMessages)?;
+            controller.set_message(entry, address, value);
+            (0, 0)
+        }
+        Message::Settings(address, value) => (address, value),
+    };
+    hardware
+        .switch_on(word, half)
+        .map_err(|failure| match failure {
+            Failure::Error(NO_MESSAGES) => Trouble::NoMessages,
+            failure => Trouble::NotSwitchedOn(failure),
+        })?;
+    hardware
+        .connect_interrupt(interrupt)
+        .map_err(Trouble::NoInterrupt)?;
+    let commands = Ring::new(&ram, LISTS, COMMAND_RING, COMMANDS);
+    let events = Events::new(EVENTS);
+    // Table 6-60: the address of the piece, and how many entries it has.
+    ram.write_long(LISTS, PIECE_TABLE, ram.address(EVENTS, 0));
+    ram.write(LISTS, PIECE_TABLE + 8, Events::SIZE.into());
+    if own != 0 {
+        for number in 0..own {
+            let address = ram.address(Frame::new(FIRST_OWN + number), 0);
+            ram.write_long(LISTS, OWN_LIST + 8 * number, address);
+        }
+        // The entry 0 of the list of devices leads there (section 4.20).
+        ram.write_long(LISTS, 0, ram.address(LISTS, OWN_LIST));
+    }
+    ram.keep_order();
+    let tables = Tables {
+        slots: controller.slots.min(PLACES),
+        devices: LISTS,
+        commands: &commands,
+        pieces: (LISTS, PIECE_TABLE),
+        events: &events,
+    };
+    controller.run(hardware, &ram, tables)?;
+
+    // Step 6.
+    controller.power_ports(hardware);
+    Ok(Some(Ready {
+        controller,
+        ram,
+        commands,
+        events,
+    }))
+}
+
+/// Chooses how the controller sends its interrupt. The table is the better way, because the
+/// controller then writes exactly what the kernel wants.
+fn choose_message<H: Hardware>(
+    hardware: &mut H,
+    controller: &mut Controller<H::Page>,
+    layout: Layout,
+    address: u64,
+    value: u64,
+) -> Result<Message, Trouble> {
+    if let Some(entry) = layout.table {
+        match controller.open_message(hardware, entry) {
+            Ok(()) => return Ok(Message::Table(entry)),
+            Err(trouble) if !layout.has_message => return Err(trouble),
+            Err(_) => {}
+        }
+    }
+    let value = u16::try_from(value).ok();
+    let value = value.filter(|_| layout.has_message && address != 0);
+    value
+        .map(|value| Message::Settings(address, value))
+        .ok_or(Trouble::NoMessages)
+}
+
+impl<H: Hardware, C> Usb<H, C> {
     /// Does everything that can be done now, sets the alarm for the rest, and returns without
     /// waiting for any device. `signals` says why the program was woken. A call without a reason
     /// does no harm.
@@ -46,15 +348,861 @@ impl<H: Hardware, C: RootCalls> Usb<H, C> {
     /// # Errors
     /// [`End::Broken`], and the log has the reason already. After that, the program must end.
     pub fn handle(&mut self, signals: Signals) -> Result<(), End> {
-        let _ = signals;
-        Ok(())
+        let result = self.go_on(signals);
+        self.end(result)
     }
 
     /// Returns whether something has to happen later, but there is no clock. Then the program must
     /// call [`handle`](Self::handle) again after a while, also without a signal. Each call looks
     /// for a clock.
     #[must_use]
-    pub fn misses_clock(&self) -> bool {
+    pub const fn misses_clock(&self) -> bool {
+        !self.has_clock
+    }
+
+    /// Returns what the driver uses from outside.
+    pub const fn hardware(&mut self) -> &mut H {
+        &mut self.hardware
+    }
+
+    /// Writes the reason for the end to the log, if there is one.
+    fn end(&mut self, result: Result<(), Trouble>) -> Result<(), End> {
+        result.map_err(|trouble| {
+            self.log.error(&mut self.hardware, trouble);
+            trouble.end()
+        })
+    }
+
+    /// Does the same as [`handle`](Self::handle).
+    fn go_on(&mut self, signals: Signals) -> Result<(), Trouble> {
+        self.controller.check()?;
+        if signals.alarm || signals.clock_ended {
+            self.alarm = None;
+        }
+        if signals.clock_ended || !self.has_clock {
+            self.look_for_clock();
+        }
+        let mut has_found = false;
+        let mut is_done = false;
+        for _ in 0..ROUNDS {
+            if self.read_events()? {
+                has_found = true;
+            } else if signals.interrupt && !has_found && self.controller.thinks_of_reading() {
+                // The driver had read this event before the controller sent the interrupt for it.
+                // Now the controller waits for a sign that the driver has finished.
+                self.controller.has_read(self.events.address(&self.ram));
+                // Another one can have come before that.
+                has_found = true;
+            } else {
+                is_done = true;
+            }
+            self.advance()?;
+            if is_done {
+                break;
+            }
+        }
+        let now = self.hardware.now();
+        if self.has_clock {
+            let held = self.held();
+            self.typing.repeat(&mut self.hardware, now, held);
+        }
+        self.set_alarm(is_done);
+        Ok(())
+    }
+
+    /// Reads all events that have come, and returns whether there were any.
+    fn read_events(&mut self) -> Result<bool, Trouble> {
+        let mut has_found = false;
+        // As many as fit at once.
+        for _ in 0..Events::SIZE {
+            let Some(event) = self.events.next(&self.ram) else {
+                break;
+            };
+            has_found = true;
+            self.read_event(event)?;
+        }
+        if has_found {
+            self.controller.has_read(self.events.address(&self.ram));
+        }
+        Ok(has_found)
+    }
+
+    /// Notes what an event says.
+    ///
+    /// Each address and number in it is compared with what the driver remembers. One that belongs
+    /// to nothing is ignored: it can be a late one for a device that is gone.
+    fn read_event(&mut self, event: Event) -> Result<(), Trouble> {
+        // Tables 6-38, 6-43 and 6-45.
+        let [_, _, endpoint, slot] = event.control.to_le_bytes();
+        match event.control >> 10 & 0x3f {
+            JOB if event.control & HAS_NO_ADDRESS == 0 => {
+                self.read_job_event(event, slot, endpoint & 0x1f);
+                Ok(())
+            }
+            COMMAND => self.read_command_event(event, slot),
+            PORT => {
+                let [_, _, _, port, ..] = event.pointer.to_le_bytes();
+                self.look_at_port(port)
+            }
+            // After the ring was full, nobody knows what is missing.
+            CONTROLLER => self.look_at_all_ports(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads an event for an endpoint of a device.
+    fn read_job_event(&mut self, event: Event, slot: u8, endpoint: u8) {
+        let mut places = self.places.iter_mut().enumerate();
+        let Some((number, place)) = places.find(|(_, place)| place.slot == slot && slot != 0)
+        else {
+            return;
+        };
+        if place.control.index == endpoint {
+            if let Some(result) = place.control.finish(event) {
+                end_request(place, result);
+            }
+        } else if place.reports.index == endpoint
+            && let Some(result) = place.reports.finish(event)
+        {
+            self.read_report(number, result);
+        }
+    }
+
+    /// Reads a report, or the error that came instead.
+    fn read_report(&mut self, number: usize, result: Result<u16, Fault>) {
+        let Some(place) = self.places.get(number) else {
+            return;
+        };
+        let mut devices = self.devices.iter_mut();
+        let Some(device) = devices.find(|device| device.place == Some(number)) else {
+            return;
+        };
+        let path = device.path;
+        let errors = match &mut device.state {
+            State::Keyboard(keyboard) => &mut keyboard.errors,
+            State::Hub(hub) => &mut hub.errors,
+            _ => return,
+        };
+        let Ok(length) = result else {
+            *errors += 1;
+            if *errors >= MOST_ERRORS {
+                self.begin_anew(path);
+            }
+            return;
+        };
+        *errors = 0;
+        match &mut device.state {
+            State::Keyboard(keyboard) if usize::from(length) >= REPORT => {
+                let mut report = [0; REPORT];
+                place.report(&self.ram, &mut report);
+                let keys = keyboard.keys.after(report);
+                #[cfg(feature = "testing")]
+                crash_if_asked(report);
+                self.set_keys(path, keys);
+            }
+            State::Hub(hub) => {
+                // Section 11.12.4 of USB 2.0: one bit for each port, and bit 0 for the hub.
+                let mut bits = [0; 2];
+                let length = usize::from(length).min(bits.len());
+                place.report(&self.ram, bits.split_at_mut(length).0);
+                hub.unseen |= u16::from_le_bytes(bits) & (hub.ports | 1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads an event about a command.
+    fn read_command_event(&mut self, event: Event, slot: u8) -> Result<(), Trouble> {
+        let Some(command) = &mut self.command else {
+            return Ok(());
+        };
+        let result = if event.code == code::RING_STOPPED {
+            if !command.is_aborted {
+                return Ok(());
+            }
+            // Whatever the controller has not begun must not run later, with other contents of the
+            // RAM that it names.
+            self.controller.go_on_at(self.commands.position(&self.ram));
+            let command = *command;
+            self.command = None;
+            if command.is_over {
+                return Ok(());
+            }
+            return self.end_command(command, Err(Fault::Late), 0);
+        } else if event.pointer == command.entry && !command.is_over {
+            check(event.code)
+        } else {
+            return Ok(());
+        };
+        let result = if command.is_aborted {
+            // The ring stops behind it, and tells that.
+            command.is_over = true;
+            result.map_err(|_| Fault::Late)
+        } else {
+            result
+        };
+        let command = *command;
+        if !command.is_aborted {
+            self.command = None;
+        }
+        self.end_command(command, result, slot)
+    }
+
+    /// Notes how a command has ended.
+    fn end_command(
+        &mut self,
+        command: Command,
+        result: Result<(), Fault>,
+        slot: u8,
+    ) -> Result<(), Trouble> {
+        let order = command.order;
+        let is_wrong = slot == 0
+            || slot > self.controller.slots.min(PLACES)
+            || self.places.iter().any(|place| place.slot == slot);
+        let Some(place) = self.places.get_mut(command.place) else {
+            return Ok(());
+        };
+        match order {
+            Order::TakeSlot if result.is_ok() => {
+                if is_wrong {
+                    return Err(Trouble::WrongSlot(slot));
+                }
+                place.slot = slot;
+            }
+            Order::LeaveSlot => {
+                match (result, place.usage) {
+                    (Ok(()) | Err(Fault::Code(code::NO_SLOT)), _) => {
+                        // Section 4.6.4 wants this only now.
+                        self.ram.write_long(LISTS, 8 * u16::from(place.slot), 0);
+                        place.slot = 0;
+                    }
+                    (_, Use::Leaving(refusals)) if refusals + 1 < MOST_REFUSALS => {
+                        place.usage = Use::Leaving(refusals + 1);
+                    }
+                    _ => return Err(Trouble::NotForgotten),
+                }
+                return Ok(());
+            }
+            Order::SetAddress => {
+                place.control.flow = match (result, place.translator) {
+                    (Ok(()), _) => Flow::Idle,
+                    // Section 4.6.5 wants it for this command too.
+                    (Err(_), Some(_)) => Flow::Forget,
+                    (Err(_), None) => Flow::Off,
+                };
+            }
+            Order::AddReports if result.is_ok() => place.reports.flow = Flow::Idle,
+            Order::TakeSlot | Order::SetPacketSize | Order::AddReports => {}
+            Order::Reset(side) | Order::Stop(side) => {
+                let next = place.after_stop(side);
+                if !place.pipe(side).has_stopped(result, next) {
+                    place.pipe(side).flow = Flow::Move;
+                    place.is_broken = true;
+                }
+                return Ok(());
+            }
+            Order::Move(side) => {
+                place.pipe(side).flow = Flow::Idle;
+                place.is_broken |= result.is_err();
+                return Ok(());
+            }
+        }
+        // If the device is gone, nobody waits for this any more.
+        if place.work == Work::Order(order) {
+            place.work = Work::Done(result.map(|()| 0));
+        }
+        Ok(())
+    }
+
+    /// Does everything that can be done now.
+    fn advance(&mut self) -> Result<(), Trouble> {
+        // Each step is one that only an event or the time makes possible again. So this ends.
+        while self.advance_once()? {}
+        Ok(())
+    }
+
+    /// Looks once at everything, and returns whether something has changed.
+    fn advance_once(&mut self) -> Result<bool, Trouble> {
+        let now = self.hardware.now();
+        let mut has_changed = self.watch_command(now)?;
+        for number in 0..self.places.len() {
+            has_changed |= self.tend_place(number, now);
+        }
+        // Devices can go meanwhile. Then another one is skipped until the next look.
+        let mut number = 0;
+        while let Some(device) = self.devices.get(number).copied() {
+            has_changed |= self.tend_device(device, now)?;
+            number += 1;
+        }
+        has_changed |= self.choose_next(now);
+        has_changed |= self.send_command(now);
+        Ok(has_changed)
+    }
+
+    /// Returns whether there is a clock, as far as the driver knows.
+    pub(crate) const fn has_clock(&self) -> bool {
+        self.has_clock
+    }
+
+    /// Returns how many keyboards and hubs work.
+    pub(crate) fn count_in_use(&self) -> usize {
+        let devices = self.devices.iter();
+        let is_in_use =
+            |device: &&Device| matches!(device.state, State::Keyboard(_) | State::Hub(_));
+        devices.filter(is_in_use).count()
+    }
+
+    /// Returns whether a time is over. Without a clock, none is.
+    pub(crate) const fn is_over(&self, timer: Timer, now: u64) -> bool {
+        self.has_clock && timer.is_over(now)
+    }
+
+    /// Gives up a command that takes too long.
+    fn watch_command(&mut self, now: u64) -> Result<bool, Trouble> {
+        let Some(command) = self.command else {
+            return Ok(false);
+        };
+        if !self.is_over(command.timer, now) {
+            return Ok(false);
+        }
+        if command.is_aborted {
+            return Err(Trouble::Hangs);
+        }
+        self.controller.abort();
+        self.command = Some(Command {
+            timer: Timer::new(now, ABORT_TIME),
+            is_aborted: true,
+            ..command
+        });
+        Ok(true)
+    }
+
+    /// Does what the endpoints of a device need, apart from commands.
+    fn tend_place(&mut self, number: usize, now: u64) -> bool {
+        let has_clock = self.has_clock;
+        let has_command = self
+            .command
+            .is_some_and(|command| command.place == number && !command.is_over);
+        let Some(place) = self.places.get(number) else {
+            return false;
+        };
+        let has_hub = place.translator.is_some_and(|translator| {
+            let hub = self.device(translator.hub);
+            hub.is_some_and(|hub| matches!(hub.state, State::Hub(_)))
+        });
+        let Some(place) = self.places.get_mut(number) else {
+            return false;
+        };
+        if let Flow::Busy(job) = place.control.flow
+            && let Some(timer) = job.timer
+            && has_clock
+            && timer.is_over(now)
+        {
+            place.control.give_up();
+            end_request(place, Err(Fault::Late));
+            return true;
+        }
+        if matches!(place.control.flow, Flow::Forget) && !has_hub {
+            place.control.flow = Flow::Move;
+            return true;
+        }
+        let is_waiting_for_hub = matches!(place.control.flow, Flow::Forget);
+        if place.is_leaving() && place.slot == 0 && !has_command && !is_waiting_for_hub {
+            place.usage = Use::Free;
+            return true;
+        }
+        if place.usage == Use::Taken
+            && matches!(place.reports.flow, Flow::Resume)
+            && place.control.is_idle()
+            && place.work == Work::None
+        {
+            // Bit 7 is the direction (section 9.3.4 of USB 2.0).
+            let request = Request::clear_halt(place.reports.index >> 1 | 0x80);
+            place.is_resuming = true;
+            self.send_request(number, request, now);
+            return true;
+        }
         false
+    }
+
+    /// Does what a device needs. Returns whether something has changed.
+    fn tend_device(&mut self, device: Device, now: u64) -> Result<bool, Trouble> {
+        let path = device.path;
+        let is_broken = self.place_of(&device).is_some_and(|place| place.is_broken);
+        match device.state {
+            State::New(timer) if self.is_over(timer, now) => {
+                if let Some((hub, port)) = path.hub() {
+                    self.change(path, |device| device.state = State::Checked);
+                    self.change_hub(hub, |hub| hub.unseen |= 1 << port);
+                } else {
+                    self.look_at_port(path.root())?;
+                    self.change(path, |found| {
+                        // If it was pulled out meanwhile, this is another one.
+                        if found.order == device.order {
+                            found.state = State::Waiting;
+                        }
+                    });
+                }
+                return Ok(true);
+            }
+            State::New(_) | State::Checked | State::Waiting | State::Ignored(_) => {
+                if device.is_on && path.hub().is_none() {
+                    self.controller.disable_port(path.root());
+                    self.change(path, |device| device.is_on = false);
+                    return Ok(true);
+                }
+            }
+            State::Preparing(_) if is_broken => {
+                self.fail(path, Fault::Stuck);
+                return Ok(true);
+            }
+            State::Preparing(preparing) => return Ok(self.prepare(device, preparing, now)),
+            State::Keyboard(_) | State::Hub(_) if is_broken => {
+                self.begin_anew(path);
+                return Ok(true);
+            }
+            State::Keyboard(keyboard) => {
+                return Ok(self.wait_for_report(&device, keyboard.endpoint.report_size()));
+            }
+            State::Hub(hub) => return Ok(self.tend_hub(device, hub, now)),
+        }
+        Ok(false)
+    }
+
+    /// Asks a device for its next report, if its endpoint has nothing to do.
+    pub(crate) fn wait_for_report(&mut self, device: &Device, length: u16) -> bool {
+        let place = device.place.and_then(|number| self.places.get_mut(number));
+        let Some(place) = place.filter(|place| place.reports.is_idle()) else {
+            return false;
+        };
+        let buffer = place.report_buffer(&self.ram);
+        place.reports.wait_for_report(&self.ram, buffer, length);
+        self.controller.ring(place.slot, place.reports.index);
+        true
+    }
+
+    /// Sends a request to the device with this place. Its endpoint 0 is idle.
+    pub(crate) fn send_request(&mut self, number: usize, request: Request, now: u64) {
+        let Some(place) = self.places.get_mut(number) else {
+            return;
+        };
+        let buffer = place.answers(&self.ram);
+        let timer = Timer::new(now, COMMAND_TIME);
+        place.control.ask(&self.ram, request, buffer, timer);
+        if !place.is_resuming {
+            place.work = Work::Request;
+        }
+        self.controller.ring(place.slot, place.control.index);
+    }
+
+    /// Gives the controller the next command, if it has none. All places take turns.
+    fn send_command(&mut self, now: u64) -> bool {
+        if self.command.is_some() {
+            return false;
+        }
+        let count = self.places.len();
+        let numbers = (self.turn..count).chain(0..self.turn);
+        let orders = numbers.filter_map(|number| {
+            let order = self.places.get(number)?.next_order()?;
+            Some((number, order))
+        });
+        let Some((number, order)) = { orders }.next() else {
+            return false;
+        };
+        self.turn = (number + 1) % count;
+        let Some(entry) = self.command_entry(number, order) else {
+            return false;
+        };
+        let [entry] = self.commands.push(&self.ram, [entry]);
+        self.controller.ring(0, 0);
+        self.command = Some(Command {
+            place: number,
+            order,
+            entry,
+            timer: Timer::new(now, COMMAND_TIME),
+            is_aborted: false,
+            is_over: false,
+        });
+        true
+    }
+
+    /// Writes down what a command needs, and returns its entry (section 6.4.3).
+    fn command_entry(&mut self, number: usize, order: Order) -> Option<[u32; 4]> {
+        let input = Input {
+            frame: INPUT,
+            size: self.controller.context_size(),
+        };
+        let device = self
+            .devices
+            .iter()
+            .find(|device| device.place == Some(number));
+        let place = self.places.get(number)?;
+        let to_slot = u32::from(place.slot) << 24;
+        let with_input = |kind| entry(self.ram.address(INPUT, 0), 0, kind | to_slot);
+        let pipe = |side| match side {
+            Side::Control => &place.control,
+            Side::Reports => &place.reports,
+        };
+        let to_pipe = |side| u32::from(pipe(side).index) << 16 | to_slot;
+        Some(match order {
+            Order::TakeSlot => {
+                let ports = self.controller.ports_with(device?.path.root());
+                let kind = ports.map_or(0, |ports| ports.slot_type);
+                [0, 0, 0, TAKE_SLOT | kind << 16]
+            }
+            Order::LeaveSlot => [0, 0, 0, LEAVE_SLOT | to_slot],
+            Order::SetAddress => {
+                let facts = self.facts(device?);
+                input.describe_device(&self.ram, place, facts);
+                let context = place.clear_context(&self.ram);
+                let list_place = 8 * u16::from(place.slot);
+                self.ram.write_long(LISTS, list_place, context);
+                with_input(SET_ADDRESS)
+            }
+            Order::SetPacketSize => {
+                let facts = self.facts(device?);
+                input.describe_packets(&self.ram, place, facts.packet);
+                with_input(CHANGE_DEVICE)
+            }
+            Order::AddReports => {
+                let State::Preparing(preparing) = device?.state else {
+                    return None;
+                };
+                let plan = preparing.plan?;
+                let facts = self.facts(device?);
+                input.describe_reports(&self.ram, place, facts, plan.endpoint, plan.hub);
+                with_input(ADD_ENDPOINT)
+            }
+            Order::Reset(side) => [0, 0, 0, RESET_ENDPOINT | to_pipe(side)],
+            Order::Stop(side) => [0, 0, 0, STOP_ENDPOINT | to_pipe(side)],
+            Order::Move(side) => {
+                let position = pipe(side).ring.position(&self.ram);
+                entry(position, 0, MOVE_ENDPOINT | to_pipe(side))
+            }
+        })
+    }
+
+    /// Looks at a port of the controller, if it speaks USB 2.
+    fn look_at_port(&mut self, port: u8) -> Result<(), Trouble> {
+        if self.controller.ports_with(port).is_some() {
+            let look = self.controller.look(port)?;
+            self.see(Path::new(port), look);
+        }
+        Ok(())
+    }
+
+    /// Looks at all ports of the controller that speak USB 2.
+    fn look_at_all_ports(&mut self) -> Result<(), Trouble> {
+        for port in self.controller.all_ports() {
+            self.look_at_port(port)?;
+        }
+        Ok(())
+    }
+
+    /// Notes how a port is, of the controller or of a hub.
+    pub(crate) fn see(&mut self, path: Path, look: Look) {
+        if look.has_changed || !look.is_connected {
+            self.forget(path);
+        }
+        if !look.is_connected {
+            return;
+        }
+        let Some(device) = self.device(path) else {
+            let order = self.next_order();
+            let timer = Timer::new(self.hardware.now(), STAY_TIME);
+            self.devices.push(Device {
+                path,
+                order,
+                failures: 0,
+                state: State::New(timer),
+                place: None,
+                speed: Speed::Full,
+                names: Names::default(),
+                is_on: false,
+                is_known: false,
+            });
+            return;
+        };
+        match device.state {
+            State::Checked => self.change(path, |device| device.state = State::Waiting),
+            State::Preparing(preparing) => self.see_prepared(path, preparing, look),
+            // The port has switched itself off after an error (section 4.19.1.1.6, and section
+            // 11.8.1 of USB 2.0).
+            State::Keyboard(_) | State::Hub(_) if !look.is_enabled => self.begin_anew(path),
+            _ => {}
+        }
+    }
+
+    /// Returns the number for a device that goes to the end of the row.
+    fn next_order(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
+    /// Returns the device at a port.
+    pub(crate) fn device(&self, path: Path) -> Option<&Device> {
+        self.devices.iter().find(|device| device.path == path)
+    }
+
+    /// Changes the device at a port, if there is one.
+    pub(crate) fn change(&mut self, path: Path, change: impl FnOnce(&mut Device)) {
+        let mut devices = self.devices.iter_mut();
+        if let Some(device) = devices.find(|device| device.path == path) {
+            change(device);
+        }
+    }
+
+    /// Returns the place of a device.
+    pub(crate) fn place_of(&self, device: &Device) -> Option<&Place> {
+        device.place.and_then(|number| self.places.get(number))
+    }
+
+    /// Takes the place from a device. The controller forgets the device as soon as possible.
+    fn leave_place(&mut self, path: Path) {
+        let mut number = None;
+        self.change(path, |device| number = device.place.take());
+        if let Some(place) = number.and_then(|number| self.places.get_mut(number)) {
+            place.leave();
+        }
+    }
+
+    /// Forgets a device that was pulled out, and all behind it.
+    fn forget(&mut self, path: Path) {
+        while let Some(device) = self.last_behind(path) {
+            self.let_go(device.path);
+            self.leave_place(device.path);
+            self.devices.retain(|other| other.path != device.path);
+            if device.is_known {
+                self.write(device.path, false, format_args!("gone"));
+            }
+        }
+    }
+
+    /// Returns a device that is here or behind, and behind which there is none.
+    fn last_behind(&self, path: Path) -> Option<Device> {
+        let devices = self.devices.iter();
+        let devices = devices.filter(|device| device.path.is_at_or_behind(path));
+        devices.max_by_key(|device| device.path.route()).copied()
+    }
+
+    /// Lets go of all keys of a keyboard.
+    fn let_go(&mut self, path: Path) {
+        self.set_keys(path, Keys::default());
+    }
+
+    /// Begins with a device that did work as if it were new. It goes to the end of the row.
+    pub(crate) fn begin_anew(&mut self, path: Path) {
+        for port in 1..=LAST_PORT {
+            if let Some(path) = path.behind(port) {
+                self.forget(path);
+            }
+        }
+        self.let_go(path);
+        self.put_away(path, State::Waiting);
+        self.change(path, |device| device.failures = 0);
+    }
+
+    /// Ends an attempt that has failed. After too many, the device is ignored.
+    pub(crate) fn fail(&mut self, path: Path, fault: Fault) {
+        let mut failures = 0;
+        self.change(path, |device| {
+            device.failures += 1;
+            failures = device.failures;
+        });
+        if failures < MOST_FAILURES {
+            self.put_away(path, State::Waiting);
+            return;
+        }
+        self.put_away(path, State::Ignored(false));
+        self.change(path, |device| device.is_known = false);
+        let text = format_args!("the device does not work: {fault}");
+        self.write(path, true, text);
+    }
+
+    /// Takes the place from a device, and gives it another state, at the end of the row.
+    pub(crate) fn put_away(&mut self, path: Path, state: State) {
+        self.leave_place(path);
+        let order = self.next_order();
+        self.change(path, |device| {
+            device.state = state;
+            device.order = order;
+        });
+    }
+
+    /// Writes a line about a device to the log.
+    pub(crate) fn write(&mut self, path: Path, is_warning: bool, text: fmt::Arguments<'_>) {
+        self.log.device(&mut self.hardware, is_warning, path, text);
+    }
+
+    /// Returns the bits of all modifiers that are held down on any keyboard.
+    fn held(&self) -> u8 {
+        self.devices.iter().fold(0, |held, device| {
+            held | match device.state {
+                State::Keyboard(keyboard) => keyboard.keys.modifiers,
+                _ => 0,
+            }
+        })
+    }
+
+    /// Tells the keyboard server what has changed on a keyboard. Does nothing if the device is
+    /// none.
+    fn set_keys(&mut self, path: Path, new: Keys) {
+        let Some(State::Keyboard(old)) = self.device(path).map(|device| device.state) else {
+            return;
+        };
+        for change in old.keys.changes(new) {
+            let bit = modifier_bit(change.usage);
+            self.change_keys(path, |keys| {
+                if change.is_down {
+                    keys.modifiers |= bit;
+                } else {
+                    keys.modifiers &= !bit;
+                }
+            });
+            let held = self.held();
+            self.typing.tell(&mut self.hardware, path, change, held);
+        }
+        self.change_keys(path, |keys| *keys = new);
+    }
+
+    /// Changes which keys of a keyboard are held down.
+    fn change_keys(&mut self, path: Path, change: impl FnOnce(&mut Keys)) {
+        self.change(path, |device| {
+            if let State::Keyboard(keyboard) = &mut device.state {
+                change(&mut keyboard.keys);
+            }
+        });
+    }
+
+    /// Calls this for each time that is running.
+    fn each_timer(&mut self, mut change: impl FnMut(&mut Timer)) {
+        for device in &mut self.devices {
+            match &mut device.state {
+                State::New(timer) => change(timer),
+                State::Preparing(preparing) => {
+                    change(&mut preparing.timer);
+                    if let Some(timer) = preparing.step.timer() {
+                        change(timer);
+                    }
+                }
+                State::Hub(hub) => {
+                    if let Some(timer) = &mut hub.power_timer {
+                        change(timer);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for place in &mut self.places {
+            if let Flow::Busy(job) = &mut place.control.flow
+                && let Some(timer) = &mut job.timer
+            {
+                change(timer);
+            }
+        }
+        if let Some(command) = &mut self.command {
+            change(&mut command.timer);
+        }
+        if let Some(timer) = self.typing.timer() {
+            change(timer);
+        }
+    }
+
+    /// Returns when the next time is over.
+    fn next_time(&mut self) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        self.each_timer(|timer| {
+            let end = timer.end();
+            next = Some(next.map_or(end, |next| next.min(end)));
+        });
+        next
+    }
+
+    /// Tries to use the clock that runs now. If there is one, everything gets its full time again,
+    /// because the old one could have ended long ago.
+    fn look_for_clock(&mut self) {
+        let now = self.hardware.now();
+        self.each_timer(|timer| timer.restart(now));
+        self.has_clock = true;
+        self.alarm = None;
+        self.set_alarm(true);
+    }
+
+    /// Sets the alarm for the time that is over next, unless one comes early enough anyway.
+    /// `is_done` is `false` if there can be more events. Then it comes at once.
+    fn set_alarm(&mut self, is_done: bool) {
+        let now = self.hardware.now();
+        let next = if is_done { self.next_time() } else { Some(now) };
+        let Some(next) = next else {
+            // Nothing needs a clock.
+            self.has_clock = true;
+            return;
+        };
+        if !self.has_clock || self.alarm.is_some_and(|alarm| alarm <= next) {
+            return;
+        }
+        // An alarm that comes a moment too early would only be followed by another one.
+        let time = next.saturating_sub(now).div_ceil(1_000).max(1);
+        let time = u32::try_from(time).unwrap_or(u32::MAX);
+        self.has_clock = self.hardware.set_alarm(time);
+        self.alarm = self
+            .has_clock
+            .then(|| now.saturating_add(u64::from(time) * 1_000));
+    }
+
+    /// Chooses the next device to get ready, if none is.
+    fn choose_next(&mut self, now: u64) -> bool {
+        if self.count_in_use() < MOST_IN_USE {
+            for device in &mut self.devices {
+                if let State::Ignored(true) = device.state {
+                    device.state = State::Waiting;
+                    device.failures = 0;
+                }
+            }
+        }
+        // Only one device may be in between, or on without being used: two of them could hear the
+        // same request.
+        let is_in_the_way = |device: &Device| match device.state {
+            State::Preparing(_) => true,
+            State::Keyboard(_) | State::Hub(_) => false,
+            _ => device.is_on,
+        };
+        let has_place = self.places.iter().any(|place| place.usage == Use::Free);
+        if !self.has_clock || !has_place || self.devices.iter().any(is_in_the_way) {
+            return false;
+        }
+        let waiting = self.devices.iter_mut();
+        let waiting = waiting.filter(|device| matches!(device.state, State::Waiting));
+        let Some(device) = waiting.min_by_key(|device| device.order) else {
+            return false;
+        };
+        device.state = State::Preparing(Preparing::new(now));
+        true
+    }
+}
+
+/// Notes that a request is over.
+fn end_request(place: &mut Place, result: Result<u16, Fault>) {
+    if place.is_resuming {
+        // If the device has refused, the next report fails too, and that counts.
+        place.is_resuming = false;
+        place.reports.flow = Flow::Move;
+    } else if place.work == Work::Request {
+        place.work = Work::Done(result);
+    }
+}
+
+/// Panics if Ctrl, Alt, Shift and F12 are held down together. So a test of the whole system can
+/// see what `init` does then.
+#[cfg(feature = "testing")]
+#[expect(clippy::panic, reason = "the test asks for a crash")]
+fn crash_if_asked(report: [u8; REPORT]) {
+    /// The left and the right one of each of the three keys.
+    const BITS: [u8; 3] = [0x11, 0x22, 0x44];
+    /// The key F12.
+    const F12: u8 = 0x45;
+    let [bits, _, keys @ ..] = report;
+    if BITS.iter().all(|both| bits & both != 0) && keys.contains(&F12) {
+        panic!("somebody has pressed Ctrl, Alt, Shift and F12");
     }
 }
