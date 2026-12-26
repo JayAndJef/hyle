@@ -254,7 +254,7 @@ fn a_reset_alone_can_wait_longer() {
     ] {
         let (found, _, parts) = start(|world| {
             world.disk.capabilities |= 255 << 24;
-            // An earlier driver has just switched it on.
+            // An earlier driver has switched it on.
             world.disk.leave(SWITCHED_ON, 0, Some(on * SECOND));
             world.disk.reset_takes = off * SECOND;
             world.settings.reset = true;
