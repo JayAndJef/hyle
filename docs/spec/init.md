@@ -84,11 +84,11 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 
 ### USB controllers
 
-`init` asks [`pci`](pci.md#next_device) for every device of the class `0x0c_0330`, which is a USB controller with xHCI. It uses the first ones in the order of their places, as many as `usb.interrupts` has numbers. That is 4 if nothing is set, and never more. The log says if there are others.
+`init` asks [`pci`](pci.md#next_device) for every device of the class `0x0c_0330`, which is a USB controller with xHCI. It uses the first ones in the order of their places, as many as `usb.interrupts` has numbers. That is 8 if nothing is set, and never more. The log says if there are others.
 
-- **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`.
-- **They share the time.** Each driver gets the same part of `usb.time`, rounded down, but at least 1.
-- **Nobody waits for them.** `init` starts them right after `pci`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
+- **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`. It tells the driver both numbers with [`number` and `interrupt`](usb.md#settings).
+- **They share time and memory.** Each driver gets the same part of `usb.time` and of `usb.memory`, rounded down, and at most 400 Pages.
+- **Nobody waits for them.** `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
 - **If one cannot be started,** the log says why, and everything else goes on.
 
 ## When a program ends
@@ -99,7 +99,7 @@ Whatever depends on it is stopped first, together with all that it has started. 
 |---|---|
 | `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
 | `pci` | `disk` and all `usb`, because nobody can switch their devices off otherwise |
-| `usb/1` to `usb/4` | Nobody. The keys of its keyboards count as let go |
+| `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go |
 | `disk` | Nobody. `files` [connects again](files.md#where-files-are-kept) at its next request |
 | `files` | All shells. The files on the disk stay, and those in RAM are gone. `/bin` is filled again |
 | `pipes` | All shells. If it is left stopped, see below, they start again without it |
@@ -117,7 +117,12 @@ Whatever depends on it is stopped first, together with all that it has started. 
 3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until a later reset works, or until `nvme` ends with 0 or 2 after a look at this disk, because it has reset the disk then too.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
-**After the end of a driver for USB,** `init` goes through the same four steps for its controller, with two differences. The reset has 10 seconds instead of 30. And if the driver has ended with [the code 2](usb.md#how-it-ends), `init` only calls `take_back`, leaves it stopped, and writes that to the log: another attempt would end in the same way. Every other end counts as a crash.
+**After the end of a driver for USB,** `init` goes through the same four steps for its controller, with these differences:
+
+- The reset has 10 seconds instead of 30.
+- **If the reset fails, `init` leaves this driver stopped** until the computer restarts, and writes that to the log. Otherwise a broken controller could use up all [the places for drivers](process-server.md#give_device), which the disk needs too.
+- If the driver has ended with [the code 2](usb.md#how-it-ends), `init` calls `take_back`, leaves it stopped, and writes that to the log: another attempt would end in the same way. It also calls `device_is_off`, if no earlier driver of this controller has crashed since the last reset that worked. Otherwise it does the reset first.
+- Every other end counts as a crash.
 
 **`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else, also before `usb`.
 
