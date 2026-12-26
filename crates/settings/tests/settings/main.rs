@@ -71,7 +71,7 @@ fn table() -> [Program<'static>; 12] {
             memory: Memory::Pages(1_600),
             lowest_time: 8,
             interrupts: Interrupts::range(129, 136).unwrap(),
-            ..server("usb", 55, 20, &["log", "clock", "pci", "keyboard"])
+            ..server("usb", 54, 20, &["log", "clock", "pci", "keyboard"])
         },
         Program {
             memory: share(2),

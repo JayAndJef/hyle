@@ -327,9 +327,6 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             init.note("the firmware names no PCI devices, so files are in RAM and will be lost");
             init.give_up(Program::Pci);
             init.give_up(Program::Disk);
-            for number in UsbNumber::ALL {
-                init.give_up(Program::Usb(number));
-            }
         }
         Ok(init)
     }
@@ -654,8 +651,6 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 // `start_disk` has waited for it. `files` can also do without.
                 Program::Disk => self.is_still_there(program) || self.is_given_up(program),
                 Program::Files => self.prepare_files(),
-                // Nobody waits for it. But a reset takes a while, and the disk comes first.
-                Program::Usb(_) => self.has_everybody(),
                 // The lines of the kernel come before anything else starts.
                 Program::Log => self.await_all(&[Program::Log]),
                 _ => true,
