@@ -11,9 +11,11 @@ use ktest::say;
 use crate::kit::{DATA, HIGHEST, Kit, SPACE};
 
 /// All interrupts.
-const INTERRUPTS: SlotName = SlotName::own(BootInfo::INTERRUPTS);
+pub const INTERRUPTS: SlotName = SlotName::own(BootInfo::INTERRUPTS);
 /// All I/O ports.
-const PORTS: SlotName = SlotName::own(BootInfo::PORTS);
+pub const PORTS: SlotName = SlotName::own(BootInfo::PORTS);
+/// The places of all devices.
+pub const PLACES: SlotName = SlotName::own(BootInfo::DEVICES);
 
 /// The interrupt of the old PC timer. In QEMU it arrives on line 2.
 const PIT: u64 = 0;
@@ -45,7 +47,7 @@ pub fn run(info: &BootInfo) {
 }
 
 /// Ends the test with an error that must not happen.
-fn fail<T>(error: Error) -> T {
+pub fn fail<T>(error: Error) -> T {
     panic!("unexpected error {error:?}")
 }
 
@@ -338,7 +340,7 @@ fn fast_device() {
 }
 
 /// Reads four bytes of the configuration of a PCI device in the first group.
-fn pci_read(device: u64, offset: u64) -> u64 {
+pub fn pci_read(device: u64, offset: u64) -> u64 {
     pci_select(device, offset);
     kernel::port_in(PORTS, 0xcfc, 4).unwrap_or_else(fail)
 }
@@ -415,7 +417,7 @@ fn screen(info: &BootInfo) {
 }
 
 /// Takes back everything that was made from device memory.
-fn end_device_pages(info: &BootInfo) {
+pub fn end_device_pages(info: &BootInfo) {
     let first = u64::from(BootInfo::FIRST_UNTYPED) + info.untyped_count;
     for index in 0..info.device_count {
         assert_eq!(kernel::revoke(SlotName::from_raw(first + index)), Ok(()));
@@ -434,41 +436,141 @@ mod register {
     pub const RAISE: u64 = 0x60;
     /// Clears reasons.
     pub const CLEAR: u64 = 0x64;
+    /// From where the device copies.
+    pub const SOURCE: u64 = 0x80;
+    /// To where it copies.
+    pub const TARGET: u64 = 0x88;
+    /// How many bytes it copies.
+    pub const LENGTH: u64 = 0x90;
+    /// Starts to copy, and says whether it is done.
+    pub const START: u64 = 0x98;
 }
 
-/// A mapped device.
-struct Edu(u64);
+/// The buffer of `edu`, as it names it itself. It has 4,096 bytes.
+const BUFFER: u64 = 0x4_0000;
+
+/// The device `edu`.
+pub struct Edu {
+    /// Where its registers are mapped.
+    registers: u64,
+    /// Where the processor would find them without page tables.
+    start: u64,
+    /// Its number on the first bus.
+    device: u64,
+}
 
 impl Edu {
+    /// Finds the device and maps its registers. The caller takes back the Pages with
+    /// [`end_device_pages`].
+    pub fn find(kit: &mut Kit, info: &BootInfo) -> Self {
+        let found = (0..32).find(|device| pci_read(*device, 0) == 0x11e8_1234);
+        assert!(found.is_some(), "QEMU has no `edu`");
+        let device = found.unwrap_or(0);
+        // Lets the device answer to accesses to its memory, and access RAM itself. It sends
+        // its messages in that way.
+        pci_write(device, 4, pci_read(device, 4) | 1 << 1 | 1 << 2);
+        let start = pci_read(device, 0x10) & !0xf;
+        let page = device_page(kit, info, start);
+        let registers = kit.address(1);
+        kit.map(page, SPACE, registers, rights::READ | rights::WRITE);
+        Self {
+            registers,
+            start,
+            device,
+        }
+    }
+
+    /// Returns its place, as the kernel names it.
+    pub const fn place(&self) -> u64 {
+        self.device << 3
+    }
+
+    /// Lets the device interrupt for this reason.
+    pub fn raise(&self, reason: u32) {
+        self.write(register::RAISE, reason);
+    }
+
+    /// Clears a reason.
+    pub fn clear(&self, reason: u32) {
+        self.write(register::CLEAR, reason);
+    }
+
+    /// Lets the device interrupt by writing this value to this address.
+    pub fn use_messages(&self, address: u64, value: u64) {
+        let device = self.device;
+        let place = find_message_settings(device);
+        pci_write(device, place + 4, address);
+        pci_write(device, place + 8, address >> 32);
+        pci_write(device, place + 12, value);
+        // Bit 16 of these four bytes switches messages on, and the line off.
+        pci_write(device, place, pci_read(device, place) | 1 << 16);
+    }
+
+    /// Lets the device use its line again.
+    pub fn use_line(&self) {
+        let place = find_message_settings(self.device);
+        let settings = pci_read(self.device, place);
+        pci_write(self.device, place, settings & !(1 << 16));
+    }
+
+    /// Lets the device write the first `len` bytes of its buffer to an address, and waits
+    /// until it has done that.
+    ///
+    /// # Safety
+    /// Whatever the device reaches at this address must belong to the caller, who holds no
+    /// reference to it.
+    pub unsafe fn copy_to(&self, address: u64, len: u64) {
+        // Bit 1 means "out of the buffer".
+        self.copy(BUFFER, address, len, 1 << 1);
+    }
+
+    /// Lets the device read `len` bytes from an address into its buffer, and waits.
+    ///
+    /// # Safety
+    /// As for [`Edu::copy_to`].
+    pub unsafe fn copy_from(&self, address: u64, len: u64) {
+        self.copy(address, BUFFER, len, 0);
+    }
+
+    /// Lets the device copy, and waits. QEMU takes a tenth of a second for that.
+    fn copy(&self, source: u64, target: u64, len: u64, direction: u64) {
+        let start = self.wide(register::START);
+        for (register, value) in [
+            (register::SOURCE, source),
+            (register::TARGET, target),
+            (register::LENGTH, len),
+            (register::START, direction | 1),
+        ] {
+            // SAFETY: `find` has mapped the registers there. The callers of `copy_to` and
+            // `copy_from` answer for what the device does.
+            unsafe { self.wide(register).write_volatile(value) };
+        }
+        // SAFETY: as above, and reading changes nothing.
+        while unsafe { start.read_volatile() } & 1 != 0 {}
+    }
+
+    /// Returns where a register of eight bytes is mapped.
+    const fn wide(&self, register: u64) -> *mut u64 {
+        (self.registers + register) as *mut u64
+    }
+
     /// Reads a register.
     fn read(&self, register: u64) -> u32 {
-        // SAFETY: `edu` has mapped the device there.
-        unsafe { ((self.0 + register) as *const u32).read_volatile() }
+        // SAFETY: `find` has mapped the registers there.
+        unsafe { ((self.registers + register) as *const u32).read_volatile() }
     }
 
     /// Writes a register.
     fn write(&self, register: u64, value: u32) {
-        // SAFETY: as above. Nothing here lets the device write to RAM.
-        unsafe { ((self.0 + register) as *mut u32).write_volatile(value) };
+        // SAFETY: as above. The registers of four bytes do not let the device access RAM.
+        unsafe { ((self.registers + register) as *mut u32).write_volatile(value) };
     }
 }
 
-/// Finds the device `edu`, maps its registers, and receives its interrupts, first
-/// over a line and then as messages.
+/// Receives the interrupts of `edu`, first over a line and then as messages.
 fn edu(info: &BootInfo) {
     let mut kit = Kit::new();
-    let found = (0..32).find(|device| pci_read(*device, 0) == 0x11e8_1234);
-    assert!(found.is_some(), "QEMU has no `edu`");
-    let device = found.unwrap_or(0);
-    // Lets the device answer to accesses to its memory, and write to memory itself.
-    // It sends its messages in that way.
-    pci_write(device, 4, pci_read(device, 4) | 1 << 1 | 1 << 2);
-    let start = pci_read(device, 0x10) & !0xf;
-    let page = device_page(&mut kit, info, start);
-    let address = kit.address(1);
-    let read_and_write = rights::READ | rights::WRITE;
-    kit.map(page, SPACE, address, read_and_write);
-    let edu = Edu(address);
+    let edu = Edu::find(&mut kit, info);
     assert_eq!(edu.read(register::IDENTITY) & 0xffff, 0xed);
     edu.write(register::OPPOSITE, 0x1234_5678);
     assert_eq!(edu.read(register::OPPOSITE), !0x1234_5678);
@@ -482,16 +584,19 @@ fn edu(info: &BootInfo) {
 
     let number = 130;
     assert_eq!(kernel::bind(INTERRUPTS, number, notification.raw()), Ok(()));
-    let (target, value) = kernel::message_of(INTERRUPTS, number).unwrap_or_else(fail);
-    let place = find_message_settings(device);
-    pci_write(device, place + 4, target);
-    pci_write(device, place + 8, target >> 32);
-    pci_write(device, place + 12, value);
-    // Bit 16 of these four bytes switches messages on, and the line off.
-    pci_write(device, place, pci_read(device, place) | 1 << 16);
+    if info.iommu != 0 {
+        // Only a connected device can send messages. It needs no RAM for that.
+        let space = kit.object(object::DEVICE_SPACE, 0);
+        let connected = kernel::connect_device(PLACES, edu.place(), space.raw());
+        assert_eq!(connected, Ok(()));
+    }
+    let message = kernel::message_of(INTERRUPTS, number, PLACES, edu.place());
+    let (target, value) = message.unwrap_or_else(fail);
+    edu.use_messages(target, value);
     serve_some(&edu, notification, number);
-    pci_write(device, place, pci_read(device, place) & !(1 << 16));
+    edu.use_line();
     assert_eq!(kernel::bind(INTERRUPTS, number, 0), Ok(()));
+    let start = edu.start;
     say!("ktest: edu at {start:#x} interrupts on line {line} and by messages");
     end_device_pages(info);
     kit.finish();
@@ -499,7 +604,7 @@ fn edu(info: &BootInfo) {
 
 /// Finds out on which line the device interrupts, by listening to all that PCI uses.
 /// A real driver system reads this in the firmware's tables.
-fn find_line(kit: &mut Kit, edu: &Edu) -> u64 {
+pub fn find_line(kit: &mut Kit, edu: &Edu) -> u64 {
     let all = kit.object(object::NOTIFICATION, 0);
     let lines = 16..24_u64;
     for line in lines.clone() {
@@ -519,7 +624,7 @@ fn find_line(kit: &mut Kit, edu: &Edu) -> u64 {
 }
 
 /// Lets the device interrupt a few times, and serves it.
-fn serve_some(edu: &Edu, notification: SlotName, interrupt: u64) {
+pub fn serve_some(edu: &Edu, notification: SlotName, interrupt: u64) {
     for reason in 1..10 {
         edu.write(register::RAISE, reason);
         // A signal can come without a reason, from before.

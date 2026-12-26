@@ -17,8 +17,10 @@
 //! - Services exist, but nobody can send a request to their Endpoints. A
 //!   [`Network`](super::Network) can.
 //! - The memory of a device is ordinary memory, full of zeros at first.
-//! - Every program that nobody has created may have RAM for a device. An imitation of a device
-//!   finds this RAM with [`RootStandIn::device_pages`].
+//! - Every program that nobody has created may have RAM for a device, and ask for the message of
+//!   any interrupt. An imitation of a device finds this RAM with [`RootStandIn::device_pages`].
+//! - Nothing limits devices, unless [`RootStandIn::limit_devices`] says otherwise. It never needs
+//!   more RAM for that.
 //! - Nobody runs, so nobody uses any of the processor's time. [`RootStandIn::run`] says that
 //!   somebody has.
 //! - A program ends at once with all that it has created, and not in steps.
@@ -52,11 +54,12 @@ use protocol::memory::{
     MAX_DEVICE_PAGES_RANGES, PAGE_SIZE, PROGRAM_PAGES, Pages, Place, Range, SharedAccess,
 };
 use protocol::programs::{
-    self, Amount, ClockRate, Ending, INIT_TIME, INTERRUPT_SLOTS, Interrupt, MAX_DEVICE_GRANTS,
-    MAX_DEVICE_PROGRAMS, MAX_GIVEN_SHARES, MAX_GIVEN_TIME, MAX_WATCHED, ObjectKind, Overview,
-    PciArea, Permission, PortRange, ProgramNote, ProgramState, Screen, TimeNote,
+    self, Amount, ClockRate, DEVICE_COST, Ending, INIT_TIME, INTERRUPT_SLOTS, Interrupt,
+    MAX_DEVICE_GRANTS, MAX_DEVICE_PROGRAMS, MAX_GIVEN_SHARES, MAX_GIVEN_TIME, MAX_WATCHED,
+    ObjectKind, Overview, PciArea, Permission, PortRange, ProgramNote, ProgramState, Screen,
+    TimeNote,
 };
-use protocol::{Argument, Error, Name, ProgramNumber};
+use protocol::{Argument, Error, Name, ProgramNumber, pci};
 
 use super::{Client, StandIn};
 use crate::either::Either;
@@ -93,6 +96,9 @@ const OBJECT_COUNT: u32 = 200;
 
 /// Where the last Pages for `fill` seem to be.
 const SOURCE: u64 = 0x1000;
+
+/// Where a device writes to interrupt.
+const MESSAGES: u64 = 0xfee0_0000;
 
 /// The address of the first RAM for a device, as the device sees it.
 const FOR_DEVICES: u64 = 0x1000_0000;
@@ -147,6 +153,8 @@ struct Program {
     devices: Option<Vec<DeviceRange>>,
     /// Whether it may have RAM for a device.
     has_device: bool,
+    /// Where its device is, if `init` has given it one.
+    device: Option<pci::Place>,
     /// All of this RAM that it has ever got, until `init` says that the device is off.
     lent: Vec<Lent>,
     /// How many Pages it may have.
@@ -193,6 +201,7 @@ impl Program {
                 Some(Vec::new())
             },
             has_device: creator.is_none(),
+            device: None,
             lent: Vec::new(),
             limit,
             pages: BTreeMap::new(),
@@ -213,6 +222,9 @@ impl Program {
         let mut own = 0;
         for page in self.pages.values() {
             own += u64::from(page.share.is_none() && page.device.is_none());
+        }
+        if self.device.is_some() {
+            own += DEVICE_COST;
         }
         PROGRAM_PAGES.saturating_add(own)
     }
@@ -337,6 +349,8 @@ pub struct RootStandIn {
     pci: Option<PciArea>,
     /// How many Pages have been given out for devices.
     lent: u64,
+    /// Whether devices reach only the RAM of their drivers.
+    limits_devices: bool,
     /// How many requests are still carried out before one is refused, and with which error. If
     /// there is a program, only its requests count.
     refusal: Option<(Option<ProgramNumber>, usize, Error)>,
@@ -375,9 +389,16 @@ impl RootStandIn {
         self.pci = area;
     }
 
+    /// Sets whether the computer limits what devices can reach. At first, it does not. This has
+    /// to come before the first RAM for a device.
+    pub const fn limit_devices(&mut self, limits: bool) {
+        self.limits_devices = limits;
+    }
+
     /// Returns the RAM that a device finds at an address of its own, up to the end of the range.
-    /// It is there until `init` says that the device is off, also after `unmap`. `None` if the
-    /// device may not use this address.
+    /// If devices are limited, it is there until `unmap` or the end of the program. Otherwise it
+    /// is there until `init` says that the device is off. `None` if the device may not use this
+    /// address.
     #[must_use]
     pub fn device_pages(&self, device: u64) -> Option<&'static [Cell<u8>]> {
         let mut lent = self.programs.values().flat_map(|program| &program.lent);
@@ -634,6 +655,7 @@ impl RootStandIn {
         request: memory::Request,
     ) -> Result<memory::Answer, Error> {
         let given = self.given(client);
+        let limits_devices = self.limits_devices;
         let program = self.running(client)?;
         Ok(match request {
             memory::Request::Describe => memory::Answer::Describe {
@@ -667,6 +689,11 @@ impl RootStandIn {
                     };
                     !removed.iter().any(is_same)
                 });
+                if limits_devices {
+                    let is_removed =
+                        |lent: &Lent| removed.iter().any(|page| page.lent == Some(lent.device));
+                    program.lent.retain(|lent| !is_removed(lent));
+                }
                 self.shares.retain(|_, share| {
                     let is_apart = share.range.end() <= range.address().get()
                         || range.end() <= share.range.address().get();
@@ -1092,10 +1119,15 @@ impl RootStandIn {
                 }
                 programs::Answer::PciArea { area: self.pci }
             }
-            programs::Request::AllowDevicePages { program } => {
-                self.new_one(client, program)?;
+            programs::Request::GiveDevice { program, place } => {
+                let own = self.new_one(client, program)?;
+                let (has_one, used, limit) = (own.has_device, own.own(), own.limit);
                 if client != ProgramNumber::INIT {
                     return Err(Error::NotAllowed);
+                }
+                let mut others = self.programs.values().filter(|own| own.ending.is_none());
+                if has_one || others.any(|own| own.device == Some(place)) {
+                    return Err(Error::AlreadyExists);
                 }
                 let mut others = 0;
                 for (number, other) in &self.programs {
@@ -1103,11 +1135,28 @@ impl RootStandIn {
                     let is_other = number.get() >= FIRST_CREATED && number.get() != program;
                     others += usize::from(is_other && other.has_device);
                 }
-                if others >= MAX_DEVICE_PROGRAMS {
+                if others >= MAX_DEVICE_PROGRAMS || used.saturating_add(DEVICE_COST) > limit {
                     return Err(Error::LimitReached);
                 }
-                self.new_one(client, program)?.has_device = true;
-                programs::Answer::AllowDevicePages
+                let is_limited = self.limits_devices;
+                let program = self.new_one(client, program)?;
+                program.has_device = true;
+                program.device = Some(place);
+                programs::Answer::GiveDevice { is_limited }
+            }
+            programs::Request::InterruptMessage { interrupt } => {
+                let number = interrupt.get();
+                let program = self.running(client)?;
+                let is_given = program.device.is_some() && program.interrupts.contains(&number);
+                // Nobody has given those anything that nobody has created.
+                let has_all = program.devices.is_none();
+                if !is_given && !has_all {
+                    return Err(Error::NotAllowed);
+                }
+                programs::Answer::InterruptMessage {
+                    address: MESSAGES,
+                    value: number.get(),
+                }
             }
             programs::Request::DeviceIsOff { program } => {
                 if client != ProgramNumber::INIT {
@@ -1235,6 +1284,7 @@ impl RootStandIn {
 
     /// Ends one program. If it waits for something, it gets [`Error::Gone`].
     fn end_one(&mut self, number: ProgramNumber, ending: Ending, call: &mut Call<'_, Request>) {
+        let limits_devices = self.limits_devices;
         let Some(program) = self.programs.get_mut(&number) else {
             return;
         };
@@ -1245,6 +1295,9 @@ impl RootStandIn {
         program.ended_after = self.ended;
         self.ended += 1;
         program.pages.clear();
+        if limits_devices {
+            program.lent.clear();
+        }
         // Now others can have it.
         program.devices = Some(Vec::new());
         self.services.retain(|(_, server)| *server != number);

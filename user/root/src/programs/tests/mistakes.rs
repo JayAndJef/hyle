@@ -33,6 +33,6 @@ fn the_model_accepts_what_the_pages_say() {
 #[test]
 fn the_model_notices_every_mistake() {
     for mistake in Mistake::ALL {
-        assert!(fails(Some(mistake), 2000), "nobody notices: {mistake:?}");
+        assert!(fails(Some(mistake), 5000), "nobody notices: {mistake:?}");
     }
 }

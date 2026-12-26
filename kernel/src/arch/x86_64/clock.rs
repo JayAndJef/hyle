@@ -3,7 +3,7 @@
 //! [`kcore::clock`] does the arithmetic, and says why no timer is missed. This module
 //! reads the clock and sets the timer.
 
-use kcore::clock::Clock;
+use kcore::clock::{Clock, Patience};
 use kcore::machine::Machine;
 
 use super::apic;
@@ -17,6 +17,8 @@ pub struct KernelClock {
     is_steady: bool,
     /// How often the clock ticks in one second.
     ticks_per_second: u64,
+    /// How often the CPU's counter counted in one second, when boot measured it.
+    counts_per_second: u64,
 }
 
 impl KernelClock {
@@ -44,6 +46,7 @@ impl KernelClock {
             clock,
             is_steady,
             ticks_per_second,
+            counts_per_second: counter,
         })
     }
 
@@ -60,6 +63,19 @@ impl KernelClock {
             apic::timer()
         };
         self.clock.read(shown)
+    }
+
+    /// Starts to wait for something other than an interrupt.
+    pub fn patience(&mut self) -> Patience {
+        Patience::new(
+            (self.now(), self.ticks_per_second),
+            (cpu::read_counter(), self.counts_per_second),
+        )
+    }
+
+    /// Reports whether a wait has lasted long enough.
+    pub fn is_over(&mut self, patience: &mut Patience) -> bool {
+        patience.is_over(self.now(), cpu::read_counter())
     }
 
     /// Makes sure that the timer fires at `deadline` at the latest. Call this whenever a

@@ -157,7 +157,7 @@ fn frames_per_block(parts: Parts) -> u32 {
 }
 
 /// Returns the chunk of a frame.
-fn chunk_of(frame: Frame) -> Chunk {
+pub(crate) fn chunk_of(frame: Frame) -> Chunk {
     Chunk(frame.0 / FRAMES_PER_CHUNK)
 }
 

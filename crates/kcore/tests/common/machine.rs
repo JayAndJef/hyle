@@ -1,7 +1,8 @@
 //! Two formats of page tables and registers for the core, and tables as boot
 //! fills them.
 
-use kcore::machine::{Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
+use kcore::iommu::amd;
+use kcore::machine::{DeviceFormat, Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
 use kcore::ops::Core;
 
 use super::mem::Ram;
@@ -33,6 +34,8 @@ pub const X86: Machine = Machine {
             (0, 0),
         ],
     },
+    device_tables: amd::TABLES,
+    iommu: None,
     registers: RegisterFormat {
         initial: {
             let mut initial = [0; REGISTERS];
@@ -92,6 +95,15 @@ pub const ODD: Machine = Machine {
             (0, 0),
         ],
     },
+    // The levels are not in order, and a Page that a device can only read differs from one
+    // that it can only write to by nothing but these two bits.
+    device_tables: DeviceFormat {
+        tables: [1 << 59 | 0x002, 0x100, 1 << 53],
+        page: 0x001,
+        read: 1 << 63,
+        write: 0x040,
+    },
+    iommu: None,
     registers: RegisterFormat {
         initial: {
             let mut initial = [0; REGISTERS];

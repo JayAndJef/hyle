@@ -22,7 +22,7 @@ mod trust;
 use std::process::ExitCode;
 
 use clap::Parser;
-use qemu::{Build, Cpu, Firmware, Image};
+use qemu::{Build, Cpu, Firmware, Image, Iommu};
 
 /// The result of a step. The error is the reason, written for the reader.
 type Result<T = ()> = std::result::Result<T, String>;
@@ -68,12 +68,18 @@ enum Command {
         /// Use this computer's own processor. Only this can test AVX-512
         #[arg(long)]
         kvm: bool,
+        /// Add an IOMMU, and test what it keeps a device from
+        #[arg(long, value_enum, default_value_t = Iommu::None)]
+        iommu: Iommu,
     },
     /// Measures how long system calls take, on this computer's own processor
     Measure {
         /// Measure how much of the processor's time each program of the system uses instead
         #[arg(long)]
         programs: bool,
+        /// What limits the devices, such as the disk
+        #[arg(long, value_enum, default_value_t = Iommu::None, requires = "programs")]
+        iommu: Iommu,
     },
     /// Opens locOS in a window. What the log server prints appears in this terminal. Files are
     /// kept in disk.img
@@ -90,6 +96,9 @@ enum Command {
         /// Run without a disk, so that all files are lost at the end
         #[arg(long, conflicts_with = "new_disk")]
         no_disk: bool,
+        /// What limits the devices, such as the disk
+        #[arg(long, value_enum, default_value_t = Iommu::Amd)]
+        iommu: Iommu,
     },
 }
 
@@ -121,6 +130,7 @@ fn run(command: &Command) -> Result {
             no_avx,
             no_xsave,
             kvm,
+            iommu,
         } => {
             let image = if *os { Image::SystemTest } else { Image::KTEST };
             let firmware = if *uefi {
@@ -139,15 +149,24 @@ fn run(command: &Command) -> Result {
                 (.., true) => Cpu::Host,
                 _ => Cpu::Max,
             };
-            qemu::boot(*times, image, firmware, build, cpu).map(|summary| println!("{summary}"))
+            let mut computer = qemu::pc(image, cpu);
+            computer.firmware = firmware;
+            computer.iommu = *iommu;
+            qemu::boot(*times, image, build, computer).map(|summary| println!("{summary}"))
         }
-        Command::Measure { programs: false } => measure::calls(),
-        Command::Measure { programs: true } => measure::programs(),
+        Command::Measure {
+            programs: false, ..
+        } => measure::calls(),
+        Command::Measure {
+            programs: true,
+            iommu,
+        } => measure::programs(*iommu),
         Command::Run {
             debug,
             uefi,
             new_disk,
             no_disk,
+            iommu,
         } => {
             let firmware = if *uefi {
                 Firmware::Uefi
@@ -161,7 +180,7 @@ fn run(command: &Command) -> Result {
             } else {
                 Some(disk::user_disk(*new_disk)?)
             };
-            qemu::open_window(firmware, build, disk.as_deref())
+            qemu::open_window(firmware, build, *iommu, disk.as_deref())
         }
     }
 }

@@ -4,10 +4,10 @@
 //!
 //! | Slots | Hold |
 //! |---|---|
-//! | 1 to 355 | What the kernel puts there, also the Untypeds of device memory |
+//! | 1 to 357 | What the kernel puts there, also the Untypeds of device memory |
 //! | 400 to 412 | The tables below, and what the root program needs for itself |
 //! | From 416 on | The kept table of each place for a program |
-//! | After those | The rooms for borrowed Pages, one for each block of 8 KiB |
+//! | After those | The rooms for borrowed Pages, one for each block of 8 KiB. A chunk of 16 KiB with the capabilities for a device has the slot of its first block |
 //!
 //! A slot can also lie in a table whose capability is in one of these slots. `docs/design/root.md`
 //! describes all tables.
@@ -15,7 +15,7 @@
 //! Only the program itself uses this module. It is here because it needs no system call, so its
 //! numbers can be tested on any system.
 
-use crate::machine::{Borrowed, Chunk, DeviceNode, DevicePage, Frame, Place};
+use crate::machine::{Borrowed, Chunk, DeviceCopy, DeviceNode, DevicePage, Frame, Place};
 use crate::program_machine::Connection;
 use abi::{BootInfo, SlotName};
 use protocol::memory::{MAX_PIECES, PIECE_PAGES};
@@ -185,6 +185,19 @@ impl Rooms {
     pub fn borrowed(self, page: Borrowed) -> SlotName {
         let number = u32::from(page.page) % PER_ROOM;
         in_table(self.slot(page.room), number)
+    }
+
+    /// Returns the slot with the table that is made from a whole chunk for the second
+    /// capabilities of Pages for a device. No room is made from any part of this chunk then.
+    #[must_use]
+    pub fn copy_table(self, chunk: Chunk) -> SlotName {
+        self.slot(chunk.first_frame())
+    }
+
+    /// Returns the slot for one of these capabilities. It lies in such a table.
+    #[must_use]
+    pub fn device_copy(self, copy: DeviceCopy) -> SlotName {
+        in_table(self.copy_table(copy.table), copy.index.into())
     }
 }
 
@@ -361,13 +374,32 @@ mod tests {
         assert_eq!(most_chunks(1, 300), 0);
     }
 
+    /// A CapTable of 16 KiB has 255 slots, and 63 ranges need 252 of them.
+    #[test]
+    fn the_copies_of_a_driver_fit_into_their_table() {
+        let rooms = Rooms::new(64);
+        let table = Chunk(5);
+        let slot = |index| rooms.device_copy(DeviceCopy { table, index });
+        assert_eq!(slot(0).index(), 1);
+        assert_eq!(slot(251).index(), 252);
+        // The table has the slot of the room that its first block would be.
+        assert_eq!(rooms.copy_table(table), rooms.slot(Frame(20)));
+        assert_ne!(
+            slot(3),
+            rooms.device_copy(DeviceCopy {
+                table: Chunk(6),
+                index: 3
+            })
+        );
+    }
+
     #[test]
     fn device_memory_fits_into_its_table() {
         let last = device_node(DeviceNode::Half(253), 0);
         assert!(last.index() <= u64::try_from(DEVICE_SLOTS).unwrap());
         assert!((DEVICE_SLOTS + 1).is_power_of_two());
         // The last slot that the kernel can use.
-        assert_eq!(device_node(DeviceNode::Boot(149), 200).index(), 356);
-        assert_eq!(device_node(DeviceNode::Boot(0), 9).index(), 16);
+        assert_eq!(device_node(DeviceNode::Boot(149), 200).index(), 357);
+        assert_eq!(device_node(DeviceNode::Boot(0), 9).index(), 17);
     }
 }

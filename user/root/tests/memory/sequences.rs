@@ -20,6 +20,9 @@
 //!   pieces of device memory are in use as they need.
 //! - The RAM for devices is mapped where the model says. Until its device is off, no other
 //!   program can use it, and it is not free.
+//! - With an IOMMU, each device reaches exactly this RAM, at the addresses that follow from the
+//!   numbers of the ranges. After `unmap` and after the end of the program, it reaches nothing of
+//!   it, and the RAM is free.
 //! - `Memory::check` finds nothing wrong: each block has one owner, and the notes agree
 //!   with the kernel on paper.
 
@@ -43,6 +46,9 @@ const PLACES: [usize; 4] = [0, 1, 64, 127];
 
 /// How many Pages of the archive program 0 gets.
 const ARCHIVE_PAGES: u32 = 3;
+
+/// The PCI place of the device that the IOMMU cannot limit.
+const REFUSED: u16 = 7;
 
 /// The number of the first Page of the stack.
 const STACK: u64 = STACK_START / PAGE_SIZE;
@@ -82,6 +88,11 @@ const GRANTS: [(usize, u64, u64); 10] = [
     (64, 1 << 28, 64 * 256),
     (1, (1 << 35) - 600, 600),
 ];
+
+/// Returns the PCI place of the device that a program mostly gets.
+fn own_device(who: usize) -> u16 {
+    0x100 + u16::try_from(who).unwrap()
+}
 
 /// What a program may do at an address, and which Page is there.
 struct Found {
@@ -143,17 +154,22 @@ struct Lent {
     first: u64,
     /// How many there are.
     count: u64,
-    /// The physical address.
-    device: u64,
+    /// The first frame.
+    frame: Frame,
+    /// Its number among the ranges of the program, if the device is limited.
+    number: u64,
 }
 
-/// A program that has or had the permission for RAM for a device, until that is off.
+/// A program that has or had a device, until that is off.
 #[derive(Clone, Debug)]
 struct Driver {
     /// Its place, as long as it is there.
     place: Option<usize>,
-    /// All ranges that it has ever had: the physical address, and how many Pages.
-    ranges: Vec<(u64, u64)>,
+    /// The PCI place of the device.
+    device: u16,
+    /// All ranges that the device could still use: the first frame, and how many Pages. If it is
+    /// not limited, these are all that the program has ever had.
+    ranges: Vec<(Frame, u64)>,
 }
 
 /// One program.
@@ -169,6 +185,8 @@ struct Program {
     devices: Vec<Device>,
     /// Its ranges of RAM for a device.
     lent: Vec<Lent>,
+    /// How many Pages count for its device.
+    device: u64,
     /// How many Pages of the archive it has.
     archive: u64,
 }
@@ -222,7 +240,7 @@ impl Program {
         let more_tables = tables(self.pages()).len() as u64 - 3;
         let lent: u64 = self.lent.iter().map(|range| range.count).sum();
         let own = self.own.len() as u64 + self.archive + lent;
-        80 + own + borrowed.sum::<u64>() + 2 * more_tables
+        80 + self.device + own + borrowed.sum::<u64>() + 2 * more_tables
     }
 
     /// Returns how many ranges it has.
@@ -308,6 +326,8 @@ struct Model {
     drivers: BTreeMap<u64, Driver>,
     /// The numbers for which a device is off already.
     off: Vec<u64>,
+    /// Whether the computer has an IOMMU.
+    has_iommu: bool,
 }
 
 /// How many blocks of each size are free.
@@ -337,7 +357,7 @@ impl Model {
     fn room(&self, fake: &Fake) -> Room {
         let drivers = self.drivers.values();
         let ranges = drivers.flat_map(|driver| &driver.ranges);
-        let lent: BTreeSet<u32> = ranges.map(|(device, _)| frame_at(*device).0 / 4).collect();
+        let lent: BTreeSet<u32> = ranges.map(|(frame, _)| frame.0 / 4).collect();
         let count = |state| {
             let chunks = fake.chunks().iter().zip(0..);
             let chunks = chunks.filter(|(_, number)| !lent.contains(number));
@@ -346,7 +366,9 @@ impl Model {
         let programs = || self.programs.values();
         // The other two are the AddressSpace and the CapTable for what is kept.
         let tables = programs().map(|p| tables(p.pages()).len() as u64 + 2 + p.rooms());
-        let tables: u64 = tables.sum();
+        // The DeviceSpace of a limited device, and its PageTables.
+        let limited = programs().filter(|program| self.has_iommu && program.device > 0);
+        let tables = tables.sum::<u64>() + 4 * limited.count() as u64;
         let frames: u64 = programs().map(|program| program.frames() + 2).sum();
         Room {
             chunks: count(ChunkState::Free),
@@ -496,19 +518,58 @@ impl Model {
         (checked.map(|()| new), extent > MAX_PIECES)
     }
 
-    /// Returns the number of a program that may have RAM for a device.
+    /// Returns the number of a program with a device.
     fn driver_at(&self, who: usize) -> Option<u64> {
         let mut drivers = self.drivers.iter();
         let found = drivers.find(|(_, driver)| driver.place == Some(who));
         found.map(|(number, _)| *number)
     }
 
-    /// Returns whether `allow_device_pages` can succeed.
-    fn allow_device_pages(&self, who: usize) -> Result<(), Error> {
-        if self.driver_at(who).is_none() && self.drivers.len() == MAX_DEVICE_PROGRAMS {
+    /// Notes that a program has a device now.
+    fn add_driver(&mut self, who: usize, number: u64, device: u16) {
+        let driver = Driver {
+            place: Some(who),
+            device,
+            ranges: Vec::new(),
+        };
+        self.drivers.insert(number, driver);
+        self.programs.get_mut(&who).unwrap().device = DEVICE;
+    }
+
+    /// Returns whether `give_device` can succeed.
+    fn give_device(&self, fake: &Fake, who: usize, device: u16) -> Result<(), Error> {
+        let mut drivers = self.drivers.values();
+        let is_taken = drivers.any(|driver| driver.device == device && driver.place.is_some());
+        if self.driver_at(who).is_some() || is_taken {
+            return Err(Error::AlreadyExists);
+        }
+        let mut changed = self.programs[&who].clone();
+        changed.device = DEVICE;
+        if self.drivers.len() == MAX_DEVICE_PROGRAMS || changed.used() > changed.limit {
             return Err(Error::LimitReached);
         }
+        if self.has_iommu && device == REFUSED {
+            return Err(Error::NotAllowed);
+        }
+        // A DeviceSpace with three PageTables, and a table with slots.
+        if self.has_iommu && !self.room(fake).fits(1, 4, 0) {
+            return Err(Error::OutOfMemory);
+        }
         Ok(())
+    }
+
+    /// Forgets the ranges that a program does not have any more, if its device is limited. All
+    /// others stay in use until the device is off.
+    fn end_lent(&mut self, who: usize) {
+        if !self.has_iommu {
+            return;
+        }
+        if let Some(number) = self.driver_at(who) {
+            let program = self.programs.get(&who);
+            let lent = program.map_or(&[][..], |program| &program.lent);
+            let ranges = lent.iter().map(|range| (range.frame, range.count));
+            self.drivers.get_mut(&number).unwrap().ranges = ranges.collect();
+        }
     }
 
     /// Checks a request for RAM for a device, and returns the first Page and the changed program.
@@ -530,13 +591,14 @@ impl Model {
             return (Err(Error::AlreadyExists), false);
         }
         let mut changed = program.clone();
-        let device = 0;
+        let is_used = |number: &u64| program.lent.iter().any(|range| range.number == *number);
         changed.lent.push(Lent {
             first,
             count,
-            device,
+            frame: Frame(0),
+            number: (0..).find(|number| !is_used(number)).unwrap(),
         });
-        // Those that it has given back count for this limit too.
+        // Those that it has given back count for this limit too, unless the device is limited.
         if self.drivers[&number].ranges.len() as u64 == MAX_DEVICE_PAGES_RANGES {
             return (Err(Error::LimitReached), false);
         }
@@ -580,6 +642,7 @@ impl Model {
             share.owner == who && !is_apart
         });
         self.programs.insert(who, changed);
+        self.end_lent(who);
         self.forget_contents();
         Ok(())
     }
@@ -734,6 +797,7 @@ impl Model {
     fn end(&mut self, who: usize) {
         self.end_shares(|share| share.owner == who || share.borrower == who);
         self.programs.remove(&who);
+        self.end_lent(who);
         if let Some(number) = self.driver_at(who) {
             self.drivers.get_mut(&number).unwrap().place = None;
         }
@@ -771,8 +835,7 @@ impl Model {
                 for page in 0..range.count {
                     let address = (range.first + page) * PAGE_SIZE;
                     let frame = world.fake.reach(at(who), address, RW);
-                    let device = frame.map(Fake::address_of);
-                    assert_eq!(device, Some(range.device + page * PAGE_SIZE));
+                    assert_eq!(frame, Some(behind(range.frame, page)));
                 }
             }
             for (address, frame, access) in world.fake.mapped(at(who)) {
@@ -788,9 +851,8 @@ impl Model {
         }
         // What a device can still use is mapped nowhere else.
         let ranges = || self.drivers.values().flat_map(|driver| &driver.ranges);
-        let frames = ranges().flat_map(|&(device, count)| {
-            (0..count).map(move |page| frame_at(device + page * PAGE_SIZE))
-        });
+        let frames =
+            ranges().flat_map(|&(frame, count)| (0..count).map(move |page| behind(frame, page)));
         let frames: BTreeSet<Frame> = frames.collect();
         for (&(who, page), frame) in &pages {
             let is_lent = self.programs[&who].lent_at(page).is_some();
@@ -798,7 +860,33 @@ impl Model {
         }
         let frames: BTreeSet<_> = pages.values().collect();
         assert_eq!(frames.len(), pages.len(), "one frame for two Pages");
+        self.compare_devices(&world.fake);
     }
+
+    /// Checks what each device reaches, if there is an IOMMU.
+    fn compare_devices(&self, fake: &Fake) {
+        let mut expected = BTreeMap::new();
+        for driver in self.drivers.values().filter(|_| self.has_iommu) {
+            let Some(who) = driver.place else {
+                continue;
+            };
+            let ranges = self.programs[&who].lent.iter();
+            let pages = ranges.flat_map(|range| {
+                let start = 0x1000_0000 + 0x4000 * range.number;
+                (0..range.count).map(move |n| (start + n * PAGE_SIZE, behind(range.frame, n)))
+            });
+            let old = expected.insert(driver.device, pages.collect::<BTreeMap<_, _>>());
+            assert_eq!(old, None);
+        }
+        let connected = fake.connected();
+        let found = connected.map(|device| (device.0, fake.reached(device).collect()));
+        assert_eq!(found.collect::<BTreeMap<_, _>>(), expected);
+    }
+}
+
+/// Returns the frame so many Pages behind another one.
+fn behind(first: Frame, pages: u64) -> Frame {
+    Frame(first.0 + u32::try_from(pages).unwrap())
 }
 
 /// One step. The numbers choose among what exists.
@@ -829,7 +917,7 @@ enum Kind {
     Map,
     /// Makes a range of device memory.
     MapDevice,
-    /// Gives the permission for RAM for a device, once or twice.
+    /// Makes a program the driver of a device, once or twice.
     Permit,
     /// Makes a range of RAM for a device.
     Lend,
@@ -1065,14 +1153,16 @@ fn step(world: &mut World, model: &mut Model, op: &Op, limits: [u64; 4], marker:
         }
         Kind::Permit => {
             for _ in 0..=address.1 % 2 {
-                let expected = model.allow_device_pages(who);
-                let answer = world.allow_device_pages(who);
+                let device = match second.0 % 8 {
+                    3 => REFUSED,
+                    4 => own_device(other),
+                    _ => own_device(who),
+                };
+                let expected = model.give_device(&world.fake, who, device);
+                let answer = world.give_device_at(who, device);
                 assert_eq!(answer.map(|_| ()), expected);
                 if let Ok(number) = answer {
-                    let place = Some(who);
-                    let ranges = Vec::new();
-                    let driver = Driver { place, ranges };
-                    model.drivers.entry(number).or_insert(driver);
+                    model.add_driver(who, number, device);
                 }
             }
         }
@@ -1201,12 +1291,13 @@ fn lend(
     };
     assert_eq!(addresses, Ok(first * PAGE_SIZE));
     let (_, device) = answer.unwrap();
+    let frame = world.device_frame(who, device).unwrap();
     model.programs.insert(who, changed);
     let program = model.programs.get_mut(&who).unwrap();
-    program.lent.last_mut().unwrap().device = device;
+    program.lent.last_mut().unwrap().frame = frame;
     let number = model.driver_at(who).unwrap();
     let ranges = &mut model.drivers.get_mut(&number).unwrap().ranges;
-    ranges.push((device, count));
+    ranges.push((frame, count));
     Some(first)
 }
 
@@ -1268,9 +1359,13 @@ fn create(world: &mut World, model: &mut Model, who: usize, limits: [u64; 4]) {
 
 /// Runs a sequence. Two of the programs may not share with each other. At first, the last
 /// one uses `held` pieces of device memory, and `ended` programs with a device have come and gone.
-fn run(chunks: usize, limits: [u64; 4], held: u64, ended: usize, ops: &[Op]) {
-    with_devices(chunks, &DEVICES, |world| {
-        let mut model = Model::default();
+fn run((chunks, has_iommu): (usize, bool), limits: [u64; 4], held: u64, ended: usize, ops: &[Op]) {
+    let refused = has_iommu.then_some(&[REFUSED][..]);
+    with_all(chunks, &DEVICES, refused, |world| {
+        let mut model = Model {
+            has_iommu,
+            ..Model::default()
+        };
         for (place, start, pages) in GRANTS {
             world.permit(place, start * PAGE_SIZE, pages);
         }
@@ -1288,12 +1383,10 @@ fn run(chunks: usize, limits: [u64; 4], held: u64, ended: usize, ops: &[Op]) {
         for number in 0..ended {
             let who = PLACES[3];
             create(world, &mut model, who, [PLENTY; 4]);
-            let Ok(driver) = world.allow_device_pages(who) else {
+            let Ok(driver) = world.give_device(who) else {
                 break;
             };
-            let place = Some(who);
-            let ranges = Vec::new();
-            model.drivers.insert(driver, Driver { place, ranges });
+            model.add_driver(who, driver, own_device(who));
             if number % 8 == 0 {
                 lend(world, &mut model, who, None, 1);
             }
@@ -1363,6 +1456,7 @@ proptest! {
     fn random_sequences_follow_the_model(
         // An empty program takes 20 chunks.
         chunks in prop_oneof![50..100_usize, 90..250_usize],
+        has_iommu in any::<bool>(),
         limits in prop::array::uniform4(prop_oneof![
             1 => 80..120_u64,
             2 => 120..500_u64,
@@ -1372,6 +1466,6 @@ proptest! {
         ended in prop_oneof![3 => Just(0), 1 => 13..=16_usize],
         ops in prop::collection::vec(op(), 1..90),
     ) {
-        run(chunks, limits, held, ended, &ops);
+        run((chunks, has_iommu), limits, held, ended, &ops);
     }
 }

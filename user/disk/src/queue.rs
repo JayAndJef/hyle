@@ -112,6 +112,23 @@ pub enum Progress {
     Nonsense,
 }
 
+/// What the driver does wrong once, for the test of the whole system.
+#[cfg(feature = "testing")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mischief {
+    /// It crashes while the device works on a request.
+    Crash,
+    /// It tells the device to write to an address that does not belong to it.
+    WrongAddress,
+}
+
+#[cfg(feature = "testing")]
+impl Mischief {
+    /// An address that the root program has not given to the driver. If nothing limits the
+    /// device, this can be the RAM of anybody.
+    pub const ADDRESS: u64 = 0x0060_0000;
+}
+
 /// All memory of the queue.
 #[derive(Debug)]
 pub struct Queue {
@@ -125,6 +142,9 @@ pub struct Queue {
     count: u16,
     /// The request that is running.
     order: Option<Order>,
+    /// What to do wrong with the next request.
+    #[cfg(feature = "testing")]
+    pub mischief: Option<Mischief>,
 }
 
 /// Where the device finds the parts of the queue.
@@ -170,6 +190,8 @@ impl Pieces {
             size: MOST_DESCRIPTORS,
             count: 0,
             order: None,
+            #[cfg(feature = "testing")]
+            mischief: None,
         })
     }
 }
@@ -246,6 +268,11 @@ impl Queue {
             // No step reaches over the end of a piece, because both are powers of 2.
             let (piece, place) = self.piece(done.into()).ok_or(Trouble::Nonsense)?;
             let address = piece.device().get() + place;
+            #[cfg(feature = "testing")]
+            let address = match self.mischief {
+                Some(Mischief::WrongAddress) => Mischief::ADDRESS,
+                _ => address,
+            };
             let size = order.step.min(order.size - done);
             self.describe(&mut number, address, size, direction | NEXT)?;
             done += size;

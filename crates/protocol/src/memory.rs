@@ -101,9 +101,9 @@ pub const MAX_PIECES: u64 = 63;
 /// The most Pages that one [`Request::DevicePages`] can name.
 pub const MAX_DEVICE_PAGES: u64 = 4;
 
-/// How many ranges of RAM for a device a program can have, together with those that it has
-/// already ended.
-pub const MAX_DEVICE_PAGES_RANGES: u64 = 64;
+/// How many ranges of RAM for a device a program can have. If the device is not limited, those
+/// that the program has already ended count too.
+pub const MAX_DEVICE_PAGES_RANGES: u64 = 63;
 
 /// The first physical address after all that a computer can have.
 pub const DEVICE_END: u64 = 1 << 47;

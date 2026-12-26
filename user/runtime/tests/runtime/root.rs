@@ -8,6 +8,7 @@ use protocol::memory::{
     self, Access, Address, CHOICE_START, DeviceAccess, DeviceAddress, DeviceRange, Limit, MAP_END,
     MAP_START, Pages, SharedAccess,
 };
+use protocol::pci::Place;
 use protocol::programs::{
     self, Amount, Ending, Interrupt, PciArea, Permission, PortRange, Priority, ProgramState,
     Screen, StartAddress,
@@ -292,7 +293,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 4)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 5)));
 }
 
 #[test]
@@ -746,7 +747,14 @@ fn the_memory_of_a_device_takes_several_requests() {
 
 #[test]
 fn ram_for_a_device_stays_until_the_device_is_off() {
+    for is_limited in [false, true] {
+        use_ram_for_a_device(is_limited);
+    }
+}
+
+fn use_ram_for_a_device(is_limited: bool) {
     let stand_in = StandIn::root();
+    stand_in.server().limit_devices(is_limited);
     let init = Root::with_calls(stand_in.client(1));
     let create = || {
         let limit = Limit::new(100).unwrap();
@@ -756,22 +764,37 @@ fn ram_for_a_device_stays_until_the_device_is_off() {
     let start = StartAddress::new(0x40_0000).unwrap();
     let pages = |count| Pages::new(count).unwrap();
     let (driver, other) = (create(), create());
-    init.allow_device_pages(driver).unwrap();
+    assert_eq!(init.give_device(driver, Place(24)), Ok(is_limited));
+    let twice = init.give_device(driver, Place(25));
+    assert_eq!(twice, Err(failure(Error::AlreadyExists)));
+    let taken = init.give_device(other, Place(24));
+    assert_eq!(taken, Err(failure(Error::AlreadyExists)));
+    let interrupt = Interrupt::new(128).unwrap();
+    init.give_interrupt(driver, interrupt).unwrap();
+    init.give_interrupt(other, interrupt).unwrap();
     init.begin(driver, start, 0).unwrap();
     init.begin(other, start, 0).unwrap();
-    let late = init.allow_device_pages(other);
+    let late = init.give_device(other, Place(25));
     assert_eq!(late, Err(failure(Error::NotAllowed)));
 
     let other = Root::with_calls(stand_in.client(other.get()));
     let refused = other.device_pages(pages(1));
     assert_eq!(refused.unwrap_err(), failure(Error::NotAllowed));
+    let refused = other.interrupt_message(128);
+    assert_eq!(refused, Err(failure(Error::NotAllowed)));
 
     let root = Root::with_calls(stand_in.client(driver.get()));
+    assert_eq!(root.interrupt_message(128), Ok((0xfee0_0000, 128)));
+    let refused = root.interrupt_message(129);
+    assert_eq!(refused, Err(failure(Error::NotAllowed)));
     let too_many = root.device_pages(pages(5));
     let word_1 = Error::InvalidArgument(Argument::Word1);
     assert_eq!(too_many.unwrap_err(), failure(word_1));
+    for number in [127, 176, 177] {
+        assert_eq!(root.interrupt_message(number), Err(failure(word_1)));
+    }
     let memory = root.device_pages(pages(4)).unwrap();
-    assert_eq!((memory.size(), root.usage().unwrap().used), (0x4000, 84));
+    assert_eq!((memory.size(), root.usage().unwrap().used), (0x4000, 96));
 
     // Both sides see what the other one writes.
     memory.write_word(0x3ffc, 0x0403_0201_u32).unwrap();
@@ -791,17 +814,23 @@ fn ram_for_a_device_stays_until_the_device_is_off() {
     assert_eq!(memory.write_word(0x4000, 1_u8), Err(OutsideBuffer));
 
     root.unmap_device_pages(memory).unwrap();
-    assert_eq!(root.usage().unwrap().used, 80);
-    assert!(seen(0).is_some(), "the device can still write here");
-    let _second = root.device_pages(pages(1)).unwrap();
+    assert_eq!(root.usage().unwrap().used, 92);
+    // Without a limit, the device can still write here.
+    assert_eq!(seen(0).is_some(), !is_limited);
+    let second = root.device_pages(pages(1)).unwrap();
+    let place = second.device().get();
+    assert!(stand_in.server().device_pages(place).is_some());
     let is_off = init.device_is_off(driver);
     assert_eq!(is_off, Err(failure(Error::NotAllowed)));
     stand_in.end(driver.get());
     init.wait(driver).unwrap();
     let is_off = other.device_is_off(driver);
     assert_eq!(is_off, Err(failure(Error::NotAllowed)));
-    assert_eq!(init.device_is_off(driver), Ok(5));
-    assert!(seen(0).is_none());
+    let is_there = stand_in.server().device_pages(place).is_some();
+    assert_eq!(is_there, !is_limited);
+    let left = if is_limited { 0 } else { 5 };
+    assert_eq!(init.device_is_off(driver), Ok(left));
+    assert!(seen(0).is_none() && stand_in.server().device_pages(place).is_none());
     let twice = init.device_is_off(driver);
     assert_eq!(twice, Err(failure(Error::NotFound)));
 }

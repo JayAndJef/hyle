@@ -47,6 +47,7 @@
 - [Processor time](design/processor-time.md)
 - [Messages](design/messages.md)
 - [Devices](design/devices.md)
+- [What a device can reach](design/iommu.md)
 - [The root program](design/root.md)
 - [The runtime](design/runtime.md)
 - [From a key to the screen](design/terminal.md)

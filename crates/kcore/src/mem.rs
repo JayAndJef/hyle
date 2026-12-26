@@ -99,6 +99,9 @@ impl Window {
     ///    This also holds for a table that is finished, but only until
     ///    [`Core::take_flush`](crate::ops::Core::take_flush) has returned `true`:
     ///    the processor must have forgotten the table before the next call.
+    ///    The IOMMUs may read the entries of a PageTable or DeviceSpace in the same way.
+    ///    They change none, and must have forgotten a finished table when the kernel has
+    ///    done what [`Core::take_iommu_work`](crate::ops::Core::take_iommu_work) returned.
     ///
     /// Other data may lie in the same block, such as the kernel's own page tables.
     /// The core reads and writes only the bytes that point 4 lists.

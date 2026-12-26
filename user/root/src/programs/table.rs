@@ -335,6 +335,11 @@ impl Program {
         Ok(index)
     }
 
+    /// Returns whether it has this interrupt from `init`.
+    pub(super) fn has_interrupt(&self, interrupt: Interrupt) -> bool {
+        self.interrupts.contains(&Some(interrupt))
+    }
+
     /// Returns whether it offers a service with this name.
     pub(super) fn offers(&self, name: &Name) -> bool {
         let mut services = self.services.iter().flatten();

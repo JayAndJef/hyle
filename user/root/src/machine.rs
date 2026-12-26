@@ -4,6 +4,7 @@
 //! check, so a refusal is a mistake in the root program, which must then stop.
 
 use protocol::memory::{Access, DeviceAccess, PROGRAM_PAGES};
+use protocol::pci;
 
 use crate::frames::FRAMES_PER_CHUNK;
 
@@ -135,6 +136,16 @@ pub struct DevicePage {
     pub index: u8,
 }
 
+/// The slot for the second capability of a Page that a device can use. The kernel allows one
+/// mapping for each capability, and the first one is for the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeviceCopy {
+    /// The chunk with the CapTable, from [`Machine::make_copy_table`].
+    pub table: Chunk,
+    /// Which slot there, from 0 to 251.
+    pub index: u8,
+}
+
 /// The actions about RAM, device memory and mappings.
 pub trait Machine {
     /// Splits a free chunk into blocks.
@@ -197,4 +208,33 @@ pub trait Machine {
 
     /// Removes the mapping of a Page of device memory. The Page stays.
     fn unmap_device(&mut self, page: DevicePage);
+
+    /// Returns whether the kernel can limit what devices reach, because it uses an IOMMU. This
+    /// never changes. The actions below come only if it does.
+    fn has_iommu(&self) -> bool;
+
+    /// Returns whether the kernel can limit the device at this place. It refuses the places that
+    /// it needs itself, and those behind an IOMMU that is not safe.
+    fn can_limit(&self, device: pci::Place) -> bool;
+
+    /// Makes a chunk that is not split the CapTable for the second capabilities of a driver's
+    /// Pages.
+    fn make_copy_table(&mut self, chunk: Chunk);
+
+    /// Makes a block of 8 KiB a DeviceSpace: the addresses that a device can reach.
+    fn make_device_space(&mut self, block: Frame);
+
+    /// Makes a block of 8 KiB a PageTable, and maps it for this address at the next free level
+    /// of a DeviceSpace.
+    fn map_device_table(&mut self, block: Frame, space: Frame, address: u64);
+
+    /// Lets a device reach what is mapped in a DeviceSpace, and nothing else.
+    fn connect_device(&mut self, device: pci::Place, space: Frame);
+
+    /// Ends this. From then on, the device reaches no RAM, and nothing is on its way there.
+    fn disconnect_device(&mut self, device: pci::Place);
+
+    /// Maps a Page for a device too, for reading and writing. It stays until the Page or the
+    /// table with the copy is cleared. Then the device does not reach the Page any more.
+    fn map_for_device(&mut self, page: Frame, copy: DeviceCopy, space: Frame, address: u64);
 }

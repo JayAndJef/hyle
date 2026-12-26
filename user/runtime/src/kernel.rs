@@ -392,12 +392,28 @@ pub fn acknowledge(interrupts: SlotName, number: u64) -> Result<(), Error> {
     call(number::ACKNOWLEDGE, [interrupts.raw(), number, 0, 0, 0])
 }
 
-/// Returns the address and the value that a device must write to send an interrupt.
+/// Lets the device at a place send an interrupt as a message. Returns the address and the value
+/// that it must write.
 ///
 /// # Errors
 /// As the specification of `message_of` says.
-pub fn message_of(interrupts: SlotName, number: u64) -> Result<(u64, u64), Error> {
-    returning_call(number::MESSAGE_OF, [interrupts.raw(), number, 0, 0])
+pub fn message_of(
+    interrupts: SlotName,
+    number: u64,
+    devices: SlotName,
+    place: u64,
+) -> Result<(u64, u64), Error> {
+    let arguments = [interrupts.raw(), number, devices.raw(), place];
+    returning_call(number::MESSAGE_OF, arguments)
+}
+
+/// Lets the device at a place use a DeviceSpace, instead of the one that it used before. With 0,
+/// it ends the connection.
+///
+/// # Errors
+/// As the specification of `connect_device` says.
+pub fn connect_device(devices: SlotName, place: u64, space: u64) -> Result<(), Error> {
+    call(number::CONNECT_DEVICE, [devices.raw(), place, space, 0, 0])
 }
 
 /// Asks for one signal from the timer, at the earliest after this many billionths of a second.

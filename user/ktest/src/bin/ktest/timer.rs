@@ -58,7 +58,8 @@ fn refused() {
     assert_eq!(set(TIMER + 1), Err(Error::OutOfRange));
     assert_eq!(set(TIMER - 1), Err(Error::InvalidInterrupt));
     assert_eq!(set(0), Err(Error::InvalidInterrupt));
-    let message = kernel::message_of(INTERRUPTS, TIMER);
+    let devices = SlotName::own(BootInfo::DEVICES);
+    let message = kernel::message_of(INTERRUPTS, TIMER, devices, 0);
     assert_eq!(message, Err(Error::InvalidInterrupt));
     let table = SlotName::own(BootInfo::TABLE);
     let wrong = kernel::set_timer(table, TIMER, MILLISECOND);

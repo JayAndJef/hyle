@@ -118,7 +118,8 @@ fn make_service(
     let devices = usize::try_from(info.device_count).unwrap_or(0);
     memory.add_devices(info.devices.get(..devices).unwrap_or(&[]));
     let untypeds = u32::try_from(info.untyped_count).unwrap_or(0);
-    let machine = Real::new(archive, Rooms::new(places), untypeds, runs);
+    let has_iommu = info.iommu != 0;
+    let machine = Real::new(archive, Rooms::new(places), untypeds, runs, has_iommu);
     (Service::new(programs, memory, machine, waiting), replies)
 }
 

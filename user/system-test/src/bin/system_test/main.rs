@@ -40,7 +40,7 @@ use archive::Archive;
 use orders::{LIMIT, Order, failure, name, post};
 use protocol::log::SERVICE as LOG;
 use protocol::memory::{ARCHIVE_START, Limit, PAGE_SIZE, PROGRAM_PAGES};
-use protocol::programs::{Ending, Permission, Priority, StartAddress};
+use protocol::programs::{Amount, Ending, Permission, Priority, StartAddress};
 use protocol::{Error, Name, ProgramNumber};
 use runtime::client::Connection;
 use runtime::root::{Loaded, Root, Settings, StartError};
@@ -113,7 +113,7 @@ fn main(archive_size: u64) -> u64 {
     let Some(log) = init.start_log() else {
         return NO_LOG;
     };
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 4)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 5)));
     passed!(
         "archive with {} files, protocols 1 and 2",
         archive.files().count()
@@ -243,13 +243,25 @@ impl Init {
 
     /// Lets all programs go on until each one waits for something.
     ///
-    /// The kernel always runs the Thread with the highest priority that can run. So a program
-    /// with the lowest one can only end when all others wait. This one has no file, because
-    /// that would take most of the time, and crashes at its first instruction.
-    ///
-    /// All programs here use the share of `init`, so none of them comes before the others when
-    /// it is used up. Only [`Init::give_time`] changes that.
+    /// That a program with the lowest priority has run would not be enough, see
+    /// [`Init::run_lowest`]. So [`Order::Settle`] makes sure that it runs in spare time.
     fn settle(&self) {
+        let program = self.load(self.helper, LIMIT, LOWEST, &[]).unwrap();
+        let least = Amount::new(1).unwrap();
+        assert_eq!(self.root.give_share(program.program, least), Ok(()));
+        let begun = self
+            .root
+            .begin(program.program, program.start, Order::Settle.encode());
+        assert_eq!(begun, Ok(()));
+        self.expect(program.program, 0);
+    }
+
+    /// Runs a program with the lowest priority. It has no file, because that would take most of
+    /// the time, and crashes at its first instruction.
+    ///
+    /// Others can still have something to do after that: a server whose share of the time is used
+    /// up comes after this program, which uses the share of `init`.
+    fn run_lowest(&self) {
         let limit = Limit::new(PROGRAM_PAGES).unwrap();
         let lowest = Priority::new(LOWEST).unwrap();
         let program = self.root.create(limit, lowest, false).unwrap();

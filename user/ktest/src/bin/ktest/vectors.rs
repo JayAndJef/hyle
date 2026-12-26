@@ -36,7 +36,7 @@ pub fn run(info: &BootInfo) {
         what_can_be_used(*size);
         first_values(*size);
         default_settings(*size);
-        every_call(*size);
+        every_call(*size, info.iommu == 1);
     }
     turns();
     yields();
@@ -1358,6 +1358,10 @@ fn repaired_faults() {
 const INTERRUPTS: u64 = BootInfo::INTERRUPTS as u64;
 /// All I/O ports.
 const PORTS: u64 = BootInfo::PORTS as u64;
+/// The places of all devices.
+const DEVICES: u64 = BootInfo::DEVICES as u64;
+/// A place on the second bus, where QEMU has no device.
+const NO_DEVICE: u64 = 0x100;
 /// The interrupt of the old PC timer.
 const TIMER: u64 = 0;
 /// The ports of its first channel, and for its mode.
@@ -1471,7 +1475,7 @@ extern "C" fn idle(_: u64) -> ! {
 
 /// No call changes any of the registers, whether it succeeds or fails. This makes every
 /// call that returns at once.
-fn every_call(size: u64) {
+fn every_call(size: u64, has_iommu: bool) {
     let mut kit = Kit::new();
     // SAFETY: no other Thread reads it now.
     let script = unsafe { &mut *SCRIPT.0.get() };
@@ -1540,7 +1544,16 @@ fn every_call(size: u64) {
     script.good(number::BIND, [INTERRUPTS, TIMER, notification, 0, 0]);
     script.good(number::ACKNOWLEDGE, [INTERRUPTS, TIMER, 0, 0, 0]);
     script.good(number::BIND, [INTERRUPTS, TIMER, 0, 0, 0]);
-    script.good(number::MESSAGE_OF, [INTERRUPTS, 128, 0, 0, 0]);
+    let device_space = kit.object(object::DEVICE_SPACE, 0).raw();
+    let connect = |space| plain(number::CONNECT_DEVICE, [DEVICES, NO_DEVICE, space, 0, 0]);
+    let result = if has_iommu {
+        0
+    } else {
+        Error::NoIommu.number()
+    };
+    script.add(connect(device_space), result);
+    script.good(number::MESSAGE_OF, [INTERRUPTS, 128, DEVICES, NO_DEVICE, 0]);
+    script.add(connect(0), result);
     // Nobody is connected, and the second one ends the time.
     script.good(number::SET_TIMER, [INTERRUPTS, 176, 1_000_000_000, 0, 0]);
     script.good(number::SET_TIMER, [INTERRUPTS, 176, 0, 0, 0]);

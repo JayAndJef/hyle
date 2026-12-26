@@ -165,6 +165,7 @@ fn call_in_one_run(core: &mut Core, number: u64, arguments: [u64; 5]) -> Result<
         abi::number::STOP => stop(core, arguments),
         abi::number::USE_SHARE => use_share(core, arguments),
         abi::number::TIME_USED => time_used(core, arguments),
+        abi::number::CONNECT_DEVICE => connect_device(core, arguments),
         abi::number::YIELD => {
             core.yield_now();
             Ok(())
@@ -413,16 +414,25 @@ fn bind(core: &mut Core, arguments: [u64; 5]) -> Result<Option<DeviceWork>, Erro
     core.bind(interrupts, number, notification)
 }
 
-/// `message_of(interrupts, number)`. Stores the two numbers that it returns where a
-/// message has its badge and its label.
+/// `message_of(interrupts, number, devices, place)`. Stores the two numbers that it returns
+/// where a message has its badge and its label.
 fn message_of(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
-    let [interrupts, number, _, _, _] = arguments;
+    let [interrupts, number, devices, place, _] = arguments;
     let interrupts = core.find(SlotName::from_raw(interrupts))?;
-    let (address, value) = core.message_of(interrupts, number)?;
+    let devices = core.find(SlotName::from_raw(devices))?;
+    let (address, value) = core.message_of(interrupts, number, devices, place)?;
     let format = core.machine().registers;
     core.save_register(format.badge, address);
     core.save_register(format.label, value);
     Ok(())
+}
+
+/// `connect_device(devices, place, space)`
+fn connect_device(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [devices, place, space, _, _] = arguments;
+    let devices = core.find(SlotName::from_raw(devices))?;
+    let space = find_unless_0(core, space)?;
+    core.connect_device(devices, place, space)
 }
 
 /// `port_in(ports, port, size)`

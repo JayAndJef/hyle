@@ -9,6 +9,8 @@ pub struct Settings {
     pub interrupt: u64,
     /// Whether it only resets the disk, and ends.
     pub reset: bool,
+    /// Whether an IOMMU translates every address that the disk uses.
+    pub limited: bool,
 }
 
 impl Default for Settings {
@@ -16,6 +18,7 @@ impl Default for Settings {
         Self {
             interrupt: 128,
             reset: false,
+            limited: false,
         }
     }
 }
@@ -47,9 +50,9 @@ impl Settings {
     /// use disk::{Mistake, Settings};
     ///
     /// let mut mistakes = Vec::new();
-    /// let words = ["interrupt=130", "reset=maybe", "colour=red"];
+    /// let words = ["interrupt=130", "limited=yes", "reset=maybe", "colour=red"];
     /// let settings = Settings::read(words, |mistake| mistakes.push(mistake));
-    /// assert_eq!(settings, Settings { interrupt: 130, reset: false });
+    /// assert_eq!(settings, Settings { interrupt: 130, reset: false, limited: true });
     /// assert_eq!(
     ///     mistakes,
     ///     [Mistake::WrongValue("reset=maybe"), Mistake::Unknown("colour=red")],
@@ -70,6 +73,10 @@ impl Settings {
                 }
                 Some(("reset", value)) => {
                     settings.reset = value == "yes";
+                    matches!(value, "yes" | "no")
+                }
+                Some(("limited", value)) => {
+                    settings.limited = value == "yes";
                     matches!(value, "yes" | "no")
                 }
                 _ => {

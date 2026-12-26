@@ -1,10 +1,14 @@
 //! Shares of the processor's time, on a real clock.
 //!
 //! `kcore`'s own tests check who runs and who pays, to the tick. These check that the time
-//! arrives at the right Threads. Both the kernel and these tests measure with the counter of
-//! the processor. So if the host is busy, all times grow together, and a test sees that only
-//! if the host stops QEMU for a large part of a period. The limits leave room for that. They
-//! are far away from what would happen without shares.
+//! arrives at the right Threads. The tests measure with the counter of the processor. If that
+//! one is steady, as with KVM, the kernel does so too. Then all times grow together if the host
+//! is busy, and a test sees that only if the host stops QEMU for a large part of a period. The
+//! limits leave room for that. They are far away from what would happen without shares.
+//!
+//! **Without KVM, these tests need a host that is not busy.** The timer is the kernel's clock
+//! then. It stands still once it has reached 0, so the kernel loses the time for which the host
+//! stops QEMU, and all shares together have less than 1,000 thousandths.
 
 use core::arch::naked_asm;
 use core::ops::RangeInclusive;
@@ -235,14 +239,15 @@ extern "C" fn print_lines(slots: u64) -> ! {
     }
 }
 
-/// Works for 2 ms on each request, for ever.
+/// Works for 10 ms on each request, for ever. That is long, because the client also pays for
+/// the kernel's work on each request, which takes long in a debug build without KVM.
 extern "C" fn draw_lines(slots: u64) -> ! {
     let [endpoint, reply, ..] = unpack(slots);
     let mut next = kernel::recv(endpoint, reply.raw(), 0);
     loop {
         assert!(next.is_ok(), "{next:?}");
         let start = read_counter();
-        while read_counter() - start < ticks(2) {
+        while read_counter() - start < ticks(10) {
             core::hint::spin_loop();
         }
         next = kernel::reply_recv(endpoint, reply, Message::default(), 0);

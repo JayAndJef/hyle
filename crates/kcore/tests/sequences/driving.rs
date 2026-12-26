@@ -1,4 +1,4 @@
-//! The steps of random sequences that are about devices: the calls 22 to 28,
+//! The steps of random sequences that are about devices: the calls 22 to 28 and 32,
 //! interrupts at any moment, the timer, and connections that end.
 //!
 //! What the kernel remembers of a line does not show in any slot. The comparison sees
@@ -11,7 +11,8 @@ use crate::common::device::Work;
 use crate::common::model::{Capability, Kind};
 use crate::common::wires::{INTERRUPTS, TIMER, Wire, wire};
 use crate::common::{
-    ACKNOWLEDGE, BIND, Call, Deed, Demand, MESSAGE_OF, NARROW, RECV, Request, SET_TIMER, WAIT,
+    ACKNOWLEDGE, BIND, CONNECT_DEVICE, Call, Deed, Demand, MESSAGE_OF, NARROW, RECV, REFUSED,
+    Request, SET_TIMER, WAIT,
 };
 
 /// Few numbers, so that the steps meet each other: three lines that report changes,
@@ -20,6 +21,9 @@ const NUMBERS: [u64; 11] = [0, 1, 4, 5, 9, 20, 130, 175, TIMER, 2, 100];
 
 /// How many of them exist. They come first.
 const REAL: usize = 9;
+
+/// Few places, for the same reason, and both ends.
+const REAL_PLACES: [u64; 5] = [0, 24, 25, 0x100, 0xffff];
 
 /// Ports of a real computer, and both ends.
 const REAL_PORTS: [u64; 7] = [0, 0x40, 0x43, 0x64, 0x3f8, 0xcfc, 0xffff];
@@ -56,20 +60,27 @@ impl Run {
     /// the operation is spoiled.
     pub(super) fn demand_alone(&mut self, call: u64, op: &Op) {
         let dice = &mut Dice::new(op);
-        let Some(caller) = self.somebody(op) else {
+        if self.somebody(op).is_none() {
             return;
-        };
+        }
         if call == BIND {
             self.need(op, Kind::Notification, |_, cap| {
                 cap.rights.is_some_and(|rights| rights.write)
             });
         }
+        let can_connect = self.os.layout.machine.iommu.is_some();
+        if call == MESSAGE_OF && can_connect && self.os.model().linked().len() < 2 {
+            self.demand_alone(CONNECT_DEVICE, op);
+        }
+        // The Thread may have lost its table by that.
+        let Some(caller) = self.somebody(op) else {
+            return;
+        };
         let is_wrong = op.spoiled || dice.roll(8) == 0;
         let mut arguments = match call {
             NARROW => self.narrow_arguments(caller, dice),
             BIND => self.bind_arguments(caller, dice),
             ACKNOWLEDGE | MESSAGE_OF => {
-                let (name, range) = self.range_of(caller, Kind::Interrupts, dice);
                 let model = self.os.model();
                 let mut liked = NUMBERS[..REAL].to_vec();
                 if call == ACKNOWLEDGE {
@@ -81,7 +92,25 @@ impl Run {
                 } else {
                     liked.retain(|number| wire(*number) == Wire::Message);
                 }
-                [name, Self::number_in(range, &liked, dice), 0, 0]
+                let (name, range) = if call == ACKNOWLEDGE {
+                    self.range_of(caller, Kind::Interrupts, dice)
+                } else {
+                    self.range_with(caller, Kind::Interrupts, &liked, dice)
+                };
+                let number = Self::number_in(range, &liked, dice);
+                if call == ACKNOWLEDGE {
+                    [name, number, 0, 0]
+                } else {
+                    let (devices, place) = self.device_place(caller, 12, dice);
+                    [name, number, devices, place]
+                }
+            }
+            CONNECT_DEVICE => {
+                self.need(op, Kind::DeviceSpace, |_, _| true);
+                let (devices, place) = self.device_place(caller, 2, dice);
+                let is_space = |cap: Capability| cap.kind == Kind::DeviceSpace;
+                let space = self.name_of(caller, dice, is_space).unwrap_or(1);
+                [devices, place, if dice.roll(5) == 0 { 0 } else { space }, 0]
             }
             SET_TIMER => {
                 let model = self.os.model();
@@ -112,6 +141,42 @@ impl Run {
             self.spoil_arguments(caller, call, &mut arguments, dice);
         }
         self.demand(call, arguments, dice);
+    }
+
+    /// Picks a place and a name for Devices that include it. One time in `others`, it need not
+    /// be a place that is connected.
+    fn device_place(&self, caller: u64, others: u64, dice: &mut Dice) -> (u64, u64) {
+        let linked = self.os.model().linked();
+        let mut liked: Vec<u64> = linked.into_iter().map(u64::from).collect();
+        if liked.is_empty() || dice.roll(others) == 0 {
+            liked = REAL_PLACES.to_vec();
+        }
+        let (name, range) = self.range_with(caller, Kind::Devices, &liked, dice);
+        // `number_in` sometimes takes any number of the range. No such place is connected.
+        let (first, count) = range;
+        liked.retain(|place| (first..first + count).contains(place));
+        let place = dice.one_of(&liked);
+        (name, place.unwrap_or_else(|| first + dice.roll(count)))
+    }
+
+    /// As [`Run::range_of`], but prefers ranges with one of these numbers.
+    fn range_with(
+        &self,
+        caller: u64,
+        kind: Kind,
+        liked: &[u64],
+        dice: &mut Dice,
+    ) -> (u64, (u64, u64)) {
+        let suits = |cap: Capability| {
+            let (first, count) = cap.range.unwrap_or((0, 0));
+            cap.kind == kind && liked.iter().any(|n| (first..first + count).contains(n))
+        };
+        let Some(name) = self.name_of(caller, dice, suits) else {
+            return self.range_of(caller, kind, dice);
+        };
+        let model = self.os.model();
+        let slot = model.named(caller, name).unwrap();
+        (name, model.cap(slot).unwrap().range.unwrap())
     }
 
     /// Makes a call, and carries out what it leaves to the kernel.
@@ -148,7 +213,13 @@ impl Run {
     }
 
     fn narrow_arguments(&self, caller: u64, dice: &mut Dice) -> [u64; 4] {
-        let kind = dice.one_of(&[Kind::Interrupts, Kind::Interrupts, Kind::Ports]);
+        let kinds = [
+            Kind::Interrupts,
+            Kind::Interrupts,
+            Kind::Ports,
+            Kind::Devices,
+        ];
+        let kind = dice.one_of(&kinds);
         let (name, range) = self.range_of(caller, kind.unwrap(), dice);
         let end = range.0 + range.1;
         let first = match dice.roll(3) {
@@ -214,6 +285,17 @@ impl Run {
                     let others = |cap: Capability| cap.kind != Kind::Notification;
                     all[2] = self.name_of(caller, dice, others).unwrap_or(1);
                 }
+            },
+            CONNECT_DEVICE => match dice.roll(4) {
+                0 => all[1] = far,
+                1 => all[1] = REFUSED.map(u64::from)[usize::from(dice.roll(2) == 0)],
+                2 => all[2] = self.wrong_name(caller, dice),
+                _ => all[2] = self.name_of(caller, dice, |_| true).unwrap_or(1),
+            },
+            MESSAGE_OF if dice.roll(2) == 0 => match dice.roll(3) {
+                0 => all[2] = self.wrong_name(caller, dice),
+                1 => all[3] = far,
+                _ => all[3] = dice.one_of(&REAL_PLACES).unwrap(),
             },
             ACKNOWLEDGE | MESSAGE_OF | SET_TIMER => {
                 let near = dice.one_of(&NUMBERS).unwrap();
@@ -313,6 +395,23 @@ impl Run {
         }
         if self.os.model().can_come(number) {
             self.os.interrupt(number);
+        }
+    }
+
+    /// Takes away the capability that a connection of a device was made from, or one above.
+    pub(super) fn end_link(&mut self, op: &Op) {
+        let dice = &mut Dice::new(op);
+        let model = self.os.model();
+        let Some(place) = dice.one_of(&model.linked()) else {
+            return;
+        };
+        let above = model.parent(model.link_of(place).unwrap());
+        if let Some(slot) = above.and_then(|slot| self.place_of_slot(slot)) {
+            if dice.roll(3) > 0 {
+                let _ = self.os.finish(&Call::Revoke { slot }, op.steps);
+            } else {
+                let _ = self.os.delete(slot);
+            }
         }
     }
 

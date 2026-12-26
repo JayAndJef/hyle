@@ -1,8 +1,8 @@
 //! Page tables: finding the entry for an address, filling and clearing entries,
 //! and emptying a table that dies.
 //!
-//! The first 4,096 bytes of a PageTable or AddressSpace are the entries that the
-//! processor reads. The rest holds a **back link** for each entry:
+//! The first 4,096 bytes of a PageTable, AddressSpace or DeviceSpace are the entries that
+//! the processor or an IOMMU reads. The rest holds a **back link** for each entry:
 //!
 //! | Back link | The entry |
 //! |---|---|
@@ -18,9 +18,10 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
+use crate::cap::{Mapping, Reader};
 use crate::machine::{TableFormat, target};
 use crate::mem::Window;
-use crate::slot::{SlotAddr, decode_link, encode_link, store_mapped};
+use crate::slot::{SlotAddr, decode_link, encode_link, load_mapped, store_mapped};
 
 /// How many entries a table has.
 pub(crate) const ENTRIES: u64 = 512;
@@ -49,14 +50,14 @@ pub(crate) enum Level {
     Two,
     /// Its entries lead to tables of level 2.
     Three,
-    /// An AddressSpace. Its entries lead to tables of level 3.
+    /// An AddressSpace or DeviceSpace. Its entries lead to tables of level 3.
     Four,
 }
 
 impl Level {
     /// Returns the level that the entries of this one lead to, or `None` if they
     /// map Pages.
-    const fn below(self) -> Option<Self> {
+    pub(crate) const fn below(self) -> Option<Self> {
         match self {
             Self::One => None,
             Self::Two => Some(Self::One),
@@ -76,7 +77,7 @@ impl Level {
     }
 
     /// Returns the lowest bit of an address that chooses an entry here.
-    const fn shift(self) -> u32 {
+    pub(crate) const fn shift(self) -> u32 {
         match self {
             Self::One => 12,
             Self::Two => 21,
@@ -127,12 +128,12 @@ fn owner(mem: &Window, entry: PhysAddr) -> Option<SlotAddr> {
 }
 
 /// Where the walk for an address ends.
-struct Place {
+pub(crate) struct Place {
     /// The last entry on the way.
-    entry: PhysAddr,
+    pub entry: PhysAddr,
     /// The level of the table that the entry is in. Above level 1, the entry is
     /// empty: the table below is missing.
-    level: Level,
+    pub level: Level,
 }
 
 /// Goes down from the top table `top` towards `address`, as far as there are
@@ -182,12 +183,12 @@ pub(crate) fn place_for_table(
     mem: &Window,
     top: PhysAddr,
     address: ProgramAddr,
-) -> Result<PhysAddr, Error> {
+) -> Result<Place, Error> {
     let place = walk(mem, top, address);
     if place.level == Level::One {
         Err(Error::AddressInUse)
     } else {
-        Ok(place.entry)
+        Ok(place)
     }
 }
 
@@ -197,13 +198,13 @@ pub(crate) fn is_table_empty(mem: &Window, table: PhysAddr) -> bool {
 }
 
 /// Maps the capability in `slot` at an empty entry, which gets this value.
-pub(crate) fn connect(mem: &mut Window, slot: SlotAddr, entry: PhysAddr, value: u64) {
-    store_mapped(mem, slot, Some(entry));
-    store_back_link(mem, entry, encode_link(Some(slot)));
-    mem.write_entry(entry, value);
+pub(crate) fn connect(mem: &mut Window, slot: SlotAddr, mapping: Mapping, value: u64) {
+    store_mapped(mem, slot, Some(mapping));
+    store_back_link(mem, mapping.entry, encode_link(Some(slot)));
+    mem.write_entry(mapping.entry, value);
 }
 
-/// Undoes [`connect`]. The processor may still remember the old entry, so the
+/// Undoes [`connect`]. The reader of the entry may still remember it, so the
 /// caller must announce that old translations have to go.
 pub(crate) fn disconnect(mem: &mut Window, slot: SlotAddr, entry: PhysAddr) {
     assert!(
@@ -222,18 +223,21 @@ pub(crate) fn follow_move(mem: &mut Window, entry: PhysAddr, to: SlotAddr) {
 }
 
 /// Unmaps everything that is mapped directly in the first `entries` entries of a
-/// table, and returns whether that was anything. Leaves entries made at boot,
-/// which no capability knows.
+/// table, and returns who reads the entries that were there. That is the same for all of
+/// them (rule 19 of the invariants). `None` if there were none. Leaves entries made at
+/// boot, which no capability knows.
 ///
 /// Like after [`disconnect`], old translations have to go.
-pub(crate) fn empty_table(mem: &mut Window, table: PhysAddr, entries: u64) -> bool {
-    let mut found = false;
+pub(crate) fn empty_table(mem: &mut Window, table: PhysAddr, entries: u64) -> Option<Reader> {
+    let mut found = None;
     let mut index = 0;
     while index < entries {
         let entry = entry_at(table, index);
         if let Some(slot) = owner(mem, entry) {
+            if let Some(mapping) = load_mapped(mem, slot) {
+                found = Some(mapping.reader);
+            }
             disconnect(mem, slot, entry);
-            found = true;
         }
         index = index.saturating_add(1);
     }
@@ -309,11 +313,16 @@ impl Walk {
     /// Returns where the current entry is and the level of its table, or `None`
     /// after the last one.
     pub(crate) fn entry(&self) -> Option<(PhysAddr, Level)> {
-        if self.address >= HALF {
+        if self.address() >= HALF {
             return None;
         }
         let table = self.tables.get(self.level.position()).copied()?;
         Some((entry_at(table, index(self.address, self.level)), self.level))
+    }
+
+    /// Returns the first address that the current entry covers.
+    pub(crate) const fn address(&self) -> u64 {
+        self.address
     }
 
     /// Goes to the first entry of `table`, which the current entry leads to. An
@@ -768,13 +777,19 @@ mod tests {
             mem.clear(TABLE, 2 * LINKS);
             for index in (0..ENTRIES).step_by(step) {
                 let entry = entry_at(TABLE, index);
-                for value in [0, 1, 0x8000_0000_0000_9005, u64::MAX] {
+                for (value, reader) in [
+                    (0, Reader::Processor),
+                    (1, Reader::Iommu),
+                    (0x8000_0000_0000_9005, Reader::Processor),
+                    (u64::MAX, Reader::Iommu),
+                ] {
+                    let mapping = Mapping { entry, reader };
                     store_cap(&mut mem, slot, page(None));
-                    connect(&mut mem, slot, entry, value);
-                    assert_eq!(load_cap(&mem, slot), page(Some(entry)));
+                    connect(&mut mem, slot, mapping, value);
+                    assert_eq!(load_cap(&mem, slot), page(Some(mapping)));
                     check_table(&mem, Some((entry, value, slot)));
 
-                    store_cap(&mut mem, new, page(Some(entry)));
+                    store_cap(&mut mem, new, page(Some(mapping)));
                     follow_move(&mut mem, entry, new);
                     clear_slot(&mut mem, slot);
                     check_table(&mem, Some((entry, value, new)));

@@ -28,7 +28,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 ## Not done
 
-- Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel. Today that is `disk`, which says so in the log. M11 changes this.
+- Nothing limits a device that writes to RAM by itself. Whoever controls one must be trusted like the kernel. Today that is `disk`, and `init` says so in the log. M11 changes this.
 - The only kind of disk is virtio, which virtual computers have. It gets one request at a time.
 - locOS cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
 - If a disk of the same size takes the place of another one while locOS runs, nobody notices.

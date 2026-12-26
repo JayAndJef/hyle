@@ -3,6 +3,9 @@
 //! [`World::lend`] checks that all Pages of a new range are there, empty, and next to each other
 //! for the device too. Until [`World::device_is_off`], `World::check` makes sure after every
 //! request and every step that nobody but the driver can use one of them.
+//!
+//! What is the same with an IOMMU is tested on both kinds of computers. The rest is about one
+//! without it, and `limited_devices.rs` has the other half.
 
 use protocol::memory::{
     CHOICE_START, DEVICE_PAGES, MAP_END, MAP_START, MAX_DEVICE_PAGES_RANGES, PAGE_SIZE,
@@ -10,6 +13,7 @@ use protocol::memory::{
 use protocol::programs::MAX_DEVICE_PROGRAMS;
 use protocol::{Argument, Error};
 use root::fake::Fake;
+use root::machine::Machine;
 
 use crate::world::*;
 
@@ -22,11 +26,15 @@ const P: u64 = PAGE_SIZE;
 /// How much memory one PageTable of the lowest level covers.
 const LEVEL_1: u64 = 512 * P;
 
-/// Runs a test with one program, at place 9, that may have RAM for a device.
-fn alone(limit: u64, test: impl FnOnce(&mut World)) {
-    with_ram(256, |world| {
+/// How many Pages count for a driver at first.
+const START: u64 = 80 + DEVICE;
+
+/// Runs a test with one program, at place 9, that has a device. Does it without an IOMMU, and with
+/// one.
+fn alone(limit: u64, test: impl Fn(&mut World)) {
+    with_both(256, |world| {
         world.create(9, limit).unwrap();
-        let driver = world.allow_device_pages(9).unwrap();
+        let driver = world.give_device(9).unwrap();
         test(world);
         world.end(9);
         world.device_is_off(driver).unwrap();
@@ -34,14 +42,14 @@ fn alone(limit: u64, test: impl FnOnce(&mut World)) {
     });
 }
 
-/// Runs a test with a driver at place 9 and another program at place 12. They may share memory.
-/// The test gets the number of the driver.
+/// Runs a test with a driver at place 9 and another program at place 12, without an IOMMU. They may
+/// share memory. The test gets the number of the driver.
 fn two(chunks: usize, test: impl FnOnce(&mut World, u64)) {
     with_ram(chunks, |world| {
         world.create(9, PLENTY).unwrap();
         world.create(12, PLENTY).unwrap();
         world.befriend(9, 12);
-        let driver = world.allow_device_pages(9).unwrap();
+        let driver = world.give_device(9).unwrap();
         test(world, driver);
     });
 }
@@ -71,10 +79,14 @@ fn the_example_of_device_pages() {
     alone(PLENTY, |world| {
         let (address, device) = world.lend(9, 1, 0).unwrap();
         assert_eq!(address, 0x2000_0000_0000);
+        if world.fake.has_iommu() {
+            assert_eq!(device, 0x1000_0000);
+        }
         // It writes a command there, and the device finds it at the second address.
         assert!(world.write(9, address, 0xc0));
-        let frame = world.fake.reach(at(9), address, R).unwrap();
-        assert_eq!(Fake::address_of(frame), device);
+        let frame = world.device_frame(9, device);
+        assert!(frame.is_some());
+        assert_eq!(world.fake.reach(at(9), address, R), frame);
     });
 }
 
@@ -86,8 +98,8 @@ fn both_addresses_go_up_page_by_page() {
             let (address, device) = world.lend(9, pages, 0).unwrap();
             for page in 0..pages {
                 assert!(world.write(9, address + page * P, 100 + page));
-                let frame = frame_at(device + page * P);
-                assert_eq!(world.fake.reach(at(9), address + page * P, RW), Some(frame));
+                let frame = world.device_frame(9, device + page * P);
+                assert_eq!(world.fake.reach(at(9), address + page * P, RW), frame);
             }
             world.map(9, 0, 1, RW).unwrap();
             assert!(world.touch(9, address + pages * P, RW));
@@ -127,29 +139,29 @@ fn the_pages_count_until_unmap() {
     alone(PLENTY, |world| {
         world.lend(9, 3, A).unwrap();
         // Three PageTables.
-        assert_eq!(world.used(9), 80 + 3 + 6);
+        assert_eq!(world.used(9), START + 3 + 6);
         world.lend(9, 4, A + LEVEL_1 - 2 * P).unwrap();
-        assert_eq!(world.used(9), 80 + 3 + 6 + 4 + 2);
+        assert_eq!(world.used(9), START + 3 + 6 + 4 + 2);
         world.unmap(9, A, 1).unwrap();
         // The second range needs the first PageTable too.
-        assert_eq!(world.used(9), 80 + 6 + 4 + 2);
+        assert_eq!(world.used(9), START + 6 + 4 + 2);
         world.unmap(9, A + LEVEL_1, 1).unwrap();
-        assert_eq!(world.used(9), 80);
+        assert_eq!(world.used(9), START);
     });
 }
 
 #[test]
 fn the_limit_can_be_reached_and_not_exceeded() {
-    alone(80 + 6 + 4, |world| {
+    alone(START + 6 + 4, |world| {
         world.lend(9, 4, 0).unwrap();
-        assert_eq!(world.used(9), 90);
+        assert_eq!(world.used(9), 102);
         assert_eq!(world.lend(9, 1, 0), Err(Error::LimitReached));
         // What it has given back counts for nobody, although nobody can use it either.
         world.unmap(9, A, 4).unwrap();
         world.lend(9, 4, 0).unwrap();
         assert_eq!(world.lend(9, 1, 0), Err(Error::LimitReached));
     });
-    alone(80 + 6 + 3, |world| {
+    alone(START + 6 + 3, |world| {
         assert_eq!(world.lend(9, 4, 0), Err(Error::LimitReached));
         world.lend(9, 3, 0).unwrap();
     });
@@ -161,7 +173,7 @@ fn unmap_of_a_part_ends_all_of_the_range() {
         alone(PLENTY, |world| {
             world.lend(9, 4, A).unwrap();
             world.unmap(9, A + first * P, pages).unwrap();
-            assert_eq!(world.used(9), 80);
+            assert_eq!(world.used(9), START);
             for page in 0..4 {
                 assert!(!world.touch(9, A + page * P, R));
             }
@@ -185,7 +197,7 @@ fn unmap_leaves_all_other_ranges() {
             .collect();
         let expected = [true, false, false, false, true, true, true, true];
         assert_eq!(there, expected);
-        assert_eq!(world.used(9), 80 + 6 + 1 + 2 + 2);
+        assert_eq!(world.used(9), START + 6 + 1 + 2 + 2);
     });
 }
 
@@ -258,22 +270,22 @@ fn nothing_can_be_put_where_they_are() {
 #[test]
 fn the_errors_come_in_order() {
     with_ram(256, |world| {
-        // 91 Pages are enough for one range of 4, and one more Page. Program 12 has no permission.
-        for index in [9, 12] {
-            world.create(index, 91).unwrap();
+        // 91 Pages are enough for one range of 4, and one more Page. Program 12 has no device.
+        for (index, limit) in [(9, 91 + DEVICE), (12, 91)] {
+            world.create(index, limit).unwrap();
             world.map(index, A, 1, RW).unwrap();
         }
-        world.allow_device_pages(9).unwrap();
+        world.give_device(9).unwrap();
         let (word_1, word_2) = (Argument::Word1, Argument::Word2);
         let word = Error::InvalidArgument;
         let cases = [
-            // How many Pages, before the address and the permission.
+            // How many Pages, before the address and the device.
             (12, [0, 1], word(word_1)),
             (12, [5, 1], word(word_1)),
             (12, [256, 0], word(word_1)),
             (12, [1 << 32 | 1, 0], word(word_1)),
             (12, [u64::MAX, u64::MAX], word(word_1)),
-            // The address, before the permission.
+            // The address, before the device.
             (12, [1, 1], word(word_2)),
             (12, [1, A + 1], word(word_2)),
             (12, [1, MAP_START - P], word(word_2)),
@@ -281,7 +293,7 @@ fn the_errors_come_in_order() {
             (12, [2, MAP_END - P], word(word_2)),
             (12, [4, MAP_END - 3 * P], word(word_2)),
             (12, [1, u64::MAX - P + 1], word(word_2)),
-            // The permission, before a place that is in use and the limit.
+            // The device, before a place that is in use and the limit.
             (12, [1, A], Error::NotAllowed),
             (12, [4, A + P], Error::NotAllowed),
             (12, [4, 0], Error::NotAllowed),
@@ -299,7 +311,7 @@ fn the_errors_come_in_order() {
         }
         // Next to the other range, it is exactly enough.
         world.lend(9, 4, A + P).unwrap();
-        assert_eq!(world.used(9), 91);
+        assert_eq!(world.used(9), 91 + DEVICE);
     });
 }
 
@@ -316,14 +328,14 @@ fn the_first_and_the_last_address_are_valid() {
 fn the_limit_counts_before_the_ram() {
     with_ram(64, |world| {
         world.create(9, 1000).unwrap();
-        world.allow_device_pages(9).unwrap();
+        world.give_device(9).unwrap();
         while world.map(9, 0, 1, RW).is_ok() {}
         assert_eq!(world.lend(9, 1, 0), Err(Error::OutOfMemory));
         let limit = world.used(9);
         world.end(9);
         // The same again, but now the limit is reached at the same moment.
         world.create(9, limit).unwrap();
-        world.allow_device_pages(9).unwrap();
+        world.give_device(9).unwrap();
         while world.used(9) < limit {
             world.map(9, 0, 1, RW).unwrap();
         }
@@ -346,14 +358,14 @@ fn the_ram_must_be_free_in_one_piece() {
 }
 
 #[test]
-fn a_program_can_have_64_ranges_with_those_it_has_given_back() {
-    assert_eq!(MAX_DEVICE_PAGES_RANGES, 64);
+fn a_program_can_have_63_ranges_with_those_it_has_given_back() {
+    assert_eq!(MAX_DEVICE_PAGES_RANGES, 63);
     // All at once, each one given back at once, and a mixture.
     for keep in [1, 100, 3] {
         with_ram(500, |world| {
             world.create(9, PLENTY).unwrap();
-            let driver = world.allow_device_pages(9).unwrap();
-            for index in 0..64 {
+            let driver = world.give_device(9).unwrap();
+            for index in 0..63 {
                 let (address, _) = world.lend(9, 1, 0).unwrap();
                 if index % keep != 0 || keep == 100 {
                     world.unmap(9, address, 1).unwrap();
@@ -373,7 +385,7 @@ fn a_program_can_have_64_ranges_with_those_it_has_given_back() {
             world.end(9);
             world.create(9, PLENTY).unwrap();
             assert_eq!(world.lend(9, 1, 0), Err(Error::NotAllowed));
-            let next = world.allow_device_pages(9).unwrap();
+            let next = world.give_device(9).unwrap();
             world.lend(9, 1, 0).unwrap();
             world.device_is_off(driver).unwrap();
             world.end(9);
@@ -387,7 +399,7 @@ fn a_program_can_have_64_ranges_with_those_it_has_given_back() {
 fn they_are_among_the_128_ranges() {
     with_ram(1000, |world| {
         world.create(9, PLENTY).unwrap();
-        world.allow_device_pages(9).unwrap();
+        world.give_device(9).unwrap();
         // Neighbours with different access are not joined.
         for index in 0..127 {
             let access = if index % 2 == 0 { RW } else { R };
@@ -404,14 +416,14 @@ fn they_are_among_the_128_ranges() {
 }
 
 #[test]
-fn without_the_permission_nobody_gets_any() {
+fn without_a_device_nobody_gets_any() {
     two(256, |world, _| {
         for address in [0, A] {
             for pages in 1..=4 {
                 assert_eq!(world.lend(12, pages, address), Err(Error::NotAllowed));
             }
         }
-        // The permission of the program before at this place is over.
+        // The device of the program before at this place is not the one of the next.
         world.end(9);
         world.create(9, PLENTY).unwrap();
         assert_eq!(world.lend(9, 1, 0), Err(Error::NotAllowed));
@@ -484,7 +496,7 @@ fn a_device_gets_empty_pages_that_another_one_has_used() {
         }
         world.end(9);
         world.device_is_off(driver).unwrap();
-        let next = world.allow_device_pages(12).unwrap();
+        let next = world.give_device(12).unwrap();
         let mut again = 0;
         // `World::lend` checks that they are empty.
         while let Ok(range) = world.lend(12, 4, 0) {
@@ -503,7 +515,7 @@ fn a_device_gets_empty_pages_that_another_one_has_used() {
 #[test]
 fn device_is_off_frees_only_the_pages_of_this_driver() {
     two(64, |world, first| {
-        let second = world.allow_device_pages(12).unwrap();
+        let second = world.give_device(12).unwrap();
         world.lend(9, 4, 0).unwrap();
         world.lend(12, 4, 0).unwrap();
         world.lend(12, 4, 0).unwrap();
@@ -542,25 +554,60 @@ fn a_driver_that_has_used_nothing_frees_nothing() {
 }
 
 #[test]
-fn sixteen_programs_can_have_the_permission() {
+fn sixteen_programs_can_have_a_device() {
     assert_eq!(MAX_DEVICE_PROGRAMS, 16);
     with_ram(500, |world| {
         let mut drivers = Vec::new();
         for index in 0..17 {
-            world.create(index, 80).unwrap();
+            world.create(index, START).unwrap();
         }
         for index in 0..16 {
-            drivers.push(world.allow_device_pages(index).unwrap());
+            drivers.push(world.give_device(index).unwrap());
         }
-        assert_eq!(world.allow_device_pages(16), Err(Error::LimitReached));
-        // Twice is the same as once, also now.
-        assert_eq!(world.allow_device_pages(3), Ok(drivers[3]));
+        assert_eq!(world.give_device(16), Err(Error::LimitReached));
+        // That it has one already counts first.
+        assert_eq!(world.give_device(3), Err(Error::AlreadyExists));
+        assert_eq!(world.give_device_at(16, 0x103), Err(Error::AlreadyExists));
         // The end of a program is not enough.
         world.end(5);
-        assert_eq!(world.allow_device_pages(16), Err(Error::LimitReached));
+        assert_eq!(world.give_device(16), Err(Error::LimitReached));
         world.device_is_off(drivers[5]).unwrap();
-        world.allow_device_pages(16).unwrap();
-        world.create(5, 80).unwrap();
-        assert_eq!(world.allow_device_pages(5), Err(Error::LimitReached));
+        world.give_device(16).unwrap();
+        world.create(5, START).unwrap();
+        assert_eq!(world.give_device(5), Err(Error::LimitReached));
+    });
+}
+
+#[test]
+fn a_device_has_one_driver_until_that_one_has_ended_completely() {
+    two(256, |world, driver| {
+        // A second device for the same program, and the same device for another one.
+        assert_eq!(world.give_device_at(9, 7), Err(Error::AlreadyExists));
+        assert_eq!(world.give_device_at(12, 0x109), Err(Error::AlreadyExists));
+        world.end(9);
+        world.ending = Some(driver);
+        assert_eq!(world.give_device_at(12, 0x109), Err(Error::AlreadyExists));
+        world.ending = None;
+        // The device need not be off for the next one, which only resets it.
+        let next = world.give_device_at(12, 0x109).unwrap();
+        world.end(12);
+        world.device_is_off(driver).unwrap();
+        world.device_is_off(next).unwrap();
+        world.assert_all_free();
+    });
+}
+
+#[test]
+fn a_device_needs_twelve_pages_of_the_limit() {
+    with_ram(256, |world| {
+        for (index, limit) in [(1, 91), (2, 92)] {
+            world.create(index, limit).unwrap();
+        }
+        assert_eq!(world.give_device(1), Err(Error::LimitReached));
+        world.give_device(2).unwrap();
+        // That somebody has the device counts first.
+        let answer = world.give_device_at(1, 0x102);
+        assert_eq!(answer, Err(Error::AlreadyExists));
+        assert_eq!(world.map(2, 0, 1, RW), Err(Error::LimitReached));
     });
 }

@@ -2,7 +2,8 @@
 //!
 //! **RAM that a device has used is dangerous.** The device can still write into it when its
 //! driver has ended. So the root program keeps it, until `init` has seen that a reset has worked
-//! and says that the device is off.
+//! and says that the device is off. With an IOMMU, the root program takes this RAM from the
+//! device. Then the reset is only for the next driver, which must not get old answers.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -39,6 +40,8 @@ pub(crate) struct Disk {
     found: Option<Found>,
     /// All drivers whose RAM the root program still keeps, with the present one.
     drivers: Vec<ProgramNumber>,
+    /// Whether the device can reach only the RAM of its driver, as soon as it had one.
+    pub(crate) is_limited: Option<bool>,
 }
 
 impl<S: System, C: RootCalls> Init<'_, S, C> {
@@ -132,11 +135,15 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         let drivers = mem::take(&mut self.disk.drivers);
         if ending == (Ending::Exited { code: 0 }) {
             for driver in drivers {
-                // It fails only if the driver never had such RAM.
+                // It fails only if the driver never had the device.
                 let _ = self.root.device_is_off(driver);
             }
         } else {
-            self.note("ERROR the disk cannot be reset, so the RAM of its last driver stays unused");
+            self.note(if self.disk.is_limited == Some(true) {
+                "ERROR the disk cannot be reset"
+            } else {
+                "ERROR the disk cannot be reset, so the RAM of its last driver stays unused"
+            });
         }
         self.take_back_disk(place)?;
         Ok(())
@@ -154,8 +161,12 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
         for area in &found.areas {
             self.root.give_memory(driver, *area)?;
         }
-        self.root.allow_device_pages(driver)?;
+        let is_limited = self.root.give_device(driver, place)?;
         self.disk.drivers.push(driver);
+        // Once is enough, because this never changes.
+        if self.disk.is_limited.replace(is_limited).is_none() && !is_limited {
+            self.note("WARN the disk can write to all RAM, so trust its driver like the kernel");
+        }
         let request = Request::HandOver {
             place,
             program: driver,

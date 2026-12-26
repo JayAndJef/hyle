@@ -549,3 +549,95 @@ The cost: one shell and all its tools have one share together. In a line such as
 seL4's version for real-time systems (MCS) has an object for each budget, and whoever has the right to set budgets decides all of them, as `init` does here.
 
 *Added in M11.*
+
+## 86. The kernel uses all IOMMUs or none
+
+If the kernel used only some of them, a program would have to know which devices are limited. `message_of` and `connect_device` would mean something else for each device. So one IOMMU that the kernel cannot use, or one mistake in the firmware's table, turns off all of them, and the boot information says so.
+
+| Case | Alternative | Why not |
+|---|---|---|
+| An interrupt controller has no place in the table | Guess the usual one, `00:14.0` | A wrong guess blocks all lines, and then the keyboard and the disk are silent |
+| More than 8 IOMMUs or 16 areas | Leave the last ones out | The devices behind such an IOMMU would not be limited, and a device without its area can stop the firmware |
+| The kernel does not know the length of an entry | Go on at the next block | The entry could name an interrupt controller |
+
+The cost: a computer with a small mistake in its table runs without any limit, as every computer did before. The kernel writes the reason to the serial port.
+
+*Added in M11.*
+
+## 87. A mapping says who reads it
+
+The entries of page tables look different for the processor and for an IOMMU. When the kernel clears an entry, it must know who could still remember it. The capability for a mapped Page or PageTable therefore stores one more bit next to the address of its entry.
+
+| Alternative | Why not |
+|---|---|
+| Two more kinds of objects: a table and a Page for devices | A program would have to decide when it makes a Page whether a device can use it. A buffer that a program and a device share would need two kinds of capabilities for one Page |
+| Store the form in the PageTable | A PageTable has 512 entries and 512 back links, and no room left. It would also have to be cleared when the table is empty again |
+| Go up to the top table to find out | A PageTable that has lost its place has no way up, but its Pages stay mapped in it |
+
+The cost: none in RAM, because the address of an entry is a multiple of 8, so its lowest bits are free.
+
+*Added in M11.*
+
+## 88. Ten lines about blocked accesses in a second
+
+A device whose driver has a mistake can be blocked thousands of times in a second. Each line on the serial port takes about 3.5 ms, so without a limit such a device would stop the computer. The first lines are the useful ones, and after them a number is enough.
+
+The limit counts for all devices together, and for any second, not for each second of the clock. Otherwise 20 lines could come within a moment: 10 at the end of one second and 10 at the start of the next.
+
+| Alternative | Why not |
+|---|---|
+| A limit for each device | 64 devices together could still write for 2 seconds in each second |
+| Report nothing | Whoever writes a driver would only see that the device does nothing |
+| Send the reports to a program | This needs a new call and somebody who reads them. It can be added later |
+
+*Added in M11.*
+
+## 89. The IOMMUs forget whole connections
+
+After a change, an IOMMU must forget what it remembers. The kernel lets it forget everything of every connection, and not only the Pages that have changed. `kcore` then has to remember one bit, "something has changed", and no list of addresses. A list would need a limit, and what happens beyond the limit would be used rarely and tested little.
+
+| Alternative | Why not now |
+|---|---|
+| Note each Page that was unmapped | Needs a list with a limit. A driver that maps its buffers once does not profit from it |
+| Note which DeviceSpaces have changed | One field in each DeviceSpace. It would help a computer with many busy devices, and can be added without a change for programs |
+
+The cost: after any change, all connected devices are slower for a moment, because the IOMMU reads the tables again.
+
+*Added in M11.*
+
+## 90. The IOMMUs are told the difference
+
+`kcore` keeps two lists: which devices are connected, and what the IOMMUs were told last. `take_iommu_work` compares them. `connect_device`, `message_of` and `revoke` change the first list and set a flag.
+
+A connection is a capability in a CapTable of the kernel, so a `revoke` can end it as one of thousands. The code that empties slots does not have to know what a device is. It cannot forget to report a connection either.
+
+| Alternative | Why not |
+|---|---|
+| Collect what has to be done while it happens | Needs a list with a limit. `revoke` can end 64 connections in one call, and then somebody connects the same places again |
+| Write to the tables of the IOMMU at once | `kcore` would need access to them, and tests could not see in which order it happens |
+
+The cost: a comparison of 64 connections and 48 numbers after each change, and about 2 KiB of RAM.
+
+*Added in M11.*
+
+## 95. The kernel limits a device through the root program
+
+A driver writes addresses into the registers of its device. Without an IOMMU, a mistake there overwrites any RAM, so a driver has to be trusted like the kernel. With one, the root program makes a DeviceSpace for each driver and [maps its Pages there](../design/root.md#devices-that-the-kernel-limits). `init` only says who gets which device, because it starts the drivers and knows what they are for.
+
+| Way | Why not |
+|---|---|
+| Each driver gets a capability for its DeviceSpace | It would map Pages that the root program frees later. Then two programs would have to agree about the same RAM |
+| `pci` says which device a program may have | The root program would have to know `pci`, and trust it with more than settings |
+| One DeviceSpace for all drivers | A mistake in one driver could overwrite the RAM of another |
+
+The cost is 12 Pages of RAM for each driver. They count without an IOMMU too, so a limit that is enough on one computer is enough on all.
+
+*Added in M11.*
+
+## 96. The addresses for a device follow from the number of the range
+
+The first range of each device lies at `0x1000_0000`, and each other one 16 KiB further, whatever its size. So nobody has to search for a free address, three PageTables are always enough, and the slots for the second capabilities follow from the same number. All of them fit into one CapTable of 16 KiB, because a program has at most 63 ranges.
+
+The physical address would do as well. But then the PageTables would depend on where the RAM lies: 63 ranges could need as many tables of the lowest level. And a driver that confuses the two kinds of addresses would seem to work, and fail on another computer.
+
+*Added in M11.*

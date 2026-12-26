@@ -21,6 +21,7 @@ fn boot_entries_are_marked() {
             access: Access::Table,
             device: false,
             combine: false,
+            device_level: None,
             by: By::Boot,
         };
         let page = |leads_to, write, execute| Entry {
@@ -28,6 +29,7 @@ fn boot_entries_are_marked() {
             access: Access::Page { write, execute },
             device: false,
             combine: false,
+            device_level: None,
             by: By::Boot,
         };
         let expected = [

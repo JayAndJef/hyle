@@ -4,7 +4,7 @@
 //! module run without the real memory server.
 
 use protocol::memory::{Access, Answer, DeviceRange, Limit, Request};
-use protocol::{Error, ProgramNumber};
+use protocol::{Error, ProgramNumber, pci};
 
 pub use crate::memory::{Fill, ObjectFrames, Others, Outcome};
 
@@ -24,15 +24,27 @@ pub trait MemoryServer {
     /// program.
     fn has_device_memory(&self, range: DeviceRange) -> bool;
 
-    /// Lets the program at a place have RAM that a device can use too.
+    /// Makes the program at a place the driver of a PCI device, so that it can have RAM that the
+    /// device can use too. Returns whether the device can reach only this RAM. `is_ending` says of
+    /// the number of a program whether something is left of it.
     ///
     /// # Errors
-    /// [`Error::LimitReached`] if 16 others have or had this permission, and nobody has called
-    /// [`device_is_off`](Self::device_is_off) for them.
-    fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error>;
+    /// Those from number 4 on that `docs/spec/process-server.md` lists for `give_device`. Nothing
+    /// has changed then.
+    fn give_device(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        number: ProgramNumber,
+        device: pci::Place,
+        is_ending: impl Fn(u64) -> bool,
+    ) -> Result<bool, Error>;
+
+    /// Returns the device of the program at a place, if it has one.
+    fn device(&self, place: Place) -> Option<pci::Place>;
 
     /// Returns whether [`device_is_off`](Self::device_is_off) knows the program with this number.
-    fn has_device_pages(&self, number: u64) -> bool;
+    fn has_driver(&self, number: u64) -> bool;
 
     /// Frees all RAM that the device of the program with this number could use. Returns how many
     /// Pages the program had asked for.
@@ -138,12 +150,23 @@ impl MemoryServer for Memory<'_> {
         self.has_device_memory(range)
     }
 
-    fn allow_device_pages(&mut self, place: Place, number: ProgramNumber) -> Result<(), Error> {
-        self.allow_device_pages(place, number)
+    fn give_device(
+        &mut self,
+        machine: &mut impl Machine,
+        place: Place,
+        number: ProgramNumber,
+        device: pci::Place,
+        is_ending: impl Fn(u64) -> bool,
+    ) -> Result<bool, Error> {
+        self.give_device(machine, place, number, device, is_ending)
     }
 
-    fn has_device_pages(&self, number: u64) -> bool {
-        self.has_device_pages(number)
+    fn device(&self, place: Place) -> Option<pci::Place> {
+        self.device(place)
+    }
+
+    fn has_driver(&self, number: u64) -> bool {
+        self.has_driver(number)
     }
 
     fn device_is_off(&mut self, machine: &mut impl Machine, number: u64) -> Result<u64, Error> {

@@ -34,6 +34,9 @@ const TIMER: u64 = 176;
 /// How many I/O ports there are.
 const PORTS: u64 = 65_536;
 
+/// How many places PCI devices can have.
+const PLACES: u64 = 65_536;
+
 /// The slot of interrupt 0 in the table of connections.
 const FIRST_CONNECTION: u64 = 2;
 
@@ -72,6 +75,13 @@ impl Interrupt {
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// Returns its number among those that are messages, from 0 to 47, or `None` if it is
+    /// not one.
+    pub(crate) fn message(self) -> Option<u8> {
+        let number = self.0.checked_sub(FIRST_MESSAGE)?;
+        u8::try_from(number).ok().filter(|_| self.is_message())
     }
 
     /// Reports whether a device sends it as a message, instead of using a line.
@@ -382,12 +392,12 @@ impl Core {
         };
     }
 
-    /// Boot only. Puts the capabilities for all interrupts and all ports into two
-    /// empty slots. They become the last children of the root (rule 11).
+    /// Boot only. Puts the capabilities for all interrupts, all ports and the places of all
+    /// devices into three empty slots. They become the last children of the root (rule 11).
     ///
     /// # Panics
-    /// If one of the slots is not empty, or if both are the same.
-    pub fn boot_ranges(&mut self, interrupts: SlotAddr, ports: SlotAddr) {
+    /// If one of the slots is not empty, or if two are the same.
+    pub fn boot_ranges(&mut self, interrupts: SlotAddr, ports: SlotAddr, devices: SlotAddr) {
         let all_interrupts = Cap::Interrupts {
             first: 0,
             count: INTERRUPTS,
@@ -396,7 +406,15 @@ impl Core {
             first: 0,
             count: PORTS,
         };
-        for (target, cap) in [(interrupts, all_interrupts), (ports, all_ports)] {
+        let all_devices = Cap::Devices {
+            first: 0,
+            count: PLACES,
+        };
+        for (target, cap) in [
+            (interrupts, all_interrupts),
+            (ports, all_ports),
+            (devices, all_devices),
+        ] {
             assert!(
                 self.cap(target) == Cap::Empty,
                 "{target:?} already holds a capability"
@@ -408,13 +426,13 @@ impl Core {
         }
     }
 
-    /// Puts a capability for `count` interrupts or ports from `first` on into the
-    /// empty slot `target`. It is a child of the one in `source`, whose range must
+    /// Puts a capability for `count` interrupts, ports, shares or places from `first` on into
+    /// the empty slot `target`. It is a child of the one in `source`, whose range must
     /// include all of them.
     ///
     /// # Errors
     /// In this order: `InvalidCount` if `count` is 0, `EmptySlot` or `WrongKind` if
-    /// `source` holds neither Interrupts nor Ports, `OutOfRange`, `SlotInUse`.
+    /// `source` holds no Interrupts, Ports, Shares or Devices, `OutOfRange`, `SlotInUse`.
     pub fn narrow(
         &mut self,
         source: SlotAddr,
@@ -500,22 +518,6 @@ impl Core {
         let reaction = acknowledge(devices.source(interrupt), devices.pending(interrupt));
         let is_switched = self.carry_out(interrupt, reaction, object, badge);
         Ok(is_switched.then_some(DeviceWork::Unmask(interrupt)))
-    }
-
-    /// Returns the address and the value that a device must write to send an
-    /// interrupt as a message.
-    ///
-    /// # Errors
-    /// As [`Core::acknowledge`], but `InvalidInterrupt` if it is not a message.
-    pub fn message_of(&self, interrupts: SlotAddr, number: u64) -> Result<(u64, u64), Error> {
-        let interrupt = self.interrupt_in(interrupts, number)?;
-        if !interrupt.is_message() {
-            return Err(Error::InvalidInterrupt);
-        }
-        let machine = self.machine();
-        // `Machine::assert_valid` checked that the sum fits.
-        let value = machine.first_vector.saturating_add(interrupt.get());
-        Ok((machine.message_address, value))
     }
 
     /// Asks for one signal from the timer, at the earliest after this many billionths of a
@@ -657,7 +659,7 @@ impl Core {
     ///
     /// # Errors
     /// `EmptySlot`, `WrongKind`, `OutOfRange` or `InvalidInterrupt`.
-    fn interrupt_in(&self, slot: SlotAddr, number: u64) -> Result<Interrupt, Error> {
+    pub(crate) fn interrupt_in(&self, slot: SlotAddr, number: u64) -> Result<Interrupt, Error> {
         let range = match self.cap(slot) {
             Cap::Empty => return Err(Error::EmptySlot),
             Cap::Interrupts { first, count } => Range { first, count },
@@ -708,8 +710,8 @@ mod tests {
     use crate::cap::ObjectType;
     use crate::machine::REGISTERS;
     use crate::testing::{
-        CONNECTIONS, INTERRUPTS as ALL, MACHINE, Numbers, PORTS as ALL_PORTS, Program, sources,
-        steps, with_program,
+        CONNECTIONS, DEVICES, INTERRUPTS as ALL, MACHINE, Numbers, PORTS as ALL_PORTS, Program,
+        sources, steps, with_program,
     };
     use crate::thread::{State, load_state};
 
@@ -1070,12 +1072,12 @@ mod tests {
                 (number::ACKNOWLEDGE, [ports, 999, 0, 0], WrongKind),
                 (number::ACKNOWLEDGE, [some, 41, 0, 0], OutOfRange),
                 (number::ACKNOWLEDGE, [some, 2, 0, 0], InvalidInterrupt),
-                (number::MESSAGE_OF, [50, 999, 0, 0], EmptySlot),
-                (number::MESSAGE_OF, [ports, 999, 0, 0], WrongKind),
-                (number::MESSAGE_OF, [some, 128, 0, 0], OutOfRange),
-                (number::MESSAGE_OF, [some, 1, 0, 0], InvalidInterrupt),
-                (number::MESSAGE_OF, [ALL, 127, 0, 0], InvalidInterrupt),
-                (number::MESSAGE_OF, [ALL, 176, 0, 0], InvalidInterrupt),
+                (number::MESSAGE_OF, [50, 999, DEVICES, 0], EmptySlot),
+                (number::MESSAGE_OF, [ports, 999, DEVICES, 0], WrongKind),
+                (number::MESSAGE_OF, [some, 128, DEVICES, 0], OutOfRange),
+                (number::MESSAGE_OF, [some, 1, DEVICES, 0], InvalidInterrupt),
+                (number::MESSAGE_OF, [ALL, 127, DEVICES, 0], InvalidInterrupt),
+                (number::MESSAGE_OF, [ALL, 176, DEVICES, 0], InvalidInterrupt),
                 (number::SET_TIMER, [99, 999, 1, 0], InvalidSlot),
                 (number::SET_TIMER, [50, 999, 1, 0], EmptySlot),
                 (number::SET_TIMER, [ports, 999, 1, 0], WrongKind),
@@ -1121,10 +1123,16 @@ mod tests {
         with_devices(|mut program| {
             let format = MACHINE.registers;
             for number in [128, 175] {
-                let result = make(&mut program, number::MESSAGE_OF, &[ALL, number]);
+                let result = make(
+                    &mut program,
+                    number::MESSAGE_OF,
+                    &[ALL, number, DEVICES, 24],
+                );
                 assert_eq!(result, (Ok(()), None));
                 let mut expected = [0x77; REGISTERS];
                 expected[format.number] = 0;
+                expected[format.arguments[2]] = DEVICES;
+                expected[format.arguments[3]] = 24;
                 expected[format.badge] = 0xfee0_3000;
                 expected[format.label] = 64 + number;
                 assert_eq!(program.core.registers(), Some(expected));
@@ -1264,8 +1272,9 @@ mod tests {
     #[test]
     fn nothing_has_a_source_before_boot_says_so() {
         with_program(|mut program| {
-            let (interrupts, ports) = (program.slot(ALL), program.slot(ALL_PORTS));
-            program.core.boot_ranges(interrupts, ports);
+            let [interrupts, ports, devices] =
+                [ALL, ALL_PORTS, DEVICES].map(|index| program.slot(index));
+            program.core.boot_ranges(interrupts, ports, devices);
             for number in [1, 130] {
                 let bound = program.core.bind(interrupts, number, None);
                 assert_eq!(bound, Err(Error::InvalidInterrupt));
@@ -1298,10 +1307,10 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "already holds a capability")]
-    fn boot_refuses_one_slot_for_both_ranges() {
+    fn boot_refuses_one_slot_for_two_ranges() {
         with_program(|mut program| {
-            let slot = program.slot(EMPTY);
-            program.core.boot_ranges(slot, slot);
+            let (slot, other) = (program.slot(EMPTY), program.slot(EMPTY + 1));
+            program.core.boot_ranges(slot, other, slot);
         });
     }
 

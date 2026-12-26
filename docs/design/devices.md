@@ -90,7 +90,7 @@ Numbers 0 to 15 report changes and are active high, unless the table says otherw
 
 Every entry of an I/O APIC names the processor that gets the interrupt, by the number of its controller. That is not always 0, so the kernel reads it. If it is above 254, which these entries cannot hold, it stops with an error.
 
-`message_of(n)` returns `0xfee0_0000` plus that number shifted by 12 bits, and the vector. A device that needs several messages in a row can use consecutive interrupts. It refuses 176. So the kernel tells no program the vectors 48 and 240. A device can still send any vector, if its driver is wrong or evil: 48 makes the kernel look at the time once more, and 240 does nothing.
+Without an IOMMU, `message_of` for interrupt `n` returns `0xfee0_0000` plus that number shifted by 12 bits, and the vector. A device that needs several messages in a row can use consecutive interrupts. It refuses 176. So the kernel tells no program the vectors 48 and 240. A device can still send any vector, if its driver is wrong or evil: 48 makes the kernel look at the time once more, and 240 does nothing. With an IOMMU, the device writes [something else](iommu.md#messages).
 
 ## Ports and the end of a call
 
@@ -113,7 +113,7 @@ While something is dying and nobody can run, the kernel also lets waiting interr
 
 `kcore::boot` computes it from the bootloader's list. It starts with everything from 0 to the end of what the processor can address, or 2^47 if that is less. Some processors use upper address bits to choose a key for encryption, so those bits do not count.
 
-It then takes away every entry that is not known to be reserved, the firmware's, or a screen. An entry of an unknown kind is taken away too. The registers of the interrupt controllers and the addresses for interrupt messages also go. Entries can overlap and need not be whole Pages: what is taken away is rounded *up* to whole Pages.
+It then takes away every entry that is not known to be reserved, the firmware's, or a screen. An entry of an unknown kind is taken away too. The registers of the interrupt controllers and the addresses for interrupt messages also go. So do the registers of IOMMUs and the areas of RAM that [the firmware's tables about IOMMUs](iommu.md#finding-the-iommus) name. Entries can overlap and need not be whole Pages: what is taken away is rounded *up* to whole Pages.
 
 The rest is split into aligned powers of two, like free RAM. If there are more than 150 pieces, the smallest are left out, and the kernel says so on the serial port.
 
@@ -123,7 +123,7 @@ The rest is split into aligned powers of two, like free RAM. If there are more t
 
 ```rust,ignore
 // kcore::cap
-pub enum Cap { /* ... */ Interrupts { first: u64, count: u64 }, Ports { first: u64, count: u64 }, Shares { first: u64, count: u64 } }
+pub enum Cap { /* ... */ Interrupts { first: u64, count: u64 }, Ports { first: u64, count: u64 }, Shares { first: u64, count: u64 }, Devices { first: u64, count: u64 } }
 
 // kcore::device
 /// The number of an interrupt, from 0 to 176.
@@ -156,8 +156,9 @@ pub struct TableFormat { /* as before, and: */ pub device: u64, pub combine: u64
 impl Core {
     /// Boot only. Makes the kernel's table for connections at `object`.
     pub fn boot_interrupts(&mut self, object: PhysAddr, sources: [Source; 177]);
-    /// Boot only. Puts the capabilities for all interrupts and all ports into slots.
-    pub fn boot_ranges(&mut self, interrupts: SlotAddr, ports: SlotAddr);
+    /// Boot only. Puts the capabilities for all interrupts, all ports and the places of all
+    /// devices into slots.
+    pub fn boot_ranges(&mut self, interrupts: SlotAddr, ports: SlotAddr, devices: SlotAddr);
     /// Boot only, after `boot_ranges`. Puts the capability for all shares into a slot.
     /// `ram` has 64 KiB for the queues.
     pub fn boot_shares(&mut self, target: SlotAddr, ram: PhysAddr);
@@ -165,7 +166,7 @@ impl Core {
     /// Without a Notification, ends the connection.
     pub fn bind(&mut self, interrupts: SlotAddr, number: u64, notification: Option<SlotAddr>) -> Result<Option<DeviceWork>, Error>;
     pub fn acknowledge(&mut self, interrupts: SlotAddr, number: u64) -> Result<Option<DeviceWork>, Error>;
-    pub fn message_of(&self, interrupts: SlotAddr, number: u64) -> Result<(u64, u64), Error>;
+    pub fn message_of(&mut self, interrupts: SlotAddr, number: u64, devices: SlotAddr, place: u64) -> Result<(u64, u64), Error>;
     /// Asks for one signal of the timer, or for none with 0.
     pub fn set_timer(&mut self, interrupts: SlotAddr, number: u64, nanoseconds: u64) -> Result<(), Error>;
     pub fn port_in(&self, ports: SlotAddr, port: u64, size: PortSize) -> Result<DeviceWork, Error>;

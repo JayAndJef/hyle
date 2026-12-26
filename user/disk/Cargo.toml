@@ -9,7 +9,8 @@ build = "../runtime/link.rs"
 [features]
 # For the program. Without it, there is only the library, and its tests run on any system.
 program = ["runtime/program", "runtime/panic-handler"]
-# For the test of the whole system: writing "crash the driver of the disk" makes the server crash.
+# For the test of the whole system: writing certain texts makes the driver do something wrong. See
+# `Mischief`.
 testing = []
 
 [[bin]]

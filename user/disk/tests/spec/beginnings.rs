@@ -50,15 +50,33 @@ fn a_disk_that_is_still_in_use() {
 
 #[test]
 fn a_disk_with_every_feature() {
+    // Whether there is an IOMMU makes no difference to a disk that knows of it.
+    for is_limited in [false, true] {
+        let mut device = Device::new(20);
+        // All bits, apart from the one that forbids something to this driver. The disk on paper
+        // refuses those that it does not know itself, so the server may not take what it does not
+        // understand.
+        device.offered = !device::READ_ONLY;
+        device.limits = (0x1_0000, 126);
+        let mut world = World::new(device);
+        world.state().is_limited = is_limited;
+        world.check_works();
+        let accepted = world.state().device.accepted;
+        assert_eq!(accepted & VERSION_1, VERSION_1);
+        assert_eq!(accepted & device::TRANSLATED, device::TRANSLATED);
+    }
+}
+
+/// It would use the addresses of the server as physical ones.
+#[test]
+fn a_disk_that_goes_around_the_iommu() {
     let mut device = Device::new(20);
-    // All bits, apart from the two that forbid something to this driver. The disk on paper
-    // refuses those that it does not know itself, so the server may not take what it does not
-    // understand.
-    device.offered = !(device::READ_ONLY | device::TRANSLATED);
-    device.limits = (0x1_0000, 126);
+    device.offered &= !device::TRANSLATED;
     let mut world = World::new(device);
-    world.check_works();
-    assert_ne!(world.state().device.accepted & VERSION_1, 0);
+    world.state().is_limited = true;
+    check_fails(&mut world);
+    assert_eq!(world.state().switched_on, 0);
+    assert!(world.state().reports.contains(&Trouble::GoesAround));
 }
 
 #[test]
@@ -78,7 +96,7 @@ fn limits_for_the_pieces_of_a_request() {
 
 #[test]
 fn features_that_do_not_fit() {
-    for offered in [0, device::FLUSH, VERSION_1 | device::TRANSLATED] {
+    for offered in [0, device::FLUSH, device::TRANSLATED] {
         let mut device = Device::new(4);
         device.offered = offered;
         check_fails(&mut World::new(device));

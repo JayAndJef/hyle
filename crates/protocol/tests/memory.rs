@@ -392,7 +392,7 @@ fn the_constants_are_those_of_the_page() {
     ];
     assert_eq!(operations, [16, 17, 18, 19, 20, 21, 22]);
     assert_eq!(memory::MAX_DEVICE_PAGES, 4);
-    assert_eq!(memory::MAX_DEVICE_PAGES_RANGES, 64);
+    assert_eq!(memory::MAX_DEVICE_PAGES_RANGES, 63);
     assert_eq!(memory::PAGE_SIZE, 4096);
     assert_eq!((memory::MAP_START, memory::MAP_END), (START, END));
     assert_eq!(memory::CHOICE_START, CHOICE);

@@ -42,6 +42,7 @@ use protocol::programs::{
 };
 use protocol::{
     Badge, Error, Failure, Message, Name, ProgramNumber, ThreadNumber, TypedAnswer, TypedRequest,
+    pci,
 };
 
 use subject::{Arrived, Computer, Event, Given, Seen, Subject};
@@ -131,6 +132,7 @@ const fn computer(pages: u64, given: u64) -> Computer {
         screen: Some(SCREEN),
         clock: CLOCK,
         pci: Some(PCI),
+        iommu: None,
     }
 }
 
@@ -247,8 +249,16 @@ fn device_pages(pages: u64, address: u64) -> MemoryRequest {
     }
 }
 
-fn allow_device_pages(program: u64) -> Request {
-    Request::AllowDevicePages { program }
+/// Makes a program the driver of a device that nobody else gets in these tests.
+fn give_device(program: u64) -> Request {
+    give_device_at(program, 0x100 + u16::try_from(program).unwrap())
+}
+
+fn give_device_at(program: u64, device: u16) -> Request {
+    Request::GiveDevice {
+        program,
+        place: pci::Place(device),
+    }
 }
 
 fn device_is_off(program: u64) -> Request {
@@ -308,7 +318,12 @@ impl World<'static> {
 
     /// The same as [`new`](Self::new), but the test does the steps.
     fn in_steps() -> Self {
-        let mut world = Self::new();
+        Self::in_steps_on(COMPUTER)
+    }
+
+    /// The same, on another computer.
+    fn in_steps_on(computer: Computer) -> Self {
+        let mut world = Self::on(computer);
         world.is_patient = false;
         world
     }

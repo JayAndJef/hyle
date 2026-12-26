@@ -157,7 +157,10 @@ fn the_system_file_changes_what_a_program_may_use() {
     let interrupts: Vec<_> = interrupts.iter().map(|one| one.get()).collect();
     assert_eq!(interrupts, [9, 10]);
     drop(root);
-    assert_eq!(world.words("disk").0, ["disk", "interrupt=130"]);
+    assert_eq!(
+        world.words("disk").0,
+        ["disk", "interrupt=130", "limited=yes"]
+    );
     let requests = world.requests();
     let created = requests.iter().filter_map(|request| match request {
         programs::Request::Create {

@@ -116,6 +116,45 @@ impl Interrupt {
     }
 }
 
+/// The number of an [`Interrupt`] that a device can send as a message, from 128 to 175.
+///
+/// # Examples
+/// ```
+/// use protocol::programs::{Interrupt, MessageInterrupt};
+///
+/// let interrupt = |number| Interrupt::new(number).unwrap();
+/// assert_eq!(MessageInterrupt::new(interrupt(128)).unwrap().get(), interrupt(128));
+/// // The keyboard, and the timer.
+/// assert_eq!(MessageInterrupt::new(interrupt(1)), None);
+/// assert_eq!(MessageInterrupt::new(interrupt(176)), None);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MessageInterrupt(Interrupt);
+
+impl MessageInterrupt {
+    /// The first of them.
+    pub const FIRST: u64 = 128;
+
+    /// The last of them.
+    pub const LAST: u64 = 175;
+
+    /// Returns `None` for an interrupt that comes in another way.
+    #[must_use]
+    pub const fn new(interrupt: Interrupt) -> Option<Self> {
+        if interrupt.get() >= Self::FIRST && interrupt.get() <= Self::LAST {
+            Some(Self(interrupt))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the interrupt itself.
+    #[must_use]
+    pub const fn get(self) -> Interrupt {
+        self.0
+    }
+}
+
 /// How much of the processor's time a share has, in thousandths: from 1 to 1,000.
 ///
 /// # Examples

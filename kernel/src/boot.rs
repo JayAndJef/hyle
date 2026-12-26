@@ -10,6 +10,7 @@ use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::boot::{Block, BootError, DeviceMemory, FreeRam, table_size};
 use kcore::elf::{Program, Segment};
 use kcore::invariants::{Violation, check_all};
+use kcore::iommu::{IommuFormat, Kept, amd};
 use kcore::machine::{Machine, TableFormat};
 use kcore::mem::Window;
 use kcore::ops::{BootObject, Core};
@@ -19,16 +20,18 @@ use kcore::thread::Priority;
 use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::entry::register_format;
 use crate::arch::x86_64::io_apic::{self, IoApics};
+use crate::arch::x86_64::iommu::Iommus;
 use crate::arch::x86_64::paging::{Access, AddressSpace, BootRam, MapError, PAGE};
 use crate::arch::x86_64::serial::report;
 use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, pic, stacks};
 use crate::bootloader::{self, Answers, Archive, Limine};
-use crate::firmware::{self, Firmware, Problem};
+use crate::firmware::{self, Firmware, IommuTables, Problem};
+use crate::limits::{Plan, Tools};
 
 /// Where the kernel's mapping of RAM starts. A physical address plus this is the
 /// address at which the kernel reaches it.
-const RAM_START: u64 = 0xffff_8000_0000_0000;
+pub const RAM_START: u64 = 0xffff_8000_0000_0000;
 
 /// The end of the first program's stack.
 const STACK_END: u64 = 0x7fff_4000_0000;
@@ -169,6 +172,8 @@ pub struct Booted {
     pub clock: KernelClock,
     /// The interrupt controllers for devices.
     pub io_apics: IoApics,
+    /// The IOMMUs, if they limit what devices reach.
+    pub iommus: Option<Iommus>,
     /// The registers for floating point and vectors.
     pub vectors: VectorRegisters,
 }
@@ -204,7 +209,7 @@ pub fn prepare() -> Result<Booted, Failure> {
             len: 0,
         }
     }; FreeRam::MAX_BLOCKS];
-    let (taken, count) = {
+    let (taken, plan, count) = {
         // The answers lie in RAM that the kernel's page tables do not map. They
         // borrow `limine`, so the compiler keeps them in this block.
         //
@@ -231,16 +236,23 @@ pub fn prepare() -> Result<Booted, Failure> {
         // stay in use until this block ends.
         let boot_ram = unsafe { BootRam::new(answers.ram_offset) };
         let kernel = map_kernel(&answers, boot_ram, &mut ram, blocks)?;
-        let firmware = firmware::read(&answers).map_err(Failure::Firmware)?;
-        let devices = find_devices(&answers, &firmware.controllers)?;
+        let (firmware, iommus) = firmware::read(&answers).map_err(Failure::Firmware)?;
+        let devices = find_devices(&answers, &firmware.controllers, iommus)?;
         map_controllers(&answers, &firmware.controllers, kernel, &mut ram)?;
+        let mut tools = Tools {
+            answers: &answers,
+            space: kernel,
+            boot_ram,
+            ram: &mut ram,
+        };
+        let plan = Plan::new(iommus, &firmware.controllers, &features, &mut tools);
         let hardware = Hardware {
             firmware,
             devices,
             screen: answers.screen,
         };
         let taken = load_program(&answers, hardware, boot_ram, kernel, &mut ram, blocks)?;
-        (taken, count)
+        (taken, plan, count)
     };
     let blocks = &all_blocks[..count];
 
@@ -256,25 +268,33 @@ pub fn prepare() -> Result<Booted, Failure> {
     pic::disable();
     let speeds = apic::start().map_err(Failure::Cpu)?;
     let is_steady = cpu::is_counter_steady();
-    let clock = KernelClock::start(speeds, is_steady).map_err(Failure::Cpu)?;
+    let mut clock = KernelClock::start(speeds, is_steady).map_err(Failure::Cpu)?;
     // SAFETY: `map_controllers` has mapped the registers there, and `find_devices`
     // keeps them from programs.
     let io_apics =
         unsafe { IoApics::start(taken.hardware.firmware.controllers) }.map_err(Failure::Cpu)?;
-    let processor = u64::from(apic::number().map_err(Failure::Cpu)?);
+    let processor = apic::number().map_err(Failure::Cpu)?;
+    // SAFETY: the kernel's page tables are in use since the switch above. The RAM of the
+    // plan is not free any more, so nothing has written to it.
+    let limits = unsafe { plan.switch_on(processor, &mut clock) };
+    let (iommus, format): (_, Option<IommuFormat>) = limits.unzip();
     let machine = Machine {
         tables: taken.format,
+        // Also for a computer without an IOMMU, where nobody reads such tables.
+        device_tables: amd::TABLES,
+        iommu: format,
         registers: register_format(),
         vectors: vectors.format(),
         ticks_per_second: clock.ticks_per_second(),
         turn: clock.ticks_per_second() / TURNS_PER_SECOND,
-        message_address: MESSAGES | processor << 12,
+        message_address: MESSAGES | u64::from(processor) << 12,
         first_vector: apic::FIRST_DEVICE,
     };
     let wiring = io_apics.wiring();
     Ok(Booted {
         core: build_core(&taken, &mut ram, blocks, machine, wiring, speeds.counter)?,
         io_apics,
+        iommus,
         vectors,
         kernel_table: taken.kernel_table,
         turn: machine.turn,
@@ -282,11 +302,17 @@ pub fn prepare() -> Result<Booted, Failure> {
     })
 }
 
-/// Finds the addresses that belong to devices, and that programs may use.
+/// Finds the addresses that belong to devices, and that programs may use. The registers
+/// of IOMMUs do not count, whether or not the kernel uses the IOMMUs: with them, a program
+/// could let its devices reach everything.
 ///
 /// # Errors
 /// If they lie in too many separate places.
-fn find_devices(answers: &Answers<'_>, controllers: &Controllers) -> Result<DeviceMemory, Failure> {
+fn find_devices(
+    answers: &Answers<'_>,
+    controllers: &Controllers,
+    iommus: IommuTables<'_>,
+) -> Result<DeviceMemory, Failure> {
     let mut devices = DeviceMemory::new(cpu::end_of_addresses());
     for (start, len) in answers.kept() {
         devices.keep(start, len)?;
@@ -296,6 +322,11 @@ fn find_devices(answers: &Answers<'_>, controllers: &Controllers) -> Result<Devi
     while let Some(registers) = controllers.address(index) {
         devices.keep(registers.raw(), 1)?;
         index += 1;
+    }
+    for table in [iommus.amd, iommus.intel].into_iter().flatten() {
+        for block in Kept::new(table) {
+            devices.keep(block.start.raw(), block.len)?;
+        }
     }
     Ok(devices)
 }
@@ -522,8 +553,10 @@ fn build_core(
     core.boot_start(thread, Priority::HIGHEST)?;
 
     core.boot_interrupts(taken.connections, wiring.sources());
-    let [interrupts, ports] = [BootInfo::INTERRUPTS, BootInfo::PORTS];
-    core.boot_ranges(slot(&core, interrupts)?, slot(&core, ports)?);
+    let interrupts = slot(&core, BootInfo::INTERRUPTS)?;
+    let ports = slot(&core, BootInfo::PORTS)?;
+    let devices = slot(&core, BootInfo::DEVICES)?;
+    core.boot_ranges(interrupts, ports, devices);
     core.boot_shares(slot(&core, BootInfo::SHARES)?, taken.queues);
 
     let archive = taken.archive.map_or((0, 0), |file| (ARCHIVE, file.size));
@@ -542,6 +575,7 @@ fn build_core(
         archive_size: archive.1,
         clock_rate,
         clock_is_steady: u64::from(cpu::is_counter_steady()),
+        iommu: u64::from(machine.iommu.is_some()),
         pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],

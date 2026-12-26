@@ -32,7 +32,7 @@ pub const VERSION_1: u64 = 1 << 32;
 pub const TRANSLATED: u64 = 1 << 33;
 /// Those that this disk on paper understands: the ones above, and three with advice about sizes.
 const UNDERSTOOD: u64 =
-    READ_ONLY | FLUSH | SIZE_MAX | SEG_MAX | VERSION_1 | 1 << 4 | 1 << 6 | 1 << 10;
+    READ_ONLY | FLUSH | SIZE_MAX | SEG_MAX | VERSION_1 | TRANSLATED | 1 << 4 | 1 << 6 | 1 << 10;
 
 // The bits of the status (2.1).
 const NOTICED: u8 = 1;
@@ -842,7 +842,8 @@ impl Device {
                 assert_eq!(self.accepted & !self.offered, 0, "not offered");
                 assert_eq!(self.accepted & !UNDERSTOOD, 0, "not on this paper");
                 let is_enough = self.accepted & VERSION_1 != 0
-                    && self.offered & TRANSLATED == 0
+                    // A driver should accept this one (6.1), and a strict disk insists on it.
+                    && (self.offered & !self.accepted) & TRANSLATED == 0
                     && !self.refuses_features;
                 if is_enough {
                     self.status |= FEATURES_OK;

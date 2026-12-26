@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::disk;
-use crate::qemu::{self, Build, Image, Slot};
+use crate::qemu::{self, Build, Image, Iommu, Slot};
 use crate::run::work_dir;
 use crate::samples::{self, Marks, Owner, Sample};
 use crate::system::{Person, is_waiting};
@@ -96,7 +96,7 @@ pub fn calls() -> Result {
 ///
 /// # Errors
 /// Fails if this computer has no hardware virtualisation, or if the system does not react.
-pub fn programs() -> Result {
+pub fn programs(iommu: Iommu) -> Result {
     check_kvm()?;
     let path = work_dir()?.join("measure-disk.img");
     let text = b"This is a line with 64 bytes, as they are usual in a text file.\n";
@@ -105,7 +105,7 @@ pub fn programs() -> Result {
     let socket = work_dir()?.join("samples.sock");
     let build = Build::Release;
     let disk = Some((&*path, Slot::FirstBus));
-    let mut person = Person::new(Image::System, build, Some(&socket), disk)?;
+    let mut person = Person::new(Image::System, build, Some(&socket), iommu, disk)?;
     let marks = Marks::new(&qemu::programs(build)?)?;
     person.wait_for_start()?;
     println!(

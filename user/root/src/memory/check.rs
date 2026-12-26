@@ -20,8 +20,8 @@ use crate::machine::Chunk;
 struct Owners {
     /// What each block is used for. `None` means that nothing has been made from it.
     blocks: BTreeMap<Frame, (Parts, Option<Object>)>,
-    /// Which chunks are CapTables.
-    chunks: BTreeMap<Chunk, Place>,
+    /// What each chunk is that is not split.
+    chunks: BTreeMap<Chunk, ChunkState>,
 }
 
 impl Owners {
@@ -43,6 +43,7 @@ impl Memory<'_> {
     /// - `used` is the sum of what counts, and all limits hold.
     /// - A program can use only Pages of its own and those of shares that exist, with the
     ///   access of the range.
+    /// - A device that the kernel limits reaches exactly the ranges of its driver for it.
     /// - The Pages of devices that are mapped are exactly those of the ranges, and each one is
     ///   mapped once. No Untyped of device memory is split for nothing.
     ///
@@ -65,6 +66,7 @@ impl Memory<'_> {
             assert!(used_places.contains(&place), "{place:?} has left something");
         }
         self.check_lent(fake, &mut owners);
+        self.check_limits(fake, &mut owners);
         self.check_blocks(fake, &owners);
         self.check_devices(fake);
         self.frames.check();
@@ -98,6 +100,37 @@ impl Memory<'_> {
             }
         }
         assert!(in_use.is_empty(), "lent, but not noted: {in_use:?}");
+    }
+
+    /// Checks what limited devices can reach: the ranges for them, each one at the address that
+    /// follows from its number, and nothing else.
+    fn check_limits(&self, fake: &Fake, owners: &mut Owners) {
+        let mut connected = BTreeSet::new();
+        for (device, limits, chunks) in self.lent.limited() {
+            assert!(connected.insert(device), "{device:?} has two drivers");
+            let old = owners.chunks.insert(limits.copies, ChunkState::CopyTable);
+            assert_eq!(old, None, "a table for copies has two owners");
+            owners.claim(limits.space, Parts::Halves, Some(Object::DeviceSpace));
+            for table in limits.tables {
+                let object = Object::DeviceTable(limits.space);
+                owners.claim(table, Parts::Halves, Some(object));
+            }
+            let mut expected = Vec::new();
+            for (chunk, range) in chunks.iter().zip(0..) {
+                let frames = chunk.iter().flat_map(|chunk| chunk.frames());
+                for (frame, page) in frames.zip(0..) {
+                    // What a range does not need of its chunk is no Page.
+                    if fake.object(frame).is_some() {
+                        let address = DEVICE_START + (4 * range + page) * PAGE_SIZE;
+                        expected.push((address, frame));
+                    }
+                }
+            }
+            let found: Vec<_> = fake.reached(device).collect();
+            assert_eq!(found, expected, "what {device:?} reaches");
+        }
+        let found: BTreeSet<_> = fake.connected().collect();
+        assert_eq!(found, connected, "devices that are connected");
     }
 
     /// Checks which device memory is mapped.
@@ -164,7 +197,8 @@ impl Memory<'_> {
             owners.claim(core.address_space, Parts::Halves, space);
             let kept = Some(Object::KeptTable(place));
             owners.claim(core.kept_table, Parts::Halves, kept);
-            let old = owners.chunks.insert(core.cap_table, place);
+            let table = ChunkState::CapTable(place);
+            let old = owners.chunks.insert(core.cap_table, table);
             assert_eq!(old, None, "a CapTable has two owners");
             // The module for programs decides what is in these two.
             for frame in [core.objects.thread, core.objects.objects] {
@@ -193,6 +227,9 @@ impl Memory<'_> {
 
         // Only the module for programs knows whether `given` is right.
         let mut used = CORE_PAGES + program.given;
+        if self.lent.counts(place) {
+            used += DEVICE_COST;
+        }
         for range in ranges {
             let number = match range.source {
                 Source::Own => {
@@ -445,7 +482,7 @@ impl Memory<'_> {
                 State::Whole => {
                     let owner = owners.chunks.get(&chunk).copied();
                     assert!(owner.is_some(), "{chunk:?} is lost");
-                    ChunkState::CapTable(owner.unwrap_or(Place::FIRST))
+                    owner.unwrap_or(ChunkState::Free)
                 }
             };
             let index = usize::try_from(number).unwrap_or(usize::MAX);

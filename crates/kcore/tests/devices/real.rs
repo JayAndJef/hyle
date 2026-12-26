@@ -1,0 +1,222 @@
+//! The core, booted as a computer with a first program. A test reaches it only as programs and
+//! the `kernel` crate do. This is the only file here that names something of `kcore::iommu`.
+
+use std::num::NonZeroU32;
+
+use kcore::addr::{PhysAddr, SizeBits};
+use kcore::boot::Block;
+use kcore::calls::handle;
+use kcore::device::Source;
+use kcore::invariants::check_all;
+use kcore::iommu::amd::{self, Addresses, Round};
+use kcore::iommu::{IommuFormat, MAX_PIECES, MAX_REFUSED};
+use kcore::machine::{Machine, REGISTERS};
+use kcore::ops::{BootObject, Budget, Core, Progress};
+use kcore::thread::Priority;
+
+use crate::machine::{BootSpace, X86, fill_boot_tables};
+use crate::mem::Ram;
+use crate::numbers::*;
+
+const RAM: u64 = 0x4a_0000;
+const THREAD_START: u64 = RAM + 0x800;
+/// 16 KiB for the kernel's connections of interrupts.
+const INTERRUPT_TABLE: u64 = RAM + 0x1_4000;
+/// 8 KiB for the kernel's list of connections.
+const CONNECTIONS: u64 = RAM + 0x1_8000;
+/// The top table without any entry, for devices that are blocked.
+const EMPTY: u64 = RAM + 0x1_a000;
+/// Where the IOMMU writes that it has finished a round.
+const COUNTER: u64 = RAM + 0x1_b000;
+/// 16 KiB for the tables of messages.
+const MESSAGES: u64 = RAM + 0x1_c000;
+const QUEUES: u64 = RAM + 0x2_0000;
+const SPACE_START: BootSpace = BootSpace {
+    slot: SPACE,
+    tables: [RAM + 0x2000, RAM + 0x4000, RAM + 0x6000, RAM + 0x1_0000],
+    pages: &[(0x1000, RAM + 0x1_2000, 2)],
+};
+
+/// An address in the first program, where its call returns to.
+const RETURN: u64 = 0x1002;
+
+/// The code under test.
+pub struct Real {
+    core: Core,
+    /// The kernel looks here, so it is declared after `core`, and dropped after it.
+    ram: Ram,
+    addresses: Addresses,
+}
+
+impl Real {
+    pub fn new(scene: &Scene) -> Self {
+        let blocks = usize::try_from((POOL_START - RAM + (1 << POOL_BITS)) >> 12).unwrap();
+        let (ram, window) = Ram::new(blocks, RAM);
+        fill_boot_tables(&ram, &X86.tables, &SPACE_START);
+        for word in 0..512 {
+            ram.write(EMPTY + 8 * word, 0);
+        }
+        let iommu = scene.has_iommu.then(|| format(scene));
+        let machine = Machine { iommu, ..X86 };
+        let mut core = Core::new(window, PhysAddr::new(RAM), machine);
+        let size = |bits: u64| SizeBits::new(u8::try_from(bits).unwrap()).unwrap();
+        let table = core.boot_table(PhysAddr::new(TABLE_START), size(15));
+        let slot = |core: &Core, index| core.slot(table, index).unwrap();
+        let thread = slot(&core, FIRST_THREAD);
+        core.boot_object(thread, BootObject::Thread, PhysAddr::new(THREAD_START));
+        let space = slot(&core, SPACE);
+        let top = PhysAddr::new(SPACE_START.tables[0]);
+        core.boot_object(space, BootObject::AddressSpace, top);
+        for (index, start, bits, is_device) in [
+            (POOL, POOL_START, POOL_BITS, false),
+            (DEVICE_POOL, DEVICE_START, DEVICE_BITS, true),
+        ] {
+            let target = slot(&core, index);
+            core.boot_untyped(target, PhysAddr::new(start), size(bits), is_device);
+        }
+        let sources = std::array::from_fn(|number| match number {
+            128..176 => Source::Message,
+            176 => Source::Timer,
+            _ => Source::Missing,
+        });
+        core.boot_interrupts(PhysAddr::new(INTERRUPT_TABLE), sources);
+        let ranges = [INTERRUPTS, PORTS, SHARES, DEVICES].map(|index| slot(&core, index));
+        let [interrupts, ports, shares, devices] = ranges;
+        core.boot_ranges(interrupts, ports, devices);
+        core.boot_shares(shares, PhysAddr::new(QUEUES));
+        core.attach(thread, 1, table).unwrap();
+        core.attach(thread, 2, space).unwrap();
+        core.boot_start(thread, Priority::HIGHEST).unwrap();
+        assert_eq!(core.schedule(), Some(PhysAddr::new(THREAD_START)));
+        let _ = core.take_flush();
+        let addresses = Addresses {
+            empty: PhysAddr::new(EMPTY),
+            messages: PhysAddr::new(MESSAGES),
+            counter: PhysAddr::new(COUNTER),
+            count: 0,
+            areas: u8::try_from(scene.area_sets().len()).unwrap(),
+            processor: u8::try_from(PROCESSOR).unwrap(),
+            first_vector: u8::try_from(vector_of(FIRST_MESSAGE)).unwrap(),
+        };
+        Self {
+            core,
+            ram,
+            addresses,
+        }
+    }
+}
+
+/// What boot tells the core about the IOMMU.
+fn format(scene: &Scene) -> IommuFormat {
+    let mut refused = [None; MAX_REFUSED];
+    for (entry, place) in refused.iter_mut().zip(&scene.refused) {
+        *entry = Some(*place);
+    }
+    let mut ram = [None; MAX_PIECES];
+    ram[0] = Some(Block {
+        start: PhysAddr::new(EMPTY),
+        len: QUEUES - EMPTY,
+    });
+    IommuFormat {
+        table: PhysAddr::new(CONNECTIONS),
+        refused,
+        ram,
+    }
+}
+
+/// Returns the entry for the place of an interrupt controller, and the address of the table
+/// without entries that it names.
+pub fn controller() -> ([u64; 4], u64) {
+    (amd::interrupt_controller(PhysAddr::new(EMPTY)), EMPTY)
+}
+
+impl Kernel for Real {
+    fn call(&mut self, number: u64, arguments: &[u64], steps: u32) -> Option<Answer> {
+        let format = X86.registers;
+        // Registers that the call does not use hold rubbish.
+        let mut registers = [0xbad0_0000_0000_0000; REGISTERS];
+        for (at, argument) in format.arguments.into_iter().zip(arguments) {
+            registers[at] = *argument;
+        }
+        registers[format.number] = number;
+        registers[format.instruction] = RETURN;
+        self.core.save_registers(&registers);
+        let mut budget = Budget::new(NonZeroU32::new(steps).unwrap());
+        let _ = handle(&mut self.core, &mut budget);
+        let after = self.core.registers().unwrap();
+        (after[format.instruction] == RETURN).then(|| Answer {
+            error: after[format.number],
+            message: (after[format.badge], after[format.label]),
+        })
+    }
+
+    fn sweep(&mut self) -> bool {
+        let mut budget = Budget::new(NonZeroU32::new(1).unwrap());
+        self.core.sweep(&mut budget) == Progress::Done
+    }
+
+    /// The harness calls this after each entry into the kernel, before anything else.
+    fn round(&mut self) -> Vec<Step> {
+        // First of all: "the kernel must do all of it before the next call of any method".
+        let work = self.core.take_iommu_work();
+        self.addresses.count += 1;
+        let steps = work.map_or_else(Vec::new, |work| {
+            Round::new(&work, &self.addresses).map(translate).collect()
+        });
+        let commands = { steps.iter() }.filter(|step| matches!(step, Step::Command(_)));
+        assert!(commands.count() <= Round::MAX_COMMANDS);
+        if let Some(last) = steps.last() {
+            // The kernel looks for this number at this address, or it would wait for ever.
+            let wait = [1 << 60 | COUNTER | 1, self.addresses.count];
+            assert_eq!(*last, Step::Command(wait));
+        }
+        let _ = self.core.take_flush();
+        let _ = self.core.schedule();
+        if !cfg!(miri) {
+            assert_eq!(check_all(&self.core), Ok(()));
+        }
+        steps
+    }
+
+    fn word(&self, at: u64) -> Option<u64> {
+        let end = POOL_START + (1 << POOL_BITS);
+        (RAM..end).contains(&at).then(|| self.ram.read(at))
+    }
+
+    fn blocked_entry(&self) -> [u64; 4] {
+        amd::blocked_device(self.addresses.empty)
+    }
+
+    fn message_table(&self, connection: u8) -> u64 {
+        MESSAGES + amd::MESSAGE_TABLE_SIZE * u64::from(connection)
+    }
+
+    fn area_device(&self, top: u64, set: u8) -> [u64; 4] {
+        amd::device_with_areas(PhysAddr::new(top), set)
+    }
+
+    fn area_page(&self, at: u64) -> u64 {
+        at | amd::TABLES.page | amd::TABLES.read | amd::TABLES.write
+    }
+
+    fn area_table(&self, at: u64, level: u64) -> u64 {
+        at | amd::TABLES.tables[usize::try_from(level - 1).unwrap()]
+    }
+}
+
+fn translate(step: amd::Step) -> Step {
+    match step {
+        amd::Step::Message {
+            connection,
+            index,
+            value,
+        } => Step::Message {
+            connection,
+            index,
+            value,
+        },
+        amd::Step::Memory { place, words } => Step::Memory { place, words },
+        amd::Step::Interrupts { place, word } => Step::Interrupts { place, word },
+        amd::Step::Command(words) => Step::Command(words),
+    }
+}

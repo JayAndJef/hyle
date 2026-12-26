@@ -23,6 +23,7 @@ mod printing;
 mod services;
 
 use orders::{FAMILY, Order, post};
+use runtime::kernel::read_counter;
 use runtime::root::Root;
 use runtime::slots::FreeSlots;
 
@@ -89,7 +90,38 @@ fn main(argument: u64) -> u64 {
         Order::Compute => loop {
             core::hint::spin_loop();
         },
+        Order::Settle => helper.settle(),
         Order::UseAvx512 => forbidden::use_avx512(),
     }
     0
+}
+
+impl Helper {
+    /// Computes until all others wait for something.
+    ///
+    /// Its priority is the lowest, but that alone says nothing: as long as its share covers it,
+    /// it runs before servers that have used up theirs. That is a tenth of a millisecond in each
+    /// period. If it has run for longer than two periods give it, it has also run in spare time.
+    /// There only the priorities count, so nobody else could run at that moment.
+    fn settle(&self) {
+        let rate = self.root.clock_rate().unwrap();
+        let millisecond = rate.per_second / 1000;
+        // If more passes between two looks, somebody else has run, or the host.
+        let most = millisecond / 100;
+        loop {
+            let start = read_counter();
+            let (mut last, mut own) = (start, 0);
+            // Half a period, so this meets two periods at most.
+            while last - start < 50 * millisecond {
+                let now = read_counter();
+                if now - last < most {
+                    own += now - last;
+                }
+                last = now;
+                if own >= millisecond {
+                    return;
+                }
+            }
+        }
+    }
 }

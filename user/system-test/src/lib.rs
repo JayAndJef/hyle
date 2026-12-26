@@ -138,6 +138,9 @@ pub enum Order {
     ReadPci(u64),
     /// Computes without end.
     Compute,
+    /// Has a share of one thousandth and the lowest priority, and ends as soon as all others
+    /// wait for something.
+    Settle,
     /// Uses AVX-512, and ends with 0 if the registers hold what was put there.
     UseAvx512,
 }
@@ -188,6 +191,7 @@ impl Order {
             Self::UseDevicePages => (36, 0),
             Self::ReadPci(address) => (37, address),
             Self::Compute => (38, 0),
+            Self::Settle => (39, 0),
         };
         number | (parameter << PARAMETER)
     }
@@ -235,6 +239,7 @@ impl Order {
             36 => Self::UseDevicePages,
             37 => Self::ReadPci(parameter),
             38 => Self::Compute,
+            39 => Self::Settle,
             _ => return None,
         })
     }

@@ -964,7 +964,7 @@ mod tests {
                 (number::USE_SHARE, [10, 50, 99], EmptySlot),
                 (number::USE_SHARE, [10, 10, 99], WrongKind),
                 (number::USE_SHARE, [10, 20, 3], OutOfRange),
-                (number::TIME_USED + 1, [ALL, 0, 0], InvalidCall),
+                (number::CONNECT_DEVICE + 1, [ALL, 0, 0], InvalidCall),
             ] {
                 let (result, value) = make(&mut program, call, &arguments);
                 assert_eq!(result, Err(error), "call {call} with {arguments:?}");

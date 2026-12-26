@@ -16,11 +16,16 @@
 //!   still mapped there.
 //! - An entry made at boot does not say whether it leads to a Page. Above level 1
 //!   it must have the format of one that leads to a PageTable.
-//! - A PageTable without a way to it from an AddressSpace has no level. The checks
-//!   only see that it does not hold both Pages and PageTables.
+//! - A PageTable without a way to it from an AddressSpace or DeviceSpace has no level. The
+//!   checks only see that it does not hold both Pages and PageTables, that all its entries
+//!   have the form for one reader, and that those for an IOMMU name one level.
+//!
+//! The checks see only what the core has told the kernel about the IOMMUs, and not what is in
+//! their tables or what they remember (rule 31).
 
-use crate::addr::{PhysAddr, SizeBits};
-use crate::cap::{Cap, Container, ObjectType, Rights, ThreadSize};
+use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
+use crate::cap::{Cap, Container, ObjectType, Reader, Rights, ThreadSize};
+use crate::iommu::is_refused;
 use crate::machine::target;
 use crate::message;
 use crate::ops::Core;
@@ -66,8 +71,11 @@ pub fn check_all(core: &Core) -> Result<(), Violation> {
     check_waiting(core, threads)?;
     check_requests(core)?;
     check_tables(core)?;
+    check_iommu_ram(core)?;
     check_device_memory(core)?;
-    check_connections(core)
+    check_connections(core)?;
+    check_connected_devices(core)?;
+    check_told(core)
 }
 
 /// Checks what holds only while a program runs, or while the processor sleeps: the parts
@@ -140,7 +148,8 @@ const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
         | Cap::Root
         | Cap::Interrupts { .. }
         | Cap::Ports { .. }
-        | Cap::Shares { .. } => return None,
+        | Cap::Shares { .. }
+        | Cap::Devices { .. } => return None,
         // The header is where the object itself starts.
         Cap::Dying { container, .. } => (slot.address(), container_size(container), None),
         Cap::Untyped {
@@ -154,9 +163,9 @@ const fn extent(cap: Cap, slot: SlotAddr) -> Option<Extent> {
         Cap::Endpoint { object, .. } | Cap::Notification { object, .. } | Cap::Reply { object } => {
             (object, SizeBits::SMALL_OBJECT, None)
         }
-        Cap::PageTable { object, .. } | Cap::AddressSpace { object } => {
-            (object, SizeBits::TABLE, None)
-        }
+        Cap::PageTable { object, .. }
+        | Cap::AddressSpace { object }
+        | Cap::DeviceSpace { object } => (object, SizeBits::TABLE, None),
         Cap::Page { object, device, .. } => (object, SizeBits::PAGE, Some(device)),
     };
     Some(Extent {
@@ -215,6 +224,7 @@ fn same_object(a: Cap, b: Cap) -> bool {
         | (Cap::Notification { object: a, .. }, Cap::Notification { object: b, .. })
         | (Cap::Reply { object: a }, Cap::Reply { object: b })
         | (Cap::AddressSpace { object: a }, Cap::AddressSpace { object: b })
+        | (Cap::DeviceSpace { object: a }, Cap::DeviceSpace { object: b })
         | (Cap::Page { object: a, .. }, Cap::Page { object: b, .. }) => a == b,
         _ => false,
     }
@@ -426,6 +436,9 @@ fn check_object(core: &Core, slot: SlotAddr) -> Result<(), Violation> {
         Cap::Shares { first, count } => {
             return ensure(is_range_within(first, count, 0, 64), 13, slot);
         }
+        Cap::Devices { first, count } => {
+            return ensure(is_range_within(first, count, 0, 65_536), 13, slot);
+        }
         _ => {}
     }
     // The tree has one root and no empty slots.
@@ -499,6 +512,13 @@ fn check_range_below_parent(cap: Cap, parent: Cap, slot: SlotAddr) -> Result<(),
                 count: outer_count,
             },
             Cap::Shares { first, count },
+        )
+        | (
+            Cap::Devices {
+                first: outer,
+                count: outer_count,
+            },
+            Cap::Devices { first, count },
         ) => ensure(is_range_within(first, count, outer, outer_count), 10, slot),
         _ => ensure(false, 10, slot),
     }
@@ -607,9 +627,11 @@ const fn power(cap: Cap) -> (Rights, u64) {
         | Cap::Reply { .. }
         | Cap::PageTable { .. }
         | Cap::AddressSpace { .. }
+        | Cap::DeviceSpace { .. }
         | Cap::Interrupts { .. }
         | Cap::Ports { .. }
-        | Cap::Shares { .. } => (Rights::NONE, 0),
+        | Cap::Shares { .. }
+        | Cap::Devices { .. } => (Rights::NONE, 0),
     }
 }
 
@@ -1309,8 +1331,8 @@ fn covering(core: &Core, address: u64) -> Option<Cap> {
     found
 }
 
-/// Checks the tables of all address spaces and every capability that is mapped
-/// (rules 6, 19, 20 and 21).
+/// Checks the tables of all address spaces, also those of devices, and every capability
+/// that is mapped (rules 6, 19, 20, 21 and 30).
 fn check_tables(core: &Core) -> Result<(), Violation> {
     // First what each capability says by itself. Going down from the top tables
     // then finds what depends on the way there.
@@ -1322,15 +1344,21 @@ fn check_tables(core: &Core) -> Result<(), Violation> {
             && is_first_for_object(core, at, cap)
         {
             check_kernel_half(core, object)?;
-            check_below(core, object)?;
+            check_below(core, object, Reader::Processor)?;
+        }
+        if let Cap::DeviceSpace { object } = cap
+            && is_first_for_object(core, at, cap)
+        {
+            check_end_of_device_space(core, object)?;
+            check_below(core, object, Reader::Iommu)?;
         }
         place = next_position(core, at)?;
     }
     Ok(())
 }
 
-/// Checks each PageTable, each AddressSpace and each mapping without looking at
-/// where the entries lead (rules 6 and 19).
+/// Checks each PageTable, each AddressSpace, each DeviceSpace and each mapping without
+/// looking at where the entries lead (rules 6, 19 and 30).
 fn check_mapped_objects(core: &Core) -> Result<(), Violation> {
     let mut place = first_position(core);
     while let Some(at) = place {
@@ -1344,6 +1372,8 @@ fn check_mapped_objects(core: &Core) -> Result<(), Violation> {
             Cap::AddressSpace { object } if matches!(core.cap(at.parent), Cap::Untyped { .. }) => {
                 check_no_boot_entry(core, object, PROGRAM_ENTRIES)?;
             }
+            // Boot makes no tables for devices.
+            Cap::DeviceSpace { object } => check_no_boot_entry(core, object, ENTRIES)?,
             _ => {}
         }
         if let Some(entry) = cap.mapped() {
@@ -1361,14 +1391,29 @@ enum Target {
     Nothing,
     /// Something that boot made without a capability.
     MadeAtBoot,
-    /// The Page of a capability.
-    Page,
-    /// The PageTable of a capability.
+    /// The Page of a capability, for this reader.
+    Page(Reader),
+    /// The PageTable of a capability, for the processor.
     PageTable,
+    /// The same for an IOMMU. The entry says that it is in a table of this level.
+    DevicePageTable(Level),
 }
 
-/// Checks an entry for programs, its back link and the capability that it belongs
-/// to against each other (rule 6). Returns what it leads to.
+impl Target {
+    /// Returns who reads an entry that leads here. `None` if it does not say.
+    const fn reader(self) -> Option<Reader> {
+        match self {
+            Self::Nothing => None,
+            Self::MadeAtBoot | Self::PageTable => Some(Reader::Processor),
+            Self::Page(reader) => Some(reader),
+            Self::DevicePageTable(_) => Some(Reader::Iommu),
+        }
+    }
+}
+
+/// Checks an entry for programs or devices, its back link and the capability that it
+/// belongs to against each other (rule 6). One for devices also has the right form (rule
+/// 19), and maps only RAM (rule 30). Returns what it leads to.
 fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
     let format = &core.machine().tables;
     let value = core.mem().read_entry(entry);
@@ -1389,6 +1434,11 @@ fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
     ensure(ensure_reaches_root(core, slot).is_ok(), 6, place)?;
     let cap = core.cap(slot);
     ensure(cap.mapped() == Some(entry), 6, place)?;
+    if let Some(mapping) = cap.mapping()
+        && mapping.reader == Reader::Iommu
+    {
+        return check_device_entry(core, entry, value, cap);
+    }
     match cap {
         Cap::Page {
             object,
@@ -1397,12 +1447,62 @@ fn check_entry(core: &Core, entry: PhysAddr) -> Result<Target, Violation> {
             ..
         } => {
             ensure(maps_page(core, value, object, rights, device), 6, place)?;
-            Ok(Target::Page)
+            Ok(Target::Page(Reader::Processor))
         }
         Cap::PageTable { object, .. } => {
             let expected = format.table_entry(object);
             ensure(format.same_entry(value, expected), 6, place)?;
             Ok(Target::PageTable)
+        }
+        _ => Err(Violation {
+            rule: 6,
+            place: entry,
+        }),
+    }
+}
+
+/// Checks an entry for an IOMMU that belongs to `cap` (rules 6, 19 and 30). Returns what it
+/// leads to. An IOMMU changes no entry, so every bit counts.
+fn check_device_entry(
+    core: &Core,
+    entry: PhysAddr,
+    value: u64,
+    cap: Cap,
+) -> Result<Target, Violation> {
+    let format = &core.machine().device_tables;
+    let place = SlotAddr::new(entry);
+    match cap {
+        Cap::Page {
+            object,
+            rights,
+            device,
+            ..
+        } => {
+            ensure(!device, 30, place)?;
+            ensure(target(value) == object, 6, place)?;
+            let bits = value ^ object.raw();
+            let has_form = bits | format.read | format.write
+                == format.page | format.read | format.write
+                && bits & format.read != 0;
+            ensure(has_form, 19, place)?;
+            let is_allowed = rights.read && (rights.write || bits & format.write == 0);
+            ensure(is_allowed, 6, place)?;
+            Ok(Target::Page(Reader::Iommu))
+        }
+        Cap::PageTable { object, .. } => {
+            ensure(target(value) == object, 6, place)?;
+            for (level, bits) in [Level::Two, Level::Three, Level::Four]
+                .into_iter()
+                .zip(format.tables)
+            {
+                if value == object.raw() | bits {
+                    return Ok(Target::DevicePageTable(level));
+                }
+            }
+            Err(Violation {
+                rule: 19,
+                place: entry,
+            })
         }
         _ => Err(Violation {
             rule: 6,
@@ -1435,20 +1535,35 @@ fn maps_page(core: &Core, value: u64, page: PhysAddr, rights: Rights, device: bo
 }
 
 /// Checks all entries of a PageTable that has a capability (rule 6), and that they
-/// lead only to Pages or only to PageTables (rule 19).
+/// lead only to Pages or only to PageTables, for one reader and from one level (rule 19).
 fn check_page_table(core: &Core, slot: SlotAddr, table: PhysAddr) -> Result<(), Violation> {
-    let mut has_pages = false;
-    let mut has_tables = false;
+    let mut first = Target::Nothing;
     let mut index = 0;
     while index < ENTRIES {
-        match check_entry(core, paging::entry_at(table, index))? {
-            Target::Page => has_pages = true,
-            Target::PageTable => has_tables = true,
-            Target::Nothing | Target::MadeAtBoot => {}
+        let found = check_entry(core, paging::entry_at(table, index))?;
+        // `Target` says all that must be the same. Entries made at boot are only in tables
+        // without a capability, which `check_no_boot_entry` checks.
+        if first == Target::Nothing {
+            first = found;
         }
+        ensure(found == Target::Nothing || found == first, 19, slot)?;
         index = index.saturating_add(1);
     }
-    ensure(!(has_pages && has_tables), 19, slot)
+    Ok(())
+}
+
+/// Checks that nothing is mapped in a DeviceSpace from 512 GiB on (rule 30). That is
+/// everything after its first entry.
+fn check_end_of_device_space(core: &Core, top: PhysAddr) -> Result<(), Violation> {
+    let mut index = 1;
+    while index < ENTRIES {
+        let entry = paging::entry_at(top, index);
+        let is_empty =
+            core.mem().read_entry(entry) == 0 && paging::load_back_link(core.mem(), entry) == 0;
+        ensure(is_empty, 30, SlotAddr::new(entry))?;
+        index = index.saturating_add(1);
+    }
+    Ok(())
 }
 
 /// Fails with rule 6 if one of the first `entries` entries of a table that boot
@@ -1478,22 +1593,34 @@ fn check_kernel_half(core: &Core, top: PhysAddr) -> Result<(), Violation> {
     Ok(())
 }
 
-/// Goes down from an AddressSpace through every table, also those that boot made,
-/// and checks what each entry leads to (rules 6, 19 and 21).
-fn check_below(core: &Core, top: PhysAddr) -> Result<(), Violation> {
+/// Goes down from an AddressSpace or DeviceSpace through every table, also those that boot
+/// made, and checks what each entry leads to, and that it has the form for `reader` (rules
+/// 6, 19 and 21). For a device, also checks the address of each Page (rule 30).
+fn check_below(core: &Core, top: PhysAddr, reader: Reader) -> Result<(), Violation> {
     let mut tables = Walk::new(top);
     while let Some((entry, level)) = tables.entry() {
         let value = core.mem().read_entry(entry);
         let place = SlotAddr::new(entry);
         let is_last = level == Level::One;
-        match check_entry(core, entry)? {
-            Target::Nothing => {
-                tables.skip();
-                continue;
-            }
+        let found = check_entry(core, entry)?;
+        if found == Target::Nothing {
+            tables.skip();
+            continue;
+        }
+        ensure(found.reader() == Some(reader), 19, place)?;
+        match found {
+            Target::Nothing => {}
             Target::MadeAtBoot => check_boot_target(core, entry, value, is_last)?,
-            Target::Page => ensure(is_last, 19, place)?,
+            Target::Page(_) => ensure(is_last, 19, place)?,
             Target::PageTable => ensure(!is_last, 19, place)?,
+            Target::DevicePageTable(named) => ensure(named == level, 19, place)?,
+        }
+        if reader == Reader::Iommu && is_last {
+            let can_be_used = match ProgramAddr::new(tables.address()) {
+                Ok(address) => !is_refused(address),
+                Err(_) => false,
+            };
+            ensure(can_be_used, 30, place)?;
         }
         if is_last {
             tables.skip();
@@ -1563,6 +1690,7 @@ fn check_mapping(core: &Core, slot: SlotAddr, entry: PhysAddr) -> Result<(), Vio
         Some(Cap::AddressSpace { object }) => {
             object == table && offset < PROGRAM_ENTRIES.saturating_mul(8)
         }
+        Some(Cap::DeviceSpace { object }) => object == table,
         Some(_) => false,
         // By rule 21, what boot made is apart from everything in the tree.
         None => true,
@@ -1571,6 +1699,26 @@ fn check_mapping(core: &Core, slot: SlotAddr, entry: PhysAddr) -> Result<(), Vio
     let link = paging::load_back_link(core.mem(), entry);
     ensure(link == encode_link(Some(slot)), 6, slot)?;
     let _target = check_entry(core, entry)?;
+    Ok(())
+}
+
+/// Checks that the RAM which the kernel has taken for the IOMMUs belongs to no object (rule
+/// 21).
+fn check_iommu_ram(core: &Core) -> Result<(), Violation> {
+    let Some(iommu) = &core.machine().iommu else {
+        return Ok(());
+    };
+    for piece in iommu.ram.iter().flatten() {
+        let end = piece.start.raw().saturating_add(piece.len);
+        let mut next = core.first_child(core.root());
+        while let Some(slot) = next {
+            if let Some(object) = extent(core.cap(slot), slot) {
+                let is_apart = end <= object.start || object.end() <= piece.start.raw();
+                ensure(is_apart, 21, slot)?;
+            }
+            next = core.next_sibling(slot);
+        }
+    }
     Ok(())
 }
 
@@ -1627,6 +1775,69 @@ fn check_connections(core: &Core) -> Result<(), Violation> {
     Ok(())
 }
 
+/// Checks the kernel's list of connected devices (rule 30).
+fn check_connected_devices(core: &Core) -> Result<(), Violation> {
+    let list = core.connections();
+    let Some(table) = list.table() else {
+        let is_empty = list.places.iter().all(Option::is_none);
+        let is_unused = list.owners.iter().all(Option::is_none);
+        let is_right = is_empty && is_unused && core.machine().iommu.is_none();
+        return ensure(is_right, 30, core.root());
+    };
+    let own = SlotAddr::in_container(table, 1);
+    let expected = Cap::CapTable {
+        object: table,
+        size: SizeBits::CONNECTED_DEVICES,
+    };
+    let is_whole = in_ram(core, table.raw(), SizeBits::CONNECTED_DEVICES.bytes());
+    ensure(is_whole && core.cap(own) == expected, 30, own)?;
+    let mut place = first_position(core);
+    while let Some(at) = place {
+        let names_table = same_object(core.cap(at.slot), expected);
+        ensure(!names_table || at.slot == own, 30, at.slot)?;
+        place = next_position(core, at)?;
+    }
+    let refused = core.machine().iommu.map(|iommu| iommu.refused);
+    let mut rest = list.places.as_slice();
+    let mut connection = 0;
+    while let Some((place, others)) = rest.split_first() {
+        let slot = list.slot(connection).unwrap_or(own);
+        let is_right = match core.cap(slot) {
+            // `revoke` may have emptied it a moment ago.
+            Cap::Empty => place.is_none() || core.has_iommu_work(),
+            Cap::DeviceSpace { .. } => place.is_some(),
+            _ => false,
+        };
+        let is_refused = place.is_some() && refused.is_some_and(|all| all.contains(place));
+        let is_double = place.is_some() && others.contains(place);
+        ensure(is_right && !is_refused && !is_double, 30, slot)?;
+        rest = others;
+        connection = connection.saturating_add(1);
+    }
+    // The table has more slots than there can be connections.
+    let mut index = u64::from(connection).saturating_add(2);
+    while index <= slot_count(Container::CapTable(SizeBits::CONNECTED_DEVICES)) {
+        let slot = SlotAddr::in_container(table, index);
+        ensure(core.cap(slot) == Cap::Empty, 30, slot)?;
+        index = index.saturating_add(1);
+    }
+    for owner in list.owners.iter().flatten() {
+        let place = list.places.get(usize::from(*owner));
+        ensure(place.is_some_and(Option::is_some), 30, own)?;
+    }
+    Ok(())
+}
+
+/// Checks that the IOMMUs were told everything about connections, or that the flag says that
+/// something is left to tell (rule 22).
+fn check_told(core: &Core) -> Result<(), Violation> {
+    let list = core.connections();
+    let knows_all = list.told == core.connected_devices()
+        && list.told_owners == list.owners
+        && list.block.is_none();
+    ensure(knows_all || core.has_iommu_work(), 22, core.root())
+}
+
 #[cfg(test)]
 mod tests {
     //! Each test breaks one rule on purpose, because a checker that never
@@ -1635,7 +1846,11 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
+    use crate::boot::Block;
     use crate::calls::handle;
+    use crate::cap::Mapping;
+    use crate::iommu::connections::Connections;
+    use crate::machine::Machine;
     use crate::mem::Window;
     use crate::mem::testing::{with_blocks, with_window};
     use crate::message::{Wait, start_wait};
@@ -1643,7 +1858,8 @@ mod tests {
     use crate::share::Amount;
     use crate::slot::{Link, clear_slot, store_cap, store_link, store_used};
     use crate::testing::{
-        BOOT_TABLES, INTERRUPTS, MACHINE, PORTS, Program, RAM, SHARES, steps, with_program,
+        BOOT_TABLES, DEVICES, INTERRUPTS, IOMMU, MACHINE, PORTS, Program, RAM, REFUSED, SHARES,
+        steps, with_iommu, with_program, with_program_on,
     };
 
     const START: u64 = 0x10_0000;
@@ -3265,6 +3481,12 @@ mod tests {
         });
     }
 
+    /// Returns a mapping at an entry that the processor reads.
+    fn for_program(entry: PhysAddr) -> Mapping {
+        let reader = Reader::Processor;
+        Mapping { entry, reader }
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
     fn rule_19_a_page_and_a_table_in_the_wrong_level() {
@@ -3285,7 +3507,7 @@ mod tests {
                 (table, one, table_entry),
             ] {
                 let mem = program.core.mem_mut();
-                paging::connect(mem, slot, entry, value);
+                paging::connect(mem, slot, for_program(entry), value);
                 assert_eq!(program.broken_rule(), Some(19));
                 paging::disconnect(program.core.mem_mut(), slot, entry);
                 assert_eq!(program.broken_rule(), None);
@@ -3303,8 +3525,244 @@ mod tests {
             let entry = program.object(14).plus(8 * 5);
             let value = MACHINE.tables.table_entry(program.object(20));
             let table = program.slot(20);
-            paging::connect(program.core.mem_mut(), table, entry, value);
+            paging::connect(program.core.mem_mut(), table, for_program(entry), value);
             assert_eq!(program.broken_rule(), Some(19));
+        });
+    }
+
+    /// An address that a device can use. All those before it that the same table of level 1
+    /// covers are refused.
+    const FOR_DEVICE: u64 = 0xfef0_0000;
+
+    /// Adds a DeviceSpace (slot 20), a PageTable of each level for [`FOR_DEVICE`] (slots 21
+    /// to 23), and a Page that is mapped there (slot 24). The Pages in the slots 25 and 26
+    /// are not mapped, and neither is the PageTable in slot 27.
+    fn with_device_space(test: impl FnOnce(Program)) {
+        with_mappings(|mut program| {
+            program.retype(ObjectType::DeviceSpace, 1, 20);
+            program.map_three_tables_in(20, FOR_DEVICE, 21);
+            program.retype(ObjectType::Page, 3, 24);
+            program.retype(ObjectType::PageTable, 1, 27);
+            let address = ProgramAddr::new(FOR_DEVICE).unwrap();
+            let (page, space) = (program.slot(24), program.slot(20));
+            let read_only = Rights {
+                read: true,
+                ..Rights::NONE
+            };
+            let mapped = program
+                .core
+                .map_page(page, space, address, read_only, false);
+            assert_eq!(mapped, Ok(()));
+            assert_eq!(program.broken_rule(), None);
+            test(program);
+        });
+    }
+
+    /// Returns a mapping at an entry that an IOMMU reads.
+    fn for_device(entry: PhysAddr) -> Mapping {
+        let reader = Reader::Iommu;
+        Mapping { entry, reader }
+    }
+
+    /// Maps the capability in slot `index` by hand, checks that this breaks `rule`, and
+    /// undoes it.
+    fn breaks_mapped(program: &mut Program, index: u64, mapping: Mapping, value: u64, rule: u8) {
+        let slot = program.slot(index);
+        paging::connect(program.core.mem_mut(), slot, mapping, value);
+        assert_eq!(program.broken_rule(), Some(rule), "{value:#x}");
+        paging::disconnect(program.core.mem_mut(), slot, mapping.entry);
+        assert_eq!(program.broken_rule(), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_6_an_entry_for_a_device_does_not_match_its_capability() {
+        with_device_space(|mut program| {
+            let format = MACHINE.device_tables;
+            let (page, other) = (program.object(24), program.object(25));
+            let entry = mapped(&program, 24);
+            breaks(
+                &mut program,
+                entry,
+                format.page_entry(other, Rights::ALL),
+                6,
+            );
+            breaks(&mut program, entry, 0, 6);
+            // An IOMMU sets no bits by itself.
+            let used = MACHINE.tables.set_by_processor;
+            breaks(
+                &mut program,
+                entry,
+                format.page_entry(page, Rights::ALL) | used,
+                19,
+            );
+            let table = mapped(&program, 22);
+            breaks(
+                &mut program,
+                table,
+                format.table_entry(page, Level::Three),
+                6,
+            );
+            // More than the capability allows.
+            let slot = program.slot(24);
+            let at = slot.address().plus(3);
+            program.core.mem_mut().write_byte(at, 0);
+            assert_eq!(program.broken_rule(), None, "it is only read");
+            let entry_for_all = format.page_entry(page, Rights::ALL);
+            breaks_anyway(&mut program, entry, entry_for_all, 6);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_6_boot_makes_no_entry_for_a_device() {
+        with_device_space(|mut program| {
+            let entry = program.object(20).plus(8 * 5);
+            let value = MACHINE.tables.table_entry(program.object(27));
+            program.core.mem_mut().write_word(entry, value);
+            breaks_anyway(&mut program, entry.plus(LINKS), MADE_AT_BOOT, 6);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_19_an_entry_for_a_device_has_another_form_or_level() {
+        with_device_space(|mut program| {
+            let (processor, iommu) = (MACHINE.tables, MACHINE.device_tables);
+            let (page, table) = (program.object(24), program.object(22));
+            let entry = mapped(&program, 24);
+            let as_program = processor.page_entry(page, Rights::ALL, false);
+            breaks(&mut program, entry, as_program, 19);
+            let above = mapped(&program, 22);
+            breaks(&mut program, above, processor.table_entry(table), 19);
+            for wrong in [Level::One, Level::Two, Level::Four] {
+                breaks(&mut program, above, iommu.table_entry(table, wrong), 19);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_19_a_mapping_for_one_reader_in_a_table_for_the_other() {
+        with_device_space(|mut program| {
+            let (processor, iommu) = (MACHINE.tables, MACHINE.device_tables);
+            let (page, table) = (program.object(25), program.object(27));
+            // Slot 14 is a PageTable of level 1 for the program, and slot 23 one for the
+            // device. The slots 13 and 22 are those above.
+            let [two, one, device_two, device_one] =
+                [13, 14, 22, 23].map(|index| program.object(index).plus(8 * 5));
+            let value = iommu.page_entry(page, Rights::ALL);
+            breaks_mapped(&mut program, 25, for_device(one), value, 19);
+            let value = iommu.table_entry(table, Level::Two);
+            breaks_mapped(&mut program, 27, for_device(two), value, 19);
+            let value = processor.page_entry(page, Rights::ALL, false);
+            breaks_mapped(&mut program, 25, for_program(device_one), value, 19);
+            let value = processor.table_entry(table);
+            breaks_mapped(&mut program, 27, for_program(device_two), value, 19);
+            // The top tables have only one entry each, so only the way down shows it.
+            let top = program.object(3).plus(8 * 5);
+            let value = iommu.table_entry(table, Level::Four);
+            breaks_mapped(&mut program, 27, for_device(top), value, 19);
+            let space = program.slot(20);
+            program.core.unmap(program.slot(21)).unwrap();
+            assert_ne!(program.core.cap(space), Cap::Empty);
+            let first = program.object(20);
+            let value = processor.table_entry(table);
+            breaks_mapped(&mut program, 27, for_program(first), value, 19);
+            // A Page directly in the top table.
+            let value = iommu.page_entry(page, Rights::ALL);
+            breaks_mapped(&mut program, 25, for_device(first), value, 19);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_19_a_table_without_a_place_mixes_readers_or_levels() {
+        with_device_space(|mut program| {
+            let (processor, iommu) = (MACHINE.tables, MACHINE.device_tables);
+            let (page, table) = (program.object(25), program.object(27));
+            // The tables of level 2 and 1 for the device lose their places, but keep what
+            // is in them: nothing in the first, and the Page in the second.
+            let (three, two) = (program.slot(21), program.slot(22));
+            let place = mapped(&program, 23);
+            program.core.unmap(two).unwrap();
+            assert_eq!(program.broken_rule(), None);
+            let beside = mapped(&program, 24).plus(8);
+            let value = processor.page_entry(page, Rights::ALL, false);
+            breaks_mapped(&mut program, 25, for_program(beside), value, 19);
+            // Now two tables in one that has no place itself.
+            let one = program.slot(23);
+            let value = iommu.table_entry(program.object(23), Level::Two);
+            paging::connect(program.core.mem_mut(), one, for_device(place), value);
+            assert_eq!(program.broken_rule(), None);
+            let value = iommu.table_entry(table, Level::Three);
+            breaks_mapped(&mut program, 27, for_device(place.plus(8)), value, 19);
+            assert_ne!(program.core.cap(three).mapped(), None);
+        });
+    }
+
+    #[test]
+    fn rule_21_an_object_overlaps_the_ram_for_the_iommus() {
+        let piece = |start, len| {
+            let mut iommu = crate::testing::IOMMU;
+            let start = PhysAddr::new(start);
+            iommu.ram[3] = Some(Block { start, len });
+            let iommu = Some(iommu);
+            Machine { iommu, ..MACHINE }
+        };
+        for (start, len, rule) in [
+            // Before the Untyped, its first bytes, its last ones, and after it.
+            (RAM - 0x1000, 0x1000, None),
+            (RAM - 0x1000, 0x1001, Some(21)),
+            (RAM + 0x3_f000, 0x2000, Some(21)),
+            (RAM + 0x4_0000, 0x20_0000, None),
+        ] {
+            with_program_on(piece(start, len), |program| {
+                assert_eq!(program.broken_rule(), rule, "{start:#x}");
+            });
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_30_a_device_reaches_what_it_never_may() {
+        with_device_space(|mut program| {
+            let format = MACHINE.device_tables;
+            let (page, table) = (program.object(25), program.object(27));
+            // Addresses for interrupts.
+            let one = program.object(23);
+            assert_eq!(mapped(&program, 24), one.plus(8 * 256));
+            let value = format.page_entry(page, Rights::ALL);
+            for index in [0, 5, 255] {
+                let entry = one.plus(8 * index);
+                breaks_mapped(&mut program, 25, for_device(entry), value, 30);
+            }
+            let slot = program.slot(25);
+            let allowed = for_device(one.plus(8 * 257));
+            paging::connect(program.core.mem_mut(), slot, allowed, value);
+            assert_eq!(program.broken_rule(), None);
+            // Device memory.
+            let start = PhysAddr::new(1 << 40);
+            let untyped = program.slot(30);
+            let size = SizeBits::PAGE;
+            program.core.boot_untyped(untyped, start, size, true);
+            let target = program
+                .core
+                .slots(program.table, 31, Count::new(1).unwrap());
+            let kind = ObjectType::Page;
+            let run = program
+                .core
+                .retype(untyped, kind, target.unwrap(), &mut steps(1));
+            assert_eq!(run, Ok(Progress::Done));
+            let value = format.page_entry(start, Rights::ALL);
+            let entry = for_device(one.plus(8 * 258));
+            breaks_mapped(&mut program, 31, entry, value, 30);
+            // From 512 GiB on.
+            let value = format.table_entry(table, Level::Four);
+            for index in [1, 255, 256, 511] {
+                let entry = program.object(20).plus(8 * index);
+                breaks_mapped(&mut program, 27, for_device(entry), value, 30);
+            }
         });
     }
 
@@ -3458,6 +3916,19 @@ mod tests {
                 breaks_as_child(&mut program, cap, shares, None, 10);
             }
             assert_eq!(program.core.cap(shares), some);
+            // The places of devices, which are no ports either.
+            let devices = program.slot(DEVICES);
+            let part = program.slot(51);
+            program.core.narrow(devices, part, 24, 8).unwrap();
+            for (first, count) in [(23, 1), (24, 9), (32, 1), (0, 65_536)] {
+                let cap = Cap::Devices { first, count };
+                breaks_as_child(&mut program, cap, part, None, 10);
+            }
+            let ports_there = Cap::Ports {
+                first: 24,
+                count: 8,
+            };
+            breaks_as_child(&mut program, ports_there, part, None, 10);
             // An object below a range, and a range below an object.
             let endpoint = Cap::Endpoint {
                 object: PhysAddr::new(RAM),
@@ -3488,8 +3959,10 @@ mod tests {
                 used: 0,
                 device: true,
             };
-            let last = program.slot(PORTS);
-            breaks_as_child(&mut program, object, root, Some(last), 11);
+            for last in [PORTS, DEVICES] {
+                let last = program.slot(last);
+                breaks_as_child(&mut program, object, root, Some(last), 11);
+            }
         });
     }
 
@@ -3510,6 +3983,11 @@ mod tests {
             for (first, count) in [(0, 0), (0, 65), (63, 2), (64, 1), (u64::MAX, 1)] {
                 let cap = Cap::Shares { first, count };
                 breaks_with(&mut program, shares, cap, 13);
+            }
+            let devices = program.slot(DEVICES);
+            for (first, count) in [(0, 0), (0, 65_537), (65_536, 1), (u64::MAX, u64::MAX)] {
+                let cap = Cap::Devices { first, count };
+                breaks_with(&mut program, devices, cap, 13);
             }
         });
     }
@@ -3630,6 +4108,132 @@ mod tests {
             program.core.move_cap(copy, table).unwrap();
             assert_eq!(program.broken_rule(), None);
             assert_ne!(program.core.cap(notification), Cap::Empty);
+        });
+    }
+
+    /// Runs `test` with two devices, at the places 24 and 25. They have the connections 0 and
+    /// 1, with the DeviceSpaces in the slots 10 and 11. The first one has the number 130. The
+    /// IOMMUs know all that.
+    fn with_connections(test: impl FnOnce(Program)) {
+        with_iommu(|mut program| {
+            program.add_devices();
+            program.retype(ObjectType::DeviceSpace, 2, 10);
+            let [interrupts, devices] = [INTERRUPTS, DEVICES].map(|index| program.slot(index));
+            for (place, space) in [(24, 10), (25, 11)] {
+                let space = Some(program.slot(space));
+                program.core.connect_device(devices, place, space).unwrap();
+            }
+            let given = program.core.message_of(interrupts, 130, devices, 24);
+            assert_eq!(given, Ok((0xfee0_0000, 2)));
+            assert_eq!(program.broken_rule(), None);
+            assert!(program.core.take_iommu_work().is_some());
+            assert_eq!(program.broken_rule(), None);
+            test(program);
+        });
+    }
+
+    /// Returns a slot of the kernel's list, by its index.
+    fn in_list(index: u64) -> SlotAddr {
+        SlotAddr::in_container(IOMMU.table, index)
+    }
+
+    /// Changes the list by hand, checks that this breaks `rule`, and undoes it.
+    fn breaks_list(program: &mut Program, rule: u8, change: impl FnOnce(&mut Connections)) {
+        let old = *program.core.connections();
+        change(program.core.connections_mut());
+        assert_eq!(program.broken_rule(), Some(rule));
+        *program.core.connections_mut() = old;
+        assert_eq!(program.broken_rule(), None);
+    }
+
+    /// The same while the flag says that there is something to tell the IOMMUs, so that rule 22
+    /// allows more.
+    fn breaks_flagged_list(program: &mut Program, change: impl FnOnce(&mut Connections)) {
+        program.core.parts().1.flush_devices = true;
+        assert_eq!(program.broken_rule(), None);
+        breaks_list(program, 30, change);
+        program.core.parts().1.flush_devices = false;
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_30_the_list_of_devices_names_wrong_places() {
+        with_connections(|mut program| {
+            // Twice the same, one that is refused, and a connection without a place.
+            breaks_flagged_list(&mut program, |list| list.places[1] = Some(24));
+            breaks_flagged_list(&mut program, |list| list.places[1] = Some(REFUSED));
+            breaks_flagged_list(&mut program, |list| list.places[1] = None);
+            // A number of a connection that does not exist, or that cannot.
+            breaks_flagged_list(&mut program, |list| list.owners[2] = Some(2));
+            breaks_flagged_list(&mut program, |list| list.owners[47] = Some(64));
+            // A place without a DeviceSpace, although the flag is not set.
+            breaks_list(&mut program, 30, |list| list.places[63] = Some(26));
+            // With the flag, `revoke` may have emptied the slot.
+            program.core.parts().1.flush_devices = true;
+            program.core.connections_mut().places[63] = Some(26);
+            assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_30_the_table_for_devices_holds_something_else() {
+        with_connections(|mut program| {
+            // Another kind, in the slot of a connection, in one that is free, and in one that
+            // no connection can have. For the last one, a DeviceSpace is wrong too.
+            let ports = program.slot(PORTS);
+            let space = program.slot(10);
+            for (source, index) in [(ports, 4), (ports, 66), (space, 66), (space, 127)] {
+                let target = in_list(index);
+                program.core.copy(source, target, Rights::ALL, 0).unwrap();
+                assert_eq!(program.broken_rule(), Some(30), "{index}");
+                program.core.delete(target);
+                program.core.parts().1.flush_devices = false;
+                assert_eq!(program.broken_rule(), None);
+            }
+            // A program that can name the table.
+            let (own, copy) = (in_list(1), program.slot(51));
+            program.core.copy(own, copy, Rights::ALL, 0).unwrap();
+            assert_eq!(program.broken_rule(), Some(30));
+            program.core.delete(copy);
+            assert_eq!(program.broken_rule(), None);
+            // Slot 1 is empty, because the capability is somewhere else.
+            program.core.move_cap(own, copy).unwrap();
+            assert_eq!(program.broken_rule(), Some(30));
+            program.core.move_cap(copy, own).unwrap();
+            assert_eq!(program.broken_rule(), None);
+        });
+    }
+
+    #[test]
+    fn rule_30_a_list_without_an_iommu() {
+        with_program(|mut program| {
+            breaks_list(&mut program, 30, |list| list.places[0] = Some(24));
+            breaks_list(&mut program, 30, |list| list.owners[0] = Some(0));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "checks all rules many times, and Miri is slow")]
+    fn rule_22_the_iommus_do_not_know_everything() {
+        with_connections(|mut program| {
+            let top = program.object(11);
+            // A device, its DeviceSpace, its place, a number, and a place to block.
+            breaks_list(&mut program, 22, |list| list.told[1] = None);
+            breaks_list(&mut program, 22, |list| list.told[0] = Some((24, top)));
+            breaks_list(&mut program, 22, |list| list.told[1] = Some((26, top)));
+            breaks_list(&mut program, 22, |list| list.told[2] = Some((26, top)));
+            breaks_list(&mut program, 22, |list| list.told_owners[2] = None);
+            breaks_list(&mut program, 22, |list| list.told_owners[2] = Some(1));
+            breaks_list(&mut program, 22, |list| list.block = Some(26));
+            // A connection ends, and nobody says so.
+            program.core.delete(in_list(3));
+            assert_eq!(program.broken_rule(), None);
+            program.core.parts().1.flush_devices = false;
+            assert_ne!(program.broken_rule(), None);
+            program.core.parts().1.flush_devices = true;
+            assert!(program.core.take_iommu_work().is_some());
+            assert_eq!(program.broken_rule(), None);
         });
     }
 }

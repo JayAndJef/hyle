@@ -403,6 +403,8 @@ impl World {
         let limit = protocol::memory::Limit::new(LIMIT).unwrap();
         root.server().set_limit(ProgramNumber::INIT, limit);
         root.server().set_pci_area(Some(area()));
+        // Otherwise `init` writes a warning to the log.
+        root.server().limit_devices(true);
         let notes = Notes {
             devices: vec![BRIDGE, DISK],
             ..Notes::default()
@@ -1028,7 +1030,7 @@ fn each_program_knows_what_it_is_for() {
     assert!(words("files")[1].starts_with("limit="));
     assert_eq!(words("files")[2], "disk=yes");
     assert_eq!(words("pci"), ["pci", "area=2952790016,0,256"]);
-    assert_eq!(words("disk"), ["disk", "interrupt=128"]);
+    assert_eq!(words("disk"), ["disk", "interrupt=128", "limited=yes"]);
     // Without a file with settings, all of these are built in.
     assert_eq!(words("keyboard"), ["keyboard", "layout=us"]);
     assert_eq!(words("screen")[2..], ["colours=dark"]);

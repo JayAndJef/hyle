@@ -1,6 +1,6 @@
 //! The program around the [disk server](disk). It expects a
 //! [start page](protocol::start_page), whose words can hold [`Settings`]. It needs the registers
-//! of the disk, its interrupt in slot 3, and the permission to have RAM for a device. It may
+//! of the disk, its interrupt in slot 3, and the disk itself from `give_device`. It may
 //! offer `disk`, and connect to `pci`, `clock` and `log`.
 //!
 //! With `reset=yes`, it only resets the disk. The code is 0 then, or 1 if that has failed.
@@ -46,6 +46,8 @@ struct Device {
     pci: &'static Link,
     /// What it writes where to interrupt.
     message: (u64, u32),
+    /// Whether an IOMMU translates its addresses.
+    is_limited: bool,
 }
 
 /// A Page of its registers.
@@ -74,6 +76,10 @@ impl Hardware for Device {
 
     fn message(&mut self) -> (u64, u32) {
         self.message
+    }
+
+    fn is_limited(&self) -> bool {
+        self.is_limited
     }
 
     fn report(&mut self, trouble: Trouble) {
@@ -220,6 +226,7 @@ fn make_parts(
         root,
         pci: command.link(name)?,
         message,
+        is_limited: settings.limited,
     };
     Ok(Parts {
         disk: Disk::new(root, device),
@@ -241,12 +248,10 @@ fn reset(command: &'static Command, settings: Settings) -> Result<(), Reason> {
 
 /// Makes what the server needs, and receives requests until it fails. Returns the reason.
 fn serve(command: &'static Command, settings: Settings) -> Result<Infallible, Reason> {
-    runtime::println!("WARN disk: its device can write to all RAM, so trust it like the kernel");
     let root = *command.root();
     let mut slots = FreeSlots::new();
     let number = settings.interrupt;
-    let message = kernel::message_of(INTERRUPT_SLOT, number).map_err(Reason::NoInterrupt)?;
-    let (address, value) = message;
+    let (address, value) = root.interrupt_message(number)?;
     let value = u32::try_from(value).map_err(|_| Failure::Malformed)?;
     let parts = make_parts(command, settings, (address, value), &mut slots)?;
     let interrupt = with_badge(parts.notification, INTERRUPT, &mut slots)?;

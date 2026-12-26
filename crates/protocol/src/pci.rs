@@ -84,10 +84,15 @@ impl Place {
         rest & 7
     }
 
-    /// Takes the place from a word of a request.
+    /// Takes the place from a word of a message. Returns `None` above 65,535.
+    #[must_use]
+    pub fn new(word: u64) -> Option<Self> {
+        u16::try_from(word).ok().map(Self)
+    }
+
+    /// Takes the place from word 1 of a request.
     fn from_word(word: u64) -> Result<Self, Error> {
-        let place = u16::try_from(word).map_err(|_| Error::InvalidArgument(Argument::Word1))?;
-        Ok(Self(place))
+        Self::new(word).ok_or(Error::InvalidArgument(Argument::Word1))
     }
 }
 

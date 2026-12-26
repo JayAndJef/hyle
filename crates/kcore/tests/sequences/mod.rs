@@ -39,12 +39,12 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseError, TestRng, TestRunner};
 
 use crate::common::kernel::{Bug, Manner};
-use crate::common::machine::{BootSpace, ODD, X86};
+use crate::common::machine::{BootSpace, X86};
 use crate::common::model::{Capability, Found, Kind, Place, SLOT, State};
 use crate::common::{
-    ACKNOWLEDGE, BIND, BootDevices, BootUntyped, CALL, Call, Deed, Layout, MESSAGE_OF, MODEL_ONLY,
-    MODELS, NARROW, Os, PLENTY, PORT_IN, PORT_OUT, RAM, RECV, REPLY, REPLY_RECV, SEND, SET_TIMER,
-    SIGNAL, Subject, WAIT, Watch,
+    ACKNOWLEDGE, BIND, BootDevices, BootUntyped, CALL, CONNECT_DEVICE, Call, Deed, Layout,
+    MESSAGE_OF, MODEL_ONLY, MODELS, NARROW, ODD_WITH_IOMMU, Os, PLENTY, PORT_IN, PORT_OUT, RAM,
+    RECV, REPLY, REPLY_RECV, SEND, SET_TIMER, SIGNAL, Subject, WAIT, Watch, X86_WITH_IOMMU,
 };
 
 /// Little RAM and small tables, so that sequences run out of both.
@@ -86,8 +86,8 @@ const SMALL: Layout = Layout {
 
 /// Enough RAM for several address spaces: one mapping takes four tables of 8 KiB.
 const LARGE: Layout = Layout {
-    machine: &ODD,
-    blocks: 64,
+    machine: &ODD_WITH_IOMMU,
+    blocks: 66,
     table: RAM + 0x1000,
     table_bits: 12,
     untypeds: &[
@@ -168,15 +168,50 @@ const TALK: Layout = Layout {
     devices: None,
 };
 
-/// As [`TALK`], with all interrupts in slot 8 and all ports in slot 9.
+/// As [`TALK`], with all interrupts in slot 8, all ports in slot 9 and all places in slot
+/// 10.
 const DRIVE: Layout = Layout {
     blocks: 28,
     devices: Some(BootDevices {
         table: RAM + 0x1_8000,
         interrupts: 8,
         ports: 9,
+        places: 10,
     }),
     ..TALK
+};
+
+/// As [`DRIVE`] on a computer whose IOMMUs the kernel uses, with more RAM for DeviceSpaces.
+const CONNECT: Layout = Layout {
+    machine: &X86_WITH_IOMMU,
+    blocks: 66,
+    untypeds: &[
+        BootUntyped {
+            slot: 2,
+            start: RAM + 0xc000,
+            bits: 13,
+            device: false,
+        },
+        BootUntyped {
+            slot: 3,
+            start: RAM + 0x1_0000,
+            bits: 14,
+            device: false,
+        },
+        BootUntyped {
+            slot: 4,
+            start: 0xfee0_0000,
+            bits: 13,
+            device: true,
+        },
+        BootUntyped {
+            slot: 5,
+            start: RAM + 0x2_0000,
+            bits: 16,
+            device: false,
+        },
+    ],
+    ..DRIVE
 };
 
 /// The slot of the first table that names the table itself.
@@ -200,6 +235,11 @@ fn is_drive(layout: &Layout) -> bool {
     layout.devices.is_some()
 }
 
+/// Reports whether devices can be connected in this scene.
+fn can_connect(layout: &Layout) -> bool {
+    is_drive(layout) && layout.machine.iommu.is_some()
+}
+
 /// The addresses that sequences map: two in each table of every level, so that
 /// they meet each other, and those that boot has used.
 fn addresses() -> Vec<u64> {
@@ -215,6 +255,15 @@ fn addresses() -> Vec<u64> {
     }
     // The very last one is not allowed.
     all.push(0x7fff_ffff_e000);
+    all
+}
+
+/// The same for a DeviceSpace, which has fewer. The last one is the first after those for
+/// interrupts, in the second half of a table of level 1.
+fn device_addresses() -> Vec<u64> {
+    let mut all = addresses();
+    all.retain(|address| *address < 1 << 39);
+    all.push(0xfef0_0000);
     all
 }
 
@@ -273,6 +322,10 @@ enum What {
     PassTime,
     /// Somebody takes away what a connection needs.
     EndConnection,
+    /// Somebody takes away the DeviceSpace of a device.
+    EndLink,
+    /// An Untyped is emptied and used again, although a device could read a Page from it.
+    Reuse,
 }
 
 /// One call, as random numbers.
@@ -295,9 +348,8 @@ struct Op {
 
 /// Makes sequences of at most `length` calls, and at least half as many.
 ///
-/// Only scenes with a first program have the calls of M3 and M4, and only the last one
-/// those of M5. In the other one
-/// they would mostly fail.
+/// Only scenes with a first program have the calls of M3 and M4, and only the last
+/// two those of M5. In the others they would mostly fail.
 fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
     let old = prop_oneof![
         9 => Just(What::Retype),
@@ -326,6 +378,11 @@ fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
         4 => Just(What::Charge),
         1 => Just(What::Save),
     ];
+    let new = if scene.machine.iommu.is_some() {
+        prop_oneof![9 => new, 1 => Just(What::Reuse)].boxed()
+    } else {
+        new.boxed()
+    };
     let messages = prop_oneof![
         3 => Just(What::Ask(SEND)),
         3 => Just(What::Ask(CALL)),
@@ -354,7 +411,15 @@ fn ops(length: usize, scene: &Layout) -> impl Strategy<Value = Vec<Op>> {
         5 => Just(What::PassTime),
         3 => Just(What::EndConnection),
     ];
-    let what = if is_drive(scene) {
+    let links = prop_oneof![
+        6 => Just(What::Demand(CONNECT_DEVICE)),
+        5 => Just(What::Demand(MESSAGE_OF)),
+        2 => Just(What::Demand(NARROW)),
+        3 => Just(What::EndLink),
+    ];
+    let what = if can_connect(scene) {
+        prop_oneof![3 => old, 2 => new, 1 => messages, 2 => devices, 9 => links].boxed()
+    } else if is_drive(scene) {
         prop_oneof![3 => old, 2 => new, 2 => messages, 9 => devices].boxed()
     } else if is_talk(scene) {
         prop_oneof![3 => old, 2 => new, 9 => messages].boxed()
@@ -404,8 +469,8 @@ fn number(index: Index, below: u64) -> u64 {
 }
 
 /// Every container that a slot of a live container names, with its slots. A
-/// container with several capabilities is in here several times. The kernel's table for
-/// connections is left out, because no program can name it.
+/// container with several capabilities is in here several times. The kernel's tables for
+/// connections are left out, because no program can name them.
 fn containers(os: &Os) -> Vec<(Place, Vec<u64>)> {
     let model = os.model();
     let mut found = Vec::new();
@@ -415,7 +480,8 @@ fn containers(os: &Os) -> Vec<(Place, Vec<u64>)> {
             Kind::Thread => Place::Thread { via, index: 1 },
             _ => continue,
         };
-        if model.is_live_slot(via) && Some(cap.address) != model.interrupt_table() {
+        let of_the_kernel = [model.interrupt_table(), model.link_table()];
+        if model.is_live_slot(via) && !of_the_kernel.contains(&Some(cap.address)) {
             found.push((first, model.slots_of(cap.address)));
         }
     }
@@ -465,11 +531,11 @@ fn full_slot(
     better: impl Fn(u64, Capability) -> bool,
 ) -> Option<Place> {
     let own = own_table(os);
-    // Boot has filled slot 1, one for each Untyped, two for a program, and two for
+    // Boot has filled slot 1, one for each Untyped, two for a program, and three for
     // devices.
     let others = os.layout.untypeds.len()
         + if has_program(os) { 2 } else { 0 }
-        + if is_drive(os.layout) { 2 } else { 0 };
+        + if is_drive(os.layout) { 3 } else { 0 };
     let spared = if any {
         own..=own
     } else {
@@ -684,6 +750,8 @@ impl Run {
             What::Drive => self.drive(op),
             What::PassTime => self.pass_time(op),
             What::EndConnection => self.end_connection(op),
+            What::EndLink => self.end_link(op),
+            What::Reuse => self.reuse(op),
             What::Equip => self.equip(op),
             _ => {
                 let deed = self.deed(what, op);
@@ -750,8 +818,12 @@ impl Run {
 
     /// Picks an address where nothing is mapped, preferring those with `missing` PageTables on the way.
     fn address(&self, space: Place, missing: impl Fn(usize) -> bool, index: Index) -> u64 {
+        let all = if self.is_for_device(space) {
+            device_addresses()
+        } else {
+            addresses()
+        };
         let space = self.object(space);
-        let all = addresses();
         let good: Vec<u64> = all
             .iter()
             .copied()
@@ -759,6 +831,31 @@ impl Run {
             .filter(|address| missing(self.os.model().missing_tables(space, *address)))
             .collect();
         pick(&good, index).unwrap_or(*index.get(&all))
+    }
+
+    /// Reports whether `place` names a DeviceSpace.
+    fn is_for_device(&self, place: Place) -> bool {
+        let model = self.os.model();
+        let slot = model.find(place).ok();
+        let cap = slot.and_then(|slot| model.cap(slot));
+        cap.is_some_and(|cap| cap.kind == Kind::DeviceSpace)
+    }
+
+    /// Picks an AddressSpace or a DeviceSpace.
+    fn space(&self, picks: [Index; 2]) -> Place {
+        let device = (number(picks[0], 5) < 2)
+            .then(|| self.find_of(Kind::DeviceSpace, picks, |_, _| true))
+            .flatten();
+        device.unwrap_or_else(|| self.slot_of(Kind::AddressSpace, picks, |_, _| true))
+    }
+
+    /// Finds a Page that can be mapped in this space.
+    fn page_for(&self, space: Place, picks: [Index; 2]) -> Option<Place> {
+        let for_device = self.is_for_device(space);
+        self.find_of(Kind::Page, picks, |_, cap| {
+            let readable = cap.rights.is_some_and(|rights| rights.read);
+            cap.mapped.is_none() && readable && !(for_device && cap.device)
+        })
     }
 
     /// Chooses the arguments of a short call of M3 so that it probably succeeds.
@@ -772,20 +869,24 @@ impl Run {
                 state(c) == Some(State::Stopped)
             })
         };
-        let space = self.slot_of(Kind::AddressSpace, [c, d], |_, _| true);
+        let space = self.space([c, d]);
+        // Mostly what a device can have.
+        let is_modest = self.is_for_device(space) && number(b, 5) > 0;
         match what {
             What::MapPage => Deed::MapPage {
                 page: self
-                    .free_page([a, b])
+                    .page_for(space, [a, b])
+                    .filter(|_| number(d, 8) > 0)
+                    .or_else(|| self.free_page([a, b]))
                     .unwrap_or_else(|| self.slot_of(Kind::Page, [a, b], |_, _| true)),
                 space,
                 address: self.address(space, |missing| missing == 0, e),
                 access: Rights {
                     read: true,
                     write: number(f, 3) == 0,
-                    extra: number(g, 3) == 0,
+                    extra: number(g, 3) == 0 && !is_modest,
                 },
-                combine: number(g, 4) == 1,
+                combine: number(g, 4) == 1 && !is_modest,
             },
             What::MapTable => Deed::MapTable {
                 // Sometimes one that still holds something.
@@ -885,8 +986,16 @@ impl Run {
                 matches!(&spoiled, Deed::Attach { source, .. } if in_thread(source));
             return if is_impossible { deed } else { spoiled };
         }
-        let far =
-            [0x7fff_ffff_f000, 1 << 47, u64::MAX - 4095][usize::try_from(number(c, 3)).unwrap()];
+        let far = [
+            0x7fff_ffff_f000,
+            1 << 47,
+            u64::MAX - 4095,
+            // Only a DeviceSpace refuses these.
+            1 << 39,
+            0xfee0_0000,
+            0xfeef_f000,
+        ];
+        let far = far[usize::try_from(number(c, 6)).unwrap()];
         match deed {
             Deed::MapPage {
                 page,
@@ -932,8 +1041,8 @@ impl Run {
 
     /// Makes an address usable, one PageTable after another, and maps a Page.
     fn build(&mut self, op: &Op) {
-        let [a, b, c, d, e, ..] = op.picks;
-        let space = self.slot_of(Kind::AddressSpace, [c, d], |_, _| true);
+        let [a, b, c, d, e, f, _] = op.picks;
+        let space = self.space([c, d]);
         let address = self.address(space, |_| true, e);
         while self.os.model().missing_tables(self.object(space), address) > 0 {
             if self.empty_table([a, b]).is_none() {
@@ -951,20 +1060,26 @@ impl Run {
                 return;
             }
         }
-        let Some(page) = self.free_page([a, b]) else {
+        let Some(page) = self.page_for(space, [a, b]) else {
             return;
         };
         let access = Rights {
             read: true,
             ..Rights::NONE
         };
-        let _ = self.os.act(&Deed::MapPage {
+        let map = |extra, combine| Deed::MapPage {
             page,
             space,
             address,
-            access,
-            combine: false,
-        });
+            access: Rights { extra, ..access },
+            combine,
+        };
+        if self.is_for_device(space) && number(f, 3) == 0 {
+            // More than a device can have, where everything else is right.
+            let extra = number(f, 2) == 0;
+            let _ = self.os.act(&map(extra, !extra));
+        }
+        let _ = self.os.act(&map(false, false));
     }
 
     /// Gives a Thread a table, an address space and a priority, and starts it.
@@ -1097,9 +1212,13 @@ impl Run {
             kinds.extend([(Kind::Endpoint, 6), (Kind::Endpoint, 6)]);
             kinds.extend([(Kind::Notification, 6), (Kind::Reply, 6)]);
             kinds.extend([(Kind::PageTable, 13), (Kind::AddressSpace, 13)]);
+            kinds.push((Kind::DeviceSpace, 13));
             if is_talk(self.os.layout) {
-                kinds.retain(|(kind, _)| !matches!(kind, Kind::PageTable | Kind::AddressSpace));
+                kinds.retain(|(_, bits)| *bits != 13);
                 kinds.extend([(Kind::Endpoint, 6), (Kind::Reply, 6), (Kind::Thread, 11)]);
+                if can_connect(self.os.layout) {
+                    kinds.extend([(Kind::DeviceSpace, 13), (Kind::PageTable, 13)]);
+                }
             } else if has_program(&self.os) {
                 kinds.extend([(Kind::PageTable, 13); 5]);
                 kinds.extend([(Kind::Page, 12), (Kind::Thread, 11), (Kind::Thread, 12)]);
@@ -1147,7 +1266,7 @@ impl Run {
         let mut kind = kind.number();
         if op.spoiled {
             match number(g, 6) {
-                0 => kind = number(c, 11),
+                0 => kind = number(c, 12),
                 1 => size = number(d, 50),
                 2 => count = number(e, 300),
                 3 => source = spoil(source, &self.os, a, [d, e]),
@@ -1165,6 +1284,38 @@ impl Run {
             kind,
             size,
             count,
+            target,
+        };
+        self.start(call, op);
+    }
+
+    /// Revokes an Untyped with something that is mapped for a device, and makes a Page from it.
+    /// The IOMMUs must forget the old one first. Chance alone rarely does this in time.
+    fn reuse(&mut self, op: &Op) {
+        let [a, b, c, ..] = op.picks;
+        let model = self.os.model();
+        let mapped = slot_where(&self.os, [a, b], |slot, _| model.is_read_by_a_device(slot));
+        let Some(mut slot) = mapped.and_then(|place| model.find(place).ok()) else {
+            return;
+        };
+        while model.cap(slot).is_some_and(|cap| cap.kind != Kind::Untyped) {
+            slot = model.parent(slot).unwrap();
+        }
+        let Some(source) = self.place_of_slot(slot) else {
+            return;
+        };
+        if self.os.run(&Call::Revoke { slot: source }, 1000) != Ok(Progress::Done) {
+            return;
+        }
+        let empty = empty_slot(&self.os, [c, a]);
+        let Some(target) = empty.filter(|place| place.container() == Kind::CapTable) else {
+            return;
+        };
+        let call = Call::Retype {
+            source,
+            kind: Kind::Page.number(),
+            size: 0,
+            count: 1,
             target,
         };
         self.start(call, op);
@@ -1319,6 +1470,15 @@ fn the_core_behaves_like_the_model_with_devices() {
     compare_with_the_model(&DRIVE, 150, 80);
 }
 
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "one comparison reads all entries of all tables, which takes Miri minutes"
+)]
+fn the_core_behaves_like_the_model_with_an_iommu() {
+    compare_with_the_model(&CONNECT, 150, 80);
+}
+
 /// Runs sequences on the model alone and counts what happened, because a
 /// generator that only causes errors tests nothing. Fails if the model breaks an
 /// invariant.
@@ -1466,6 +1626,8 @@ fn the_sequences_with_threads_and_address_spaces_reach_every_case() {
         "a large Thread finds its first vector registers",
         "a large Thread finds its own vector registers",
         "a Thread runs in the place of a dead one",
+        "a Page is mapped for a device",
+        "a PageTable is mapped for a device",
     ];
     all_seen(&tally, &errors, &events);
 }
@@ -1674,6 +1836,43 @@ fn the_sequences_with_devices_reach_every_case() {
     all_seen(&tally, &errors, &events);
 }
 
+/// The same for connected devices and the numbers that they get.
+#[test]
+#[cfg_attr(miri, ignore = "it touches no RAM, so Miri finds nothing")]
+fn the_sequences_with_an_iommu_reach_every_case() {
+    let tally = count_on_the_model(&CONNECT, 400, 80);
+    mostly_succeed(&tally, 1, &["connect_device", "message_of"]);
+    let mut errors = vec![
+        ("connect_device", Error::InvalidDevice),
+        ("message_of", Error::NotConnected),
+        ("message_of", Error::InvalidInterrupt),
+    ];
+    for call in ["connect_device", "message_of"] {
+        errors.extend(
+            [
+                Error::InvalidSlot,
+                Error::EmptySlot,
+                Error::WrongKind,
+                Error::OutOfRange,
+            ]
+            .map(|error| (call, error)),
+        );
+    }
+    let events = [
+        "connect_device makes a connection",
+        "connect_device replaces a DeviceSpace",
+        "connect_device ends a connection",
+        "connect_device finds no connection",
+        "message_of gives a number",
+        "message_of gives a number again",
+        "message_of takes a number away",
+        "a device loses its DeviceSpace",
+        "a device loses a number",
+        "a Page is mapped for a device",
+    ];
+    all_seen(&tally, &errors, &events);
+}
+
 /// Every planted mistake is found, so the comparison and the sequences are
 /// strong enough to see such a mistake in the core.
 #[test]
@@ -1682,8 +1881,9 @@ fn the_sequences_find_planted_bugs() {
     for bug in Bug::ALL {
         let scene = match bug.milestone() {
             2 => &SMALL,
-            3 => &LARGE,
+            3 | 11 => &LARGE,
             4 | 7 => &TALK,
+            12 => &CONNECT,
             _ => &DRIVE,
         };
         let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);

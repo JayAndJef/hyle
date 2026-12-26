@@ -24,8 +24,9 @@ pub enum Trouble {
     TooOld,
     /// The device does not work with the features that the driver needs.
     Refused,
-    /// The same, and the device says that something translates its addresses (an IOMMU).
-    NeedsTranslation,
+    /// There is an IOMMU, but the device goes around it. It would take the addresses of the driver
+    /// as physical ones, and write into the RAM of somebody else.
+    GoesAround,
     /// The device does not take the interrupt.
     NoInterrupt,
     /// The device has no queue for requests, or not one for a whole block.
@@ -61,9 +62,7 @@ impl fmt::Display for Trouble {
             }
             Self::TooOld => "the disk does not know version 1 of virtio (VIRTIO_F_VERSION_1)",
             Self::Refused => "the disk does not work with this driver",
-            Self::NeedsTranslation => {
-                "the disk works only behind an IOMMU (VIRTIO_F_ACCESS_PLATFORM)"
-            }
+            Self::GoesAround => "the disk goes around the IOMMU (no VIRTIO_F_ACCESS_PLATFORM)",
             Self::NoInterrupt => "the disk does not take its interrupt",
             Self::NoQueue => "the disk cannot take a request for a whole block",
             Self::Restless => "the size of the disk changes all the time",

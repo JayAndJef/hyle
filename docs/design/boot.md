@@ -14,14 +14,16 @@ Limine, the bootloader, loads the kernel, the first program and the [archive](..
 2. Load the processor's tables: segments (GDT), interrupt and fault handlers (IDT), and the stacks for them (TSS). From here on a fault is reported.
 3. Read what Limine left: the list of RAM, where the kernel is, the two files, and the screen.
 4. Take RAM for the kernel's own page tables, and build them.
-5. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Map the archive where Limine has put it. Then switch to its page tables.
-6. Split what is left into Untypeds.
-7. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
-8. Fill in the boot information and jump to the program.
+5. If the firmware describes IOMMUs of AMD, [take and fill the RAM for them](iommu.md#switching-them-on).
+6. Take RAM for the first program: its CapTable, its Thread, its page tables, its Pages. Copy the program into the Pages. Map the archive where Limine has put it. Then switch to its page tables.
+7. Set up the timer and the interrupt controllers, and then switch the IOMMUs on. From here on they block all devices.
+8. Split what is left into Untypeds.
+9. Create the `Core` with these objects, and run `check_all`. If a rule is broken, stop.
+10. Fill in the boot information and jump to the program.
 
-Steps 4 and 5 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 5, because it is the hardest to find room for.
+Steps 4 to 6 take RAM from the largest free piece in which the object fits. Nothing ever gives it back. The CapTable is taken before the smaller objects of step 6, because it is the hardest to find room for.
 
-Step 5 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 5. Everything after that uses only the kernel's own mappings. What Limine left has the type `Answers`, whose lifetime ends before the switch. So the compiler refuses a later use.
+Step 6 still reaches RAM through Limine's page tables. The kernel switches to the top table of the first program, which contains the kernel's half, after step 6. Everything after that uses only the kernel's own mappings. What Limine left has the type `Answers`, whose lifetime ends before the switch. So the compiler refuses a later use.
 
 ## The archive
 
@@ -49,7 +51,8 @@ The limit of 512 MiB comes from the layout below. The page tables for so much ta
 | `0xffff_ffff_8000_0000` and up | The kernel's code | Read and execute |
 | After the code | Constants | Read |
 | After the constants | Variables and stacks | Read and write |
-| `0xffff_ffff_c000_0000` and up | The registers of the interrupt controllers for devices | Read and write, not cached |
+| `0xffff_ffff_c000_0000` and up | The registers of the interrupt controllers for devices, a page for each of up to 8 | Read and write, not cached |
+| `0xffff_ffff_c000_8000` and up | The registers of the IOMMUs, 16 KiB for each of up to 8. Only the first and the third page of these are mapped | Read and write, not cached |
 
 No mapping is both writable and executable. The kernel can still write to a program's code, through its mapping of all RAM. Below each stack is a page that is not mapped, so a stack that grows too far causes a fault instead of overwriting something.
 

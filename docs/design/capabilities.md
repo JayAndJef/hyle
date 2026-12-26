@@ -92,7 +92,7 @@ The blocks also hold RAM that is not the core's, such as the kernel's page table
 
 When an object in ordinary RAM is finished, `Window::retire` marks its RAM as dead. Under Miri the bytes become uninitialised, so any later read is reported. In other debug builds its first 64 bytes are overwritten with `0xa5`, which no valid slot contains. Device memory is never touched, even where the window happens to cover it.
 
-For a PageTable or AddressSpace, the mark goes into the second half, which the processor does not read. It can still be using the first half at that moment, as [Threads and address spaces](threads.md#old-translations) explains.
+For a PageTable, AddressSpace or DeviceSpace, the mark goes into the second half, which neither the processor nor an IOMMU reads. They can still be using the first half at that moment, as [Threads and address spaces](threads.md#old-translations) explains.
 
 ## Modules
 
@@ -113,6 +113,7 @@ For a PageTable or AddressSpace, the mark goes into the second half, which the p
 | `share.rs`, `request.rs` | [Processor time](processor-time.md) | No |
 | `message.rs` | [Messages](messages.md) | No |
 | `device.rs`, `acpi.rs`, `bytes.rs` | [Devices](devices.md) | No |
+| `iommu.rs` and the folder `iommu` | [What a device can reach](iommu.md) | No |
 | `invariants.rs` | `check_all` | No |
 
 `abi` holds `Error`, because programs see it.
@@ -144,6 +145,7 @@ impl ObjectType {
 pub enum ObjectType {
     Untyped(SizeBits), CapTable(SizeBits),
     Thread(ThreadSize), Endpoint, Notification, Reply, PageTable, Page, AddressSpace,
+    DeviceSpace,
 }
 
 /// An object with slots inside.
@@ -164,9 +166,10 @@ pub enum Cap {
     Endpoint { object: PhysAddr, rights: Rights, badge: u64 },
     Notification { object: PhysAddr, rights: Rights, badge: u64 },
     Reply { object: PhysAddr },
-    PageTable { object: PhysAddr, mapped: Option<PhysAddr> },
+    PageTable { object: PhysAddr, mapped: Option<Mapping> },
     AddressSpace { object: PhysAddr },
-    Page { object: PhysAddr, rights: Rights, device: bool, mapped: Option<PhysAddr> },
+    DeviceSpace { object: PhysAddr },
+    Page { object: PhysAddr, rights: Rights, device: bool, mapped: Option<Mapping> },
 }
 
 // kcore::ops
@@ -246,9 +249,11 @@ It needs no extra memory. It is slow, because step 2 takes time that grows with 
 3. It compares two totals: the slots the walk visited, and the slots found in step 2 plus the Dying headers plus the root. They must be equal (rule 9).
 4. It follows the list of dying containers. Every entry must be a Dying header whose neighbours in the list point back, and there must be as many entries as Dying headers in the tree (rule 14).
 5. It checks that empty slots and the headers of live containers are zero (rule 15), and that the free part of every Untyped is zero (rule 3).
+6. It compares the list of [connected devices](iommu.md#connections) with its CapTable, and with what the IOMMUs were told (rules 22 and 30).
 
 **What it cannot see:**
 
+- What the IOMMUs remember, and what is in their tables. It only knows what `kcore` has asked for (rule 31).
 - Rule 2 is about a change, not a state.
 - A capability for an object without slots, such as an Endpoint, still looks valid if the object was finished too early.
 - A copy that became a sibling of its source instead of a child looks like an ordinary tree.
