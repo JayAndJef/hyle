@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use abi::SlotName;
-use files::{BLOCK, Blocks, Broken, DiskFiles, DiskService, DiskSize, FileServer};
+use files::{BLOCK, Blocks, Broken, DiskFiles, DiskService, DiskSize, FileServer, MOST, PLACES};
 use protocol::disk::{Answer, BUFFER_PAGES, DISK_FAILED, MAX_BLOCKS, READ_ONLY, Request, VERSION};
 use protocol::files::EntryKind;
 use protocol::memory::Pages;
@@ -30,7 +30,12 @@ const SLOT: SlotName = SlotName::own(9);
 struct DiskServer<C> {
     clients: Clients<(), 1, C>,
     disk: Paper,
+    /// How many blocks each read in progress has.
+    reads: [Option<usize>; PLACES],
 }
+
+/// How many bytes a place in the buffer has.
+const PLACE: u64 = (MOST * BLOCK) as u64;
 
 impl<C: RootCalls> Server for DiskServer<C> {
     type Request = Request;
@@ -43,7 +48,7 @@ impl<C: RootCalls> Server for DiskServer<C> {
         let client = call.client();
         self.clients.find_or_add(client)?;
         let broken = |Broken| DISK_FAILED;
-        let size = self.disk.size();
+        let size = self.disk.how_large();
         let check = |first: u64, count: u64| {
             let count = Some(count).filter(|count| (1..=MAX_BLOCKS).contains(count));
             let count = count.ok_or(Error::InvalidArgument(Argument::Word2))?;
@@ -58,6 +63,8 @@ impl<C: RootCalls> Server for DiskServer<C> {
         Ok(Outcome::Answer(match request {
             Request::Describe => Answer::Describe { version: VERSION },
             Request::Buffer => {
+                // The disk was reset after the end of the old server.
+                self.disk.forget_requests();
                 let pages = Pages::new(BUFFER_PAGES).unwrap();
                 Answer::Buffer(self.clients.open_buffer(client, pages)?)
             }
@@ -71,20 +78,44 @@ impl<C: RootCalls> Server for DiskServer<C> {
                     is_writable,
                 }
             }
-            Request::Read { first, count } => {
+            Request::BeginRead {
+                first,
+                count,
+                place,
+            } => {
                 let buffer = self.clients.buffer(client)?;
-                let (_, mut bytes) = check(first, count)?;
-                self.disk.read(first, &mut bytes).map_err(broken)?;
-                buffer.write(0, &bytes).unwrap();
-                Answer::Read
+                let (_, bytes) = check(first, count)?;
+                // Before `finish`, there can be anything.
+                buffer.write(place * PLACE, &bytes).unwrap();
+                let index = usize::try_from(place).unwrap();
+                let count = bytes.len() / BLOCK;
+                self.disk.begin_read(index, first, count).map_err(broken)?;
+                self.reads[index] = Some(count);
+                Answer::BeginRead
             }
-            Request::Write { first, count } => {
+            Request::BeginWrite {
+                first,
+                count,
+                place,
+            } => {
                 let buffer = self.clients.buffer(client)?;
                 let (size, mut bytes) = check(first, count)?;
                 size.is_writable.then_some(()).ok_or(READ_ONLY)?;
-                buffer.read(0, &mut bytes).unwrap();
-                self.disk.write(first, &bytes).map_err(broken)?;
-                Answer::Write
+                buffer.read(place * PLACE, &mut bytes).unwrap();
+                let index = usize::try_from(place).unwrap();
+                self.disk
+                    .begin_write(index, first, &bytes)
+                    .map_err(broken)?;
+                Answer::BeginWrite
+            }
+            Request::Finish { place } => {
+                let buffer = self.clients.buffer(client)?;
+                let index = usize::try_from(place).unwrap();
+                let count = self.reads[index].take().unwrap_or(0);
+                let mut bytes = vec![0; count * BLOCK];
+                self.disk.finish(index, &mut bytes).map_err(broken)?;
+                buffer.write(place * PLACE, &bytes).unwrap();
+                Answer::Finish
             }
             Request::Flush => {
                 self.clients.buffer(client)?;
@@ -107,7 +138,20 @@ fn disk_server<'a>(root: &'a StandIn<RootStandIn>, number: u64, disk: &Paper) ->
     StandIn::new(DiskServer {
         clients: Clients::new(calls, root.notification()).unwrap(),
         disk: disk.clone(),
+        reads: [None; PLACES],
     })
+}
+
+/// Reads blocks and waits for them.
+fn read(disk: &mut impl Blocks, first: u64, bytes: &mut [u8]) -> Result<(), Broken> {
+    disk.begin_read(3, first, bytes.len() / BLOCK)?;
+    disk.finish(3, bytes)
+}
+
+/// Writes blocks and waits for them.
+fn write(disk: &mut impl Blocks, first: u64, bytes: &[u8]) -> Result<(), Broken> {
+    disk.begin_write(7, first, bytes)?;
+    disk.finish(7, &mut [])
 }
 
 fn name(name: &str) -> Name {
@@ -128,16 +172,16 @@ fn every_block_goes_to_its_place_and_comes_back() {
     };
     assert_eq!(service.size(), Ok(size));
     let bytes: Vec<u8> = (0..16 * BLOCK).map(|place| (place / 7) as u8).collect();
-    assert_eq!(service.write(24, &bytes), Ok(()));
-    assert_eq!(service.write(3, &bytes[..BLOCK]), Ok(()));
+    assert_eq!(write(&mut service, 24, &bytes), Ok(()));
+    assert_eq!(write(&mut service, 3, &bytes[..BLOCK]), Ok(()));
     assert_eq!(service.flush(), Ok(()));
     let mut copy = vec![0; 16 * BLOCK];
-    assert_eq!(service.read(24, &mut copy), Ok(()));
+    assert_eq!(read(&mut service, 24, &mut copy), Ok(()));
     assert!(copy == bytes);
     assert_eq!(disk.blocks()[3][..], bytes[..BLOCK]);
-    assert_eq!(service.read(25, &mut copy), Err(Broken));
+    assert_eq!(read(&mut service, 25, &mut copy), Err(Broken));
     disk.set_writable(false);
-    assert_eq!(service.write(0, &bytes), Err(Broken));
+    assert_eq!(write(&mut service, 0, &bytes), Err(Broken));
 }
 
 /// Returns a block of zeros.
@@ -178,20 +222,75 @@ fn a_new_server_counts_as_an_error_only_if_something_can_be_lost() {
     let mut bytes = [1; BLOCK];
     service.size().unwrap();
     replace();
-    assert_eq!(service.read(1, &mut bytes), Ok(()));
+    assert_eq!(read(&mut service, 1, &mut bytes), Ok(()));
     replace();
-    assert_eq!(service.write(599, &bytes), Ok(()));
+    assert_eq!(write(&mut service, 599, &bytes), Ok(()));
     replace();
     assert_eq!(service.flush(), Err(Broken));
     assert_eq!(service.flush(), Ok(()));
-    assert_eq!(service.write(599, &bytes), Ok(()));
+    assert_eq!(write(&mut service, 599, &bytes), Ok(()));
     replace();
-    assert_eq!(service.read(1, &mut bytes), Err(Broken));
-    assert_eq!(service.read(1, &mut bytes), Ok(()));
-    assert_eq!(service.write(599, &bytes), Ok(()));
+    assert_eq!(read(&mut service, 1, &mut bytes), Err(Broken));
+    assert_eq!(read(&mut service, 1, &mut bytes), Ok(()));
+    assert_eq!(write(&mut service, 599, &bytes), Ok(()));
     assert_eq!(service.flush(), Ok(()));
     replace();
-    assert_eq!(service.write(599, &bytes), Ok(()));
+    assert_eq!(write(&mut service, 599, &bytes), Ok(()));
+}
+
+/// A new server knows nothing of what the old one had begun. Reads begin once more, and a write
+/// has failed, unless a flush has stored it.
+#[test]
+fn what_was_in_progress_when_the_server_ended() {
+    let disk = Paper::new(600);
+    let root = StandIn::root();
+    let servers: Vec<_> = (DISK..DISK + 5)
+        .map(|number| disk_server(&root, number, &disk))
+        .collect();
+    let network = Network::new(&root);
+    let mut numbers = (DISK..).zip(&servers);
+    let (mut last, server) = numbers.next().unwrap();
+    network.add(last, name("disk"), server).unwrap();
+    let mut service = DiskService::new(network.root(SERVER), SLOT);
+    let mut replace = || {
+        network.end(last);
+        let (number, server) = numbers.next().unwrap();
+        network.add(number, name("disk"), server).unwrap();
+        last = number;
+    };
+    let block = |number: usize| disk.blocks()[number].clone();
+    let mut bytes = [1; BLOCK];
+    service.size().unwrap();
+
+    // Only reads.
+    service.begin_read(0, 256, 1).unwrap();
+    service.begin_read(5, 257, 1).unwrap();
+    replace();
+    assert_eq!(service.finish(5, &mut bytes), Ok(()));
+    assert_eq!(bytes, *block(257));
+    // Also if the next one ends too.
+    replace();
+    assert_eq!(service.finish(0, &mut bytes), Ok(()));
+    assert_eq!(bytes, *block(256));
+    assert_eq!(service.flush(), Ok(()));
+
+    // A write that nobody has flushed. The first call hears of it, whatever it asks for.
+    service.begin_write(1, 590, &[2; BLOCK]).unwrap();
+    service.begin_read(2, 256, 1).unwrap();
+    replace();
+    assert!(!service.has_lost());
+    assert_eq!(service.finish(2, &mut bytes), Err(Broken));
+    assert!(service.has_lost() && !service.has_lost());
+    assert_eq!(service.finish(1, &mut []), Err(Broken));
+    assert_eq!(service.flush(), Ok(()));
+
+    // A write that is stored.
+    service.begin_write(1, 590, &[3; BLOCK]).unwrap();
+    assert_eq!(service.flush(), Ok(()));
+    replace();
+    assert_eq!(service.finish(1, &mut []), Ok(()));
+    assert_eq!(*block(590), [3; BLOCK]);
+    assert_eq!(service.flush(), Ok(()));
 }
 
 #[test]
@@ -206,8 +305,8 @@ fn a_disk_of_another_size_is_another_disk() {
     service.size().unwrap();
     network.end(DISK);
     network.add(DISK + 1, name("disk"), &second).unwrap();
-    assert_eq!(service.read(1, &mut [0; BLOCK]), Err(Broken));
-    assert_eq!(service.write(1, &[0; BLOCK]), Err(Broken));
+    assert_eq!(read(&mut service, 1, &mut [0; BLOCK]), Err(Broken));
+    assert_eq!(write(&mut service, 1, &[0; BLOCK]), Err(Broken));
     assert_eq!(other.counts(), [0; 3]);
 }
 

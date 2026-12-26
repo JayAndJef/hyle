@@ -28,6 +28,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Range;
 
 use protocol::Error;
 use protocol::files::{DISK_FAILED, EntryKind, FULL, check_name};
@@ -37,6 +38,7 @@ use redoxfs::{
 };
 use syscall::error::{self as code, EAGAIN, EEXIST, EIO, ENOENT, ENOMEM, ENOSPC};
 
+use crate::ahead::Readers;
 use crate::blocks::{BLOCK, Blocks, Broken, MOST};
 use crate::cached::{CachedDisk, RedoxDisk};
 use crate::memory;
@@ -85,6 +87,9 @@ const FOR_FREE_ROW: usize = 128;
 
 /// The memory for each record of a file that is removed or emptied.
 const FOR_RECORD: u64 = 160;
+
+/// How many headers are read at the same time.
+const HEADERS_AT_ONCE: usize = 4 * MOST;
 
 /// The most entries that a block of a folder can have, with names of one byte.
 const MAX_ENTRIES: u64 = 682;
@@ -165,6 +170,8 @@ pub struct DiskFiles<D: RedoxDisk> {
     has_leftovers: bool,
     /// How many blocks are kept back.
     kept: u64,
+    /// Who reads a file from front to back.
+    readers: Readers,
 }
 
 impl<D: RedoxDisk> fmt::Debug for DiskFiles<D> {
@@ -210,12 +217,15 @@ impl<D: RedoxDisk> DiskFiles<D> {
             nameless: BTreeSet::new(),
             has_leftovers: false,
             kept: (blocks / KEPT_SHARE).max(LEAST_KEPT),
+            readers: Readers::default(),
             fs,
         };
         files.check_contents()?;
         if files.can_change() {
-            // If the disk cannot do it now, the next change tries again.
-            let _ = files.tidy();
+            // The first flush can also report what an earlier server has lost. The second one
+            // cannot. If the disk still fails then, the next change tries again.
+            let result = files.repair().or_else(|_| files.repair());
+            let _ = result.and_then(|()| files.tidy());
         }
         Ok(files)
     }
@@ -303,6 +313,30 @@ impl<D: RedoxDisk> DiskFiles<D> {
             Ok(_) if self.fs.disk.has_failed() => Err(DISK_FAILED),
             result => result.map_err(|error| self.meaning(error)),
         }
+    }
+
+    /// Begins to read these bytes of a file, and does not wait for them. So a program that reads
+    /// from front to back finds them there.
+    ///
+    /// The library finds the blocks: it reads one byte of each record from a disk that says "I
+    /// cannot" instead of waiting, and begins to read then. If a block with pointers to records is
+    /// missing, only that one is on its way after this, and the record comes when somebody wants
+    /// it.
+    fn look_ahead(&mut self, file: TreePtr<DiskNode>, bytes: Range<u64>, record: u64) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.fs.disk.look_ahead(true);
+        let mut position = bytes.start;
+        while position < bytes.end && self.fs.disk.is_ahead() {
+            // Nobody waits for this, so nobody hears of an error.
+            let _ = self.look_into(|step| {
+                let node = step.read_tree(file)?;
+                step.read_node_inner(&node, position, &mut [0])
+            });
+            position = position.saturating_add(record);
+        }
+        self.fs.disk.look_ahead(false);
     }
 
     /// Changes something in one transaction: all of it or nothing.
@@ -531,11 +565,11 @@ fn go_through_headers<B: Blocks, T>(
 ) -> Result<Option<T>, WhyNot> {
     let end = start.saturating_add(HEADER_RING);
     let end = end.min(disk.disk_size().blocks);
-    let mut bytes = vec![0; MOST.saturating_mul(BLOCK)];
+    let mut bytes = vec![0; HEADERS_AT_ONCE.saturating_mul(BLOCK)];
     let mut block = start;
     while block < end {
-        let left = usize::try_from(end.saturating_sub(block)).unwrap_or(MOST);
-        let part = left.min(MOST).saturating_mul(BLOCK);
+        let left = usize::try_from(end.saturating_sub(block)).unwrap_or(HEADERS_AT_ONCE);
+        let part = left.min(HEADERS_AT_ONCE).saturating_mul(BLOCK);
         let part = bytes.get_mut(..part).unwrap_or_default();
         disk.copy(block, part).map_err(|Broken| WhyNot::Broken)?;
         for copy in part.as_chunks::<BLOCK>().0 {
@@ -962,10 +996,15 @@ impl<D: RedoxDisk> Store for DiskFiles<D> {
 
     fn read(&mut self, file: Number, position: u64, bytes: &mut [u8]) -> Result<usize, Error> {
         let file = pointer(file)?;
-        self.look_into(|step| {
+        let (count, record, size) = self.look_into(|step| {
             let node = step.read_tree(file)?;
-            step.read_node_inner(&node, position, bytes)
-        })
+            let count = step.read_node_inner(&node, position, bytes)?;
+            Ok((count, record_size(&node), node.data().size()))
+        })?;
+        let end = u64::try_from(count).map_or(position, |count| position.saturating_add(count));
+        let next = self.readers.note(file.id(), position..end, record);
+        self.look_ahead(file, next.start..next.end.min(size), record);
+        Ok(count)
     }
 
     fn write(

@@ -12,6 +12,8 @@
 //! | `src/bytes.rs` | The bytes of one file in RAM |
 //! | `src/redox.rs` | A `Store` on a disk with RedoxFS |
 //! | `src/cached.rs` | The disk as RedoxFS sees it: with a cache, and with a flush at the right moments |
+//! | `src/requests.rs` | Which requests to the disk are in progress |
+//! | `src/ahead.rs` | Who reads a file from front to back, and what comes next |
 //! | `src/cache.rs` | Copies of blocks |
 //! | `src/bin/redox_disk.rs` | The trait `Disk` of RedoxFS, which passes each call to `src/cached.rs` |
 //! | `src/blocks.rs` | The trait `Blocks`: what the server needs from a disk |
@@ -76,6 +78,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod ahead;
 mod blocks;
 mod bytes;
 mod cache;
@@ -86,13 +89,14 @@ mod opened;
 mod place;
 mod ram;
 mod redox;
+mod requests;
 mod service;
 mod settings;
 mod store;
 #[cfg(test)]
 mod tests;
 
-pub use blocks::{BLOCK, Blocks, Broken, DiskSize, MOST};
+pub use blocks::{BLOCK, Blocks, Broken, DiskSize, MOST, PLACES};
 pub use cached::{CachedDisk, RedoxDisk};
 pub use redox::{CACHE, DiskFiles, WhyNot};
 pub use service::DiskService;

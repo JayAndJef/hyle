@@ -1,6 +1,8 @@
 //! A disk that fails, that is full, and what the library leaves to the server.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
+use std::rc::Rc;
+
 use files::{BLOCK, CACHE, CachedDisk, DiskFiles};
 use protocol::Error;
 use protocol::files::{DISK_FAILED, FULL};
@@ -140,7 +142,7 @@ fn many_failures_in_a_row_do_not_overwrite_the_last_good_header() {
                 Faults {
                     writes: 2,
                     flushes: 2,
-                    reads: 0,
+                    ..Faults::default()
                 },
             ][seed as usize % 3];
             disk.set_faults(faults, Dice::new(seed + 50));
@@ -528,17 +530,21 @@ fn a_failed_read_changes_nothing() {
 /// The cache must never hold what the disk does not have, also if the disk loses something.
 #[test]
 fn the_cache_and_the_disk_agree_after_failures() {
-    let mut lost = 0;
-    for seed in 0..40 {
+    let (mut lost, mut compared, mut stopped) = (0, 0, 0);
+    for seed in 0..60 {
         let disk = Paper::new(600);
-        let mut cached = CachedDisk::new(disk.clone(), 100).unwrap();
+        // A small cache forgets blocks that are still being written.
+        let places = [100, 0, 5][seed as usize % 3];
+        let mut cached = CachedDisk::new(disk.clone(), places).unwrap();
         let mut dice = Dice::new(seed);
         let faults = Faults {
             writes: 5,
             flushes: 2,
-            reads: 0,
+            ..Faults::default()
         };
         disk.set_faults(faults, Dice::new(seed + 100));
+        // What the disk has when every write in progress has ended well.
+        let mut expected = disk.blocks();
         for _ in 0..30 {
             // The first 256 blocks are headers, and only writing one flushes.
             let block = if dice.one_in(3) {
@@ -548,17 +554,39 @@ fn the_cache_and_the_disk_agree_after_failures() {
             };
             let count = if block < 256 { 1 } else { 1 + dice.below(20) };
             let bytes = noise(&mut dice, count as usize * BLOCK);
-            lost += u64::from(cached.write_at(block, &bytes).is_err());
+            if cached.write_at(block, &bytes).is_ok() {
+                for (place, bytes) in (block as usize..).zip(bytes.as_chunks::<BLOCK>().0) {
+                    expected[place] = Rc::new(*bytes);
+                }
+            } else {
+                // Nothing is in progress any more. Otherwise, this would panic.
+                expected = disk.blocks();
+                lost += 1;
+            }
             let mut copy = vec![0; 60 * BLOCK];
-            cached.read_at(300, &mut copy).unwrap();
-            let blocks = disk.blocks();
-            let pairs = copy.as_chunks::<BLOCK>().0.iter().zip(&blocks[300..]);
-            for (cached, stored) in pairs {
-                assert!(*cached == **stored, "sequence {seed}");
+            if cached.read_at(300, &mut copy).is_err() {
+                // It has waited for a write that was not in the cache any more, and that has
+                // failed. From here on, this change writes nothing.
+                assert!(places < 100);
+                assert!(cached.write_at(300, &[0; BLOCK]).is_err());
+                stopped += 1;
+                break;
+            }
+            let pairs = copy.as_chunks::<BLOCK>().0.iter().zip(&expected[300..]);
+            for (cached, expected) in pairs {
+                assert!(*cached == **expected, "sequence {seed}");
+            }
+            if !disk.is_writing() {
+                assert!(expected == disk.blocks(), "sequence {seed}");
+                compared += 1;
             }
         }
     }
     assert!(lost > 100, "only {lost} writes have failed");
+    assert!(
+        compared > 200 && stopped > 5,
+        "{compared} comparisons, {stopped} stopped"
+    );
 }
 
 /// The server crashes while the header of a change is on its way to the disk. The next one reads

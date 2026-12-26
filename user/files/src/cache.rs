@@ -54,6 +54,11 @@ impl Cache {
         }
     }
 
+    /// Returns how many blocks fit.
+    pub(crate) const fn room(&self) -> usize {
+        self.places.len()
+    }
+
     /// Returns the bytes of a place.
     fn bytes(&mut self, place: usize) -> Option<&mut [u8]> {
         let start = place.checked_mul(BLOCK)?;
