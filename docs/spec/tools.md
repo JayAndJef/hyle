@@ -88,7 +88,7 @@ These three and `fetch` may use the service [`network`](network.md#who-may-do-wh
 | Tool | Prints |
 |---|---|
 | `net` | One line each: `state`, `address`, `router`, `names`, `card`, `received` and `sent`, with a space before the value. The state is `ready`, `no card`, `no cable` or `no address`. Without an address, the lines that need one are missing, and without a card those that need that. If there is a network, the result is 0, otherwise 1 |
-| `ping` | For each answer `56 bytes from 10.0.2.2: 0.231 ms`, and for a missing one `no answer from 10.0.2.2`. It asks 4 times, or as often as `-c` says, from 1 to 1,000. It begins once each second, and waits for 1 second at most. If at least one answer has come, the result is 0 |
+| `ping` | For each answer `56 bytes from 10.0.2.2: 0.231 ms`, and for a missing one `no answer from 10.0.2.2`. It asks 4 times, or as often as `-c` says, from 1 to 1,000. It begins once each second, and waits for 1 second at most. If at least one answer has come, the result is 0, unless something else has failed |
 | `host` | One address in each line |
 
 A computer is an address such as `10.0.2.2`, or a name.
@@ -98,9 +98,10 @@ A computer is an address such as `10.0.2.2`, or a name.
 `fetch http://example.org/a.txt` prints what is there to `stdout`. With `-o file`, it writes it to this file. `http://` can be left out, and a port can follow the name, as in `10.0.2.2:8080/a`.
 
 - **HTTPS does not work yet.** An address with `https://` leads to `fetch: https is not possible yet`, and the result 1. If a server sends `fetch` on to such an address, the same happens.
+- **It waits without a limit** for a server that stays silent. Ctrl+C ends it.
 - It asks with HTTP/1.1 and `Connection: close`, and understands answers with a length, in pieces (`chunked`), or up to the end of the connection. It follows up to 5 answers that name another address.
 - If the status is not 200, it prints it to `stderr`, such as `fetch: 404 Not Found`, and the result is 1. The page is not printed.
-- **If the connection breaks off before the end,** the result is 1. With `-o`, the text goes into a new file with `.new` at the end of its name first, as [with `edit`](#edit), so an old file stays as it is then.
+- **If the connection breaks off before the end,** the result is 1. With `-o`, the text goes into a new file with `.new` at the end of its name first, as [with `edit`](#edit), so an old file stays as it is then. If there is such a file already, such as after Ctrl+C, `fetch` changes nothing and fails.
 - **It prints what comes, without a check.** Bytes from outside can also contain [codes for the terminal](terminal.md#what-can-be-printed). They can change colours and the cursor, but type nothing.
 
 ## edit
