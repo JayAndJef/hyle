@@ -13,18 +13,19 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | Program | Priority | Time | May connect to | Devices |
 |---|---|---|---|---|
 | [`log`](log-server.md) | 58 | 30 | | Ports 0x3f8 to 0x3ff |
-| [`clock`](clock.md) | 55 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
+| [`clock`](clock.md) | 56 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
 | [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
 | [`disk`](disk.md) or [`nvme`](disk.md#nvme) | 54 | 60 | `log`, `clock`, `pci` | The registers of [one disk](#the-disk), interrupt 128, [the disk itself](process-server.md#give_device) |
+| [`usb`](usb.md), for [each controller](#usb-controllers) | 55 | 20 together | `log`, `clock`, `pci`, `keyboard` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
 | [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | 125 each | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
+| [`shell`](shell.md), four times | 40 | 120 each | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
 
-- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away.
+- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **Without a USB controller, the four shells share its part,** so each one has 125.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
 - **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
@@ -33,7 +34,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
 - `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
-- **Without a screen,** `init` writes that to the log. It then starts neither `keyboard` nor `screen`, terminals or shells.
+- **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `usb` nor `screen`, terminals or shells.
 
 ### The disk
 
@@ -81,6 +82,15 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 
 **`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for `nvme` for 30 seconds. If `disk` still runs then, `init` writes to the log that it does not answer, and starts `files` all the same: `files` finds out itself. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
+### USB controllers
+
+`init` asks [`pci`](pci.md#next_device) for every device of the class `0x0c_0330`, which is a USB controller with xHCI. It uses the first ones in the order of their places, as many as `usb.interrupts` has numbers. That is 4 if nothing is set, and never more. The log says if there are others.
+
+- **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`.
+- **They share the time.** Each driver gets the same part of `usb.time`, rounded down, but at least 1.
+- **Nobody waits for them.** `init` starts them right after `pci`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
+- **If one cannot be started,** the log says why, and everything else goes on.
+
 ## When a program ends
 
 Whatever depends on it is stopped first, together with all that it has started. Then `init` starts all of them again, in the order above. So no program has to cope with a server that has forgotten it.
@@ -88,7 +98,8 @@ Whatever depends on it is stopped first, together with all that it has started. 
 | Ends | Stopped with it |
 |---|---|
 | `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
-| `pci` | `disk`, because nobody can switch it off otherwise |
+| `pci` | `disk` and all `usb`, because nobody can switch their devices off otherwise |
+| `usb/1` to `usb/4` | Nobody. The keys of its keyboards count as let go |
 | `disk` | Nobody. `files` [connects again](files.md#where-files-are-kept) at its next request |
 | `files` | All shells. The files on the disk stay, and those in RAM are gone. `/bin` is filled again |
 | `pipes` | All shells. If it is left stopped, see below, they start again without it |
@@ -106,7 +117,9 @@ Whatever depends on it is stopped first, together with all that it has started. 
 3. If the code is 0, it calls [`device_is_off`](process-server.md#device_is_off) at the root program, for this one and for all earlier drivers of the same disk for which it has not done so. It also does that if an IOMMU limits the disk, whatever the code is, because their RAM is free already. Otherwise their RAM stays unused until a later reset works, or until `nvme` ends with 0 or 2 after a look at this disk, because it has reset the disk then too.
 4. In both cases, it calls `take_back` again and starts the real `disk`.
 
-**`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else.
+**After the end of a driver for USB,** `init` goes through the same four steps for its controller, with two differences. The reset has 10 seconds instead of 30. And if the driver has ended with [the code 2](usb.md#how-it-ends), `init` only calls `take_back`, leaves it stopped, and writes that to the log: another attempt would end in the same way. Every other end counts as a crash.
+
+**`init` never asks `files` for anything while `disk` is missing.** Otherwise the two could wait for each other. So it starts `disk` again before everything else, also before `usb`.
 
 **If a program crashes 5 times within one minute,** `init` leaves it and all that depends on it stopped, and writes that to the log. Only crashes count, and not a shell that ends with `exit`. There are three exceptions, so that a shell stays as long as possible. If `files` crashes too often with a disk, `init` starts it once more without one. If `disk` is left stopped, `files` goes on with `/bin` alone. If `pipes` is left stopped, the shells go on, and only lines with `|` fail.
 

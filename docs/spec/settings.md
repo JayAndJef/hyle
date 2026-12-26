@@ -41,15 +41,15 @@ A time zone is a fixed difference. Nothing changes by itself in summer.
 
 ## Settings of the system
 
-The first part of a name says which program is meant, by its name in [the list](init.md#what-it-starts). `terminal` and `shell` mean all four.
+The first part of a name says which program is meant, by its name in [the list](init.md#what-it-starts). `terminal` and `shell` mean all four, and `usb` means the drivers of all USB controllers.
 
 | Name | Value | Example |
 |---|---|---|
 | `….priority` | From 1 to 61. For `shell` from 21, because tools have 20 | `files.priority = 52` |
 | `….memory` | A number of Pages, or a share of what is left after those, such as `2/6` | `shell.memory = 1/6` |
-| `….time` | Thousandths of [the processor's time](process-server.md#processor-time), from 1 to 1,000. For `terminal` and `shell`, each of the four gets so much | `shell.time = 125` |
+| `….time` | Thousandths of [the processor's time](process-server.md#processor-time), from 1 to 1,000. For `terminal` and `shell`, each of the four gets so much, and [without a USB controller](init.md#what-it-starts) a shell gets a little more. All drivers of `usb` together get `usb.time` | `shell.time = 120` |
 | `….ports` | First and last port. `power` also gets [those for switching off](power.md#who-may-use-it), whatever stands here | `keyboard.ports = 0x60-0x64` |
-| `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 176` |
+| `….interrupts` | Up to 4 numbers with spaces between them. For `usb`, each controller gets one of them, so this also says how many controllers are used | `clock.interrupts = 176` |
 | `disk.partition` | The number of [the partition](partitions.md#which-partition-is-used) for `/home`, as Linux shows it. If nothing is set, [`init` looks for a disk](init.md#the-disk) | `disk.partition = 1b4e28ba-2fa1-41d2-883f-0016d3cca427` |
 
 **A mistake in `disk.partition` is an exception** from the rule that the built-in value counts: Hyle then uses no disk at all, and the log says so. Otherwise a typing mistake would lead to a disk that the user has not chosen. The same goes if two lines name different partitions. If all of `system.conf` is ignored, no NVMe disk is used.
@@ -57,7 +57,7 @@ The first part of a name says which program is meant, by its name in [the list](
 Numbers are decimal, or start with `0x`. Four checks look at several settings together:
 
 - **All shares together can be at most 1.** If they are more, no share of the file counts.
-- **All numbers of Pages together must fit into what `init` can give away.** If they do not, no setting of the memory counts, and `init` writes that to the log without a line.
+- **All numbers of Pages together must fit into what `init` can give away.** That of `usb` counts once for each controller. If they do not, no setting of the memory counts, and `init` writes that to the log without a line.
 - **All thousandths of the time together can be at most 920,** the ones of `terminal` and `shell` four times. If they are more, no amount of the file counts.
 - **A program must have a lower priority than each server that it uses,** see [the list](init.md#what-it-starts). A priority that breaks this order does not count.
 

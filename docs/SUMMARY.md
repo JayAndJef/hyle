@@ -64,6 +64,7 @@
 - [The clock](spec/clock.md)
 - [Power](spec/power.md)
 - [PCI Express](spec/pci.md)
+- [USB](spec/usb.md)
 - [The disk](spec/disk.md)
 - [Partitions](spec/partitions.md)
 

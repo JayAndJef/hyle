@@ -1,6 +1,6 @@
 # PCI Express
 
-The server `pci` finds the devices of the computer and decides which program may use each one. It is an ordinary program, offers the service `pci`, and speaks protocol 12, version 1.
+The server `pci` finds the devices of the computer and decides which program may use each one. It is an ordinary program, offers the service `pci`, and speaks protocol 12, version 2.
 
 Every PCI device has **settings**: 4,096 bytes that say what it is and where its registers are, and that switch it on and off. The firmware puts the settings of all devices into one area of memory. The server alone can reach this area, because whoever changes the settings of a device can move its registers over those of another one.
 
@@ -38,7 +38,7 @@ There is no `buffer`, and no operation waits. Every operation can fail with `Inv
 
 | Number | Name | Means |
 |---|---|---|
-| 100 | `NoMessages` | The device cannot send interrupts as messages in the way that is needed here (MSI-X) |
+| 100 | `NoMessages` | The device cannot send interrupts as messages in the way that the driver has asked for |
 
 ## next_device
 
@@ -105,12 +105,19 @@ Errors, in order: the first byte is 4,096 or more: `InvalidArgument` with 1. The
 
 | | Word 1 | Word 2 | Word 3 | Word 4 |
 |---|---|---|---|---|
-| Request | 0 | 0 | 0 | 0 |
+| Request | The address of the message, or 0 | Its value, or 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The caller's own device may read and write RAM from now on, and sends its interrupts as messages. The old line for interrupts is switched off. The driver chooses the messages itself, in a table among the registers of its device. Doing it twice changes nothing.
+The caller's own device may read and write RAM from now on, and sends its interrupts as messages. The old line for interrupts is switched off. There are two ways, and a device can have one or both:
 
-Error: the device has no table for messages: `NoMessages`. Then it stays switched off.
+| Word 1 | Way | Who writes down the messages |
+|---|---|---|
+| 0 | MSI-X | The driver, in a table among the registers of its device |
+| Not 0 | MSI | The server, because this address and this value belong into the settings. The device sends only this one message. The driver has got both from [`interrupt_message`](process-server.md#interrupt_message) |
+
+The server switches the other way off. It does not check whether the address belongs to an interrupt: a device that is switched on can write anywhere [it is allowed to](device-spaces.md) anyway. Doing it again changes the message, and nothing else.
+
+Errors, in order: the address is no multiple of 4: `InvalidArgument` with 1. It is above 2^32 − 1, but the device takes only 32 bits: 1. The value is above 65,535, or not 0 without an address: 2. The device does not have this way: `NoMessages`. Then it stays as it was.
 
 ## Settings
 
@@ -132,7 +139,7 @@ The server expects a [start page](start-page.md#settings-for-servers) with this 
 | 4 | 1 | Root program | `create(…)`, `give_memory(7, 0xfebd_1000, 1)`, `give_memory(7, 0xc000_0000, 4)`, `give_device(7, 00:03.0)` | Program 7. The device is limited |
 | 5 | 1 | `pci` | `hand_over(00:03.0, 7)` | Success |
 | 6 | 7 | `pci` | `read_setting(0, 2)` | `0x1af4` |
-| 7 | 7 | `pci` | `switch_on()` | Success |
+| 7 | 7 | `pci` | `switch_on(0, 0)` | Success |
 | 8 | 7 | | Crashes | `pci` hears of it, and switches the device off |
 | 9 | 1 | `pci` | `take_back(00:03.0)` | Success |
 | 10 | 1 | | Starts `disk` as program 8, [only to reset the device](disk.md#after-a-crash), and hands it over | Program 8 ends with the code 0 |
