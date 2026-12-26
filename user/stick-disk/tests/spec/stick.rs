@@ -1069,7 +1069,10 @@ impl Stick {
             let failed = failed
                 .map(|command| command.code)
                 .find(|code| *code != REQUEST_SENSE);
-            if failed == Some(SYNCHRONIZE) && sense == UNKNOWN_COMMAND {
+            if failed == Some(SYNCHRONIZE)
+                && sense == UNKNOWN_COMMAND
+                && !matches!(format, 0x71 | 0x73)
+            {
                 self.is_sync_forbidden |= self.judge.offered().is_none();
             }
             if sense != (0, 0) {
@@ -1080,7 +1083,7 @@ impl Stick {
             if sense.0 == 6 || is_deferred {
                 self.must_read_table();
             }
-            if self.was_home && !is_deferred && (sense == CARD_CHANGED || sense == NO_CARD) {
+            if self.was_home && (sense == CARD_CHANGED || sense == NO_CARD) {
                 self.judge
                     .kill(now, format!("the stick has said {sense:x?}"));
             }

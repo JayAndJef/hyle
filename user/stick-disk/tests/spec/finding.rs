@@ -453,7 +453,7 @@ fn a_short_answer_says_nothing_about_a_stick() {
                 let (over, _) = look(boot_disk(), |judge| {
                     let mut stick = image(&Image::new(512), judge);
                     stick.fail(code, 0, 1_000, trouble);
-                    vec![stick, image(&Image::new(512), judge)]
+                    vec![stick, home(judge)]
                 });
                 if over.end.is_none() {
                     wrong.push(format!("{trouble:?} at {code:#x}"));
