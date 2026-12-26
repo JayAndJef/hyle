@@ -15,6 +15,10 @@
 //! Another table, the MCFG, says where the settings of the PCI devices are. [`PciArea::new`]
 //! reads it. The kernel only passes that on, so it starts without this table too.
 //!
+//! How to switch the computer off is spread over several tables. [`Fadt`] reads the ports from
+//! the FADT, which also says where the DSDT is. [`OffKinds`] searches the DSDT and every SSDT
+//! for the numbers that go there. [`Fadt::power_off`] puts both together.
+//!
 //! These functions only look at bytes. Whatever the bytes contain, nothing here
 //! panics, reads outside them, or takes more steps than there are bytes. But the
 //! addresses in them can be anything. The kernel must check that one lies in the
@@ -24,6 +28,7 @@ use crate::addr::{PhysAddr, SizeBits};
 use crate::boot::BootError;
 use crate::bytes::{bytes_at, u16_at, u32_at, u64_at};
 use crate::device::{Interrupt, Source};
+use abi::PowerOff;
 
 /// The size of the header with which every table but the RSDP starts.
 const HEADER: usize = 36;
@@ -246,6 +251,310 @@ impl PciArea {
             bus_count,
         })
     }
+}
+
+/// Reports whether a table is the FADT, from its first bytes.
+#[must_use]
+pub fn is_fadt(table: &[u8]) -> bool {
+    bytes_at(table, 0) == Some(FADT)
+}
+
+/// Reports whether a table is the DSDT, from its first bytes.
+#[must_use]
+pub fn is_dsdt(table: &[u8]) -> bool {
+    bytes_at(table, 0) == Some(DSDT)
+}
+
+/// Reports whether a table is an SSDT, from its first bytes.
+#[must_use]
+pub fn is_ssdt(table: &[u8]) -> bool {
+    bytes_at(table, 0) == Some(SSDT)
+}
+
+/// The signature of the FADT. It is not its name.
+const FADT: [u8; 4] = *b"FACP";
+/// The signature of the DSDT.
+const DSDT: [u8; 4] = *b"DSDT";
+/// The signature of every SSDT.
+const SSDT: [u8; 4] = *b"SSDT";
+
+/// What the FADT says about switching off: the ports, and where the DSDT is.
+///
+/// # Examples
+/// ```
+/// use kcore::acpi::{Fadt, OffKinds};
+///
+/// /// Makes the bytes of a table add up to 0.
+/// fn seal(table: &mut [u8]) {
+///     let sum = table.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
+///     table[9] = table[9].wrapping_sub(sum);
+/// }
+///
+/// let mut fadt = [0_u8; 116];
+/// fadt[..5].copy_from_slice(b"FACP\x74");
+/// fadt[48..54].copy_from_slice(&[0xb2, 0, 0, 0, 2, 3]);
+/// fadt[64..66].copy_from_slice(&[0x04, 0x06]);
+/// seal(&mut fadt);
+///
+/// let mut dsdt = [0_u8; 47];
+/// dsdt[..5].copy_from_slice(b"DSDT\x2f");
+/// // A list of 6 bytes with two entries, 5 and 0.
+/// dsdt[36..47].copy_from_slice(b"\x08_S5_\x12\x06\x02\x0a\x05\x00");
+/// seal(&mut dsdt);
+///
+/// let mut kinds = OffKinds::new();
+/// kinds.read(&dsdt);
+/// let off = Fadt::new(&fadt).unwrap().power_off(&kinds).unwrap();
+/// assert_eq!((off.control_a, off.kind_a), (0x604, 5));
+/// assert_eq!((off.control_b, off.kind_b), (0, 0));
+/// assert_eq!((off.command, off.enable), (0xb2, 2));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fadt {
+    /// The physical address of the DSDT. It can still be 0 or wrong.
+    dsdt: PhysAddr,
+    /// The first port, never 0.
+    control_a: u16,
+    /// The second port, or 0.
+    control_b: u16,
+    /// The port that hands the others over, or 0.
+    command: u16,
+    /// What to write there, or 0.
+    enable: u8,
+}
+
+impl Fadt {
+    /// The bit of the flags which says that the computer has no such ports.
+    const REDUCED: u32 = 1 << 20;
+
+    /// The highest port at which two bytes can be written.
+    const LAST_CONTROL: u64 = 65_534;
+
+    /// Reads the FADT. Returns `None` if it is damaged, or if the computer has no ports
+    /// that the kernel could name.
+    #[must_use]
+    pub fn new(table: &[u8]) -> Option<Self> {
+        let table = whole_table(table, FADT).ok()?;
+        if u32_at(table, 112)? & Self::REDUCED != 0 {
+            return None;
+        }
+        let control_a = Self::control(table, 64, 172)?;
+        if control_a == 0 {
+            return None;
+        }
+        let command = u32_at(table, 48)?;
+        let [enable, disable] = bytes_at(table, 52)?;
+        let (command, enable) = if command == 0 || (enable == 0 && disable == 0) {
+            (0, 0)
+        } else {
+            (u16::try_from(command).ok()?, enable)
+        };
+        let dsdt = match u64_at(table, 140) {
+            Some(address) if address != 0 => address,
+            _ => u64::from(u32_at(table, 40)?),
+        };
+        Some(Self {
+            dsdt: PhysAddr::new(dsdt),
+            control_a,
+            control_b: Self::control(table, 68, 184)?,
+            command,
+            enable,
+        })
+    }
+
+    /// Returns a control port from its old or its extended place, or 0 if the table names
+    /// none. Returns `None` if it is no port that the kernel could name.
+    fn control(table: &[u8], old: usize, extended: usize) -> Option<u16> {
+        let address = match u64_at(table, extended.checked_add(4)?) {
+            Some(address) if address != 0 => {
+                let [kind] = bytes_at(table, extended)?;
+                if kind != 1 {
+                    return None;
+                }
+                address
+            }
+            _ => u64::from(u32_at(table, old)?),
+        };
+        if address > Self::LAST_CONTROL {
+            return None;
+        }
+        u16::try_from(address).ok()
+    }
+
+    /// Returns the physical address of the DSDT. It can be 0 or wrong.
+    #[must_use]
+    pub const fn dsdt(&self) -> PhysAddr {
+        self.dsdt
+    }
+
+    /// Returns how to switch the computer off, or `None` if the tables do not say it
+    /// clearly. `kinds` must have read the DSDT and every SSDT.
+    #[must_use]
+    pub fn power_off(&self, kinds: &OffKinds) -> Option<PowerOff> {
+        if !kinds.has_dsdt {
+            return None;
+        }
+        let kind_a = kinds.a.number()?;
+        // Without a second port, it does not matter what the tables say about it.
+        let kind_b = if self.control_b == 0 {
+            0
+        } else {
+            kinds.b.number()?
+        };
+        Some(PowerOff {
+            control_a: u64::from(self.control_a),
+            kind_a: u64::from(kind_a),
+            control_b: u64::from(self.control_b),
+            kind_b: u64::from(kind_b),
+            command: u64::from(self.command),
+            enable: u64::from(self.enable),
+        })
+    }
+}
+
+/// What the definitions of `_S5_` say about one of the two ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OffKind {
+    /// There is no definition yet.
+    Unknown,
+    /// All definitions say this number, 0 to 7.
+    Is(u8),
+    /// A definition has no usable number, or two of them differ.
+    Unusable,
+}
+
+impl OffKind {
+    /// Adds what another definition says. `None` stands for something unusable.
+    fn add(&mut self, number: Option<u8>) {
+        *self = match (*self, number) {
+            (Self::Unknown, Some(number)) => Self::Is(number),
+            (Self::Is(old), Some(number)) if old == number => Self::Is(old),
+            _ => Self::Unusable,
+        };
+    }
+
+    /// Returns the number, if there is exactly one.
+    const fn number(self) -> Option<u8> {
+        match self {
+            Self::Is(number) => Some(number),
+            Self::Unknown | Self::Unusable => None,
+        }
+    }
+}
+
+/// The numbers that mean "off", from the definitions of the name `_S5_` in the DSDT and in
+/// every SSDT.
+///
+/// These tables are programs of the firmware. This only searches them for the bytes of such
+/// a definition, and runs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffKinds {
+    /// Whether a DSDT was read that is not damaged.
+    has_dsdt: bool,
+    /// The number for the first port.
+    a: OffKind,
+    /// The number for the second port.
+    b: OffKind,
+}
+
+impl Default for OffKinds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OffKinds {
+    /// The highest number that fits into the three bits for it.
+    const LAST: u64 = 7;
+
+    /// Starts without any definition.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            has_dsdt: false,
+            a: OffKind::Unknown,
+            b: OffKind::Unknown,
+        }
+    }
+
+    /// Searches the DSDT or an SSDT for definitions. Ignores a table that is damaged or of
+    /// another kind. Looks at each byte a fixed number of times at most.
+    pub fn read(&mut self, table: &[u8]) {
+        let signature = if is_dsdt(table) { DSDT } else { SSDT };
+        let Ok(table) = whole_table(table, signature) else {
+            return;
+        };
+        self.has_dsdt |= is_dsdt(table);
+        let mut rest = table.get(HEADER..).unwrap_or(&[]);
+        while let Some((_, next)) = rest.split_first() {
+            if let Some(list) = definition(rest) {
+                self.add(list);
+            }
+            rest = next;
+        }
+    }
+
+    /// Adds a definition. `list` starts with the length of its list.
+    fn add(&mut self, list: &[u8]) {
+        let (a, b) = Self::kinds(list).unwrap_or((None, None));
+        self.a.add(a);
+        self.b.add(b);
+    }
+
+    /// Returns the numbers for both ports. The inner `None` stands for something other than
+    /// a number from 0 to 7, and the outer one for a list that ends too early or is empty.
+    fn kinds(list: &[u8]) -> Option<(Option<u8>, Option<u8>)> {
+        // The two highest bits say how many bytes of the length follow.
+        let more = usize::from(list.first()? >> 6);
+        let entries = list.get(more.checked_add(1)?..)?;
+        let (count, entries) = entries.split_first()?;
+        if *count == 0 {
+            return None;
+        }
+        let (first, others) = plain_number(entries)?;
+        if *count == 1 {
+            let [a, b, ..] = first.to_le_bytes();
+            return Some((Self::checked(u64::from(a)), Self::checked(u64::from(b))));
+        }
+        let second = match plain_number(others) {
+            Some((number, _)) => Self::checked(number),
+            None => None,
+        };
+        Some((Self::checked(first), second))
+    }
+
+    /// Returns a number if it is from 0 to 7.
+    fn checked(number: u64) -> Option<u8> {
+        if number > Self::LAST {
+            return None;
+        }
+        u8::try_from(number).ok()
+    }
+}
+
+/// Returns what follows if a definition of `_S5_` as a list starts here: the length of the
+/// list, and all behind it.
+fn definition(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(&[0x08])?;
+    // This character says that the name belongs to the top of the tree of names.
+    let rest = rest.strip_prefix(&[0x5c]).unwrap_or(rest);
+    rest.strip_prefix(b"_S5_\x12")
+}
+
+/// Reads an entry of a list. Returns its number and what follows it, or `None` if it is
+/// something else or ends too early.
+fn plain_number(entry: &[u8]) -> Option<(u64, &[u8])> {
+    let (kind, rest) = entry.split_first()?;
+    let (number, size) = match kind {
+        0x00 => (0, 0),
+        0x01 => (1, 0),
+        0x0a => (u64::from(*rest.first()?), 1),
+        0x0b => (u64::from(u16_at(rest, 0)?), 2),
+        0x0c => (u64::from(u32_at(rest, 0)?), 4),
+        0x0e => (u64_at(rest, 0)?, 8),
+        _ => return None,
+    };
+    Some((number, rest.get(size..)?))
 }
 
 /// Returns the address in entry `index` of the list, or `None` after the last one.
@@ -1161,6 +1470,117 @@ mod tests {
             list[40] ^= 1;
             assert_eq!(root.check_list(&list), Err(BootError::WrongChecksum));
         }
+    }
+
+    /// Builds a FADT of `len` bytes with these numbers of 4 bytes at these places.
+    fn fadt(len: usize, fields: &[(usize, u32)]) -> Vec<u8> {
+        let mut content = std::vec![0; len - HEADER];
+        for (place, value) in fields {
+            content[place - HEADER..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+        table(b"FACP", &content)
+    }
+
+    /// Reads tables with these contents, the first as DSDT.
+    fn kinds(contents: &[&[u8]]) -> OffKinds {
+        let mut kinds = OffKinds::new();
+        for (index, content) in contents.iter().enumerate() {
+            let signature = if index == 0 { b"DSDT" } else { b"SSDT" };
+            kinds.read(&table(signature, content));
+        }
+        kinds
+    }
+
+    /// Returns both numbers if a computer with this many ports can be switched off.
+    fn off(ports: u32, contents: &[&[u8]]) -> Option<(u64, u64)> {
+        let second = if ports == 2 { 0x704 } else { 0 };
+        let fadt = Fadt::new(&fadt(116, &[(64, 0x604), (68, second)])).unwrap();
+        let off = fadt.power_off(&kinds(contents))?;
+        Some((off.kind_a, off.kind_b))
+    }
+
+    #[test]
+    fn extended_places_count_if_they_are_there_and_not_0() {
+        let old = [(40, 0x1000), (64, 0x604), (68, 0x704)];
+        let read = Fadt::new(&fadt(244, &old)).unwrap();
+        assert_eq!((read.control_a, read.control_b), (0x604, 0x704));
+        assert_eq!(read.dsdt(), PhysAddr::new(0x1000));
+
+        let extended = [
+            (140, 0x2000),
+            (172, 1),
+            (176, 0x804),
+            (184, 1),
+            (188, 0x904),
+        ];
+        let both = [&old[..], &extended].concat();
+        let read = Fadt::new(&fadt(244, &both)).unwrap();
+        assert_eq!((read.control_a, read.control_b), (0x804, 0x904));
+        assert_eq!(read.dsdt(), PhysAddr::new(0x2000));
+
+        // Kind 0 is memory, and not ports.
+        for (place, address) in [(172, 0x604), (184, 0x704)] {
+            let memory = [&old[..], &[(place, 0), (place + 4, address)]].concat();
+            assert_eq!(Fadt::new(&fadt(244, &memory)), None);
+        }
+    }
+
+    #[test]
+    fn a_fadt_without_usable_ports_is_refused() {
+        let ports = |a, b, command, flags| {
+            let fields = [(64, a), (68, b), (48, command), (52, 2), (112, flags)];
+            Fadt::new(&fadt(116, &fields)).is_some()
+        };
+        assert!(ports(0xfffe, 0xfffe, 0xffff, !(1 << 20)));
+        assert!(!ports(0, 0x704, 0, 0));
+        assert!(!ports(0xffff, 0, 0, 0));
+        assert!(!ports(0x604, 0xffff, 0, 0));
+        assert!(!ports(0x604, 0, 0x1_0000, 0));
+        assert!(!ports(0x604, 0, 0, 1 << 20));
+        assert_eq!(Fadt::new(&fadt(115, &[(64, 0x604)])), None);
+        let mut damaged = fadt(116, &[(64, 0x604)]);
+        damaged[70] ^= 1;
+        assert_eq!(Fadt::new(&damaged), None);
+    }
+
+    #[test]
+    fn definitions_are_found_and_compared() {
+        let good = b"\x08_S5_\x12\x06\x04\x0a\x05\x0a\x03\x00\x00";
+        assert_eq!(off(1, &[good]), Some((5, 0)));
+        assert_eq!(off(2, &[good]), Some((5, 3)));
+        assert_eq!(off(2, &[good, good, b"other"]), Some((5, 3)));
+        // With the character for the top, a length of 2 bytes, and wide numbers.
+        let wide = b"..\x08\\_S5_\x12\x40\x01\x02\x0b\x05\x00\x0e\x03\0\0\0\0\0\0\0";
+        assert_eq!(off(2, &[wide, good]), Some((5, 3)));
+        // One number holds both.
+        let one = b"\x08_S5_\x12\x05\x01\x0c\x05\x03\x09\x09";
+        assert_eq!(off(2, &[one]), Some((5, 3)));
+
+        assert_eq!(off(1, &[]), None);
+        assert_eq!(off(1, &[b"_S5_\x12\x06\x02\x01\x01"]), None);
+        assert_eq!(off(1, &[good, b"\x08_S5_\x12\x03\x02\x01\x01"]), None);
+        assert_eq!(off(1, &[b"\x08_S5_\x12\x04\x02\x0a\x08\x00"]), None);
+        assert_eq!(off(1, &[b"\x08_S5_\x12\x02\x00\x00\x00"]), None);
+        // The second entry counts only with a second port.
+        for end in [&b"\xff"[..], b"\x0a\x08", b"\x0b\x01", b""] {
+            let list = [&b"\x08_S5_\x12\x04\x02\x01"[..], end].concat();
+            assert_eq!(off(1, &[&list]), Some((1, 0)));
+            assert_eq!(off(2, &[&list]), None);
+        }
+    }
+
+    #[test]
+    fn the_dsdt_must_be_there_and_a_damaged_ssdt_is_left_out() {
+        let fadt = Fadt::new(&fadt(116, &[(64, 0x604)])).unwrap();
+        let list = b"\x08_S5_\x12\x03\x02\x01\x01";
+        let mut kinds = OffKinds::new();
+        kinds.read(&table(b"SSDT", list));
+        assert_eq!(fadt.power_off(&kinds), None);
+        let mut damaged = table(b"SSDT", b"\x08_S5_\x12\x03\x02\x00\x00");
+        damaged[20] ^= 1;
+        kinds.read(&damaged);
+        kinds.read(&table(b"DSDT", b""));
+        assert_eq!(fadt.power_off(&kinds).unwrap().kind_a, 1);
     }
 }
 

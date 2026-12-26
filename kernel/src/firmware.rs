@@ -5,7 +5,8 @@
 
 use core::fmt;
 
-use kcore::acpi::{self, Controllers, PciArea, Root};
+use abi::PowerOff;
+use kcore::acpi::{self, Controllers, Fadt, OffKinds, PciArea, Root};
 use kcore::addr::PhysAddr;
 use kcore::boot::BootError;
 use kcore::iommu::{dmar, ivrs};
@@ -23,6 +24,8 @@ pub struct Firmware {
     pub controllers: Controllers,
     /// Where the settings of the PCI devices are, if it says that.
     pub pci: Option<PciArea>,
+    /// How to switch the computer off, if it says that.
+    pub power_off: Option<PowerOff>,
 }
 
 /// The firmware's tables that describe IOMMUs, if it has them. They lie in RAM that only
@@ -85,6 +88,7 @@ pub fn read<'a>(answers: &Answers<'a>) -> Result<(Firmware, IommuTables<'a>), Pr
     let mut index = 0;
     let (mut controllers, mut pci) = (None, None);
     let mut iommus = IommuTables::default();
+    let (mut fadt, mut off_kinds) = (None, OffKinds::new());
     while let Some(address) = acpi::list_entry(list, root_table.is_wide, index) {
         index += 1;
         // Real firmware has empty and wrong entries in this list. They are no reason
@@ -107,7 +111,21 @@ pub fn read<'a>(answers: &Answers<'a>) -> Result<(Firmware, IommuTables<'a>), Pr
         if iommus.intel.is_none() && dmar::is_dmar(table) {
             iommus.intel = Some(table);
         }
+        if fadt.is_none() && acpi::is_fadt(table) {
+            fadt = Fadt::new(table);
+        }
+        if acpi::is_ssdt(table) {
+            off_kinds.read(table);
+        }
     }
+    let power_off = fadt.and_then(|fadt| {
+        // The list does not name the DSDT. Only the FADT does.
+        let dsdt = table(answers, fadt.dsdt()).ok()?;
+        if acpi::is_dsdt(dsdt) {
+            off_kinds.read(dsdt);
+        }
+        fadt.power_off(&off_kinds)
+    });
     let controllers = controllers.ok_or(missing(
         "the firmware does not describe the interrupt controllers",
     ))?;
@@ -115,6 +133,7 @@ pub fn read<'a>(answers: &Answers<'a>) -> Result<(Firmware, IommuTables<'a>), Pr
         root,
         controllers,
         pci,
+        power_off,
     };
     Ok((firmware, iommus))
 }

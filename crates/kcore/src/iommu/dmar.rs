@@ -683,6 +683,11 @@ impl Scope<'_> {
     }
 }
 
+/// Reports whether a block is about an area that a device must reach.
+pub(super) fn is_area(block: &[u8]) -> bool {
+    u16_at(block, 0) == Some(AREA)
+}
+
 /// Returns the addresses that a block names, if it names any.
 pub(super) fn kept(block: &[u8]) -> Option<Block> {
     let start = u64_at(block, 8)?;
