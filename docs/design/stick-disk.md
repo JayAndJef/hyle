@@ -55,9 +55,13 @@ Two values remember an era, and compare it with the present one:
 | Who | Remembers | If it is not the present one |
 |---|---|---|
 | `home` | In which era the table was read | It reads the table again before the next command, also before a repeated one |
-| `ledger` | In which era the oldest write was that no `flush` has covered | `flush` fails, even if the stick has stored its cache |
+| `ledger` | In which era the oldest write was that can still be lost | `flush` fails, even if the stick has stored its cache |
 
-So no code after an error has to remember both rules. If the table is read and the era ends meanwhile, the reading begins anew. Otherwise, the first half could come from another card than the second.
+A write can be lost until SYNCHRONIZE CACHE has worked. If the stick does not know this command, that never ends. So `ledger` keeps such a write also after a `flush` that has worked, until a `flush` has failed because of a new era.
+
+`ledger` also compares how often the stick has reported an error about an earlier command. If there is a new one, `flush` fails even if every write was stored, because the stick itself says that something is lost.
+
+So no code after an error has to remember these rules. If the table is read and the era ends meanwhile, the reading begins anew. Otherwise, the first half could come from another card than the second.
 
 ## Why a mistake is hard to make
 
@@ -79,9 +83,19 @@ At most one request waits at a time, because `files` has one Thread, and a new `
 
 Each stick gets its result as soon as it has arrived. A stick that fits is kept as a `Found` until all drivers have looked. The decision is a function without side effects in `search`. It gets all results, and returns the stick or every reason against it.
 
-**Then `cache` finds out whether the chosen stick knows the command for its cache.** Afterwards, that never changes. If this were left to the first `flush`, a stick that was busy for a moment could look like one that does not know the command. `flush` would then promise too much from there on. Before the decision, a wrong guess loses nothing.
+**Then `cache` finds out whether the chosen stick knows the command for its cache.** Afterwards, that never changes. If this were left to the first `flush`, a stick that was busy for a moment could look like one that does not know the command. `flush` would then promise too much from there on. Before the first write, asking can lose nothing. But a wrong result would have the same effect later.
 
-So one failure proves nothing here. A stick that does not answer, an error on the line, and a stick to which something has happened each get one more attempt, after a look at the table. Only the command and its status share the 3 seconds, not the reset and the table. If the stick cannot be used by then, or its driver hangs, the server treats it like an unknown one, and ends with the code 2.
+So one failure proves nothing here. The table in [the specification](../spec/stick-disk.md#which-stick) has seven reasons to doubt it, and `cache` gives each of them one more attempt, after a look at the table of the partitions. What the second time means depends on the reason:
+
+| Reason | The second time |
+|---|---|
+| The stick does not answer, or refuses the command in a way that needs a reset | It does not know the command |
+| Something was damaged on the way, the stick has started again, something else has happened to it, or an earlier command has failed | Nobody knows, so no stick is used |
+| The stick reports a failure, but not which one. For example, the question for the reason gets no answer | The same. This is a result of its own, because it says nothing about the command |
+
+Only the command, its status and the question for the reason share the 3 seconds, not the reset and the table. If the stick cannot be used by then, or its driver hangs, the server treats it like an unknown one, and ends with the code 2.
+
+**An answer counts only if its status agrees.** If a stick sends 8 bytes and says that some of them are missing, it counts as unknown. Otherwise, a wrong size could rule it out, and a copy of it would be used.
 
 **A stick that has disappeared counts as unknown,** unless it is certain that it was the wrong one. It could have been a copy of the right one.
 

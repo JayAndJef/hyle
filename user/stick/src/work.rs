@@ -25,6 +25,7 @@ pub(crate) const DEMANDS: Demands = Demands {
     ready_limit: READY_LIMIT,
     card_limit: READY_LIMIT,
     takes_too_large: false,
+    wants_true_counts: false,
 };
 
 /// How long after the last change the file system is marked as clean, in thousandths of a second.

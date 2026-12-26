@@ -109,10 +109,10 @@ fn every_command_meets_a_reset() {
                 world.stick().forms_at.insert(command, form);
             });
             assert_eq!(lines, 1, "{command}");
-            // The commands are three writes, the cache, a write, and the cache again. If the
-            // command is repeated, it matters only if something is in the cache.
-            let is_repeated = code == 0x29 || form != 0x70;
-            let is_harmless = is_repeated && [start, start + 4].contains(&command);
+            // The commands are three writes, the cache, a write, and the cache again. With 0x29,
+            // the command is repeated, so it matters only if something is in the cache. After an
+            // error about an earlier command, the next `flush` always fails.
+            let is_harmless = code == 0x29 && [start, start + 4].contains(&command);
             let has_worked = flushes == [true, true];
             assert_eq!(
                 has_worked,
@@ -257,6 +257,72 @@ fn an_error_about_an_earlier_command_is_the_loss_of_a_write() {
         let expected = [&[0x28, 3][..], &TABLE, &[0x28, 0x35, 0x35]].concat();
         assert_eq!(later.commands, expected);
         assert_eq!(later.lines, 1);
+    }
+}
+
+/// Something happens to a stick after a `flush` that has worked. Returns whether the next ones work.
+fn after_a_flush(cache: Cache, reason: Option<(u8, u8, u8)>, is_bad: bool) -> Vec<bool> {
+    let world = World::with(home());
+    {
+        let mut world = world.borrow_mut();
+        world.stick().cache = cache;
+        if is_bad {
+            world.stick().bad.insert(64 + 8 * 5);
+        }
+        let files = world.files();
+        files.write(0, 1, 0, 7);
+        files.finish(0);
+        files.ask(Request::Flush);
+        // These change nothing. If the write fails, `flush` says so.
+        files.ask(Request::Flush);
+        files.write(5, 1, 0, 1);
+        files.finish(0);
+        files.ask(Request::Flush);
+        for _ in 0..2 {
+            files.then(move |world| {
+                let stick = world.stick();
+                let next = stick.commands.len();
+                if let Some((form, key, code)) = reason {
+                    stick.reasons_at.insert(next, (key, code));
+                    stick.forms_at.insert(next, form);
+                }
+            });
+            files.read(1, 1, 1);
+            files.finish(1);
+            files.ask(Request::Flush);
+            files.ask(Request::Flush);
+        }
+    }
+    assert_eq!(run(&world), SERVED);
+    let answers = world.borrow_mut().files().answers();
+    let flushes = answers
+        .iter()
+        .filter(|answer| !matches!(answer, Ok(Answer::BeginRead | Answer::BeginWrite)));
+    let flushes: Vec<_> = flushes.map(Result::is_ok).collect();
+    assert_eq!(flushes[..5], [true, true, true, !is_bad, !is_bad]);
+    // Without the reads.
+    let [_, first, second, _, third, fourth] = flushes[5..] else {
+        panic!("{flushes:?}");
+    };
+    vec![first, second, third, fourth]
+}
+
+#[test]
+fn a_loss_after_a_flush_that_has_worked() {
+    let (late, restarted) = (Some((0x71, 3, 0x0c)), Some((0x70, 6, 0x29)));
+    for is_bad in [false, true] {
+        let after = |cache, reason| after_a_flush(cache, reason, is_bad);
+        for cache in [Cache::Stores, Cache::Unknown, Cache::Refuses] {
+            // Each error about an earlier command counts, but only once.
+            assert_eq!(after(cache, late), [false, true, false, true], "{cache:?}");
+            assert_eq!(after(cache, None), [true; 4]);
+        }
+        // What the cache has stored survives a restart. Without the command, that is nothing, and
+        // the first failure says so for all writes until then.
+        assert_eq!(after(Cache::Stores, restarted), [true; 4]);
+        let expected = [false, true, true, true];
+        assert_eq!(after(Cache::Unknown, restarted), expected);
+        assert_eq!(after(Cache::Hangs, restarted), expected);
     }
 }
 

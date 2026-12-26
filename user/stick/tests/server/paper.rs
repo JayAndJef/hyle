@@ -95,6 +95,15 @@ const WORKED: State = State {
     missing: 0,
 };
 
+/// How a command goes wrong.
+#[derive(Clone, Debug, Default)]
+pub struct Way {
+    /// Missteps, by the number of the order after the first one of the command.
+    pub missteps: Vec<(usize, Misstep)>,
+    /// It fails, and says this: the form, the sense key and the code.
+    pub reason: Option<(u8, u8, u8)>,
+}
+
 pub struct Stick {
     /// Everything on it.
     pub bytes: Vec<u8>,
@@ -127,6 +136,10 @@ pub struct Stick {
     /// The form in which it says so, if it is not 0x70. With 0x71 and 0x73, it speaks about an
     /// earlier command.
     pub forms_at: BTreeMap<usize, u8>,
+    /// What the next commands for the cache do, one after the other.
+    pub at_cache: VecDeque<Way>,
+    /// How many orders there have been to send such a command.
+    pub cache_orders: usize,
     /// How many commands fail with "becoming ready", or with "no card", before it is ready.
     pub not_ready: usize,
     pub no_card: bool,
@@ -183,6 +196,8 @@ impl Stick {
             reasons: VecDeque::from([(None, 6, 0x29)]),
             reasons_at: BTreeMap::new(),
             forms_at: BTreeMap::new(),
+            at_cache: VecDeque::new(),
+            cache_orders: 0,
             not_ready: 0,
             no_card: false,
             orders: 0,
@@ -229,6 +244,19 @@ impl Stick {
             (Order::Receive(_), _) => Part::DataIn,
             _ => Part::Repair,
         });
+        if let (Order::Send(bytes), Phase::Command) = (&order, &self.phase)
+            && bytes[15] == 0x35
+        {
+            self.cache_orders += 1;
+            let way = self.at_cache.pop_front().unwrap_or_default();
+            for (place, misstep) in way.missteps {
+                self.missteps.insert(number + place, misstep);
+            }
+            if let Some((form, key, code)) = way.reason {
+                self.reasons_at.insert(self.commands.len(), (key, code));
+                self.forms_at.insert(self.commands.len(), form);
+            }
+        }
         let stores = match &order {
             Order::Send(bytes) if bytes.len() == 31 => bytes[15] == 0x35,
             _ => self
@@ -524,7 +552,7 @@ impl Stick {
             Some(Wrong::Missing(bytes)) => missing = bytes,
             None => {}
         }
-        if !matches!(wrong, None | Some(Wrong::Missing(_))) {
+        if !matches!(wrong, None | Some(Wrong::Missing(_) | Wrong::Code(0 | 1))) {
             self.phase = Phase::Lost;
         }
         status[8..12].copy_from_slice(&missing.to_le_bytes());
@@ -673,9 +701,7 @@ impl Stick {
             return None;
         }
         let number = self.commands.len() - 1;
-        if let Some(form) = self.forms_at.remove(&number) {
-            self.form = form;
-        }
+        self.form = self.forms_at.remove(&number).unwrap_or(0x70);
         if let Some(reason) = self.reasons_at.remove(&number) {
             return Some(reason);
         }
