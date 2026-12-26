@@ -307,6 +307,17 @@ fn a_second_message_gives_up_the_first() {
     assert!(has_found(&second) && has_found(&third));
     assert_eq!(world.jobs(), "look_up a, look_up a, look_up b");
     assert_eq!(world.paths(), "a b");
+
+    // The first request has left only its job behind. A third message gives up the second.
+    let first = look_up(&programs[0], "/usb/a");
+    let second = remove(&programs[0], "/usb/a");
+    let third = look_up(&programs[0], "/usb/b");
+    assert_eq!(first.result(), failed(Error::Gone));
+    assert_eq!(second.result(), failed(Error::Gone));
+    world.settle();
+    assert!(has_found(&third));
+    assert_eq!(world.jobs(), "look_up a, look_up b");
+    assert_eq!(world.paths(), "a b");
 }
 
 #[test]
