@@ -203,7 +203,7 @@ fn an_old_file_system_before_the_partitions() {
     second.copy_within(446..462, 494);
     second[446..462].fill(0);
     second[494] = 0x80;
-    all_are_refused([bytes, second].map(|bytes| with_area(bytes, 0)).into_iter());
+    all_are_refused([bytes, second].map(|bytes| with_area(bytes, 0)));
 }
 
 /// "Two things do not count: a partition that begins at sector 0 […], and a table in which one of the
