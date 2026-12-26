@@ -33,7 +33,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/example` | A small server with a client and tests, to copy. [Write your first server](guide/first-server.md) explains how |
 | `user/log` | [The log server](spec/log-server.md), which writes the text of all programs to the serial port and keeps the last lines |
 | `user/init` | [The first program](spec/init.md), which starts all others |
-| `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting](spec/power.md) |
+| `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting and switching off](spec/power.md) |
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
 | `user/pci`, `user/disk` | The servers for [the settings of devices](spec/pci.md) and for [the disk](spec/disk.md) |
 | `user/files` | [The file server](spec/files.md) |

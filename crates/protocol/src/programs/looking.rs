@@ -3,7 +3,7 @@
 use crate::badge::ProgramNumber;
 use crate::memory::{DEVICE_END, DeviceAddress, DeviceRange, PAGE_SIZE};
 
-use super::Amount;
+use super::{Amount, PortRange};
 
 /// Which bits of a pixel hold one colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -456,6 +456,25 @@ impl PowerOff {
             enable,
         };
         power_off.checked().filter(|_| fourth == 0)
+    }
+
+    /// Returns the ports that whoever switches the computer off needs, in the order in which
+    /// `init` hands them over: the first port and the second one with 2 bytes each, and the
+    /// command port. Those that do not exist are left out.
+    ///
+    /// # Examples
+    /// ```
+    /// use protocol::programs::{PortRange, PowerOff};
+    ///
+    /// let power_off = PowerOff::from_words([0x604, 0, 0x2_00b2, 0]).unwrap();
+    /// let ports = [(0x604, 2), (0xb2, 1)];
+    /// let ports = ports.map(|(first, count)| PortRange::new(first, count).unwrap());
+    /// assert!(power_off.ports().eq(ports));
+    /// ```
+    pub fn ports(self) -> impl Iterator<Item = PortRange> {
+        let ports = [(self.control_a, 2), (self.control_b, 2), (self.command, 1)];
+        let ports = ports.into_iter().filter(|(first, _)| *first != 0);
+        ports.filter_map(|(first, count)| PortRange::new(first.into(), count))
     }
 
     /// Returns it if the first port exists, both have room for 16 bits, and the numbers are in
