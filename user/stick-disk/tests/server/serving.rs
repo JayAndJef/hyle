@@ -263,6 +263,9 @@ fn a_driver_that_hangs() {
             .all(|time| *time == 0)
     );
     assert_eq!(world.log[1..], [GONE]);
+    // The server does not count on this driver any more, so it has no order for it either.
+    assert_eq!(world.program(DRIVER).signals, 0);
+    assert_eq!(world.driver().device(1).left_with, None);
 }
 
 #[test]
@@ -338,6 +341,29 @@ fn a_failed_write_of_a_client_that_has_ended_is_told_to_the_next() {
     let mut world = world.borrow_mut();
     assert_eq!(
         world.program(NEXT_FILES).answers(),
+        [Err(DISK_FAILED), Ok(Answer::Flush)]
+    );
+}
+
+/// The server can hear of the end only after it has tried to answer.
+#[test]
+fn a_failed_flush_that_nobody_hears_of() {
+    let world = World::with(home());
+    {
+        let mut world = world.borrow_mut();
+        world.stick().bad.insert(64);
+        world.files().write(0, 1, 0, 1);
+        world.files().ask(Request::Flush);
+        world.at_flush(|world| {
+            world.next_files();
+            world.files().ask(Request::Flush);
+            world.files().ask(Request::Flush);
+        });
+    }
+    assert_eq!(run(&world), SERVED);
+    let mut world = world.borrow_mut();
+    assert_eq!(
+        world.files().answers(),
         [Err(DISK_FAILED), Ok(Answer::Flush)]
     );
 }

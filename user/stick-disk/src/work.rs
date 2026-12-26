@@ -23,8 +23,9 @@ use stick_common::{
 };
 
 use crate::borders::NotFound;
+use crate::cache::knows_cache;
 use crate::front::{Front, Job};
-use crate::home::{Failure, Home};
+use crate::home::{Failure, Found, Home};
 use crate::search::{NoStick, Verdict};
 
 /// How long the search takes at most, in thousandths of a second.
@@ -36,11 +37,9 @@ const LOOK_LIMIT: u64 = 5_000;
 /// How long a reader may say that it has no card.
 const CARD_LIMIT: u64 = 2_000;
 
-/// How long the chosen stick may take to store its cache for the first time.
-const CACHE_LIMIT: u64 = 3_000;
-
-/// How much time must be left for that. A driver that hangs can hold it up for longer.
-const CACHE_ROOM: u64 = 10_000;
+/// How long it takes at most to find out whether the chosen stick knows the command for its cache.
+/// This comes after the search.
+const CACHE_LIMIT: u64 = 10_000;
 
 /// How the program ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +79,8 @@ where
     W: FnMut(fmt::Arguments<'_>),
 {
     let mut worker = Worker { pump };
-    let home = match worker.find() {
-        Ok(home) => home,
+    let chosen = match worker.find() {
+        Ok(chosen) => chosen,
         Err(end) => return end,
     };
     if let Err(failure) = offer() {
@@ -91,8 +90,16 @@ where
         ));
         return End::CannotStart;
     }
-    let (Ok(error) | Err(error)) = worker.serve(home).map(|()| worker.refuse());
+    let (Ok(error) | Err(error)) = worker.serve(chosen).map(|()| worker.refuse());
     End::Stopped(error)
+}
+
+/// The stick for `/home`, before anybody uses it.
+struct Chosen {
+    /// The stick with its partition.
+    stick: Found<()>,
+    /// Whether it knows SYNCHRONIZE CACHE.
+    knows_cache: bool,
 }
 
 /// What to do next in the search.
@@ -119,7 +126,7 @@ where
     // The search.
 
     /// Looks at all sticks, and chooses one.
-    fn find(&mut self) -> Result<Home<()>, End> {
+    fn find(&mut self) -> Result<Chosen, End> {
         let end = self.pump.time().now().saturating_add(SEARCH_LIMIT);
         let mut fitting = Vec::new();
         while let Next::Look(key, device) = self.next(end)? {
@@ -130,8 +137,8 @@ where
             let result = self.look();
             self.pump.set_limit(None);
             let verdict = match result {
-                Ok(home) => {
-                    fitting.push((key, home));
+                Ok(stick) => {
+                    fitting.push((key, stick));
                     Verdict::Fits
                 }
                 Err(NotFound::Failed(Failed::Lost(Lost::Stopped(error)))) => {
@@ -151,17 +158,16 @@ where
             self.report_none(&reasons);
             End::NoStick
         })?;
-        let mut homes = fitting.into_iter();
+        let mut sticks = fitting.into_iter();
         // Both are there, because this stick fits, and nobody was asked since then.
-        let home = homes.find_map(|(own, home)| (own == key).then_some(home));
-        let home = home.ok_or(End::NoStick)?;
-        let (blocks, is_writable) = (home.blocks(), home.is_writable());
-        let listeners = self.pump.desk().open(key, blocks, is_writable);
+        let stick = sticks.find_map(|(own, stick)| (own == key).then_some(stick));
+        let stick = stick.ok_or(End::NoStick)?;
+        let blocks = stick.blocks();
+        let listeners = self.pump.desk().open(key, blocks, stick.is_writable());
         for listener in listeners.ok_or(End::NoStick)? {
             self.pump.signal(Some(listener));
         }
-        self.pump.begin_device();
-        let home = self.test_cache(home, end).map_err(|failure| {
+        let chosen = self.ask_for_cache(stick).map_err(|failure| {
             if let Failure::Stopped(error) = failure {
                 return End::Stopped(error);
             }
@@ -171,17 +177,23 @@ where
             });
             End::NoStick
         })?;
-        let is_writable = home.is_writable();
         let size = Thousands(blocks.saturating_mul(BLOCK_SIZE) >> 20);
-        let limit = if is_writable {
+        let limit = if chosen.stick.is_writable() {
             ""
         } else {
+            // The clients must hear of it too, if only the last command has shown it.
+            self.pump.desk().protect();
             ", only for reading"
         };
         self.pump.write_line(format_args!(
             "stick-disk: /home is on the stick {device}, {size} MiB{limit}"
         ));
-        Ok(home)
+        if !chosen.knows_cache {
+            self.pump.write_line(format_args!(
+                "WARN stick-disk: the stick does not say when files are stored, so a power cut can damage them"
+            ));
+        }
+        Ok(chosen)
     }
 
     /// Waits until there is something to do in the search, which ends at the time `end`.
@@ -206,7 +218,7 @@ where
     }
 
     /// Looks at the stick in use. It only reads.
-    fn look(&mut self) -> Result<Home<()>, NotFound> {
+    fn look(&mut self) -> Result<Found<()>, NotFound> {
         let demands = Demands {
             ready_limit: READY_LIMIT,
             card_limit: CARD_LIMIT,
@@ -216,30 +228,25 @@ where
         let disk = Disk::begin(&mut *self.pump, demands).map_err(NotFound::Failed)?;
         let disk = disk.into_attempts();
         let is_too_large = disk.is_too_large();
-        let home = Home::find(disk, wanted)?;
+        let stick = Found::find(disk, wanted)?;
         if is_too_large {
             return Err(NotFound::TooLarge);
         }
-        Ok(home.with_line(()))
+        Ok(stick.with_line(()))
     }
 
-    /// Finds out whether the chosen stick can store its cache, unless there is too little time before
-    /// `end`. Otherwise the first `flush` would have to fail on a stick that hangs there.
-    fn test_cache(&mut self, home: Home<()>, end: u64) -> Result<Home<()>, Failure> {
-        let now = self.pump.time().now();
-        if end.saturating_sub(now) < CACHE_ROOM {
-            return Ok(home);
-        }
-        self.pump.set_limit(Some(end));
-        self.pump
-            .set_order_limit(Some(now.saturating_add(CACHE_LIMIT)));
-        let mut home = home.with_line(&mut *self.pump);
-        let result = home.test_cache();
-        // The reset has more time.
-        home.line().set_order_limit(None);
-        let learned = home.learn(result);
-        home.line().set_limit(None);
-        learned.map(|()| home.with_line(()))
+    /// Finds out whether the chosen stick knows the command for its cache.
+    fn ask_for_cache(&mut self, stick: Found<()>) -> Result<Chosen, Failure> {
+        self.pump.begin_device();
+        let until = self.pump.time().now().saturating_add(CACHE_LIMIT);
+        self.pump.set_limit(Some(until));
+        let mut stick = stick.with_line(&mut *self.pump);
+        let result = knows_cache(&mut stick, |pump, until| pump.set_order_limit(until));
+        stick.line().set_limit(None);
+        Ok(Chosen {
+            stick: stick.with_line(()),
+            knows_cache: result?,
+        })
     }
 
     /// Writes to the log why a stick does not fit, if somebody could expect that it does.
@@ -286,8 +293,9 @@ where
     // The blocks.
 
     /// Carries out one job after the other, until the stick is gone.
-    fn serve(&mut self, home: Home<()>) -> Result<(), abi::Error> {
-        let mut home = home.with_line(&mut *self.pump);
+    fn serve(&mut self, chosen: Chosen) -> Result<(), abi::Error> {
+        let stick = chosen.stick.with_line(&mut *self.pump);
+        let mut home = Home::new(stick, chosen.knows_cache);
         let failure = loop {
             let mut job = match next_job(home.line()) {
                 Ok(Some(job)) => job,

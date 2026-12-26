@@ -153,7 +153,7 @@ struct Reader<'a, L> {
     disk: &'a mut Attempts<L>,
     /// Which number to watch for.
     wanted: Wanted,
-    /// Why a sector could not be read. `None` also if somebody has reset the stick.
+    /// Why a sector could not be read. `None` also if the era has ended.
     failed: Option<Failed>,
     /// Whether the number that is meant has occurred at its place.
     is_meant: bool,
@@ -216,7 +216,9 @@ impl<L: Line> Sectors for Reader<'_, L> {
                 Err(())
             }
             // The era has ended, which says enough.
-            Err(NotDone::Reset | NotDone::GettingReady) => Err(()),
+            Err(NotDone::Reset | NotDone::Event | NotDone::Earlier(_) | NotDone::GettingReady) => {
+                Err(())
+            }
         }
     }
 }

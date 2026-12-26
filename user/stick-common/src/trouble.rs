@@ -9,6 +9,8 @@ use partitions::Reason;
 pub enum Trouble {
     /// It is something else than a disk, such as a printer.
     NoDisk,
+    /// It answers nothing when it is asked what it is. The log calls that no disk too.
+    NoKind,
     /// It has not become ready in time.
     NotReady,
     /// It is a reader without a card.
@@ -65,7 +67,7 @@ impl Trouble {
 impl fmt::Display for Trouble {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::NoDisk => "it is no disk",
+            Self::NoDisk | Self::NoKind => "it is no disk",
             Self::NotReady => "it does not get ready",
             Self::NoCard => "it has no card",
             Self::SectorSize => "its sectors have none of the sizes 512, 1,024, 2,048 and 4,096",

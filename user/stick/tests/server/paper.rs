@@ -99,7 +99,8 @@ pub struct Stick {
     /// Everything on it.
     pub bytes: Vec<u8>,
     pub sector: usize,
-    /// The sectors that may be written.
+    /// The sectors that may be written. If there are none, nobody checks that while there is
+    /// [junk](Self::junk).
     pub writable: Range<u64>,
     pub is_protected: bool,
     pub cache: Cache,
@@ -123,6 +124,9 @@ pub struct Stick {
     pub reasons: VecDeque<(Option<u8>, u8, u8)>,
     /// The same for a single command, by its number.
     pub reasons_at: BTreeMap<usize, (u8, u8)>,
+    /// The form in which it says so, if it is not 0x70. With 0x71 and 0x73, it speaks about an
+    /// earlier command.
+    pub forms_at: BTreeMap<usize, u8>,
     /// How many commands fail with "becoming ready", or with "no card", before it is ready.
     pub not_ready: usize,
     pub no_card: bool,
@@ -146,6 +150,8 @@ pub struct Stick {
     /// Which endpoint stands still: for sending, and for receiving.
     halted: [bool; 2],
     sense: (u8, u8),
+    /// The form of the next answer to REQUEST SENSE.
+    form: u8,
     /// The number of the last command, and the one before.
     numbers: [Option<u32>; 2],
 }
@@ -176,6 +182,7 @@ impl Stick {
             // Every real one says after power on that it has been reset.
             reasons: VecDeque::from([(None, 6, 0x29)]),
             reasons_at: BTreeMap::new(),
+            forms_at: BTreeMap::new(),
             not_ready: 0,
             no_card: false,
             orders: 0,
@@ -189,6 +196,7 @@ impl Stick {
             phase: Phase::Command,
             halted: [false; 2],
             sense: (0, 0),
+            form: 0x70,
             numbers: [None; 2],
         }
     }
@@ -264,6 +272,11 @@ impl Stick {
         let bytes = match order {
             Order::Send(bytes) => {
                 if bytes.starts_with(b"USBC") {
+                    if bytes[15] == 0x2a && !self.writable.is_empty() {
+                        let first = u32::from_be_bytes(bytes[17..21].try_into().unwrap());
+                        let count = u16::from_be_bytes([bytes[22], bytes[23]]);
+                        self.check_write(first.into(), count.into());
+                    }
                     self.numbers[0] = Some(u32::from_le_bytes(bytes[4..8].try_into().unwrap()));
                 }
                 bytes.len()
@@ -556,7 +569,12 @@ impl Stick {
                 assert_eq!(command, [3, 0, 0, 0, 18, 0, 0, 0, 0, 0]);
                 let (key, code) = std::mem::take(&mut self.sense);
                 let mut answer = vec![0; 18];
-                (answer[0], answer[2], answer[7], answer[12]) = (0x70, key, 10, code);
+                answer[0] = std::mem::replace(&mut self.form, 0x70);
+                if matches!(answer[0], 0x72 | 0x73) {
+                    (answer[1], answer[2]) = (key, code);
+                } else {
+                    (answer[2], answer[7], answer[12]) = (key, 10, code);
+                }
                 sends = Some(answer);
             }
             0x12 => {
@@ -588,11 +606,7 @@ impl Stick {
                 if operation == 0x28 {
                     sends = Some(self.bytes[start..start + size].to_vec());
                 } else {
-                    assert!(
-                        self.writable.start <= first && first + count <= self.writable.end,
-                        "a write to {first} + {count}, outside of {:?}",
-                        self.writable
-                    );
+                    self.check_write(first, count);
                     takes = Some(size);
                 }
             }
@@ -643,13 +657,26 @@ impl Stick {
         };
     }
 
+    /// Checks that a write goes only to sectors that may be written.
+    fn check_write(&self, first: u64, count: u64) {
+        assert!(
+            self.writable.start <= first && first + count <= self.writable.end,
+            "a write to {first} + {count}, outside of {:?}",
+            self.writable
+        );
+    }
+
     /// Returns why the stick refuses a command.
     fn refusal(&mut self, operation: u8, sectors: Range<u64>) -> Option<(u8, u8)> {
         // These two always work (section 5.3 of SPC-4).
         if matches!(operation, 0x03 | 0x12) {
             return None;
         }
-        if let Some(reason) = self.reasons_at.remove(&(self.commands.len() - 1)) {
+        let number = self.commands.len() - 1;
+        if let Some(form) = self.forms_at.remove(&number) {
+            self.form = form;
+        }
+        if let Some(reason) = self.reasons_at.remove(&number) {
             return Some(reason);
         }
         let (wanted, key, code) = self.reasons.front().copied().unwrap_or((None, 0, 0));

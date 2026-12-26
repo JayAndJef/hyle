@@ -22,7 +22,7 @@ use stick_common::Order;
 use stick_disk::{ALARM, End, Front, GONE, Patient, Pump, Settings, Watch, work};
 
 use super::gpt::{DISK, Gpt};
-use super::paper::{Cache, Stick};
+use super::paper::Stick;
 
 const SERVER: u64 = 7;
 pub const FILES: u64 = 12;
@@ -33,6 +33,10 @@ const FIRST_CLOCK: u64 = 100;
 
 /// The error with which the kernel ends the server, when nobody has anything to do any more.
 const END: abi::Error = abi::Error::EmptySlot;
+
+/// What the log says about a stick that does not know the command for its cache.
+pub const UNSTORED: &str =
+    "WARN stick-disk: the stick does not say when files are stored, so a power cut can damage them";
 
 /// How the server ends if it had a stick, or still has it.
 pub const SERVED: End = End::Stopped(END);
@@ -49,6 +53,9 @@ pub const BLOCKS: u64 = 256;
 
 type Calls = Node<'static, 'static>;
 
+/// Something that happens.
+type Event = Box<dyn FnOnce(&mut World)>;
+
 /// Something that a program does.
 pub enum Act {
     /// It writes to its buffer.
@@ -58,7 +65,7 @@ pub enum Act {
     /// The same to `usb-disks`.
     AskDevices(devices::Request),
     Sleep(u64),
-    Do(Box<dyn FnOnce(&mut World)>),
+    Do(Event),
 }
 
 /// An answer that a program has got.
@@ -139,10 +146,12 @@ pub struct World {
     pub settings: String,
     /// When the server has offered `disk`.
     pub offered: Option<u64>,
-    /// How many commands for the cache and resets the stick has got until the last `flush`.
-    stored_at: [usize; 2],
-    /// Whether such a command has worked. From then on, the server must always send it.
-    has_stored: bool,
+    /// The number of the present file server.
+    files: u64,
+    /// Happens right before the next `flush` is answered.
+    at_flush: Option<Event>,
+    /// How many commands for the cache the stick has got until the last `flush`.
+    stored_at: usize,
     /// Whether the root program refuses that.
     pub refuses_offer: bool,
     turn: usize,
@@ -172,8 +181,9 @@ impl World {
                 log: Vec::new(),
                 settings: format!("drivers=1 boot-disk={DISK}"),
                 offered: None,
-                stored_at: [0; 2],
-                has_stored: false,
+                files: FILES,
+                at_flush: None,
+                stored_at: 0,
                 refuses_offer: false,
                 turn: 0,
                 has_changed: false,
@@ -239,24 +249,44 @@ impl World {
     }
 
     pub fn files(&mut self) -> &mut Program {
-        self.program(FILES)
+        self.program(self.files)
     }
 
-    /// Returns what the stick has stored, if the last answer says that a `flush` has worked. Call
-    /// it after each. It is `None` too if the stick may lose something: one that does not
-    /// carry out the first command for the cache never gets it again.
+    /// Ends the file server, and starts another one.
+    pub fn next_files(&mut self) {
+        self.end(self.files);
+        self.files += 1;
+        self.add(self.files).ask(disk::Request::Buffer);
+    }
+
+    /// Lets something happen after the work for the next `flush`, right before its answer.
+    pub fn at_flush(&mut self, act: impl FnOnce(&mut Self) + 'static) {
+        self.at_flush = Some(Box::new(act));
+    }
+
+    /// Returns what must hold every block, if the last answer says that a `flush` has worked. That
+    /// is what the stick has stored. If it does not know the command for that, it is what the stick
+    /// has at all. Call this after each `flush`.
     pub fn after_flush(&mut self) -> Option<Vec<u8>> {
         let has_worked = self.files().answers().last() == Some(&Ok(disk::Answer::Flush));
+        let knows_cache = self.log.iter().all(|line| line != UNSTORED);
         let stick = self.stick();
-        let now = [stick.count(0x35), stick.resets];
-        let stored = stick.stored.clone();
-        let [commands, resets] = std::mem::replace(&mut self.stored_at, now);
-        if !has_worked {
-            return None;
+        let now = stick.count(0x35);
+        let contents = if knows_cache {
+            stick.stored.clone().unwrap()
+        } else {
+            stick.bytes.clone()
+        };
+        let before = std::mem::replace(&mut self.stored_at, now);
+        if !knows_cache {
+            assert_eq!(
+                now, before,
+                "the stick has got a command that it does not know"
+            );
+        } else if has_worked {
+            assert!(now > before, "nothing was stored");
         }
-        assert!(!self.has_stored || now[0] > commands, "nothing was stored");
-        self.has_stored |= now[0] > commands && now[1] == resets;
-        stored.filter(|_| self.has_stored)
+        has_worked.then_some(contents)
     }
 
     /// Lets something happen after some time.
@@ -378,6 +408,12 @@ impl World {
     }
 
     fn answer(&mut self, reply: SlotName, answer: &Message) -> Result<(), abi::Error> {
+        let caller = self.callers.get(&reply.raw()).copied();
+        if caller.is_some_and(|caller| self.program(caller).waits_for_flush())
+            && let Some(act) = self.at_flush.take()
+        {
+            act(self);
+        }
         let caller = self.callers.remove(&reply.raw());
         let caller = caller.ok_or(abi::Error::NoCaller)?;
         let now = self.now;
@@ -386,7 +422,7 @@ impl World {
     }
 
     /// Checks that no stick has got a write, apart from the one that the server uses. Before it
-    /// serves, that one has got at most a single command for the cache.
+    /// serves, that one has got at most the command for the cache.
     fn check_untouched(&self, may_serve: bool) {
         for program in &self.programs {
             let devices = program.driver.iter().flat_map(|driver| &driver.devices);
@@ -394,7 +430,7 @@ impl World {
                 let writes = device.stick.count(0x2a) + device.stick.count(0x35);
                 let is_used = may_serve && device.is_wanted && !passed_on(device);
                 let is_tested = device.is_wanted && !passed_on(device);
-                let only_cache = is_tested && device.stick.count(0x2a) == 0 && writes <= 1;
+                let only_cache = is_tested && device.stick.count(0x2a) == 0;
                 assert!(is_used || only_cache || writes == 0, "a write too early");
             }
         }
@@ -408,7 +444,7 @@ fn passed_on(device: &Plugged) -> bool {
 /// What a program does next.
 enum Next {
     Send(Message),
-    Do(Box<dyn FnOnce(&mut World)>),
+    Do(Event),
     Again,
     Nothing,
 }
@@ -443,11 +479,15 @@ impl Driver {
 }
 
 impl Plugged {
-    /// Carries out an order. A reset, and a sense key 6, can empty the cache.
+    /// Carries out an order. A reset, a sense key 6, and an error about an earlier command can empty
+    /// the cache.
     fn order(&mut self, order: Order<'_>) -> Option<stick_common::Done> {
         let events = |stick: &Stick| {
             let reasons = stick.reasons_at.values();
-            (stick.resets, reasons.filter(|(key, _)| *key == 6).count())
+            let events = reasons.filter(|(key, _)| *key == 6).count();
+            let forms = stick.forms_at.values();
+            let earlier = forms.filter(|form| **form != 0x70).count();
+            (stick.resets, events, earlier)
         };
         let before = events(&self.stick);
         let done = self.stick.order(order);
@@ -513,6 +553,12 @@ impl Program {
         let buffer = self.buffer.as_ref().unwrap();
         buffer.read(place * 65_536, &mut found).unwrap();
         found
+    }
+
+    /// Returns whether it waits for the answer to a `flush`.
+    fn waits_for_flush(&self) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|(message, _)| *message == disk::Request::Flush.encode())
     }
 
     const fn is_free(&self, now: u64) -> bool {
@@ -746,8 +792,11 @@ impl ServerCalls for Kernel {
     }
 
     fn reply_recv(&mut self, receiver: Receiver, answer: Message) -> Result<Received, abi::Error> {
-        self.reply(receiver.reply, answer)?;
-        self.recv(receiver)
+        match self.reply(receiver.reply, answer) {
+            // The caller can disappear at any time.
+            Ok(()) | Err(abi::Error::NoCaller) => self.recv(receiver),
+            Err(error) => Err(error),
+        }
     }
 
     fn reply(&mut self, reply: SlotName, answer: Message) -> Result<(), abi::Error> {
@@ -850,11 +899,7 @@ pub fn run(world: &Rc<RefCell<World>>) -> End {
         let mut world = offering.borrow_mut();
         world.check_untouched(false);
         if world.has_program(DRIVER) && !world.driver().devices.is_empty() {
-            let stick = world.stick();
-            let (commands, resets) = (stick.count(0x35), stick.resets);
-            let has_stored = commands == 1 && resets == 0 && stick.cache == Cache::Stores;
-            world.stored_at = [commands, resets];
-            world.has_stored = has_stored;
+            world.stored_at = world.stick().count(0x35);
         }
         if world.refuses_offer {
             return Err(Error::NotAllowed.into());
