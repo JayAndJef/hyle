@@ -362,7 +362,7 @@ impl Driver {
 /// `stick` needs 18 for its client `files`, 16 for each driver, and the rest for the tables of a
 /// file system.
 ///
-/// The drivers for USB share theirs, so with 8 controllers each one has 200 Pages.
+/// The drivers for USB share theirs, so with 8 controllers each one has 350 Pages.
 ///
 /// **Time:** together, this is all that `init` can give away. The tools use that of their shell. The
 /// drivers for USB share theirs too. Without a USB controller, the shells get that and the time of
@@ -405,7 +405,7 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
             // At least 1 for each.
             lowest_time: 8,
             interrupts: Interrupts::range(USB_INTERRUPTS.0, USB_INTERRUPTS.1).unwrap_or_default(),
-            ..entry(Program::Usb(UsbNumber::FIRST), 54, 20, Memory::Pages(2_000))
+            ..entry(Program::Usb(UsbNumber::FIRST), 54, 20, Memory::Pages(2_800))
         },
         entry(Program::Files, 52, 70, Memory::Share(FILES_SHARE)),
         entry(Program::Pipes, 51, 20, Memory::Pages(2_000)),

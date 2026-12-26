@@ -15,9 +15,9 @@ use crate::history::{History, What};
 
 /// "It waits until that offers `usb-disks`, for 5 seconds at most."
 pub const FOR_USB_DISKS: u64 = 5_000;
-/// "It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most, counted from the
+/// "It waits until `stick-disk` offers `disk` or ends, for 35 seconds at most, counted from the
 /// start of the last of these drivers."
-pub const FOR_DISK: u64 = 25_000;
+pub const FOR_DISK: u64 = 35_000;
 /// By how much `init` may miss a time. It looks every 10 ms.
 pub const SLACK: u64 = 50;
 /// The line of step 1.
@@ -76,6 +76,8 @@ pub fn may_search(setup: &Setup) -> bool {
     meant(setup).is_some()
         && (!has_virtio || setup.conf == Conf::Names)
         && setup.used() > 0
+        // "Hyle uses all of them".
+        && setup.used() == setup.controllers.len()
         && !setup.missing.contains(&"stick-disk")
         && setup.has_screen
 }

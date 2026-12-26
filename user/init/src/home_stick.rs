@@ -34,8 +34,8 @@ use crate::{Init, PAUSE, System};
 const BEGIN_PATIENCE: u64 = 5_000;
 
 /// How many thousandths of a second `init` waits for `disk` from `stick-disk`, from the start of the last
-/// driver for USB on. It decides after 20 seconds itself.
-const SEARCH_PATIENCE: u64 = 25_000;
+/// driver for USB on. It needs up to 30 seconds itself.
+const SEARCH_PATIENCE: u64 = 35_000;
 
 /// How far the search for a stick is.
 #[derive(Debug, Default)]
@@ -93,6 +93,13 @@ impl<S: System, C: RootCalls> Init<'_, S, C> {
                 self.use_no_stick();
             }
             return true;
+        }
+        if self.usb.leaves_others() {
+            // A copy of the right stick could be at one of those.
+            self.note(
+                "no stick is used for /home, because Hyle does not look at all USB controllers",
+            );
+            return false;
         }
         if self.usb.count() == 0 {
             return false;
