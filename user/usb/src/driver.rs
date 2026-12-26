@@ -1210,8 +1210,15 @@ impl<H: Hardware, C> Usb<H, C> {
     /// Begins with a device that did work as if it were new. It goes to the end of the row.
     pub(crate) fn begin_anew(&mut self, path: Path) {
         self.stop_using(path);
+        self.change(path, |device| {
+            device.failures = 0;
+            // It must be offered once more. If it fails before that, nobody knows any more what is
+            // on it.
+            if let State::Stick(_) = device.state {
+                device.is_settled = false;
+            }
+        });
         self.put_away(path, State::Waiting);
-        self.change(path, |device| device.failures = 0);
     }
 
     /// Ignores a device until somebody pulls it out, and says why.
@@ -1250,7 +1257,6 @@ impl<H: Hardware, C> Usb<H, C> {
         if failures < MOST_FAILURES {
             self.put_away(path, State::Waiting);
         } else {
-            self.change(path, |device| device.is_settled = true);
             self.ignore(path, fault);
         }
     }
