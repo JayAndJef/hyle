@@ -4,8 +4,11 @@
 mod devices;
 mod disk;
 mod files;
+mod network;
+mod network_cards;
 mod pci;
 mod pipes;
+mod random;
 mod start_page;
 mod stick;
 mod sticks_by_page;

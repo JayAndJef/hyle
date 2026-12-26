@@ -79,18 +79,19 @@ fn requests_and_answers_are_those_of_the_page() {
 }
 
 #[test]
-fn kind_tells_files_terminals_and_pipes_apart() {
+fn kind_tells_files_terminals_pipes_and_connections_apart() {
     let request = Request::Kind { stream: 5 };
     let sent = message(0x5_0015, [5, 0, 0, 0]);
     let file = Kind::File(NonZeroU64::new(12).unwrap());
-    let other = Kind::Other { kind: 4, detail: 5 };
+    let other = Kind::Other { kind: 5, detail: 6 };
     for (kind, direction, words) in [
         (file, Direction::Read, [1, 1, 12, 0]),
         (file, Direction::Write, [1, 2, 12, 0]),
         (Kind::Terminal, Direction::Both, [2, 3, 0, 0]),
         (Kind::Pipe, Direction::Read, [3, 1, 0, 0]),
+        (Kind::Connection, Direction::Both, [4, 3, 0, 0]),
         // A client must expect other numbers later.
-        (other, Direction::Read, [4, 1, 5, 0]),
+        (other, Direction::Read, [5, 1, 6, 0]),
     ] {
         check(request, sent, 1, Answer::Kind { kind, direction }, words, 3);
     }
@@ -99,6 +100,7 @@ fn kind_tells_files_terminals_and_pipes_apart() {
         [1, 1, 0, 0],
         [2, 1, 1, 0],
         [3, 1, 1, 0],
+        [4, 3, 1, 0],
         [1, 0, 1, 0],
         [1, 4, 1, 0],
     ];
