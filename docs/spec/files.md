@@ -35,6 +35,8 @@ The server follows a path from name to name, and every folder on the way must ex
 - **After a failure while writing, the server first repairs the disk.** Nobody knows then which of the last blocks are stored. So before the next change, it writes the old state again as the newest one, and calls `flush`. Until that works, every change fails with `DiskFailed`. Otherwise a power cut could later leave a file system whose newest state points to blocks that are used for something else.
 - After `DiskFailed` for something that changes files, it is open whether the change is there after a restart of the computer.
 
+**The first `flush` of a new server can fail** although the disk works, because [it also reports what the old one has lost](disk.md#who-may-use-it). So at its start, the server tries the repair a second time before it gives the disk up.
+
 **The server looks for the file system once,** at its start, in the first 256 blocks of the disk. It connects to `disk` with `connect` and never waits for the service, because `init` could be waiting for `files`.
 
 **Some blocks are kept back,** 1 of 64 and at least 256, because RedoxFS needs free blocks also to remove something. When only these are left, `write` and everything that makes a file or folder fail with `Full`. `remove`, `rename` and emptying a file still work. `space` does not count them as free.
