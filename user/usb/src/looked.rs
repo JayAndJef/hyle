@@ -107,7 +107,8 @@ fn is_open(device: &Device) -> bool {
         // It was offered, whatever happens with it now.
         _ if device.skips_disks => false,
         State::Stick(Stick { owner }) => owner.is_none(),
-        // Among others, one for which there is no room, or whose endpoint has never stopped.
+        // It has failed three times, there is no room for it, or its endpoint has never stopped. It
+        // can be the right stick, or a hub before that, while a copy is at another port.
         State::Ignored(_) => !device.is_settled,
         State::New(_) | State::Waiting | State::Preparing(_) => true,
     }

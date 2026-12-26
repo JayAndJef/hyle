@@ -730,21 +730,107 @@ fn a_device_can_come_right_before_the_call() {
     assert!(early > 100);
 }
 
-/// "Or has failed all 3 attempts." A slow one can need the whole time of each.
+/// Lets every request to a device fail from this one on. Its address is number 0, the requests 1 to 4
+/// read what it is, and after that it is used.
+fn failing(mut device: Device, from: usize, trick: &Trick) -> Device {
+    let tricks = (from..from + 100).map(|number| (number, trick.clone()));
+    device.tricks.extend(tricks);
+    device
+}
+
+/// A computer with this device at port 5, and with another stick, which could be a copy.
+fn with_copy(device: Device) -> Computer {
+    Computer::with_disks(Build::default(), |world| {
+        let is_hub = device.hub.is_some();
+        world.paper.plug(&[5], Some(device));
+        if is_hub {
+            world.paper.plug(&[5, 1], Some(stick(1)));
+        }
+        world.paper.plug(&[7], Some(stick(7)));
+    })
+}
+
+/// Checks that the device at port 5 keeps the driver from calling `looked`, until it is pulled out.
+#[track_caller]
+fn check_unknown(mut computer: Computer) {
+    computer.wait(20_000);
+    assert_eq!(computer.looked(), [0; 0]);
+    assert_eq!(computer.models(), [7]);
+    computer.pull(&[5]);
+    computer.wait(600);
+    assert_eq!(computer.looked().len(), 1);
+}
+
+/// "A device that has failed all 3 attempts keeps the driver from calling it […]. It could be the
+/// right stick, or a hub with this stick behind it, and a copy could be at another port. The log says
+/// which port it is. As soon as somebody pulls the device out, it does not count any more."
 #[test]
-fn a_device_that_fails_is_waited_for() {
-    for (trick, least, most) in [(Trick::Stall, 1_000, 1_500), (Trick::Never, 3_000, 4_500)] {
-        let mut computer = Computer::with_disks(Build::default(), |world| {
-            let mut device = stick(1);
-            device.always = Some(trick.clone());
-            world.paper.plug(&[5], Some(device));
-            world.paper.plug(&[6], Some(stick(2)));
-        });
-        let time = computer.time_until_looked();
-        assert!((least..most).contains(&time), "{trick:?}: {time}");
-        assert_eq!(computer.at(Service::Disks), [(1, 2)]);
-        assert_eq!(computer.resets(), 4);
+fn a_device_that_fails_can_be_the_right_stick() {
+    let speeds = [Speed::High, Speed::Full];
+    let devices = || {
+        let hubs = speeds.map(|speed| Device::hub(speed, 4));
+        let sticks = speeds.map(|speed| stick_with(speed, 1));
+        hubs.into_iter().chain(sticks)
+    };
+    for trick in [Trick::Stall, Trick::Never] {
+        // The last ones only fail after they have said what they are.
+        for from in 0..=5 {
+            for device in devices() {
+                let mut computer = with_copy(failing(device, from, &trick));
+                computer.wait(15_000);
+                let log = computer.log();
+                let is_line = |line: &&String| {
+                    line.starts_with("WARN usb/1: port 5: the device does not work: ")
+                };
+                assert_eq!(log.iter().filter(is_line).count(), 1, "{from}: {log:?}");
+                check_unknown(computer);
+            }
+        }
     }
+}
+
+/// "Unless the driver has read before that it is neither a stick nor a hub." From the request 5 on,
+/// only the first attempt gets that far.
+#[test]
+fn a_foreign_device_can_fail() {
+    for trick in [Trick::Stall, Trick::Never] {
+        for foreign in [Device::keyboard, Device::printer] {
+            for from in 0..=4 {
+                check_unknown(with_copy(failing(foreign(), from, &trick)));
+            }
+            for from in 5..=8 {
+                let mut computer = with_copy(failing(foreign(), from, &trick));
+                let time = computer.time_until_looked();
+                assert!(time < 5_000, "{time}");
+                assert_eq!(computer.models(), [7]);
+                computer.pull(&[5]);
+                computer.wait(1_000);
+                assert_eq!(computer.looked().len(), 1);
+            }
+        }
+    }
+}
+
+/// A hub that Hyle cannot use is a hub all the same.
+#[test]
+fn a_useless_hub_can_have_the_right_stick() {
+    let mut hub = Device::hub(Speed::High, 4);
+    hub.configuration = crate::bus::configure(&[]);
+    check_unknown(with_copy(hub));
+}
+
+/// A stick works, breaks down before the decision, and fails from then on.
+#[test]
+fn a_stick_can_fail_after_it_was_offered() {
+    let mut computer = with_copy(stick(1));
+    computer.wait(500);
+    assert_eq!(computer.models(), [1, 7]);
+    {
+        let mut world = computer.world.get();
+        world.paper.device(&[5]).unwrap().always = Some(Trick::Stall);
+        world.paper.switch_port_off(5);
+    }
+    check_unknown(computer);
 }
 
 /// While the driver waits for a device that fails, another one comes behind a hub. The hub reports
@@ -753,8 +839,7 @@ fn a_device_that_fails_is_waited_for() {
 fn a_device_can_come_while_another_one_fails() {
     let start = || {
         Computer::with_disks(Build::default(), |world| {
-            let mut device = stick(1);
-            device.always = Some(Trick::Never);
+            let device = failing(Device::keyboard(), 5, &Trick::Never);
             world.paper.plug(&[5], Some(device));
             world.paper.plug(&[6], Some(Device::hub(Speed::High, 4)));
         })

@@ -44,7 +44,8 @@ pub(crate) struct Device {
     /// or `usb-devices` had it already.
     pub(crate) skips_disks: bool,
     /// Whether nothing is open about it for [`looked`](crate::looked) once it is ignored: it was
-    /// offered, is nothing for a server, or has failed in all attempts.
+    /// offered, or has said that it is neither a stick nor a hub. The next attempts do not change
+    /// that, unless it then says something else.
     pub(crate) is_settled: bool,
 }
 

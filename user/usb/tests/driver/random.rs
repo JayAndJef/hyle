@@ -582,7 +582,8 @@ fn run(build: Build, is_steady: bool, has_disks: bool, steps: &[Step]) {
     let mut can_fail = false;
     for step in steps {
         can_fail |= act(&mut computer, step);
-        computer.world.get().can_miss |= can_fail || matches!(step, Step::Sleep(_));
+        let can_miss = matches!(step, Step::Sleep(_) | Step::Trick(.., Trick::Lie(_)));
+        computer.world.get().can_miss |= can_miss;
         assert_eq!(computer.end, None);
         count_sticks(&computer);
     }

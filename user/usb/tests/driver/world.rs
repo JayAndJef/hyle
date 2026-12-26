@@ -61,8 +61,8 @@ pub struct World {
     pub server: Server,
     pub disks: Server,
     pub has_disks: bool,
-    /// Whether a device can have failed without a trace, so that nobody knows if the driver had to
-    /// offer it before `looked`.
+    /// Whether a device can have lied about what it is, or the driver has slept while one came. Then
+    /// nobody knows if the driver had to offer it before `looked`.
     pub can_miss: bool,
     /// Every key that has arrived, with its time.
     pub keys: Vec<(u64, u8, bool)>,
@@ -189,7 +189,6 @@ impl World {
             // A hub tells of a change every 256 ms at most, but answers every request at once.
             let is_new = device.plugged_at + 30_000 > now;
             let model = u16::from_le_bytes([device.description[10], device.description[11]]);
-            let can_fail = !device.tricks.is_empty() || device.always.is_some();
             if let ([port], true) = (&way[..], device.speed.is_usb3() && !is_new)
                 && self.paper.link(*port) != 0
             {
@@ -198,7 +197,13 @@ impl World {
                 assert!(resets.filter(|(other, _)| other == port).count() >= 3);
                 return;
             }
-            if device.stick.is_some() && !is_new && !can_fail && !self.can_miss {
+            if is_new || self.can_miss {
+                return;
+            }
+            if device.hub.is_some() {
+                assert!(device.is_configured, "nobody knows what is behind {way:?}");
+            }
+            if device.stick.is_some() {
                 assert!(
                     offered.contains(&model),
                     "{way:?} was not offered: {offered:x?}"
