@@ -121,10 +121,16 @@ fn the_first_partition_that_fits() {
         first,
         count: SIZE,
     };
+    // It ends before the next one begins. If they shared sectors, nothing could be used.
+    let small_one = Entry {
+        kind: 0x83,
+        first: 11_000,
+        count: 1_000,
+    };
     // NTFS, Linux without a FAT, the right one, and one behind it.
     let entries = [
         entry(7, 2_048),
-        entry(0x83, 11_000),
+        small_one,
         entry(0x0c, 12_288),
         entry(6, 22_528),
     ];
