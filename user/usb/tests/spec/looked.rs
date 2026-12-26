@@ -162,8 +162,9 @@ fn sticks_behind_hubs() {
     }
 }
 
-/// A stick that works only at the second or third attempt, or never. "… or has failed all 3
-/// attempts."
+/// A stick that works only at the second or third attempt, or never. "**A device that has failed all 3
+/// attempts keeps the driver from calling it** […]. As soon as somebody pulls the device out, it does
+/// not count any more."
 #[test]
 fn sticks_that_need_several_attempts() {
     for speed in SPEEDS {
@@ -191,21 +192,20 @@ fn sticks_that_need_several_attempts() {
                         let stick = Device::stick(speed, 7).fails(step, count, reply.clone());
                         computer.plug(&place, stick);
                         computer.start().unwrap();
+                        if count == 3 {
+                            computer.run(20_000);
+                            assert_eq!(looked(&computer.get()), None, "{name}");
+                            assert!(computer.get().watch.offers.is_empty(), "{name}");
+                            computer.pull(&place);
+                            let last = computer.get().now + 300 * MS;
+                            wait(&mut computer, 3_000);
+                            check_soon(&computer, last, &name);
+                            continue;
+                        }
                         let at = wait(&mut computer, 17_000);
-                        let last = {
-                            let world = computer.get();
-                            let failed = world.lines.iter();
-                            let failed = failed
-                                .filter(|(_, line)| line.contains("the device does not work"))
-                                .map(|(at, _)| *at)
-                                .next();
-                            let offered = world.watch.offers.first().map(|offer| offer.at);
-                            assert_eq!(offered.is_some(), count < 3, "{name}");
-                            assert_eq!(failed.is_some(), count == 3, "{name}");
-                            offered.or(failed).unwrap()
-                        };
-                        assert!(last <= at, "{name}: {last} and {at}");
-                        check_soon(&computer, last, &name);
+                        let offered = computer.get().watch.offers[0].at;
+                        assert!(offered <= at, "{name}: {offered} and {at}");
+                        check_soon(&computer, offered, &name);
                     }
                 }
             }
@@ -213,12 +213,97 @@ fn sticks_that_need_several_attempts() {
     }
 }
 
+/// "… unless the driver has read before that it is neither a stick nor a hub." A keyboard that fails
+/// after its configuration does not hold the call back, and one that fails before does. So does a hub
+/// at any step, because a stick can be behind it.
+#[test]
+fn other_devices_that_fail() {
+    let keyboard = |step, reply: &Reply| Device::keyboard().fails(step, 9, reply.clone());
+    let hub = |step, reply: &Reply| Device::hub(Speed::High, 4).fails(step, 9, reply.clone());
+    for reply in [Reply::Stall, Reply::Silent, Reply::Hang] {
+        for (name, device, is_known) in [
+            ("address", keyboard(Step::Address, &reply), false),
+            ("start", keyboard(Step::First8, &reply), false),
+            ("description", keyboard(Step::Description, &reply), false),
+            (
+                "configuration",
+                keyboard(Step::Configuration, &reply),
+                false,
+            ),
+            ("configure", keyboard(Step::Configure, &reply), true),
+            ("protocol", keyboard(Step::Protocol, &reply), true),
+            ("start of a hub", hub(Step::First8, &reply), false),
+            (
+                "configuration of a hub",
+                hub(Step::Configuration, &reply),
+                false,
+            ),
+            ("configure a hub", hub(Step::Configure, &reply), false),
+            (
+                "description of a hub",
+                hub(Step::HubDescription, &reply),
+                false,
+            ),
+            ("power of a hub", hub(Step::PortPower, &reply), false),
+        ] {
+            let name = format!("{name}, {reply:?}");
+            let mut computer = new(Shape::default());
+            computer.plug(&[3], device);
+            computer.plug(&[2], Device::stick(Speed::High, 7));
+            computer.start().unwrap();
+            if is_known {
+                wait(&mut computer, 18_000);
+            } else {
+                computer.run(25_000);
+                assert_eq!(looked(&computer.get()), None, "{name}");
+                computer.pull(&[3]);
+                let last = computer.get().now + 300 * MS;
+                wait(&mut computer, 3_000);
+                check_soon(&computer, last, &name);
+            }
+            check_at(&mut computer, Disks, &[2], 7);
+        }
+    }
+}
+
+/// A device that fails its first two attempts as something unknown, and is read in the third one.
+/// What the driver has read counts, also if it reads something wrong first.
+#[test]
+fn a_keyboard_that_is_read_late() {
+    let device = Device::keyboard()
+        .fails(Step::First8, 1, Reply::Silent)
+        .fails(Step::Configuration, 1, Reply::Stall)
+        .fails(Step::Protocol, 9, Reply::Hang);
+    let mut computer = new(Shape::default());
+    computer.plug(&[3], device);
+    computer.start().unwrap();
+    wait(&mut computer, 12_000);
+}
+
+/// "There can be up to 5 hubs one behind the other […]. A device behind more is ignored." Nobody has
+/// read what is there, so it could be the right stick.
+#[test]
+fn a_device_behind_too_many_hubs() {
+    let mut computer = new(Shape::default());
+    let mut place = vec![2];
+    for _ in 0..6 {
+        computer.plug(&place, Device::hub(Speed::High, 3));
+        place.push(3);
+    }
+    computer.start().unwrap();
+    computer.run(20_000);
+    assert_eq!(looked(&computer.get()), None);
+    // Now only the 5 are left.
+    computer.pull(&place[..6]);
+    wait(&mut computer, 3_000);
+}
+
 /// One device after the other gets ready, so a stick can wait for many others that hang.
 #[test]
 fn a_stick_that_waits_for_others() {
     let mut computer = new(Shape::default());
     for port in 1..=3 {
-        let device = Device::keyboard().fails(Step::First8, 9, Reply::Hang);
+        let device = Device::keyboard().fails(Step::Protocol, 9, Reply::Hang);
         computer.plug(&[port], device);
     }
     computer.plug(&[4], Device::stick(Speed::High, 7));
@@ -239,7 +324,7 @@ fn a_stick_that_waits_for_others() {
 /// "For a port of USB 3 whose connection fails, that means after the 3 quick resets."
 #[test]
 fn connections_that_fail() {
-    for failure in [Compliance, Inactive, Unfinished] {
+    for failure in [Compliance, Inactive] {
         for count in [1, 2, 3, 50] {
             for has_other in [false, true] {
                 let name = format!("{failure:?}, {count}, {has_other}");
@@ -255,7 +340,7 @@ fn connections_that_fail() {
                 let world = computer.get();
                 let mut offers = world.watch.offers.iter();
                 let offer = offers.find(|offer| offer.model == 7);
-                if count <= 3 && failure != Unfinished {
+                if count <= 3 {
                     let offer = offer.unwrap_or_else(|| panic!("{name}: not offered"));
                     assert!(offer.at < at, "{name}");
                     // "`stick-disk`" has 20 seconds for everything, so this must be soon.
@@ -264,6 +349,26 @@ fn connections_that_fail() {
                 let resets = &world.controller.bus.ports[&vec![6]].resets;
                 assert!(count < 50 || resets.iter().filter(|(when, _)| *when < at).count() >= 2);
             }
+        }
+    }
+}
+
+/// A port of USB 3 can also show a device, and never enable it. That is a device that has failed.
+#[test]
+fn devices_of_usb3_that_never_work() {
+    for count in [1, 2, 3, 50] {
+        let mut computer = new(Shape::default());
+        let bad = Device::stick(Speed::Super(4), 7).trains(&vec![Unfinished; count]);
+        computer.plug(&[6], bad);
+        computer.start().unwrap();
+        computer.run(20_000);
+        let is_offered = !computer.get().watch.offers.is_empty();
+        assert_eq!(looked(&computer.get()).is_some(), is_offered, "{count}");
+        assert!(is_offered || count > 1, "{count}");
+        assert!(!is_offered || count < 50, "{count}");
+        if !is_offered {
+            computer.pull(&[6]);
+            wait(&mut computer, 3_000);
         }
     }
 }

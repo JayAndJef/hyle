@@ -359,7 +359,10 @@ impl Model {
                     matches!(what, What::Keyboard) && computer.is_in_use(place)
                 });
                 if let Some((place, _)) = keyboards.nth(*which) {
+                    // A late program would let go of the key so late that it comes again.
+                    let lag = std::mem::take(&mut computer.get().lag);
                     computer.check_keyboard(place);
+                    computer.get().lag = lag;
                 }
             }
         }

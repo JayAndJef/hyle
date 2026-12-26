@@ -384,7 +384,6 @@ impl Hardware for Shared {
         let line = line.to_string();
         assert!(!line.contains('\n') && line.is_ascii(), "{line:?}");
         let now = world.now;
-        world.watch.hear(&line);
         world.lines.push((now, line));
     }
 

@@ -7,8 +7,6 @@
 //! - Each stick goes to `usb-disks` first, then to `usb-devices`, and never back.
 //! - `looked` comes only when everything is so that the page lists.
 
-use std::collections::BTreeSet;
-
 use protocol::usb_devices::{Answer, Ending, Order, Request, Task};
 use protocol::{Error, Failure};
 use usb::Service;
@@ -71,10 +69,6 @@ pub struct Watch {
     jobs: Vec<Job>,
     /// The sticks that wait for the data of a command, and who has given that.
     owed: Vec<(Place, Who)>,
-    /// The devices that the driver has given up, as its log says.
-    given_up: BTreeSet<Place>,
-    /// Whether the driver has left out some lines of the log.
-    is_vague: bool,
     /// How many packets it has checked.
     pub packets: usize,
 }
@@ -93,20 +87,6 @@ impl Watch {
             job.is_old |= is_there(&job.place);
         }
         self.owed.retain(|(other, _)| !other.starts_with(place));
-        self.given_up.retain(|other| !other.starts_with(place));
-    }
-
-    /// Reads a line of the log.
-    pub fn hear(&mut self, line: &str) {
-        let Some((_, rest)) = line.split_once(": port ") else {
-            self.is_vague |= !line.starts_with("ERROR");
-            return;
-        };
-        if line.contains("the device does not work: ") {
-            let (place, _) = rest.split_once(": ").unwrap();
-            let place = place.split('.').map(|port| port.parse().unwrap());
-            self.given_up.insert(place.collect());
-        }
     }
 
     /// The last offer of the device that is at this place now.
@@ -427,23 +407,22 @@ impl Watch {
         }
     }
 
-    /// "Each device that it has found there has been offered, or is none for a server, or has failed
-    /// all 3 attempts."
+    /// "Each device that it has found there has been offered, or is known to be neither a stick nor a
+    /// hub." One that has failed, or that nobody has read, holds the call back.
     fn check_found(&self, bus: &Bus, place: &Place, now: u64) {
         let Some(device) = bus.devices.get(place) else {
             return;
         };
-        // "There can be up to 5 hubs one behind the other. […] A device behind more is ignored."
-        if place.len() > 6 || self.is_vague || self.given_up.contains(place) {
-            return;
-        }
         let is_known = match &device.kind {
             Kind::Stick(_) => self.last_offer(place).is_some(),
-            Kind::Hub(_) => device.configured != 0,
-            // Whether it is one for a server, only its configuration says.
-            _ => device.count(Step::Configuration) > 0,
+            // Its ports are looked at like all others.
+            Kind::Hub(_) => device.configured != 0 && bus.is_reachable(place),
+            _ => device.is_read,
         };
-        assert!(is_known, "at {now}, {place:?} was found, but not offered");
+        assert!(
+            is_known,
+            "at {now}, {place:?} was found, but nobody knows it"
+        );
     }
 }
 

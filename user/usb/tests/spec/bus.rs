@@ -214,6 +214,8 @@ pub struct Device {
     /// When its last reset ended, and when it got its address.
     reset_at: u64,
     addressed_at: u64,
+    /// Whether it has sent all of its configuration, so that the driver can know what it is.
+    pub is_read: bool,
     /// All requests so far.
     pub requests: Vec<Setup>,
     /// How often it has been reset. At USB 3, each training counts too.
@@ -284,6 +286,7 @@ impl Device {
             configured: 0,
             reset_at: 0,
             addressed_at: 0,
+            is_read: false,
             requests: Vec::new(),
             resets: 0,
             trainings: VecDeque::new(),
@@ -543,7 +546,10 @@ impl Device {
         let is_configured = self.configured != 0;
         match (setup.kind, setup.request) {
             (0x80, 6) if setup.value == 0x0100 => cut(&self.description),
-            (0x80, 6) if setup.value == 0x0200 => cut(&self.configuration),
+            (0x80, 6) if setup.value == 0x0200 => {
+                self.is_read |= wanted >= self.configuration.len().min(1_024);
+                Reply::Data(self.configuration[..self.configuration.len().min(wanted)].to_vec())
+            }
             (0x00, 9) if setup.length == 0 && setup.index == 0 => {
                 let value = setup.value.to_le_bytes()[0];
                 if value != 0 && self.configuration.get(5) != Some(&value) {
