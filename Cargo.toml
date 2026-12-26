@@ -22,6 +22,7 @@ members = [
     "user/pci",
     "user/pipes",
     "user/power",
+    "user/random",
     "user/root",
     "user/runtime",
     "user/screen",

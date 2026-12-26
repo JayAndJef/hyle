@@ -1,0 +1,31 @@
+[package]
+name = "random"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+# `src/bin/processor.rs` is a part of the program, and none of its own.
+autobins = false
+
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "random-server"
+path = "src/bin/server.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime" }
+# Without `alloc` and `oid`, which are for other uses than one hash of a known length.
+sha2 = { version = "=0.11.3", default-features = false }
+
+[dev-dependencies]
+runtime = { path = "../runtime", features = ["stand-in"] }
+
+[lints]
+workspace = true
