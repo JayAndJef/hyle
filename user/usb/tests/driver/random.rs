@@ -364,8 +364,10 @@ fn take_changes(keys: &[(u64, u8, bool)], starts: &[usize], has_crash: bool) -> 
             // After a crash of the clock, nobody but the driver knows when that was.
             let next = match due + 40_000 {
                 next if next > *time => next,
-                // The times here are not that exact.
-                next if has_crash || time - next < 2_000 => time + 1_000,
+                // The first time can begin with the end of an alarm, and so up to 10 ms later than
+                // the key arrives. Then the driver expects each repetition later than this test.
+                next if time - next < 12_000 => time - 100,
+                _ if has_crash => time + 1_000,
                 _ => time + 39_000,
             };
             last = Some((key, next));
@@ -409,6 +411,50 @@ fn compare(computer: &Computer, has_crash: bool) {
             fit(&calls, &parts),
             "{way:?}: {calls:?} is wrong for {parts:?}"
         );
+    }
+}
+
+/// While the first key comes again, another one takes its place. With these times, an alarm comes
+/// at the moment when the driver works.
+#[test]
+fn an_alarm_can_come_while_the_driver_works() {
+    for time in 0..200 {
+        for tick in 1..4 {
+            let mut computer = Computer::with(Build::default(), |world| world.is_steady = false);
+            computer.world.get().tick = tick;
+            act(&mut computer, &Step::Plug(1, Kind::FastKeyboard));
+            computer.wait(500);
+            act(&mut computer, &Step::Press(1, 2, false));
+            computer.wait(5);
+            computer.world.get().after(5_000 + 5 * time, |world| {
+                let device = world.paper.device(WAYS[1]).unwrap();
+                device
+                    .reports
+                    .push_back(vec![0, 0, first_key(1), 0, 0, 0, 0, 0]);
+            });
+            computer.wait(700);
+            computer.pull(&[6]);
+            computer.wait(500);
+            compare(&computer, true);
+        }
+    }
+}
+
+/// A key comes again while the driver sleeps, right before or after the next time.
+#[test]
+fn a_driver_can_sleep_until_the_next_repetition() {
+    for time in 35..60 {
+        let keyboard = Kind::Keyboard;
+        let steps = [
+            Step::Plug(1, keyboard),
+            Step::Wait(216),
+            Step::Plug(0, keyboard),
+            Step::Wait(6),
+            Step::Press(1, 1, false),
+            Step::Wait(544),
+            Step::Sleep(time),
+        ];
+        run(Build::default(), true, &steps);
     }
 }
 
@@ -487,7 +533,7 @@ fn run(build: Build, is_steady: bool, steps: &[Step]) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(192))]
+    #![proptest_config(ProptestConfig { cases: 192, failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
     fn every_key_arrives_once(

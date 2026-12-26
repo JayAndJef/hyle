@@ -79,6 +79,8 @@ pub struct Device {
     pub errors: VecDeque<Option<u8>>,
     /// Its descriptions do not fit to the rest here. So the driver can ask for strange things.
     pub is_vague: bool,
+    /// Since when it is there.
+    pub plugged_at: u64,
     /// How many requests it has got.
     pub asked: usize,
     /// How often it was reset.
@@ -149,10 +151,22 @@ pub fn configure(pieces: &[&[u8]]) -> Vec<u8> {
     [&[9, 2, low, high, 1, 1, 0, 0xa0, 49][..], &rest].concat()
 }
 
+/// How long a device must be there before the reset of its port (TATTDB in section 7.1.7.3).
+const STAY: u64 = 100_000;
+/// Nobody can notice an exchange that happens between the look at a port and its reset.
+const TOO_LATE: u64 = 4_000;
+
 impl Device {
+    /// Checks that its port may be reset now.
+    pub fn check_stay(&self, now: u64) {
+        let time = now - self.plugged_at;
+        assert!(time >= STAY || time < TOO_LATE, "a reset after {time} us");
+    }
+
     fn new(speed: Speed, packet: u8, description: Vec<u8>, configuration: Vec<u8>) -> Self {
         Self {
             id: 0,
+            plugged_at: 0,
             speed,
             packet,
             description,
@@ -536,6 +550,7 @@ impl Hub {
                 if let Some(device) = &mut port.device
                     && port.is_connected
                 {
+                    device.check_stay(now);
                     port.reset_ends = Some(now + HUB_RESET);
                     port.trick = device.port_tricks.pop_front();
                     if port.trick == Some(PortTrick::Never) {

@@ -243,6 +243,114 @@ fn a_controller_must_forget_a_device() {
 }
 
 #[test]
+fn a_controller_can_have_forgotten_a_device_already() {
+    let mut computer = computer();
+    computer.world.get().paper.command_tricks =
+        vec![(LEAVE_SLOT, 0, CommandTrick::WorksWithCode(11))];
+    computer.pull(&[8]);
+    computer.wait(100);
+    computer.plug(&[8], Device::keyboard());
+    computer.wait(500);
+    computer.try_keyboard(&[8]);
+}
+
+#[test]
+fn a_report_cannot_miss_more_than_was_asked_for() {
+    let mut computer = computer();
+    let slot = computer.world.get().paper.slot(&[8]).unwrap();
+    let job = computer.world.get().paper.job(slot, 3).unwrap();
+    let control = 32 << 10 | 3 << 16 | u32::from(slot) << 24;
+    let event = [job as u32, (job >> 32) as u32, 13 << 24 | 0xffff, control];
+    computer.world.get().paper.commands_done.clear();
+    computer.world.get().paper.post(event);
+    computer.wait(50);
+    let first = computer.world.get().paper.commands_done[0];
+    assert_eq!(first, (STOP_ENDPOINT, slot, 1));
+    computer.try_keyboard(&[8]);
+}
+
+#[test]
+fn a_device_can_be_too_slow_as_a_whole() {
+    let mut computer = computer();
+    // Each request is in time, but all of them together are not.
+    computer.world.get().paper.request_time = 900_000;
+    computer.plug(&[5], Device::keyboard());
+    computer.wait(4_900);
+    let resets = |computer: &Computer| {
+        let mut world = computer.world.get();
+        world.paper.device(&[5]).unwrap().resets
+    };
+    assert_eq!(resets(&computer), 1);
+    wait_and_type(&mut computer, 10);
+    computer.wait(500);
+    assert_eq!(resets(&computer), 2);
+}
+
+#[test]
+fn a_change_without_an_event_is_noticed_before_the_reset() {
+    // The first device keeps the other one waiting. That one is exchanged at some moment.
+    for time in (20..1_400).step_by(9) {
+        let mut computer = computer();
+        let mut first = Device::keyboard();
+        first.tricks.insert(0, Trick::Never);
+        computer.plug(&[6], first);
+        computer.wait(5);
+        computer.plug(&[5], Device::keyboard());
+        computer.wait(time);
+        let device = Device::keyboard();
+        let mut world = computer.world.get();
+        if world.paper.device(&[5]).unwrap().resets == 0 {
+            world.paper.change_in_silence(5, Some(device));
+        }
+        drop(world);
+        // The controller checks that nobody resets the new one too early.
+        computer.wait(3_000);
+        computer.try_keyboard(&[5]);
+        computer.try_keyboard(&[6]);
+    }
+}
+
+#[test]
+fn a_change_right_before_the_reset_is_not_lost() {
+    let try_it = |time: Option<u64>| {
+        let mut computer = computer();
+        let start = computer.world.get().paper.now;
+        computer.world.get().paper.port_resets.clear();
+        computer.plug(&[5], Device::keyboard());
+        if let Some(time) = time {
+            computer.world.get().after(time - start, |world| {
+                world
+                    .paper
+                    .change_in_silence(5, Some(Device::keyboard_with(Speed::Full, 64, 16, 2)));
+            });
+        }
+        computer.wait(2_500);
+        computer.try_keyboard(&[5]);
+        computer.world.get().paper.port_resets[0]
+    };
+    let reset = try_it(None);
+    for time in reset - 30..reset + 3 {
+        try_it(Some(time));
+    }
+}
+
+#[test]
+fn a_port_can_switch_itself_on() {
+    let mut computer = computer();
+    computer.plug(&[6], Device::keyboard());
+    computer.wait(10);
+    computer.plug(&[5], Device::keyboard());
+    computer.wait(50);
+    computer.world.get().paper.change_in_silence(5, None);
+    // The ring for events was full, so the driver looks at all ports.
+    computer.world.get().paper.post([0, 0, 21 << 24, 37 << 10]);
+    // The controller checks that no two devices answer at the address 0.
+    computer.wait(1_000);
+    computer.try_keyboard(&[5]);
+    computer.try_keyboard(&[6]);
+}
+
+#[test]
 fn a_controller_must_stop_an_endpoint() {
     let mut computer = computer();
     let trick = (STOP_ENDPOINT, 0, CommandTrick::Code(5));
@@ -409,12 +517,14 @@ fn a_late_event_of_an_old_device_means_nothing() {
     assert_eq!(computer.world.get().paper.slot(&[8]), Some(slot));
     assert_ne!(computer.world.get().paper.job(slot, 3), Some(job));
     let control = 32 << 10 | 3 << 16 | u32::from(slot) << 24;
+    computer.world.get().paper.commands_done.clear();
     for code in [1, 4, 13] {
         let event = [job as u32, (job >> 32) as u32, code << 24, control];
         computer.world.get().paper.post(event);
         computer.wait(50);
     }
     assert_eq!(computer.keys(), []);
+    assert_eq!(computer.world.get().paper.commands_done, []);
     computer.try_keyboard(&[8]);
     assert_eq!(computer.world.get().paper.device(&[8]).unwrap().resets, 1);
 }

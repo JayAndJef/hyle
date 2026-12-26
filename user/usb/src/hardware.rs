@@ -52,7 +52,8 @@ pub trait Hardware {
     /// goes back, and goes on without a clock too.
     ///
     /// On some computers, it stands still while the processor sleeps. Then it is late, but never
-    /// early. When an alarm comes, it counts the whole time of the alarm.
+    /// early. When an alarm comes, it counts the whole time of the alarm. That happens when the
+    /// program hears of the alarm, and so never during a call of the driver.
     fn now(&mut self) -> u64;
 
     /// Lets at least so many thousandths of a second pass. The driver calls it only while it gets
