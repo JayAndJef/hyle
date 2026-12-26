@@ -87,6 +87,18 @@ impl Programs<'_> {
         }))
     }
 
+    /// Carries out `is_untrusted`.
+    ///
+    /// # Errors
+    /// - [`Error::NotAllowed`] if the caller does not have `inspect`.
+    /// - [`Error::NotFound`] if there is no such program.
+    pub(super) fn is_untrusted(&self, caller: Place, program: u64) -> Result<bool, Error> {
+        self.needs_inspect(caller)?;
+        let place = self.table.find(program).ok_or(Error::NotFound)?;
+        let program = self.table.get(place).ok_or(Error::NotFound)?;
+        Ok(program.is_untrusted)
+    }
+
     /// Carries out `memory`.
     ///
     /// # Errors

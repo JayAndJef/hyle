@@ -15,6 +15,7 @@ use abi::Error;
 use crate::addr::{PhysAddr, SizeBits};
 use crate::cap::{Cap, Range, Rights};
 use crate::clock::{self, ticks_for};
+use crate::mem::limit;
 use crate::ops::Core;
 use crate::slot::{SlotAddr, store_cap};
 use crate::tree;
@@ -63,9 +64,10 @@ impl Interrupt {
     ///
     /// # Errors
     /// `OutOfRange` if it is above 176.
-    pub const fn new(number: u64) -> Result<Self, Error> {
+    pub fn new(number: u64) -> Result<Self, Error> {
         if number < INTERRUPTS {
-            Ok(Self(number))
+            // It chooses a place in several tables.
+            Ok(Self(limit(number, INTERRUPTS)))
         } else {
             Err(Error::OutOfRange)
         }
@@ -81,7 +83,12 @@ impl Interrupt {
     /// not one.
     pub(crate) fn message(self) -> Option<u8> {
         let number = self.0.checked_sub(FIRST_MESSAGE)?;
-        u8::try_from(number).ok().filter(|_| self.is_message())
+        if self.is_message() {
+            // It chooses a place in the table of who sends which message.
+            u8::try_from(limit(number, TIMER - FIRST_MESSAGE)).ok()
+        } else {
+            None
+        }
     }
 
     /// Reports whether a device sends it as a message, instead of using a line.

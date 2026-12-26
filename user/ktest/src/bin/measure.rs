@@ -15,6 +15,9 @@
 //! the timer at each entry. In any case it sets the timer now and then. The row about `cpuid`
 //! shows about how much one such trip to the host costs, because that instruction always needs
 //! one.
+//!
+//! **Everything is measured twice** if this processor can protect others from untrusted programs:
+//! by a Thread without a mark, and by a marked one. Those who serve it are never marked.
 #![no_std]
 #![no_main]
 #![expect(
@@ -55,7 +58,7 @@ static mut TICKS: [u64; ROUNDS] = [0; ROUNDS];
 /// Measures everything and prints a table.
 fn main(info: &'static BootInfo) -> ! {
     let [cycles, ticks] = [&raw mut CYCLES, &raw mut TICKS];
-    let mut table = Table {
+    let table = Table {
         // SAFETY: nothing else in this program names the variable, and `main` runs once.
         cycles: unsafe { &mut *cycles },
         // SAFETY: as above.
@@ -79,14 +82,22 @@ fn main(info: &'static BootInfo) -> ! {
     // This also makes the PageTables, which stay.
     kit.map(page, SPACE, address, DATA);
     assert_eq!(kernel::unmap(page), Ok(()));
+    // It goes on when this one waits.
+    let mut subjects = Subjects {
+        table,
+        near,
+        far,
+        notification,
+        page,
+        address,
+    };
+    let argument = (&raw mut subjects) as u64;
+    let untrusted = kit.thread(HIGHEST - 2, measure_untrusted, argument);
     // Now the others run, until each of them waits.
     assert_eq!(kernel::set_priority(MAIN, HIGHEST - 1), Ok(()));
 
     say!("measure: {ROUNDS} rounds each, after {WARM_UP} to warm up");
-    say!(
-        "measure: rdtsc counts {} times per second",
-        table.clock_rate
-    );
+    say!("measure: rdtsc counts {} times per second", info.clock_rate);
     say!(
         "measure: {:<47} {:>10} {:>10} {:>10}",
         "cycles, and the time at the speed of the moment",
@@ -94,36 +105,90 @@ fn main(info: &'static BootInfo) -> ! {
         "middle",
         "middle ns"
     );
-    table.add("nothing, which is part of all others", || time(|| {}));
-    table.add("cpuid: one trip to the host, if virtual", || {
-        time(|| {
-            black_box(__cpuid(0));
-        })
-    });
-    table.add("system call: one that does not exist", || {
-        time(|| assert_eq!(kernel::raw(0), Err(Error::InvalidCall)))
-    });
-    table.add("system call: yield, with nobody else", || {
-        time(kernel::yield_now)
-    });
-    table.add("call and answer, in one AddressSpace", || near.ask());
-    table.add("call and answer, between two AddressSpaces", || far.ask());
-    table.add("signal, until the woken Thread runs", || wake(notification));
-    let map = || assert_eq!(kernel::map_page(page, SPACE, address, DATA), Ok(()));
-    let unmap = || assert_eq!(kernel::unmap(page), Ok(()));
-    table.add("map a Page", || {
-        let taken = time(map);
-        touch(address);
-        unmap();
-        taken
-    });
-    table.add("unmap a Page that was used", || {
-        map();
-        touch(address);
-        time(unmap)
-    });
+    subjects.measure();
+    if info.protection == 1 {
+        assert_eq!(kernel::distrust(untrusted), Ok(()));
+        assert_eq!(kernel::start(untrusted), Ok(()));
+        // Nobody ever signals here. The other Thread ends the program.
+        let silence = kit.object(object::NOTIFICATION, 0);
+        let result = kernel::wait(silence);
+        assert!(result.is_err(), "a signal of nobody: {result:?}");
+    }
     say!("ktest: passed");
     kernel::debug_exit(true)
+}
+
+/// Measures everything again as an untrusted program, and ends this one. `subjects` is the address of
+/// the [`Subjects`].
+extern "C" fn measure_untrusted(subjects: u64) -> ! {
+    // SAFETY: `main` has made them, never returns, and waits now for ever. So only this Thread uses
+    // them.
+    let subjects = unsafe { &mut *(subjects as *mut Subjects) };
+    say!("measure: the same as an untrusted program");
+    subjects.measure();
+    say!("ktest: passed");
+    kernel::debug_exit(true)
+}
+
+/// What the measurements need.
+struct Subjects {
+    /// Prints the results.
+    table: Table,
+    /// A server in the same AddressSpace.
+    near: Server,
+    /// A server in another one.
+    far: Server,
+    /// Another Thread waits here.
+    notification: SlotName,
+    /// A Page to map.
+    page: SlotName,
+    /// Where it goes.
+    address: u64,
+}
+
+impl Subjects {
+    /// Measures everything as the current Thread, and prints one row for each thing.
+    fn measure(&mut self) {
+        let Self {
+            table,
+            near,
+            far,
+            notification,
+            page,
+            address,
+        } = self;
+        let (page, address) = (*page, *address);
+        table.add("nothing, which is part of all others", || time(|| {}));
+        table.add("cpuid: one trip to the host, if virtual", || {
+            time(|| {
+                black_box(__cpuid(0));
+            })
+        });
+        table.add("system call: one that does not exist", || {
+            time(|| assert_eq!(kernel::raw(0), Err(Error::InvalidCall)))
+        });
+        table.add("system call: yield, with nobody else", || {
+            time(kernel::yield_now)
+        });
+        table.add("call and answer, in one AddressSpace", || near.ask());
+        table.add("call and answer, between two AddressSpaces", || far.ask());
+        table.add("signal, until the woken Thread runs", || {
+            wake(*notification)
+        });
+        let map = || assert_eq!(kernel::map_page(page, SPACE, address, DATA), Ok(()));
+        let unmap = || assert_eq!(kernel::unmap(page), Ok(()));
+        table.add("map a Page", || {
+            let taken = time(map);
+            touch(address);
+            unmap();
+            taken
+        });
+        table.add("unmap a Page that was used", || {
+            map();
+            touch(address);
+            time(unmap)
+        });
+    }
 }
 
 /// Prints the results.

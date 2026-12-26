@@ -54,10 +54,12 @@ impl Programs<'_> {
             let creator = program.creator.and_then(|creator| self.table.get(creator));
             let may_get = creator.is_none_or(|creator| creator.may_inspect);
             assert!(may_get || !program.may_inspect, "nobody let {place:?} look");
+            let has_mark = creator.is_some_and(|creator| creator.is_untrusted);
+            assert!(program.is_untrusted || !has_mark, "{place:?} is trusted");
             if creator.is_none() {
                 let name = program.name.map(|name| name.words());
                 assert_eq!(name, Some([0x7469_6e69, 0, 0]), "the name of `init`");
-                assert!(program.may_inspect);
+                assert!(program.may_inspect && !program.is_untrusted);
             }
             if let State::Ending(_) = program.state
                 && program.is_first

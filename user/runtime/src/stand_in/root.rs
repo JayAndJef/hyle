@@ -21,6 +21,8 @@
 //!   any interrupt. An imitation of a device finds this RAM with [`RootStandIn::device_pages`].
 //! - Nothing limits devices, unless [`RootStandIn::limit_devices`] says otherwise. It never needs
 //!   more RAM for that.
+//! - The processor offers protection from untrusted programs, unless
+//!   [`RootStandIn::lack_protection`] says otherwise.
 //! - Nobody runs, so nobody uses any of the processor's time. [`RootStandIn::run`] says that
 //!   somebody has.
 //! - A program ends at once with all that it has created, and not in steps.
@@ -149,6 +151,8 @@ struct Program {
     name: Option<Name>,
     /// Whether it may look at others.
     inspects: bool,
+    /// Whether it is untrusted.
+    is_untrusted: bool,
     /// Which memory of devices it may use. `None` for all.
     devices: Option<Vec<DeviceRange>>,
     /// Whether it may have RAM for a device.
@@ -195,6 +199,7 @@ impl Program {
             },
             name: None,
             inspects: creator.is_none(),
+            is_untrusted: false,
             devices: if creator.is_none() {
                 None
             } else {
@@ -351,6 +356,8 @@ pub struct RootStandIn {
     lent: u64,
     /// Whether devices reach only the RAM of their drivers.
     limits_devices: bool,
+    /// Whether the processor offers no protection from untrusted programs.
+    lacks_protection: bool,
     /// How many requests are still carried out before one is refused, and with which error. If
     /// there is a program, only its requests count.
     refusal: Option<(Option<ProgramNumber>, usize, Error)>,
@@ -393,6 +400,19 @@ impl RootStandIn {
     /// to come before the first RAM for a device.
     pub const fn limit_devices(&mut self, limits: bool) {
         self.limits_devices = limits;
+    }
+
+    /// Pretends that the processor offers no protection from untrusted programs. From now on, no
+    /// program can be marked.
+    pub const fn lack_protection(&mut self) {
+        self.lacks_protection = true;
+    }
+
+    /// Returns whether a program is untrusted.
+    #[must_use]
+    pub fn is_untrusted(&self, program: ProgramNumber) -> bool {
+        let program = self.programs.get(&program);
+        program.is_some_and(|program| program.is_untrusted)
     }
 
     /// Returns the RAM that a device finds at an address of its own, up to the end of the range.
@@ -865,10 +885,12 @@ impl RootStandIn {
                 if used.saturating_add(limit.get()) > creator.limit {
                     return Err(Error::LimitReached);
                 }
+                let is_untrusted = creator.is_untrusted;
                 let number = FIRST_CREATED.saturating_add(self.created);
                 self.created += 1;
                 let program = ProgramNumber::new(number).ok_or(Error::LimitReached)?;
-                let new = Program::new(Some(client), limit.get());
+                let mut new = Program::new(Some(client), limit.get());
+                new.is_untrusted = is_untrusted;
                 self.programs.insert(program, new);
                 programs::Answer::Create { program }
             }
@@ -1068,6 +1090,24 @@ impl RootStandIn {
                 self.check_inspects(client)?;
                 self.new_one(client, program)?.inspects = true;
                 programs::Answer::AllowInspect
+            }
+            programs::Request::MarkUntrusted { program } => {
+                let lacks_protection = self.lacks_protection;
+                let program = self.new_one(client, program)?;
+                if lacks_protection {
+                    return Err(Error::NotFound);
+                }
+                program.is_untrusted = true;
+                programs::Answer::MarkUntrusted
+            }
+            programs::Request::IsUntrusted { program } => {
+                self.check_inspects(client)?;
+                let number = ProgramNumber::new(program).ok_or(Error::NotFound)?;
+                let program = self.programs.get(&number);
+                let program = program.filter(|program| Self::is_listed(program));
+                programs::Answer::IsUntrusted {
+                    is_untrusted: program.ok_or(Error::NotFound)?.is_untrusted,
+                }
             }
             programs::Request::NextProgram { after } => {
                 self.check_inspects(client)?;

@@ -85,6 +85,15 @@ The shell passes on only what it has, and before the tool runs:
 | Files | [`admit_to`](../spec/files.md#admit_to) with a top folder, a current folder and rights |
 | Services | [`allow`](../spec/process-server.md#allow) for each name |
 
+**What does not lie in `/bin` is [untrusted](../spec/untrusted-programs.md).** The shell takes the last part of the path, looks it up in `/bin` too, and compares the numbers of the two files. If they are the same, it uses only the path in `/bin` from then on, because nobody but `init` can change that file. Otherwise, or if one of the requests fails, it asks for the mark with [`mark_untrusted`](../spec/process-server.md#mark_untrusted), before it passes on anything. If that fails too, it stops the program, which has never run.
+
+| Command, in `/home` | Looked up | Number | The program |
+|---|---|---|---|
+| `ls` | `/bin/ls` | 12 | Is trusted. There is nothing to compare |
+| `../bin/ls` | `../bin/ls` and `/bin/ls` | 12 and 12 | Is trusted |
+| `./ls`, a copy | `./ls` and `/bin/ls` | 71 and 12 | Is untrusted |
+| `./game` | `./game` and `/bin/game` | 72, and there is no such file | Is untrusted |
+
 **A server never asks who has started a program.** Without `admit_to`, a tool sees no files at all, and it can let others in only to what it sees itself. So a tool that is locked into a folder cannot get out by starting another program.
 
 ## How it is tested

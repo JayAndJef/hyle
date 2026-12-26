@@ -64,6 +64,9 @@ pub struct VectorRegisters {
     large: usize,
     /// What `XCR0` allows now. Not used with [`Way::Legacy`].
     allowed: u64,
+    /// Whether the registers that only AVX-512 has are clear. Then they stay so for as long as
+    /// `XCR0` does not allow them. Only used with [`Way::Avx512`].
+    is_clear: bool,
 }
 
 impl VectorRegisters {
@@ -79,6 +82,7 @@ impl VectorRegisters {
                 way: Way::Legacy,
                 large: 0,
                 allowed: 0,
+                is_clear: false,
             });
         }
         if part_end(2) != SMALL_BYTES {
@@ -99,6 +103,8 @@ impl VectorRegisters {
             way,
             large,
             allowed: 0,
+            // Whoever ran before may have used them.
+            is_clear: false,
         };
         // The firmware may have left any value.
         registers.allow(WITH_AVX);
@@ -180,11 +186,11 @@ impl VectorRegisters {
             return;
         }
         // A small Thread has saved nothing about AVX-512. The processor clears those
-        // registers, but only if it may use them now.
-        self.allow(match self.way {
-            Way::Avx512 => WITH_AVX_512,
-            Way::Avx | Way::Legacy => WITH_AVX,
-        });
+        // registers, but only if it may use them now. They need that only after a large
+        // Thread. Most often there is none, and then `XCR0` stays as it is.
+        let is_large = size == ThreadSize::Large;
+        let needs_all = self.way == Way::Avx512 && (is_large || !self.is_clear);
+        self.allow(if needs_all { WITH_AVX_512 } else { WITH_AVX });
         // SAFETY: as in `save`. The bytes come from `xsave` or are the first values. So
         // `mxcsr` has no reserved bit, and the header names only parts that `XCR0`
         // allows, which are all that any Thread can use.
@@ -192,10 +198,8 @@ impl VectorRegisters {
             asm!("xrstor64 [{}]", in(reg) from, in("eax") u32::MAX, in("edx") u32::MAX,
                 options(nostack, preserves_flags, readonly));
         };
-        self.allow(match size {
-            ThreadSize::Small => WITH_AVX,
-            ThreadSize::Large => WITH_AVX_512,
-        });
+        self.is_clear = !is_large;
+        self.allow(if is_large { WITH_AVX_512 } else { WITH_AVX });
     }
 
     /// Sets `XCR0`, which says what programs can use. In a virtual machine this is

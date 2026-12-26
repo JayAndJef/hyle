@@ -652,6 +652,8 @@ The cost: such a computer runs without limits for devices, and the kernel says w
 
 *Added in M11.*
 
+*There are no decisions 93 and 94.*
+
 ## 95. The kernel limits a device through the root program
 
 A driver writes addresses into the registers of its device. Without an IOMMU, a mistake there overwrites any RAM, so a driver has to be trusted like the kernel. With one, the root program makes a DeviceSpace for each driver and [maps its Pages there](../design/root.md#devices-that-the-kernel-limits). `init` only says who gets which device, because it starts the drivers and knows what they are for.
@@ -671,5 +673,30 @@ The cost is 12 Pages of RAM for each driver. They count without an IOMMU too, so
 The first range of each device lies at `0x1000_0000`, and each other one 16 KiB further, whatever its size. So nobody has to search for a free address, three PageTables are always enough, and the slots for the second capabilities follow from the same number. All of them fit into one CapTable of 16 KiB, because a program has at most 63 ranges.
 
 The physical address would do as well. But then the PageTables would depend on where the RAM lies: 63 ranges could need as many tables of the lowest level. And a driver that confuses the two kinds of addresses would seem to work, and fail on another computer.
+
+*Added in M11.*
+
+## 97. The processor forgets at each entry from an untrusted program
+
+An [untrusted program](../spec/untrusted-programs.md) can teach the processor wrong guesses, and find data that others have left in its buffers. The kernel could undo that at different moments:
+
+| Moment | What stays open |
+|---|---|
+| Only when another Thread runs | The kernel itself uses the guesses, and can read all RAM. On AMD's Zen 1 to 4, a program can choose where a `ret` of the kernel leads (SRSO), and automatic IBRS does not stop that. The buffers also keep what the kernel has read or written in a call |
+| The same, and the buffers at each return to an untrusted program | The buffers are clear, but the guesses in the kernel are still open |
+| **The same, and the guesses at each entry from an untrusted program** | Only what [the page](../spec/untrusted-programs.md) lists as not done |
+
+Linux replaces every `ret` in the kernel instead. That needs an option of the compiler that Rust offers only in unstable versions, and it does not help with the jumps on Zen 3.
+
+**The price** in a virtual computer with Zen 4, as `cargo xtask measure` shows it. The server has no mark:
+
+| | Without a mark | Untrusted |
+|---|---|---|
+| A call that returns at once | 2,523 cycles | 6,666 cycles |
+| Call and answer between two programs | 12,519 cycles, or 2.7 µs | 25,280 cycles, or 5.3 µs |
+
+Programs without a mark pay about 90 cycles for each entry: one `lfence` and a few cleared registers, because a wrong guess could otherwise leave out the forgetting. Linux protects itself from all programs alike. Between two programs, it forgets by default only if one of them has asked for it, and not because somebody else distrusts the other.
+
+The mark is on the Thread and not on the AddressSpace, because `kcore` chooses Threads and `start` can pass it on. So a program can have Threads with and without a mark. [Whoever starts them](../spec/untrusted-programs.md#the-mark) has to mark each one that needs it.
 
 *Added in M11.*

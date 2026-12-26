@@ -459,9 +459,9 @@ fn every_call_reaches_slots_of_other_tables() {
 #[test]
 fn unknown_numbers_are_refused() {
     let mut os = Os::boot();
-    // The two debug calls belong to another crate.
-    let debug = [0xd000, 0xd001];
-    let others = [0, 33, 1 << 32 | DELETE, u64::MAX];
+    // The three debug calls belong to another crate.
+    let debug = [0xd000, 0xd001, 0xd002];
+    let others = [0, 34, 1 << 32 | DELETE, u64::MAX];
     for number in debug.into_iter().chain(others) {
         os.fails(number, &[2, 3, 4, 5, 6], INVALID_CALL);
     }
@@ -599,7 +599,7 @@ fn a_caller_without_a_table_can_name_nothing() {
         os.fails(RETYPE, &[name, PAGE, 0, 1, name], EMPTY_SLOT);
     }
     os.fails(RETYPE, &[4, 10, 0, 1, 10], INVALID_TYPE);
-    os.fails(33, &[4], INVALID_CALL);
+    os.fails(34, &[4], INVALID_CALL);
 }
 
 // Calls that end their caller.

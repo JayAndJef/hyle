@@ -241,6 +241,8 @@ impl Window {
     /// Writes one byte.
     pub(crate) fn write_byte(&mut self, at: PhysAddr, value: u8) {
         let byte = self.locate(at, 1);
+        #[cfg(any(test, feature = "events"))]
+        self.note(events::Event::Write(at, 1));
         // SAFETY: `locate` checked that the byte is inside a block, which
         // the caller of `new` or `add` promised to be writable. Nothing else
         // accesses the byte meanwhile (point 2 of that promise).
@@ -437,6 +439,42 @@ impl Window {
     }
 }
 
+/// Returns `index` if it is less than `count`, and otherwise 0. For a number from a program that
+/// chooses a place in a table with `count` places, after it has been checked.
+///
+/// The processor can guess that a check succeeds, and work ahead with a number that is too
+/// large. What it then reads behind the end of the table leaves traces in the caches. There is
+/// no jump here, so there is nothing to guess. It is written in assembly, because the compiler
+/// knows what the check has found, and would remove the same steps in Rust.
+#[cfg_attr(
+    any(miri, kani, not(target_arch = "x86_64")),
+    expect(clippy::missing_const_for_fn, reason = "it is assembly elsewhere")
+)]
+pub(crate) fn limit(index: u64, count: u64) -> u64 {
+    // Miri and Kani know no guesses, and no assembly.
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
+    {
+        let limited;
+        // SAFETY: the instructions change only the two registers and the flags. The first one
+        // sets the carry flag if `index` is less than `count`. The second one then gives a
+        // number of ones only, and otherwise 0.
+        unsafe {
+            core::arch::asm!(
+                "cmp {index}, {count}",
+                "sbb {mask}, {mask}",
+                "and {index}, {mask}",
+                index = inlateout(reg) index => limited,
+                count = in(reg) count,
+                mask = out(reg) _,
+                options(pure, nomem, nostack),
+            );
+        };
+        limited
+    }
+    #[cfg(any(miri, kani, not(target_arch = "x86_64")))]
+    if index < count { index } else { 0 }
+}
+
 /// Writes the part of the processor's caches that contains this byte back to RAM.
 ///
 /// The instruction for it is ordered with all writes, also with later ones (Intel's manual
@@ -558,6 +596,24 @@ mod tests {
     use super::*;
 
     const START: PhysAddr = PhysAddr::new(0x10_0000);
+
+    #[test]
+    fn a_limited_number_stays_or_becomes_0() {
+        for count in [1, 2, 177, 1 << 32, 1 << 63, u64::MAX] {
+            for index in [0, 1, count / 2, count - 1] {
+                assert_eq!(
+                    limit(index, count),
+                    index.min(count - 1),
+                    "{index} of {count}"
+                );
+            }
+            for index in [count, count.saturating_add(1), u64::MAX] {
+                assert_eq!(limit(index, count), 0, "{index} of {count}");
+            }
+        }
+        assert_eq!(limit(0, 0), 0);
+        assert_eq!(limit(5, 0), 0);
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri makes the bytes unreadable instead")]

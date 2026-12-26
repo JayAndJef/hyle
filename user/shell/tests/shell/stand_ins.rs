@@ -114,6 +114,8 @@ pub struct FileServer<C: RootCalls> {
     pub refusal: Refusal,
     /// What was opened, in order.
     pub opened: Vec<(String, How)>,
+    /// The paths of these requests, as the client has written them.
+    pub written: Vec<String>,
 }
 
 type FilesRequest = Either<files::Request, streams::Request>;
@@ -180,7 +182,8 @@ impl<C: RootCalls> FileServer<C> {
         use files::{Answer, Request};
         Ok(match request {
             Request::Open { path, how } => {
-                let ends_with_slash = self.text(client, 0, path)?.ends_with('/');
+                let written = self.text(client, 0, path)?;
+                let ends_with_slash = written.ends_with('/');
                 let full = self.path(client, 0, path)?;
                 match self.kind(&full) {
                     Some(EntryKind::Folder) => return Err(IS_A_FOLDER),
@@ -202,6 +205,7 @@ impl<C: RootCalls> FileServer<C> {
                 let stream = self.last_stream;
                 self.users.add(client, stream)?;
                 self.opened.push((full.clone(), how));
+                self.written.push(written);
                 let open = OpenFile {
                     path: full,
                     position: 0,
@@ -651,6 +655,8 @@ pub struct Ran {
     pub services: Vec<(Name, Permission)>,
     /// Its current folder, as the file server tells it.
     pub folder: String,
+    /// Whether it had its mark when it began.
+    pub is_untrusted: bool,
 }
 
 /// The shell in a test.
@@ -788,11 +794,13 @@ impl<'w, 'a> World<'w, 'a> {
         let used = StartPage::used_size(bytes.first_chunk().unwrap()).unwrap();
         let page = StartPage::read(&bytes[..used]).unwrap();
         let words: Vec<String> = page.words().map(String::from).collect();
+        let is_untrusted = self.root.server().is_untrusted(number);
         let mut ran = Ran {
             words: words.clone(),
             streams: page.streams(),
             services: self.root.server().names(number).to_vec(),
             folder: String::new(),
+            is_untrusted,
         };
         let command = Command::new(self.network.root(number.get()), page.streams());
         // `quiet` asks nobody for anything.
@@ -1002,6 +1010,7 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         last_stream: 0,
         refusal: Refusal::default(),
         opened: Vec::new(),
+        written: Vec::new(),
     }));
     let mut users = Users::new();
     users.add(number(SHELL), terminal::INPUT).unwrap();

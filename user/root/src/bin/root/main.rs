@@ -119,7 +119,9 @@ fn make_service(
     memory.add_devices(info.devices.get(..devices).unwrap_or(&[]));
     let untypeds = u32::try_from(info.untyped_count).unwrap_or(0);
     let has_iommu = info.iommu != 0;
-    let machine = Real::new(archive, Rooms::new(places), untypeds, runs, has_iommu);
+    let can_protect = info.protection == 1;
+    let rooms = Rooms::new(places);
+    let machine = Real::new(archive, rooms, untypeds, runs, has_iommu, can_protect);
     (Service::new(programs, memory, machine, waiting), replies)
 }
 

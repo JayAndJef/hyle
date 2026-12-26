@@ -204,8 +204,22 @@ const CLOCK: &str = "locOS: the clock counts ";
 /// What the line about the registers ends with if programs can use AVX-512.
 const AVX_512: &str = "AVX and AVX-512";
 
-/// How long a boot of `ktest` may take before it counts as a hang.
-const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// How the kernel's line starts if it can protect others from untrusted programs. It goes on with
+/// whether the buffers must be cleared.
+pub const PROTECTED: &str = "locOS: untrusted programs are kept apart, and ";
+
+/// How the kernel's line starts if it cannot. The reason follows.
+pub const NOT_PROTECTED: &str = "locOS: no protection from untrusted programs: ";
+
+/// How a line of `ktest` starts that says whether the buffers were cleared.
+const TESTED: &str = "ktest: untrusted programs tested, and ";
+
+/// What the last line of `ktest` ends with if it could not test untrusted programs.
+const NOT_FORGETTING: &str = ", forgetting NOT TESTED (no protection)";
+
+/// How long a boot of `ktest` may take before it counts as a hang. The slowest one, a debug
+/// build with an IOMMU, takes about 50 seconds if this computer is busy.
+const TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long the whole system may take. In a debug build, each Page that a program uses for
 /// the first time takes about a thousandth of a second, and `init` uses all of them twice. That is
@@ -535,14 +549,7 @@ pub fn boot_all() -> Result<String> {
         boot_once(&iso, pc(ktest, cpu), &ktest.passes(cpu.report()))
             .map_err(|reason| format!("without {name}: {reason}"))?;
     }
-    let avx_512 = match missing_for_avx_512() {
-        None => {
-            boot_once(&iso, pc(ktest, Cpu::Host), &ktest.passes(Some(AVX_512)))
-                .map_err(|reason| format!("with AVX-512: {reason}"))?;
-            "with AVX-512 on this computer's processor".to_owned()
-        }
-        Some(reason) => format!("AVX-512 and a steady clock NOT TESTED ({reason})"),
-    };
+    let host = boot_on_host()?;
 
     let stopped = |program, start, end, cpu: Cpu, registers| {
         let expected = Expected {
@@ -571,23 +578,85 @@ pub fn boot_all() -> Result<String> {
     let count = FORBIDDEN.len();
     Ok(format!(
         "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
-         IOMMUs of AMD and Intel, and one that refuses all devices, in both builds; without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
+         IOMMUs of AMD and Intel, and one that refuses all devices, in both builds; without AVX and without XSAVE; {host}; {count} forbidden programs stopped; \
          the test of the root program in both builds"
     ))
 }
 
-/// Boots the test of the root program, and once more on this computer's processor if that has AVX-512.
+/// Boots `ktest` in both builds on this computer's processor. Only there can untrusted programs
+/// be tested, and AVX-512 and a steady clock, as far as this processor has them. Returns what was
+/// tested and what was not.
+fn boot_on_host() -> Result<String> {
+    if !has_kvm() {
+        return Ok(
+            "this computer's processor NOT TESTED (/dev/kvm cannot be used), so neither AVX-512, \
+             nor a steady clock, nor the forgetting for untrusted programs"
+                .to_owned(),
+        );
+    }
+    let ktest = Image::KTEST;
+    let missing = missing_for_avx_512();
+    let registers = missing.is_none().then_some(AVX_512);
+    let mut protection = String::new();
+    for build in [Build::Debug, Build::Release] {
+        let iso = build_iso(ktest, build)?;
+        boot_once(&iso, pc(ktest, Cpu::Host), &ktest.passes(registers)).map_err(|reason| {
+            let name = build.name();
+            format!("{name} build, on this computer's processor: {reason}")
+        })?;
+        protection = match reason_against(&read_serial(&serial_log()?)) {
+            None => "with untrusted programs".to_owned(),
+            Some(reason) => format!("the forgetting for untrusted programs NOT TESTED ({reason})"),
+        };
+    }
+    let avx_512 = missing.map_or_else(
+        || "with AVX-512".to_owned(),
+        |reason| format!("AVX-512 NOT TESTED ({reason})"),
+    );
+    Ok(format!(
+        "on this computer's processor in both builds: {avx_512}, {protection}"
+    ))
+}
+
+/// Returns why the kernel cannot protect others from untrusted programs, if it says so. `text`
+/// is all that it has printed.
+fn reason_against(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.trim_end().strip_prefix(NOT_PROTECTED))
+}
+
+/// Checks that `ktest` has tested untrusted programs if the kernel allows them, and that both say
+/// the same about the buffers. The kernel alone knows whether this processor needs that.
+/// `last` is the last line of `ktest`.
+fn check_forgetting(text: &str, last: &str) -> Result {
+    let of_kernel = text.lines().find_map(|line| line.strip_prefix(PROTECTED));
+    let of_ktest = text.lines().find_map(|line| line.strip_prefix(TESTED));
+    let was_tested = !last.ends_with(NOT_FORGETTING);
+    match (of_kernel, reason_against(text)) {
+        (Some(kernel), None) if was_tested && of_ktest == Some(kernel) => Ok(()),
+        (None, Some(_)) if !was_tested && of_ktest.is_none() => Ok(()),
+        (kernel, reason) => Err(format!(
+            "the kernel says {:?} about untrusted programs, and `ktest` says {of_ktest:?}, \
+             and at the end {last:?}",
+            kernel.or(reason)
+        )),
+    }
+}
+
+/// Boots the test of the root program, and once more on this computer's processor if we may use it.
+/// Only there can it try AVX-512 and untrusted programs.
 fn boot_system(build: Build) -> Result {
     boot(1, Image::SystemTest, build, pc(Image::SystemTest, Cpu::Max))?;
-    if missing_for_avx_512().is_none() {
+    if has_kvm() {
         let _lock = lock()?;
         let iso = build_iso(Image::SystemTest, build)?;
+        let registers = missing_for_avx_512().is_none().then_some(AVX_512);
         boot_once(
             &iso,
             pc(Image::SystemTest, Cpu::Host),
-            &Image::SystemTest.passes(Some(AVX_512)),
+            &Image::SystemTest.passes(registers),
         )
-        .map_err(|reason| format!("with AVX-512: {reason}"))?;
+        .map_err(|reason| format!("on this computer's processor: {reason}"))?;
     }
     Ok(())
 }
@@ -894,17 +963,20 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         }
     };
     let text = read_serial(&serial);
-    let is_expected =
-        |line: &str| line.starts_with(expected.start) && line.ends_with(&expected.end);
+    let is_expected = |line: &&str| {
+        let end = line.strip_suffix(NOT_FORGETTING).unwrap_or(line);
+        line.starts_with(expected.start) && end.ends_with(&expected.end)
+    };
     let code = status.and_then(|status| status.code());
     let is_code_right = expected.code.is_none() || code == expected.code;
-    if is_code_right && text.lines().any(is_expected) {
+    if is_code_right && let Some(last) = text.lines().find(is_expected) {
         if expected.has_log_server {
             check_lines(&text)
                 .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
         }
         if expected.end == computer.iommu.end_of_ktest() {
             check_blocked(&text, computer.iommu)
+                .and_then(|()| check_forgetting(&text, last))
                 .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
         }
         let clock = computer.cpu.clock();
@@ -1363,8 +1435,9 @@ mod tests {
     use archive::Archive;
 
     use super::{
-        Computer, Cpu, Image, Iommu, check_blocked, check_lines, files_for_ktest,
-        has_steady_counter, init_has_ended, pc,
+        Computer, Cpu, Image, Iommu, NOT_FORGETTING, NOT_PROTECTED, PROTECTED, TESTED,
+        check_blocked, check_forgetting, check_lines, files_for_ktest, has_steady_counter,
+        init_has_ended, pc, reason_against,
     };
 
     #[test]
@@ -1444,6 +1517,39 @@ mod tests {
         // The kernel must have used the kind that the computer has.
         assert!(check_blocked(&printed(device), Iommu::Amd).is_err());
         assert!(check_blocked(&printed_with_iommu(), Iommu::Intel).is_err());
+    }
+
+    /// A boot counts only if `ktest` has tested all that the kernel allows.
+    #[test]
+    fn what_ktest_says_about_untrusted_programs_is_checked() {
+        let last = "ktest: passed without an IOMMU";
+        let not_tested = format!("{last}{NOT_FORGETTING}");
+        let refused = format!("{NOT_PROTECTED}unknown processor\n");
+        assert_eq!(reason_against(&refused), Some("unknown processor"));
+        assert!(check_forgetting(&refused, &not_tested).is_ok());
+        assert!(check_forgetting(&refused, last).is_err());
+        for buffers in ["buffers are cleared", "buffers need no clearing"] {
+            let kernel = format!("{PROTECTED}{buffers}\n");
+            assert_eq!(reason_against(&kernel), None);
+            assert!(check_forgetting(&kernel, last).is_err());
+            let both = format!("{kernel}{TESTED}{buffers}\n");
+            assert!(check_forgetting(&both, last).is_ok());
+            assert!(check_forgetting(&both, &not_tested).is_err());
+            let other = format!("{kernel}{TESTED}buffers\n");
+            assert!(check_forgetting(&other, last).is_err());
+        }
+        // The kernel must say something.
+        assert!(check_forgetting("", last).is_err());
+        assert!(check_forgetting("", &not_tested).is_err());
+    }
+
+    /// These lines are those of the specification.
+    #[test]
+    fn the_kernel_uses_the_lines_of_the_specification() {
+        let page = include_str!("../../docs/spec/untrusted-programs.md");
+        for line in [PROTECTED, NOT_PROTECTED] {
+            assert!(page.contains(line), "{line}");
+        }
     }
 
     /// `ktest` says what kind of computer it was, and one kind must not pass for another.

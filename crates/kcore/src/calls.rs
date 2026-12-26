@@ -8,7 +8,7 @@
 //! some of them again, because it can also be called directly.
 //!
 //! The core never touches a device. So [`handle`] returns what the `kernel` crate
-//! must still do for a call about one. The two debug calls are only about hardware,
+//! must still do for a call about one. The debug calls are only about hardware,
 //! so the `kernel` crate handles them alone.
 
 use abi::{Error, SlotName};
@@ -17,10 +17,14 @@ use crate::addr::ProgramAddr;
 use crate::cap::{ObjectType, Rights};
 use crate::device::{DeviceWork, PortSize, check_range_count};
 use crate::machine::REGISTERS;
+use crate::mem::limit;
 use crate::ops::{Budget, Core, Count, Progress, check_attach_index};
 use crate::share::Amount;
 use crate::slot::SlotAddr;
 use crate::thread::Priority;
+
+/// The first number after those of all calls that the core handles.
+const NUMBERS: u64 = abi::number::DISTRUST + 1;
 
 /// What the kernel does after a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +85,7 @@ fn register(registers: &[u64; REGISTERS], position: usize) -> u64 {
 /// [`Outcome::NotCurrent`], whether the call finished, failed or has to run
 /// again. The same goes for a call without a current Thread.
 ///
-/// An unknown number gives `InvalidCall`, and so do the two debug calls.
+/// An unknown number gives `InvalidCall`, and so do the debug calls.
 ///
 /// This leaves out what the kernel must do for a call about a device. Only
 /// [`handle`] returns that.
@@ -102,6 +106,11 @@ fn carry_out(
 ) -> (Outcome, Option<DeviceWork>) {
     let format = core.machine().registers;
     let number = register(registers, format.number);
+    if number >= NUMBERS {
+        return (Outcome::Return(Error::InvalidCall.number()), None);
+    }
+    // The compiler can make tables of places in the code from the numbers.
+    let number = limit(number, NUMBERS);
     let mut arguments = [0; 5];
     for (argument, position) in arguments.iter_mut().zip(format.arguments) {
         *argument = register(registers, position);
@@ -166,6 +175,7 @@ fn call_in_one_run(core: &mut Core, number: u64, arguments: [u64; 5]) -> Result<
         abi::number::USE_SHARE => use_share(core, arguments),
         abi::number::TIME_USED => time_used(core, arguments),
         abi::number::CONNECT_DEVICE => connect_device(core, arguments),
+        abi::number::DISTRUST => distrust(core, arguments),
         abi::number::YIELD => {
             core.yield_now();
             Ok(())
@@ -397,6 +407,13 @@ fn stop(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     core.stop(thread)
 }
 
+/// `distrust(thread)`
+fn distrust(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
+    let [thread, _, _, _, _] = arguments;
+    let thread = core.find(SlotName::from_raw(thread))?;
+    core.distrust(thread)
+}
+
 /// `narrow(source, target, first, count)`
 fn narrow(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
     let [source, target, first, count, _] = arguments;
@@ -463,12 +480,18 @@ fn set_timer(core: &mut Core, arguments: [u64; 5]) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use super::*;
     use crate::addr::PhysAddr;
     use crate::cap::{Cap, ThreadSize};
     use crate::invariants::check_running;
     use crate::machine::PROGRAM_END;
+    use crate::ops::Protect;
     use crate::testing::{Charge, MACHINE, Numbers, Program, SHARES, steps, with_program};
+    use crate::thread::State;
     use abi::number;
 
     /// Where the instruction after the `syscall` is.
@@ -646,6 +669,10 @@ mod tests {
                 (number::SET_REGISTERS, [2, 0, 0, 0], Error::NotStopped),
                 (number::START, [50, 0, 0, 0], Error::EmptySlot),
                 (number::START, [10, 0, 0, 0], Error::WrongKind),
+                (number::DISTRUST, [99, 0, 0, 0], Error::InvalidSlot),
+                (number::DISTRUST, [50, 0, 0, 0], Error::EmptySlot),
+                (number::DISTRUST, [10, 0, 0, 0], Error::WrongKind),
+                (number::DISTRUST, [2, 0, 0, 0], Error::NotStopped),
                 (number::STOP, [50, 0, 0, 0], Error::EmptySlot),
                 (number::STOP, [10, 0, 0, 0], Error::WrongKind),
             ] {
@@ -724,7 +751,7 @@ mod tests {
                 number::REVOKE if self.below(4) != 0 => [5 + self.below(15), 0, 0, 0, 0],
                 number::REVOKE => [4, 0, 0, 0, 0],
                 number::DELETE => [full, 0, 0, 0, 0],
-                number::STOP => [thread, 0, 0, 0, 0],
+                number::STOP | number::DISTRUST => [thread, 0, 0, 0, 0],
                 number::MAP_PAGE => [page, 3, address, self.one_of(&[1, 3, 5, 7]), 0],
                 number::MAP_TABLE => [table, 3, address, 0, 0],
                 number::ATTACH => {
@@ -744,7 +771,9 @@ mod tests {
     }
 
     /// The calls that a random sequence makes.
-    const CHOSEN: [u64; 17] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 29, 30, 31];
+    const CHOSEN: [u64; 18] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 29, 30, 31, 33,
+    ];
 
     /// Two addresses in tables of boot, and three that need more tables.
     const ADDRESSES: [u64; 5] = [0x3000, 0x4000, 1 << 21, 1 << 40, (1 << 40) + 0x1000];
@@ -778,26 +807,98 @@ mod tests {
             && program.core.schedule().is_some()
     }
 
+    /// Who is untrusted, and who ran last, without a look at what the core says.
+    #[derive(Default)]
+    struct Marks {
+        /// The Threads with a mark.
+        marked: Vec<PhysAddr>,
+        /// The one that ran last, if it still exists.
+        last: Option<PhysAddr>,
+    }
+
+    impl Marks {
+        /// Returns the Thread that this call would mark, if it succeeds.
+        fn candidate(&self, program: &Program, call: (u64, [u64; 5])) -> Option<PhysAddr> {
+            let (number, [slot, ..]) = call;
+            let slot = program.core.slot(program.table, slot).ok()?;
+            let thread = program.core.thread(slot).ok()?;
+            let mem = program.core.mem();
+            let is_stopped = crate::thread::load_state(mem, thread) == State::Stopped;
+            let is_caller_marked = self.marked.contains(&program.core.current()?);
+            let is_marked = match number {
+                number::DISTRUST => is_stopped,
+                number::START => is_caller_marked && is_stopped,
+                number::ATTACH => is_caller_marked,
+                _ => false,
+            };
+            is_marked.then_some(thread)
+        }
+
+        /// Forgets the Threads that exist no more.
+        fn forget_dead(&mut self, program: &Program) {
+            let live: Vec<PhysAddr> = (1..64)
+                .filter_map(|slot| program.core.thread(program.slot(slot)).ok())
+                .collect();
+            self.marked.retain(|thread| live.contains(thread));
+            self.last = self.last.filter(|thread| live.contains(thread));
+        }
+
+        /// Checks who has a mark.
+        fn check(&self, program: &Program) {
+            for slot in 1..64 {
+                if let Ok(thread) = program.core.thread(program.slot(slot)) {
+                    let is_marked = crate::thread::is_marked(program.core.mem(), thread);
+                    assert_eq!(is_marked, self.marked.contains(&thread), "{thread:?}");
+                }
+            }
+        }
+
+        /// Returns what the kernel must do for the Thread that runs now.
+        fn next(&mut self, program: &Program) -> Protect {
+            let Some(thread) = program.core.current() else {
+                return Protect {
+                    forget: false,
+                    is_marked: false,
+                };
+            };
+            let is_marked = self.marked.contains(&thread);
+            let is_same = self.last.replace(thread) == Some(thread);
+            Protect {
+                forget: is_marked && !is_same,
+                is_marked,
+            }
+        }
+    }
+
     /// Makes calls as a kernel does, and checks after each run that the rules
     /// hold, also rule 22: whenever a mapping goes away, the core says so. Counts
     /// the calls that succeeded in `successes`, by their number.
     ///
     /// An unfinished call is made again, perhaps by another Thread.
-    fn run_random_calls(seed: u64, calls: u32, successes: &mut [u32; 32]) {
+    fn run_random_calls(seed: u64, calls: u32, successes: &mut [u32; 34]) {
         with_program(|mut program| {
             program.add_shares();
             let mut numbers = Numbers(seed);
             let top = program.object(3).raw();
             let mut call = numbers.call(&program);
+            let mut marks = Marks::default();
             for _ in 0..calls {
                 let before = mappings(&program, top);
                 let (number, arguments) = call;
                 let budget = u32::try_from(1 + numbers.below(80)).unwrap();
                 let caller = program.core.current();
+                // Few Threads would get both by chance, and only those can start.
+                if number == number::START && numbers.below(2) == 0 {
+                    let [thread, space] = [arguments[0], 3].map(|index| program.slot(index));
+                    let _ = program.core.attach(thread, 1, program.table);
+                    let _ = program.core.attach(thread, 2, space);
+                }
+                let candidate = marks.candidate(&program, call);
                 handle_call(&mut program, number, arguments, budget);
                 let is_finished = caller != program.core.current() || result(&program).1 == NEXT;
                 if caller == program.core.current() && result(&program) == (0, NEXT) {
                     successes[usize::try_from(number).unwrap()] += 1;
+                    marks.marked.extend(candidate);
                 }
                 let flush = program.core.take_flush();
                 let after = mappings(&program, top);
@@ -807,6 +908,7 @@ mod tests {
                 let most = numbers.one_of(&[400, 400, 400, 12_000]);
                 program.core.charge(numbers.below(most));
                 let _ = program.core.sweep(&mut steps(1));
+                marks.forget_dead(&program);
                 // A Thread without a table can make no call that does anything.
                 while program.core.schedule().is_some()
                     && program.core.find(SlotName::own(1)).is_err()
@@ -817,9 +919,23 @@ mod tests {
                     assert_eq!(program.broken_rule(), None, "{number} {arguments:?}");
                 }
                 assert_eq!(check_running(&program.core), Ok(()));
-                if program.core.current().is_none() && !restart(&mut program) {
-                    return;
+                if program.core.current().is_none() {
+                    // Sometimes the first Thread goes on with a mark, and can pass it on.
+                    let first = program.slot(2);
+                    if numbers.below(4) == 0 && program.core.distrust(first).is_ok() {
+                        marks.marked.push(program.object(2));
+                    }
+                    if !restart(&mut program) {
+                        return;
+                    }
                 }
+                marks.check(&program);
+                let expected = marks.next(&program);
+                assert_eq!(
+                    program.core.protect_next(),
+                    expected,
+                    "{number} {arguments:?}"
+                );
                 if is_finished {
                     call = numbers.call(&program);
                 }
@@ -829,7 +945,7 @@ mod tests {
 
     #[test]
     fn random_calls_keep_the_rules() {
-        let mut successes = [0; 32];
+        let mut successes = [0; 34];
         let (seeds, calls) = if cfg!(miri) { (1, 12) } else { (80, 60) };
         for seed in 1..=seeds {
             run_random_calls(0x9e37_79b9_7f4a_7c15 ^ seed, calls, &mut successes);

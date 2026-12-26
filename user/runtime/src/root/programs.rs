@@ -20,6 +20,21 @@ use crate::slots::FreeSlots;
 /// An answer to another request than the one that was sent. Decoding never lets one through.
 const OTHER_ANSWER: Failure = Failure::Malformed;
 
+/// Why a new program is not [marked](Root::mark_untrusted) as untrusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkError {
+    /// The kernel cannot protect others from untrusted programs on this processor.
+    NoProtection,
+    /// The root program has refused for another reason.
+    Failed(Failure),
+}
+
+impl From<Failure> for MarkError {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
 impl Root {
     /// Ends this program. Its creator gets `code`, and 0 means success.
     ///
@@ -837,6 +852,63 @@ impl<C: RootCalls> Root<C> {
         let program = program.get();
         match self.connection.ask(&Request::TimeOf { program })? {
             Answer::TimeOf { time } => Ok(time),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Marks a new program as untrusted, and with it each program that it will create. Nothing
+    /// takes the mark away, and doing it twice changes nothing.
+    ///
+    /// If this fails, the program has no mark. [`stop`](Self::stop) it then, and do not
+    /// [`begin`](Self::begin) it.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more.
+    /// - [`MarkError::NoProtection`] if the kernel cannot protect others from untrusted programs
+    ///   on this processor.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use protocol::memory::Limit;
+    /// use protocol::programs::Priority;
+    /// use runtime::root::{MarkError, Root};
+    ///
+    /// let root = Root::new();
+    /// let limit = Limit::new(100).unwrap();
+    /// let program = root.create(limit, Priority::new(5).unwrap(), false)?;
+    /// if root.mark_untrusted(program) == Err(MarkError::NoProtection) {
+    ///     root.stop(program)?;
+    /// }
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn mark_untrusted(&self, program: ProgramNumber) -> Result<(), MarkError> {
+        let not_found = Failure::Error(Error::NotFound);
+        let number = program.get();
+        match self.done(&Request::MarkUntrusted { program: number }) {
+            Err(failure) if failure == not_found => {}
+            other => return other.map_err(MarkError::Failed),
+        }
+        // This has two reasons, and only one of them is about the program. For a new program of
+        // this one, `wait` fails at once with `NotAllowed`. Otherwise it fails with `NotFound`,
+        // like the first request, so it never waits.
+        match self.wait(program) {
+            Err(Failure::Error(Error::NotAllowed)) => Err(MarkError::NoProtection),
+            _ => Err(MarkError::Failed(not_found)),
+        }
+    }
+
+    /// Returns whether a program is untrusted.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotAllowed`] if this program may not look at others.
+    /// - [`Error::NotFound`] if there is no such program.
+    pub fn is_untrusted(&self, program: ProgramNumber) -> Result<bool, Failure> {
+        let program = program.get();
+        match self.connection.ask(&Request::IsUntrusted { program })? {
+            Answer::IsUntrusted { is_untrusted } => Ok(is_untrusted),
             _ => Err(OTHER_ANSWER),
         }
     }

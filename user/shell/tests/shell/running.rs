@@ -256,6 +256,122 @@ fn what_a_program_gets() {
     });
 }
 
+/// Puts copies of some programs from `/bin` into `/home`, and one that `/bin` does not have.
+fn add_copies(world: &World<'_, '_>) {
+    let mut files = world.files.server();
+    files.tree.insert("home/bin".into(), None);
+    for path in ["cat", "code", "own", "work/cat", "bin/cat"] {
+        files.tree.insert(format!("home/{path}"), Some(program()));
+    }
+}
+
+#[test]
+fn a_program_is_untrusted_if_its_file_is_not_in_bin() {
+    with_shell(|world, shell| {
+        add_copies(world);
+        for (folder, name, is_untrusted) in [
+            ("~", "cat", false),
+            ("~", "/bin/cat", false),
+            ("~", "/bin/../bin/cat", false),
+            ("~", "../bin/./cat", false),
+            ("~", "/home/work/../../bin//cat", false),
+            ("/", "bin/cat", false),
+            ("/bin", "./cat", false),
+            ("/bin/folder", "../cat", false),
+            // Copies, which have the same name and the same content.
+            ("~", "./cat", true),
+            ("~", "~/cat", true),
+            ("~", "/bin/../home/cat", true),
+            ("~", "/bin/folder/../../home/work/cat", true),
+            ("/bin", "../home/cat", true),
+            // This path only looks like one in `/bin`.
+            ("~", "bin/cat", true),
+            ("~", "./own", true),
+            // The name alone always means the file in `/bin`.
+            ("~/work", "cat", false),
+            ("~/work", "./cat", true),
+        ] {
+            let line = format!("cd {folder}; {name} < ~/a.txt");
+            let printed = if name == "./own" { "" } else { "one\n" };
+            assert_eq!(run(world, shell, &line), (printed.into(), 0), "{line}");
+            let ran = world.ran.borrow().last().unwrap().clone();
+            assert_eq!(ran.words, [name.replace('~', "/home")]);
+            assert_eq!(ran.is_untrusted, is_untrusted, "{line}");
+        }
+    });
+}
+
+#[test]
+fn without_protection_an_untrusted_program_does_not_start() {
+    with_shell(|world, shell| {
+        add_copies(world);
+        world.root.server().lack_protection();
+        let why = "untrusted, and this processor offers no protection";
+        for (line, printed, result) in [
+            ("./code 7", format!("./code: {why}\n"), 126),
+            ("~/code 7; echo $?", format!("/home/code: {why}\n126\n"), 0),
+            ("./code 0 && echo no", format!("./code: {why}\n"), 126),
+            ("./code 0 || echo yes", format!("./code: {why}\nyes\n"), 0),
+            // The redirections have happened before.
+            ("./cat < a.txt > new", format!("./cat: {why}\n"), 126),
+            ("cat < new", String::new(), 0),
+            // Other reasons count first.
+            ("./a.txt", "./a.txt: is not a program\n".into(), 126),
+            ("./none", "./none: not found\n".into(), 127),
+            ("./work", "./work: is a folder\n".into(), 126),
+        ] {
+            assert_eq!(run(world, shell, line), (printed, result), "{line}");
+        }
+        // Only the programs of `/bin` have run. `echo` is built in.
+        let ran = world.ran.borrow().clone();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].words, ["cat"]);
+        // All others run as always, however their path is written.
+        for line in ["code 7", "/bin/../bin/code 7", "cd /bin; ./code 7"] {
+            assert_eq!(run(world, shell, line), (String::new(), 7), "{line}");
+        }
+    });
+}
+
+/// Somebody can move a folder after the shell has compared the two files. Then the path of the
+/// command leads somewhere else, and only the one in `/bin` still leads to the trusted file.
+#[test]
+fn a_trusted_program_is_read_from_bin() {
+    with_shell(|world, shell| {
+        add_copies(world);
+        for (command, read) in [
+            ("../bin/code", "/bin/code"),
+            ("/home/work/../../bin/ps", "/bin/ps"),
+            ("code", "/bin/code"),
+            ("./code", "./code"),
+        ] {
+            world.files.server().written.clear();
+            shell.run_line(&format!("{command} 0"));
+            assert_eq!(world.files.server().written, [read], "{command}");
+        }
+    });
+}
+
+/// If the shell cannot find out whether a file is the one in `/bin`, the program is untrusted.
+#[test]
+fn a_program_is_trusted_only_if_the_shell_is_sure() {
+    let mut marks = Vec::new();
+    for count in 0..12 {
+        with_shell(|world, shell| {
+            run(world, shell, "code 0");
+            world.files.server().refusal = Refusal::after(count, Error::LimitReached);
+            shell.run_line("../bin/code 0");
+            world.files.server().refusal = Refusal::default();
+            let ran = world.ran.borrow();
+            marks.extend(ran.get(1).map(|ran| ran.is_untrusted));
+        });
+    }
+    // Only one of these requests asks for the file in `/bin`.
+    let untrusted = marks.iter().filter(|mark| **mark).count();
+    assert_eq!(untrusted, 1, "{marks:?}");
+    assert!(marks.len() > 1, "{marks:?}");
+}
+
 #[test]
 fn the_terminal_reads_by_lines_while_a_program_runs() {
     with_shell(|world, shell| {
@@ -396,6 +512,14 @@ fn after_every_error_nothing_is_left_of_a_pipeline() {
     fail_everywhere("print a 2> e | cat | none 2>> e | lines > out; code 5", 4);
 }
 
+/// The same for untrusted programs. None of them may ever run without its mark.
+#[test]
+fn after_every_error_no_untrusted_program_runs_without_its_mark() {
+    let line =
+        "work/cat < a.txt > out; print a 2> e | work/cat | none 2>> e | lines > out; ./code 5";
+    fail_everywhere(line, 5);
+}
+
 /// Runs a line, which ends with `code 5`, again and again, and lets another request fail each
 /// time. `programs` is how many the line starts.
 fn fail_everywhere(line: &str, programs: usize) {
@@ -405,6 +529,7 @@ fn fail_everywhere(line: &str, programs: usize) {
         for count in 0.. {
             let mut is_over = false;
             with_shell(|world, shell| {
+                add_copies(world);
                 // The shell has its buffers already.
                 run(world, shell, "cat < a.txt > first");
                 world.printed();
@@ -416,6 +541,9 @@ fn fail_everywhere(line: &str, programs: usize) {
                     _ => world.terminal.server().refusal = Refusal::after(count, error),
                 }
                 assert_eq!(shell.run_line(line), None);
+                for ran in &*world.ran.borrow() {
+                    assert_eq!(ran.is_untrusted, ran.words[0].contains('/'), "{ran:?}");
+                }
                 // Ending a program also sends an `Exit` that comes too late, and that the
                 // stand-in does not count.
                 let mut ended = Vec::new();

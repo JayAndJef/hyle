@@ -11,6 +11,7 @@ pub mod iommu;
 pub mod paging;
 pub mod pic;
 pub mod port;
+pub mod protection;
 pub mod serial;
 pub mod stacks;
 pub mod tables;

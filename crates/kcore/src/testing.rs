@@ -81,6 +81,7 @@ pub(crate) const MACHINE: Machine = Machine {
     turn: 1000,
     message_address: 0xfee0_3000,
     first_vector: 64,
+    can_protect: true,
 };
 
 /// What the core knows about the IOMMUs in [`with_iommu`].

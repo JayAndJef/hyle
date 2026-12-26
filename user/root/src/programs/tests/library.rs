@@ -173,7 +173,7 @@ impl<'a> Real<'a> {
         Self {
             programs,
             memory,
-            machine: Fake::new(ram, computer.avx512),
+            machine: Fake::new(ram, computer.avx512, computer.protects),
             answers: Loop::default(),
         }
     }
@@ -365,6 +365,7 @@ struct Thread {
     started: Option<(u64, u64, u64)>,
     /// Its share of the processor's time.
     share: Option<u64>,
+    is_untrusted: bool,
 }
 
 /// What is made in a frame that belongs to the process server.
@@ -378,6 +379,7 @@ enum Block {
 #[derive(Debug)]
 struct Fake {
     avx512: bool,
+    protects: bool,
     /// What the memory server has made.
     ram: Ram,
     /// The program at each place, also if only a part of it is left.
@@ -409,9 +411,10 @@ struct Fake {
 }
 
 impl Fake {
-    fn new(ram: Ram, avx512: bool) -> Self {
+    fn new(ram: Ram, avx512: bool, protects: bool) -> Self {
         Self {
             avx512,
+            protects,
             ram,
             numbers: BTreeMap::new(),
             used_numbers: BTreeSet::new(),
@@ -453,6 +456,7 @@ impl Fake {
                 avx512: thread.new.avx512,
                 started: thread.started,
                 share: thread.share,
+                is_untrusted: thread.is_untrusted,
             };
             seen.threads.insert(number(place), thread);
         }
@@ -563,6 +567,10 @@ impl ProgramMachine for Fake {
         self.avx512
     }
 
+    fn can_protect(&self) -> bool {
+        self.protects
+    }
+
     fn make_thread(&mut self, frame: Frame, place: Place, thread: NewThread) {
         let place = place.index();
         self.make(frame, Block::Thread(place));
@@ -574,8 +582,17 @@ impl ProgramMachine for Fake {
             new: thread,
             started: None,
             share: None,
+            is_untrusted: false,
         };
         assert_eq!(self.threads.insert(place, thread), None);
+    }
+
+    fn distrust(&mut self, place: Place) {
+        assert!(self.protects, "NoProtection");
+        let thread = self.threads.get_mut(&place.index()).unwrap();
+        assert_eq!(thread.started, None, "NotStopped");
+        assert!(!thread.is_untrusted, "it has its mark already");
+        thread.is_untrusted = true;
     }
 
     fn give_root(&mut self, place: Place, number: ProgramNumber) {
@@ -920,6 +937,7 @@ fn check_notes(real: &Real) {
             let share = program.share.map(ShareNumber::get);
             let is_new = program.state == State::New;
             assert_eq!(thread.share, share.filter(|_| !is_new));
+            assert_eq!(thread.is_untrusted, program.is_untrusted, "{number}");
         }
         let given = programs.shares.iter();
         let mut own = given.filter(|(_, given)| given.owner == program.number);

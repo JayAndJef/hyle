@@ -5,6 +5,7 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
+use crate::mem::limit;
 use crate::slot::{SlotAddr, decode_link, decode_mapping, encode_link, encode_mapping};
 
 /// What the holder of a capability may do with the object. The meaning depends
@@ -130,6 +131,9 @@ pub enum ObjectType {
 }
 
 impl ObjectType {
+    /// How many type numbers there are.
+    const COUNT: u64 = 10;
+
     /// The smallest Untyped: 64 bytes.
     pub const MIN_UNTYPED_BITS: u8 = 6;
 
@@ -155,7 +159,11 @@ impl ObjectType {
                 .and_then(SizeBits::new)
                 .ok_or(Error::InvalidSize)
         };
-        let fixed = match kind {
+        if kind >= Self::COUNT {
+            return Err(Error::InvalidType);
+        }
+        // The compiler can make a table of places in the code from this.
+        let fixed = match limit(kind, Self::COUNT) {
             0 => return sized(Self::MIN_UNTYPED_BITS).map(Self::Untyped),
             1 => return sized(Self::MIN_CAP_TABLE_BITS).map(Self::CapTable),
             2 => {

@@ -105,6 +105,9 @@ pub(crate) struct Watched {
     /// The Thread whose vector registers the processor holds, if any (rule 26 of the
     /// invariants).
     pub owner: Option<PhysAddr>,
+    /// The last Thread that a program ran in, if it still exists. The processor has learned
+    /// from no other one since. Not set if nobody has run yet.
+    pub last: Option<PhysAddr>,
     /// Whether the processor may remember an entry that was cleared, or a table
     /// that is finished (rule 22 of the invariants).
     pub flush: bool,
@@ -123,6 +126,7 @@ impl Watched {
             dying: DyingList::EMPTY,
             threads: Scheduler::new(machine),
             owner: None,
+            last: None,
             flush: false,
             flush_devices: false,
             has_iommus: machine.iommu.is_some(),
@@ -141,6 +145,14 @@ impl Watched {
     /// for something else.
     pub(crate) const fn has_old_translations(&self) -> bool {
         self.flush || self.flush_devices
+    }
+
+    /// Forgets that this Thread was the last one that ran, if it was. Another object can get
+    /// its address, also a new Thread.
+    pub(crate) fn forget_last(&mut self, thread: PhysAddr) {
+        if self.last == Some(thread) {
+            self.last = None;
+        }
     }
 
     /// Forgets that the processor holds the vector registers of this Thread, if it
@@ -331,6 +343,7 @@ fn start_dying(
     if matches!(container, Container::Thread(_)) {
         watched.threads.stop(mem, object);
         watched.forget_owner(object);
+        watched.forget_last(object);
     }
     let cap = Cap::Dying {
         container,

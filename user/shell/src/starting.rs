@@ -8,7 +8,7 @@ use protocol::memory::{Limit, PAGE_SIZE};
 use protocol::programs::{Permission, Priority};
 use protocol::start_page::Streams;
 use protocol::{Error, Failure, Name, ProgramNumber, clock, pipes, power};
-use runtime::root::{Loaded, RootCalls, Settings, StartError};
+use runtime::root::{Loaded, MarkError, RootCalls, Settings, StartError};
 
 use crate::PROGRAMS;
 use crate::ending::Problem;
@@ -29,11 +29,11 @@ enum Extra {
     Power,
 }
 
-/// Which files these are.
+/// Which files these are, by their names in `/bin`.
 const EXTRAS: [(&str, Extra); 3] = [
-    ("/bin/ps", Extra::Inspect),
-    ("/bin/free", Extra::Inspect),
-    ("/bin/reboot", Extra::Power),
+    ("ps", Extra::Inspect),
+    ("free", Extra::Inspect),
+    ("reboot", Extra::Power),
 ];
 
 /// How much memory each program of a pipeline gets.
@@ -78,6 +78,8 @@ struct Found {
     path: String,
     /// Its size in bytes.
     size: u64,
+    /// Whether it lies in `/bin`. Otherwise its program is untrusted.
+    is_trusted: bool,
     /// What it gets besides the usual.
     extra: Option<Extra>,
 }
@@ -138,25 +140,30 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         }
         // A path can be written in many ways, such as `../bin/ps`. Only the number shows that it
         // is the same file. No file has two names, so the last part must be the same too.
-        for (full, extra) in EXTRAS {
-            let is_same = path.rsplit('/').next() == full.rsplit('/').next()
-                && self
-                    .files
-                    .look_up(full)
-                    .is_ok_and(|other| other.number == found.number);
-            if is_same {
-                // From here on, only the path that nobody but `init` can change is used.
-                return Ok(Found {
-                    path: full.into(),
-                    size: found.size,
-                    extra: Some(extra),
-                });
-            }
+        let last = path.rsplit('/').next().unwrap_or_default();
+        let trusted = format!("{PROGRAMS}/{last}");
+        // If this fails, nobody knows whether it is the same file. So it does not count as one.
+        let is_trusted = trusted == path
+            || self
+                .files
+                .look_up(&trusted)
+                .is_ok_and(|other| other.number == found.number);
+        if !is_trusted {
+            return Ok(Found {
+                path,
+                size: found.size,
+                is_trusted,
+                extra: None,
+            });
         }
+        let extra = EXTRAS.iter().find(|(name, _)| *name == last);
+        let extra = extra.map(|(_, extra)| *extra);
         Ok(Found {
-            path,
+            // From here on, only the path that nobody but `init` can change is used.
+            path: trusted,
             size: found.size,
-            extra: None,
+            is_trusted,
+            extra,
         })
     }
 
@@ -221,6 +228,12 @@ impl<C: RootCalls, S: Signals> Shell<'_, C, S> {
         let root = self.command.root();
         let program = loaded.program;
         let failed = |failure| Problem::Failed("cannot be started", failure);
+        if !found.is_trusted {
+            root.mark_untrusted(program).map_err(|error| match error {
+                MarkError::NoProtection => Problem::NoProtection,
+                MarkError::Failed(failure) => failed(failure),
+            })?;
+        }
         if let Some(name) = name_for_lists(&found.path) {
             root.set_name(program, name).map_err(failed)?;
         }

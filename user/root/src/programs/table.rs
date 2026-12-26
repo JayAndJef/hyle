@@ -195,6 +195,8 @@ pub struct Program {
     pub(super) share: Option<ShareNumber>,
     /// Whether it may look at other programs.
     pub(super) may_inspect: bool,
+    /// Whether it is untrusted. Its Thread then has its mark in the kernel already.
+    pub(super) is_untrusted: bool,
     /// The device memory that it may use, in the order in which `init` has permitted it.
     pub(super) grants: [Option<DeviceRange>; length(MAX_DEVICE_GRANTS)],
     /// Its neighbours in the list of all programs with such a permission.
@@ -247,6 +249,7 @@ impl Program {
         name: None,
         share: None,
         may_inspect: false,
+        is_untrusted: false,
         grants: [None; _],
         grantees: Links::NONE,
         objects: 0,
@@ -668,7 +671,8 @@ impl<'a> Table<'a> {
     }
 
     /// Notes a new program at the place from [`free`](Self::free). It uses the share of its
-    /// creator, which cannot change any more, because only a new program gets one.
+    /// creator, which cannot change any more, because only a new program gets one. For the same
+    /// reason, it is untrusted if its creator is.
     pub(super) fn add(
         &mut self,
         number: ProgramNumber,
@@ -678,10 +682,13 @@ impl<'a> Table<'a> {
     ) -> Option<()> {
         let item = self.free.pop(&mut Siblings(self.programs))?;
         let place = Place::from_number(item)?;
-        let share = creator.and_then(|creator| self.get(creator)?.share);
+        let above = creator.and_then(|creator| self.get(creator));
+        let share = above.and_then(|creator| creator.share);
+        let is_untrusted = above.is_some_and(|creator| creator.is_untrusted);
         let program = self.programs.get_mut(place.index())?;
         program.clone_from(&Program::EMPTY);
         program.share = share;
+        program.is_untrusted = is_untrusted;
         program.number = number;
         program.creator = creator;
         program.limit = limit;

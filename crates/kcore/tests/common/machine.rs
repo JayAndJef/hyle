@@ -70,6 +70,7 @@ pub const X86: Machine = Machine {
     // The controller of this processor has the number 3.
     message_address: 0xfee0_3000,
     first_vector: 64,
+    can_protect: true,
 };
 
 /// No processor works like this. It has no bit that says that an entry is
@@ -139,6 +140,7 @@ pub const ODD: Machine = Machine {
     turn: 97,
     message_address: 0x9_abc0_1230,
     first_vector: 0x700,
+    can_protect: true,
 };
 
 /// The address space that boot makes for the first program. All its Pages lie in

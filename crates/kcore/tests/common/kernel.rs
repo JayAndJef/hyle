@@ -299,6 +299,12 @@ impl Real {
         mapped.is_some_and(|mapping| mapping.reader == Reader::Iommu)
     }
 
+    /// Reports whether the entry at this address is for a device, by the back link beside it.
+    fn leads_a_device(&self, at: u64) -> bool {
+        let link = self.ram.read(at + offset::BACK_LINK);
+        link != 0 && link != u64::MAX && self.is_for_device(link - 1)
+    }
+
     /// Reads an entry. Fails if it is neither empty nor sensible.
     fn read_entry(&self, table: u64, index: u64) -> Result<Option<Entry>, String> {
         let at = entry_address(table, index);
@@ -1245,16 +1251,16 @@ impl Kernel for Real {
         for table in tables {
             let entries = (0..512).map(|index| entry_address(table, index));
             let bits = self.machine.tables.set_by_processor;
+            // The processor never reads an entry for a device, and an IOMMU sets no bits. This must
+            // be asked now: once the entry is gone, nothing shows whom it was for.
             let filled = entries.filter(|at| self.ram.read(*at) & !bits != 0);
-            let filled: Vec<u64> = filled.collect();
+            let filled: Vec<u64> = filled.filter(|at| !self.leads_a_device(*at)).collect();
             self.remembered.extend(filled);
         }
         for at in &self.remembered {
-            // The processor never reads an entry for a device, and an IOMMU sets no bits. The
-            // place can have held an entry for the processor before. The kernel makes it forget
+            // The place can have held an entry for the processor before. The kernel makes it forget
             // that before the next call, which these tests do not always do.
-            let link = self.ram.read(*at + offset::BACK_LINK);
-            if link != 0 && link != u64::MAX && self.is_for_device(link - 1) {
+            if self.leads_a_device(*at) {
                 continue;
             }
             let used = self.ram.read(*at) | self.machine.tables.set_by_processor;

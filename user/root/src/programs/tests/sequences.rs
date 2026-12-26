@@ -34,7 +34,7 @@ pub(super) struct Step {
 
 #[derive(Clone, Copy, Debug)]
 enum What {
-    /// `create`, up to three times `allow`, and `begin`.
+    /// `create`, up to three times `allow`, and `begin`. Every fourth program is marked.
     Spawn,
     /// `create` alone, with random arguments.
     Create,
@@ -89,11 +89,13 @@ enum What {
     /// Twice `set_name`, and `name_of`.
     SetName,
     AllowInspect,
+    /// `mark_untrusted`, once or twice, and `is_untrusted`. Half of the programs are new.
+    MarkUntrusted,
     /// `give_share`, up to three times for one program or for as many new ones.
     GiveShare,
     /// Some programs compute for a while, and then somebody asks for the time of all.
     Compute,
-    /// `next_program`, `name_of`, `time_of` and `memory`.
+    /// `next_program`, `name_of`, `time_of`, `is_untrusted` and `memory`.
     Look,
     Creator,
     /// `screen`, `clock_rate` and `pci_area`.
@@ -173,6 +175,7 @@ pub(super) fn steps(
         6 => Just(What::DeviceIsOff),
         2 => Just(What::SetName),
         2 => Just(What::AllowInspect),
+        3 => Just(What::MarkUntrusted),
         3 => Just(What::GiveShare),
         2 => Just(What::Compute),
         6 => Just(What::Look),
@@ -570,6 +573,9 @@ impl<'a> Run<'a> {
                         self.good_name(dice, |name| is_there && self.model.may_offer(who, name));
                     self.ask(who, &allow(created, what, name.as_str()));
                 }
+                if (second ^ third).is_multiple_of(4) {
+                    self.ask(who, &Request::MarkUntrusted { program: created });
+                }
                 self.ask(who, &begin(created));
             }
             What::Create => {
@@ -930,6 +936,23 @@ impl<'a> Run<'a> {
                 let child = self.child_of(who, first, Some(false));
                 self.ask(who, &allow_inspect(child));
             }
+            What::MarkUntrusted => {
+                let child = if first.is_multiple_of(2) {
+                    self.ask(who, &create(self.limit(who, second), 1));
+                    self.model.next - 1
+                } else if second.is_multiple_of(4) {
+                    self.any_program(third)
+                } else {
+                    self.child_of(who, second, None)
+                };
+                for _ in 0..=third % 2 {
+                    self.ask(who, &Request::MarkUntrusted { program: child });
+                }
+                self.ask(1, &Request::IsUntrusted { program: child });
+                if !fourth.is_multiple_of(4) {
+                    self.ask(who, &begin(child));
+                }
+            }
             What::GiveShare => {
                 // Others than `init` cannot do it.
                 let who = if first.is_multiple_of(4) { who } else { 1 };
@@ -967,6 +990,7 @@ impl<'a> Run<'a> {
             What::Look => {
                 self.words(who, 0x2_002f, [self.any_program(fourth), 0, 0, 0]);
                 self.words(who, 0x2_0028, [0; 4]);
+                self.words(who, 0x2_0033, [self.any_program(third), 0, 0, 0]);
                 self.words(who, 0x2_0027, [self.any_program(first), 0, 0, 0]);
                 // Now and then, the whole list.
                 let mut after = match second % 4 {
@@ -1092,7 +1116,7 @@ impl<'a> Run<'a> {
             What::Usage => self.words(who, 0x1_0014, [0; 4]),
             What::Anything => {
                 let protocol = u64::from(first % 4);
-                let label = protocol << 16 | u64::from(second % 49);
+                let label = protocol << 16 | u64::from(second % 52);
                 let words = [first, second, third, fourth].map(|dice| match dice % 4 {
                     0 | 1 => 0,
                     2 => u64::from(dice / 16),
@@ -1271,16 +1295,18 @@ fn cases(default: u32) -> ProptestConfig {
 }
 
 /// A small computer: with RAM for 4 to 24 programs. Half of them have fewer places than the page
-/// says, because otherwise the limits nearly always run out first. Half of them have an IOMMU.
+/// says, because otherwise the limits nearly always run out first. Half of them have an IOMMU,
+/// and half of them can protect others from untrusted programs.
 pub(super) fn small_computer() -> impl Strategy<Value = Computer> {
-    (4_u64..25, 0_u64..80, 0_u64..12, any::<[bool; 3]>()).prop_map(
-        |(places, more, less, [avx512, is_narrow, has_iommu])| {
+    (4_u64..25, 0_u64..80, 0_u64..12, any::<[bool; 4]>()).prop_map(
+        |(places, more, less, [avx512, is_narrow, has_iommu, protects])| {
             let given = places * 80 + more;
             // The root program keeps up to 10 % for itself.
             let pages = (given - given * less / 100).next_multiple_of(4) + 4;
             let computer = computer(pages.max(240), given);
             Computer {
                 avx512,
+                protects,
                 places: if is_narrow { places / 2 + 1 } else { places },
                 iommu: has_iommu.then_some(REFUSED),
                 ..computer
@@ -1351,9 +1377,11 @@ proptest! {
         chunks in 60_u64..250,
         avx512: bool,
         has_iommu: bool,
+        protects: bool,
     ) {
         let computer = Computer {
             avx512,
+            protects,
             iommu: has_iommu.then_some(REFUSED),
             ..computer(4 * chunks, 4 * chunks + chunks / 2)
         };

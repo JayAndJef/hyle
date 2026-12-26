@@ -24,6 +24,7 @@ mod servers;
 mod shares;
 mod threads;
 mod timer;
+mod untrusted;
 mod vectors;
 
 program!(main);
@@ -63,8 +64,9 @@ fn main(info: &'static BootInfo) -> ! {
     iommu::run(info);
     timer::run(info);
     vectors::run(info);
+    let forgetting = untrusted::run(info);
     // Whoever starts this must see what kind of computer it was.
-    say!("ktest: passed {}", iommu::Kind::of(info));
+    say!("ktest: passed {}{forgetting}", iommu::Kind::of(info));
     kernel::debug_exit(true)
 }
 

@@ -1,6 +1,6 @@
 # Status
 
-**M0 to M10 are finished.** locOS starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [22 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
+**M0 to M11 are finished.** locOS starts into a shell on its own screen. It has four terminals, a keyboard, files on a disk, an editor and [22 other tools](spec/tools.md). `cargo xtask run` opens it in a window. So far, it has only run in QEMU.
 
 **Try this:** `help`, `ls -l /bin`, `edit a`, `cat a | wc`, `ps | grep shell`. Alt+2 shows the second terminal. Start `spin` there, and stop it with Ctrl+C. Then `reboot`, and `cat a` again.
 
@@ -8,9 +8,11 @@
 
 A second image boots the kernel with a program that tests the kernel alone.
 
-**M11 has begun.** The kernel divides the processor's time into [shares](design/processor-time.md). `init` gives one to [each server and each shell](spec/init.md#what-it-starts), and all that a shell starts uses that of the shell. So `spin` in one terminal, or a server that hangs, leaves time for the others. `ps` shows who has how much, and who has used it.
+**No program can hold up the computer.** The kernel divides the processor's time into [shares](design/processor-time.md). `init` gives one to [each server and each shell](spec/init.md#what-it-starts), and all that a shell starts uses that of the shell. So `spin` in one terminal, or a server that hangs, leaves time for the others. `ps` shows who has how much, and who has used it.
 
 **An IOMMU limits what devices reach,** if the computer has one of AMD or Intel that the kernel [can use](spec/device-spaces.md). The disk then reaches only the RAM that its driver has asked for. `cargo xtask run` imitates one of AMD, `--iommu intel` one of Intel, and `--iommu none` none.
+
+**Programs that do not come from `/bin` are [untrusted](spec/untrusted-programs.md).** The processor forgets its guesses around them, so they cannot use it to spy on others. `ps` shows a `!` behind their state. Try `cp /bin/spin a`, then `./a` in terminal 2 and `ps` in terminal 1. If the processor cannot protect others, the shell refuses such programs.
 
 | Milestone | Adds |
 |---|---|
@@ -25,6 +27,16 @@ A second image boots the kernel with a program that tests the kernel alone.
 | M8 | [The protocol for servers](spec/protocol.md), the library for programs, and the root program: [the memory server](spec/memory-server.md) and [the process server](spec/process-server.md). [The log server](spec/log-server.md) prints for all programs |
 | M9 | [Four terminals](design/terminal.md) on the screen, with a keyboard. [Files](spec/files.md) in RAM, [a shell](spec/shell.md) that is a strict part of bash, and tools. [`init`](spec/init.md) starts all of it, and starts again what crashes |
 | M10 | Files on [a disk](design/disk.md), which survive [a power cut](design/disk-files.md). The servers for [PCI Express](spec/pci.md) and [pipes](design/pipes.md), pipelines in the shell, [an editor](spec/tools.md#edit), more tools, and [settings](spec/settings.md) in text files |
+| M11 | Hardening: guaranteed [shares of the processor's time](spec/processor-time.md), [a timer for one program](spec/devices.md#the-timer) that is exact to 2 ms, protection from [untrusted programs](spec/untrusted-programs.md), and [limits for devices](spec/device-spaces.md) by the IOMMUs of AMD and Intel |
+
+**How long a call takes,** as `cargo xtask measure` shows it in a virtual computer with Zen 4:
+
+| | Before M11 | Now | An untrusted program |
+|---|---|---|---|
+| Call and answer between two programs | 60,250 cycles | 12,519 cycles, or 2.7 µs | 25,280 cycles, or 5.3 µs |
+| A call that returns at once | 7,375 cycles | 2,523 cycles | 6,666 cycles |
+
+Most of the time before went into trips to the host, for the timer and for AVX-512. seL4 needs [about 1,450 cycles](https://sel4.systems/performance.html) for call and answer on a real processor of Intel, because it has a short way for the most common messages. locOS has none yet.
 
 `user/runtime` is the library on which programs are built, with [one loop for all servers](design/runtime.md) and a stand-in for the kernel in tests. [Write your first server](guide/first-server.md) shows how to use it.
 
@@ -43,6 +55,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - If the root program crashes, nobody can go on for long: each program stops at its next request or its next new Page. One that only computes goes on. If `init` ends, all other programs end too.
 - **Only `init` can give away [processor time](spec/process-server.md#processor-time).** A shell cannot divide its own among its tools. So a line that computes slows down the other programs of the same terminal.
 - What `init` can give away is all given. A new server needs a part of what another one has.
+- If the share of a program is used up, the servers that it asks [pay with their own](spec/processor-time.md). So a program that prints without end also uses up the share of its terminal, but no other one.
 - A program has one Thread, and cannot learn its own number.
 - The root program keeps 7 to 11 % of the RAM that it gets from the kernel. Most of it is for slots, of which each 4 KiB need two.
 - If a server hangs before it offers its service, `init` waits for 30 seconds and goes on without it. If it hangs later, in the middle of a request of `init`, then `init` waits for it for ever.
@@ -62,7 +75,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **The proofs are about small parts.** Kani proves where new objects go, that a copy gains no rights, and how a capability is stored. It also covers parts of planning RAM and of reading a program's file. That `retype`, `copy` and `revoke` use these parts correctly rests on tests.
 - **One step about device memory is an argument, not a proof.** Kani proves that keeping a range takes exactly its pages away, and that each piece of the rest starts where the last one ended. A comment in `boot.rs` argues that therefore no device memory touches RAM. The proofs also allow at most three gaps before each range, while the kernel allows 128. Tests try the whole.
 - **Shares are tested, not proven.** Random tests compare the kernel with a model on paper: 14 Threads, 3 shares and 7 Endpoints, with `check_all` after each step. No proof covers who pays or who runs.
-- **Tests of shares in real time have wide limits:** a share of 200 thousandths must get 120 to 350. They run for up to 1 s each. So a mistake of a few thousandths would show only in the tests of `kcore`, which use a clock on paper.
+- **Tests of shares in real time have wide limits:** a share of 200 thousandths must get 120 to 350. Only two are exact, and only with hardware virtualisation: one Thread against 100 gets its share within 2 %, and one alone gets more than 90 %. A smaller mistake would show only in the tests of `kcore`, which use a clock on paper.
 - **More than 64 servers of a used up share** appear only in the tests of `kcore`, and there with a smaller limit than 64. No test in QEMU has so many.
 - **Trees and queues are tested up to a size:** every derivation tree of up to 6 slots, and every way to fill a queue with 3 Threads and take one out. Larger ones appear only in single examples and in random tests.
 - **The random tests are small:** 28 KiB of RAM and at most 60 calls in a row, or 256 KiB and 80 calls with Threads and address spaces. Under Miri there is one sequence of up to 12 calls, without Threads. They try only what their authors thought of. A fuzzer that watches which code it reaches could find more.
@@ -71,11 +84,12 @@ A second image boots the kernel with a program that tests the kernel alone.
 - **The kernel's own fault handling has no automatic test:** overflowing a kernel stack, a fault while reporting one, and hardware errors. The first two worked when tried by hand at the end of M2.
 - **Only a real processor faults in the kernel** if it returns to an invalid address. QEMU does not. The kernel replaces such an address, which `ktest` checks.
 - **Some mistakes with devices would not show in QEMU:** it ignores whether a line is active high or low, and whether a Page is cached. Nor is there a test for two interrupts that come at nearly the same moment while the processor sleeps.
+- **Nobody can test that nothing leaks** to an untrusted program. The tests show that the processor forgets at the right moments, and only with hardware virtualisation. So far, that was one processor of AMD, with Zen 4. The list of processors that are [good enough](spec/untrusted-programs.md#if-the-processor-cannot-do-this) is tested on paper only.
 - **No real IOMMU has been tried.** QEMU imitates one of AMD and one of Intel, and it is laxer than the manuals. It never shows that the kernel has not written a table back to RAM, it has only one IOMMU, and its tables from the firmware name no areas of RAM for devices. Tests on the host cover that, with IOMMUs on paper that were written from the manuals.
-- **Some of M7 is tested only on a computer with AVX-512,** in one boot with hardware virtualisation: AVX-512 itself, fault 19, most cases of fault 16, and bad bases of `fs` and `gs`. QEMU cannot imitate them. Without such a processor, the last line of the gate says that AVX-512 was not tested.
-- **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation, which need a processor with AVX-512. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
+- **Some of M7 is tested only on a computer with AVX-512,** in the boots with hardware virtualisation: AVX-512 itself, fault 19, most cases of fault 16, and bad bases of `fs` and `gs`. QEMU cannot imitate them. Without such a processor, the last line of the gate says that AVX-512 was not tested.
+- **The kernel measures time in two ways,** and each boot tests only one. A [steady counter](design/threads.md#the-clock) exists only in the boots with hardware virtualisation. All others test the way without one. This includes the [timer for programs](spec/devices.md#the-timer). No test in QEMU lets the counter jump.
 - **Some old processors are not tried:** those that do not save the record of the last x87 instruction, and those without instructions for the bases of `fs` and `gs`.
-- **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. The one with it has 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
+- **All other boots use QEMU without hardware virtualisation,** and those have 512 MiB of RAM. Those with it have 2 GiB. A release build runs only the test program, and not the programs that do something forbidden. `check_all` takes longer with more RAM: 0.6 s for 4 GiB outside QEMU, and much more inside.
 - **No kernel without the feature `testing` is booted,** because it cannot report a result. The quick checks only compile it.
 - **The largest archive tried is the real one,** with 37 files. Archives that the kernel must refuse are not tried, and neither is a computer without a screen.
 - **The random tests of the root program use a kernel on paper,** `Fake`. It refuses what the real kernel would refuse, as far as its authors thought of it. The code that makes the real system calls is tested only by `user/system-test` in QEMU.
@@ -94,7 +108,7 @@ A second image boots the kernel with a program that tests the kernel alone.
 
 - The serial port needs no setup, as in QEMU. Kernels with the feature `testing` also assume QEMU's exit device.
 - The processor says how fast its timer runs, or the old PC timer works. Otherwise the kernel does not start. Only the second way has been tried.
-- Nothing protects against Meltdown, Spectre and similar flaws of processors.
+- Programs without a mark trust each other. Only [untrusted programs](spec/untrusted-programs.md) are kept from spying with the guesses of the processor, and only on some processors. That page lists what stays open.
 
 ## Known problems
 

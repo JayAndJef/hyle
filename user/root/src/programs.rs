@@ -598,11 +598,29 @@ impl<'a> Programs<'a> {
                 let (address, value) = outside.machine.interrupt_message(interrupt, device);
                 Answer::InterruptMessage { address, value }
             }
+            Request::MarkUntrusted { program } => {
+                let place = self.table.new_child(caller, program)?;
+                if !outside.machine.can_protect() {
+                    return Err(Error::NotFound);
+                }
+                let program = self.table.caller_mut(place)?;
+                if !program.is_untrusted {
+                    program.is_untrusted = true;
+                    outside.machine.distrust(place);
+                }
+                Answer::MarkUntrusted
+            }
+            Request::IsUntrusted { program } => Answer::IsUntrusted {
+                is_untrusted: self.is_untrusted(caller, program)?,
+            },
         };
         Ok(Some(answer.into()))
     }
 
     /// Makes a new program. The caller has checked who may do that.
+    ///
+    /// If its creator is untrusted, so is the new one. Its Thread gets the mark here, and not
+    /// only when it starts. So no way to start it can forget that.
     ///
     /// # Errors
     /// - [`Error::LimitReached`] if there is no free place, or if the creator has less left
@@ -640,6 +658,10 @@ impl<'a> Programs<'a> {
         outside.machine.give_root(place, number);
         let added = self.table.add(number, creator, limit, priority);
         debug_assert_eq!(added, Some(()), "{place:?} is not free");
+        let program = self.table.get(place);
+        if program.is_some_and(|program| program.is_untrusted) {
+            outside.machine.distrust(place);
+        }
         self.next_number = self.next_number.saturating_add(1);
         Ok(number)
     }

@@ -39,6 +39,7 @@ fn new_thread(priority: u64, avx512: bool) -> Thread {
         avx512,
         started: None,
         share: None,
+        is_untrusted: false,
     }
 }
 

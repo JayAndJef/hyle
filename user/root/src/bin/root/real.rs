@@ -49,6 +49,8 @@ pub struct Real {
     runs: &'static [Run],
     /// Whether the kernel uses an IOMMU.
     has_iommu: bool,
+    /// Whether the kernel can protect others from untrusted programs.
+    can_protect: bool,
 }
 
 /// Stops the root program if the kernel has refused a call.
@@ -80,6 +82,7 @@ impl Real {
         untypeds: u32,
         runs: &'static [Run],
         has_iommu: bool,
+        can_protect: bool,
     ) -> Self {
         // The kernel looks at the size before it looks at the slots. This one is empty, so
         // the call never makes anything.
@@ -91,6 +94,7 @@ impl Real {
             untypeds,
             runs,
             has_iommu,
+            can_protect,
         }
     }
 
@@ -335,6 +339,10 @@ impl ProgramMachine for Real {
         self.has_avx512
     }
 
+    fn can_protect(&self) -> bool {
+        self.can_protect
+    }
+
     fn make_thread(&mut self, frame: Frame, place: Place, thread: NewThread) {
         let slot = slots::part(place, Part::Thread);
         make(
@@ -359,6 +367,11 @@ impl ProgramMachine for Real {
         // The Thread keeps its copy.
         must(kernel::delete(TEMPORARY));
         must(kernel::set_priority(slot, thread.priority.get()));
+    }
+
+    fn distrust(&mut self, place: Place) {
+        // If the kernel refuses, the root program stops, so the Thread never runs without its mark.
+        must(kernel::distrust(slots::part(place, Part::Thread)));
     }
 
     fn give_root(&mut self, place: Place, number: ProgramNumber) {

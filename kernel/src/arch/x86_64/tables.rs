@@ -10,7 +10,7 @@ use crate::cell::KernelCell;
 /// The segment of the kernel's code.
 pub const KERNEL_CODE: u16 = 0x08;
 /// The segment of the kernel's data and stack.
-const KERNEL_DATA: u16 = 0x10;
+pub const KERNEL_DATA: u16 = 0x10;
 /// The segment of a program's data and stack. The lowest two bits say that a
 /// program uses it.
 pub const USER_DATA: u16 = 0x18 | 3;

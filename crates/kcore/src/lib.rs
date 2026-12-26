@@ -39,6 +39,7 @@ pub mod ops;
 mod paging;
 #[cfg(test)]
 mod paper;
+pub mod processor;
 mod queue;
 mod request;
 mod ring;

@@ -287,10 +287,34 @@ pub(super) enum Mistake {
     TimeOfOneProgram,
     /// `time_of` still names a share after the end of a program.
     TimeOfTheDead,
+    /// `mark_untrusted` changes nothing.
+    MarkIsLost,
+    /// `mark_untrusted` only makes a note, and the kernel does not hear of it.
+    MarkMissesTheKernel,
+    /// The programs of an untrusted one are trusted.
+    MarkIsNotInherited,
+    /// The programs of an untrusted one get their mark only when they begin.
+    MarkIsInheritedLate,
+    /// `mark_untrusted` succeeds although the processor offers no protection.
+    MarkWithoutProtection,
+    /// Missing protection counts before the errors about the program.
+    ProtectionCountsFirst,
+    /// `mark_untrusted` accepts a program that runs.
+    MarksRunning,
+    /// Everybody can mark every new program.
+    MarksForeign,
+    /// A second mark is an error.
+    MarkTwiceFails,
+    /// Everybody can ask for the marks of others.
+    MarksForEverybody,
+    /// A program that has ended counts as trusted.
+    MarkEndsWithTheThread,
+    /// `next_program` shows the mark together with the state.
+    MarkShowsInTheState,
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 133] = [
+    pub(super) const ALL: [Self; 145] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -424,6 +448,18 @@ impl Mistake {
         Self::TimeNamesNobody,
         Self::TimeOfOneProgram,
         Self::TimeOfTheDead,
+        Self::MarkIsLost,
+        Self::MarkMissesTheKernel,
+        Self::MarkIsNotInherited,
+        Self::MarkIsInheritedLate,
+        Self::MarkWithoutProtection,
+        Self::ProtectionCountsFirst,
+        Self::MarksRunning,
+        Self::MarksForeign,
+        Self::MarkTwiceFails,
+        Self::MarksForEverybody,
+        Self::MarkEndsWithTheThread,
+        Self::MarkShowsInTheState,
     ];
 }
 
@@ -557,6 +593,7 @@ struct Program {
     freed: u64,
     name: Option<Name>,
     inspects: bool,
+    is_untrusted: bool,
     /// The device memory that it may use: the first Page, and how many.
     grants: Vec<(u64, u64)>,
     devices: Vec<Device>,
@@ -601,6 +638,7 @@ impl Program {
             freed: 0,
             name: None,
             inspects: false,
+            is_untrusted: false,
             grants: Vec::new(),
             devices: Vec::new(),
             counts_devices: false,
@@ -1271,7 +1309,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 4, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 6, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1313,6 +1351,7 @@ impl Tiny {
                     avx512,
                     started: None,
                     share: None,
+                    is_untrusted: false,
                 };
                 Ok(Some(([self.add(who, limit, thread)?, 0, 0, 0], None)))
             }
@@ -1405,6 +1444,9 @@ impl Tiny {
                 argument,
             } => {
                 self.new_child(who, program)?;
+                if self.does(Mistake::MarkIsInheritedLate) && self.programs[&who].is_untrusted {
+                    self.mark(program);
+                }
                 let owner = match self.time_owner(program) {
                     _ if self.does(Mistake::TimeOfInit) && self.at(program).time.is_none() => 1,
                     _ if self.does(Mistake::TimeOfTheCreator) => self.time_owner(who).unwrap(),
@@ -1554,6 +1596,19 @@ impl Tiny {
                 }
                 self.at(program).inspects = !self.does(Mistake::InspectIsLost);
                 nothing
+            }
+            Request::MarkUntrusted { program } => {
+                self.mark_untrusted(who, program)?;
+                nothing
+            }
+            Request::IsUntrusted { program } => {
+                if !self.may_inspect(who) && !self.does(Mistake::MarksForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                let program = self.programs.get(&program).ok_or(Error::NotFound)?;
+                let is_over = program.thread.is_none() && self.does(Mistake::MarkEndsWithTheThread);
+                let is_untrusted = program.is_untrusted && !is_over;
+                Ok(Some(([is_untrusted.into(), 0, 0, 0], None)))
             }
             Request::NextProgram { after } => {
                 if !self.may_inspect(who) {
@@ -1878,6 +1933,41 @@ impl Tiny {
         }
     }
 
+    fn mark(&mut self, program: u64) {
+        let reaches_kernel = !self.does(Mistake::MarkMissesTheKernel);
+        let program = self.at(program);
+        program.is_untrusted = true;
+        if let Some(thread) = &mut program.thread {
+            thread.is_untrusted |= reaches_kernel;
+        }
+    }
+
+    fn mark_untrusted(&mut self, who: u64, program: u64) -> Result<(), Error> {
+        let is_missing = !self.computer.protects && !self.does(Mistake::MarkWithoutProtection);
+        if is_missing && self.does(Mistake::ProtectionCountsFirst) {
+            return Err(Error::NotFound);
+        }
+        let target = self.programs.get(&program);
+        let is_accepted = target.is_some_and(|own| match own.state {
+            State::New => self.does(Mistake::MarksForeign),
+            State::Running => own.creator == who && self.does(Mistake::MarksRunning),
+            _ => false,
+        });
+        if !is_accepted {
+            self.new_child(who, program)?;
+        }
+        if is_missing {
+            return Err(Error::NotFound);
+        }
+        if self.at(program).is_untrusted && self.does(Mistake::MarkTwiceFails) {
+            return Err(Error::AlreadyExists);
+        }
+        if !self.does(Mistake::MarkIsLost) {
+            self.mark(program);
+        }
+        Ok(())
+    }
+
     fn may_inspect(&self, who: u64) -> bool {
         who == 1 || self.programs[&who].inspects || self.does(Mistake::EverybodyInspects)
     }
@@ -1918,7 +2008,8 @@ impl Tiny {
         } else {
             program.creator
         };
-        [*number, state, pages, creator]
+        let mark = program.is_untrusted && self.does(Mistake::MarkShowsInTheState);
+        [*number, state | u64::from(mark) << 8, pages, creator]
     }
 
     /// Whether all of these Pages are device memory that the kernel has handed out.
@@ -2042,7 +2133,14 @@ impl Tiny {
         if creator == 0 && !self.does(Mistake::InitHasNoName) {
             program.name = Name::new("init");
         }
+        let above = self.programs.get(&creator);
+        let is_untrusted = above.is_some_and(|above| above.is_untrusted);
         self.programs.insert(number.get(), program);
+        let is_late =
+            self.does(Mistake::MarkIsNotInherited) || self.does(Mistake::MarkIsInheritedLate);
+        if is_untrusted && !is_late {
+            self.mark(number.get());
+        }
         Ok(number.get())
     }
 
@@ -2321,6 +2419,7 @@ impl Subject for Tiny {
             avx512: false,
             started: None,
             share: None,
+            is_untrusted: false,
         };
         self.add(0, limit, thread)?;
         self.at(1).time = Some(Time {
