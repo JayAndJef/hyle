@@ -749,6 +749,7 @@ fn requests() -> Vec<(Request, Message)> {
             GIVE_MORE_PORTS,
             [u64::MAX, 0, 0x1_0000, 0],
         ),
+        (Request::BootDisk, BOOT_DISK, [0; 4]),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -996,6 +997,7 @@ fn every_wrong_value_gives_its_number() {
         (BOOT_DISK, [0; 4], 0..4),
         (KERNEL_TEXT, [0; 4], 1..4),
         (GIVE_MORE_PORTS, valid_ports, 3..4),
+        (BOOT_DISK, [0; 4], 0..4),
         (NEXT_GONE, [0; 4], 0..4),
         (SCREEN, [0; 4], 0..4),
         (GIVE_MEMORY, valid_memory, 3..4),
@@ -1479,6 +1481,19 @@ fn every_answer_of_the_page_has_its_numbers() {
             Answer::GiveMorePorts,
             without([0; 4]),
         ),
+        // The number `5d1c0a2e-…` begins with the bytes `2e 0a 1c 5d`.
+        (
+            Request::BootDisk,
+            Answer::BootDisk {
+                id: [0x4b6d_93f4_5d1c_0a2e, u64::MAX],
+            },
+            without([0x4b6d_93f4_5d1c_0a2e, u64::MAX, 0, 0]),
+        ),
+        (
+            Request::BootDisk,
+            Answer::BootDisk { id: [0; 2] },
+            without([0; 4]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));
@@ -1678,7 +1693,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_0037_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_0038_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),
