@@ -1,5 +1,6 @@
 //! "Before it offers `disk`, it finds out whether the chosen stick knows SYNCHRONIZE CACHE."
 
+use protocol::disk::READ_ONLY;
 use stick_disk::End;
 
 use crate::driver::{Driver, Handle};
@@ -14,6 +15,11 @@ const NEVER_STORED: &str =
 /// Starts with a stick, whose driver says after so many thousandths of a second that it has looked.
 /// If the stick is chosen, everything must work.
 fn start(look: u64, change: impl FnOnce(&mut Stick)) -> (Over, Handle) {
+    run(look, change, true)
+}
+
+/// The same, for a stick that can perhaps only be read.
+fn run(look: u64, change: impl FnOnce(&mut Stick), is_writable: bool) -> (Over, Handle) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let over = run_with(boot_disk(), 1, |world| {
         let driver = Driver::new(&world, 51);
@@ -25,6 +31,12 @@ fn start(look: u64, change: impl FnOnce(&mut Stick)) -> (Over, Handle) {
             world.sleep_until(look).await;
             driver.look();
             let files = Files::start(&world, &stick).await;
+            if !is_writable {
+                assert_eq!(files.size().await, Ok((100, false)));
+                assert_eq!(files.write(0, 1).await, Err(READ_ONLY));
+                files.read(0, 16).await.unwrap();
+                return files.flush().await.unwrap();
+            }
             for _ in 0..3 {
                 files.assert_works().await;
             }
@@ -115,6 +127,44 @@ fn a_stick_that_has_started_again() {
         });
         assert_eq!(syncs(&over, &stick), (2, 3), "{sense:x?}");
         assert_eq!(over.world.count_lines(NEVER_STORED), 0);
+    }
+}
+
+/// "Says that it is protected against writing: it knows the command, and can only be read."
+#[test]
+fn a_protected_stick_knows_the_command() {
+    let (over, stick) = run(
+        0,
+        |stick| {
+            stick.fail(SYNCHRONIZE, 0, 1, Trouble::Fail(PROTECTED));
+        },
+        false,
+    );
+    assert_eq!(over.end, None);
+    assert_eq!(over.world.count_lines(NEVER_STORED), 0);
+    over.world
+        .assert_line("stick-disk: /home is on the stick 0781:5567, 0 MiB, only for reading");
+    assert_eq!(stick.borrow().count(WRITE), 0);
+}
+
+/// "Each of these reasons has a second attempt of its own."
+#[test]
+fn every_reason_has_its_own_second_attempt() {
+    let troubles = [
+        Trouble::Fail(RESTARTED),
+        Trouble::Line(Part::Status),
+        Trouble::Deferred(0x71, (3, 0x0c)),
+    ];
+    let (over, stick) = start(0, |stick| {
+        for (number, trouble) in troubles.into_iter().enumerate() {
+            stick.fail(SYNCHRONIZE, number, 1, trouble);
+        }
+    });
+    assert_eq!(syncs(&over, &stick), (4, 3));
+    assert_eq!(over.world.count_lines(NEVER_STORED), 0);
+    for trouble in troubles {
+        let (over, stick) = start(0, |stick| stick.fail(SYNCHRONIZE, 0, 1, trouble));
+        assert_eq!(syncs(&over, &stick), (2, 3), "{trouble:?}");
     }
 }
 
