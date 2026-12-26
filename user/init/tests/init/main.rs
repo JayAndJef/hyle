@@ -8,6 +8,7 @@
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 mod disk;
+mod kernel;
 mod settings;
 
 use std::cell::{Cell, RefCell};
@@ -20,9 +21,7 @@ use init::plan::{Program, built_in};
 use init::{Init, System};
 use proptest::prelude::*;
 use protocol::files::{self as files_service, Create, EntryKind, How};
-use protocol::programs::{
-    self, Colour, PciArea, PortRange, PowerOff, Priority, ProgramState, Screen,
-};
+use protocol::programs::{self, Colour, PciArea, PortRange, Priority, ProgramState, Screen};
 use protocol::start_page::StartPage;
 use protocol::terminal::TerminalNumber;
 use protocol::{
@@ -52,6 +51,10 @@ const LIMIT: u64 = 60_000;
 struct Notes {
     /// What is in the log.
     log: String,
+    /// The root program, if a test wants to know [`created`](Self::created).
+    root: Option<&'static StandIn<RootStandIn>>,
+    /// How many programs `init` had made when each piece of text came to the log.
+    created: Vec<usize>,
     /// Which program draws which terminal, at the present screen server.
     given: BTreeMap<u64, ProgramNumber>,
     /// Who controls the terminal server with this number as a program.
@@ -138,10 +141,22 @@ impl Server for LogOnPaper {
                 version: log::VERSION,
             },
             log::Request::Write { text } => {
-                self.0.borrow_mut().log.push_str(text.as_str());
+                let mut notes = self.0.borrow_mut();
+                notes.log.push_str(text.as_str());
+                if let Some(root) = notes.root {
+                    let root = root.server();
+                    let is_create = |request: &&(ProgramNumber, Either<_, programs::Request>)| {
+                        matches!(request.1, Either::Second(programs::Request::Create { .. }))
+                    };
+                    let created = root.requests().iter().filter(is_create).count();
+                    notes.created.push(created);
+                }
                 log::Answer::Write
             }
-            log::Request::Buffer | log::Request::Read { .. } => return Err(Error::NotAllowed),
+            // `init` only writes.
+            log::Request::Buffer | log::Request::Read { .. } => {
+                return Err(Error::NotAllowed);
+            }
         }))
     }
 }
@@ -1353,141 +1368,5 @@ fn a_failed_start_leaves_no_admission() {
         }
         let log = &world.notes.borrow().log;
         assert!(world.running().contains_key("shell/1"), "{refused}: {log}");
-    }
-}
-
-/// What the kernel has written, and what `init` makes of it.
-const KERNEL_TEXT: &str = "hyle: first line\nERROR second line\n";
-const KERNEL_LINES: &str = "kernel: first line\nkernel: ERROR second line\n";
-
-/// A computer on which the kernel has said something.
-fn world_with_text() -> World {
-    let world = World::new(Some(screen()));
-    world.root.server().set_kernel_text(KERNEL_TEXT);
-    world
-}
-
-#[test]
-fn the_lines_of_the_kernel_come_before_everything_else() {
-    let world = world_with_text();
-    // Something that `init` has to say before the log server runs.
-    let mut init = world.init(archive_with("", Some("nonsense\n")));
-    init.step();
-    world.check(&init);
-    let log = world.notes.borrow().log.clone();
-    let rest = log.strip_prefix(KERNEL_LINES).unwrap();
-    assert!(rest.starts_with("init: "), "{rest}");
-    assert!(!rest.contains("kernel: "), "{rest}");
-}
-
-/// Nobody else is there yet when they are written.
-#[test]
-fn no_other_program_starts_before_the_lines_are_written() {
-    for delay in [0, 20] {
-        let world = world_with_text();
-        world
-            .notes
-            .borrow_mut()
-            .late
-            .insert("log".to_owned(), delay);
-        let mut init = world.init(archive(""));
-        init.step();
-        let root = world.root.server();
-        let mut requests = root.requests().iter().map(|(_, request)| request);
-        let created = |request: &&Either<_, programs::Request>| {
-            matches!(request, Either::Second(programs::Request::Create { .. }))
-        };
-        requests.by_ref().find(created).unwrap();
-        // `init` connects to the log for its first line, and only then creates `clock`.
-        let log = Name::new("log").unwrap();
-        let connects = requests.take_while(|request| !created(request)).filter(|request| {
-            matches!(request, Either::Second(programs::Request::Connect { name }) if *name == log)
-        });
-        // Once to ask whether it is there, and once to print.
-        assert!(connects.count() >= 2);
-        assert_eq!(world.notes.borrow().log, KERNEL_LINES);
-    }
-}
-
-#[test]
-fn a_new_log_server_gets_the_lines_of_the_kernel_again() {
-    let world = world_with_text();
-    let mut init = world.init(archive(""));
-    init.step();
-    world.end("log", PANICKED);
-    init.step();
-    world.check(&init);
-    let ended = "init: log has ended with 357\n";
-    let expected = format!("{KERNEL_LINES}{KERNEL_LINES}{ended}");
-    assert_eq!(world.notes.borrow().log, expected);
-    // The end of another program is no reason.
-    world.end("power", PANICKED);
-    init.step();
-    let log = world.notes.borrow().log.clone();
-    assert_eq!(log.matches("kernel: first line").count(), 2);
-}
-
-/// `init` goes on after 30 seconds, but the lines are not lost.
-#[test]
-fn a_log_server_that_is_much_too_slow_gets_the_lines_later() {
-    let world = world_with_text();
-    world
-        .notes
-        .borrow_mut()
-        .late
-        .insert("log".to_owned(), u32::MAX);
-    let mut init = world.init(archive(""));
-    init.step();
-    assert_eq!(world.notes.borrow().log, "");
-    world.notes.borrow_mut().late.clear();
-    world.clone().settle(1);
-    init.step();
-    let log = world.notes.borrow().log.clone();
-    assert!(log.starts_with(KERNEL_LINES), "{log}");
-}
-
-#[test]
-fn power_gets_exactly_the_ports_and_numbers_for_switching_off() {
-    let power_off = |words| Some(PowerOff::from_words(words).unwrap());
-    let range = |first, count| PortRange::new(first, count).unwrap();
-    for (known, ports, words) in [
-        (None, vec![], vec!["power"]),
-        // QEMU.
-        (
-            power_off([0x604, 0, 0x2_00b2, 0]),
-            vec![range(0x604, 2), range(0xb2, 1)],
-            vec!["power", "off_a=1540", "off_b=0", "command=131250"],
-        ),
-        (
-            power_off([0x5_1804, 0x7_1904, 0, 0]),
-            vec![range(0x1804, 2), range(0x1904, 2)],
-            vec!["power", "off_a=333828", "off_b=465156", "command=0"],
-        ),
-        (
-            power_off([0x5_1804, 0x7_1904, 0xa0_00b2, 0]),
-            vec![range(0x1804, 2), range(0x1904, 2), range(0xb2, 1)],
-            vec!["power", "off_a=333828", "off_b=465156", "command=10485938"],
-        ),
-    ] {
-        let world = World::new(Some(screen()));
-        world.root.server().set_power_off(known);
-        let mut init = world.init(archive(""));
-        init.step();
-        // Also after a crash.
-        for _ in 0..2 {
-            let running = world.running();
-            for (name, number) in &running {
-                let root = world.root.server();
-                let expected = if name == "power" { &ports[..] } else { &[] };
-                assert_eq!(root.more_ports(*number), expected, "{name}");
-            }
-            let first = world.root.server().ports(running["power"]);
-            assert_eq!(first, PortRange::new(0xcf9, 1));
-            assert_eq!(world.words("power").0, words);
-            world.time.set(world.time.get() + 60_000);
-            world.end("power", PANICKED);
-            init.step();
-            world.check(&init);
-        }
     }
 }
