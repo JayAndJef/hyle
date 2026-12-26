@@ -6,7 +6,8 @@ use proptest::sample::select;
 
 use crate::bus::{Device, MS, Reply, Speed, Step, configuration, endpoint, human, interface};
 use crate::controller::{
-    ADDRESS_DEVICE, CONFIGURE, DISABLE_SLOT, ENABLE_SLOT, EVALUATE, Shape, Trouble, Wrong,
+    ADDRESS_DEVICE, CONFIGURE, DISABLE_SLOT, ENABLE_SLOT, EVALUATE, RESET_ENDPOINT, SET_DEQUEUE,
+    STOP_ENDPOINT, Shape, Trouble, Wrong,
 };
 use crate::world::Computer;
 
@@ -255,7 +256,7 @@ fn devices_that_are_exchanged_at_each_step() {
         let at = now + time * MS + time % 5 * 171;
         computer.get().at(at, move |world| {
             let new = Device::keyboard_with(Speed::Full, 16, 9, 8);
-            world.controller.swap(&[3], new, at);
+            world.swap(&[3], new);
         });
         computer.run(time + 10);
         type_for(&mut computer, 2_500);
@@ -335,6 +336,37 @@ fn commands_that_fail_or_hang() {
     }
 }
 
+/// The commands that are needed after an error can fail and hang too. "That is a command too, with
+/// the same limits." At least all others must go on.
+///
+/// Disable Slot is left out, because the page does not say what happens if it fails.
+#[test]
+fn commands_after_an_error() {
+    for command in [STOP_ENDPOINT, RESET_ENDPOINT, SET_DEQUEUE] {
+        for reply in [Reply::Hang, Reply::Stall, Reply::Silent] {
+            for code in [None, Some(5), Some(19)] {
+                for count in [1, 1_000] {
+                    let mut computer = with_keyboard();
+                    computer.get().controller.trouble.wrong = vec![Wrong {
+                        command,
+                        skip: 0,
+                        count,
+                        code,
+                    }];
+                    let new = Device::keyboard().fails(Step::Description, 2, reply.clone());
+                    computer.plug(&[3], new);
+                    type_for(&mut computer, 15_000);
+                    // The commands work again, and so does another device.
+                    computer.get().controller.trouble.wrong.clear();
+                    computer.plug(&[2], Device::keyboard());
+                    type_for(&mut computer, 8_000);
+                    computer.check_keyboard(&[2]);
+                }
+            }
+        }
+    }
+}
+
 /// "Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends
 /// with the code 1."
 #[test]
@@ -382,7 +414,7 @@ fn other_devices() {
     let tablet = [interface(0, 1, [3, 0, 0]), human(), endpoint(0x81, 8, 10)].concat();
     let vendor = interface(0, 0, [0xff, 0xff, 0xff]);
     for (device, class) in [
-        (of([0, 0, 0], &[stick.clone()]), 8),
+        (of([0, 0, 0], std::slice::from_ref(&stick)), 8),
         (of([0, 0, 0], &[mouse]), 3),
         (of([0, 0, 0], &[tablet, stick.clone()]), 3),
         (of([0, 0, 0], std::slice::from_ref(&vendor)), 255),
@@ -491,6 +523,23 @@ fn too_few_slots() {
     computer.check_keyboard(&[1]);
 }
 
+/// A request has 1 second, also if somebody types meanwhile, on a computer whose counter stands
+/// still while the processor sleeps.
+#[test]
+fn a_limit_while_somebody_types() {
+    let mut computer = Computer::new(Shape::default());
+    computer.get().is_steady = false;
+    computer.plug(&[1], Device::keyboard());
+    computer.start().unwrap();
+    computer.run(1_000);
+    computer.plug(
+        &[3],
+        Device::keyboard().fails(Step::Description, 1, Reply::Hang),
+    );
+    type_for(&mut computer, 4_000);
+    computer.check_keyboard(&[3]);
+}
+
 /// A port whose reset never ends.
 #[test]
 fn a_port_that_hangs() {
@@ -565,6 +614,30 @@ fn late_events() {
         computer.plug(&[1], Device::keyboard());
         computer.run(3_000);
         assert!(computer.is_in_use(&[1]));
+    }
+}
+
+/// Errors while the driver wakes up late, or while the controller tells late what it has done. What
+/// is left of one attempt must not harm the next one.
+#[test]
+fn late_events_after_errors() {
+    for lag in [0, 3, 25] {
+        for delay in [0, 2, 15] {
+            for (step, _) in STEPS {
+                for reply in [Reply::Stall, Reply::Silent, Reply::Hang] {
+                    let mut computer = Computer::started();
+                    let mut world = computer.get();
+                    world.lag = lag * MS;
+                    world.controller.trouble.delay = delay * MS;
+                    drop(world);
+                    computer.plug(&[3], Device::keyboard().fails(step, 2, reply.clone()));
+                    computer.run(15_000);
+                    let name = format!("{step:?}, {reply:?}, {lag} and {delay} ms late");
+                    assert!(computer.is_in_use(&[3]), "{name}: {:?}", computer.lines());
+                    computer.check_keyboard(&[3]);
+                }
+            }
+        }
     }
 }
 

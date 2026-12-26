@@ -417,6 +417,24 @@ fn devices_that_come_and_go_behind_a_hub() {
     }
 }
 
+/// "every new one answers at the address 0 first", so there must never be two of them. Here one
+/// behind a hub is exchanged while the driver gets it ready, and another one comes elsewhere.
+#[test]
+fn only_one_device_at_the_address_0() {
+    for time in (0..320).step_by(3) {
+        let mut computer = with(Device::hub(Speed::Full, 4));
+        computer.plug(&[3, 2], Device::keyboard());
+        let now = computer.get().now;
+        computer.get().at(now + time * MS, |world| {
+            world.swap(&[3, 2], Device::keyboard());
+            world.plug(&[1], Device::keyboard());
+        });
+        computer.run(3_000);
+        computer.check_keyboard(&[1]);
+        computer.check_keyboard(&[3, 2]);
+    }
+}
+
 /// Hubs count towards the 16, and a full computer goes on with all of them.
 #[test]
 fn a_full_computer() {
