@@ -1490,7 +1490,7 @@ const TOOLS: [&str; 25] = [
 ];
 
 /// The file with the settings of the system, which goes into the archive.
-const SETTINGS: &str = "user/init/system.conf";
+pub const SETTINGS: &str = "user/init/system.conf";
 
 /// A tool that tries what it may not do. Only the test of the whole system has it.
 const PROBE: &str = "probe";

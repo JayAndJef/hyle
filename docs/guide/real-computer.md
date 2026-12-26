@@ -4,8 +4,8 @@
 
 ## What you need
 
-- A 64-bit computer from Intel or AMD that starts through **UEFI**, with **Secure Boot** switched off. The bootloader Limine has no signature that the firmware would accept.
-- Linux on it, which starts through **GRUB**, and its EFI partition at `/boot/efi`.
+- A 64-bit computer from Intel or AMD that starts through **UEFI**, with **Secure Boot** switched off. The bootloader Limine has no signature that the firmware would accept. If Windows is on the computer, have the recovery key of BitLocker at hand before you change this, because Windows can ask for it afterwards.
+- Only for [the second way](#install-it): Linux on it, which starts through **GRUB**, and its EFI partition at `/boot/efi`.
 - A **keyboard** of one of these two kinds. Both have [the same layouts](../spec/settings.md#settings-of-the-user):
   - PS/2. In most laptops, the one built in is of this kind.
   - [USB](#a-usb-keyboard), at a computer from about 2015 or later.
@@ -26,16 +26,16 @@ There are two ways:
 cargo xtask stick
 ```
 
-This builds an image with the bootloader, the kernel, all programs and an empty `/home`, and prints the command that writes it to a stick. **That deletes everything on the stick,** so look twice at its name. The rest of a larger stick stays unused, unless you say how many MiB you want, as in `cargo xtask stick --size 4096`.
+This builds an image with the bootloader, the kernel, all programs and an empty `/home`, and prints the command that writes it to a stick. **That deletes everything on the stick,** so look twice at its name. The rest of a larger stick stays unused, unless you say how many MiB you want, as in `cargo xtask stick --size 2048`. That must be less than the stick has. One sold with 4 GB has about 3,800 MiB.
 
 Then start the computer with the stick in it, and choose it in the menu of the firmware. Most computers show that with F12, F10 or Esc.
 
 - **Leave the stick in.** Your files are on it. If you pull it out, `/home` is gone until you restart, also if you plug it in again. The shell goes on after `cd /`.
-- What a finished command has written is on the stick, and survives pulling it out or a power cut.
+- What a finished command has written is on the stick, and survives pulling it out or a power cut. A few sticks cannot promise that. The log then has a line with `the stick does not say when files are stored`.
 - **It works at another computer too,** with the same files.
-- **Do not plug in a copy of the stick at the start.** Hyle cannot know which one you mean, and uses neither.
+- **Do not plug in a copy of the stick at the start.** Hyle cannot know which one you mean, and uses neither. Two sticks with the same image are copies too, so build a new image for each one.
 - A second stick with FAT appears as [`/usb`](#a-usb-stick).
-- Building the image again makes an empty `/home`. To keep your files, copy them to another stick before.
+- Building the image again makes an empty `/home`, and there is no way yet to put a newer Hyle on the stick without that. To keep your files, copy them to another stick before.
 
 If `/home` is empty although it should not be, type `log`. The lines that begin with `stick-disk:` say why.
 
@@ -62,7 +62,7 @@ This builds a folder with the bootloader, the kernel and all programs. It change
 1. Change the line `usb.interrupts` in the file `user/init/system.conf` to `usb.interrupts = none`.
 2. Run `cargo xtask laptop` again, and copy the folder as before.
 
-Hyle then touches no USB controller. Whether the firmware imitates a keyboard, and how well, is up to the firmware.
+Hyle then touches no USB controller, so **it cannot use sticks either:** no `/usb`, and no `/home` on a stick. `cargo xtask stick` refuses this setting, because all files would be lost at the end. Whether the firmware imitates a keyboard, and how well, is up to the firmware.
 
 ## A USB stick
 
