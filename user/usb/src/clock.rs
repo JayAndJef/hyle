@@ -3,39 +3,28 @@
 //! The program can have one alarm at `clock`, which signals once. If the clock ends, the root
 //! program signals instead, because the program watches it.
 //!
-//! **On some computers, the counter stands still while the processor sleeps.** Then the time of an
-//! alarm says how long the program has slept. But the signal of an old alarm can come after a new
-//! one was set, and nobody can tell which one it was. So there, a long alarm consists of many
-//! short ones, and such a signal makes the time wrong by a tenth of a second at most.
+//! **On some computers, the counter stands still while the processor sleeps.** Then only the
+//! signal of an alarm says how much time has passed. So the program must know which alarm it was.
+//! Before it sets a new one there, it ends the old one, and drops a signal that has come already.
 
 use abi::SlotName;
-use protocol::ProgramNumber;
 use protocol::clock::{Answer, Request, SERVICE};
-use protocol::programs::ClockRate;
+use protocol::programs::{self, ClockRate};
+use protocol::{Error, Failure, Name, ProgramNumber};
 use runtime::client::Connection;
 use runtime::root::{Root, RootCalls};
 
-use crate::calls::connect;
-
-/// How long an alarm is at most if the counter can stand still, in thousandths of a second.
-const STEP: u32 = 100;
-
-/// The counter of the processor. The program has the real one, and a test an imitation.
+/// The counter of the processor, and the signals of the program. The program has the real ones, and
+/// a test imitations.
 pub trait Counter {
-    /// Reads it.
+    /// Reads the counter.
     fn read(&mut self) -> u64;
 
     /// Lets others run for a moment.
     fn rest(&mut self);
-}
 
-/// The alarm that is set.
-#[derive(Clone, Copy, Debug)]
-struct Alarm {
-    /// When all of it is over.
-    end: u64,
-    /// When the clock signals next.
-    step: u64,
+    /// Drops the signal of the clock, if it has come already. All other signals stay.
+    fn drop_alarm(&mut self);
 }
 
 /// Measures time, and wakes the program.
@@ -57,8 +46,10 @@ pub struct Clock<T, C> {
     slept: u64,
     /// The clock to which the program is connected.
     server: Option<ProgramNumber>,
-    /// The alarm that is set.
-    alarm: Option<Alarm>,
+    /// When the alarm comes that is set.
+    alarm: Option<u64>,
+    /// Whether the clock can have signalled since the program has heard it the last time.
+    can_signal: bool,
 }
 
 impl<T: Counter, C: RootCalls> Clock<T, C> {
@@ -85,7 +76,13 @@ impl<T: Counter, C: RootCalls> Clock<T, C> {
             slept: 0,
             server: None,
             alarm: None,
+            can_signal: false,
         }
+    }
+
+    /// Returns the counter.
+    pub const fn counter(&mut self) -> &mut T {
+        &mut self.counter
     }
 
     /// Returns how much time has passed since the start, in millionths of a second.
@@ -127,41 +124,43 @@ impl<T: Counter, C: RootCalls> Clock<T, C> {
             if !self.is_connected() {
                 return false;
             }
-            let now = self.now();
-            let step = self.step(milliseconds);
-            let alarm = Request::Alarm { milliseconds: step };
-            if self.ask(&alarm).is_some() {
-                let after = |time: u32| now.saturating_add(u64::from(time) * 1_000);
-                self.alarm = (milliseconds != 0).then(|| Alarm {
-                    end: after(milliseconds),
-                    step: after(step),
-                });
-                return true;
+            if self.end_alarm().is_some() {
+                let end = self.now().saturating_add(u64::from(milliseconds) * 1_000);
+                if self.ask(&Request::Alarm { milliseconds }).is_some() {
+                    self.alarm = (milliseconds != 0).then_some(end);
+                    self.can_signal = true;
+                    return true;
+                }
             }
             self.lose();
         }
         false
     }
 
-    /// Returns how much of an alarm the clock gets at once.
-    fn step(&self, milliseconds: u32) -> u32 {
-        if self.rate.is_steady {
-            milliseconds
-        } else {
-            milliseconds.min(STEP)
+    /// Makes sure that the next signal is that of the next alarm. With a steady counter, that does
+    /// not matter, because it shows whether the alarm is over. `None` if there is no clock any
+    /// more.
+    fn end_alarm(&mut self) -> Option<()> {
+        if self.can_signal && !self.rate.is_steady {
+            // After the answer, the clock does not signal any more.
+            self.ask(&Request::Alarm { milliseconds: 0 })?;
+            self.counter.drop_alarm();
+            self.can_signal = false;
         }
+        Some(())
     }
 
     /// Takes the signal of the clock, and returns whether the alarm is over. Otherwise it is set
     /// again. If that fails, this returns `true` too, so the driver sets it again itself.
     pub fn hear_alarm(&mut self) -> bool {
-        let Some(alarm) = self.alarm else {
+        let Some(end) = self.alarm else {
             return false;
         };
+        self.can_signal = false;
         if !self.rate.is_steady {
-            self.has_come(alarm.step);
+            self.has_come(end);
         }
-        let rest = alarm.end.saturating_sub(self.now()).div_ceil(1_000);
+        let rest = end.saturating_sub(self.now()).div_ceil(1_000);
         let rest = u32::try_from(rest).unwrap_or(u32::MAX);
         if rest == 0 || !self.set_alarm(rest) {
             self.alarm = None;
@@ -203,6 +202,8 @@ impl<T: Counter, C: RootCalls> Clock<T, C> {
         self.root.watch(server).ok()?;
         let notification = self.notification;
         self.ask(&Request::Listen { notification })?;
+        // Whoever listens gets a first signal.
+        self.can_signal = true;
         self.server = Some(server);
         Some(())
     }
@@ -211,5 +212,25 @@ impl<T: Counter, C: RootCalls> Clock<T, C> {
     fn ask(&self, request: &Request) -> Option<Answer> {
         let clock = Connection::with_calls(self.root.calls(), self.slot, None);
         clock.ask(request).ok()
+    }
+}
+
+/// Connects to the server that offers `service` now, and puts its capability into `slot`. The one
+/// that was there goes.
+///
+/// # Errors
+/// [`Error::NotFound`] if there is no such service, and others of the root program.
+pub fn connect(
+    root: &Root<impl RootCalls>,
+    service: &str,
+    slot: SlotName,
+) -> Result<ProgramNumber, Failure> {
+    // After the end of a server, the slot is empty already.
+    { root.calls() }.delete(slot);
+    let name = Name::new(service).ok_or(Error::NotFound)?;
+    let request = programs::Request::Connect { name };
+    match root.connection().ask_for_capability(&request, slot)? {
+        programs::Answer::Connect { server, .. } => Ok(server),
+        _ => Err(Failure::Malformed),
     }
 }

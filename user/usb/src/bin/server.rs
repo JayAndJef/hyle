@@ -23,8 +23,7 @@ use runtime::kernel;
 use runtime::links::Link;
 use runtime::root::{DeviceMapping, Root};
 use runtime::slots::FreeSlots;
-use usb::calls::{Key, SwitchOn, connect};
-use usb::clock::{Clock, Counter};
+use usb::clock::{Clock, Counter, connect};
 use usb::{End, Hardware, Page, Settings, Signals, start};
 
 runtime::command!(main);
@@ -41,6 +40,8 @@ const GONE: u64 = 1 << 0;
 const INTERRUPT: u64 = 1 << 1;
 /// The bit for the alarm at the clock.
 const ALARM: u64 = 1 << 2;
+/// The bit for a signal of the program itself.
+const ITSELF: u64 = 1 << 3;
 
 /// How long the program looks for a new clock again and again after the old one has ended, in
 /// millionths of a second. `init` starts another one within this time. After that, the program looks
@@ -49,9 +50,26 @@ const SEARCH_TIME: u64 = 10_000_000;
 /// How long it waits between two searches, in thousandths of a second.
 const SEARCH_STEP: u32 = 20;
 
-/// The counter of the processor.
+/// The counter of the processor, and the signals of the program.
 #[derive(Debug)]
-struct Processor;
+struct Processor {
+    /// The Notification of the program.
+    notification: SlotName,
+    /// The same, with the bit of the program itself.
+    itself: SlotName,
+    /// The bits that have come, and that the program has not looked at yet.
+    bits: u64,
+}
+
+impl Processor {
+    /// Waits for a signal, unless there is one already. Returns the bits of all.
+    fn wait(&mut self) -> Result<u64, Failure> {
+        if self.bits == 0 {
+            self.bits = kernel::wait(self.notification).map_err(|_| Error::Gone)?;
+        }
+        Ok(core::mem::take(&mut self.bits))
+    }
+}
 
 impl Counter for Processor {
     fn read(&mut self) -> u64 {
@@ -60,6 +78,14 @@ impl Counter for Processor {
 
     fn rest(&mut self) {
         kernel::yield_now();
+    }
+
+    fn drop_alarm(&mut self) {
+        // The program cannot ask whether there is a signal. But after its own one, waiting ends at
+        // once. Neither fails, because the Notification belongs to the program.
+        let _ = kernel::signal(self.itself);
+        self.bits |= kernel::wait(self.notification).unwrap_or_default();
+        self.bits &= !(ALARM | ITSELF);
     }
 }
 
@@ -102,7 +128,8 @@ impl Hardware for Computer {
     }
 
     fn switch_on(&mut self, address: u64, value: u16) -> Result<(), Failure> {
-        self.pci.ask(&SwitchOn { address, value }).map(drop)
+        let request = pci::Request::SwitchOn { address, value };
+        self.pci.ask(&request).map(drop)
     }
 
     fn connect_interrupt(&mut self, interrupt: u64) -> Result<(), abi::Error> {
@@ -131,7 +158,8 @@ impl Hardware for Computer {
 
     fn key(&mut self, usage: u8, is_down: bool) -> Result<(), Failure> {
         let server = Connection::new(self.keyboard);
-        server.ask(&Key { usage, is_down }).map(drop)
+        let request = keyboard::Request::Key { usage, is_down };
+        server.ask(&request).map(drop)
     }
 }
 
@@ -169,14 +197,20 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
     let gone = with_badge(notification, GONE, &mut slots)?;
     let alarm = with_badge(notification, ALARM, &mut slots)?;
     let interrupt = with_badge(notification, INTERRUPT, &mut slots)?;
+    let itself = with_badge(notification, ITSELF, &mut slots)?;
     let clock = slots.take().ok_or(Error::LimitReached)?;
     let keyboard = slots.take().ok_or(Error::LimitReached)?;
     root.listen(gone)?;
     let name = Name::new(pci::SERVICE).ok_or(Error::NotFound)?;
+    let processor = Processor {
+        notification,
+        itself,
+        bits: 0,
+    };
     let computer = Computer {
         root,
         pci: command.link(name)?,
-        clock: Clock::new(root, Processor, root.clock_rate()?, clock, alarm),
+        clock: Clock::new(root, processor, root.clock_rate()?, clock, alarm),
         keyboard,
         interrupt,
     };
@@ -201,7 +235,7 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
             usb.hardware().pause(SEARCH_STEP);
             Signals::default()
         } else {
-            let bits = kernel::wait(notification).map_err(|_| Error::Gone)?;
+            let bits = usb.hardware().clock.counter().wait()?;
             let mut signals = Signals {
                 interrupt: bits & INTERRUPT != 0,
                 ..Signals::default()

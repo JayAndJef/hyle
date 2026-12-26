@@ -35,8 +35,13 @@ pub struct World {
     pub now: u64,
     /// How much time each access to a register takes.
     pub tick: u64,
+    /// Whether the counter goes on while the processor sleeps, and how much time it has missed.
+    pub is_steady: bool,
+    missed: u64,
+    is_asleep: bool,
     pub has_clock: bool,
-    alarm: Option<u64>,
+    /// When the alarm comes, and what the counter shows then at least.
+    alarm: Option<(u64, u64)>,
     /// How often an alarm was set.
     pub alarms: usize,
     signals: Signals,
@@ -79,8 +84,17 @@ impl World {
     /// Returns when something happens next.
     fn due(&self) -> Option<u64> {
         let event = self.events.keys().next().map(|(due, _)| *due);
-        let dues = [self.paper.due(), self.alarm, event];
+        let alarm = self.alarm.map(|(due, _)| due);
+        let dues = [self.paper.due(), alarm, event];
         dues.into_iter().flatten().min()
+    }
+
+    /// Lets the counter stand still until then.
+    fn go_to(&mut self, time: u64) {
+        if self.is_asleep && !self.is_steady {
+            self.missed += time.saturating_sub(self.now);
+        }
+        self.now = self.now.max(time);
     }
 
     /// Lets time pass until then.
@@ -88,9 +102,13 @@ impl World {
         while let Some(due) = self.due()
             && due <= end
         {
-            self.now = self.now.max(due);
+            self.go_to(due);
             self.paper.pass_to(self.now);
-            if self.alarm.is_some_and(|alarm| alarm <= self.now) {
+            if let Some((due, counter)) = self.alarm
+                && due <= self.now
+            {
+                // Now the program knows how much time has passed at least.
+                self.missed = self.missed.min(self.now - counter);
                 self.alarm = None;
                 self.signals.alarm = true;
             }
@@ -100,7 +118,7 @@ impl World {
                 entry.remove()(self);
             }
         }
-        self.now = self.now.max(end);
+        self.go_to(end);
         self.paper.pass_to(self.now);
     }
 
@@ -202,7 +220,8 @@ impl Hardware for Shared {
     }
 
     fn now(&mut self) -> u64 {
-        self.tick().now
+        let world = self.tick();
+        world.now - world.missed
     }
 
     fn pause(&mut self, milliseconds: u32) {
@@ -216,7 +235,8 @@ impl Hardware for Shared {
         let mut world = self.get();
         world.alarms += 1;
         let due = world.now + 1_000 * u64::from(milliseconds);
-        world.alarm = (milliseconds != 0 && world.has_clock).then_some(due);
+        let alarm = (due, due - world.missed);
+        world.alarm = (milliseconds != 0 && world.has_clock).then_some(alarm);
         world.has_clock
     }
 
@@ -306,6 +326,9 @@ pub fn try_start(
         paper: Paper::new(root, build),
         now: 77,
         tick: 1,
+        is_steady: true,
+        missed: 0,
+        is_asleep: false,
         has_clock: true,
         alarm: None,
         alarms: 0,
@@ -407,10 +430,13 @@ impl Computer {
     }
 
     pub fn handle(&mut self, signals: Signals) {
+        self.world.get().is_asleep = false;
         self.calls += 1;
         self.last_call = self.world.get().now;
         self.end = self.usb.handle(signals).err();
-        self.world.get().paper.check();
+        let mut world = self.world.get();
+        world.paper.check();
+        world.is_asleep = true;
     }
 
     pub fn plug(&mut self, way: &[u8], device: Device) {

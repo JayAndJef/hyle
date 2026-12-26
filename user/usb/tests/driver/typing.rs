@@ -361,3 +361,70 @@ fn a_device_gets_its_turn_when_the_clock_is_back() {
     computer.wait(500);
     computer.try_keyboard(&[7]);
 }
+
+/// A computer whose counter stands still while the processor sleeps.
+fn unsteady_computer(ports: &[u8]) -> Computer {
+    let mut computer = computer(ports);
+    computer.world.get().is_steady = false;
+    computer.wait(3_000);
+    computer
+}
+
+#[test]
+fn a_counter_that_stands_still_makes_no_time_too_short() {
+    // The second key comes at any moment of an alarm for the first one.
+    for time in (0..60).chain([200, 499]) {
+        let mut computer = unsteady_computer(&[5]);
+        computer.press(&[5], report(0, &[4]));
+        computer.wait(time);
+        computer.press(&[5], report(0, &[4, 5]));
+        computer.wait(2);
+        let start = computer.world.get().keys.last().unwrap().0;
+        computer.wait(700);
+        let keys = &computer.world.get().keys;
+        let again = keys.iter().find(|key| key.0 > start).unwrap();
+        assert_eq!(again.1, 5);
+        assert!(
+            (500_000..512_000).contains(&(again.0 - start)),
+            "{time}: {again:?}"
+        );
+    }
+}
+
+#[test]
+fn a_counter_that_stands_still_makes_no_time_too_long() {
+    for is_steady in [false, true] {
+        let mut computer = unsteady_computer(&[5]);
+        computer.world.get().is_steady = is_steady;
+        let mut device = Device::keyboard();
+        device.tricks.insert(3, Trick::Never);
+        computer.plug(&[6], device);
+        // One attempt fails after a second. Meanwhile, somebody types without a break.
+        for number in 0..700_u16 {
+            computer.press(&[5], report(0, &[4 + (number % 50) as u8]));
+            computer.wait(3);
+        }
+        assert_eq!(computer.log().len(), 1);
+        computer.try_keyboard(&[6]);
+    }
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_test_can_ask_for_a_crash() {
+    let crashes = |bits: u8, keys: &[u8]| {
+        let mut computer = computer(&[5]);
+        computer.press(&[5], report(bits, keys));
+        let world = computer.world.clone();
+        let run = std::panic::AssertUnwindSafe(move || computer.wait(20));
+        let has_crashed = std::panic::catch_unwind(run).is_err();
+        // The driver has seen the report, but no key has arrived.
+        assert_eq!(world.get().keys.is_empty(), has_crashed);
+        has_crashed
+    };
+    // Left and right count the same.
+    assert!(crashes(0x07, &[0x45]) && crashes(0x70, &[4, 0x45]) && crashes(0xff, &[0x45]));
+    assert!(!crashes(0x07, &[0x44]) && !crashes(0x03, &[0x45]));
+    // Ctrl, Shift and Ctrl again are only two of them.
+    assert!(!crashes(0x13, &[0x45]));
+}
