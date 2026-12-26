@@ -350,6 +350,11 @@ pub fn picture<T: Target>(
     to.line(b"", 0);
     let end = to.row.saturating_add(REASON);
     to.text(reason, end);
+    // For `text`, nothing comes after the last character 10. In a reason, an empty line does,
+    // and a reason without any character is one too.
+    if (reason.is_empty() || reason.ends_with(b"\n")) && to.row < end {
+        to.line(b"", 0);
+    }
 
     // An empty row and the heading come before the old lines.
     let before = to.row.saturating_add(2);
@@ -524,6 +529,8 @@ impl Record {
         target: &mut T,
     ) {
         let (_, reason) = self.lines.split_newest(reason_lines);
+        // Each remembered line ends with the character 10, which begins no row here.
+        let reason = reason.strip_suffix(b"\n").unwrap_or(reason);
         picture(columns, rows, reason, &self.lines, reason_lines, target);
     }
 }
@@ -872,7 +879,7 @@ mod tests {
         let last = "Hold the power button to switch off.";
         let drawn = |rows| {
             let mut paper = Paper::new(40, rows);
-            picture(40, rows, b"ERROR a\nb\n", &lines, 2, &mut paper);
+            picture(40, rows, b"ERROR a\nb", &lines, 2, &mut paper);
             paper.rows().split_off(4)
         };
         assert_eq!(drawn(8)[..2], ["", last]);
