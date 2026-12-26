@@ -61,6 +61,8 @@ pub struct World {
     pub server: Server,
     pub disks: Server,
     pub has_disks: bool,
+    /// Before this time, nobody hears that a server has ended: its memory is still being freed.
+    pub hears_ends_at: u64,
     /// Whether a device can have lied about what it is, or the driver has slept while one came. Then
     /// nobody knows if the driver had to offer it before `looked`.
     pub can_miss: bool,
@@ -220,11 +222,14 @@ impl World {
             self.missed = self.missed.min(self.now - counter);
         }
         signals.interrupt = std::mem::take(&mut self.paper.interrupts) != 0;
+        let can_hear = self.now >= self.hears_ends_at;
         for service in Service::ALL {
             let server = self.server_of(service);
             let signals = signals.of_mut(service);
             signals.has_order |= std::mem::take(&mut server.has_signalled);
-            signals.has_ended |= std::mem::take(&mut server.has_ended);
+            if can_hear {
+                signals.has_ended |= std::mem::take(&mut server.has_ended);
+            }
         }
         assert!(!signals.interrupt || self.has_interrupt);
         (signals != Signals::default()).then_some(signals)
@@ -360,6 +365,10 @@ impl Hardware for Shared {
         world.server_of(service).connect(now)
     }
 
+    fn is_running(&mut self, service: Service) -> bool {
+        self.get().server_of(service).is_running()
+    }
+
     fn ask_devices(
         &mut self,
         service: Service,
@@ -462,6 +471,7 @@ pub fn try_start(
         server: Server::default(),
         disks: Server::disks(),
         has_disks: settings.disks,
+        hears_ends_at: 0,
         can_miss: false,
         keys: Vec::new(),
         starts: Vec::new(),
@@ -543,7 +553,9 @@ impl Computer {
                 if next > end {
                     world.pass_to(end);
                     let servers = [&world.server, &world.disks].into_iter();
-                    let is_quiet = { servers }.all(|one| !one.has_signalled && !one.has_ended);
+                    let can_hear = world.now >= world.hears_ends_at;
+                    let has_news = |one: &Server| one.has_signalled || one.has_ended && can_hear;
+                    let is_quiet = !{ servers }.any(has_news);
                     let is_quiet = is_quiet && world.paper.interrupts == 0;
                     if world.signals == Signals::default() && is_quiet {
                         break;

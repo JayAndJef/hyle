@@ -35,6 +35,8 @@ pub struct Server {
     pub refuses: Option<Option<Failure>>,
     /// How often it still ends at the next `arrived`, and then starts again.
     pub crashes: usize,
+    /// How often it still ends right after its answer to `arrived`.
+    pub ends_after: usize,
     /// All devices that it has, with their names. The last number of all.
     pub known: Vec<(u64, u16, u16)>,
     pub last: u64,
@@ -123,6 +125,11 @@ impl Server {
         self.give(device, task, 300, &data);
     }
 
+    /// Whether the driver is connected to a server that still runs.
+    pub fn is_running(&self) -> bool {
+        self.is_connected()
+    }
+
     pub fn end(&mut self) {
         if self.connected == self.running.take() {
             self.has_ended |= self.connected.is_some();
@@ -178,6 +185,11 @@ impl Server {
                 }
                 if let Some(refusal) = self.refuses {
                     return refusal.map_or(Ok(Answer::Arrived { is_wanted: false }), Err);
+                }
+                if self.ends_after > 0 {
+                    self.ends_after -= 1;
+                    self.end();
+                    return Ok(Answer::Arrived { is_wanted: true });
                 }
                 self.known.push((device, maker, model));
                 for (task, data) in self.first_orders.clone() {

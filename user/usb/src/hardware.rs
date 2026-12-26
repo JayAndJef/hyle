@@ -124,6 +124,15 @@ pub trait Hardware {
         Err(Error::NotFound.into())
     }
 
+    /// Returns whether the server to which the driver is connected still runs. The driver asks right
+    /// before each `Arrived`: if the server has ended before that, the new device is not the reason.
+    ///
+    /// The signal for the end can come much later, because the memory of a program is freed first.
+    /// An imitation that cannot say more than its signals may always return `true`.
+    fn is_running(&mut self, _service: Service) -> bool {
+        true
+    }
+
     /// Asks this server. The driver uses only `Arrived`, `Gone`, `Next` and `Done`, and once
     /// `Looked` at [`Service::Disks`]. It never connects by itself.
     ///

@@ -200,6 +200,13 @@ The numbers of the devices come from one counter for both servers. So no number 
 
 A stick can be in the middle of a command then, and wait for data. The next command would become a part of this data, and the stick would store it. So the driver resets the port of the stick, and makes it ready like a new one. For `usb-devices`, it counts that for each stick, and after the second time it leaves this one alone. An end of `usb-disks` does not count: the stick gets another server after that.
 
+**An end counts only for the sticks that the server had.** Several can wait for a new server, and the first one makes it crash. The second one must not pay for that. `Gone` as the answer to `arrived` does not say which of the two was the reason, so the driver does two things before each offer:
+
+- It offers only one stick each time it is woken. So it hears the signals of the server between two offers.
+- It asks the root program whether the server still runs. The signal for the end comes only after the memory of the server is free, but this question fails as soon as it is stopped.
+
+**A small gap remains:** the server can end between this question and `arrived`. It then looks as if it had ended while it answered, so the end counts for the new stick. Nobody can tell the difference.
+
 ### Has the driver looked at everything?
 
 `stick-disk` waits until each driver calls [`looked`](../spec/usb-devices.md#looked). A call that comes too early could make it choose the wrong stick, and one that never comes only means that it uses none. So the driver calls it rather never than wrongly. `src/looked.rs` has three steps:
