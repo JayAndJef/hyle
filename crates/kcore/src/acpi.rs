@@ -298,8 +298,8 @@ const SSDT: [u8; 4] = *b"SSDT";
 ///
 /// let mut dsdt = [0_u8; 47];
 /// dsdt[..5].copy_from_slice(b"DSDT\x2f");
-/// // A list of 6 bytes with two entries, 5 and 0.
-/// dsdt[36..47].copy_from_slice(b"\x08_S5_\x12\x06\x02\x0a\x05\x00");
+/// // A list of 5 bytes with two entries, 5 and 0.
+/// dsdt[36..47].copy_from_slice(b"\x08_S5_\x12\x05\x02\x0a\x05\x00");
 /// seal(&mut dsdt);
 ///
 /// let mut kinds = OffKinds::new();
@@ -504,10 +504,7 @@ impl OffKinds {
     /// Returns the numbers for both ports. The inner `None` stands for something other than
     /// a number from 0 to 7, and the outer one for a list that ends too early or is empty.
     fn kinds(list: &[u8]) -> Option<(Option<u8>, Option<u8>)> {
-        // The two highest bits say how many bytes of the length follow.
-        let more = usize::from(list.first()? >> 6);
-        let entries = list.get(more.checked_add(1)?..)?;
-        let (count, entries) = entries.split_first()?;
+        let (count, entries) = inside_list(list)?.split_first()?;
         if *count == 0 {
             return None;
         }
@@ -539,6 +536,28 @@ fn definition(bytes: &[u8]) -> Option<&[u8]> {
     // This character says that the name belongs to the top of the tree of names.
     let rest = rest.strip_prefix(&[0x5c]).unwrap_or(rest);
     rest.strip_prefix(b"_S5_\x12")
+}
+
+/// Returns what is in a list: how many entries it has, and the entries. `list` starts with
+/// the length of the list, and can go on behind its end. If the table ends within the list,
+/// the rest is missing. Returns `None` if the length makes no sense.
+fn inside_list(list: &[u8]) -> Option<&[u8]> {
+    let [first] = bytes_at(list, 0)?;
+    // The two highest bits say how many bytes of the length follow. Then the first byte has
+    // its 4 lowest bits. Otherwise, it has all 6. The length counts its own bytes too.
+    let [b, c, d] = match first >> 6 {
+        0 => [0, 0, 0],
+        1 => [list.get(1).copied()?, 0, 0],
+        2 => [list.get(1).copied()?, list.get(2).copied()?, 0],
+        _ => bytes_at(list, 1)?,
+    };
+    let length = if first >> 6 == 0 {
+        u32::from(first)
+    } else {
+        u32::from_le_bytes([b, c, d, 0]) << 4 | u32::from(first & 0xf)
+    };
+    let end = usize::try_from(length).ok()?.min(list.len());
+    list.get(usize::from(first >> 6).checked_add(1)?..end)
 }
 
 /// Reads an entry of a list. Returns its number and what follows it, or `None` if it is
@@ -1553,26 +1572,62 @@ mod tests {
         let wide = b"..\x08\\_S5_\x12\x40\x01\x02\x0b\x05\x00\x0e\x03\0\0\0\0\0\0\0";
         assert_eq!(off(2, &[wide, good]), Some((5, 3)));
         // One number holds both.
-        let one = b"\x08_S5_\x12\x05\x01\x0c\x05\x03\x09\x09";
+        let one = b"\x08_S5_\x12\x07\x01\x0c\x05\x03\x09\x09";
         assert_eq!(off(2, &[one]), Some((5, 3)));
 
         assert_eq!(off(1, &[]), None);
         assert_eq!(off(1, &[b"_S5_\x12\x06\x02\x01\x01"]), None);
-        assert_eq!(off(1, &[good, b"\x08_S5_\x12\x03\x02\x01\x01"]), None);
+        assert_eq!(off(1, &[good, b"\x08_S5_\x12\x04\x02\x01\x01"]), None);
+        // Without a second port, only the first number counts.
+        let other = b"\x08_S5_\x12\x06\x02\x0a\x05\x0a\x04";
+        assert_eq!(off(1, &[good, other]), Some((5, 0)));
+        assert_eq!(off(2, &[good, other]), None);
         assert_eq!(off(1, &[b"\x08_S5_\x12\x04\x02\x0a\x08\x00"]), None);
         assert_eq!(off(1, &[b"\x08_S5_\x12\x02\x00\x00\x00"]), None);
         // The second entry counts only with a second port.
         for end in [&b"\xff"[..], b"\x0a\x08", b"\x0b\x01", b""] {
-            let list = [&b"\x08_S5_\x12\x04\x02\x01"[..], end].concat();
+            let list = [&b"\x08_S5_\x12\x09\x02\x01"[..], end].concat();
             assert_eq!(off(1, &[&list]), Some((1, 0)));
             assert_eq!(off(2, &[&list]), None);
         }
     }
 
     #[test]
+    fn entries_must_lie_in_the_list_by_its_own_length() {
+        // Two entries need 6 bytes with a length of one byte, and the first alone needs 4.
+        for (length, one_port, two_ports) in [
+            (0, None, None),
+            (1, None, None),
+            (3, None, None),
+            (4, Some((5, 0)), None),
+            (5, Some((5, 0)), None),
+            (6, Some((5, 0)), Some((5, 3))),
+            (63, Some((5, 0)), Some((5, 3))),
+        ] {
+            let list = [&b"\x08_S5_\x12"[..], &[length], b"\x02\x0a\x05\x0a\x03"].concat();
+            assert_eq!(off(1, &[&list]), one_port, "length {length}");
+            assert_eq!(off(2, &[&list]), two_ports, "length {length}");
+        }
+        // The same with longer lengths, whose first byte holds the lowest 4 bits.
+        for (length, usable) in [
+            (&[0x47, 0][..], true),
+            (&[0x46, 0], false),
+            (&[0x40, 1], true),
+            (&[0x88, 0, 0], true),
+            (&[0x87, 0, 0], false),
+            (&[0xc9, 0, 0, 0], true),
+            (&[0xc8, 0, 0, 0], false),
+            (&[0xc0, 0, 0, 1], true),
+        ] {
+            let list = [b"\x08_S5_\x12", length, b"\x02\x0a\x05\x0a\x03"].concat();
+            assert_eq!(off(2, &[&list]).is_some(), usable, "length {length:x?}");
+        }
+    }
+
+    #[test]
     fn the_dsdt_must_be_there_and_a_damaged_ssdt_is_left_out() {
         let fadt = Fadt::new(&fadt(116, &[(64, 0x604)])).unwrap();
-        let list = b"\x08_S5_\x12\x03\x02\x01\x01";
+        let list = b"\x08_S5_\x12\x04\x02\x01\x01";
         let mut kinds = OffKinds::new();
         kinds.read(&table(b"SSDT", list));
         assert_eq!(fadt.power_off(&kinds), None);
