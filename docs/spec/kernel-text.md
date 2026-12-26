@@ -61,7 +61,7 @@ The root program does this when `init` has ended, when it cannot start it, and w
 - **Characters** are 8 × 16 pixels, without space between them, so 1,920 × 1,200 pixels have 240 columns and 75 rows. What is left at the right and at the bottom is black.
 - The kernel can draw the characters from space to `~`. Any other byte appears as `?`, also those of a program. It remembers and hands over the bytes as they are.
 - A line that is too long goes on in the next row.
-- **The kernel remembers its last 2,048 bytes of text,** with the character 10 after each line. If there is more, whole lines are dropped, the oldest first. A longer line keeps its first 2,047 bytes.
+- **The kernel remembers its last 2,048 bytes of text,** with the character 10 after each line. A text with this character inside it is several lines. If there is more, whole lines are dropped, the oldest first. A longer line keeps its first 2,047 bytes.
 
 ## Which screens work
 

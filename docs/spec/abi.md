@@ -253,7 +253,7 @@ A computer with ACPI switches off when a program writes a certain number to one 
 3. The length of the list, which takes 1 byte plus the number in the two highest bits of its first byte
 4. How many entries there are, 1 byte, and then the entries
 
-An entry is a plain number if it is `0x00` or `0x01`, or `0x0a`, `0x0b`, `0x0c` or `0x0e` with the 1, 2, 4 or 8 bytes of the number after it. With two or more entries, the first is `kind_a` and the second `kind_b`. With only one, they are its two lowest bytes. If there is no second port, `kind_b` is 0, and nobody looks at the second entry of a longer list. Everything up to the last entry that counts must lie in the list, by its own length, and in the table.
+An entry is a plain number if it is `0x00` or `0x01`, or `0x0a`, `0x0b`, `0x0c` or `0x0e` with the 1, 2, 4 or 8 bytes of the number after it. With two or more entries, the first is `kind_a` and the second `kind_b`. With only one, they are its two lowest bytes. If there is no second port, `kind_b` is 0, and nobody looks at the second number, wherever it stands. Everything up to the last entry that counts must lie in the list, by its own length, and in the table.
 
 **All six are 0** in each of these cases, and the kernel starts all the same:
 
