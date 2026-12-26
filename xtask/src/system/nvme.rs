@@ -189,7 +189,7 @@ fn use_computer(
 ) -> Result<String> {
     let socket = work_dir()?.join("qemu.sock");
     let machine = match start {
-        Start::Disc(iso) => Machine::start_from_disc(iso, &socket, iommu, disks),
+        Start::Disc(iso) => Machine::start_from_disc(iso, &socket, iommu, disks, &[]),
         Start::FirstDisk => Machine::start_from_disk(&socket, iommu, disks),
     }?;
     let person = Person::sit_down(machine, iommu, disks, &socket)?;

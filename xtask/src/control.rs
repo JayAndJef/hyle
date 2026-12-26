@@ -16,12 +16,17 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// The time between two keys. The keyboard's chip in QEMU keeps only 16 bytes, and drops more.
 const PAUSE: Duration = Duration::from_millis(8);
 
+/// The same for a keyboard on USB. It reports every 10 ms at most, and one key at a time.
+pub const USB_PAUSE: Duration = Duration::from_millis(14);
+
 /// The connection to one virtual computer.
 pub struct Control {
     /// Where commands go.
     commands: UnixStream,
     /// Where answers and events come from.
     answers: BufReader<UnixStream>,
+    /// The time between two keys.
+    pub pause: Duration,
 }
 
 impl Control {
@@ -41,7 +46,11 @@ impl Control {
         let fail = |e| format!("no connection to QEMU: {e}");
         commands.set_read_timeout(Some(LIMIT)).map_err(fail)?;
         let answers = BufReader::new(commands.try_clone().map_err(fail)?);
-        let mut control = Self { commands, answers };
+        let mut control = Self {
+            commands,
+            answers,
+            pause: PAUSE,
+        };
         control.execute(r#"{"execute":"qmp_capabilities"}"#)?;
         Ok(control)
     }
@@ -74,10 +83,8 @@ impl Control {
         let down = keys.iter().map(|key| (key, true));
         let up = keys.iter().rev().map(|key| (key, false));
         for (key, is_down) in down.chain(up) {
-            self.execute(&format!(
-                r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"key","data":{{"down":{is_down},"key":{{"type":"qcode","data":"{key}"}}}}}}]}}}}"#
-            ))?;
-            thread::sleep(PAUSE);
+            self.send_key(key, is_down)?;
+            thread::sleep(self.pause);
         }
         Ok(())
     }
@@ -97,6 +104,46 @@ impl Control {
             }
         }
         Ok(())
+    }
+
+    /// Holds a key down for this time.
+    ///
+    /// # Errors
+    /// As for [`Control::press`].
+    pub fn hold(&mut self, key: &str, time: Duration) -> Result {
+        self.send_key(key, true)?;
+        thread::sleep(time);
+        self.send_key(key, false)
+    }
+
+    /// Presses a key, or lets it go.
+    fn send_key(&mut self, key: &str, is_down: bool) -> Result {
+        self.execute(&format!(
+            r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"key","data":{{"down":{is_down},"key":{{"type":"qcode","data":"{key}"}}}}}}]}}}}"#
+        ))
+        .map(drop)
+    }
+
+    /// Plugs in a USB device. `port` is a path such as `2.1`, for port 1 of the hub at port 2.
+    ///
+    /// # Errors
+    /// Fails if QEMU does not know the device or the port.
+    pub fn plug(&mut self, device: &str, name: &str, controller: &str, port: &str) -> Result {
+        self.execute(&format!(
+            r#"{{"execute":"device_add","arguments":{{"driver":"{device}","id":"{name}","bus":"{controller}.0","port":"{port}"}}}}"#
+        ))
+        .map(drop)
+    }
+
+    /// Pulls out the device with this name.
+    ///
+    /// # Errors
+    /// Fails if there is none.
+    pub fn pull_out(&mut self, name: &str) -> Result {
+        self.execute(&format!(
+            r#"{{"execute":"device_del","arguments":{{"id":"{name}"}}}}"#
+        ))
+        .map(drop)
     }
 
     /// Saves a picture of the screen in the format PPM.
