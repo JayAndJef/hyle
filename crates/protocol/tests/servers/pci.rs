@@ -9,6 +9,14 @@ use crate::{check, check_malformed, check_unknown, message, program, wrong};
 /// `00:03.0`, as in the example.
 const PLACE: Place = Place(0x18);
 
+/// The highest address that a message can have.
+const HIGHEST: u64 = u64::MAX - 3;
+
+/// Lets a device send this message, or those of its own table if the address is 0.
+const fn switch_on(address: u64, value: u16) -> Request {
+    Request::SwitchOn { address, value }
+}
+
 #[test]
 fn messages_are_those_of_the_page() {
     let describe = Answer::Describe { version: VERSION };
@@ -49,6 +57,10 @@ fn messages_are_those_of_the_page() {
         (table, 21, [0, 0], 2, Answer::SwitchOn, [0; 4], 0),
         (message_32, 21, [0xfee0_0000, 0], 2, Answer::SwitchOn, [0; 4], 0),
         (message_64, 21, [!3, 0xffff], 2, Answer::SwitchOn, [0; 4], 0),
+        (switch_on(0, 0), 21, [0, 0], 2, Answer::SwitchOn, [0; 4], 0),
+        (switch_on(0xfee0_1000, 0x81), 21, [0xfee0_1000, 0x81], 2, Answer::SwitchOn, [0; 4], 0),
+        (switch_on(4, 0), 21, [4, 0], 2, Answer::SwitchOn, [0; 4], 0),
+        (switch_on(HIGHEST, 0xffff), 21, [HIGHEST, 0xffff], 2, Answer::SwitchOn, [0; 4], 0),
     ];
     for (request, operation, [first, second], used, answer, words, results) in all {
         let sent = message(0xc_0000 + operation, [first, second, 0, 0]);
@@ -87,6 +99,16 @@ fn wrong_arguments_count_from_word_1_on() {
         (21, [0xfee0_0000, 0x1_0000], Word2),
         (21, [4, u64::MAX], Word2),
         (21, [0, 1], Word2),
+        // No multiple of 4 counts first, then a value that is too high or has no address.
+        (21, [1, 0], Word1),
+        (21, [2, 0x1_0000], Word1),
+        (21, [0xfee0_1003, 0x81], Word1),
+        (21, [u64::MAX, u64::MAX], Word1),
+        (21, [0xfee0_1000, 0x1_0000], Word2),
+        (21, [0xfee0_1000, 1 << 32 | 0x81], Word2),
+        (21, [0xfee0_1000, u64::MAX], Word2),
+        (21, [0, 1], Word2),
+        (21, [0, 0xffff], Word2),
         (21, [0, 0x1_0000], Word2),
     ] {
         let [first, second] = words;
