@@ -142,11 +142,13 @@ fn an_error_is_an_answer_to_both() {
 proptest! {
     #[test]
     fn what_was_encoded_can_be_decoded(
-        place: u64,
+        back: u64,
         start in 0..u64::MAX - 65_536,
         length in 0_u64..=4_096,
         rest in 0_u64..=61_440,
     ) {
+        // The text can start after the place, but never before it. Without a text, both are the end.
+        let place = if length == 0 { start } else { back % (start + 1) };
         let request = Request::Read { place };
         prop_assert_eq!(Request::decode(&request.encode()), Ok(request));
         // The text goes on after a part of 0 bytes only if somebody has made a mistake.

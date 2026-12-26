@@ -36,7 +36,10 @@ fn text_at(world: &mut World, place: u64) -> Vec<u8> {
 }
 
 fn world_with_text(text: &'static [u8]) -> World<'static> {
-    World::on(Computer { text, ..COMPUTER })
+    World::on(Computer {
+        kernel_text: text,
+        ..COMPUTER
+    })
 }
 
 /// These places of a text, and the way in which `init` reads it.

@@ -100,7 +100,9 @@ impl<D: Device> PowerServer<D> {
     /// Switches the computer off, in the steps of the page. Returns only if that has not worked,
     /// or if nobody knows how.
     fn switch_off(&mut self) {
-        let Some(power_off) = self.power_off else {
+        // Without a first port, nobody knows how.
+        let known = self.power_off.filter(|own| own.control_a != 0);
+        let Some(power_off) = known else {
             return;
         };
         let first = power_off.control_a;

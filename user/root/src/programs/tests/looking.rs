@@ -565,9 +565,20 @@ const KERNEL_TEXT: u64 = 0x2_0035;
 
 #[test]
 fn only_init_learns_how_to_switch_the_computer_off() {
-    let mut world = World::new();
+    // QEMU's computer, the example of the page.
+    let power_off = PowerOff {
+        control_a: 0x604,
+        kind_a: 0,
+        control_b: 0,
+        kind_b: 0,
+        command: 0xb2,
+        enable: 2,
+    };
+    let mut world = World::on(Computer {
+        power_off: Some(power_off),
+        ..COMPUTER
+    });
     let child = world.spawn(1, &[]);
-    // The example of the page.
     let answer = reply(&mut world, 1, POWER_OFF, [0; 4]);
     assert_eq!(answer, Ok([0x604, 0, 0x2_00b2, 0]));
     let answer = reply(&mut world, child, POWER_OFF, [0; 4]);
