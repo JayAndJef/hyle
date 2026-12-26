@@ -115,7 +115,7 @@ impl World {
         };
         let act = run.act;
         let ends_pci = notes.pci_ends_at_run == Some(notes.runs.len())
-            || notes.pci_ends_at_disk == Some(place);
+            || notes.pci_ends_at_disk == Some(place) && run.kind() != "reset";
         notes.runs.push(run);
         drop(notes);
         if ends_pci {
@@ -581,7 +581,7 @@ fn after_the_end_of_pci_the_search_begins_again() {
         let whole = world.story();
         for ends_at in 0..whole.len() {
             // A computer takes much memory, so not both each time.
-            for is_limited in [(ends_at + whole.len()) % 2 == 0] {
+            for is_limited in [(ends_at + whole.len()).is_multiple_of(2)] {
                 let world = computer(disks);
                 world.root.server().limit_devices(is_limited);
                 world.notes.borrow_mut().may_lack_disk = true;
@@ -589,21 +589,27 @@ fn after_the_end_of_pci_the_search_begins_again() {
                 let mut init = start(&world, archive(""));
                 assert!(world.logs("init: pci has ended with 357\n"));
                 check_used(&world, used);
-                let expected = [&whole[..=ends_at], &whole].concat();
+                // The new `pci` first helps to reset the disk at which it was.
+                let reset = [("reset", whole[ends_at].1)];
+                let expected = [&whole[..=ends_at], &reset, &whole].concat();
                 assert_eq!(world.story(), expected, "{ends_at}");
                 assert!(!world.logs("nvme crashes too often"));
-                // Every disk but a dead one was reset since, so all RAM is free. A single one that
-                // serves is the exception: nobody has looked at it first.
+                // Before that, it switches the disk off.
+                let orders = world.notes.borrow().orders.clone();
+                let resetter = world.notes.borrow().runs[ends_at + 1].clone();
+                let place = resetter.place;
+                let program = resetter.program;
+                let give = pci::Request::HandOver { place, program };
+                let at = orders.iter().position(|order| *order == give).unwrap();
+                assert_eq!(orders[at - 1], pci::Request::TakeBack { place });
+                // Every disk but a dead one was reset since, so all RAM is free.
                 let runs = world.notes.borrow().runs.clone();
                 let freed = world.freed();
                 for run in &runs {
                     let disk = world.notes.borrow().nvme[&run.place];
                     let is_running = world.running().get("nvme") == Some(&run.program);
-                    if disks.len() > 1 && (disk.reset == Act::Exit(0) || is_limited) {
-                        assert_eq!(freed.contains(&run.program.get()), !is_running, "{run:?}");
-                    } else if disk.reset != Act::Exit(0) && !is_limited {
-                        assert!(!freed.contains(&run.program.get()), "{run:?}");
-                    }
+                    let is_free = !is_running && (disk.reset == Act::Exit(0) || is_limited);
+                    assert_eq!(freed.contains(&run.program.get()), is_free, "{run:?}");
                 }
                 let time = world.time.get();
                 init.step();
@@ -623,7 +629,8 @@ fn a_pci_that_always_ends_does_not_hold_up_the_shells() {
     assert_eq!(world.running().len(), 16);
     assert!(world.logs("ERROR pci ends again and again, so files are in RAM and will be lost\n"));
     assert!(world.time.get() <= 6 * 61_000);
-    assert_eq!(world.story().len(), 18);
+    // Six searches with 3 runs each, and a reset between them.
+    assert_eq!(world.story().len(), 18 + 5);
 
     // Without the first disk, `init` leaves `pci` stopped, and with it the driver.
     let world = computer(&[GOOD, OTHER]);
@@ -693,6 +700,34 @@ fn after_a_crash_the_same_disk_is_reset_and_used_again() {
         assert_eq!(world.running()["files"], files);
     }
     assert!(world.logs("init: nvme has ended with 357\n"));
+}
+
+/// Until a reset works, the RAM of every driver stays unused. Then all of it is free at once.
+#[test]
+fn a_late_reset_frees_the_ram_of_all_earlier_drivers() {
+    let world = computer(&[GOOD]);
+    world.root.server().limit_devices(false);
+    let mut init = start(&world, archive(""));
+    let set_reset = |reset| {
+        let disk = Behaviour { reset, ..GOOD };
+        world
+            .notes
+            .borrow_mut()
+            .nvme
+            .insert(pci::Place(0x100), disk);
+    };
+    set_reset(Act::Exit(1));
+    for _ in 0..2 {
+        crash(&world, &mut init, PANICKED);
+        assert!(world.freed().is_empty());
+    }
+    set_reset(Act::Exit(0));
+    crash(&world, &mut init, PANICKED);
+    // Three that have crashed, and three resets.
+    let runs = world.notes.borrow().runs.clone();
+    let earlier = runs[..runs.len() - 1].iter().map(|run| run.program.get());
+    assert_eq!(world.freed(), earlier.collect());
+    assert_eq!(world.freed().len(), 6);
 }
 
 #[test]
