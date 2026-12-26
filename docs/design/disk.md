@@ -2,7 +2,7 @@
 
 This page follows one block from the disk into the buffer of a program. It is for readers who know Rust, but have never written a driver. [The disk](../spec/disk.md) and [PCI Express](../spec/pci.md) say what the two servers promise.
 
-**Not done:** nobody has tried this on a real computer. The driver speaks only virtio, the kind of disk that virtual computers such as QEMU have. It sends one request at a time, so a fast disk waits for it most of the time. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the disk writes in RAM.** A mistake in this driver can then damage every program, and the kernel too. With one, the disk reaches only the RAM that its driver has asked for.
+**Not done:** nobody has tried this on a real computer. The driver speaks only virtio, the kind of disk that virtual computers such as QEMU have. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the disk writes in RAM.** A mistake in this driver can then damage every program, and the kernel too. With one, the disk reaches only the RAM that its driver has asked for.
 
 ## Who takes part
 
@@ -24,6 +24,15 @@ The driver and the device are two machines that run at the same time. They have 
 | **Interrupt** | The device | "Something is finished" |
 
 Registers are slow, because each access travels to the device and back. So all blocks go through RAM, and the processor does not carry them. That is called DMA, direct memory access.
+
+**Most of `disk` knows nothing about virtio.** It consists of two libraries, so that a server for another kind of disk needs only a part of its own:
+
+| Library | Knows |
+|---|---|
+| `user/block-server` | The protocol, the client, the 8 places, the times, and when to give up |
+| `user/disk` | Virtio: the registers and the queue |
+
+Between them is the trait `Driver`. The first library says "begin to read these blocks, as number 3" or "begin a reset". The second one says "number 3 has ended well" or "the reset is done". Only the first one ever waits.
 
 ## Finding the registers
 
@@ -56,7 +65,7 @@ This happens at the first request:
 5. **Queue.** The driver says where the queue is in RAM, and which message belongs to it.
 6. **Size.** The driver reads how large the disk is, and sets the status to "ready".
 
-The RAM comes from `device_pages`. The driver gets two addresses for each piece: one for itself, and one for the device, which knows nothing about AddressSpaces. It has 17 Pages: one for the queue, and four pieces of four Pages for the blocks.
+The RAM comes from `device_pages`. The driver gets two addresses for each piece: one for itself, and one for the device, which knows nothing about AddressSpaces. The queue has one Page. Each place in the buffer of `files` has 16 more for its blocks, in four pieces of four Pages. The driver gets them when a request uses that place for the first time, so there are at most 129.
 
 ## The queue
 
@@ -70,34 +79,48 @@ The queue has three parts, all in one Page:
 
 A request is a chain of descriptors. The first one leads to a header, which says what to do and where on the disk. Then come the pieces for the blocks. The last one leads to a single byte for the result.
 
+**Several requests are in the queue at the same time.** Each has descriptors, a header and a result of its own. The Page has room for 64 descriptors. That is enough for 8 requests with 16 blocks each and a `flush`, which need 50. If a device allows fewer, the driver keeps what does not fit, and sends it when others have ended.
+
 **The order matters.** The device can look at the queue at any moment. So the driver writes the descriptors first, then the entry in the available ring, and the new count last. `keep_order` between them makes sure that the device sees them in this order.
 
-## Example: `read(700, 5)`
+## Example: two requests at the same time
 
-`files` wants 5 blocks from block 700 on. Eight requests are finished already. The Page with the queue has the address `0x0123_4000` for the device. The first two pieces for blocks are at `0x0123_5000` and `0x0123_9000`.
+`files` calls `begin_read(700, 5, 0)`: it wants 5 blocks from block 700 on, at place 0. Then it calls `begin_write(40, 1, 3)`: the block at place 3 goes to block 40. Eight requests are finished already.
 
-A block has 4,096 bytes, but virtio counts sectors of 512 bytes. So the request begins at sector 5,600 and has 20,480 bytes. That is more than one piece of four Pages, so it needs two.
+The Page with the queue has the address `0x0123_4000` for the device. The RAM for place 0 begins at `0x0123_5000`, and that for place 3 at `0x0124_5000`.
+
+A block has 4,096 bytes, but virtio counts sectors of 512 bytes. So the read begins at sector 5,600 and has 20,480 bytes. That is more than one piece of four Pages, so it needs two. The driver builds each chain from its end, because each descriptor names the next one:
 
 | Descriptor | Address | Length | Device writes | Next |
 |---|---|---|---|---|
-| 0 | `0x0123_4800`, the header: read, from sector 5,600 | 16 | No | 1 |
-| 1 | `0x0123_5000` | 16,384 | Yes | 2 |
-| 2 | `0x0123_9000` | 4,096 | Yes | 3 |
-| 3 | `0x0123_4810`, the result | 1 | Yes | |
+| 0 | `0x0123_4e00`, the result of place 0 | 1 | Yes | |
+| 1 | `0x0123_9000` | 4,096 | Yes | 0 |
+| 2 | `0x0123_5000` | 16,384 | Yes | 1 |
+| 3 | `0x0123_4c00`, the header of place 0: read, from sector 5,600 | 16 | No | 2 |
+| 4 | `0x0123_4e03`, the result of place 3 | 1 | Yes | |
+| 5 | `0x0124_5000` | 4,096 | No | 4 |
+| 6 | `0x0123_4c30`, the header of place 3: write, from sector 320 | 16 | No | 5 |
 
-| Step | Who | Does | Available | Used | Result |
-|---|---|---|---|---|---|
-| 1 | Driver | Writes header and descriptors, and `0xff` as the result, which means "none yet" | 8 | 8 | `0xff` |
-| 2 | Driver | Puts descriptor 0 into the available ring, and counts | 9 | 8 | `0xff` |
-| 3 | Driver | Writes 0, the number of the queue, to the notify register. Sets an alarm for 5 seconds, and sleeps | 9 | 8 | `0xff` |
-| 4 | Device | Writes 20,480 bytes into the two pieces, and 0 as the result | 9 | 8 | 0 |
-| 5 | Device | Notes "descriptor 0, 20,481 bytes" in the used ring, and counts | 9 | 9 | 0 |
-| 6 | Device | Writes `0xc0` to `0xfee0_0000`. That is its message, and arrives as interrupt 128. The kernel signals the driver | 9 | 9 | 0 |
-| 7 | Driver | Checks the answer, copies the 5 blocks into the buffer of `files`, and ends the alarm | 9 | 9 | 0 |
+The last two columns say how many requests are in the available ring and in the used ring:
+
+| Step | Who | Does | Available | Used |
+|---|---|---|---|---|
+| 1 | Driver | Writes descriptors 0 to 3, the header, and `0xff` as the result, which means "none yet" | 8 | 8 |
+| 2 | Driver | Puts descriptor 3 into the available ring, and counts | 9 | 8 |
+| 3 | Driver | Writes 0, the number of the queue, to the notify register. Sets an alarm for 5 seconds, and answers `begin_read` | 9 | 8 |
+| 4 | Driver | Copies the block at place 3, does the same with descriptors 4 to 6, and answers `begin_write` | 10 | 8 |
+| 5 | Device | Is done with the write first. Writes 0 as its result, notes "descriptor 6, 1 byte" in the used ring, and counts | 10 | 9 |
+| 6 | Device | Writes `0xc0` to `0xfee0_0000`. That is its message, and arrives as interrupt 128. The kernel signals the driver | 10 | 9 |
+| 7 | Driver | Checks the answer, and remembers that place 3 has ended well. Nobody has asked yet | 10 | 9 |
+| 8 | Driver | Gets `finish(0)`. The read is not over, so it keeps the answer, and sleeps | 10 | 9 |
+| 9 | Device | Writes 20,480 bytes into the two pieces and 0 as the result, notes "descriptor 3, 20,481 bytes", and interrupts | 10 | 10 |
+| 10 | Driver | Checks the answer, copies the 5 blocks to place 0 in the buffer of `files`, and answers `finish(0)` | 10 | 10 |
+
+A later `finish(3)` gets its answer at once. Now all 7 descriptors are free again.
 
 **Why copy?** The buffer of `files` is ordinary shared memory. If the device wrote there directly, a disk that comes too late would write into the memory of a program that has ended long ago. So only the driver has RAM that the device knows, and this RAM is never used for anything else.
 
-`write` is the same with the copy at the start, and without "device writes" for the blocks. `flush` has only a header and a result.
+`flush` has only a header and a result. The driver sends it when all writes before it have ended, because a virtio disk stores only those for certain.
 
 ## The driver believes nothing
 
@@ -105,42 +128,52 @@ The device can write anything into the shared RAM. The driver reads only four nu
 
 | Number | Must be |
 |---|---|
-| How many requests are finished | One more than before |
-| The descriptor | 0 |
-| How many bytes were written | For a read, 20,480 or 20,481 here. Otherwise 0 or 1 |
+| How many requests are finished | At most as many more as there are in progress |
+| The descriptor | The first one of a request in progress |
+| How many bytes were written | At most 20,481 for the read here, and at most 1 for the write |
 | The result | 0 for success, 1 or 2 for an error |
 
-It uses none of them as an index or a length. What it needs itself, it keeps in its own memory. If a number makes no sense, the client gets `DiskFailed` and the device gets a reset. An error, or fewer bytes than it should have read, is also `DiskFailed`, but the device can go on.
+It uses none of them as an index or a length. The descriptor only says which entry in its own list is meant, and that list says everything else. If a number makes no sense, nobody knows any more which requests are over. Then all in progress fail with `DiskFailed`, and the device gets a reset. An error, or fewer bytes than it should have read, is `DiskFailed` for this request only.
 
 ## Waiting, but not for ever
 
-The driver sleeps at its Notification. Three signals can wake it: the interrupt, the alarm of `clock`, and the end of a program that it watches. After each one, it looks at the queue again. So an interrupt that gets lost costs 5 seconds, but no data.
+Each request has a time of its own, from its begin on. The server sets one alarm, for the time that ends first.
+
+**It sleeps in the loop in which it also receives requests.** So `files` can begin something new while the disk works on the rest. `finish`, `flush`, and `buffer` for a new client can have to wait. The server keeps their answers, and goes on. After each request and each signal, it looks at the queue, and sends every answer that is due:
 
 | Wakes up because of | Does |
 |---|---|
+| A request | Begins it, or answers it, or keeps the answer |
 | The interrupt | Looks at the queue |
 | The alarm | Looks once more, and gives up if 5 seconds are over. Signals can come without a reason, so it checks the time |
 | The end of `clock` | Connects to the new one, and sets the alarm again for the full time |
-| The end of `files` | Finishes the request, and frees the buffer afterwards |
+| The end of `files` | Frees the buffer. What has begun goes on, and a new client gets its buffer only after that |
 
-Without a clock, the driver cannot sleep, because nobody would wake it. Until there is one again, it looks at the disk and at the counter of the processor in turns.
+An interrupt that gets lost costs up to 5 seconds, but no data.
 
-`disk` answers nobody else meanwhile. That is fine, because `files` is its only client.
+**In two cases, it answers nobody meanwhile:**
+
+- **While the disk gets ready.** Without a disk, there is nothing else to do.
+- **Without a clock,** because nobody would wake it. Until there is one again, it looks at the disk and at the counter of the processor in turns, until nothing is in progress any more.
 
 ## After a time-out
 
 The device has not answered in 5 seconds, but it still knows the addresses of the pieces. It can write there in the next second, or in the next minute. If the driver used them for a new request, old and new blocks could mix without anybody noticing.
 
-1. The driver writes 0 to the status, which begins a reset. The client gets `DiskFailed` at once.
-2. At the next request, the driver waits until the status reads 0. Before that, it does not touch the shared RAM.
+1. The driver writes 0 to the status, which begins a reset. That ends every other request too, so all of them fail with `DiskFailed`.
+2. At the next request that needs the disk, the driver waits until the status reads 0. Before that, it does not touch the shared RAM.
 3. It gets the disk ready as at the start, with the same RAM.
 
-If the status is not 0 after another 5 seconds, the driver gives up for good: every later request fails.
+If the status is not 0 after another 5 seconds, the driver gives the disk up: every later request that needs it fails. The same happens if the disk has another size then, because it is not the same one.
 
-**If the driver itself crashes,** nobody knows the state of the device. `pci` switches it off, so it begins nothing new. Then `init` starts `disk` with `reset=yes`, which only resets the device, waits for the end of that, and ends. Only after that, the root program uses the 17 Pages for something else.
+**The reset can cost blocks that were written already.** A disk keeps them in its cache until a `flush`, and nobody promises that the cache survives. So the server remembers whether a write has ended since the last `flush`. If so, the next `flush` fails, also if a new `files` calls it.
+
+**If the driver itself crashes,** nobody knows the state of the device. `pci` switches it off, so it begins nothing new. Then `init` starts `disk` with `reset=yes`, which only resets the device, waits for the end of that, and ends. Only after that, the root program uses the Pages of the old driver for something else.
 
 ## How it is tested
 
-The library of `disk` makes no system calls. Three traits stand for the device, its registers and the signals. In the tests, a disk on paper takes their place. It checks every step of the driver, and knows eleven ways to misbehave: wrong counts, wrong lengths, no answer, an answer after the time-out, and others. A random test mixes them with clocks and clients that crash, and compares all blocks with a model.
+The two libraries make no system calls, except for the module that starts the program. Traits stand for the device, its registers and the signals. In the tests, a disk on paper takes their place. It carries out several requests in any order, checks every step of the driver, and knows ten ways to misbehave: wrong counts, wrong lengths, no answer, an answer after the time-out, and others. It also makes sure that nobody changes the RAM of a write in progress.
+
+Random tests mix all of that with several requests at a time, and with clocks and clients that crash. They compare every answer and all blocks with a model.
 
 `pci` has the same kind of tests, with settings on paper. The two programs around the libraries, and everything with a real device, run only in QEMU.
