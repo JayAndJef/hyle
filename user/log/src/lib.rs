@@ -7,7 +7,7 @@
 //! | `src/kept.rs` | The last 64 KiB of finished lines |
 //! | `src/output.rs` | Writing a line to a port that can be slow, or stuck |
 //! | `src/bin/server.rs` | The program around the server, with the real port |
-//! | `tests/server.rs` | Its tests, for any system |
+//! | `tests/server.rs`, `tests/reading.rs` | Its tests, for any system |
 #![no_std]
 #![forbid(unsafe_code)]
 

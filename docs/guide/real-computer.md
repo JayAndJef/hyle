@@ -27,7 +27,7 @@ The kernel writes one line for each step of the boot, until the shell appears. W
 | The shell appears | It works | Type `log` to read what the kernel and the servers have written. `shutdown` switches the computer off |
 | "Hyle has stopped, and cannot go on." | The kernel has found a mistake, or `init` has ended. The reason is below that line | Take a photo, and hold the power button |
 | The lines of the kernel stay, and no shell comes | A program waits for something, or the driver of the screen does not work. Nobody can say why on the screen | Take a photo of the last line |
-| The screen stays black | The kernel has no picture from the firmware, or was not started | Check Secure Boot |
+| The screen stays black, or shows only the bootloader | The kernel was not started, or stopped before it knew the screen, or cannot use this screen | Check Secure Boot. If there is a serial port, it has the reason |
 | `shutdown` says "Hold the power button." | The kernel did not find out [how this computer switches off](../spec/abi.md#switching-off), or it did not obey | Hold the power button |
 
 **Example:** without `init` in the archive, the screen shows this. The dots stand for more lines of the kernel:
