@@ -65,6 +65,8 @@
 - [Power](spec/power.md)
 - [PCI Express](spec/pci.md)
 - [USB](spec/usb.md)
+- [Devices on USB for other programs](spec/usb-devices.md)
+- [USB sticks](spec/stick.md)
 - [The disk](spec/disk.md)
 - [Partitions](spec/partitions.md)
 

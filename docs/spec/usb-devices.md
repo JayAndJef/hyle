@@ -1,0 +1,124 @@
+# Devices on USB for other programs
+
+[`usb`](usb.md) moves bytes between the computer and a device, and does not know what they mean. Some devices need much more than that, such as [a stick](stick.md) with files. For them there is a program of their own, and this page specifies how it works together with `usb`: protocol 15, version 1.
+
+**The program for the devices is the server, and `usb` is its client.** The server gives out **orders**, such as "send these 31 bytes". `usb` fetches them, carries them out, and says how each one has ended. So a driver that hangs holds up nobody, for [the same reason as with keyboards](../decisions/index.md#105-the-driver-for-usb-is-a-client-of-the-keyboard-server).
+
+What holds for all servers is in [The protocol for servers](protocol.md).
+
+**Not done:** devices that send bytes unasked, several orders at the same time, and servers for other devices than sticks.
+
+## From a device to its orders
+
+1. `usb` finds a device that fits: a part of it has the class 8, the subclass 6 and the protocol `0x50`, with one bulk endpoint in each direction. Nearly every stick is like this.
+2. It chooses the configuration, gets both endpoints ready, connects to `stick` if it has not yet, and calls [`arrived`](#arrived).
+3. If the server wants the device, it gives out orders. Each new order comes with a signal, and `usb` calls [`next`](#next).
+4. When an order has ended, `usb` calls [`done`](#done).
+5. When the device is pulled out, `usb` calls [`gone`](#gone).
+
+**One order at a time for each driver.** The next one comes only after `done`. Up to 8 drivers can be clients at once, and each can have several devices.
+
+**If there is no server, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing, so `usb` gives up the order in progress and calls `arrived` for each device again.
+
+**If the driver ends,** all its devices are gone for the server.
+
+## Operations
+
+| Number | Label | Operation | Does |
+|---|---|---|---|
+| 0 | `0xf_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
+| 1 | `0xf_0001` | `buffer` | The same. The buffer has 16 Pages |
+| 16 | `0xf_0010` | [`listen`](#listen) | Asks for a signal when there is an order |
+| 17 | `0xf_0011` | [`arrived`](#arrived) | Offers a device |
+| 18 | `0xf_0012` | [`gone`](#gone) | Says that a device is not there any more |
+| 19 | `0xf_0013` | [`next`](#next) | Fetches an order |
+| 20 | `0xf_0014` | [`done`](#done) | Says how an order has ended |
+
+No operation waits. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0.
+
+## listen
+
+| | Word 1 | Word 2 | Word 3 | Word 4 | Capability |
+|---|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 | A Notification with the Write right |
+| Answer | 0 | 0 | 0 | 0 | |
+
+It follows [the rules for signals](protocol.md#hearing-of-something-later).
+
+Errors, in order: no capability has arrived, or it cannot be signalled: `InvalidArgument` with 5. 8 other programs are clients: `LimitReached`.
+
+## arrived
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The number of the device | The maker, and the model in bits 16 to 31 | 0 | 0 |
+| Answer | 1 if the server wants it, otherwise 0 | 0 | 0 | 0 |
+
+The driver chooses the number, from 1 on, and never uses one twice. If the answer is 0, it lets the controller forget the device, and ignores it until somebody pulls it out.
+
+Errors, in order: the number is 0 or 2^48 or more: `InvalidArgument` with 1. Word 2 is 2^32 or more: 2. The caller has not called `listen` or has no buffer: `NotAllowed`. The server has a device of this caller with this number: `AlreadyExists`.
+
+## gone
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The number of the device | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+An order for this device has ended with that too, and needs no `done`. Error: the server has no such device of this caller: `NotFound`.
+
+## next
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | The number of the order, or 0 if there is none | The number of the device | The kind in bits 0 to 7, and from bit 8 on how many bytes | How many thousandths of a second it may take |
+
+| Kind | Name | What `usb` does |
+|---|---|---|
+| 1 | Send | Sends the bytes at the start of the buffer to the device. 1 to 65,536 |
+| 2 | Receive | Receives up to so many bytes, 1 to 65,536, and puts them at the start of the buffer. A packet that is not full ends the order |
+| 3 | Reset | Sends the request "Bulk-Only Mass Storage Reset" to the device, and then makes both endpoints usable again. 0 bytes |
+| 4 | Clear | Makes both endpoints usable again after an error. 0 bytes |
+| 5 | Forget | Lets the controller forget the device, and ignores it until somebody pulls it out. 0 bytes. It needs no `done` |
+
+The numbers of the orders grow. Until `done`, `next` returns the same order again. The server leaves the buffer alone in that time.
+
+Error: the caller has no buffer: `NotAllowed`.
+
+## done
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | The number of the order | The result | How many bytes have moved | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+| Result | Means |
+|---|---|
+| 0 | It has worked. When receiving, there can be fewer bytes than ordered |
+| 1 | The device has refused it: an endpoint stands still until the next order 3 or 4 |
+| 2 | There were errors on the line, even after the controller has tried it again |
+| 3 | It has taken too long, and `usb` has given it up |
+
+**After `done`, the controller uses no RAM for this order any more.** So `usb` calls it only after the controller has said that the transfer is over, or that the endpoint has stopped.
+
+Errors, in order: the result is above 3: `InvalidArgument` with 2. More bytes than ordered: 3. The order is not the current one: `NotFound`.
+
+## What the server may rely on
+
+**Nothing that comes from a device or a driver.** The numbers of bytes can lie, and what was received can be anything. If a driver has not called `done` 5 seconds after the time of an order is over, the server gives up this device, and ignores its driver until that calls `arrived` for another one.
+
+## Example
+
+A stick is at a driver with the number 21. The server `stick` wants to know what it is.
+
+| Step | Who | Request | Answer |
+|---|---|---|---|
+| 1 | `usb/1` | `arrived(1, 0x5567_0781)` | 1 |
+| 2 | `stick` | Signals | |
+| 3 | `usb/1` | `next()` | Order 1 for device 1: send 31 bytes, in at most 10,000 ms. In the buffer: the command "inquiry" |
+| 4 | `usb/1` | `done(1, 0, 31)` | Success |
+| 5 | `stick` | Signals | |
+| 6 | `usb/1` | `next()` | Order 2 for device 1: receive 36 bytes |
+| 7 | `usb/1` | `done(2, 0, 36)`, with the bytes in the buffer | Success |
+| 8 | | Somebody pulls the stick out: `gone(1)` | Success |

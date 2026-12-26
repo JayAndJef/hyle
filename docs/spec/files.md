@@ -8,12 +8,13 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 
 ## The tree
 
-The tree starts at `/`. At the start, it has two folders:
+The tree starts at `/`. At the start, it has the first two of these folders:
 
 | Folder | Holds |
 |---|---|
 | `/bin` | The programs. Only `init` can change anything in it, or `/bin` itself |
 | `/home` | The files of the user |
+| [`/usb`](#usb) | The files on a USB stick, only while there is one |
 
 **A name** has 1 to 252 bytes of UTF-8, without `/`, without `:` and without the byte 0. It is not `.` or `..`. The `:` is missing because RedoxFS does not allow it on a disk. Upper and lower case differ.
 
@@ -46,6 +47,27 @@ A disk that was filled on Linux can hold links. They do not appear in a list, an
 **In RAM,** if there is no disk, it cannot be read, or it holds something else. The server writes the reason to the log. Then all files are gone when the server ends. **It never changes a disk that it does not understand.**
 
 If the disk can only be read, so can the files on it: every change fails with `NotAllowed`.
+
+## /usb
+
+While there is [a stick that Hyle can use](stick.md#which-stick), its files are in `/usb`. The server gets them from the program `stick`, and keeps nothing of them itself.
+
+**Without a stick, there is no `/usb`,** and nobody can make a folder or file with this name: that is `NotAllowed`. Otherwise somebody could copy files to a stick that is not there, and they would land on the disk. If the disk has something with this name, nobody can see it.
+
+**A request that needs the stick waits for it, and holds up nobody else.** The server begins [a job](stick.md#jobs) at `stick`, serves others, and answers when the job is finished. If several programs want something from the stick, they take turns. If a program ends while its request waits, a job that has begun goes on. This page says "no operation waits", and `/usb` is the only exception, for `read` and `write` too.
+
+Everything on this page holds there too, with these differences:
+
+- **[Names](stick.md#names) are the same if only the case differs.** Some characters are not allowed: `NotAllowed`.
+- **When the answer comes, the change is stored, but not in one step.** If the stick is pulled out before, a part can be there. If `rename` replaces a file, the server removes that one first.
+- **What is open cannot be removed, renamed, replaced or lie in a folder that is renamed:** `NotAllowed`.
+- **Nothing can be renamed from `/usb` to another place or back,** as with `/bin`. `/usb` itself can be neither removed nor renamed.
+- **If a path leads through `/usb`, the server removes `.` and `..` with the name before it first,** and only then looks whether the folders exist. So `/usb/x/../a` is `/usb/a`, whether there is a folder `x` or not.
+- A file has less than 4 GiB. Beyond that, `write` takes what fits, or fails with `Full`.
+- **Numbers of files have bit 62 set.** The server computes them from the number of the stick and the path as it is written there. Two files could get the same one by chance, which is so unlikely that Hyle does nothing against it. After a `rename`, a file has another number.
+- [`space`](#space) does not count the stick.
+
+**When the stick is gone,** every request in progress and every stream there fails with `DiskFailed`, also if the same stick comes back. Paths lead to the new stick then. The same goes for the end of `stick`.
 
 ## What a program sees
 

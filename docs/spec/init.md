@@ -16,16 +16,17 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`clock`](clock.md) | 56 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
 | [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
 | [`disk`](disk.md) or [`nvme`](disk.md#nvme) | 54 | 60 | `log`, `clock`, `pci` | The registers of [one disk](#the-disk), interrupt 128, [the disk itself](process-server.md#give_device) |
-| [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
-| [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk` | |
+| [`stick`](stick.md), if there is a USB controller | 55 | 12 | `log`, `clock` | |
+| [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `stick` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
+| [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk`, `stick` | |
 | [`pipes`](pipes.md) | 51 | 20 | `log` | |
 | [`power`](power.md) | 53 | 10 | `log` | Port 0xcf9, and those for [switching off](power.md#who-may-use-it) |
 | [`keyboard`](keyboard.md) | 56 | 30 | `log` | Ports 0x60 to 0x64, interrupt 1 |
 | [`screen`](screen.md) | 54 | 60 | `log`, `keyboard` | The memory of the screen |
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
-| [`shell`](shell.md), four times | 40 | 120 each | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
+| [`shell`](shell.md), four times | 40 | 117 each | `log`, `files`, `clock`, `pipes`, `power`, its terminal | |
 
-- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **If Hyle uses no USB controller, the four shells share its part,** whether there is none or `usb.interrupts` is `none`, so each one has 125.
+- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **If Hyle uses no USB controller, there is neither `usb` nor `stick`, and the four shells share their part,** whether there is none or `usb.interrupts` is `none`, so each one has 125.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **`init` waits until a server offers its service,** before it starts a program that needs it from the start. It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
 - **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
@@ -88,7 +89,7 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 
 - **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`. It tells the driver both numbers with [`number` and `interrupt`](usb.md#settings).
 - **They share time and memory.** Each driver gets the same part of `usb.time` and of `usb.memory`, rounded down, and at most 400 Pages.
-- **Nobody waits for them.** `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
+- **Nobody waits for them, and nobody waits for `stick`.** `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
 - **If one cannot be started,** the log says why, and everything else goes on. That includes a part of `usb.memory` that is too small: these drivers have no other minimum. If the archive has no file `usb`, `init` leaves all controllers to the firmware.
 
 ## When a program ends
@@ -99,7 +100,8 @@ Whatever depends on it is stopped first, together with all that it has started. 
 |---|---|
 | `log`, `clock`, `power` | Nobody. Clients connect again at their next request |
 | `pci` | `disk` and all `usb`, because nobody can switch their devices off otherwise |
-| `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go |
+| `usb/1` to `usb/8` | Nobody. The keys of its keyboards count as let go, and its sticks as pulled out |
+| `stick` | Nobody. `usb` and `files` connect again |
 | `disk` | Nobody. `files` [connects again](files.md#where-files-are-kept) at its next request |
 | `files` | All shells. The files on the disk stay, and those in RAM are gone. `/bin` is filled again |
 | `pipes` | All shells. If it is left stopped, see below, they start again without it |

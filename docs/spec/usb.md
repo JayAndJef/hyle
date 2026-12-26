@@ -1,6 +1,6 @@
 # USB
 
-The program `usb` drives one USB controller and the keyboards that are connected to it, directly or behind a hub. It is an ordinary program. It offers no service: it tells [the keyboard server](keyboard.md#key) which keys are pressed, and is only a client.
+The program `usb` drives one USB controller and the keyboards that are connected to it, directly or behind a hub. It is an ordinary program. It offers no service, and is only a client: it tells [the keyboard server](keyboard.md#key) which keys are pressed, and moves bytes to and from sticks for [`stick`](usb-devices.md).
 
 Every controller has a driver of its own, called `usb/1` to `usb/8`. [`init`](init.md#usb-controllers) starts them. If one crashes, the others go on.
 
@@ -8,8 +8,9 @@ The controller must speak **xHCI**, the interface of all computers since about 2
 
 **Not done:**
 
-- Sticks and all other devices apart from keyboards.
-- Ports of USB 3. Every keyboard works at the USB 2 half of such a port, which the controller shows as a port of its own.
+- All other devices apart from keyboards and sticks.
+- The USB 3 half of hubs. [A stick of USB 3 behind one](#ports-of-usb-3) does not work.
+- Speeds above 5 Gbit/s. A faster device usually falls back to this one.
 - Controllers of the older kinds (UHCI, OHCI, EHCI). Some Intel computers from about 2012 to 2014 connect their ports to such a controller until somebody changes the settings of a PCI device, which Hyle does not do.
 - The lights for Caps Lock, keys for volume and the like, and saving power.
 - **Only QEMU has tried it so far.** Its controller needs no memory of its own, and is never used by the firmware when Hyle starts. Its hub is as slow as its keyboard.
@@ -31,7 +32,7 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 3. It stops the controller, and resets it only when it has stopped. After it has asked for the reset, it touches no register for 1 ms, because some controllers of Intel stop the whole computer otherwise. Then it waits until the controller says that the reset is over and that it is ready. All of this has 5 seconds.
 4. Only now, after the reset, it calls [`switch_on`](pci.md#switch_on). Before, the controller could still use addresses that the firmware has given it, and somebody else may have that RAM by now.
 5. It connects its interrupt, gives the controller its queues, and lets it run.
-6. It switches on the power of every port of USB 2, and looks at each one, because devices can be there already. The controller has a list that says which ports these are.
+6. It switches on the power of every port, and looks at each one, because devices can be there already. The controller has a list that says which ports are for USB 2, and which for [USB 3](#ports-of-usb-3).
 
 **What the controller says about errors counts only after the reset.** Until then, they can come from the firmware, or from switching off a controller that was still running.
 
@@ -61,8 +62,9 @@ The controller writes to RAM by itself. [An IOMMU](device-spaces.md) limits it t
 - **Devices wait in the order in which they came.** One that has failed, or that comes again, goes to the end.
 - **One attempt has 5 seconds for everything together.** If a step fails, or takes too long, the attempt has failed. After 3 attempts, `usb` ignores the device until somebody pulls it out. An attempt has also failed if the controller has no room for the device, or not enough time on the bus.
 - **If `usb` drops an attempt or does not use a device, it disables its port.** Otherwise the device could still answer at the address 0, together with the next one.
+- **[A stick](usb-devices.md#from-a-device-to-its-orders) is offered to `stick`,** and gets no attempt beyond the three if that does not want it.
 - **Every other device is left alone.** `usb` writes to the log what it is, and lets the controller forget it.
-- **There is room for 16 keyboards and hubs together.** Further ones are ignored until another one is gone, and the log says so.
+- **There is room for 16 keyboards, hubs and sticks together.** Further ones are ignored until another one is gone, and the log says so.
 
 **A command that hangs is usually the fault of the device,** above all the one that gives it an address. So after 1 second, `usb` tells the controller to give the command up, and the attempt has failed. Only if the controller has not done that after 5 more seconds, it is broken, and `usb` ends with the code 1. The same goes if the controller refuses to forget a device or to stop an endpoint, because nobody knows then which RAM it still uses.
 
@@ -79,6 +81,19 @@ A hub is a device with ports of its own. `usb` switches on the power of all its 
 - A hub of USB 3 has two halves, and appears as two devices. `usb` sees only the half for USB 2.
 - If a slow device is behind a fast hub, the controller must know which hub and which port that is.
 - **If a hub is gone, all devices behind it are gone too,** also if nobody reports them.
+
+## Ports of USB 3
+
+A blue port is two ports for the controller: one of USB 2 and one of USB 3. A device uses only one of them, and a hub of USB 3 both. Keyboards are always at the half for USB 2. A stick of USB 3 is at the other one, so without it, most sticks of today would not appear at all.
+
+- **The port trains the connection by itself.** `usb` waits until the port says that it is enabled, and resets it only if it is not after 1 second. If the port says that the connection has failed (compliance mode or inactive), it gets a "warm reset".
+- The largest packet at the start has 512 bytes. A bulk endpoint can send several packets in a row, and its additional descriptor says how many.
+- **A hub at the half for USB 3 is ignored,** without a line in the log, because its other half works. A stick of USB 3 behind it cannot be seen, and nothing in the log says so.
+- In the log, the port has the number that the controller gives it. So the same hole in the case has two numbers.
+
+## Sticks
+
+What a stick is, and what `usb` does for it, is in [Devices on USB for other programs](usb-devices.md). One transfer of a stick can have 65,536 bytes. While it runs, `usb` goes on with all other devices, so a slow stick holds up no key.
 
 ## Keyboards
 
@@ -137,7 +152,8 @@ A device is named by its port. `3.2` is port 2 of the hub at port 3. The two num
 |---|---|
 | A keyboard works | `usb/1: port 3: a keyboard, 046d:c31c` |
 | A hub works | `usb/1: port 3: a hub with 4 ports, 05e3:0608` |
-| Another device | `usb/1: port 3: Hyle cannot use this device, 0781:5567, class 8` |
+| A stick | `usb/1: port 3: a stick, 0781:5567` |
+| Another device | `usb/1: port 3: Hyle cannot use this device, 0781:5567, class 6` |
 | All attempts have failed | `WARN usb/1: port 3: the device does not work: ` and the reason |
 | No room | `WARN usb/1: port 3: there are 16 keyboards and hubs already` |
 | A keyboard or hub is gone | `usb/1: port 3: gone` |

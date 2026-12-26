@@ -47,7 +47,7 @@ The first part of a name says which program is meant, by its name in [the list](
 |---|---|---|
 | `….priority` | From 1 to 61. For `shell` from 21, because tools have 20 | `files.priority = 52` |
 | `….memory` | A number of Pages, or a share of what is left after those, such as `2/6`. That of `usb` is for all its drivers together | `shell.memory = 1/6` |
-| `….time` | Thousandths of [the processor's time](process-server.md#processor-time), from 1 to 1,000. For `terminal` and `shell`, each of the four gets so much, and [without a USB controller](init.md#what-it-starts) a shell gets a little more. All drivers of `usb` together get `usb.time`, which is at least 8 | `shell.time = 120` |
+| `….time` | Thousandths of [the processor's time](process-server.md#processor-time), from 1 to 1,000. For `terminal` and `shell`, each of the four gets so much, and [without a USB controller](init.md#what-it-starts) a shell gets a little more. All drivers of `usb` together get `usb.time`, which is at least 8 | `shell.time = 117` |
 | `….ports` | First and last port. `power` also gets [those for switching off](power.md#who-may-use-it), whatever stands here | `keyboard.ports = 0x60-0x64` |
 | `….interrupts` | Up to 4 numbers with spaces between them | `clock.interrupts = 176` |
 | `usb.interrupts` | First and last interrupt, at most 8. Each USB controller gets one of them, so this also says how many are used. `none` means that Hyle leaves all of them to the firmware, which can then go on imitating a PS/2 keyboard | `usb.interrupts = 129-136` |
