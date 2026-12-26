@@ -401,6 +401,9 @@ fn find_screen(
 ) -> Option<Grid> {
     let grid = Grid::new(&answers.screen, cpu::end_of_addresses()).and_then(|grid| {
         let (start, len) = grid.range();
+        // The kernel maps whole pages, so nothing else may be in the first and the last one.
+        let before = start % PAGE;
+        let (start, len) = (start - before, (before + len).next_multiple_of(PAGE));
         if answers.is_ram(start, len) {
             return Err("it lies in RAM or in the tables of the firmware");
         }
