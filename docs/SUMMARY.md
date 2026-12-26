@@ -99,6 +99,7 @@
 - [From `write` to a USB stick](design/stick.md)
 - [`/home` on a USB stick](design/stick-disk.md)
 - [From a USB keyboard to a key](design/usb.md)
+- [From a network cable into a program](design/virtio-net.md)
 - [How a file gets to the disk](design/disk-files.md)
 - [Pipes](design/pipes.md)
 - [From a program to another computer](design/net.md)
