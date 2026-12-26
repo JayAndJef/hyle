@@ -54,6 +54,13 @@ pub enum Failed {
 pub enum NotDone {
     /// Somebody has reset the device. The command can be repeated.
     Reset,
+    /// Something else has happened to the device: the sense key 6 with any other code. The next
+    /// attempt can work.
+    Event,
+    /// An earlier command has failed, and the device says so only now. It has not carried out this
+    /// one, which can be repeated. What the earlier one has written is lost. The value is what the
+    /// reason would mean for this command.
+    Earlier(Failed),
     /// It needs more time.
     GettingReady,
     /// Every other reason. After [`Failed::Broken`], the device must be reset before anything else.
@@ -66,46 +73,62 @@ struct Sense {
     /// What that means.
     reason: NotDone,
     /// Whether something has happened to the device of which nobody has told Hyle: the sense key
-    /// is 6, or nobody can read it.
+    /// is 6, the reason is about an earlier command, or nobody can read it.
     ends_era: bool,
 }
 
 impl Sense {
     /// Reads the answer. The numbers are in section 4.5 of SPC-4.
     fn read(answer: &[u8]) -> Self {
-        let other = NotDone::Failed(Failed::Command);
-        // Only this form has been asked for.
-        let Some(0x70 | 0x71) = answer.first().map(|form| form & 0x7f) else {
+        let byte = |place: usize| answer.get(place).copied();
+        // Hyle asks for the form of 0x70 and 0x71. The other one only matters if it says that
+        // something is lost.
+        let (key, code, is_earlier) = match byte(0).map(|form| form & 0x7f) {
+            Some(0x70) => (byte(2), byte(12), false),
+            Some(0x71) => (byte(2), byte(12), true),
+            Some(0x73) => (byte(1), byte(2), true),
+            _ => (None, None, false),
+        };
+        let Some(key) = key.map(|byte| byte & 0x0f) else {
+            let failed = Failed::Command;
             return Self {
-                reason: other,
+                reason: if is_earlier {
+                    NotDone::Earlier(failed)
+                } else {
+                    NotDone::Failed(failed)
+                },
                 ends_era: true,
             };
         };
-        let Some(key) = answer.get(2).map(|byte| byte & 0x0f) else {
-            return Self {
-                reason: other,
-                ends_era: true,
-            };
-        };
-        let code = answer.get(12).copied().unwrap_or(0);
-        let reason = match (key, code) {
+        let reason = match (key, code.unwrap_or(0)) {
             (6, 0x29) => NotDone::Reset,
             (6, 0x28) => NotDone::Failed(Failed::Changed),
             (2, 0x3a) => NotDone::Failed(Failed::NoCard),
             (2, 0x04) => NotDone::GettingReady,
             (7, _) | (_, 0x27) => NotDone::Failed(Failed::Protected),
             (5, _) => NotDone::Failed(Failed::Unknown),
-            _ => other,
+            (6, _) => NotDone::Event,
+            _ => NotDone::Failed(Failed::Command),
+        };
+        let reason = match reason {
+            // Another card, or none, matters more than the command that has failed.
+            NotDone::Failed(failed)
+                if is_earlier && !matches!(failed, Failed::Changed | Failed::NoCard) =>
+            {
+                NotDone::Earlier(failed)
+            }
+            NotDone::Event if is_earlier => NotDone::Earlier(Failed::Command),
+            reason => reason,
         };
         Self {
             reason,
-            ends_era: key == 6,
+            ends_era: key == 6 || is_earlier,
         }
     }
 }
 
 /// A time in which nothing has happened to the stick behind the back of Hyle. It ends with each
-/// reset, and with each sense key 6.
+/// reset, with each sense key 6, and when the stick says that an earlier command has failed.
 ///
 /// After the end of an era, the card can be another one, and what was only in the cache can be
 /// lost. So whoever knows something about a stick notes the era too, and compares it later.
@@ -246,7 +269,7 @@ impl<L: Line> Attempts<L> {
             return Ok((moved, missing));
         }
         let reason = self.ask_for_reason()?;
-        if reason == NotDone::Failed(Failed::Protected) {
+        if let NotDone::Failed(Failed::Protected) | NotDone::Earlier(Failed::Protected) = reason {
             self.is_writable = false;
         }
         Err(reason)
@@ -386,8 +409,11 @@ impl<L: Line> Disk<L> {
         let mut answer = [0; 36];
         let (moved, missing) = self.run_patiently(&Command::INQUIRY, &mut answer, until)?;
         self.attempts.counts_wrong = moved == answer.len() && missing > 0;
+        if moved == 0 {
+            return Err(Failed::Broken(Trouble::NoKind));
+        }
         // The upper three bits say whether there is such a unit at all.
-        if moved == 0 || answer.first() != Some(&0) {
+        if answer.first() != Some(&0) {
             return Err(Failed::Broken(Trouble::NoDisk));
         }
         while let Err(failed) = self.run(&Command::TEST_UNIT_READY, &mut Data::None) {
@@ -573,7 +599,8 @@ impl<L: Line> Disk<L> {
                     }
                     self.line().pause(READY_STEP).map_err(Failed::Lost)?;
                 }
-                Err(NotDone::Failed(failed)) => return Err(failed),
+                Err(NotDone::Event) => return Err(Failed::Command),
+                Err(NotDone::Failed(failed) | NotDone::Earlier(failed)) => return Err(failed),
             }
         }
     }

@@ -2,10 +2,10 @@
 
 `stick-disk` serves the blocks of one partition on a USB stick. This page shows how it makes sure that no write lands in a wrong place, and that `flush` never promises too much. [A stick for /home](../spec/stick-disk.md) says what it promises. [From `write` to a USB stick](stick.md) explains the commands for a stick and the orders for `usb`, which are the same here.
 
-**Not tested:** no real stick has been used yet, and neither has the program in the whole system. The tests use a stick, a clock, drivers and a file server on paper. **Known limits:**
+**Not tested:** no real stick has been used yet. The tests use a stick, a clock, drivers and a file server on paper. **Known limits:**
 
 - **Without the server `clock`, a driver that hangs can hold up `files` for [more than 20 seconds](../spec/stick-disk.md#reading-and-writing).** A program with one Thread cannot wait for messages and watch a counter at the same time. So the server looks for a new clock for 2 seconds, and takes no messages meanwhile. After that, only the next message or signal wakes it.
-- A stick can keep the last writes in its cache, and lose them, without ever saying so. If it also does not know the command for the cache, nobody notices.
+- A stick can keep the last writes in its cache, and lose them, without ever saying so. Nobody notices that. If a stick does not know the command for the cache, the log says so.
 - If somebody changes the card and the reader does not say so, nobody notices.
 
 ## The parts
@@ -16,6 +16,7 @@
 | `work` | The three parts of the server's life: searching, serving, and having no stick any more |
 | `search` | The result for each stick, and the decision |
 | `home` | The one place that reads, writes and stores blocks |
+| `cache` | Whether the chosen stick knows the command for its cache |
 | `borders` | Finds the partition with the crate `partitions`, as `nvme` does |
 | `ledger` | What the next `flush` has to report |
 
@@ -42,7 +43,12 @@ A test compares this with the real commands: `the_example_of_the_design_page_is_
 
 ## Eras
 
-An era is a time in which nothing has happened to the stick behind the back of Hyle. It ends with each reset, and with each answer that has the sense key 6, whatever the code is. `stick-common` counts the eras at the only two places where that can happen.
+An era is a time in which nothing has happened to the stick behind the back of Hyle. `stick-common` counts the eras. One ends with each of these:
+
+- a reset
+- an answer with the sense key 6, whatever the code is
+- an error about an earlier command. A stick can take a block into its cache, say that this has worked, and fail to store it later. It then says so in its answer to another command, with the code `0x71` or `0x73`. That command was not carried out, so `home` repeats it
+- a reason that nobody can read, because it could have been one of these
 
 Two values remember an era, and compare it with the present one:
 
@@ -58,9 +64,9 @@ So no code after an error has to remember both rules. If the table is read and t
 | Rule | What keeps it |
 |---|---|
 | No write leaves the partition | Only `stick-common` can build a command. To build a write, it needs a value with the borders, and compares both sectors with them. Only `Borders::find` makes such a value, from a table that it has read |
-| Nothing is written before the decision | During the search, `home` gets no request. The command for the cache has nothing to store. Clients cannot connect to `disk` yet, and `front` refuses requests for blocks |
-| Nothing is written to another stick | Each stick has a `home` of its own. All but the chosen one are dropped at the decision |
-| A stick that is gone stays gone | `serve` uses up the only `home` that is left, and nothing can make a new one. `front` has no way out of the state "gone" either |
+| Nothing is written before the decision | During the search, a stick is only a `Found`, which cannot write. A `Home` can, and it comes after the decision. The command for the cache has nothing to store. Clients cannot connect to `disk` yet, and `front` refuses requests for blocks |
+| Nothing is written to another stick | Each stick has a `Found` of its own. All but the chosen one are dropped at the decision |
+| A stick that is gone stays gone | `serve` uses up the only `Found` that is left, and nothing can make a new one. `front` has no way out of the state "gone" either |
 | Nobody waits for longer than 20 seconds | `front` notes since when somebody waits. The one function that waits for the stick asks for this limit in each round |
 
 ## Answers that come later
@@ -71,9 +77,11 @@ At most one request waits at a time, because `files` has one Thread, and a new `
 
 ## The search
 
-Each stick gets its result as soon as it has arrived. A stick that fits is kept as a `home` until all drivers have looked. The decision is a function without side effects in `search`. It gets all results, and returns the stick or every reason against it.
+Each stick gets its result as soon as it has arrived. A stick that fits is kept as a `Found` until all drivers have looked. The decision is a function without side effects in `search`. It gets all results, and returns the stick or every reason against it.
 
-**The chosen stick then stores its cache once.** The command and its status share 3 seconds. The reset after it does not count, because a stick that hangs here is still a good one. If the stick itself is gone by then, or its driver hangs, the server treats it like an unknown one, and ends with the code 2.
+**Then `cache` finds out whether the chosen stick knows the command for its cache.** Afterwards, that never changes. If this were left to the first `flush`, a stick that was busy for a moment could look like one that does not know the command. `flush` would then promise too much from there on. Before the decision, a wrong guess loses nothing.
+
+So one failure proves nothing here. A stick that does not answer, an error on the line, and a stick to which something has happened each get one more attempt, after a look at the table. Only the command and its status share the 3 seconds, not the reset and the table. If the stick cannot be used by then, or its driver hangs, the server treats it like an unknown one, and ends with the code 2.
 
 **A stick that has disappeared counts as unknown,** unless it is certain that it was the wrong one. It could have been a copy of the right one.
 

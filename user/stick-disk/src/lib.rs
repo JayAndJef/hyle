@@ -7,6 +7,7 @@
 //! | `front` | Answers the clients: the drivers, and the file server. It only remembers |
 //! | `work` | The three parts of its life: looking at sticks, serving one, and having none any more |
 //! | `search` | The result for each stick, and the decision |
+//! | `cache` | Whether the chosen stick knows the command for its cache |
 //! | `home` | The one place that reads, writes and stores blocks. It checks the table after each recovery |
 //! | `borders` | Finds the partition. Without it, no command that writes can be built |
 //! | `ledger` | What the next `flush` has to report |
@@ -49,6 +50,7 @@
 extern crate alloc;
 
 mod borders;
+mod cache;
 mod front;
 mod home;
 mod ledger;
