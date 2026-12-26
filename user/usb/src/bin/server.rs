@@ -258,6 +258,13 @@ impl Hardware for Computer {
         self.server(service).ok_or(Error::NotFound)?.connect(&root)
     }
 
+    fn is_running(&mut self, service: Service) -> bool {
+        let root = self.root;
+        let server = self.server(service).and_then(|devices| devices.server);
+        // Asking twice changes nothing, and it fails as soon as the program is stopped.
+        server.is_some_and(|server| root.watch(server).is_ok())
+    }
+
     fn ask_devices(
         &mut self,
         service: Service,

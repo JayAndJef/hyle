@@ -87,6 +87,9 @@ pub(crate) struct Server {
     /// Whether the server can have an order that the driver has not fetched. Its signal sets this,
     /// and only an answer without an order ends it.
     has_order: bool,
+    /// Whether a stick can be offered now. Between two offers, the driver hears its signals. If the
+    /// server has ended because of the first stick, the second one has nothing to do with that.
+    can_offer: bool,
     /// How often the driver may still ask for an order in this call.
     fetches: u8,
     /// The order in progress.
@@ -101,6 +104,7 @@ impl Server {
             has_ended: false,
             retry: None,
             has_order: false,
+            can_offer: true,
             fetches: 0,
             current: None,
         }
@@ -185,22 +189,33 @@ impl<H: Hardware, C> Usb<H, C> {
             let signals = signals.of(service);
             if let Some(server) = self.sticks.server_mut(service) {
                 server.fetches = MOST_FETCHES;
+                server.can_offer = true;
                 server.has_order |= signals.has_order && server.is_connected;
                 server.has_ended |= signals.has_ended && server.is_connected;
             }
         }
     }
 
-    /// Returns whether there can be orders that the driver has only put off.
-    pub(crate) fn wants_more_orders(&self) -> bool {
-        let servers = Service::ALL.into_iter();
-        let mut servers = servers.filter_map(|service| self.sticks.server(service));
-        servers.any(|server| {
-            server.is_connected
-                && server.has_order
-                && server.fetches == 0
-                && server.current.is_none()
+    /// Returns whether there can be orders, or sticks to offer, that the driver has only put off.
+    pub(crate) fn has_put_off(&self) -> bool {
+        Service::ALL.into_iter().any(|service| {
+            let server = self.sticks.server(service);
+            server.is_some_and(|server| {
+                let has_orders =
+                    server.has_order && server.fetches == 0 && server.current.is_none();
+                let has_sticks = !server.can_offer && self.next_stick(service).is_some();
+                server.is_connected && (has_orders || has_sticks)
+            })
         })
+    }
+
+    /// Returns a stick that this server gets next.
+    fn next_stick(&self, service: Service) -> Option<Device> {
+        let is_new = |device: &&Device| {
+            matches!(device.state, State::Stick(Stick { owner: None }))
+                && self.sticks.next_for(device) == service
+        };
+        self.devices.iter().find(is_new).copied()
     }
 
     /// Does what the sticks of a server need now. Returns whether something has changed.
@@ -212,11 +227,7 @@ impl<H: Hardware, C> Usb<H, C> {
             self.lose_server(service);
             return true;
         }
-        let is_new = |device: &&Device| {
-            matches!(device.state, State::Stick(Stick { owner: None }))
-                && self.sticks.next_for(device) == service
-        };
-        let new = self.devices.iter().find(is_new).copied();
+        let new = self.next_stick(service);
         if !server.is_connected {
             // Without a server, it has no stick either.
             if new.is_none() {
@@ -227,8 +238,15 @@ impl<H: Hardware, C> Usb<H, C> {
             }
             return self.find_server(service, now);
         }
-        if let Some(device) = new {
-            self.offer(service, &device);
+        if let Some(device) = new.filter(|_| server.can_offer) {
+            let is_running = self.hardware.is_running(service);
+            if let Some(server) = self.sticks.server_mut(service) {
+                server.can_offer = false;
+                server.has_ended = !is_running;
+            }
+            if is_running {
+                self.offer(service, &device);
+            }
             return true;
         }
         if let Some(current) = server.current {

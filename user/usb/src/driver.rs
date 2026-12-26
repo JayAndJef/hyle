@@ -470,7 +470,7 @@ impl<H: Hardware, C> Usb<H, C> {
             let next = self.beginning();
             self.typing.repeat(&mut self.hardware, now, next, held);
         }
-        self.set_alarm(is_done && !self.wants_more_orders());
+        self.set_alarm(is_done && !self.has_put_off());
         Ok(())
     }
 

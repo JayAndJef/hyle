@@ -12,7 +12,7 @@ use usb::{End, Service, Settings};
 use crate::bus::{Device, Speed, Training, Trick};
 use crate::paper::{Build, CommandTrick, STOP_ENDPOINT};
 use crate::server::Done;
-use crate::world::{Computer, SETTINGS, try_start};
+use crate::world::{Computer, SETTINGS, World, try_start};
 
 /// How long an order may take in most tests, in thousandths of a second.
 const LIMIT: u32 = 2_000;
@@ -275,6 +275,52 @@ fn only_the_ends_of_the_second_server_count() {
     assert_eq!(computer.at(Service::Devices), []);
     let line = "WARN usb/1: port 5: ignored, the server for sticks has ended twice with it";
     assert_eq!(computer.log(), [line]);
+}
+
+/// "If `usb-devices` ends twice while it has the same device": it never had the second stick, because
+/// it was gone before the driver has offered that. Its signal comes at once, or much later.
+#[test]
+fn an_end_counts_only_for_the_stick_that_the_server_had() {
+    for delay in [0, 1, 5, 50] {
+        for has_disks in [false, true] {
+            let change = |world: &mut World| {
+                world.server.end();
+                for (port, model) in [(5, 1), (6, 2)] {
+                    world.paper.plug(&[port], Some(stick(model)));
+                }
+            };
+            let mut computer = if has_disks {
+                Computer::with_disks(Build::default(), |world| {
+                    change(world);
+                    world.disks.end();
+                })
+            } else {
+                Computer::with(Build::default(), change)
+            };
+            for _ in 0..2 {
+                computer.wait(1_500);
+                let mut world = computer.world.get();
+                world.server.ends_after = 1;
+                world.server.start();
+                world.hears_ends_at = u64::MAX;
+                drop(world);
+                // Until it has ended.
+                while computer.world.get().server.ends_after > 0 {
+                    computer.wait(1);
+                }
+                computer.wait(delay);
+                computer.world.get().hears_ends_at = 0;
+                computer.wait(1_500);
+            }
+            computer.world.get().server.start();
+            computer.wait(2_500);
+            let offers = computer.world.get().server.offers.clone();
+            let models: Vec<u16> = offers.iter().map(|(.., model)| *model).collect();
+            assert_eq!(models, [1, 1, 2], "{delay}: {:?}", computer.log());
+            assert_eq!(computer.at(Service::Devices).len(), 1);
+            computer.try_at(Service::Devices, &[6], 2);
+        }
+    }
 }
 
 /// The order 7 from `usb-disks`: "resets the port of the device, gets it ready like a new one, and
