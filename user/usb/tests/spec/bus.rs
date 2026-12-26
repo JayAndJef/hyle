@@ -1,8 +1,11 @@
 //! Everything behind the ports of the controller: hubs, keyboards and other devices on paper, as
 //! "Universal Serial Bus 2.0" and "Device Class Definition for Human Interface Devices 1.11"
-//! describe them. They notice what a real one would suffer from.
+//! describe them. They notice what a real one would suffer from. What a port for USB 3 does comes
+//! from the section 4.19.1.2 of xHCI 1.2.
 
 use std::collections::{BTreeMap, VecDeque};
+
+use crate::stick::{Moved, Stick, Way};
 
 /// One thousandth of a second, in microseconds.
 pub const MS: u64 = 1_000;
@@ -13,13 +16,44 @@ pub type Place = Vec<u8>;
 /// How a port has changed, as in `wPortChange` of a hub.
 const CONNECTION: u16 = 1;
 const RESET: u16 = 1 << 4;
+/// The same for ports of USB 3, as in the bits from 17 on of `PORTSC`.
+const WARM_RESET: u16 = 1 << 2;
+const LINK: u16 = 1 << 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speed {
     Full,
     Low,
     High,
+    /// USB 3, with the number that the controller shows for it, from 4 on.
+    Super(u8),
 }
+
+/// What comes of an attempt of a port for USB 3 to train its connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Training {
+    Works,
+    /// It ends in the "compliance mode". There is no event, and the port shows no device.
+    Compliance,
+    /// The same, but it ends "inactive", and there is an event.
+    Inactive,
+    /// The port shows a device, but is not enabled.
+    Unfinished,
+}
+
+/// The state of the link of a port (5.4.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Works = 0,
+    Disabled = 4,
+    Detects = 5,
+    Inactive = 6,
+    Polling = 7,
+    Compliance = 10,
+}
+
+/// How long a port of USB 3 trains.
+const TRAINING: u64 = 12 * MS;
 
 /// The first packet of a control request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +105,7 @@ pub enum Step {
     Protocol,
     Idle,
     ClearHalt,
+    MassReset,
     HubDescription,
     PortPower,
     PortReset,
@@ -91,6 +126,7 @@ impl Step {
             (0x21, 11, ..) => Self::Protocol,
             (0x21, 10, ..) => Self::Idle,
             (0x02, 1, ..) => Self::ClearHalt,
+            (0x21, 0xff, ..) => Self::MassReset,
             (0xa0, 6, ..) => Self::HubDescription,
             (0x23, 3, _, 8) => Self::PortPower,
             (0x23, 3, _, 4) => Self::PortReset,
@@ -146,6 +182,7 @@ pub struct Hub {
 pub enum Kind {
     Keyboard(Keyboard),
     Hub(Hub),
+    Stick(Box<Stick>),
     Other,
 }
 
@@ -179,14 +216,29 @@ pub struct Device {
     addressed_at: u64,
     /// All requests so far.
     pub requests: Vec<Setup>,
-    /// How often it has been reset.
+    /// How often it has been reset. At USB 3, each training counts too.
     pub resets: usize,
+    /// What comes of the attempts to train a connection after the reset of the controller. After
+    /// these, all work.
+    pub trainings: VecDeque<Training>,
+    /// Those that are over.
+    trained: Vec<Training>,
 }
 
 /// Returns the description of an endpoint for interrupts towards the computer.
 pub fn endpoint(address: u8, packet: u16, interval: u8) -> Vec<u8> {
     let [low, high] = packet.to_le_bytes();
     vec![7, 5, address, 3, low, high, interval]
+}
+
+/// Returns the description of a bulk endpoint, with what USB 3 adds to it.
+pub fn bulk(address: u8, packet: u16, burst: Option<u8>) -> Vec<u8> {
+    let [low, high] = packet.to_le_bytes();
+    let mut bytes = vec![7, 5, address, 2, low, high, 0];
+    if let Some(burst) = burst {
+        bytes.extend([6, 0x30, burst, 0, 0, 0]);
+    }
+    bytes
 }
 
 /// Returns the description of an interface.
@@ -234,6 +286,8 @@ impl Device {
             addressed_at: 0,
             requests: Vec::new(),
             resets: 0,
+            trainings: VecDeque::new(),
+            trained: Vec::new(),
         }
     }
 
@@ -313,6 +367,67 @@ impl Device {
         device
     }
 
+    /// A usual stick, with this number for its model.
+    pub fn stick(speed: Speed, model: u16) -> Self {
+        let (packet, burst) = match speed {
+            Speed::Full | Speed::Low => (64, None),
+            Speed::High => (512, None),
+            Speed::Super(_) => (1_024, Some(3)),
+        };
+        let parts = [
+            interface(0, 2, [8, 6, 0x50]),
+            bulk(0x81, packet, burst),
+            bulk(0x02, packet, burst),
+        ];
+        let stick = Stick::new(0, 0x02, 0x81, usize::from(packet));
+        Self::stick_from(speed, model, configuration(1, 1, &parts), stick)
+    }
+
+    /// A stick with this configuration.
+    pub fn stick_from(speed: Speed, model: u16, configuration: Vec<u8>, stick: Stick) -> Self {
+        let mut device = Self::new(speed, [0, 0, 0], 64, (0x0781, model));
+        if matches!(speed, Speed::Super(_)) {
+            device.use_super_speed();
+        }
+        Self {
+            kind: Kind::Stick(Box::new(stick)),
+            configuration,
+            endpoint: 0,
+            ..device
+        }
+    }
+
+    /// The half of a hub for USB 3.
+    pub fn super_hub() -> Self {
+        let mut device = Self::new(Speed::Super(4), [9, 0, 3], 64, (0x05e3, 0x0626));
+        device.use_super_speed();
+        let mut end = endpoint(0x81, 2, 8);
+        end.extend([6, 0x30, 0, 0, 2, 0]);
+        device.configuration = configuration(1, 1, &[interface(0, 1, [9, 0, 0]), end]);
+        device
+    }
+
+    /// Lets the description say what USB 3 wants.
+    pub fn use_super_speed(&mut self) {
+        // Version 3.0, and packets of 2^9 bytes.
+        self.description[2..4].copy_from_slice(&[0, 3]);
+        self.description[7] = 9;
+        self.packet = 512;
+    }
+
+    /// Lets the first attempts to train its connection end like this.
+    pub fn trains(mut self, trainings: &[Training]) -> Self {
+        self.trainings = trainings.iter().copied().collect();
+        self
+    }
+
+    pub fn as_stick(&mut self) -> &mut Stick {
+        match &mut self.kind {
+            Kind::Stick(stick) => stick,
+            _ => panic!("this is no stick"),
+        }
+    }
+
     /// Adds something that goes wrong at the first `count` requests of this kind.
     pub fn fails(self, step: Step, count: usize, reply: Reply) -> Self {
         self.fails_later(step, 0, count, reply)
@@ -389,6 +504,7 @@ impl Device {
                 hub.uses_multi = false;
                 hub.stuck.clear();
             }
+            Kind::Stick(stick) => stick.reset(),
             Kind::Other => {}
         }
     }
@@ -397,6 +513,10 @@ impl Device {
         self.configured = 0;
         self.is_halted = false;
         self.is_odd = false;
+        if let Kind::Stick(stick) = &mut self.kind {
+            stick.sending.clear();
+            stick.receiving.clear();
+        }
     }
 
     /// Returns what goes wrong with this request.
@@ -434,12 +554,29 @@ impl Device {
                 Reply::Data(Vec::new())
             }
             (0x02, 1) if is_configured && setup.value == 0 && setup.length == 0 => {
+                if let Kind::Stick(stick) = &mut self.kind {
+                    let [address, high] = setup.index.to_le_bytes();
+                    return if high == 0 && stick.clear(address) {
+                        Reply::Data(Vec::new())
+                    } else {
+                        Reply::Stall
+                    };
+                }
                 if setup.index != u16::from(self.endpoint) {
                     return Reply::Stall;
                 }
                 self.is_halted = false;
                 self.is_odd = false;
                 Reply::Data(Vec::new())
+            }
+            (0x21, 0xff) if is_configured && setup.value == 0 && setup.length == 0 => {
+                match &mut self.kind {
+                    Kind::Stick(stick) if setup.index == u16::from(stick.interface) => {
+                        stick.reset_store();
+                        Reply::Data(Vec::new())
+                    }
+                    _ => Reply::Stall,
+                }
             }
             (0x21, 10 | 11) if is_configured && setup.length == 0 => {
                 let Kind::Keyboard(keyboard) = &mut self.kind else {
@@ -490,9 +627,22 @@ pub struct Port {
     /// When the reset ends that goes on.
     pub reset: Option<u64>,
     pub changes: u16,
+    /// The state of the link, if this is a port of USB 3.
+    pub link: Option<Link>,
+    /// Whether the reset that goes on is a warm one.
+    is_warm: bool,
+    /// When each reset by the driver began, and whether it was a warm one.
+    pub resets: Vec<(u64, bool)>,
 }
 
 impl Port {
+    pub fn usb3() -> Self {
+        Self {
+            link: Some(Link::Detects),
+            ..Self::default()
+        }
+    }
+
     pub fn has_power(&self) -> bool {
         self.power.is_some()
     }
@@ -502,6 +652,16 @@ impl Port {
         let power = self.power?;
         if self.reset.is_some() {
             return self.reset;
+        }
+        match self.link {
+            None => {}
+            // It sees nothing any more, not even that a device is gone (4.19.1.2.1).
+            Some(Link::Disabled) => return None,
+            Some(Link::Detects) => return is_there.then_some(power),
+            Some(Link::Polling) if is_there && !self.is_connected => {
+                return Some(self.since + TRAINING);
+            }
+            Some(_) => return (!is_there).then_some(power),
         }
         (is_there != self.is_connected).then_some(power)
     }
@@ -561,10 +721,23 @@ impl Bus {
     pub fn set_power(&mut self, place: &[u8], is_on: bool, good: u64) {
         let port = self.ports.get_mut(place).unwrap();
         if !is_on {
-            *port = Port::default();
+            *port = Port {
+                link: port.link.map(|_| Link::Detects),
+                resets: std::mem::take(&mut port.resets),
+                ..Port::default()
+            };
             self.forget_behind(place);
         } else if port.power.is_none() {
             port.power = Some(good);
+        }
+    }
+
+    /// The controller is reset, and all ports begin anew.
+    pub fn begin_anew(&mut self) {
+        for device in self.devices.values_mut() {
+            for training in device.trained.drain(..).rev() {
+                device.trainings.push_front(training);
+            }
         }
     }
 
@@ -585,9 +758,10 @@ impl Bus {
         if port.reset.is_some() {
             return;
         }
+        port.resets.push((now, false));
         // The driver may not know yet that nobody is there any more.
         assert!(
-            !port.is_connected || now >= port.since + 100 * MS,
+            !port.is_connected || port.link.is_some() || now >= port.since + 100 * MS,
             "at {now}, the device at {place:?} was not connected for 100 ms, but since {}",
             port.since
         );
@@ -595,8 +769,82 @@ impl Bus {
         port.reset = Some(if is_stuck { u64::MAX } else { now + time });
     }
 
+    /// Begins a warm reset at a port of USB 3 (4.19.5.1).
+    pub fn reset_warm(&mut self, place: &[u8], now: u64) {
+        let is_stuck = self.is_reset_stuck;
+        let port = self.ports.get_mut(place).unwrap();
+        if port.reset.is_some() {
+            return;
+        }
+        port.resets.push((now, true));
+        port.is_enabled = false;
+        port.is_warm = true;
+        port.reset = Some(if is_stuck { u64::MAX } else { now + 120 * MS });
+    }
+
     pub fn disable(&mut self, place: &[u8]) {
-        self.ports.get_mut(place).unwrap().is_enabled = false;
+        let port = self.ports.get_mut(place).unwrap();
+        port.is_enabled = false;
+        if port.link.is_some() {
+            port.link = Some(Link::Disabled);
+            port.changes |= u16::from(port.is_connected) * CONNECTION;
+            port.is_connected = false;
+            port.reset = None;
+        }
+    }
+
+    /// Lets a port of USB 3 look for a device again, after it was disabled.
+    pub fn detect(&mut self, place: &[u8]) {
+        let port = self.ports.get_mut(place).unwrap();
+        if port.link == Some(Link::Disabled) {
+            port.link = Some(Link::Detects);
+        }
+    }
+
+    /// Does what is due at a port of USB 3 (figures 4-27 and 4-28).
+    fn run_link(port: &mut Port, device: Option<&mut Device>, now: u64) {
+        let was_connected = port.is_connected;
+        let was_reset = port.reset.take().is_some();
+        if was_reset {
+            port.changes |= RESET;
+            if std::mem::take(&mut port.is_warm) {
+                port.changes |= WARM_RESET;
+            }
+        }
+        port.is_enabled = false;
+        port.is_connected = false;
+        let Some(device) = device else {
+            port.link = Some(Link::Detects);
+            port.changes |= u16::from(was_connected) * CONNECTION;
+            port.since = now;
+            return;
+        };
+        if !was_reset && port.link == Some(Link::Detects) {
+            port.link = Some(Link::Polling);
+            port.since = now;
+            return;
+        }
+        let training = device.trainings.pop_front();
+        device.trained.extend(training);
+        match training.unwrap_or(Training::Works) {
+            Training::Works => {
+                port.link = Some(Link::Works);
+                port.is_connected = true;
+                port.is_enabled = true;
+                device.reset(now);
+            }
+            Training::Unfinished => {
+                port.link = Some(Link::Polling);
+                port.is_connected = true;
+            }
+            Training::Compliance => port.link = Some(Link::Compliance),
+            Training::Inactive => {
+                port.link = Some(Link::Inactive);
+                port.changes |= LINK;
+            }
+        }
+        port.changes |= u16::from(was_connected != port.is_connected) * CONNECTION;
+        port.since = now;
     }
 
     pub fn due(&self) -> Option<u64> {
@@ -614,7 +862,9 @@ impl Bus {
             if port.due(is_there).is_none_or(|due| due > now) {
                 continue;
             }
-            if port.reset.take().is_some() {
+            if port.link.is_some() {
+                Self::run_link(port, self.devices.get_mut(place), now);
+            } else if port.reset.take().is_some() {
                 // A port of USB 2 does not see that somebody pulls out a device during a reset.
                 port.changes |= RESET;
                 if let Some(device) = self.devices.get_mut(place) {
@@ -645,6 +895,10 @@ impl Bus {
         port.reset = None;
         port.since = now;
         port.changes |= CONNECTION;
+        if port.link.is_some() {
+            port.is_connected = false;
+            port.link = Some(Link::Detects);
+        }
     }
 
     /// Tells the only device without an address its new one.
@@ -652,10 +906,21 @@ impl Bus {
         let places = self.devices.keys();
         let places = places.filter(|place| self.is_reachable(place));
         let places: Vec<Place> = places.cloned().collect();
-        let is_new = |place: &&Place| self.devices[*place].address == 0;
+        // At USB 3, each packet goes to one place only.
+        let is_super = |place: &Place| matches!(self.devices[place].speed, Speed::Super(_));
+        let has_link = self.devices.contains_key(place) && is_super(&place.to_vec());
+        let is_new = |other: &&Place| {
+            let is_near = if has_link {
+                *other == place
+            } else {
+                !is_super(other)
+            };
+            self.devices[*other].address == 0 && is_near
+        };
         let new: Vec<&Place> = places.iter().filter(is_new).collect();
         assert!(new.len() < 2, "the devices at {new:?} all answer at 0");
-        for other in &places {
+        let others = places.iter().filter(|other| !has_link && !is_super(other));
+        for other in others {
             assert_ne!(
                 self.devices[other].address, address,
                 "the device at {other:?} still has the address {address}"
@@ -666,7 +931,7 @@ impl Bus {
         }
         let device = self.device(place);
         assert!(
-            now >= device.reset_at + 50 * MS,
+            has_link || now >= device.reset_at + 50 * MS,
             "the device at {place:?} needs 50 ms after its reset"
         );
         let setup = Setup {
@@ -693,7 +958,7 @@ impl Bus {
     /// Returns the place of the fast hub that translates for the device at this one, and its
     /// port.
     pub fn translator(&self, place: &[u8]) -> Option<(Place, u8)> {
-        if self.devices.get(place)?.speed == Speed::High {
+        if !matches!(self.devices.get(place)?.speed, Speed::Full | Speed::Low) {
             return None;
         }
         (1..place.len()).rev().find_map(|length| {
@@ -795,7 +1060,11 @@ impl Bus {
             (0x23, 8) => {
                 let address = (setup.value >> 4 & 0x7f).to_le_bytes()[0];
                 let endpoint = (setup.value & 15).to_le_bytes()[0];
-                assert_eq!(setup.value & 0x1800, 0, "only control requests need this");
+                // USB 2.0, 11.24.2.3: 0 is for control requests, and 2 for bulk.
+                assert!(
+                    matches!(setup.value & 0x1800, 0 | 0x1000),
+                    "only control requests and bulk need this"
+                );
                 assert_eq!(device.speed, Speed::High, "only a fast hub translates");
                 if hub.uses_multi {
                     assert!((1..=u16::from(count)).contains(&setup.index));
@@ -871,6 +1140,43 @@ impl Bus {
             return Some(0);
         }
         device.packet_at()
+    }
+
+    /// Since when a bulk endpoint of this device can move something.
+    pub fn bulk_at(&self, place: &[u8], way: Way) -> Option<u64> {
+        match &self.devices.get(place)?.kind {
+            Kind::Stick(stick) => stick.ready_at(way),
+            _ => Some(0),
+        }
+    }
+
+    /// Moves one packet through a bulk endpoint. `count` is the number of the packet.
+    pub fn move_bulk(
+        &mut self,
+        place: &[u8],
+        way: Way,
+        address: u8,
+        count: u8,
+        bytes: &[u8],
+        now: u64,
+    ) -> Moved {
+        let device = self.device(place);
+        let is_honest = device.is_honest;
+        if device.configured == 0 {
+            assert!(!is_honest, "the device has no configuration");
+            return Moved::Silent;
+        }
+        if let Kind::Stick(stick) = &mut device.kind {
+            let side = match way {
+                Way::Send => &stick.sending,
+                Way::Receive => &stick.receiving,
+            };
+            if side.address == address {
+                return stick.work(way, count, bytes, now);
+            }
+        }
+        assert!(!is_honest, "the endpoint {address:#x} is not described");
+        Moved::Silent
     }
 
     /// Asks an endpoint for interrupts. `is_odd` says which packet the controller expects next.

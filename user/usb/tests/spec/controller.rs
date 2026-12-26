@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 use runtime::stand_in::StandIn;
 use runtime::stand_in::root::RootStandIn;
 
-use crate::bus::{Bus, Device, Kind, MS, Packet, Place, Reply, Setup, Speed};
+use crate::bus::{Bus, Device, Kind, Link, MS, Packet, Place, Reply, Setup, Speed};
+use crate::stick::{Moved, Way};
 
 /// Where the registers are, and how many bytes.
 pub const REGISTERS: u64 = 0xfe40_0000;
@@ -127,13 +128,36 @@ impl Shape {
         parts.any(|(first, count)| (*first..=first + (count - 1)).contains(&port))
     }
 
+    pub fn is_usb3(&self, port: u8) -> bool {
+        let mut parts = self.usb3.iter();
+        parts.any(|(first, count)| (*first..=first + (count - 1)).contains(&port))
+    }
+
     pub fn speed(&self, speed: Speed) -> u8 {
         let [full, low, high] = self.speeds.unwrap_or([1, 2, 3]);
         match speed {
             Speed::Full => full,
             Speed::Low => low,
             Speed::High => high,
+            Speed::Super(number) => number,
         }
+    }
+
+    /// The port of USB 2 or of USB 3 that belongs to the same hole in the case, with the usual
+    /// order of both (4.24.2.2).
+    pub fn other_half(&self, port: u8) -> Option<u8> {
+        let list = |parts: &[(u8, u8)]| -> Vec<u8> {
+            let ports = parts
+                .iter()
+                .flat_map(|(first, count)| *first..first + count);
+            ports.collect()
+        };
+        let (usb2, usb3) = (list(&self.usb2), list(&self.usb3));
+        let find = |from: &[u8], to: &[u8]| {
+            let index = from.iter().position(|other| *other == port)?;
+            to.get(index).copied()
+        };
+        find(&usb2, &usb3).or_else(|| find(&usb3, &usb2))
     }
 
     /// The list of what the controller can do besides (7), as words.
@@ -266,7 +290,39 @@ struct Endpoint {
     /// How many bytes of the TRB have come.
     moved: usize,
     is_odd: bool,
+    /// The part that only bulk endpoints have.
+    bulk: Option<Bulk>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct Bulk {
+    way: Way,
+    /// The number of the next packet, and the highest one.
+    count: u8,
+    last: u8,
+    /// How long one packet takes.
+    pace: u64,
+    /// Whether some TRBs of this TD are over already.
+    is_within: bool,
+}
+
+/// RAM that a bulk endpoint uses for a transfer. The controller can read and write it until it has
+/// said that the transfer is over, or that the endpoint has stopped.
+#[derive(Debug)]
+pub struct Use {
+    slot: u8,
+    index: u8,
+    pub place: Place,
+    start: u64,
+    length: usize,
+    /// What will be there in the end, if it receives. Until then, there is only garbage.
+    content: Option<Vec<u8>>,
+    /// Whether the transfer is over, and only the driver has not heard of it.
+    is_over: bool,
+}
+
+/// An event that waits for its time, and the bulk endpoint whose transfer is over with it.
+type Event = (u64, [u32; 4], Option<(u8, u8)>);
 
 #[derive(Debug)]
 struct Slot {
@@ -371,8 +427,10 @@ pub struct Controller {
     aborts: Option<u64>,
     slots: BTreeMap<u8, Slot>,
     events: Option<Events>,
-    outbox: VecDeque<(u64, [u32; 4])>,
-    ports_outbox: VecDeque<(u64, [u32; 4])>,
+    outbox: VecDeque<Event>,
+    ports_outbox: VecDeque<Event>,
+    pub uses: Vec<Use>,
+    garbage: u8,
     /// The ports that have told of a change that the driver has not cleared.
     told: Vec<u8>,
     is_pending: bool,
@@ -406,10 +464,15 @@ impl Controller {
             ..Bus::default()
         };
         for port in 1..=shape.ports {
-            if shape.is_usb2(port) {
-                bus.ports.insert(vec![port], crate::bus::Port::default());
-                bus.set_power(&[port], true, 0);
-            }
+            let state = if shape.is_usb2(port) {
+                crate::bus::Port::default()
+            } else if shape.is_usb3(port) {
+                crate::bus::Port::usb3()
+            } else {
+                continue;
+            };
+            bus.ports.insert(vec![port], state);
+            bus.set_power(&[port], true, 0);
         }
         let mut extended = shape.extended();
         let legacy = Self::legacy(&extended);
@@ -477,6 +540,8 @@ impl Controller {
             events: None,
             outbox: VecDeque::new(),
             ports_outbox: VecDeque::new(),
+            uses: Vec::new(),
+            garbage: 0,
             told: Vec::new(),
             is_pending: false,
             is_handled: false,
@@ -735,10 +800,11 @@ impl Controller {
             Some(_) => self.shape.speed(Speed::High),
             None => 0,
         };
-        let link = match (port.is_connected, port.is_enabled) {
-            (_, true) => 0,
-            (true, false) => 7,
-            (false, false) => 5,
+        let link = match (port.link, port.is_connected, port.is_enabled) {
+            (Some(link), ..) => link as u32,
+            (None, _, true) => 0,
+            (None, true, false) => 7,
+            (None, false, false) => 5,
         };
         let changes = u32::from(port.changes);
         u32::from(port.is_connected)
@@ -747,8 +813,7 @@ impl Controller {
             | link << 5
             | u32::from(port.has_power()) << 9
             | u32::from(speed) << 10
-            | (changes & 3) << 17
-            | (changes >> 4 & 1) << 21
+            | (changes & 0x3f) << 17
     }
 
     pub fn write(&mut self, address: u64, value: u32, now: u64) {
@@ -953,14 +1018,25 @@ impl Controller {
         assert_eq!(self.status & 1, 0, "a port was used while stopped (5.4.8)");
         assert_eq!(value & 0x3000_0004, 0, "reserved bits of PORTSC");
         let place = vec![number];
-        if !self.shape.is_usb2(number) {
-            assert_eq!(value & 0x8000_0012, 0, "a port of USB 3 is not used");
-            assert_ne!(value & 1 << 9, 0, "a port of USB 3 is not used");
+        let has_link = !self.shape.is_usb2(number);
+        if has_link && !self.shape.is_usb3(number) {
+            assert_ne!(value & 1 << 9, 0, "the port {number} belongs to nobody");
             return;
         }
-        assert_eq!(value & 0x8088_0000, 0, "these bits belong to USB 3");
-        assert_eq!(value & 1 << 16, 0, "nobody saves power");
-        assert_ne!(value & 0x12, 0x12, "disabled and reset at once (5.4.8)");
+        if has_link {
+            assert!(
+                value & 1 << 16 == 0 || value >> 5 & 15 == Link::Detects as u32,
+                "nobody saves power"
+            );
+            assert!(
+                value & 0x8000_0010 == 0 || value & 2 == 0,
+                "disabled and reset at once (5.4.8)"
+            );
+        } else {
+            assert_eq!(value & 0x8088_0000, 0, "these bits belong to USB 3");
+            assert_eq!(value & 1 << 16, 0, "nobody saves power");
+            assert_ne!(value & 0x12, 0x12, "disabled and reset at once (5.4.8)");
+        }
         if value & 1 << 9 == 0 {
             self.bus.set_power(&place, false, 0);
             return;
@@ -969,7 +1045,7 @@ impl Controller {
             self.bus.set_power(&place, true, now + 20 * MS);
         }
         let port = self.bus.ports.get_mut(&place).unwrap();
-        let clear = value >> 17 & 3 | (value >> 21 & 1) << 4;
+        let clear = value >> 17 & 0x3f;
         port.changes &= !u16::try_from(clear).unwrap();
         if port.changes == 0 {
             self.told.retain(|other| *other != number);
@@ -977,7 +1053,12 @@ impl Controller {
         if value & 2 != 0 {
             self.bus.disable(&place);
         }
-        if value & 0x10 != 0 {
+        if value & 1 << 16 != 0 {
+            self.bus.detect(&place);
+        }
+        if value & 1 << 31 != 0 {
+            self.bus.reset_warm(&place, now);
+        } else if value & 0x10 != 0 {
             self.bus.reset(&place, now);
         }
     }
@@ -1069,6 +1150,7 @@ impl Controller {
         self.is_ring_running = false;
         self.command = None;
         self.aborts = None;
+        self.uses.clear();
         for slot in self.slots.values_mut() {
             for endpoint in slot.endpoints.values_mut() {
                 endpoint.is_active = false;
@@ -1079,6 +1161,7 @@ impl Controller {
 
     fn finish_reset(&mut self, now: u64) {
         self.stop_all();
+        self.bus.begin_anew();
         self.command_register = 0;
         self.status = 1 | 1 << 11;
         self.configured = 0;
@@ -1169,10 +1252,20 @@ impl Controller {
         }
     }
 
-    fn post(&mut self, now: u64, event: [u32; 4]) {
-        let last = self.outbox.back().map_or(0, |(due, _)| *due);
+    fn post(&mut self, now: u64, event: [u32; 4], over: Option<(u8, u8)>) {
+        let last = self.outbox.back().map_or(0, |(due, ..)| *due);
         let due = last.max(now + self.trouble.delay);
-        self.outbox.push_back((due, event));
+        self.outbox.push_back((due, event, over));
+    }
+
+    /// Says that the transfer of a bulk endpoint is over with the last event.
+    fn end_use(&mut self, slot: u8, index: u8) {
+        for one in &mut self.uses {
+            one.is_over |= (one.slot, one.index) == (slot, index);
+        }
+        if let Some((.., over)) = self.outbox.back_mut() {
+            *over = Some((slot, index));
+        }
     }
 
     fn post_transfer(
@@ -1186,12 +1279,12 @@ impl Controller {
     ) {
         let left = u32::try_from(left).unwrap();
         let last = 32 << 10 | u32::from(endpoint) << 16 | u32::from(slot) << 24;
-        self.post(now, [low(trb), high(trb), left | code << 24, last]);
+        self.post(now, [low(trb), high(trb), left | code << 24, last], None);
     }
 
     fn post_command(&mut self, now: u64, trb: u64, code: u32, slot: u8) {
         let last = 33 << 10 | u32::from(slot) << 24;
-        self.post(now, [low(trb), high(trb), code << 24, last]);
+        self.post(now, [low(trb), high(trb), code << 24, last], None);
     }
 
     /// Tells of the ports that have changed since the driver has cleared their changes (4.19.2).
@@ -1205,7 +1298,7 @@ impl Controller {
                 self.status |= 1 << 4;
                 let event = [u32::from(place[0]) << 24, 0, SUCCESS << 24, 34 << 10];
                 let due = now + self.trouble.port_delay;
-                self.ports_outbox.push_back((due, event));
+                self.ports_outbox.push_back((due, event, None));
             }
         }
     }
@@ -1238,21 +1331,24 @@ impl Controller {
             if self.status & 1 != 0 || self.events.as_ref().is_none_or(|events| events.is_full) {
                 return;
             }
-            let first = self.outbox.front().map(|(due, _)| *due);
-            let port = self.ports_outbox.front().map(|(due, _)| *due);
+            let first = self.outbox.front().map(|(due, ..)| *due);
+            let port = self.ports_outbox.front().map(|(due, ..)| *due);
             let is_port = port.is_some_and(|port| first.is_none_or(|first| port < first));
             let outbox = if is_port {
                 &self.ports_outbox
             } else {
                 &self.outbox
             };
-            let Some((due, event)) = outbox.front().copied() else {
+            let Some((due, event, over)) = outbox.front().copied() else {
                 return;
             };
             if due > now {
                 return;
             }
             if self.write_event(event) {
+                if let Some(over) = over {
+                    self.give_back(over);
+                }
                 if is_port {
                     self.ports_outbox.pop_front();
                 } else {
@@ -1312,7 +1408,11 @@ impl Controller {
             endpoint.is_active = true;
             endpoint.due = Some(now + 100);
         }
+        let is_bulk = endpoint.bulk.is_some();
         self.write_state(number, number_of_endpoint);
+        if is_bulk {
+            self.claim(number, number_of_endpoint);
+        }
     }
 
     fn next_command(&mut self, now: u64) {
@@ -1431,6 +1531,7 @@ impl Controller {
             DISABLE_SLOT => {
                 self.check_idle(number, "disabled");
                 self.slots.remove(&number);
+                self.uses.retain(|one| one.slot != number);
                 SUCCESS
             }
             ADDRESS_DEVICE => {
@@ -1571,6 +1672,7 @@ impl Controller {
                 Speed::Low => packet == 8,
                 Speed::Full => [8, 16, 32, 64].contains(&packet),
                 Speed::High => packet == 64,
+                Speed::Super(_) => packet == 512,
             };
             assert!(is_right, "packets of {packet} bytes at {place:?}");
             self.check_hubs(&place, translator);
@@ -1593,7 +1695,10 @@ impl Controller {
     /// The place that the input names with a port and a route.
     fn place_of(&self, input: [u32; 8]) -> Place {
         let port = byte(input[1], 16);
-        assert!(self.shape.is_usb2(port), "port {port} is none of USB 2");
+        assert!(
+            self.shape.is_usb2(port) || self.shape.is_usb3(port) && input[0] & 0xf_ffff == 0,
+            "port {port} is none of USB 2, and nothing is behind a hub of USB 3"
+        );
         let mut place = vec![port];
         let mut route = input[0] & 0xf_ffff;
         while route != 0 {
@@ -1692,6 +1797,7 @@ impl Controller {
                 request: None,
                 moved: 0,
                 is_odd: false,
+                bulk: None,
             },
         )]);
         input[3] = 2 << 27 | u32::from(slot.address);
@@ -1764,7 +1870,7 @@ impl Controller {
             let slot = self.slots.get_mut(&number).unwrap();
             let packet = usize::try_from(input[1] >> 16).unwrap();
             assert!(
-                [8, 16, 32, 64].contains(&packet),
+                [8, 16, 32, 64, 512].contains(&packet),
                 "packets of {packet} bytes"
             );
             slot.endpoints.get_mut(&1).unwrap().packet = packet;
@@ -1869,7 +1975,12 @@ impl Controller {
             !slot.endpoints.contains_key(&index),
             "the endpoint {index} is there already (4.6.6)"
         );
-        assert_eq!(input[1] >> 3 & 7, 7, "only for interrupts to the computer");
+        let kind = input[1] >> 3 & 7;
+        if matches!(kind, 2 | 6) {
+            self.add_bulk(number, index, input);
+            return;
+        }
+        assert_eq!(kind, 7, "only for interrupts to the computer, and bulk");
         let packet = input[1] >> 16;
         let burst = input[1] >> 8 & 0xff;
         let interval = input[0] >> 16 & 0xff;
@@ -1919,11 +2030,100 @@ impl Controller {
             request: None,
             moved: 0,
             is_odd: false,
+            bulk: None,
         };
         let slot = self.slots.get_mut(&number).unwrap();
         slot.endpoints.insert(index, endpoint);
         self.write_context(number, u64::from(index), input);
         self.write_state(number, index);
+    }
+
+    /// Adds a bulk endpoint (4.8.2.3). It counts its packets from 0.
+    fn add_bulk(&mut self, number: u8, index: u8, input: [u32; 8]) {
+        let (dequeue, cycle) = Self::ring_of(input);
+        let slot = &self.slots[&number];
+        let is_in = input[1] >> 3 & 7 == 6;
+        assert_eq!(is_in, index % 2 == 1, "the direction of endpoint {index}");
+        assert_eq!(input[0] & 0xfc00, 0, "there are no streams");
+        assert_ne!(input[4] & 0xffff, 0, "an endpoint has an average length");
+        let packet = input[1] >> 16;
+        let burst = input[1] >> 8 & 0xff;
+        let address = (index / 2) | if is_in { 0x80 } else { 0 };
+        let mut last = 1;
+        let mut pace = 60;
+        if let Some(device) = self.bus.devices.get(&slot.place)
+            && device.address == slot.address
+            && self.bus.is_reachable(&slot.place)
+        {
+            let limit = match device.speed {
+                Speed::Low => 0,
+                Speed::Full => 64,
+                Speed::High => 512,
+                Speed::Super(_) => 1_024,
+            };
+            assert!(
+                (1..=limit).contains(&packet),
+                "bulk packets of {packet} bytes at {:?}",
+                device.speed
+            );
+            if matches!(device.speed, Speed::Super(_)) {
+                assert_eq!(packet, 1_024, "USB 3 has only one size (USB 3.2, 9.6.6)");
+                last = 31;
+                pace = 3;
+            } else if device.speed == Speed::High {
+                pace = 10;
+            }
+            if device.is_honest {
+                let found = Self::described(&device.configuration, address);
+                let (size, expected) = found.expect("the device has no such bulk endpoint");
+                assert_eq!(packet, size, "the longest packet (6.2.3.5)");
+                assert_eq!(burst, expected, "how many packets come in a row (4.8.2.3)");
+            }
+        }
+        let endpoint = Endpoint {
+            state: State::Running,
+            packet: usize::try_from(packet).unwrap(),
+            address,
+            interval: 0,
+            dequeue,
+            cycle,
+            is_active: false,
+            due: None,
+            asked: 0,
+            request: None,
+            moved: 0,
+            is_odd: false,
+            bulk: Some(Bulk {
+                way: if is_in { Way::Receive } else { Way::Send },
+                count: 0,
+                last,
+                pace,
+                is_within: false,
+            }),
+        };
+        let slot = self.slots.get_mut(&number).unwrap();
+        slot.endpoints.insert(index, endpoint);
+        self.write_context(number, u64::from(index), input);
+        self.write_state(number, index);
+    }
+
+    /// Finds a bulk endpoint in the description of a device: the size of its packets, and how many
+    /// can come in a row beyond the first.
+    fn described(configuration: &[u8], address: u8) -> Option<(u32, u32)> {
+        let mut rest = configuration;
+        let mut found = None;
+        while let Some(length) = rest.first() {
+            let (part, others) = rest.split_at(usize::from(*length).clamp(1, rest.len()));
+            if let Some(size) = found {
+                let burst = (part.get(1) == Some(&0x30)).then(|| u32::from(part[2]));
+                return Some((size, burst.unwrap_or(0)));
+            }
+            if part.get(1..4) == Some(&[5, address, 2]) {
+                found = Some(u32::from(part[4]) | u32::from(part[5]) << 8);
+            }
+            rest = others;
+        }
+        found.map(|size| (size, 0))
     }
 
     fn reset_endpoint(&mut self, number: u8, index: u8, keeps: bool) -> u32 {
@@ -1936,6 +2136,9 @@ impl Controller {
         }
         endpoint.state = State::Stopped;
         endpoint.is_odd &= keeps;
+        if let Some(bulk) = endpoint.bulk.as_mut().filter(|_| !keeps) {
+            bulk.count = 0;
+        }
         self.write_state(number, index);
         SUCCESS
     }
@@ -1952,8 +2155,11 @@ impl Controller {
         let (mut place, mut cycle) = (endpoint.dequeue, endpoint.cycle);
         let trb = self.fetch(&mut place, &mut cycle, false);
         // A stage of a control request is a TD of its own. The setup is over at once.
-        let is_within =
-            endpoint.is_active && (endpoint.request.is_some() || index > 1 && endpoint.moved > 0);
+        // A transfer that waits for the device is in progress too.
+        let is_within = endpoint.is_active
+            && (endpoint.request.is_some()
+                || index > 1 && endpoint.moved > 0
+                || endpoint.bulk.is_some());
         let left = trb.map_or(0, |trb| usize::try_from(trb[2] & 0x1_ffff).unwrap());
         let left = left.saturating_sub(endpoint.moved);
         let (code, left) = match trb {
@@ -1961,6 +2167,7 @@ impl Controller {
             _ => (STOPPED_BETWEEN, 0),
         };
         self.post_transfer(now, number, index, place, code, left);
+        self.end_use(number, index);
         let slot = self.slots.get_mut(&number).unwrap();
         let endpoint = slot.endpoints.get_mut(&index).unwrap();
         (endpoint.dequeue, endpoint.cycle) = (place, cycle);
@@ -1984,6 +2191,9 @@ impl Controller {
         endpoint.cycle = pointer & 1 != 0;
         endpoint.request = None;
         endpoint.moved = 0;
+        if let Some(bulk) = &mut endpoint.bulk {
+            bulk.is_within = false;
+        }
         self.ram(pointer & !15, 16);
         self.write_state(number, index);
         SUCCESS
@@ -2026,6 +2236,16 @@ impl Controller {
         if endpoint.address == 0 {
             return endpoint.due;
         }
+        if let Some(bulk) = &endpoint.bulk {
+            let next = endpoint.due?;
+            if !self.is_there(slot) {
+                return (!self.trouble.is_quiet).then_some(next);
+            }
+            return self
+                .bus
+                .bulk_at(&slot.place, bulk.way)
+                .map(|due| due.max(next));
+        }
         let next = endpoint.asked + endpoint.interval;
         if !self.is_there(slot) {
             return (!self.trouble.is_quiet).then_some(next);
@@ -2048,6 +2268,7 @@ impl Controller {
         endpoint.moved = 0;
         self.write_state(number, index);
         self.post_transfer(now, number, index, trb, code, left);
+        self.end_use(number, index);
     }
 
     /// Lets an endpoint do its next step.
@@ -2065,6 +2286,10 @@ impl Controller {
             return;
         };
         assert_eq!(trb[2] >> 22, 0, "there is only one interrupter");
+        if self.slots[&number].endpoints[&index].bulk.is_some() {
+            self.move_bulk(number, index, now);
+            return;
+        }
         if index > 1 {
             self.receive(number, index, trb, now);
             return;
@@ -2113,6 +2338,18 @@ impl Controller {
             (0, 5),
             "only a command does that"
         );
+        if (setup.kind, setup.request, setup.value) == (0x02, 1, 0) {
+            // "`usb` makes sure that the endpoint is stopped in the controller", before it clears
+            // the device.
+            let index = 2 * (setup.index & 15) + (setup.index >> 7 & 1);
+            let endpoint = u8::try_from(index).unwrap();
+            let endpoint = self.slots[&number].endpoints.get(&endpoint);
+            assert!(
+                endpoint.is_some_and(|endpoint| endpoint.state != State::Running),
+                "the endpoint {:#x} runs while it is cleared",
+                setup.index
+            );
+        }
         let slot = self.slots.get_mut(&number).unwrap();
         let (place, address) = (slot.place.clone(), slot.address);
         let endpoint = slot.endpoints.get_mut(&1).unwrap();
@@ -2291,6 +2528,256 @@ impl Controller {
         self.advance(number, index, now, event);
     }
 
+    // Bulk.
+
+    /// The TRBs from this place on that belong to the same TD, with their places.
+    fn descriptor(&self, mut place: u64, mut cycle: bool) -> Vec<(u64, bool, [u32; 4])> {
+        let mut all = Vec::new();
+        loop {
+            let trb = self.fetch(&mut place, &mut cycle, false);
+            let trb = trb.expect("the doorbell rings only when the whole TD is there (4.11.1)");
+            assert_eq!(trb[3] >> 10 & 63, 1, "only normal TRBs are allowed here");
+            assert_eq!(trb[3] & 0xffff_01c8, 0, "bits of a TRB for bulk");
+            assert_eq!(trb[2] >> 22, 0, "there is only one interrupter");
+            let length = u64::from(trb[2] & 0x1_ffff);
+            let buffer = join(trb[0], trb[1]);
+            assert!(length <= 0x1_0000, "one TRB has at most 64 KiB (6.4.1)");
+            assert!(
+                length == 0 || buffer >> 16 == (buffer + length - 1) >> 16,
+                "a buffer crosses 64 KiB (6.4.1)"
+            );
+            all.push((place, cycle, trb));
+            assert!(all.len() < 200, "a TD without an end");
+            if trb[3] & 0x10 == 0 {
+                return all;
+            }
+            place = Self::after(place);
+        }
+    }
+
+    /// Takes the RAM of the next transfer, and fills it with garbage if it receives.
+    fn claim(&mut self, number: u8, index: u8) {
+        let endpoint = &self.slots[&number].endpoints[&index];
+        let way = endpoint.bulk.unwrap().way;
+        let (mut place, mut cycle) = (endpoint.dequeue, endpoint.cycle);
+        let packet = u32::try_from(endpoint.packet).unwrap();
+        let is_new = !endpoint.bulk.unwrap().is_within && endpoint.moved == 0;
+        let mine = |one: &Use| (one.slot, one.index) == (number, index) && !one.is_over;
+        if self.uses.iter().any(mine) || self.fetch(&mut place, &mut cycle, false).is_none() {
+            return;
+        }
+        let trbs = self.descriptor(place, cycle);
+        let length = |trb: &[u32; 4]| trb[2] & 0x1_ffff;
+        let total: u32 = trbs.iter().map(|(.., trb)| length(trb)).sum();
+        let mut before = 0;
+        for (at, (.., trb)) in trbs.iter().enumerate() {
+            before += length(trb);
+            // How many packets remain after this TRB (4.11.2.4).
+            let rest = total.div_ceil(packet).max(1) - before / packet;
+            let expected = if at + 1 == trbs.len() {
+                0
+            } else {
+                rest.min(31)
+            };
+            assert!(
+                !is_new || trb[2] >> 17 & 31 == expected,
+                "the TD size of TRB {at} is {}, and not {expected} (4.11.2.4)",
+                trb[2] >> 17 & 31
+            );
+            let start = join(trb[0], trb[1]);
+            let length = usize::try_from(length(trb)).unwrap();
+            let is_near = |one: &&Use| {
+                let ends = (start + length as u64, one.start + one.length as u64);
+                start < ends.1 && one.start < ends.0
+            };
+            if let Some(other) = self.uses.iter().find(is_near) {
+                panic!("the RAM at {start:#x} is still used by {:?}", other.place);
+            }
+            self.uses.push(Use {
+                slot: number,
+                index,
+                place: self.slots[&number].place.clone(),
+                start,
+                length,
+                content: (way == Way::Receive).then(|| self.load(start, length)),
+                is_over: false,
+            });
+            if way == Way::Receive {
+                self.spoil(start, length);
+            }
+        }
+    }
+
+    /// Fills RAM with garbage, another one each time.
+    fn spoil(&mut self, start: u64, length: usize) {
+        self.garbage = self.garbage.wrapping_add(59);
+        let garbage = self.garbage;
+        self.store(start, &vec![garbage; length]);
+    }
+
+    /// The driver hears that a transfer is over. Now the bytes are in the RAM, and the controller
+    /// does not touch it any more.
+    fn give_back(&mut self, (slot, index): (u8, u8)) {
+        let is_mine = |one: &mut Use| (one.slot, one.index) == (slot, index) && one.is_over;
+        let over: Vec<Use> = self.uses.extract_if(.., is_mine).collect();
+        for one in over {
+            if let Some(content) = &one.content {
+                self.store(one.start, content);
+            }
+        }
+    }
+
+    /// Moves one packet of a bulk transfer.
+    fn move_bulk(&mut self, number: u8, index: u8, now: u64) {
+        let slot = &self.slots[&number];
+        let endpoint = &slot.endpoints[&index];
+        let (moved, packet, address) = (endpoint.moved, endpoint.packet, endpoint.address);
+        let bulk = endpoint.bulk.unwrap();
+        let place = slot.place.clone();
+        let trbs = self.descriptor(endpoint.dequeue, endpoint.cycle);
+        let length = |trb: &[u32; 4]| usize::try_from(trb[2] & 0x1_ffff).unwrap();
+        let first = length(&trbs[0].2) - moved;
+        if !self.is_there(slot) {
+            self.halt(number, index, TRANSACTION, trbs[0].0, first, now);
+            return;
+        }
+        let rest = trbs.iter().map(|(.., trb)| length(trb)).sum::<usize>() - moved;
+        // Where the bytes of this packet are.
+        let mut parts = Vec::new();
+        let mut wanted = rest.min(packet);
+        let mut skip = moved;
+        for (.., trb) in &trbs {
+            let size = (length(trb) - skip).min(wanted);
+            parts.push((join(trb[0], trb[1]) + skip as u64, size));
+            wanted -= size;
+            skip = 0;
+        }
+        let mut bytes = Vec::new();
+        if bulk.way == Way::Send {
+            for (start, size) in &parts {
+                bytes.extend(self.load(*start, *size));
+            }
+        }
+        let answer = self
+            .bus
+            .move_bulk(&place, bulk.way, address, bulk.count, &bytes, now);
+        self.endpoint(number, index).due = Some(now + bulk.pace);
+        let came = match answer {
+            Moved::NotReady | Moved::Repeated => return,
+            Moved::Stall => {
+                self.halt(number, index, STALL, trbs[0].0, first, now);
+                return;
+            }
+            Moved::Silent => {
+                self.halt(number, index, TRANSACTION, trbs[0].0, first, now);
+                return;
+            }
+            Moved::Packet(came) => came,
+        };
+        if came.len() > rest.min(packet) {
+            self.halt(number, index, BABBLE, trbs[0].0, first, now);
+            return;
+        }
+        let count = if bulk.way == Way::Send {
+            bytes.len()
+        } else {
+            let mut left = came.as_slice();
+            for (start, size) in &parts {
+                let (now, later) = left.split_at(left.len().min(*size));
+                self.keep(*start, now);
+                left = later;
+            }
+            came.len()
+        };
+        let is_short = count < rest.min(packet);
+        self.go_on(number, index, &trbs, count, is_short, now);
+    }
+
+    /// Remembers what has arrived. The driver sees it only when the transfer is over.
+    fn keep(&mut self, start: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let contains = |one: &&mut Use| {
+            start >= one.start && start + bytes.len() as u64 <= one.start + one.length as u64
+        };
+        let one = self.uses.iter_mut().find(contains).unwrap();
+        let place = usize::try_from(start - one.start).unwrap();
+        let content = one.content.as_mut().unwrap();
+        content[place..place + bytes.len()].copy_from_slice(bytes);
+        let (from, length) = (one.start, one.length.min(64));
+        self.spoil(from, length);
+    }
+
+    /// Goes on in the TD after a packet with so many bytes, and tells of what the driver wants to
+    /// know (4.10.1.1.2).
+    fn go_on(
+        &mut self,
+        number: u8,
+        index: u8,
+        trbs: &[(u64, bool, [u32; 4])],
+        mut count: usize,
+        is_short: bool,
+        now: u64,
+    ) {
+        let endpoint = self.endpoint(number, index);
+        let mut bulk = endpoint.bulk.unwrap();
+        bulk.count = if bulk.count == bulk.last {
+            0
+        } else {
+            bulk.count + 1
+        };
+        bulk.is_within = true;
+        endpoint.bulk = Some(bulk);
+        let mut moved = endpoint.moved;
+        let last = trbs.len() - 1;
+        for (at, (place, cycle, trb)) in trbs.iter().enumerate() {
+            let length = usize::try_from(trb[2] & 0x1_ffff).unwrap();
+            let size = count.min(length - moved);
+            count -= size;
+            moved += size;
+            let endpoint = self.endpoint(number, index);
+            (endpoint.dequeue, endpoint.cycle) = (*place, *cycle);
+            endpoint.moved = moved;
+            if moved < length || is_short && count == 0 {
+                if !is_short {
+                    return;
+                }
+                let left = length - moved;
+                if trb[3] & 0x24 != 0 {
+                    self.post_transfer(now, number, index, *place, SHORT, left);
+                }
+                let (end, cycle, trb) = trbs[last];
+                if at != last && trb[3] & 0x20 != 0 {
+                    self.post_transfer(now, number, index, end, SHORT, left);
+                }
+                self.end_transfer(number, index, end, cycle);
+                return;
+            }
+            if trb[3] & 0x20 != 0 {
+                self.post_transfer(now, number, index, *place, SUCCESS, 0);
+            }
+            if at == last {
+                self.end_transfer(number, index, *place, *cycle);
+                return;
+            }
+            moved = 0;
+        }
+    }
+
+    fn end_transfer(&mut self, number: u8, index: u8, place: u64, cycle: bool) {
+        self.end_use(number, index);
+        let endpoint = self.endpoint(number, index);
+        endpoint.dequeue = Self::after(place);
+        endpoint.cycle = cycle;
+        endpoint.moved = 0;
+        if let Some(bulk) = &mut endpoint.bulk {
+            bulk.is_within = false;
+        }
+        // The next one in the ring begins now.
+        self.claim(number, index);
+    }
+
     // Time.
 
     fn firmware_due(&self) -> Option<u64> {
@@ -2327,7 +2814,7 @@ impl Controller {
         let interrupt = self.wants_interrupt().then_some(self.next_interrupt);
         let command = self.command.as_ref().and_then(|command| command.due);
         let event = [&self.outbox, &self.ports_outbox].map(|outbox| {
-            let first = outbox.front().map(|(due, _)| *due);
+            let first = outbox.front().map(|(due, ..)| *due);
             first.filter(|_| is_running && is_open)
         });
         let all = [
