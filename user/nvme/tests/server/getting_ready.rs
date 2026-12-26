@@ -70,12 +70,16 @@ fn it_serves_a_disk_with_a_partition() {
 
 #[test]
 fn it_only_looks() {
-    let (outcome, reports, parts) = start(look);
+    let (outcome, reports, mut parts) = start(look);
     assert_eq!((outcome, outcome.code()), (Outcome::Done, Some(0)));
     assert_eq!(reports, []);
-    let disk = &parts.world.get().disk;
+    let world = parts.world.get();
+    let disk = &world.disk;
     assert!(disk.is_off());
     assert_eq!((disk.resets, disk.starts), (1, 1));
+    drop(world);
+    // Even if somebody went on, nobody could write.
+    assert!(!parts.disk.ready().unwrap().is_writable);
 }
 
 #[test]
@@ -487,6 +491,8 @@ fn a_disk_that_answers_wrongly_at_the_start() {
                 code: 0x81,
             },
         ),
+        // The code 0 only means success together with the type 0.
+        (Act::Status(1, 0), Trouble::Error { kind: 1, code: 0 }),
         (Act::Id(0x10), Trouble::Nonsense),
         (Act::Id(1), Trouble::Nonsense),
         (Act::Id(0xf), Trouble::Nonsense),
