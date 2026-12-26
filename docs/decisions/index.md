@@ -861,6 +861,7 @@ It reads and writes in small pieces, and 4 bytes at a time in its tables. So `st
 - **A second stick must not take `/home` away.** `stick` reads whatever somebody plugs in, and may crash on it. `stick-disk` reads only tables of partitions of other sticks, and only at the start.
 - **`files` needs no change.** For it, a stick is a disk like any other.
 - **A stick that was pulled out does not come back** until the computer restarts. Linux does the same. Another computer can have changed it, and `files` would write its old state over that.
-- **`init` waits up to 10 seconds for a stick,** but only if no other disk fits, and if Hyle knows which one it looks for.
+- **All sticks that are there at the start are looked at before one is used,** as with NVMe disks: one can be a backup of the other. So each driver for USB says when it has offered everything. A fixed time would be wrong for slow controllers, and too long for fast ones.
+- **`init` waits for that,** but only if no other disk fits, and if Hyle knows which one it looks for. Usually, it takes one or two seconds.
 
 The rules for the partition are [those for all disks](#104-hyle-uses-a-partition-only-if-two-things-say-so).

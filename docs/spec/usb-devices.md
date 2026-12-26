@@ -18,18 +18,18 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 ## From a device to its orders
 
 1. `usb` finds a device that fits: a part of it has the class 8, the subclass 6 and the protocol `0x50`, with one bulk endpoint in each direction. Nearly every stick is like this.
-2. It chooses the configuration, gets both endpoints ready, connects to `stick` if it has not yet, and calls [`arrived`](#arrived).
+2. It chooses the configuration, gets both endpoints ready, connects to the server if it has not yet, and calls [`arrived`](#arrived).
 3. If the server wants the device, it gives out orders. Each new order comes with a signal, and `usb` calls [`next`](#next).
 4. When an order has ended, `usb` calls [`done`](#done).
 5. When the device is pulled out, `usb` calls [`gone`](#gone).
 
-**One order at a time for each driver and server.** The next one of the same server comes only after `done`, also for another device. If both servers have an order, `usb` carries them out at the same time, or one after the other in turns. So a slow stick at one server never stops the other one for longer than one order. So a stick that hangs can hold up a second one, but no keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
+**One order at a time for each driver and server.** The next one of the same server comes only after `done`, also for another device. If both servers have an order, `usb` carries them out at the same time, each with a buffer and a time limit of its own. So a slow stick at one server never holds up the other one. So a stick that hangs can hold up a second one, but no keyboard. Up to 8 drivers can be clients at once, and each can have several devices.
 
-**If `usb-disks` is not there or ends,** `usb` does not ask for it again, and offers its devices to `usb-devices` from then on. `init` starts `stick-disk` before `usb`, so it cannot be late.
+**If `usb-disks` is not there or ends,** `usb` does not ask for it again, and offers its devices to `usb-devices` from then on, also those that `usb-disks` had. Each of those is reset first, as in the next paragraph, because the old server can have ended in the middle of a command. `init` starts `stick-disk` before `usb`, so it cannot be late.
 
 **If there is no `usb-devices`, or it ends,** `usb` keeps the devices ready. It asks to be told when the server ends, and tries to connect again every second as long as it has such a device. A new server knows nothing. So before `usb` calls `arrived` for a device again, it gives up the order in progress, resets the port of the device, and gets it ready like a new one, under a new number. Otherwise a device that still waits for the data of a write would take the next command for this data, and store it.
 
-**If the server ends twice while it has the same device,** also while it answers `arrived`, `usb` ignores this device until somebody pulls it out, and the log says so. What is on it is probably what makes the server crash, and other devices should still work.
+**If `usb-devices` ends twice while it has the same device,** also while it answers `arrived`, `usb` ignores this device until somebody pulls it out, and the log says so. What is on it is probably what makes the server crash, and other devices should still work.
 
 **If the driver ends,** all its devices are gone for the server.
 
@@ -44,6 +44,7 @@ What holds for all servers is in [The protocol for servers](protocol.md).
 | 18 | `0xf_0012` | [`gone`](#gone) | Says that a device is not there any more |
 | 19 | `0xf_0013` | [`next`](#next) | Fetches an order |
 | 20 | `0xf_0014` | [`done`](#done) | Says how an order has ended |
+| 21 | `0xf_0015` | [`looked`](#looked) | Says that everything that was there at the start has been offered |
 
 No operation waits. Every operation can fail with `InvalidArgument` and 0 in word 1, if a word that it does not use is not 0.
 
@@ -129,6 +130,22 @@ Both sides count packets with one bit, so that a repeated one is noticed. After 
 2. It sends the request `ClearFeature(ENDPOINT_HALT)` to the device, which sets the bit there to 0.
 3. If the endpoint has halted with an error, it uses the command "Reset Endpoint". That command fails for an endpoint that has only been stopped, such as after a time limit. Then it uses "Configure Endpoint", which drops the endpoint and adds it again (section 4.6.8 of xHCI 1.2).
 4. It tells the controller where to go on.
+
+## looked
+
+| | Word 1 | Word 2 | Word 3 | Word 4 |
+|---|---|---|---|---|
+| Request | 0 | 0 | 0 | 0 |
+| Answer | 0 | 0 | 0 | 0 |
+
+Only for `usb-disks`. A driver calls it once, as soon as all of this is so:
+
+- It has looked at every port of its controller, and of every hub behind it.
+- Each device that it has found there has been offered, or is none for a server, or could not be made ready at the first attempt. For a port of USB 3 whose connection fails, that means after the 3 quick resets.
+
+A device that arrives before this call counts as there at the start, also if somebody has plugged it in a moment before. **A driver that cannot use its controller** connects to `usb-disks` too, and calls `looked` before it ends.
+
+Errors, in order: the caller has not called `listen`: `NotAllowed`. It has called `looked` before, or the server is `stick`: `AlreadyExists`.
 
 ## What the server may rely on
 

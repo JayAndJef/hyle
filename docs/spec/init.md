@@ -16,7 +16,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`clock`](clock.md) | 56 | 30 | `log` | Ports 0x70 to 0x71, interrupt 176, which is [the timer](devices.md#the-timer) |
 | [`pci`](pci.md) | 57 | 10 | `log` | [The area with the settings](process-server.md#pci_area) of all devices |
 | [`disk`](disk.md) or [`nvme`](disk.md#nvme) | 54 | 60 | `log`, `clock`, `pci` | The registers of [one disk](#the-disk), interrupt 128, [the disk itself](process-server.md#give_device) |
-| [`stick-disk`](stick-disk.md), instead of `disk`, only [for `/home` on a stick](#a-stick-for-home) | 54 | 60 | `log`, `clock` | |
+| [`stick-disk`](stick-disk.md), instead of `disk`, only [for `/home` on a stick](#a-stick-for-home) | 55 | 60 | `log`, `clock` | |
 | [`stick`](stick.md), if there is a USB controller | 55 | 12 | `log`, `clock` | |
 | [`usb`](usb.md), for [each controller](#usb-controllers) | 54 | 20 together | `log`, `clock`, `pci`, `keyboard`, `usb-devices`, `usb-disks` | The registers of one USB controller, one interrupt from 129 on, the controller itself |
 | [`files`](files.md) | 52 | 70 | `log`, `clock`, `disk`, `stick` | |
@@ -76,13 +76,13 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 
 **Once `files` has used a disk, `init` never changes to another one.** `files` remembers what is on the disk, and would write that to the wrong one. If `nvme` ends with the code 2 after its first offer, the disk has changed. Then `init` leaves the driver stopped, and starts `files` with `disk=no` if it has not used the disk yet. Every other end of a driver after its first offer counts as a crash, whatever its code is. An offer counts from the moment at which `init` has seen it. If 5 attempts in a row to start `nvme` again bring no new offer, it is left stopped too, because each attempt can take so long that there are never 5 crashes within a minute.
 
-`init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`.
+`init` permits the driver to use all [areas](pci.md#area) of the device. The rest is as in [the example there](pci.md#example). `disk` and `nvme` never run at the same time, so the settings that begin with `disk.` count for both, and so does everything on this page about `disk`. For [`stick-disk`](stick-disk.md), only `disk.time`, `disk.memory` and `disk.partition` count, because it has no interrupt and no device.
 
 | What is missing | What `init` does |
 |---|---|
 | The area with the settings | It starts neither `pci` nor a driver, tells `files` to use RAM, and writes that to the log |
 | A disk that Hyle may use | It tells `files` to use RAM, and writes that to the log |
-| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), and uses RAM. `nvme` offers its service only when its disk has answered |
+| An answer from the disk | `files` finds out itself, [after 5 seconds at most](disk.md#operations), or [20 with a stick](stick-disk.md#reading-and-writing), and uses RAM. `nvme` offers its service only when its disk has answered |
 
 **`files` starts only when the service `disk` is there,** so that it cannot miss it. `init` tries `connect` every 10 ms for this, for 5 seconds at most, and for `nvme` for 30 seconds. If `disk` still runs then, `init` writes to the log that it does not answer, and starts `files` all the same: `files` finds out itself. If `disk` ends before that, `init` starts it again first. If it ends while `files` is still [looking for its file system](files.md#where-files-are-kept), `init` starts `files` again too.
 
@@ -93,18 +93,26 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 - `system.conf` could be read, and `disk.partition` in it names a partition or is not set. In the second case, the bootloader must know the disk from which Hyle has started. After [a mistake there](settings.md#settings-of-the-system), Hyle uses no stick either.
 - There is no virtio disk, or `system.conf` names a partition.
 - There is no NVMe disk, or every one of them has ended with the code 2 after a look or a start. One that has not answered could be the right one.
-- There is a [USB controller](#usb-controllers) that Hyle uses, and the archive has the file `stick-disk`.
+- There is a [USB controller](#usb-controllers) that Hyle uses, and the archive has the files `usb` and `stick-disk`.
+- There is a screen. Without one, `init` does not start `usb`.
 
 Then it does the following:
 
-1. It starts `stick-disk` with `partition=` or `boot-disk=`, as it would start `nvme`, and waits until that offers `usb-disks`.
-2. It starts the drivers for USB with [`disks=yes`](usb.md#settings).
-3. It waits for the service `disk`, for 10 seconds at most, counted from the last of these drivers. A line in the log says so: `init: looking for /home on a USB stick`.
-4. If `disk` comes, it starts `files`, as with every other disk. Otherwise it stops `stick-disk`, writes the reason to the log, and tells `files` to use RAM.
+1. It writes to the log `init: looking for /home on a USB stick`.
+2. It starts `stick-disk` with `partition=` or `boot-disk=`, as it would start `nvme`, and with `drivers=` and the number of drivers for USB. It waits until that offers `usb-disks`.
+3. It starts the drivers for USB with [`disks=yes`](usb.md#settings).
+4. It waits until `stick-disk` offers `disk` or ends, for 25 seconds at most. That is more than `stick-disk` needs in the worst case. Usually, it takes one or two seconds.
+5. If `disk` has come, `init` starts `files`, as with every other disk. Otherwise it stops `stick-disk`, writes that to the log, and tells `files` to use RAM.
 
-**After step 4, `init` never looks again.** A stick that is plugged in later is only `/usb`.
+**After step 5, `init` never looks again.** A stick that is plugged in later is only `/usb`. The drivers for USB go on in both cases.
 
-If `pci` or `stick-disk` ends before step 4, it counts as "not found", and `files` uses RAM. If `stick-disk` ends later, `init` leaves it stopped: nobody knows whether somebody has changed the stick in between. `files` then goes on with `/bin` alone, as if `disk` were [left stopped](#when-a-program-ends).
+| Ends before step 5 | What `init` does |
+|---|---|
+| `stick-disk`, whatever its code is, or `pci` | "Not found". `files` uses RAM, and `pci` and the drivers for USB start again as usual, with `disks=no` |
+| A driver for USB, or it cannot be started | `stick-disk` ends by itself if it knew that driver. Otherwise its 20 seconds pass. The driver starts again as usual, with `disks=no` |
+| `clock` or `log` | It starts them again as usual, and goes on waiting. The 25 seconds do not begin again |
+
+**If `stick-disk` ends later, `init` leaves it stopped:** nobody knows whether somebody has changed the stick in between. `files` then goes on with `/bin` alone, as if `disk` were [left stopped](#when-a-program-ends). If `pci` ends later, all drivers for USB end with it, so the stick is [gone](stick-disk.md#when-the-stick-is-gone).
 
 In all other cases, `usb` gets `disks=no`, and nobody waits for USB.
 
