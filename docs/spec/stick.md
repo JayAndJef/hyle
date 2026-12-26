@@ -152,7 +152,7 @@ Errors, in order. After each of them, no job has begun:
 
 | Job | First value | Second value | Third value | In the buffer |
 |---|---|---|---|---|
-| `look_up`, `open` | 1 for a file, 2 for a folder | The size of a file, 0 for a folder | The time of the last change | The path as it is written on the stick, at the start |
+| `look_up`, `open` | 1 for a file, 2 for a folder | The size of a file, 0 for a folder | The time of the last change | The path as it is written on the stick, at the start. A byte 0 follows it, because it can have another length than the one in the job |
 | `list` | How many bytes of entries there are | 1 if more follow, otherwise 0 | 0 | The entries, as in [`list` of `files`](files.md#list), from byte 8,192 on |
 | `read` | How many bytes there are. 0 is the end | 0 | 0 | The bytes, from byte 8,192 on |
 | `write` | How many bytes were written | The new size of the file | 0 | |
@@ -179,7 +179,7 @@ Without a job, the error is `NotFound`.
 
 ## Names
 
-- **Upper and lower case do not differ** when something is looked up, and stay as they were written. So `Readme` and `README` are the same file.
+- **Upper and lower case do not differ** when something is looked up, and stay as they were written. So `Readme` and `README` are the same file. For this, each character is changed to upper case by the rules of Unicode that hold for all languages, as `char::to_uppercase` in Rust does.
 - **If a folder has several names that differ only in case,** the one that is written exactly like the path counts. If none is, but several fit, the request fails with `NotFound`. The library itself takes the first that fits. So `stick` first finds the entry, and makes sure that the library would use the same one. Otherwise the request fails with `DiskFailed`, and changes nothing. Only so can `rm` never remove the wrong file.
 - The short names that FAT keeps next to long ones, such as `ALONGN~1.TEX`, lead to nothing if there is a long one.
 - A name cannot have `"`, `*`, `/`, `:`, `<`, `>`, `?`, `\`, `|` or a character below 32, and cannot end with `.` or a space. The library also refuses the character 127, and those above `U+FFFF`, such as most emojis. Making one like this fails with `NotAllowed`.
