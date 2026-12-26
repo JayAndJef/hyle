@@ -5,11 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Try Hyle</title>
 <meta name="description" content="Hyle, a small operating system in Rust, running in this page.">
-<link rel="icon" href="data:,">
+<link rel="icon" href="favicon.svg">
 <style>
 :root { color-scheme: light dark; --text: light-dark(#222, #ddd); --back: light-dark(#fafafa, #161616); --line: light-dark(#bbb, #444); --mark: light-dark(#0a5c8a, #7bbfe6) }
 body { margin: 0 auto; max-width: 1280px; padding: 1rem; background: var(--back); color: var(--text); font: 1rem/1.5 system-ui, sans-serif }
 h1 { margin: 0; font-size: 1.6rem }
+header { display: flex; gap: 1rem; align-items: center }
 p { max-width: 75ch }
 a { color: var(--mark) }
 #computer { position: relative; background: #000; border: 1px solid var(--line); aspect-ratio: 16 / 10 }
@@ -26,12 +27,18 @@ td { padding: .2rem 1rem .2rem 0; vertical-align: top }
 </style>
 </head>
 <body>
+<header>
+<a href="../index.html"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg">
+<img src="logo-light.svg" width="92" height="60" alt="Hyle, the documentation">
+</picture></a>
 <h1>Try Hyle</h1>
+</header>
 <p>Hyle is a small operating system in Rust. Here it runs inside your browser, in a virtual computer. Nothing is sent to a server, and nothing on your computer changes.</p>
 
 <div id="computer">
 <canvas id="screen" width="1280" height="800" tabindex="0" aria-label="The screen of the virtual computer"></canvas>
-<button id="start" disabled>Start (about 10 MB)</button>
+<button id="start" disabled>Start (about 7 MB)</button>
 </div>
 <div class="bar">
 <span id="state" role="status">Preparing …</span>

@@ -12,8 +12,15 @@ use crate::run::{command, logged, root};
 /// What decides how QEMU is built, in `web/qemu`.
 const QEMU_INPUTS: [&str; 3] = ["build.sh", "x2apic.patch", "screen.patch"];
 
-/// Our own part of the page, in `web`.
-const PAGE: [&str; 3] = ["index.html", "page.js", "headers.js"];
+/// Our own part of the page, and the pictures that it shares with the documentation.
+const PAGE: [&str; 6] = [
+    "web/index.html",
+    "web/page.js",
+    "web/headers.js",
+    "docs/pictures/logo-light.svg",
+    "docs/pictures/logo-dark.svg",
+    "docs/theme/favicon.svg",
+];
 
 /// Builds everything into `target/site/try`, which is a part of the documentation site.
 /// `cargo xtask docs` deletes the folder, so it has to come first.
@@ -27,8 +34,9 @@ pub fn build() -> Result<String> {
     // Leftovers would be published.
     let _ = fs::remove_dir_all(&page);
     copy_files(&qemu.join("out"), &page.join("qemu"))?;
-    for name in PAGE {
-        copy(&root().join("web").join(name), &page.join(name))?;
+    for file in PAGE {
+        let file = root().join(file);
+        copy(&file, &page.join(file.file_name().unwrap_or_default()))?;
     }
     let image = page.join("hyle.iso");
     copy(&system_iso()?, &image)?;

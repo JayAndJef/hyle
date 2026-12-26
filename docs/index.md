@@ -1,8 +1,13 @@
 # What Hyle is
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="pictures/logo-dark.svg">
+  <img class="hyle-logo" width="230" alt="The logo: the letters of Hyle fill four of six blocks" src="pictures/logo-light.svg">
+</picture>
+
 Hyle is an operating system kernel for 64-bit x86 computers, written in Rust. It is a **microkernel**: only the parts that need the CPU's full privileges run in the kernel. Memory management, drivers and file systems are ordinary programs, called servers.
 
-**The name** is pronounced HY-lee. It is Aristotle's word for matter that has not taken a form yet. The free RAM that the kernel hands out is like that, until a program turns it into an object.
+**The name** is pronounced HY-lee. It is Aristotle's word for matter that has not taken a form yet. The free RAM that the kernel hands out is like that, until a program turns it into an object. The logo shows six Pages of RAM: four have become letters, and two are still free.
 
 **Not done:** most of it. [Status](status.md) says what exists today.
 

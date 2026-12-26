@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/banner-dark.svg">
+  <img alt="Hyle: four letters that fit between grey blocks" src="docs/pictures/banner-light.svg">
+</picture>
+
 # Hyle
 
 A microkernel in Rust for 64-bit x86, in the style of seL4. Parts of it are formally verified, but the kernel as a whole is not.

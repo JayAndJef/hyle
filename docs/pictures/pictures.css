@@ -33,3 +33,18 @@
 .ayu .content img[src*="pictures/"] {
     filter: invert(0.9) hue-rotate(180deg);
 }
+
+.content img.hyle-logo[src] {
+    border-radius: 0;
+}
+
+/* The logo has a version for dark themes, and follows the theme of the site. Without this, it
+   would follow the setting of the computer only. */
+:is(.light, .rust) .content img.hyle-logo[src] {
+    content: url("logo-light.svg");
+}
+
+:is(.coal, .navy, .ayu) .content img.hyle-logo[src] {
+    content: url("logo-dark.svg");
+    filter: none;
+}
