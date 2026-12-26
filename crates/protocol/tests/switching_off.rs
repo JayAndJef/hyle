@@ -159,7 +159,8 @@ fn the_answer_to_power_off_has_the_words_of_the_page() {
     let all = PowerOff {
         control_a: 0x1804,
         kind_a: 7,
-        control_b: 0xffff,
+        // The last port that has a second byte behind it.
+        control_b: 0xfffe,
         kind_b: 5,
         command: 0xb2,
         enable: 0xff,
@@ -173,8 +174,8 @@ fn the_answer_to_power_off_has_the_words_of_the_page() {
         (None, [0; 4]),
         // The three numbers of the example on the page of the power server.
         (Some(QEMU), [1_540, 0, 131_250, 0]),
-        (Some(all), [0x7_1804, 0x5_ffff, 0xff_00b2, 0]),
-        (Some(no_command), [0x7_1804, 0x5_ffff, 0, 0]),
+        (Some(all), [0x7_1804, 0x5_fffe, 0xff_00b2, 0]),
+        (Some(no_command), [0x7_1804, 0x5_fffe, 0, 0]),
     ] {
         let answer = Answer::PowerOff(power_off);
         assert_eq!(answer.encode(), message(0, words));

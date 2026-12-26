@@ -361,7 +361,15 @@ fn a_computer_without_these_numbers_is_left_alone() {
         control_a: 0,
         ..LARGE
     };
-    for power_off in [None, Some(PowerOff::default()), Some(without_a)] {
+    let nothing = PowerOff {
+        control_a: 0,
+        kind_a: 0,
+        control_b: 0,
+        kind_b: 0,
+        command: 0,
+        enable: 0,
+    };
+    for power_off in [None, Some(nothing), Some(without_a)] {
         let board = RefCell::new(Board {
             step: 1,
             ..Board::default()
