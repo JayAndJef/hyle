@@ -6,7 +6,7 @@ use protocol::pci;
 use crate::computer::{
     Act, CRASHES, Conf, Controller, Disk, HANGS, Holds, SERVES, Setup, disk_place, exits,
 };
-use crate::model::{Home, check, expected};
+use crate::model::{Home, check, expected, home};
 
 /// Starts the computer, and makes sure that the model says what the test means.
 #[track_caller]
@@ -222,6 +222,45 @@ fn a_controller_that_hyle_does_not_use() {
     // The one that Hyle uses has a stick that fits. It could be the copy.
     let copy = [Controller::home(), Controller::home()];
     starts(Setup::new(&copy).interrupts(1), Home::Ram, false);
+}
+
+/// "Controllers of an older kind stay unused […] this does not end the search […]. So before a
+/// search, the log says […] their number."
+#[test]
+fn controllers_of_an_older_kind() {
+    const LINE: &str = "Hyle cannot see sticks at the older USB controllers of this computer: ";
+    let older = |classes: &[u32]| -> Vec<_> {
+        let devices = (0x20..).zip(classes).map(|(place, class)| pci::Device {
+            place: pci::Place(place),
+            maker: 0x8086,
+            model: 0x1c26,
+            class: *class,
+        });
+        devices.collect()
+    };
+    for (classes, count) in [
+        (&[0x0c_0300][..], 1),
+        (&[0x0c_0310], 1),
+        (&[0x0c_0320], 1),
+        (&[0x0c_0320, 0x0c_0300, 0x0c_0310, 0x0c_0320], 4),
+        // USB4, a device of USB, and another bus.
+        (&[0x0c_0340, 0x0c_03fe, 0x0c_0500], 0),
+        (&[], 0),
+    ] {
+        let mut setup = Setup::home();
+        setup.others = older(classes);
+        let started = setup.start();
+        check(&started);
+        assert_eq!(home(&started), Home::Stick);
+        let log = started.history().log();
+        let line = format!("init: {LINE}{count}\n");
+        assert_eq!(log.contains(&line), count > 0, "{log}");
+        assert_eq!(log.contains(LINE), count > 0, "{log}");
+        // Without a search, nobody needs to know.
+        let mut setup = Setup::new(&[]);
+        setup.others = older(classes);
+        assert!(!setup.start().history().log().contains(LINE));
+    }
 }
 
 /// "And the archive has the files `usb` and `stick-disk`."
