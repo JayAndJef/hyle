@@ -1,4 +1,4 @@
-//! What all programs and servers for locOS share.
+//! What all programs and servers for Hyle share.
 //!
 //! | Module | Has |
 //! |---|---|
@@ -23,7 +23,7 @@
 //! explains how this crate works.
 //!
 //! # Features
-//! - `program`: the functions for bytes that every program for locOS needs. On another
+//! - `program`: the functions for bytes that every program for Hyle needs. On another
 //!   system, they would exist twice.
 //! - `panic-handler`: prints the reason of a panic, and ends the program. Not for the first
 //!   program, which has nobody to ask for that.

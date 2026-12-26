@@ -11,7 +11,7 @@
 //!   name any stream and any program.
 //! - Many programs share few pipes. Sizes are very small, or about as large as a pipe.
 //! - Some steps go to a limit: 30 programs that wait, 32 streams, 64 admissions and 128 pipes.
-//! - A program ends with all that it has created, as in locOS. The server hears of it at once
+//! - A program ends with all that it has created, as in Hyle. The server hears of it at once
 //!   or some steps later.
 //!
 //! **What the test does by itself,** because the pages leave the result open otherwise:

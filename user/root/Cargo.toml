@@ -7,7 +7,7 @@ publish.workspace = true
 build = "../runtime/link.rs"
 
 [features]
-# Builds the program itself, which only runs on locOS. Without it, there is only the
+# Builds the program itself, which only runs on Hyle. Without it, there is only the
 # library, which can be tested on any system.
 program = ["dep:archive", "dep:kcore", "dep:runtime"]
 # Adds the module `fake`, with which tests run the library without a kernel.

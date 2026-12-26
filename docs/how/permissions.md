@@ -1,6 +1,6 @@
 # Permissions
 
-On Linux, every program can try to open every file and call every function of the kernel. The kernel then looks who the user is. In locOS, there are no users. **A program can only use what it holds a capability for.**
+On Linux, every program can try to open every file and call every function of the kernel. The kernel then looks who the user is. In Hyle, there are no users. **A program can only use what it holds a capability for.**
 
 A **capability** names one thing and says what its holder may do with it. It lies in a **slot** of a table that only the kernel can write. A program knows only the numbers of its slots, such as 243. You know something like this from Linux: a file descriptor is a small number too, and only the kernel knows what is behind it.
 

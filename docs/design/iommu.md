@@ -100,7 +100,7 @@ After the switch to the kernel's own page tables, and when its clock runs:
 7. Write the addresses of the tables and of both lists, and switch off the range that devices could reach without any table. Each register is read again, because the firmware can have locked them.
 8. Switch it on, let it forget everything, and wait for its answer.
 
-Then the kernel writes `locOS: 1 IOMMU of AMD limits devices`, and `iommu` in the boot information is 1.
+Then the kernel writes `hyle: 1 IOMMU of AMD limits devices`, and `iommu` in the boot information is 1.
 
 **If any step fails,** the kernel switches all IOMMUs off, writes the reason, and goes on without them. Also those that the firmware has left on: they would block devices by rules that nobody here knows. If the IVRS itself cannot be read, the kernel does not know where the registers are, and an IOMMU that is on stays on.
 
@@ -115,7 +115,7 @@ Then the kernel writes `locOS: 1 IOMMU of AMD limits devices`, and `iommu` in th
 | For each IOMMU: a page for commands, one for reports, one for the counter | 16 KiB, of which 4 stay unused |
 | For each set of areas: its page tables | 4 KiB to 512 KiB |
 
-**Example:** QEMU's computer has one IOMMU of AMD and no areas. That makes 2 MiB and 44 KiB. With neither an IVRS nor a DMAR, the kernel takes nothing, and writes `locOS: devices are not limited: the firmware describes no IOMMU`.
+**Example:** QEMU's computer has one IOMMU of AMD and no areas. That makes 2 MiB and 44 KiB. With neither an IVRS nor a DMAR, the kernel takes nothing, and writes `hyle: devices are not limited: the firmware describes no IOMMU`.
 
 ### Switching on an IOMMU of Intel
 
@@ -138,7 +138,7 @@ After it:
    6. Switch off the regions that the firmware has protected. Until now they were the only limit.
 7. From now on, the entry of each line in the I/O APICs names an entry in the table of interrupts.
 
-Then the kernel writes `locOS: 1 IOMMU of Intel limits devices`, and `iommu` in the boot information is 2.
+Then the kernel writes `hyle: 1 IOMMU of Intel limits devices`, and `iommu` in the boot information is 2.
 
 | RAM | Size |
 |---|---|

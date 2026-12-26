@@ -21,11 +21,11 @@ use crate::calls::{ClientCalls, SystemCalls};
 /// [stand-in](crate::stand_in::root). [`Root`] relies on it that memory is there after
 /// `map` has said so.
 pub trait RootCalls: ClientCalls + Copy + sealed::Sealed {
-    /// Returns where the memory is that this program has at `address`. In locOS, that is the
+    /// Returns where the memory is that this program has at `address`. In Hyle, that is the
     /// address itself. The stand-in cannot put memory at any address, so it has it elsewhere.
     fn find(&self, address: Address) -> NonNull<u8>;
 
-    /// Returns the address of `pages` for [`fill`](Root::fill). In locOS, that is where they
+    /// Returns the address of `pages` for [`fill`](Root::fill). In Hyle, that is where they
     /// are. The stand-in keeps a copy for the next request.
     fn source(&self, pages: &[u8]) -> u64;
 }

@@ -68,10 +68,10 @@ fn a_large_range_takes_several_requests() {
     );
     assert_eq!(memory.size(), 600 * 4096);
     let last = 600 * PAGE - 5;
-    assert_eq!(memory.write(last, b"locOS"), Ok(()));
+    assert_eq!(memory.write(last, b"Hyle!"), Ok(()));
     let mut copy = [0; 5];
     assert_eq!(memory.read(last, &mut copy), Ok(()));
-    assert_eq!(&copy, b"locOS");
+    assert_eq!(&copy, b"Hyle!");
     assert_eq!(used(&root), 680);
     assert_eq!(root.unmap(memory), Ok(()));
     assert_eq!(used(&root), 80);
@@ -788,9 +788,9 @@ fn the_memory_of_a_device_takes_several_requests() {
     let memory = root.map_device(screen, combine).unwrap();
     assert_eq!(stand_in.server().requests().len(), before + 4);
     assert_eq!(memory.size(), 4_096_000);
-    assert_eq!(memory.write(4_095_995, b"locOS"), Ok(()));
+    assert_eq!(memory.write(4_095_995, b"Hyle!"), Ok(()));
     memory.finish();
-    assert_eq!(memory.write(4_095_996, b"locOS"), Err(OutsideBuffer));
+    assert_eq!(memory.write(4_095_996, b"Hyle!"), Err(OutsideBuffer));
     // It counts for nobody.
     assert_eq!(root.usage().unwrap().used, 80);
     let again = root.map_device(range(0x8000_1000, 1), combine);

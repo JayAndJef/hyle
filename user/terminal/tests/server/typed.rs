@@ -1,5 +1,5 @@
 //! The clients of the runtime, `Terminal` and `Stream`, against the real server. They find it by
-//! its name, as programs in locOS do.
+//! its name, as programs in Hyle do.
 
 use std::fmt::Write as _;
 

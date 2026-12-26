@@ -261,7 +261,7 @@ fn table_with(flags: u8, blocks: &[Vec<u8>]) -> Vec<u8> {
     let mut table = b"DMAR".to_vec();
     table.extend([0; 4]);
     table.extend([1, 0]);
-    table.extend(b"LOCOS PAPER   ");
+    table.extend(b"HYLE  PAPER   ");
     table.extend([0; 8]);
     table.extend([1, 0, 0, 0]);
     table.truncate(36);

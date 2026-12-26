@@ -1,6 +1,6 @@
 //! Tests the whole system as a person uses it: by pressing keys and reading the screen.
 //!
-//! locOS has no special code for this, apart from four things in the image
+//! Hyle has no special code for this, apart from four things in the image
 //! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, ways to make a
 //! terminal and the driver of the disk crash, one to let a terminal compute without end, and one to
 //! let the driver send the disk to a wrong address.
@@ -762,7 +762,7 @@ fn limits_of_the_disk(person: &mut Person) -> Result {
     let serial = person.machine.serial()?;
     let is_warned = serial.contains("init: WARN the disk can write to all RAM");
     let is_right = match person.iommu.report() {
-        None => serial.contains("locOS: devices are not limited: ") && is_warned,
+        None => serial.contains("hyle: devices are not limited: ") && is_warned,
         Some(report) => serial.contains(report) && !is_warned && !serial.contains("blocked: "),
     };
     check(
@@ -818,7 +818,7 @@ fn crash_of_the_driver(person: &mut Person) -> Result {
 /// `reboot` starts the computer again, and the files are still there.
 fn restart(person: &mut Person) -> Result {
     person.expect("ls", &["kept  x"])?;
-    let count = |serial: String| serial.matches("locOS: booted").count();
+    let count = |serial: String| serial.matches("hyle: booted").count();
     let before = count(person.machine.serial()?);
     person.type_line("reboot")?;
     person.control.press(&["ret"])?;

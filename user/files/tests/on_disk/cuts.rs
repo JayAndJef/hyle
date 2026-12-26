@@ -18,7 +18,7 @@
 //! started and after. Then the sequence goes on with one of these disks, so a mistake in the
 //! repair shows as well.
 //!
-//! `LOCOS_CUTS=100 cargo test -p files --release --test on_disk cuts` runs so many sequences of
+//! `HYLE_CUTS=100 cargo test -p files --release --test on_disk cuts` runs so many sequences of
 //! each kind. The stand-ins never give memory back, so 100 need about 3 GB of RAM.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
@@ -544,9 +544,9 @@ fn run(seed: u64, plan: Plan, counts: &mut Counts) {
     }
 }
 
-/// Lets many sequences run. `usual` is how many, unless `LOCOS_CUTS` says it.
+/// Lets many sequences run. `usual` is how many, unless `HYLE_CUTS` says it.
 fn run_many(usual: u64, plan: impl Fn(u64) -> Plan) -> Counts {
-    let count = std::env::var("LOCOS_CUTS").map_or(usual, |count| count.parse().unwrap());
+    let count = std::env::var("HYLE_CUTS").map_or(usual, |count| count.parse().unwrap());
     let mut counts = Counts::default();
     for seed in 0..count {
         let plan = plan(seed);

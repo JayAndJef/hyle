@@ -30,7 +30,7 @@ pub const LOG_SLOT: SlotName = LAST_SLOT;
 /// ```no_run
 /// use runtime::log::Log;
 ///
-/// Log::new().print("Hello, locOS!\n")?;
+/// Log::new().print("Hello, Hyle!\n")?;
 /// # Ok::<(), protocol::Failure>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default)]

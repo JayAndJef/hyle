@@ -39,7 +39,7 @@ impl Folder {
     pub fn empty() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("locos-tools-{}-{count}", std::process::id());
+        let name = format!("hyle-tools-{}-{count}", std::process::id());
         let folder = Self(std::env::temp_dir().join(name));
         // It fails if there is one already. So nothing is lost at the end.
         fs::create_dir(&folder.0).unwrap();

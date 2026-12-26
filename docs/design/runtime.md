@@ -31,7 +31,7 @@
 | `buffer` | Copies in and out of shared Pages | On the host |
 | `example` | The smallest server with [the protocol of the example server](../spec/example-server.md), for `ktest`. The one to copy is in `user/example` | On the host and in QEMU |
 
-"On the host" means with `cargo test`, on the system where locOS is compiled.
+"On the host" means with `cargo test`, on the system where Hyle is compiled.
 
 Unsafe code is only in `kernel`, `buffer`, `heap`, `stack`, `root::memory`, the start code and the functions for bytes, such as `memcpy`. `cargo xtask check` makes sure of that.
 

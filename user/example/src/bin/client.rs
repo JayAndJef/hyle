@@ -52,14 +52,14 @@ fn talk(number: u64) -> Result<bool, Failure> {
     // Text of any length goes through the buffer.
     let buffer = server.open_buffer(&root, capitals::NUMBER)?;
     let outside = |_| Failure::Malformed;
-    buffer.write(0, b"Hello, locOS!").map_err(outside)?;
-    let converted = server.ask(&capitals::Request::Convert { length: 13 })?;
+    buffer.write(0, b"Hello, Hyle!").map_err(outside)?;
+    let converted = server.ask(&capitals::Request::Convert { length: 12 })?;
     // Copied out as soon as the answer is there.
-    let mut text = [0; 13];
+    let mut text = [0; 12];
     buffer.read(0, &mut text).map_err(outside)?;
 
     Ok(sum == Answer::Add { sum: number + 22 }
         && recalled == Answer::Recall { number }
         && converted == capitals::Answer::Convert { changed: 7 }
-        && &text == b"HELLO, LOCOS!")
+        && &text == b"HELLO, HYLE!")
 }

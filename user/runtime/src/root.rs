@@ -38,7 +38,7 @@ pub use programs::MarkError;
 ///
 /// let root = Root::new();
 /// let memory = root.map(16, Access::ReadWrite)?;
-/// assert_eq!(memory.write(5, b"locOS"), Ok(()));
+/// assert_eq!(memory.write(5, b"Hyle!"), Ok(()));
 /// root.unmap(memory)?;
 /// # Ok::<(), protocol::Failure>(())
 /// ```

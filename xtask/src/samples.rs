@@ -1,8 +1,8 @@
 //! Finds out from outside which program of a virtual computer uses its processor.
 //!
-//! locOS does not count this. So QEMU is asked several hundred times per second what the
+//! Hyle does not count this. So QEMU is asked several hundred times per second what the
 //! processor does at this moment. If a program is there in 5 of 100 answers, it uses about 5 %
-//! of the time. Nothing in locOS is changed for this. Each question only stops its processor for
+//! of the time. Nothing in Hyle is changed for this. Each question only stops its processor for
 //! some microseconds.
 //!
 //! **What is not exact:** if the host has to do something for the virtual computer, that time

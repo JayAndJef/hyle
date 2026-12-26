@@ -1,4 +1,4 @@
-//! The settings of locOS: two text files with one setting in each line, as
+//! The settings of Hyle: two text files with one setting in each line, as
 //! `docs/spec/settings.md` specifies them.
 //!
 //! | File | Read with | Gives |

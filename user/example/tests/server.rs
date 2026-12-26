@@ -158,7 +158,7 @@ fn it_turns_letters_in_the_buffer_into_capitals() {
     let buffer = open_buffer(&root, &server, 12).unwrap();
     let size = buffer.size();
     assert_eq!(size, 64 << 10);
-    let text: Vec<u8> = b"Hello, locOS! "
+    let text: Vec<u8> = b"Hello, Hyle! "
         .iter()
         .copied()
         .cycle()

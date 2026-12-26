@@ -4,7 +4,7 @@ This page leads from an empty folder to a tested server with a client. The serve
 
 You need to know what an [Endpoint, a Reply and a Notification](../spec/messages.md) are, and to have read [the protocol for servers](../spec/protocol.md).
 
-**Not done:** nothing starts your server by itself. Step 6 starts it from `user/system-test`, the test of the root program. To make it a part of locOS, add it to the table in `user/init/src/plan.rs`. [`system.conf`](../spec/settings.md#settings-of-the-system) says how much memory it may use, and how much of the processor's time. All of the time is given away already, so another program has to get less.
+**Not done:** nothing starts your server by itself. Step 6 starts it from `user/system-test`, the test of the root program. To make it a part of Hyle, add it to the table in `user/init/src/plan.rs`. [`system.conf`](../spec/settings.md#settings-of-the-system) says how much memory it may use, and how much of the processor's time. All of the time is given away already, so another program has to get less.
 
 **What we copy from:** `user/example` is a complete server with a client, a buffer and tests. This page builds a smaller one in the same form. If something is missing here, look there.
 
@@ -159,7 +159,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-# Tells the linker how to build a program for locOS.
+# Tells the linker how to build a program for Hyle.
 build = "../runtime/link.rs"
 
 [features]
@@ -258,7 +258,7 @@ impl<C: RootCalls> Server for Counter<C> {
 
 ## 5. Test it
 
-The tests run on your computer, without locOS. Two stand-ins take the place of the kernel and of the root program, and the server runs in its real loop.
+The tests run on your computer, without Hyle. Two stand-ins take the place of the kernel and of the root program, and the server runs in its real loop.
 
 **`user/counter/tests/server.rs`**
 

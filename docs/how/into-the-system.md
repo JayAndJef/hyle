@@ -1,6 +1,6 @@
 # How a program gets into the system
 
-A new computer has no files yet. Where does `/bin/ls` come from? It travels in the same image as the kernel. The picture follows it from the source code to `/bin`. The first three arrows happen on your own computer, when you call `cargo xtask run`. The others happen each time locOS starts.
+A new computer has no files yet. Where does `/bin/ls` come from? It travels in the same image as the kernel. The picture follows it from the source code to `/bin`. The first three arrows happen on your own computer, when you call `cargo xtask run`. The others happen each time Hyle starts.
 
 ```mermaid
 flowchart TB
@@ -15,7 +15,7 @@ flowchart TB
 1. **One program for each tool.** `ls.rs` has only a few lines. It names the function `tools::ls`, which is in a library with all tools except `edit`.
 2. **The archive** is one file that holds others, as `tar` makes them. It has 23 tools with names such as `bin/ls`, the 12 programs `init`, `log`, `files` and so on, and the settings `system.conf`.
 3. **The disc image** also has the kernel and the root program as files of their own, because the kernel cannot look into an archive.
-4. **Limine,** the bootloader, reads the three files into RAM. locOS could not do that itself: its driver for the disk is one of the files.
+4. **Limine,** the bootloader, reads the three files into RAM. Hyle could not do that itself: its driver for the disk is one of the files.
 5. **The root program** finds `init` in the archive and starts it. `init` can read the whole archive.
 6. **`init`** starts the servers from there. When `files` runs, it writes each file whose name begins with `bin/` into the folder `/bin`.
 
@@ -38,7 +38,7 @@ A program without it is possible, but would have to do all of this itself.
 
 You want to add a tool `lines`. Its code goes to `user/tools`, and its name into the list `TOOLS` in `xtask/src/qemu.rs`. After the next `cargo xtask run`, `/bin/lines` is there. [Write your first tool](../guide/first-tool.md) has all steps.
 
-There is no other way for a program into `/bin`. locOS cannot compile, and it has no network.
+There is no other way for a program into `/bin`. Hyle cannot compile, and it has no network.
 
 ## Exact pages
 

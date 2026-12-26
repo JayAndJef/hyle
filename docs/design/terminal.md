@@ -100,4 +100,4 @@ The shell passes on only what it has, and before the tool runs:
 
 Each server is a `struct` that makes no system call. So its tests run on any system, with the [stand-ins](runtime.md) for the root program and for devices. For `files`, `terminal` and the root program, one agent wrote the code and another one the tests, both only from the page.
 
-`cargo xtask gate system` then uses all of it together. It presses keys in QEMU, takes pictures of the screen, and turns them back into text with the shapes of the font. locOS does not know that it is a test.
+`cargo xtask gate system` then uses all of it together. It presses keys in QEMU, takes pictures of the screen, and turns them back into text with the shapes of the font. Hyle does not know that it is a test.

@@ -198,7 +198,7 @@ pub fn prepare() -> Result<Booted, Failure> {
         (features.machine_check, "machine checks"),
     ] {
         if !present {
-            report!("locOS: this CPU has no {name}, continuing without");
+            report!("hyle: this CPU has no {name}, continuing without");
         }
     }
     cpu::allow_no_execute();
@@ -265,7 +265,7 @@ pub fn prepare() -> Result<Booted, Failure> {
     unsafe { cpu::set_top_table(taken.space.raw()) };
 
     let vectors = VectorRegisters::start(&features).map_err(Failure::Cpu)?;
-    report!("locOS: programs can use {vectors}");
+    report!("hyle: programs can use {vectors}");
     cpu::set_caching_types();
     pic::disable();
     let speeds = apic::start().map_err(Failure::Cpu)?;
@@ -321,11 +321,11 @@ fn prepare_protection() -> bool {
             } else {
                 "need no clearing"
             };
-            report!("locOS: untrusted programs are kept apart, and buffers {buffers}");
+            report!("hyle: untrusted programs are kept apart, and buffers {buffers}");
             true
         }
         Err(reason) => {
-            report!("locOS: no protection from untrusted programs: {reason}");
+            report!("hyle: no protection from untrusted programs: {reason}");
             false
         }
     }
@@ -640,7 +640,7 @@ fn build_core(
     let count = taken.hardware.devices.count();
     if count > BootInfo::MAX_DEVICES {
         let most = BootInfo::MAX_DEVICES;
-        report!("locOS: device memory has {count} pieces, and the smallest above {most} are lost");
+        report!("hyle: device memory has {count} pieces, and the smallest above {most} are lost");
     }
     let page = (RAM_START + taken.info.raw()) as *mut BootInfo;
     // SAFETY: these two pages were taken in one piece for the boot information, are

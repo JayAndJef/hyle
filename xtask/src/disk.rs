@@ -1,6 +1,6 @@
 //! Making and reading disks for virtual computers, with the file system RedoxFS.
 //!
-//! locOS never makes a file system itself, because the library can do that only on the host.
+//! Hyle never makes a file system itself, because the library can do that only on the host.
 //! `docs/design/disk.md` says more.
 
 use std::fs;
@@ -62,7 +62,7 @@ pub fn user_disk(is_new: bool) -> Result<PathBuf> {
 /// Asks whether a disk can be replaced. Only `yes` means yes.
 fn agrees(path: &Path, input: &mut impl BufRead) -> Result<bool> {
     print!(
-        "This deletes all files of locOS in {}. Type yes to go on: ",
+        "This deletes all files of Hyle in {}. Type yes to go on: ",
         path.display()
     );
     let mut line = String::new();
@@ -123,7 +123,7 @@ pub fn make(path: &Path, size: u64, files: &[(&str, &[u8])]) -> Result {
 /// Returns the names and contents of all files directly in `/home`, sorted by name. Folders have
 /// no contents.
 ///
-/// This is another reader than locOS, so it shows whether others can use the disk too.
+/// This is another reader than Hyle, so it shows whether others can use the disk too.
 ///
 /// # Errors
 /// Fails if there is no file system, or if something in it cannot be read.
@@ -183,7 +183,7 @@ mod tests {
 
     /// Returns a new path in the folder for temporary files.
     fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("locos-{}-{name}.img", std::process::id()))
+        std::env::temp_dir().join(format!("hyle-{}-{name}.img", std::process::id()))
     }
 
     #[test]

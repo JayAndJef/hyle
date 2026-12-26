@@ -1,4 +1,4 @@
-//! Turns a picture of locOS's screen back into text.
+//! Turns a picture of Hyle's screen back into text.
 //!
 //! The font is the one of the screen server, `docs/spec/screen.md`, but it is read here once
 //! more on purpose: if both used the same code, a mistake in it would never show.

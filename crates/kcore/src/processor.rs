@@ -77,7 +77,7 @@ impl Display for Reason {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Unknown => "unknown processor",
-            Self::Settings => "the processor needs settings that locOS does not know",
+            Self::Settings => "the processor needs settings that Hyle does not know",
             Self::Meltdown => "the processor has the flaw Meltdown",
             Self::NoSmep => "the processor has no SMEP",
             Self::CannotForget => "the processor cannot forget its guesses",
@@ -479,7 +479,7 @@ mod tests {
         (family - 15) << 20 | (model >> 4) << 16 | 0xf00 | (model & 15) << 4 | stepping
     }
 
-    /// The computer on which locOS is made, with Zen 4 and microcode that is new enough.
+    /// The computer on which Hyle is made, with Zen 4 and microcode that is new enough.
     fn zen_4() -> Facts {
         Facts {
             maker: AMD,

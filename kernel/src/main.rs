@@ -1,4 +1,4 @@
-//! The locOS microkernel binary: boot, hardware access and the wiring around
+//! The Hyle microkernel binary: boot, hardware access and the wiring around
 //! `kcore`.
 #![no_std]
 #![no_main]
@@ -37,7 +37,7 @@ extern "C" fn kernel_entry() -> ! {
 
 /// Boots, and starts the first program.
 extern "C" fn start() -> ! {
-    report!("locOS: booted");
+    report!("hyle: booted");
     tables::load();
     cpu::clear_breakpoints();
     let booted = match boot::prepare() {
@@ -50,7 +50,7 @@ extern "C" fn start() -> ! {
     let registers = state::start(booted);
     if cfg!(debug_assertions) {
         let used = stacks::MAIN.most_used() / 1024;
-        report!("locOS: boot has used {used} KiB of its stack");
+        report!("hyle: boot has used {used} KiB of its stack");
     }
     // SAFETY: these are the registers of the first program, and `start` has
     // switched to its address space.

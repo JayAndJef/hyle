@@ -1,12 +1,12 @@
 //! A stand-in for the kernel, to test servers on any system.
 //!
-//! It runs the server in the real [`Loop`], so a test sees what a client in locOS would
+//! It runs the server in the real [`Loop`], so a test sees what a client in Hyle would
 //! see. Only the calls below the loop are different: they work with lists instead of
 //! Threads, and return as soon as nothing is left to do. A server that keeps a request can
 //! therefore be tested in one Thread.
 //!
 //! Capabilities are plain numbers here. A number is the slot in which *every* client has
-//! that capability. The server has slots of its own, as in locOS.
+//! that capability. The server has slots of its own, as in Hyle.
 //!
 //! A server that asks the root program needs a second stand-in, whose server is the
 //! [root program on paper](root). A [`Network`] joins several servers, for programs that talk to

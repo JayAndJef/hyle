@@ -22,11 +22,11 @@ const PAGE: usize = 4096;
 /// let mut page = Page([0; 4096]);
 /// // SAFETY: the Page exists for as long as the buffer, and is only used through it.
 /// let buffer = unsafe { Buffer::new(NonNull::from(&mut page).cast(), 1) };
-/// buffer.write(4090, b"locOS")?;
+/// buffer.write(4090, b"Hyle!")?;
 ///
 /// let mut copy = [0; 5];
 /// buffer.read(4090, &mut copy)?;
-/// assert_eq!(&copy, b"locOS");
+/// assert_eq!(&copy, b"Hyle!");
 ///
 /// // Two of these bytes would lie behind the buffer.
 /// assert_eq!(buffer.read(4093, &mut copy), Err(OutsideBuffer));

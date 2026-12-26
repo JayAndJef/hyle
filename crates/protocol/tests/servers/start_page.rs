@@ -31,7 +31,7 @@ fn example() -> Vec<u8> {
 
 #[test]
 fn the_example_has_the_bytes_of_the_page() {
-    let mut bytes = b"locOSrun\x01\0\0\0\x84\0\0\0\x02\0\0\0\0\0\0\0".to_vec();
+    let mut bytes = b"hyle-run\x01\0\0\0\x84\0\0\0\x02\0\0\0\0\0\0\0".to_vec();
     for (service, number) in [("terminal/1", 1), ("files", 5), ("terminal/1", 2)] {
         let start = bytes.len();
         bytes.extend(service.as_bytes());

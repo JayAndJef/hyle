@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# What only a program for locOS needs, and what must not exist twice on another system.
+# What only a program for Hyle needs, and what must not exist twice on another system.
 program = []
 # What a program does when it panics, unless it has a handler of its own.
 panic-handler = []

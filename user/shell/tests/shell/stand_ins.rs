@@ -550,7 +550,7 @@ type Direct<'a> = Client<'a, RootStandIn>;
 pub type Pipes<'a> = PipeServer<Direct<'a>>;
 
 /// The way to a server. Whenever the shell goes through it, the tools can run for a moment, as
-/// they do in locOS while the shell waits for an answer.
+/// they do in Hyle while the shell waits for an answer.
 struct Door {
     server: &'static dyn Reachable,
     world: OnceCell<&'static World<'static, 'static>>,

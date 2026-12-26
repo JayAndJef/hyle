@@ -1,4 +1,4 @@
-//! One entry point for building, checking and running locOS:
+//! One entry point for building, checking and running Hyle:
 //! `cargo xtask <command>`.
 //!
 //! Output is short, because agents read it too. A passing gate prints one line.
@@ -29,7 +29,7 @@ use qemu::{Build, Cpu, Firmware, Image, Iommu};
 type Result<T = ()> = std::result::Result<T, String>;
 
 // The comments on the commands are also their help texts.
-/// Builds, checks and runs locOS.
+/// Builds, checks and runs Hyle.
 #[derive(Parser)]
 #[command(bin_name = "cargo xtask")]
 enum Command {
@@ -82,7 +82,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Iommu::None, requires = "programs")]
         iommu: Iommu,
     },
-    /// Opens locOS in a window. What the log server prints appears in this terminal. Files are
+    /// Opens Hyle in a window. What the log server prints appears in this terminal. Files are
     /// kept in disk.img
     Run {
         /// Compile without optimisations and with all debug checks

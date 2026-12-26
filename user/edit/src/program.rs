@@ -188,7 +188,7 @@ impl<C: RootCalls> Program<'_, C> {
     }
 }
 
-/// What a program for locOS waits with.
+/// What a program for Hyle waits with.
 impl<F: FnMut() -> Result<(), Error>> Signals for F {
     fn wait(&mut self) -> Result<(), Failure> {
         self().map_err(Failure::from)

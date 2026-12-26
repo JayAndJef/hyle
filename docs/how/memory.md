@@ -26,7 +26,7 @@ The program notices nothing but a short delay. If the address was in no `map`, s
 
 Linux also waits for the first use. But by default, it can promise more memory than there is. If programs then use all of it, Linux has to end one of them. That part of it is called the "OOM killer".
 
-**locOS keeps its promises.** It counts each Page from `map` on. If too little RAM is left, `map` fails with `OutOfMemory`, and the program can react to it. A first use never fails for lack of RAM. The price is that memory which nobody uses is still reserved.
+**Hyle keeps its promises.** It counts each Page from `map` on. If too little RAM is left, `map` fails with `OutOfMemory`, and the program can react to it. A first use never fails for lack of RAM. The price is that memory which nobody uses is still reserved.
 
 ## Who pays
 
