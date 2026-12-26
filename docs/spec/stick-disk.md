@@ -47,9 +47,10 @@ A stick that is pulled out before the decision, or whose driver ends after it ha
 | The stick | Then |
 |---|---|
 | Carries it out | It knows the command |
+| Says that it is protected against writing | It knows the command, and can only be read |
 | Says that it does not know it, or refuses it in a way that needs a reset | It does not know it, and never gets it again |
 | Does not answer within 3 seconds | `stick-disk` recovers, reads the table again, and tries once more. A stick that is only busy does not answer to reading either, and then counts as unknown. If the second attempt ends in the same way, the stick does not know the command |
-| Says with [the sense key 6](#reading-and-writing) that it has started again, or that something else has changed | The same, once |
+| Says with [the sense key 6](#reading-and-writing) that it has started again, or that something else has changed. Or the answer is about an earlier command, or was damaged on the way | The same. Each of these reasons has a second attempt of its own |
 | Says something else | It counts as unknown, and no stick is used |
 
 This has 10 seconds in addition to the 20, and is never left out. If they are over, no stick is used. If the stick does not know the command, the log says so.
@@ -80,7 +81,7 @@ The protocol is that of [the disk](disk.md), with the same buffer, places and er
 | Its card may have been changed (6 with `0x28`), or there is none (2 with `0x3a`) | [The stick is gone](#when-the-stick-is-gone), also with the same table: another computer could have changed what is on it |
 | It has started again (6 with `0x29`) | The command is repeated, after the two steps above |
 | Anything else with 6 | This request fails. The two steps above come before the next one |
-| Any error about an earlier command | The command was not carried out, and is repeated after the two steps above. A write that had succeeded is lost, so step 2 is what matters here |
+| Any error about an earlier command, unless it says that the stick or card is gone | The command was not carried out, and is repeated after the two steps above. A write that had succeeded is lost, so step 2 is what matters here |
 
 **It takes messages while it waits for a device.** `describe`, `buffer` and the operations for `usb` never wait for the stick, apart from what [an earlier client](disk.md#who-may-use-it) has begun. For its times, it uses `clock` as [every disk server](disk.md#operations) does, and counts with the counter of the processor if there is none. **Without a clock, nothing wakes it.** It then notices that a time is over only at its next message or signal, so an answer can take longer than 20 seconds. `init` starts the clock again at once, so this lasts only if it crashes again and again.
 
