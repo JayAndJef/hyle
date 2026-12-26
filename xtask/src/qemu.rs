@@ -1287,6 +1287,14 @@ fn write_archive(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     Ok(archive)
 }
 
+/// Builds the disc image of the whole system for real use, and returns where it is.
+///
+/// # Errors
+/// Fails if something cannot be built.
+pub fn system_iso() -> Result<PathBuf> {
+    build_iso(Image::System, Build::Release)
+}
+
 /// Builds the kernel, the programs, and a disc image that boots through BIOS or UEFI.
 fn build_iso(image: Image, build: Build) -> Result<PathBuf> {
     let limine = fetch_limine()?;

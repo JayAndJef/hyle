@@ -1,0 +1,132 @@
+Shows the screen of the virtual computer in a web page, and takes keys from it.
+
+Written for Hyle. GPL-2.0-or-later, like most of QEMU.
+
+diff --git a/system/vl.c b/system/vl.c
+index 2bcd9ef..35b3fbf 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -2582,6 +2582,8 @@ static void qemu_maybe_daemonize(const char *pid_file)
+     }
+ }
+ 
++void wasm_display_init(void);
++
+ static void qemu_init_displays(void)
+ {
+     DisplayState *ds;
+@@ -2589,6 +2591,7 @@ static void qemu_init_displays(void)
+     /* init local displays */
+     ds = init_displaystate();
+     qemu_display_init(ds, &dpy);
++    wasm_display_init();
+ 
+     /* must be after terminal init, SDL library changes signal handlers */
+     os_setup_signal_handling();
+diff --git a/ui/meson.build b/ui/meson.build
+index 0ccb338..653f4a6 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -29,6 +29,7 @@ system_ss.add(when: 'CONFIG_LINUX', if_true: files(
+   'input-linux.c',
+   'udmabuf.c',
+ ))
++system_ss.add(files('wasm.c'))
+ system_ss.add(when: cocoa, if_true: files('cocoa.m'))
+ 
+ vnc_ss = ss.source_set()
+diff --git a/ui/wasm.c b/ui/wasm.c
+new file mode 100644
+index 0000000..a7f8116
+--- /dev/null
++++ b/ui/wasm.c
+@@ -0,0 +1,89 @@
++/*
++ * Shows the screen in a web page: the page reads the pixels from shared memory
++ * and puts keys into a ring.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/atomic.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#include <emscripten.h>
++
++#define KEYS 256
++
++static struct {
++    uint32_t data, width, height, stride, bits, frames;
++} screen;
++static uint32_t keys[KEYS], key_head, key_tail;
++
++/* Called by the page. */
++EMSCRIPTEN_KEEPALIVE void *wasm_screen(void)
++{
++    return &screen;
++}
++
++/* Called by the page. `key` is a QKeyCode. Returns 0 if it was not taken. */
++EMSCRIPTEN_KEEPALIVE int wasm_key(int key, int down)
++{
++    uint32_t head = qatomic_read(&key_head);
++    if (key < 0 || key >= Q_KEY_CODE__MAX ||
++        head - qatomic_load_acquire(&key_tail) == KEYS) {
++        return 0;
++    }
++    keys[head % KEYS] = key << 1 | !!down;
++    qatomic_store_release(&key_head, head + 1);
++    return 1;
++}
++
++/* Called by the page, with the names of `sendkey`. Returns -1 for others. */
++EMSCRIPTEN_KEEPALIVE int wasm_key_code(const char *name)
++{
++    int key = index_from_key(name, strlen(name));
++    return key < Q_KEY_CODE__MAX ? key : -1;
++}
++
++static void wasm_refresh(DisplayChangeListener *dcl)
++{
++    uint32_t tail = key_tail;
++    graphic_hw_update(dcl->con);
++    while (tail != qatomic_load_acquire(&key_head)) {
++        uint32_t key = keys[tail % KEYS];
++        qemu_input_event_send_key_qcode(dcl->con, key >> 1, key & 1);
++        qatomic_store_release(&key_tail, ++tail);
++    }
++}
++
++static void wasm_switch(DisplayChangeListener *dcl, DisplaySurface *s)
++{
++    screen.width = surface_width(s);
++    screen.height = surface_height(s);
++    screen.stride = surface_stride(s);
++    screen.bits = surface_bits_per_pixel(s);
++    screen.data = (uint32_t)(uintptr_t)surface_data(s);
++    qatomic_inc(&screen.frames);
++}
++
++static void wasm_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
++{
++    qatomic_inc(&screen.frames);
++}
++
++static const DisplayChangeListenerOps ops = {
++    .dpy_name = "wasm",
++    .dpy_refresh = wasm_refresh,
++    .dpy_gfx_switch = wasm_switch,
++    .dpy_gfx_update = wasm_update,
++    .dpy_gfx_check_format = qemu_pixman_check_format,
++};
++
++void wasm_display_init(void);
++void wasm_display_init(void)
++{
++    static DisplayChangeListener dcl = { .ops = &ops };
++    dcl.con = qemu_console_lookup_by_index(0);
++    if (dcl.con) {
++        register_displaychangelistener(&dcl);
++        update_displaychangelistener(&dcl, 16);
++    }
++}

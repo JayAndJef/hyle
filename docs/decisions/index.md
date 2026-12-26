@@ -736,3 +736,22 @@ The cost is 3.6 MB in the repository, and that nobody here has read them. The fi
 The numbers that mark the boot information, the archive and the start page spell the name, so they changed too. A kernel and an archive from before and after the change do not work together. Two things keep the old name: the tag, and the file that stops a second virtual machine from starting, because older worktrees use it as well.
 
 *Added before M12.*
+
+## 100. Hyle runs in a browser, in a QEMU of our own
+
+The site has a page on which everybody can try Hyle. A copy of QEMU, compiled to WebAssembly, runs in the browser and starts the same disc image as everywhere else. Hyle needs no change for that.
+
+| Alternative | Why not |
+|---|---|
+| `v86`, the best-known virtual computer for browsers | It has no 64-bit mode |
+| The official QEMU | In a browser, version 11.2 can only interpret the code of the virtual computer. That is far slower than translating it |
+| The finished files of `qemu-wasm` | They lack an x2APIC, which Hyle needs, and any way to show a screen |
+| A server that runs QEMU and sends pictures | It costs money for every visitor, and somebody has to keep it safe |
+
+So `web/qemu` builds [`qemu-wasm`](https://github.com/ktock/qemu-wasm) at a fixed commit, with two patches. One brings the x2APIC from QEMU 9.0. The other one, about 100 lines of our own, lets a page read the screen and send keys.
+
+**What it costs:** this is QEMU 8.2 from 2023, with nobody who corrects it for us. The page has no other site's data and no network, so a mistake in it reaches only what the browser gives to any page. Building it needs the network and a compiler of its own, Emscripten 3.1.50. No other part of the project depends on it.
+
+**Licence:** QEMU is under the GNU General Public License, version 2, and parts of it under later ones. Whoever offers the program must offer its source code. So the build packs all of it, with the libraries, our changes and the script, into one file that is published next to the page.
+
+*Added before M12.*

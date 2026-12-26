@@ -19,6 +19,7 @@ mod samples;
 mod sources;
 mod system;
 mod trust;
+mod web;
 
 use std::process::ExitCode;
 
@@ -44,6 +45,9 @@ enum Command {
     },
     /// Builds the documentation site
     Docs,
+    /// Builds the page on which Hyle runs in a browser, as a part of the documentation site.
+    /// `docs` deletes it, so run that first
+    Web,
     /// Lists everything the checks take on trust
     Trust,
     /// Boots the kernel in QEMU with the test program
@@ -122,6 +126,7 @@ fn run(command: &Command) -> Result {
         Command::Ci => gates::run_all(true),
         Command::Gate { name } => gates::run_one(name),
         Command::Docs => docs::build().map(|summary| println!("{summary}")),
+        Command::Web => web::build().map(|summary| println!("{summary}")),
         Command::Trust => trust::print_report(),
         Command::Qemu {
             times,

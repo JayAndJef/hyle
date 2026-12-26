@@ -1,6 +1,10 @@
 # Try it out
 
-Hyle runs in a window, in the virtual computer QEMU. The file `README.md` in the main folder lists what has to be installed. Then, in this folder:
+**[Try Hyle in your browser](https://jayandjef.github.io/hyle/try/)** without installing anything. It needs a current Chrome, Edge or Firefox on a computer with a keyboard. It is much slower there, and all files are gone after you leave the page.
+
+## In a window
+
+Hyle also runs in a window, in the virtual computer QEMU. The file `README.md` in the main folder lists what has to be installed. Then, in this folder:
 
 ```sh
 cargo xtask run
