@@ -24,7 +24,7 @@ A request goes from the top to the bottom. Each layer knows only the one below i
 
 Everything apart from the small program in `src/bin/server.rs` makes no system call. So all layers are tested on Linux.
 
-**The lower layers are in a crate of their own,** `user/stick-common`: `disk`, `command`, `transport`, the half of `front` for the drivers, and most of `pump`. [`stick-disk`](../spec/stick-disk.md) uses them too, so each rule for talking to a stick exists once.
+**The lower layers are in a crate of their own,** `user/stick-common`: `disk`, `command`, `transport`, the half of `front` for the drivers, and most of `pump`. [`stick-disk`](stick-disk.md) uses them too, so each rule for talking to a stick exists once.
 
 ## Example: five bytes
 

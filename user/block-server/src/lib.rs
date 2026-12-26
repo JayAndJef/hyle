@@ -46,6 +46,9 @@
 //!   those that are for others.
 //! - **Without a clock,** because nobody would wake it. It has answered the request then, and looks
 //!   at the disk again and again until all commands have ended.
+//!
+//! [`Places`] and what belongs to it are public for `stick-disk`. It offers the same service, but
+//! has no device with registers, so [`BlockServer`] does not fit it.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -66,5 +69,6 @@ pub use driver::{
     Driver, Ended, Facts, Memory, NotReady, Order, PIECE_BLOCKS, TAGS, Tag, Trouble, Until, Wait,
 };
 pub use patience::{LONGEST_START, Patience, TIME_LIMIT};
+pub use places::{Kind, Places, Progress, Taken};
 pub use server::BlockServer;
 pub use signals::{ALARM, GONE, INTERRUPT, Signals};
