@@ -7,12 +7,14 @@ use core::num::NonZeroU32;
 use abi::{Error, SlotName};
 
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
-use crate::cap::{Cap, Container, ObjectType, Rights, ThreadSize};
+use crate::cap::{Cap, Container, Mapping, ObjectType, Reader, Rights, ThreadSize};
 use crate::container::{self, Watched};
 use crate::device::Devices;
+use crate::iommu::connections::Connections;
+use crate::iommu::is_refused;
 use crate::machine::{Machine, REGISTERS, VECTOR_BYTES};
 use crate::mem::Window;
-use crate::paging::{self, ENTRIES};
+use crate::paging::{self, ENTRIES, Place};
 use crate::slot::{Links, SlotAddr, clear_slot, load_cap, load_links, store_cap, store_used};
 use crate::thread::{self, Priority, Scheduler, State};
 use crate::tree;
@@ -176,14 +178,18 @@ pub struct Core {
     machine: Machine,
     /// The sources of interrupts, and which of them are connected.
     devices: Devices,
+    /// Which devices can reach something, and what the IOMMUs know about it.
+    connections: Connections,
 }
 
 impl Core {
     /// Starts with no objects, and uses the 64 bytes at `root` for the top of
-    /// the derivation tree.
+    /// the derivation tree. With IOMMUs, also makes the kernel's table for connected
+    /// devices.
     ///
     /// # Panics
-    /// If `root` is not a multiple of 64, or not inside `mem`. If a position in
+    /// If `root` is not a multiple of 64, or not inside `mem`. If the table for devices is
+    /// at an address that [`Core::boot_table`] would not accept. If a position in
     /// `machine` is out of range, one of its formats uses bits of the address, the
     /// vector registers do not fit in a Thread, the clock has an impossible speed, or a
     /// turn has no length.
@@ -197,13 +203,19 @@ impl Core {
         let root = SlotAddr::new(root);
         clear_slot(&mut mem, root);
         store_cap(&mut mem, root, Cap::Root);
-        Self {
+        let table = machine.iommu.map(|iommu| iommu.table);
+        let mut core = Self {
             mem,
             root,
             watched: Watched::new(&machine),
             machine,
             devices: Devices::NONE,
+            connections: Connections::new(table),
+        };
+        if let Some(table) = table {
+            core.boot_table(table, SizeBits::CONNECTED_DEVICES);
         }
+        core
     }
 
     /// Makes the first CapTable by hand at `object`, with a capability to itself
@@ -454,6 +466,11 @@ impl Core {
         (&mut self.mem, &mut self.watched)
     }
 
+    /// Returns what the core watches, to look at it.
+    pub(crate) const fn watched(&self) -> &Watched {
+        &self.watched
+    }
+
     /// Returns the formats of the processor.
     pub(crate) const fn machine(&self) -> &Machine {
         &self.machine
@@ -467,6 +484,16 @@ impl Core {
     /// Returns the same, to change it.
     pub(crate) const fn devices_mut(&mut self) -> &mut Devices {
         &mut self.devices
+    }
+
+    /// Returns which devices are connected.
+    pub(crate) const fn connections(&self) -> &Connections {
+        &self.connections
+    }
+
+    /// Returns the same, to change it.
+    pub(crate) const fn connections_mut(&mut self) -> &mut Connections {
+        &mut self.connections
     }
 
     /// Returns which Threads run and are Ready.
@@ -631,10 +658,12 @@ impl Core {
             | Cap::Notification { .. }
             | Cap::Reply { .. }
             | Cap::AddressSpace { .. }
+            | Cap::DeviceSpace { .. }
             | Cap::Page { .. }
             | Cap::Interrupts { .. }
             | Cap::Ports { .. }
-            | Cap::Shares { .. }) => Ok(cap),
+            | Cap::Shares { .. }
+            | Cap::Devices { .. }) => Ok(cap),
         }
     }
 
@@ -726,15 +755,18 @@ impl Core {
         }
     }
 
-    /// Makes the Page in `page` visible at `address` in the AddressSpace in
+    /// Makes the Page in `page` visible at `address` in the AddressSpace or DeviceSpace in
     /// `space`. `access` includes Read: `calls` checks that, and that no bit is
     /// unknown. With `combine`, the processor may collect writes.
     ///
     /// # Errors
     /// In this order: `InvalidAddress` if no Page can start at `address`,
     /// `InvalidAccess` without Read, `EmptySlot`
-    /// or `WrongKind` for `page` and then for `space`, `InvalidAccess` for a right
-    /// that the capability lacks or for `combine` with RAM, `AlreadyMapped`, `NoPageTable`, `AddressInUse`.
+    /// or `WrongKind` for `page` and then for `space`. Then for a DeviceSpace:
+    /// `InvalidAddress` if [no device](is_refused) can use the address, and
+    /// `InvalidAccess` for more than Read and Write or for device memory. Then
+    /// `InvalidAccess` for a right that the capability lacks or for `combine` with RAM,
+    /// `AlreadyMapped`, `NoPageTable`, `AddressInUse`.
     pub fn map_page(
         &mut self,
         page: SlotAddr,
@@ -759,7 +791,15 @@ impl Core {
             } => (object, rights, device, mapped),
             _ => return Err(Error::WrongKind),
         };
-        let top = self.address_space(space)?;
+        let (top, reader) = self.top_of(space)?;
+        if reader == Reader::Iommu {
+            if is_refused(address) {
+                return Err(Error::InvalidAddress);
+            }
+            if access.extra || combine || device {
+                return Err(Error::InvalidAccess);
+            }
+        }
         if !rights.include(access) || (combine && !device) {
             return Err(Error::InvalidAccess);
         }
@@ -767,21 +807,23 @@ impl Core {
             return Err(Error::AlreadyMapped);
         }
         let entry = paging::place_for_page(&self.mem, top, address)?;
-        let value = if combine {
-            self.machine.tables.combining_entry(object, access)
-        } else {
-            self.machine.tables.page_entry(object, access, device)
+        let format = &self.machine.tables;
+        let value = match reader {
+            Reader::Processor if combine => format.combining_entry(object, access),
+            Reader::Processor => format.page_entry(object, access, device),
+            Reader::Iommu => self.machine.device_tables.page_entry(object, access),
         };
-        paging::connect(&mut self.mem, page, entry, value);
+        self.fill_entry(page, Mapping { entry, reader }, value);
         Ok(())
     }
 
     /// Puts the PageTable in `table` into the highest level that is missing on the
-    /// way to `address` in the AddressSpace in `space`.
+    /// way to `address` in the AddressSpace or DeviceSpace in `space`.
     ///
     /// # Errors
-    /// In this order: `EmptySlot` or `WrongKind` for `table` and
-    /// then for `space`, `AlreadyMapped`, `TableNotEmpty`, `AddressInUse` if no
+    /// In this order: `EmptySlot` or `WrongKind` for `table` and then for `space`,
+    /// `InvalidAddress` if [no device](is_refused) can use the address of a DeviceSpace,
+    /// `AlreadyMapped`, `TableNotEmpty`, `AddressInUse` if no
     /// level is missing.
     pub fn map_table(
         &mut self,
@@ -794,17 +836,32 @@ impl Core {
             Cap::PageTable { object, mapped } => (object, mapped),
             _ => return Err(Error::WrongKind),
         };
-        let top = self.address_space(space)?;
+        let (top, reader) = self.top_of(space)?;
+        if reader == Reader::Iommu && is_refused(address) {
+            return Err(Error::InvalidAddress);
+        }
         if mapped.is_some() {
             return Err(Error::AlreadyMapped);
         }
         if !paging::is_table_empty(&self.mem, object) {
             return Err(Error::TableNotEmpty);
         }
-        let entry = paging::place_for_table(&self.mem, top, address)?;
-        let value = self.machine.tables.table_entry(object);
-        paging::connect(&mut self.mem, table, entry, value);
+        let Place { entry, level } = paging::place_for_table(&self.mem, top, address)?;
+        let value = match reader {
+            Reader::Processor => self.machine.tables.table_entry(object),
+            Reader::Iommu => self.machine.device_tables.table_entry(object, level),
+        };
+        self.fill_entry(table, Mapping { entry, reader }, value);
         Ok(())
+    }
+
+    /// Maps the capability in `slot` at an empty entry, which gets this value.
+    fn fill_entry(&mut self, slot: SlotAddr, mapping: Mapping, value: u64) {
+        paging::connect(&mut self.mem, slot, mapping, value);
+        // The processor never remembers an empty entry, but an IOMMU can.
+        if mapping.reader == Reader::Iommu {
+            self.watched.announce(Reader::Iommu);
+        }
     }
 
     /// Removes the mapping of a Page or PageTable, if it has one. For a PageTable,
@@ -1104,6 +1161,15 @@ impl Core {
         }
     }
 
+    /// Returns the top table that the capability in `slot` names, and who reads it, or
+    /// `EmptySlot` or `WrongKind`.
+    fn top_of(&self, slot: SlotAddr) -> Result<(PhysAddr, Reader), Error> {
+        match self.cap(slot) {
+            Cap::DeviceSpace { object } => Ok((object, Reader::Iommu)),
+            _ => Ok((self.address_space(slot)?, Reader::Processor)),
+        }
+    }
+
     /// Fails with `NotConfigured` if a Stopped Thread lacks a CapTable or an
     /// AddressSpace. Any other Thread was started already.
     fn ensure_can_start(&self, thread: PhysAddr) -> Result<(), Error> {
@@ -1224,8 +1290,8 @@ impl Core {
                     return Ok(if prepared { None } else { room });
                 }
                 // The processor may still write to a table that it remembers, to
-                // mark an entry as used (rule 22).
-                if self.watched.flush || !budget.take() {
+                // mark an entry as used, and a device to a Page (rule 22).
+                if self.watched.has_old_translations() || !budget.take() {
                     return Ok(None);
                 }
                 self.reset_step(source, untyped);
@@ -1335,7 +1401,9 @@ mod tests {
     use super::*;
     use crate::invariants::check_all;
     use crate::mem::testing::{with_blocks, with_window};
-    use crate::testing::{Charge, INTERRUPTS, MACHINE, PORTS, Program, steps, with_program};
+    use crate::testing::{
+        Charge, DEVICES, INTERRUPTS, MACHINE, PORTS, Program, steps, with_program,
+    };
 
     /// Where the window starts in most tests: a multiple of 64 KiB.
     const START: u64 = 0x40_0000;
@@ -2480,10 +2548,11 @@ mod tests {
             let start = PhysAddr::new(1 << 40);
             program.core.boot_untyped(device, start, bits(20), true);
             program.check_rules();
-            let ranges = [INTERRUPTS, PORTS].map(|index| program.slot(index));
+            let ranges = [INTERRUPTS, PORTS, DEVICES].map(|index| program.slot(index));
             assert_eq!(program.core.next_sibling(device), Some(ranges[0]));
             assert_eq!(program.core.next_sibling(ranges[0]), Some(ranges[1]));
-            assert_eq!(program.core.next_sibling(ranges[1]), None);
+            assert_eq!(program.core.next_sibling(ranges[1]), Some(ranges[2]));
+            assert_eq!(program.core.next_sibling(ranges[2]), None);
         });
     }
 

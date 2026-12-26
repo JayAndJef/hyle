@@ -9,7 +9,7 @@ use disk::{ALARM, Disk, DiskServer, GONE, Hardware, INTERRUPT, Page, Patience, S
 use protocol::clock::{self, Moment};
 use protocol::disk::{Answer, NUMBER, Request};
 use protocol::memory::{self, DeviceAddress, Limit};
-use protocol::pci::{NO_MESSAGES, Setting, Width};
+use protocol::pci::{NO_MESSAGES, Place, Setting, Width};
 use protocol::programs::{ClockRate, Priority, StartAddress};
 use protocol::{Error, Failure, Name, ProgramNumber};
 use runtime::client::Connection;
@@ -70,6 +70,8 @@ pub struct World {
     /// Whether `pci` answers, and whether it lets the disk use RAM.
     pub has_pci: bool,
     pub can_switch_on: bool,
+    /// Whether there is an IOMMU.
+    pub is_limited: bool,
     /// The Pages with registers that are mapped.
     pub mapped: BTreeSet<u64>,
     /// What the server has told the user.
@@ -272,6 +274,10 @@ impl Hardware for Shared {
         MESSAGE
     }
 
+    fn is_limited(&self) -> bool {
+        self.get().is_limited
+    }
+
     fn report(&mut self, trouble: Trouble) {
         self.get().reports.push(trouble);
     }
@@ -398,7 +404,7 @@ impl Parts {
         let driver = init
             .create(limit, Priority::new(5).unwrap(), false)
             .unwrap();
-        init.allow_device_pages(driver).unwrap();
+        init.give_device(driver, Place(24)).unwrap();
         init.begin(driver, StartAddress::new(0x40_0000).unwrap(), 0)
             .unwrap();
         let world = Shared(Rc::new(RefCell::new(World {
@@ -423,6 +429,7 @@ impl Parts {
             junk: None,
             has_pci: true,
             can_switch_on: true,
+            is_limited: false,
             mapped: BTreeSet::new(),
             reports: Vec::new(),
         })));

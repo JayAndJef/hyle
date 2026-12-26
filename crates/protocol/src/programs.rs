@@ -12,8 +12,8 @@ use core::num::{NonZeroU16, NonZeroU64};
 use abi::SlotName;
 
 pub use arguments::{
-    Amount, FillRange, Interrupt, ObjectKind, Permission, PortRange, Priority, SourceAddress,
-    StartAddress,
+    Amount, FillRange, Interrupt, MessageInterrupt, ObjectKind, Permission, PortRange, Priority,
+    SourceAddress, StartAddress,
 };
 pub use ending::{Crash, Ending};
 pub use looking::{
@@ -28,12 +28,13 @@ use crate::memory::{
 };
 use crate::message::{Message, TypedAnswer, TypedRequest};
 use crate::name::Name;
+use crate::pci;
 
 /// The number of this protocol.
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(2).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(4).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(5).unwrap();
 
 /// The number of [`Request::Create`].
 pub const CREATE: u16 = 16;
@@ -116,10 +117,7 @@ pub const CREATOR: u16 = 42;
 /// The number of [`Request::PciArea`].
 pub const PCI_AREA: u16 = 43;
 
-/// The number of [`Request::AllowDevicePages`].
-pub const ALLOW_DEVICE_PAGES: u16 = 44;
-
-/// The number of [`Request::DeviceIsOff`].
+/// The number of [`Request::DeviceIsOff`]. There is no operation 44.
 pub const DEVICE_IS_OFF: u16 = 45;
 
 /// The number of [`Request::GiveShare`].
@@ -127,6 +125,12 @@ pub const GIVE_SHARE: u16 = 46;
 
 /// The number of [`Request::TimeOf`].
 pub const TIME_OF: u16 = 47;
+
+/// The number of [`Request::GiveDevice`].
+pub const GIVE_DEVICE: u16 = 48;
+
+/// The number of [`Request::InterruptMessage`].
+pub const INTERRUPT_MESSAGE: u16 = 49;
 
 /// How much of the processor's time the root program has for itself.
 pub const ROOT_TIME: Amount = Amount::new(50).unwrap();
@@ -141,9 +145,12 @@ pub const MAX_GIVEN_TIME: u64 = 920;
 /// The most programs that can have a share from [`Request::GiveShare`] at once.
 pub const MAX_GIVEN_SHARES: usize = 62;
 
-/// How many programs can have the permission of [`Request::AllowDevicePages`], together with
-/// those whose Pages wait for [`Request::DeviceIsOff`].
+/// How many programs can have a device from [`Request::GiveDevice`], together with those that
+/// have ended and wait for [`Request::DeviceIsOff`].
 pub const MAX_DEVICE_PROGRAMS: usize = 16;
+
+/// How many Pages count towards the limit of a program for its device.
+pub const DEVICE_COST: u64 = 12;
 
 /// The slot in which every program finds the Endpoint of the root program when it starts.
 /// Both of its protocols use it.
@@ -382,11 +389,6 @@ pub enum Request {
     },
     /// Asks where the settings of the PCI devices are.
     PciArea,
-    /// Lets a new program have RAM that a device can use.
-    AllowDevicePages {
-        /// The number of the new program.
-        program: u64,
-    },
     /// Promises that the device of a program that has ended writes to no RAM any more.
     DeviceIsOff {
         /// The number of the program.
@@ -403,6 +405,18 @@ pub enum Request {
     TimeOf {
         /// The number of the program.
         program: u64,
+    },
+    /// Makes a new program the driver of a PCI device.
+    GiveDevice {
+        /// The number of the new program.
+        program: u64,
+        /// Where the device is.
+        place: pci::Place,
+    },
+    /// Asks what the device of the caller must write, and where, to send an interrupt.
+    InterruptMessage {
+        /// The interrupt.
+        interrupt: MessageInterrupt,
     },
 }
 
@@ -519,10 +533,15 @@ impl TypedRequest for Request {
             Self::ClockRate => (CLOCK_RATE, [0; 4]),
             Self::Creator { program } => (CREATOR, [*program, 0, 0, 0]),
             Self::PciArea => (PCI_AREA, [0; 4]),
-            Self::AllowDevicePages { program } => (ALLOW_DEVICE_PAGES, [*program, 0, 0, 0]),
             Self::DeviceIsOff { program } => (DEVICE_IS_OFF, [*program, 0, 0, 0]),
             Self::GiveShare { program, amount } => (GIVE_SHARE, [*program, amount.get(), 0, 0]),
             Self::TimeOf { program } => (TIME_OF, [*program, 0, 0, 0]),
+            Self::GiveDevice { program, place } => {
+                (GIVE_DEVICE, [*program, u64::from(place.0), 0, 0])
+            }
+            Self::InterruptMessage { interrupt } => {
+                (INTERRUPT_MESSAGE, [interrupt.get().get(), 0, 0, 0])
+            }
         };
         Message::request(NUMBER, operation, words)
     }
@@ -675,10 +694,6 @@ impl TypedRequest for Request {
                 let [] = message.arguments()?;
                 Ok(Self::PciArea)
             }
-            ALLOW_DEVICE_PAGES => {
-                let [program] = message.arguments()?;
-                Ok(Self::AllowDevicePages { program })
-            }
             DEVICE_IS_OFF => {
                 let [program] = message.arguments()?;
                 Ok(Self::DeviceIsOff { program })
@@ -691,6 +706,18 @@ impl TypedRequest for Request {
             TIME_OF => {
                 let [program] = message.arguments()?;
                 Ok(Self::TimeOf { program })
+            }
+            GIVE_DEVICE => {
+                let [program, place] = message.arguments()?;
+                let place =
+                    pci::Place::new(place).ok_or(Error::InvalidArgument(Argument::Word2))?;
+                Ok(Self::GiveDevice { program, place })
+            }
+            INTERRUPT_MESSAGE => {
+                let [interrupt] = message.arguments()?;
+                let interrupt = Interrupt::new(interrupt).and_then(MessageInterrupt::new);
+                let interrupt = interrupt.ok_or(Error::InvalidArgument(Argument::Word1))?;
+                Ok(Self::InterruptMessage { interrupt })
             }
             _ => Err(Error::UnknownOperation),
         }
@@ -821,8 +848,6 @@ pub enum Answer {
         /// `None` if the firmware does not say it.
         area: Option<PciArea>,
     },
-    /// The new program may have RAM for a device.
-    AllowDevicePages,
     /// The RAM of the device can be used again.
     DeviceIsOff {
         /// How many Pages are free again.
@@ -834,6 +859,19 @@ pub enum Answer {
     TimeOf {
         /// `None` if it uses none any more, because it has ended.
         time: Option<TimeNote>,
+    },
+    /// The new program is the driver of the device.
+    GiveDevice {
+        /// Whether the device reaches only the RAM that the program gets for it. Otherwise it
+        /// can write to all RAM.
+        is_limited: bool,
+    },
+    /// How the device sends the interrupt.
+    InterruptMessage {
+        /// Where it writes.
+        address: u64,
+        /// What it writes there.
+        value: u64,
     },
 }
 
@@ -898,6 +936,8 @@ impl TypedAnswer for Answer {
             Self::PciArea { area } => Message::success(area.map_or([0; 4], |area| area.words())),
             Self::DeviceIsOff { pages } => Message::success([*pages, 0, 0, 0]),
             Self::TimeOf { time } => Message::success(time.map_or([0; 4], |time| time.words())),
+            Self::GiveDevice { is_limited } => Message::success([u64::from(*is_limited), 0, 0, 0]),
+            Self::InterruptMessage { address, value } => Message::success([*address, *value, 0, 0]),
             Self::Fill
             | Self::Allow
             | Self::Begin
@@ -910,7 +950,6 @@ impl TypedAnswer for Answer {
             | Self::GiveMemory
             | Self::SetName
             | Self::AllowInspect
-            | Self::AllowDevicePages
             | Self::GiveShare => Message::success([0; 4]),
         }
     }
@@ -1042,7 +1081,6 @@ impl TypedAnswer for Answer {
                 };
                 Ok(Self::PciArea { area })
             }
-            Request::AllowDevicePages { .. } => done(Self::AllowDevicePages),
             Request::DeviceIsOff { .. } => {
                 let [pages] = message.results()?;
                 Ok(Self::DeviceIsOff { pages })
@@ -1054,6 +1092,18 @@ impl TypedAnswer for Answer {
                     words => Some(TimeNote::from_words(words).ok_or(Failure::Malformed)?),
                 };
                 Ok(Self::TimeOf { time })
+            }
+            Request::GiveDevice { .. } => {
+                let is_limited = match message.results()? {
+                    [0] => false,
+                    [1] => true,
+                    [_] => return Err(Failure::Malformed),
+                };
+                Ok(Self::GiveDevice { is_limited })
+            }
+            Request::InterruptMessage { .. } => {
+                let [address, value] = message.results()?;
+                Ok(Self::InterruptMessage { address, value })
             }
         }
     }

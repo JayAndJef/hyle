@@ -15,6 +15,7 @@ use crate::arch::x86_64::clock::KernelClock;
 use crate::arch::x86_64::debug_exit::{self, exit};
 use crate::arch::x86_64::entry::{FAULT_COUNT, Registers, SYSCALL, describe, fault_words};
 use crate::arch::x86_64::io_apic::IoApics;
+use crate::arch::x86_64::iommu::Iommus;
 use crate::arch::x86_64::serial::{Serial, report};
 use crate::arch::x86_64::vectors::VectorRegisters;
 use crate::arch::x86_64::{apic, cpu, halt, port};
@@ -41,6 +42,8 @@ struct State {
     swept: u64,
     /// The interrupt controllers for devices.
     io_apics: IoApics,
+    /// The IOMMUs, if they limit what devices reach.
+    iommus: Option<Iommus>,
     /// The registers for floating point and vectors.
     vectors: VectorRegisters,
 }
@@ -65,6 +68,7 @@ pub fn start(booted: Booted) -> Registers {
         clock: booted.clock,
         swept: 0,
         io_apics: booted.io_apics,
+        iommus: booted.iommus,
         vectors: booted.vectors,
     });
     // Boot took a while. The first Thread does not pay for that.
@@ -175,8 +179,8 @@ impl State {
         }
     }
 
-    /// Empties some slots of dying containers, if a whole turn has passed since the last
-    /// time.
+    /// Empties some slots of dying containers, and looks for accesses of devices that were
+    /// blocked, if a whole turn has passed since the last time.
     ///
     /// This must not wait for the end of a turn: there is none if every Thread gives up
     /// its turn early.
@@ -185,6 +189,27 @@ impl State {
             self.swept = now;
             // What is left is emptied on later occasions.
             let (Progress::Done | Progress::Unfinished) = self.core.sweep(&mut Budget::new(STEPS));
+            self.report_blocked();
+        }
+    }
+
+    /// Writes a line about something that a device tried and may not do, if there is one.
+    fn report_blocked(&mut self) {
+        if let Some(iommus) = &mut self.iommus {
+            iommus.report(self.clock.now());
+        }
+    }
+
+    /// Tells the IOMMUs what has changed, and waits until no device uses anything old. Stops
+    /// the computer if they do not answer, because a device could then reach RAM that is used
+    /// for something else.
+    fn tell_iommus(&mut self) {
+        if let Some(iommus) = &mut self.iommus
+            && let Some(work) = self.core.take_iommu_work()
+            && let Err(reason) = iommus.tell(&work, &mut self.clock)
+        {
+            report!("ERROR {reason}");
+            exit(debug_exit::Outcome::Failure);
         }
     }
 
@@ -216,16 +241,21 @@ impl State {
     /// objects, or waits for an interrupt. Stops the computer if neither can help.
     fn wake_somebody(&mut self) {
         let is_clean = self.core.sweep(&mut Budget::new(STEPS)) == Progress::Done;
+        // Otherwise a device could use what is gone for as long as the CPU sleeps.
+        self.tell_iommus();
         if is_clean && self.core.schedule().is_some() {
             return;
         }
+        self.report_blocked();
         if is_clean && !self.core.has_connection() {
             report!("ERROR no Thread is left to run");
             exit(debug_exit::Outcome::Failure);
         }
-        // No turn can end now, but a program may wait for the timer. And if the timer is
-        // the clock, it must always run.
-        self.clock.arm(self.core.deadline());
+        // No turn can end now, but a program may wait for the timer, or a line about a
+        // device may have to wait. And if the timer is the clock, it must always run.
+        let line = self.iommus.as_ref().and_then(Iommus::next_line_at);
+        let deadline = [self.core.deadline(), line].into_iter().flatten().min();
+        self.clock.arm(deadline);
         // A device must not have to wait until everything is empty.
         let interrupt = if is_clean {
             Some(halt::until_interrupt())
@@ -243,6 +273,8 @@ impl State {
     /// Makes the CPU use the page tables of the current Thread, and forget old
     /// translations if there are any.
     fn load_address_space(&mut self) {
+        // Before anything else, because a device could still use what the call has ended.
+        self.tell_iommus();
         let table = self.core.top_table().unwrap_or(self.kernel_table);
         // This must be asked even if another table is loaded anyway. After it,
         // nothing may use the core before the CPU has forgotten.

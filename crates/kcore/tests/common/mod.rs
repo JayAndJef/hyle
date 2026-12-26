@@ -11,7 +11,9 @@ pub mod wires;
 use std::collections::BTreeMap;
 
 use abi::Error;
+use kcore::addr::PhysAddr;
 use kcore::cap::{ObjectType, Rights};
+use kcore::iommu::{IommuFormat, MAX_PIECES, MAX_REFUSED};
 use kcore::machine::{Machine, REGISTERS, RegisterFormat};
 use kcore::ops::{Count, Progress};
 
@@ -21,7 +23,7 @@ use machine::{BootSpace, ODD, X86};
 use mem::Ram;
 use model::{
     Capability, Contents, Entry, Found, Held, Kind, Model, Order, PAGE, Picture, Place, SLOT, Step,
-    Thread, Tree, Vectors, children_in,
+    Thread, Told, Tree, Vectors, children_in,
 };
 
 /// Where RAM starts. It is not 0, so mixing up a physical address and an offset
@@ -75,9 +77,10 @@ pub struct Layout {
 pub struct BootDevices {
     /// The kernel's table for connections, 16 KiB at a multiple of that.
     pub table: u64,
-    /// The slots for all interrupts and for all ports.
+    /// The slots for all interrupts, for all ports and for the places of all devices.
     pub interrupts: u64,
     pub ports: u64,
+    pub places: u64,
 }
 
 /// What a test runs against.
@@ -284,8 +287,9 @@ pub const MESSAGE_OF: u64 = 25;
 pub const PORT_IN: u64 = 26;
 pub const PORT_OUT: u64 = 27;
 pub const SET_TIMER: u64 = 28;
+pub const CONNECT_DEVICE: u64 = 32;
 
-/// One of the calls 22 to 28, which are about devices and never wait. Slots are
+/// One of the calls 22 to 28, or 32, which are about devices and never wait. Slots are
 /// named as a program names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Demand {
@@ -322,6 +326,7 @@ impl Demand {
             BIND => "bind",
             ACKNOWLEDGE => "acknowledge",
             MESSAGE_OF => "message_of",
+            CONNECT_DEVICE => "connect_device",
             PORT_IN => "port_in",
             PORT_OUT => "port_out",
             SET_TIMER => "set_timer",
@@ -461,14 +466,14 @@ impl Os {
             }
         }
         if let Some(devices) = layout.devices {
-            let [interrupts, ports] =
-                [devices.interrupts, devices.ports].map(|slot| layout.table + slot * SLOT);
+            let [interrupts, ports, places] = [devices.interrupts, devices.ports, devices.places]
+                .map(|slot| layout.table + slot * SLOT);
             // The design: "`insert_at_boot` puts objects before the first range." So the
             // table comes last here, although a kernel would make it first.
-            os.kernel.boot_ranges(interrupts, ports);
+            os.kernel.boot_ranges(interrupts, ports, places);
             os.kernel.boot_interrupts(devices.table);
             if os.closely() {
-                os.model.boot_ranges(interrupts, ports);
+                os.model.boot_ranges(interrupts, ports, places);
                 os.model.boot_interrupts(devices.table);
             }
         }
@@ -624,6 +629,10 @@ impl Os {
     /// Makes a call of M5 as the current Thread, through its registers and `handle`.
     /// Returns the result and what is left to do for the `kernel` crate.
     pub fn demand(&mut self, demand: &Demand) -> (Result<(), Error>, Option<Work>) {
+        if matches!(demand.number, CONNECT_DEVICE | MESSAGE_OF) {
+            // "The kernel must do all of it before the next call". Only these two notice it.
+            self.take_flush();
+        }
         let caller = self.kernel.current();
         self.log(format!("{caller:x?} demands {demand:x?}"));
         let caller = caller.unwrap_or_else(|| self.fail("nobody can make this call"));
@@ -741,9 +750,16 @@ impl Os {
         if self.closely() {
             let expected = self.model.take_flush();
             self.same("take_flush", &actual, &expected);
+            let expected = self.model.told().clone();
+            self.same("what the IOMMUs know", &self.kernel.told(), &expected);
         }
         self.settle("take_flush", &Ok(actual));
         actual
+    }
+
+    /// Returns what the IOMMUs were told until the last [`Os::take_flush`].
+    pub fn told(&self) -> Told {
+        self.kernel.told()
     }
 
     // Long calls.
@@ -1364,6 +1380,41 @@ const SPACES_X86: Layout = Layout {
     ..SPACES
 };
 
+/// Where the kernel's table for connected devices is: 256 KiB after the start of RAM.
+pub const LINKS: u64 = RAM + 0x4_0000;
+
+/// Places that nobody can connect: one of an IOMMU, and one of an interrupt controller.
+pub const REFUSED: [u16; 2] = [0x02, 0xa0];
+
+/// What the core knows about IOMMUs.
+const IOMMU: IommuFormat = IommuFormat {
+    table: PhysAddr::new(LINKS),
+    refused: {
+        let mut refused = [None; MAX_REFUSED];
+        refused[0] = Some(REFUSED[0]);
+        refused[9] = Some(REFUSED[1]);
+        refused
+    },
+    ram: [None; MAX_PIECES],
+};
+
+/// As [`ODD`] and [`X86`], on a computer whose IOMMUs the kernel uses.
+pub const ODD_WITH_IOMMU: Machine = Machine {
+    iommu: Some(IOMMU),
+    ..ODD
+};
+pub const X86_WITH_IOMMU: Machine = Machine {
+    iommu: Some(IOMMU),
+    ..X86
+};
+
+/// As `SPACES`, on such a computer.
+const SPACES_WITH_IOMMU: Layout = Layout {
+    machine: &ODD_WITH_IOMMU,
+    blocks: 66,
+    ..SPACES
+};
+
 /// Where the kernel's table for connections is.
 pub const CONNECTIONS: u64 = 0x4b_c000;
 
@@ -1371,10 +1422,14 @@ pub const CONNECTIONS: u64 = 0x4b_c000;
 pub const INTERRUPTS: u64 = 4;
 pub const PORTS: u64 = 5;
 
+/// The places of all devices, in slot 7.
+pub const PLACES: u64 = 7;
+
 const BOOT_DEVICES: BootDevices = BootDevices {
     table: CONNECTIONS,
     interrupts: INTERRUPTS,
     ports: PORTS,
+    places: PLACES,
 };
 
 /// As `SPACES`, for a test that needs interrupts and ports. The last 32 KiB of RAM
@@ -1391,6 +1446,12 @@ const DEVICES_X86: Layout = Layout {
     ..DEVICES
 };
 
+/// As `DEVICES_X86`, on a computer whose IOMMUs the kernel uses.
+const DEVICES_WITH_IOMMU: Layout = Layout {
+    machine: &X86_WITH_IOMMU,
+    ..DEVICES
+};
+
 /// Runs a directed test against the model, then against the core.
 ///
 /// The runs on the model show that the test and the model read the specification
@@ -1403,6 +1464,11 @@ pub fn check(test: impl Fn(&mut Os)) {
 /// As [`check`], for a test that needs Threads or address spaces.
 pub fn check_spaces(test: impl Fn(&mut Os)) {
     check_in(&SPACES, test);
+}
+
+/// As [`check_spaces`], on a computer whose IOMMUs the kernel uses.
+pub fn check_with_iommu(test: impl Fn(&mut Os)) {
+    check_in(&SPACES_WITH_IOMMU, test);
 }
 
 /// As [`check_spaces`], for a test that passes messages. It runs once with each
@@ -1426,6 +1492,11 @@ pub fn check_devices(test: impl Fn(&mut Os)) {
 /// As [`check_devices`], only with the registers of x86-64.
 pub fn check_devices_x86(test: impl Fn(&mut Os)) {
     check_in(&DEVICES_X86, test);
+}
+
+/// As [`check_devices_x86`], on a computer whose IOMMUs the kernel uses.
+pub fn check_devices_with_iommu(test: impl Fn(&mut Os)) {
+    check_in(&DEVICES_WITH_IOMMU, test);
 }
 
 /// As [`on_core`], for a test that needs interrupts and ports.

@@ -11,8 +11,9 @@ use std::num::NonZeroU32;
 use abi::Error;
 use kcore::addr::{PhysAddr, ProgramAddr, SizeBits};
 use kcore::calls::handle;
-use kcore::cap::{Cap, Container, ObjectType, Rights, ThreadSize};
+use kcore::cap::{Cap, Container, ObjectType, Reader, Rights, ThreadSize};
 use kcore::invariants::check_all;
+use kcore::iommu::{DeviceEntry, IommuWork};
 use kcore::machine::{Machine, REGISTERS, RegisterFormat, VECTOR_BYTES, VectorFormat};
 use kcore::ops::{BootObject, Budget, Core, Count, Progress};
 use kcore::slot::SlotAddr;
@@ -23,11 +24,12 @@ use super::machine::{ADDRESS, BootSpace, Charge, fill_boot_tables};
 use super::mem::Ram;
 use super::model::{
     Access, By, Capability, Contents, Entry, Found, Held, Kind, Model, Picture, Place, Priorities,
-    SLOT, State, Step, Thread, Tree, Vectors, entry_address,
+    SLOT, State, Step, Thread, Told, Tree, Vectors, entry_address,
 };
 use super::wires::{TIMER, interrupt, sources};
 use super::{
-    ACKNOWLEDGE, BIND, Deed, NARROW, PORT_IN, PORT_OUT, RECV, REPLY_RECV, SET_TIMER, SIGNAL,
+    ACKNOWLEDGE, BIND, CONNECT_DEVICE, Deed, NARROW, PORT_IN, PORT_OUT, RECV, REPLY_RECV,
+    SET_TIMER, SIGNAL,
 };
 
 /// The calls that the tests make. Slots are given by address, and the caller has
@@ -40,7 +42,7 @@ pub trait Kernel {
     /// Makes the kernel's table for connections. The computer has the interrupts of
     /// [`wire`](super::wires::wire).
     fn boot_interrupts(&mut self, table: u64);
-    fn boot_ranges(&mut self, interrupts: u64, ports: u64);
+    fn boot_ranges(&mut self, interrupts: u64, ports: u64, devices: u64);
     fn find(&self, place: Place) -> Result<u64, Error>;
     /// Looks for `count` neighbouring slots. `Slots` does not tell which ones it
     /// holds, so only the error can be checked here.
@@ -65,7 +67,11 @@ pub trait Kernel {
     /// and then puts `mark` into every word of them. Does nothing without a current
     /// Thread.
     fn use_vectors(&mut self, mark: u64) -> Option<Vectors>;
+    /// Lets the processor and the IOMMUs forget what is not true any more. Returns whether
+    /// the processor had to.
     fn take_flush(&mut self) -> bool;
+    /// Returns what the IOMMUs know.
+    fn told(&self) -> Told;
     /// Runs a long call once. Also returns how many steps are left.
     fn run(&mut self, call: &Found, steps: u32) -> (Result<Progress, Error>, u32);
     fn read_page(&self, page: u64, offset: u64, bytes: &mut [u8]) -> Result<(), Error>;
@@ -125,6 +131,10 @@ pub struct Real {
     /// The address of every entry that was not empty at some moment since the
     /// last `take_flush`. The processor may remember those.
     remembered: BTreeSet<u64>,
+    /// What the IOMMUs were told: the top table and the number of the connection of each
+    /// place, and the connection of each number for messages.
+    devices: BTreeMap<u16, (u64, u8)>,
+    messages: BTreeMap<u64, u8>,
     /// The vector registers, and for which size of Thread they were loaded last.
     processor: [u8; VECTOR_BYTES],
     loaded: ThreadSize,
@@ -205,6 +215,8 @@ impl Real {
             machine,
             boot_tables: Vec::new(),
             remembered: BTreeSet::new(),
+            devices: BTreeMap::new(),
+            messages: BTreeMap::new(),
             processor: [0xee; VECTOR_BYTES],
             loaded: ThreadSize::Small,
             buffer: [0xdd; VECTOR_BYTES],
@@ -220,6 +232,73 @@ impl Real {
             .collect()
     }
 
+    /// Does what the core asks for, as if there were IOMMUs, and checks that it makes sense.
+    fn tell(&mut self, work: &IommuWork) {
+        for (number, change) in (128..).zip(work.messages) {
+            if let Some((old, new)) = change {
+                let before = match new {
+                    Some(new) => self.messages.insert(number, new),
+                    None => self.messages.remove(&number),
+                };
+                assert_eq!(before, old, "the old owner of number {number}");
+            }
+        }
+        for (place, entry) in work.entries.into_iter().flatten() {
+            if let DeviceEntry::Connected { top, connection } = entry {
+                let named = work.places[usize::from(connection)];
+                assert_eq!(named, Some(place), "the place of connection {connection}");
+                self.devices.insert(place, (top.raw(), connection));
+            } else {
+                self.devices.remove(&place);
+            }
+        }
+        for (place, (_, connection)) in &self.devices {
+            // Whatever has changed in a DeviceSpace, all its devices must forget it.
+            let forgets = work.domains >> connection & 1 == 1;
+            assert!(forgets, "the device at {place:#x} remembers old entries");
+        }
+    }
+
+    /// Reads an entry for a device. Its capability says that an IOMMU reads it, and the bits
+    /// must be those of such an entry and nothing else. Which kind it is follows from them.
+    fn read_device_entry(&self, at: u64, by: By) -> Result<Entry, String> {
+        let format = &self.machine.device_tables;
+        // An IOMMU changes no entry, so every bit counts.
+        let raw = self.ram.read(at);
+        let bits = raw & !ADDRESS;
+        let level = format.tables.iter().position(|table| *table == bits);
+        let access = match level {
+            Some(_) => Access::Table,
+            None if bits == format.page | format.read => Access::Page {
+                write: false,
+                execute: false,
+            },
+            None if bits == format.page | format.read | format.write => Access::Page {
+                write: true,
+                execute: false,
+            },
+            None => return Err(format!("entry {at:#x} for a device has the bits {bits:#x}")),
+        };
+        Ok(Entry {
+            leads_to: raw & ADDRESS,
+            access,
+            device: false,
+            combine: false,
+            device_level: Some(level.map_or(0, |level| level + 1)),
+            by,
+        })
+    }
+
+    /// Reports whether the capability in a slot is mapped for a device.
+    fn is_for_device(&self, slot: u64) -> bool {
+        let slot = self.known.borrow().get(&slot).copied();
+        let mapped = slot.and_then(|slot| match self.core.cap(slot) {
+            Cap::Page { mapped, .. } | Cap::PageTable { mapped, .. } => mapped,
+            _ => None,
+        });
+        mapped.is_some_and(|mapping| mapping.reader == Reader::Iommu)
+    }
+
     /// Reads an entry. Fails if it is neither empty nor sensible.
     fn read_entry(&self, table: u64, index: u64) -> Result<Option<Entry>, String> {
         let at = entry_address(table, index);
@@ -233,6 +312,11 @@ impl Real {
             // Links are stored plus 1.
             link => By::Slot(link - 1),
         };
+        if let By::Slot(slot) = by
+            && self.is_for_device(slot)
+        {
+            return self.read_device_entry(at, by).map(Some);
+        }
         // "RAM is cached, and device memory is either not cached or marked for Combine":
         // all the bits of one of the two ways for device memory, or none of them.
         let ways = format.device | format.combine;
@@ -267,6 +351,7 @@ impl Real {
             access,
             device,
             combine,
+            device_level: None,
             by,
         }))
     }
@@ -696,12 +781,14 @@ fn held(cap: Cap) -> Held {
         Cap::Reply { object } => new(Kind::Reply, object),
         Cap::Interrupts { first, count } => Capability::range(Kind::Interrupts, first, count),
         Cap::Ports { first, count } => Capability::range(Kind::Ports, first, count),
+        Cap::Devices { first, count } => Capability::range(Kind::Devices, first, count),
         Cap::Shares { .. } => panic!("the model has no shares"),
         Cap::PageTable { object, mapped } => Capability {
-            mapped: mapped.map(PhysAddr::raw),
+            mapped: mapped.map(|mapping| mapping.entry.raw()),
             ..new(Kind::PageTable, object)
         },
         Cap::AddressSpace { object } => new(Kind::AddressSpace, object),
+        Cap::DeviceSpace { object } => new(Kind::DeviceSpace, object),
         Cap::Page {
             object,
             rights,
@@ -710,7 +797,7 @@ fn held(cap: Cap) -> Held {
         } => Capability {
             rights: Some(rights),
             device,
-            mapped: mapped.map(PhysAddr::raw),
+            mapped: mapped.map(|mapping| mapping.entry.raw()),
             ..new(Kind::Page, object)
         },
     })
@@ -752,9 +839,9 @@ impl Kernel for Real {
         self.walk(true);
     }
 
-    fn boot_ranges(&mut self, interrupts: u64, ports: u64) {
-        let (interrupts, ports) = (self.slot(interrupts), self.slot(ports));
-        self.core.boot_ranges(interrupts, ports);
+    fn boot_ranges(&mut self, interrupts: u64, ports: u64, devices: u64) {
+        let [interrupts, ports, devices] = [interrupts, ports, devices].map(|slot| self.slot(slot));
+        self.core.boot_ranges(interrupts, ports, devices);
     }
 
     fn find(&self, place: Place) -> Result<u64, Error> {
@@ -887,7 +974,26 @@ impl Kernel for Real {
 
     fn take_flush(&mut self) -> bool {
         self.remembered.clear();
+        if let Some(work) = self.core.take_iommu_work() {
+            self.tell(&work);
+        }
         self.core.take_flush()
+    }
+
+    fn told(&self) -> Told {
+        let place_of = |connection: &u8| {
+            let mut devices = self.devices.iter();
+            devices.find_map(|(place, (_, other))| (other == connection).then_some(*place))
+        };
+        // Nobody can use the table of a connection that has ended. But the core must also
+        // have emptied it, or the next device would get these numbers.
+        let messages = self.messages.iter();
+        let messages =
+            messages.map(|(number, connection)| (*number, place_of(connection).unwrap()));
+        Told {
+            devices: self.devices.clone(),
+            messages: messages.collect(),
+        }
     }
 
     fn run(&mut self, call: &Found, steps: u32) -> (Result<Progress, Error>, u32) {
@@ -951,6 +1057,8 @@ impl Kernel for Real {
         let tops = Self::named(&tree, Kind::AddressSpace);
         let mut lower = Self::named(&tree, Kind::PageTable);
         lower.extend(&self.boot_tables);
+        // "The kernel's half: none", so all 512 entries are for devices.
+        lower.extend(Self::named(&tree, Kind::DeviceSpace));
         let mut tables = BTreeMap::new();
         for (table, is_top) in tops
             .iter()
@@ -1138,9 +1246,17 @@ impl Kernel for Real {
             let entries = (0..512).map(|index| entry_address(table, index));
             let bits = self.machine.tables.set_by_processor;
             let filled = entries.filter(|at| self.ram.read(*at) & !bits != 0);
+            let filled: Vec<u64> = filled.collect();
             self.remembered.extend(filled);
         }
         for at in &self.remembered {
+            // The processor never reads an entry for a device, and an IOMMU sets no bits. The
+            // place can have held an entry for the processor before. The kernel makes it forget
+            // that before the next call, which these tests do not always do.
+            let link = self.ram.read(*at + offset::BACK_LINK);
+            if link != 0 && link != u64::MAX && self.is_for_device(link - 1) {
+                continue;
+            }
             let used = self.ram.read(*at) | self.machine.tables.set_by_processor;
             self.ram.write(*at, used);
         }
@@ -1291,11 +1407,25 @@ pub enum Bug {
     StoppedThreadLosesVectors,
     /// Every Thread gets the registers of a small one.
     LargeThreadIsSmall,
+    /// `retype` clears RAM although a device may still use an old mapping.
+    ResetIgnoresIommus,
+    /// The entry of a table for a device names another level.
+    DeviceTableHasWrongLevel,
+    /// `map_page` for a device ignores bits that it should refuse.
+    DeviceBitsAreIgnored,
+    /// The IOMMUs do not hear that a connection has ended.
+    LostDeviceStaysConnected,
+    /// Numbers for messages stay with a device whose connection has ended.
+    EndedDeviceKeepsNumbers,
+    /// A device loses its numbers when it gets another DeviceSpace.
+    NewSpaceTakesNumbers,
+    /// A place can be connected that only the kernel may use.
+    KernelsDeviceIsConnected,
 }
 
 impl Bug {
     /// Every bug.
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 72] = [
         Self::CopyIsSibling,
         Self::CopyGainsRights,
         Self::DeleteShufflesChildren,
@@ -1361,12 +1491,24 @@ impl Bug {
         Self::SetRegistersKeepsVectors,
         Self::StoppedThreadLosesVectors,
         Self::LargeThreadIsSmall,
+        Self::ResetIgnoresIommus,
+        Self::DeviceTableHasWrongLevel,
+        Self::DeviceBitsAreIgnored,
+        Self::LostDeviceStaysConnected,
+        Self::EndedDeviceKeepsNumbers,
+        Self::NewSpaceTakesNumbers,
+        Self::KernelsDeviceIsConnected,
     ];
 
-    /// Returns the milestone whose calls can show the bug: 2 to 5, or 7.
+    /// Returns the milestone whose calls can show the bug: 2 to 5, 7, or 11. 12 stands for
+    /// the second half of M11: connected devices.
     pub fn milestone(self) -> u32 {
         let place = |bug| Self::ALL.iter().position(|other| *other == bug);
-        if place(self) >= place(Self::VectorsAreNotExchanged) {
+        if place(self) >= place(Self::LostDeviceStaysConnected) {
+            12
+        } else if place(self) >= place(Self::ResetIgnoresIommus) {
+            11
+        } else if place(self) >= place(Self::VectorsAreNotExchanged) {
             7
         } else if place(self) >= place(Self::DevicePageIsCached) {
             5
@@ -1571,7 +1713,11 @@ impl Pretend {
             }
         }
         let work = self.model.handle();
-        if self.model.thread(caller).unwrap().registers[format.number] != 0 {
+        let result = self.model.thread(caller).unwrap().registers[format.number];
+        if bug == Bug::KernelsDeviceIsConnected && result == Error::InvalidDevice.number() {
+            self.model.sabotage().thread(caller).registers[format.number] = 0;
+        }
+        if result != 0 {
             return work;
         }
         match (bug, number) {
@@ -1600,6 +1746,10 @@ impl Pretend {
                 self.model.act(&Deed::Save(*registers)).unwrap();
                 let mut change = self.model.sabotage();
                 change.thread(caller).registers[format.number] = 0;
+            }
+            (Bug::NewSpaceTakesNumbers, CONNECT_DEVICE) => {
+                let place = u16::try_from(second).unwrap();
+                self.model.sabotage().drop_numbers(place);
             }
             (Bug::TimerIsEarly, SET_TIMER) => {
                 let left = self.model.timer().map(|left| (left - 1).max(1));
@@ -1640,6 +1790,9 @@ impl Pretend {
             let mut after = self.model.clone();
             if self.has(Bug::ResetDoesNotWait) {
                 after.sabotage().drop_flush();
+            }
+            if self.has(Bug::ResetIgnoresIommus) {
+                after.sabotage().drop_device_flush();
             }
             let step = after.step(call);
             match step {
@@ -1719,8 +1872,8 @@ impl Kernel for Pretend {
         self.model.boot_interrupts(table);
     }
 
-    fn boot_ranges(&mut self, interrupts: u64, ports: u64) {
-        self.model.boot_ranges(interrupts, ports);
+    fn boot_ranges(&mut self, interrupts: u64, ports: u64, devices: u64) {
+        self.model.boot_ranges(interrupts, ports, devices);
     }
 
     fn find(&self, place: Place) -> Result<u64, Error> {
@@ -1786,7 +1939,26 @@ impl Kernel for Pretend {
     fn act(&mut self, deed: &Deed<u64>) -> Result<(), Error> {
         let before = self.model.clone();
         let current = before.current();
-        let result = self.model.act(deed);
+        let mut result = self.model.act(deed);
+        if self.has(Bug::DeviceBitsAreIgnored)
+            && result == Err(Error::InvalidAccess)
+            && let Deed::MapPage { page, space, .. } = *deed
+            && before
+                .cap(space)
+                .is_some_and(|cap| cap.kind == Kind::DeviceSpace)
+            && before.cap(page).is_some_and(|cap| !cap.device)
+        {
+            // It ignores what it cannot give instead of refusing.
+            let mut weaker = *deed;
+            if let Deed::MapPage {
+                access, combine, ..
+            } = &mut weaker
+            {
+                access.extra = false;
+                *combine = false;
+            }
+            result = self.model.act(&weaker);
+        }
         result?;
         self.spoil_messages(&before);
         let bug = |bug| self.manner == Manner::Buggy(bug);
@@ -1794,6 +1966,9 @@ impl Kernel for Pretend {
             Deed::Charge(_) => self.spoil_timer(&before),
             Deed::MapPage { page, .. } if bug(Bug::DevicePageIsCached) => {
                 self.model.sabotage().cache(page);
+            }
+            Deed::MapTable { table, .. } if bug(Bug::DeviceTableHasWrongLevel) => {
+                self.model.sabotage().raise_level(table);
             }
             Deed::Unmap { slot } if bug(Bug::UnmapKeepsContents) => {
                 let is_table = before.cap(slot).unwrap().kind == Kind::PageTable;
@@ -1838,7 +2013,7 @@ impl Kernel for Pretend {
         let caller = before.current();
         self.model.act(&Deed::Save(*registers)).unwrap();
         let number = registers[self.format.number];
-        if (NARROW..=SET_TIMER).contains(&number) {
+        if (NARROW..=SET_TIMER).contains(&number) || number == CONNECT_DEVICE {
             return self.device_call(&before, registers);
         }
         let hidden = self.has(Bug::MessagesHideSignals);
@@ -1958,7 +2133,20 @@ impl Kernel for Pretend {
     }
 
     fn take_flush(&mut self) -> bool {
-        self.model.take_flush()
+        let before = self.model.clone();
+        let had_to = self.model.take_flush();
+        if self.has(Bug::EndedDeviceKeepsNumbers) {
+            self.model.sabotage().keep_numbers(&before);
+        }
+        let lost = |place: &u16| !self.model.told().devices.contains_key(place);
+        if self.has(Bug::LostDeviceStaysConnected) && before.told().devices.keys().any(lost) {
+            self.model.sabotage().keep_told(&before);
+        }
+        had_to
+    }
+
+    fn told(&self) -> Told {
+        self.model.told().clone()
     }
 
     fn run(&mut self, call: &Found, steps: u32) -> (Result<Progress, Error>, u32) {

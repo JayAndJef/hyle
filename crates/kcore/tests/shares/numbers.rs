@@ -92,6 +92,8 @@ pub const FIRST_SLOT: u64 = 2;
 pub const SPACE: u64 = 3;
 pub const INTERRUPTS: u64 = 4;
 pub const PORTS: u64 = 5;
+/// The places of all devices.
+pub const DEVICES: u64 = 8;
 /// "Shares, for all numbers."
 pub const SHARES: u64 = 6;
 /// The Untyped from which everything is made.

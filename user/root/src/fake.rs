@@ -11,6 +11,10 @@
 //! the capabilities for a program: they have to be gone first. And a Page of device memory
 //! must be unmapped before it disappears.
 //!
+//! After [`Fake::add_iommu`], the kernel on paper limits what devices reach. This part is
+//! stricter too: a DeviceSpace, its PageTables and the table with the copies disappear only
+//! after the device has been disconnected.
+//!
 //! There is device memory only after [`Fake::add_devices`]. Its Pages have no contents here.
 //! The functions about them have `device` in their names, and all others are about RAM only.
 //!
@@ -41,7 +45,7 @@
 //! assert_eq!(fake.read(place, 0x1_1000), None);
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::vec;
 use std::vec::Vec;
@@ -50,13 +54,26 @@ use abi::{UntypedBlock, rights};
 use protocol::memory::{
     Access, DEVICE_END, DeviceAccess, MAX_PIECES, PAGE_SIZE, PIECE_PAGES, SHARED_PAGES_PER_TABLE,
 };
+use protocol::pci;
 
 use crate::machine::{
-    Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
+    Borrowed, Chunk, Contents, DeviceCopy, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
 
 /// The first address that the kernel refuses to map.
 const ADDRESS_END: u64 = 0x7fff_ffff_f000;
+
+/// The first address that the kernel refuses to map for a device.
+const DEVICE_SPACE_END: u64 = 1 << 39;
+
+/// The addresses to which devices write their interrupts. Nothing can be mapped there.
+const MESSAGES: core::ops::Range<u64> = 0xfee0_0000..0xfef0_0000;
+
+/// How many devices can be connected at once.
+const MAX_CONNECTED: usize = 64;
+
+/// The index behind the last slot that a CapTable of 16 KiB has for a copy.
+const COPY_SLOTS: u8 = u8::MAX;
 
 /// What a chunk is at the moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +82,8 @@ pub enum ChunkState {
     Free,
     /// It is the CapTable of this program.
     CapTable(Place),
+    /// It is the table for the second capabilities of a driver's Pages.
+    CopyTable,
     /// It is split.
     Split(Parts),
 }
@@ -89,6 +108,10 @@ pub enum Object {
         /// Which part of the range this is, from 0 on.
         number: u8,
     },
+    /// The addresses that a device can reach.
+    DeviceSpace,
+    /// A PageTable of the DeviceSpace in this block.
+    DeviceTable(Frame),
     /// Something that this module does not know, such as a Thread.
     Other,
 }
@@ -158,13 +181,45 @@ struct Space {
     block: Option<Frame>,
     /// Whether it has a CapTable.
     cap_table: bool,
-    /// Its PageTables by level and by the part of the address that leads to them.
-    tables: BTreeMap<(u32, u64), Frame>,
+    /// Its PageTables.
+    tables: Tables,
     /// Its Pages by address.
     pages: BTreeMap<u64, Mapping>,
     /// Its Pages of device memory by address.
     devices: BTreeMap<u64, DevicePage>,
 }
+
+/// A Page at an address of a device.
+#[derive(Clone, Copy, Debug)]
+struct DeviceMapping {
+    /// The Page.
+    frame: Frame,
+    /// The slot with the capability.
+    copy: DeviceCopy,
+}
+
+/// What is in a DeviceSpace.
+#[derive(Clone, Debug, Default)]
+struct DeviceSpace {
+    /// Its PageTables by level and by the part of the address that leads to them.
+    tables: Tables,
+    /// Its Pages by address.
+    pages: BTreeMap<u64, DeviceMapping>,
+}
+
+/// What the kernel knows about devices, if it uses an IOMMU.
+#[derive(Clone, Debug)]
+struct Iommu {
+    /// The devices that it refuses to limit.
+    refused: BTreeSet<pci::Place>,
+    /// The DeviceSpaces by their blocks.
+    spaces: BTreeMap<Frame, DeviceSpace>,
+    /// The devices that are connected, with the block of the DeviceSpace.
+    connected: BTreeMap<pci::Place, Frame>,
+}
+
+/// The PageTables of one space, by level and by the part of the address that leads to them.
+type Tables = BTreeMap<(u32, u64), Frame>;
 
 /// The kernel on paper.
 #[derive(Clone, Debug)]
@@ -181,6 +236,8 @@ pub struct Fake {
     device_nodes: BTreeMap<DeviceNode, DeviceUntyped>,
     /// The Pages of device memory.
     device_pages: BTreeMap<DevicePage, DeviceSlot>,
+    /// What it knows about devices that it limits.
+    iommu: Option<Iommu>,
     /// How many Pages the archive has.
     archive_pages: u32,
     /// How many actions there have been.
@@ -241,6 +298,7 @@ impl Fake {
             spaces: BTreeMap::new(),
             device_nodes: BTreeMap::new(),
             device_pages: BTreeMap::new(),
+            iommu: None,
             archive_pages,
             actions: 0,
         }
@@ -276,6 +334,36 @@ impl Fake {
             };
             self.device_nodes.insert(DeviceNode::Boot(index), node);
         }
+    }
+
+    /// Adds an IOMMU, which cannot limit these devices.
+    ///
+    /// # Panics
+    /// If there is one already.
+    pub fn add_iommu(&mut self, refused: &[pci::Place]) {
+        assert!(self.iommu.is_none(), "there is an IOMMU already");
+        self.iommu = Some(Iommu {
+            refused: refused.iter().copied().collect(),
+            spaces: BTreeMap::new(),
+            connected: BTreeMap::new(),
+        });
+    }
+
+    /// Returns all devices that are connected with a DeviceSpace.
+    pub fn connected(&self) -> impl Iterator<Item = pci::Place> + '_ {
+        let connected = self.iommu.iter().flat_map(|iommu| iommu.connected.keys());
+        connected.copied()
+    }
+
+    /// Returns every Page that a device reaches, with the address there. Without an IOMMU it
+    /// reaches all RAM, and this knows nothing about that.
+    pub fn reached(&self, device: pci::Place) -> impl Iterator<Item = (u64, Frame)> + '_ {
+        let space = self.iommu.as_ref().and_then(|iommu| {
+            let block = iommu.connected.get(&device)?;
+            iommu.spaces.get(block)
+        });
+        let pages = space.into_iter().flat_map(|space| &space.pages);
+        pages.map(|(&address, mapping)| (address, mapping.frame))
     }
 
     /// Returns which Page of a device a program has at this address, by the physical address of
@@ -358,6 +446,16 @@ impl Fake {
         pages
             .iter()
             .map(|(&at, page)| (at, page.frame, page.access))
+    }
+
+    /// Returns the places of all programs that can use this Page, with the address and the
+    /// access of each mapping.
+    pub fn users(&self, frame: Frame) -> impl Iterator<Item = (Place, u64, Access)> + '_ {
+        self.spaces.iter().flat_map(move |(&place, space)| {
+            let pages = space.pages.iter();
+            let pages = pages.filter(move |(_, mapping)| mapping.frame == frame);
+            pages.map(move |(&address, mapping)| (place, address, mapping.access))
+        })
     }
 
     /// Returns whether nothing is left of a program: no CapTable, AddressSpace, PageTable or
@@ -495,11 +593,7 @@ impl Fake {
             refuse(&format!("InvalidAddress: {address:#x}"));
         }
         let space = self.space(place);
-        let has = |level| {
-            let key = (level, table_index(level, address));
-            space.tables.contains_key(&key)
-        };
-        if !(1..=3).all(has) {
+        if !has_tables(&space.tables, address) {
             refuse(&format!("NoPageTable: {address:#x}"));
         }
         if space.pages.contains_key(&address) || space.devices.contains_key(&address) {
@@ -518,26 +612,66 @@ impl Fake {
         }
     }
 
-    /// Takes a PageTable out of the AddressSpace where it is mapped.
-    fn remove_table(&mut self, block: Frame, place: Place) {
-        let space = self.space_mut(place);
-        let found = space.tables.iter().find(|(_, table)| **table == block);
-        let Some((&(level, index), _)) = found else {
-            refuse("a PageTable that is mapped nowhere");
-        };
-        let is_used = if level == 1 {
-            let mut pages = space.pages.keys().chain(space.devices.keys());
-            pages.any(|&address| table_index(1, address) == index)
-        } else {
-            let mut tables = space.tables.keys();
-            tables.any(|&(lower, below)| lower + 1 == level && below >> 9 == index)
-        };
-        assert!(
-            !is_used,
-            "something is still mapped in the PageTable {block:?} of level {level}"
-        );
-        space.tables.remove(&(level, index));
+    /// Returns what the kernel knows about devices.
+    fn iommu(&mut self) -> &mut Iommu {
+        match &mut self.iommu {
+            Some(iommu) => iommu,
+            None => refuse("NoIommu"),
+        }
     }
+
+    /// Returns a DeviceSpace, to change it.
+    fn device_space(&mut self, block: Frame) -> &mut DeviceSpace {
+        match self.iommu().spaces.get_mut(&block) {
+            Some(space) => space,
+            None => refuse(&format!("WrongKind: {block:?} is no DeviceSpace")),
+        }
+    }
+
+    /// Makes sure that no device can reach anything through a DeviceSpace.
+    fn needs_no_device(&mut self, space: Frame) {
+        let mut connected = self.iommu().connected.iter();
+        let user = connected.find(|(_, block)| **block == space);
+        assert!(
+            user.is_none(),
+            "{user:?} still reaches what is mapped there"
+        );
+    }
+}
+
+/// Puts a PageTable at the next free level for an address.
+fn add_table(tables: &mut Tables, block: Frame, address: u64) {
+    let key = |level| (level, table_index(level, address));
+    let mut levels = [3, 2, 1].into_iter();
+    match levels.find(|&level| !tables.contains_key(&key(level))) {
+        Some(level) => tables.insert(key(level), block),
+        None => refuse("AddressInUse: all three PageTables exist"),
+    };
+}
+
+/// Returns whether all three PageTables for an address are there.
+fn has_tables(tables: &Tables, address: u64) -> bool {
+    let has = |level| tables.contains_key(&(level, table_index(level, address)));
+    (1..=3).all(has)
+}
+
+/// Takes out a PageTable. `pages` are the addresses where something is mapped.
+fn remove_table<'p>(tables: &mut Tables, block: Frame, mut pages: impl Iterator<Item = &'p u64>) {
+    let found = tables.iter().find(|(_, table)| **table == block);
+    let Some((&(level, index), _)) = found else {
+        refuse("a PageTable that is mapped nowhere");
+    };
+    let is_used = if level == 1 {
+        pages.any(|&address| table_index(1, address) == index)
+    } else {
+        let mut tables = tables.keys();
+        tables.any(|&(lower, below)| lower + 1 == level && below >> 9 == index)
+    };
+    assert!(
+        !is_used,
+        "something is still mapped in the PageTable {block:?} of level {level}"
+    );
+    tables.remove(&(level, index));
 }
 
 impl Machine for Fake {
@@ -555,6 +689,20 @@ impl Machine for Fake {
         match old {
             ChunkState::Free => refuse(&format!("{chunk:?} is free already")),
             ChunkState::CapTable(place) => self.space_mut(place).cap_table = false,
+            ChunkState::CopyTable => {
+                let spaces = self.iommu().spaces.iter();
+                let has_copy = |space: &DeviceSpace| {
+                    let mut pages = space.pages.values();
+                    pages.any(|mapping| mapping.copy.table == chunk)
+                };
+                let used = spaces.filter(|(_, space)| has_copy(space));
+                let used: Vec<Frame> = used.map(|(block, _)| *block).collect();
+                for block in used {
+                    self.needs_no_device(block);
+                    let pages = &mut self.device_space(block).pages;
+                    pages.retain(|_, mapping| mapping.copy.table != chunk);
+                }
+            }
             ChunkState::Split(_) => {
                 let used = self.objects.keys().find(|block| block.0 / 4 == chunk.0);
                 assert_eq!(used, None, "a block of {chunk:?} is still in use");
@@ -573,6 +721,23 @@ impl Machine for Fake {
                 for space in self.spaces.values_mut() {
                     space.pages.retain(|_, page| page.frame != block);
                 }
+                let iommu = self.iommu.iter_mut();
+                for space in iommu.flat_map(|iommu| iommu.spaces.values_mut()) {
+                    space.pages.retain(|_, page| page.frame != block);
+                }
+            }
+            Some(Object::DeviceSpace) => {
+                self.needs_no_device(block);
+                let space = self.iommu().spaces.remove(&block).unwrap_or_default();
+                assert!(
+                    space.tables.is_empty(),
+                    "something is still mapped in the DeviceSpace {block:?}"
+                );
+            }
+            Some(Object::DeviceTable(space)) => {
+                self.needs_no_device(space);
+                let space = self.device_space(space);
+                remove_table(&mut space.tables, block, space.pages.keys());
             }
             Some(Object::AddressSpace(place)) => {
                 let space = self.space_mut(place);
@@ -582,7 +747,11 @@ impl Machine for Fake {
                     "something is still mapped in the AddressSpace of {place:?}"
                 );
             }
-            Some(Object::PageTable(place)) => self.remove_table(block, place),
+            Some(Object::PageTable(place)) => {
+                let space = self.space_mut(place);
+                let pages = space.pages.keys().chain(space.devices.keys());
+                remove_table(&mut space.tables, block, pages);
+            }
             Some(Object::KeptTable(place)) => {
                 let space = self.space_mut(place);
                 space.kept_table = None;
@@ -659,12 +828,7 @@ impl Machine for Fake {
         if space.block.is_none() {
             refuse(&format!("{place:?} has no AddressSpace"));
         }
-        let key = |level| (level, table_index(level, address));
-        let mut levels = [3, 2, 1].into_iter();
-        match levels.find(|&level| !space.tables.contains_key(&key(level))) {
-            Some(level) => space.tables.insert(key(level), block),
-            None => refuse("AddressInUse: all three PageTables exist"),
-        };
+        add_table(&mut space.tables, block, address);
     }
 
     fn map_page(&mut self, page: Frame, place: Place, address: u64, access: Access) {
@@ -807,6 +971,89 @@ impl Machine for Fake {
             refuse(&format!("{page:?} is mapped nowhere"))
         };
         self.space_mut(place).devices.remove(&address);
+        self.actions += 1;
+    }
+
+    fn has_iommu(&self) -> bool {
+        self.iommu.is_some()
+    }
+
+    fn can_limit(&self, device: pci::Place) -> bool {
+        match &self.iommu {
+            Some(iommu) => !iommu.refused.contains(&device),
+            None => refuse("NoIommu"),
+        }
+    }
+
+    fn make_copy_table(&mut self, chunk: Chunk) {
+        self.iommu();
+        let state = self.chunk(chunk);
+        if *state != ChunkState::Free {
+            refuse(&format!("{chunk:?} is {state:?}"));
+        }
+        *state = ChunkState::CopyTable;
+        self.actions += 1;
+    }
+
+    fn make_device_space(&mut self, block: Frame) {
+        self.make(block, Parts::Halves, Object::DeviceSpace);
+        self.iommu().spaces.insert(block, DeviceSpace::default());
+    }
+
+    fn map_device_table(&mut self, block: Frame, space: Frame, address: u64) {
+        self.make(block, Parts::Halves, Object::DeviceTable(space));
+        if address >= DEVICE_SPACE_END {
+            refuse(&format!("InvalidAddress: {address:#x}"));
+        }
+        add_table(&mut self.device_space(space).tables, block, address);
+    }
+
+    fn connect_device(&mut self, device: pci::Place, space: Frame) {
+        self.device_space(space);
+        let iommu = self.iommu();
+        if iommu.refused.contains(&device) {
+            refuse(&format!("InvalidDevice: {device:?}"));
+        }
+        // The kernel would replace it. But the notes are wrong then.
+        let old = iommu.connected.insert(device, space);
+        assert_eq!(old, None, "{device:?} is connected already");
+        if iommu.connected.len() > MAX_CONNECTED {
+            refuse("TooManyDevices");
+        }
+        self.actions += 1;
+    }
+
+    fn disconnect_device(&mut self, device: pci::Place) {
+        // The kernel would do nothing. But the notes are wrong then.
+        let old = self.iommu().connected.remove(&device);
+        assert!(old.is_some(), "{device:?} is not connected");
+        self.actions += 1;
+    }
+
+    fn map_for_device(&mut self, page: Frame, copy: DeviceCopy, space: Frame, address: u64) {
+        if self.object(page) != Some(Object::Page) {
+            refuse(&format!("{page:?} is no Page"));
+        }
+        if *self.chunk(copy.table) != ChunkState::CopyTable || copy.index == COPY_SLOTS {
+            refuse(&format!("EmptySlot: there is no slot for {copy:?}"));
+        }
+        let mut spaces = self.iommu().spaces.values();
+        let is_used = |space: &DeviceSpace| space.pages.values().any(|old| old.copy == copy);
+        if spaces.any(is_used) {
+            refuse(&format!("SlotInUse: {copy:?}"));
+        }
+        let is_valid = address.is_multiple_of(PAGE_SIZE) && address < DEVICE_SPACE_END;
+        if !is_valid || MESSAGES.contains(&address) {
+            refuse(&format!("InvalidAddress: {address:#x}"));
+        }
+        let space = self.device_space(space);
+        if !has_tables(&space.tables, address) {
+            refuse(&format!("NoPageTable: {address:#x}"));
+        }
+        let mapping = DeviceMapping { frame: page, copy };
+        if space.pages.insert(address, mapping).is_some() {
+            refuse(&format!("AddressInUse: {address:#x}"));
+        }
         self.actions += 1;
     }
 }

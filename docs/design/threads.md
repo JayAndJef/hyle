@@ -11,9 +11,9 @@ This page says how the kernel does what [Threads](../spec/threads.md) and [Addre
 1. The assembly code saves the program's registers on the kernel stack.
 2. The kernel copies them into the current Thread: `save_registers`. If the instruction address is not one that programs can have, it stores one that is never mapped instead. `iretq` would fault in the kernel otherwise.
 3. It reads [the clock](#the-clock), once for the whole entry, and tells `kcore` what time it is: `advance`. The current Thread pays for the time since the last entry. This only takes the time from its turn and its [share](processor-time.md#counting), and can begin a period. It comes before the next step, because a Thread that starts to wait there would get its time for nothing. If the time is over that a program has [asked for](devices.md#the-timer), it also gets its signal here.
-4. It handles the cause, as the table below says. If a whole turn of 10 ms has passed since it last did so, it then calls `sweep` for one budget of steps. This cannot be left to the end of a turn: there is none if every Thread gives up its turn early.
+4. It handles the cause, as the table below says. If a whole turn of 10 ms has passed since it last did so, it then calls `sweep` for one budget of steps, and looks for [accesses of devices that were blocked](iommu.md#reports-about-blocked-accesses). This cannot be left to the end of a turn: there is none if every Thread gives up its turn early.
 5. It asks who runs now: `schedule`. This also ends the turn of a Thread that has used it up. Without an answer, the kernel calls `sweep` until there is one, because that can wake a Thread. If nothing is left to empty, it [waits for an interrupt](devices.md#waiting-for-interrupts), or stops if none is connected that can come.
-6. It exchanges the [vector registers](#vector-registers), if another Thread runs now than the one they belong to. Then it gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
+6. It exchanges the [vector registers](#vector-registers), if another Thread runs now than the one they belong to. Then it [tells the IOMMUs](iommu.md#when-the-kernel-tells-them-and-how-it-waits) what has changed, if there are any. It gets the Thread's address space, and then always calls `take_flush`. If the answer is yes, or if another address space is loaded, it loads the Thread's. Nothing may use the `Core` between the question and the loading.
 7. It asks for the `deadline`, which is [the end of the Thread's turn, a moment of its share](processor-time.md#counting), or the end of the time that a program has asked for. It sets [the timer](#the-timer) only if that would fire later. The time that the kernel has taken since step 3 is charged at the next entry, to the Thread that runs now. Otherwise two Threads that only wake each other would get most of their time for nothing.
 8. It clears `ds`, `es`, `fs` and `gs`, sets the bases of the last two to those of the Thread, copies the Thread's registers to the stack, and returns to the program.
 
@@ -77,7 +77,7 @@ The current Thread is in no queue. When a Thread dies, `start_dying` takes it ou
 
 A PageTable or AddressSpace is 8 KiB. Entry `i` is the 64-bit number at byte `8 × i`. Its **back link** is at byte `4,096 + 8 × i`: 0 if the entry is empty, the slot of the capability that is mapped there, stored like the links of a slot, or all ones if the entry was made at boot.
 
-The capability for a mapped Page or PageTable stores the address of its entry in its third word, plus 1. So:
+The capability for a mapped Page or PageTable stores the address of its entry in its third word, plus 1 if the processor reads this entry, or plus 2 if [an IOMMU does](iommu.md#tables-for-devices). So:
 
 ```text
 slot 60: Page 0x5000, mapped at 0x8a018 ----> 0x8a018: 0x5000 + access bits
@@ -106,6 +106,8 @@ slot 60: Page 0x5000, mapped at 0x8a018 ----> 0x8a018: 0x5000 + access bits
 The processor remembers translations it has used (in its TLB), and also tables on the way to them. `kcore` sets a flag whenever it clears an entry, or finishes an AddressSpace. The kernel asks for it with `take_flush` before it returns to any program, and then loads the address space again. That forgets all translations, because the kernel uses neither global pages nor address space numbers (PCID). Filling an empty entry needs nothing, because the processor does not remember that an entry was empty.
 
 **RAM is not reused before that.** The processor may write to a table it still remembers, to mark an entry as used. So a run of `retype` does not clear RAM while the flag is set. It ends with `Unfinished`, the kernel removes the old translations, and the next run continues. So whoever repeats an unfinished call must call `take_flush` in between, or a `retype` never gets further. Tests must do the same.
+
+**The IOMMUs remember translations too,** and have [a flag of their own](iommu.md#what-an-iommu-may-still-remember). A `retype` waits for both.
 
 ## Vector registers
 
@@ -161,6 +163,8 @@ pub const PROGRAM_END: u64 = 0x7fff_ffff_f000;
 #[derive(Clone, Copy)]
 pub struct Machine {
     pub tables: TableFormat,
+    /// How the entries look that an IOMMU reads.
+    pub device_tables: DeviceFormat,
     pub registers: RegisterFormat,
     /// How often the kernel's clock ticks in one second: from 10,000 to 10,000 million.
     pub ticks_per_second: u64,
@@ -215,10 +219,14 @@ pub enum ThreadSize { Small, Large }
 pub enum Cap {
     // ...
     Thread { object: PhysAddr, size: ThreadSize },
-    PageTable { object: PhysAddr, mapped: Option<PhysAddr> },
+    PageTable { object: PhysAddr, mapped: Option<Mapping> },
     AddressSpace { object: PhysAddr },
-    Page { object: PhysAddr, rights: Rights, device: bool, mapped: Option<PhysAddr> },
+    DeviceSpace { object: PhysAddr },
+    Page { object: PhysAddr, rights: Rights, device: bool, mapped: Option<Mapping> },
 }
+/// Where a capability is mapped, and who reads the entry there.
+pub struct Mapping { pub entry: PhysAddr, pub reader: Reader }
+pub enum Reader { Processor, Iommu }
 
 // kcore::thread
 pub struct Priority(/* 0 to 63 */);

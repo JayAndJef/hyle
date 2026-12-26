@@ -6,13 +6,13 @@
 use abi::{BootInfo, COMBINE, SlotName, object, rights};
 use protocol::memory::{Access, DeviceAccess};
 use protocol::programs::{
-    Amount, INTERRUPT_SLOTS, Interrupt, ObjectKind, PORTS_SLOT, PortRange, ROOT_SLOT, ROOT_TIME,
-    StartAddress,
+    Amount, INTERRUPT_SLOTS, Interrupt, MessageInterrupt, ObjectKind, PORTS_SLOT, PortRange,
+    ROOT_SLOT, ROOT_TIME, StartAddress,
 };
-use protocol::{Badge, ProgramNumber, ThreadNumber};
+use protocol::{Badge, ProgramNumber, ThreadNumber, pci};
 use root::frames::{Run, address_of};
 use root::machine::{
-    Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
+    Borrowed, Chunk, Contents, DeviceCopy, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
 use root::program_machine::{
     CannotSignal, Capability, Connection, NewThread, ProgramMachine, ShareNumber,
@@ -32,6 +32,9 @@ const PAGE: usize = 4096;
 /// The capability for all shares of the processor's time.
 const SHARES: SlotName = SlotName::own(BootInfo::SHARES);
 
+/// The capability for the places of all devices.
+const DEVICES: SlotName = SlotName::own(BootInfo::DEVICES);
+
 /// The kernel.
 pub struct Real {
     /// The archive.
@@ -44,6 +47,8 @@ pub struct Real {
     untypeds: u32,
     /// Where the chunks lie.
     runs: &'static [Run],
+    /// Whether the kernel uses an IOMMU.
+    has_iommu: bool,
 }
 
 /// Stops the root program if the kernel has refused a call.
@@ -69,7 +74,13 @@ pub fn slot_of(capability: Capability) -> SlotName {
 
 impl Real {
     /// Finds out what the processor can do.
-    pub fn new(archive: &'static [u8], rooms: Rooms, untypeds: u32, runs: &'static [Run]) -> Self {
+    pub fn new(
+        archive: &'static [u8],
+        rooms: Rooms,
+        untypeds: u32,
+        runs: &'static [Run],
+        has_iommu: bool,
+    ) -> Self {
         // The kernel looks at the size before it looks at the slots. This one is empty, so
         // the call never makes anything.
         let result = kernel::retype(TEMPORARY, object::THREAD, 12, 1, ARRIVED);
@@ -79,6 +90,7 @@ impl Real {
             rooms,
             untypeds,
             runs,
+            has_iommu,
         }
     }
 
@@ -268,6 +280,54 @@ impl Machine for Real {
     fn unmap_device(&mut self, page: DevicePage) {
         must(kernel::unmap(slots::device_page(page)));
     }
+
+    fn has_iommu(&self) -> bool {
+        self.has_iommu
+    }
+
+    fn can_limit(&self, device: pci::Place) -> bool {
+        // The kernel looks at the device before it looks at the slot. This one is empty, so the
+        // call never changes anything.
+        match kernel::connect_device(DEVICES, device.0.into(), TEMPORARY.raw()) {
+            Err(abi::Error::EmptySlot) => true,
+            result => {
+                assert_eq!(result, Err(abi::Error::InvalidDevice), "a wrong answer");
+                false
+            }
+        }
+    }
+
+    fn make_copy_table(&mut self, chunk: Chunk) {
+        let target = self.rooms.copy_table(chunk);
+        let source = slots::chunk(chunk);
+        must(kernel::retype(source, object::CAP_TABLE, 14, 1, target));
+    }
+
+    fn make_device_space(&mut self, block: Frame) {
+        make(block, object::DEVICE_SPACE, 0, slots::made(block));
+    }
+
+    fn map_device_table(&mut self, block: Frame, space: Frame, address: u64) {
+        let table = slots::made(block);
+        make(block, object::PAGE_TABLE, 0, table);
+        must(kernel::map_table(table, slots::made(space), address));
+    }
+
+    fn connect_device(&mut self, device: pci::Place, space: Frame) {
+        let space = slots::made(space).raw();
+        must(kernel::connect_device(DEVICES, device.0.into(), space));
+    }
+
+    fn disconnect_device(&mut self, device: pci::Place) {
+        must(kernel::connect_device(DEVICES, device.0.into(), 0));
+    }
+
+    fn map_for_device(&mut self, page: Frame, copy: DeviceCopy, space: Frame, address: u64) {
+        let access = rights::READ | rights::WRITE;
+        let copy = self.rooms.device_copy(copy);
+        must(kernel::copy(slots::made(page), copy, access, 0));
+        must(kernel::map_page(copy, slots::made(space), address, access));
+    }
 }
 
 impl ProgramMachine for Real {
@@ -335,6 +395,14 @@ impl ProgramMachine for Real {
 
     fn take_interrupt(&mut self, place: Place, index: usize) {
         take_back(slots::interrupt(place, index));
+    }
+
+    fn interrupt_message(&mut self, interrupt: MessageInterrupt, device: pci::Place) -> (u64, u64) {
+        let all = SlotName::own(BootInfo::INTERRUPTS);
+        let number = interrupt.get().get();
+        let message = kernel::message_of(all, number, DEVICES, device.0.into());
+        must(message.map(drop));
+        message.unwrap_or_default()
     }
 
     fn set_share(&mut self, share: ShareNumber, amount: Amount) {

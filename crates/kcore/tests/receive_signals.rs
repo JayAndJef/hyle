@@ -344,8 +344,8 @@ impl Os {
         let pool = slot(&core, POOL);
         core.boot_untyped(pool, PhysAddr::new(POOL_START), bits(16), false);
         core.boot_interrupts(PhysAddr::new(CONNECTIONS), sources());
-        let (interrupts, ports) = (slot(&core, INTERRUPTS), slot(&core, 5));
-        core.boot_ranges(interrupts, ports);
+        let [interrupts, ports, devices] = [INTERRUPTS, 5, 7].map(|index| slot(&core, index));
+        core.boot_ranges(interrupts, ports, devices);
         core.attach(thread, 1, table).unwrap();
         core.attach(thread, 2, space).unwrap();
         core.boot_start(thread, Priority::HIGHEST).unwrap();

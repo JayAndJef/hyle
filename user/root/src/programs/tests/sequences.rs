@@ -12,14 +12,14 @@ use std::vec::Vec;
 
 use proptest::prelude::*;
 use protocol::memory::{ARCHIVE_START, Access, CHOICE_START, PAGE_SIZE, STACK_START};
-use protocol::programs::{Permission, Request};
+use protocol::programs::{DEVICE_COST, Permission, Request};
 use protocol::{Badge, Message, Name, TypedRequest};
 
 use super::model::{Model, Rest};
 use super::subject::{Arrived, Computer, Subject};
 use super::{EXIT, LISTEN, World, allow, begin, computer, connect, connect_later, create};
 use super::{
-    allow_device_pages, allow_inspect, device_is_off, give_share, library, number, offer, set_name,
+    allow_inspect, device_is_off, give_device_at, give_share, library, number, offer, set_name,
 };
 use super::{stop, unwatch, wait, watch};
 use protocol::programs::ObjectKind;
@@ -69,8 +69,10 @@ enum What {
     MapDevice,
     /// `unmap` for a part of a device range.
     UnmapDevice,
-    /// `allow_device_pages`, once or twice.
-    AllowDevicePages,
+    /// `give_device`, once or twice.
+    GiveDevice,
+    /// `interrupt_message` for an interrupt of the driver, or for another one.
+    InterruptMessage,
     /// `device_pages`, for a program with the permission. Sometimes it also tries to copy them.
     DevicePages,
     /// `device_pages` and `unmap`, up to 70 times.
@@ -161,7 +163,8 @@ pub(super) fn steps(
         4 => Just(What::GiveMemory),
         8 => Just(What::MapDevice),
         2 => Just(What::UnmapDevice),
-        2 => Just(What::AllowDevicePages),
+        3 => Just(What::GiveDevice),
+        3 => Just(What::InterruptMessage),
         8 => Just(What::DevicePages),
         1 => Just(What::ManyDevicePages),
         3 => Just(What::UnmapDevicePages),
@@ -252,6 +255,14 @@ fn near(dice: u8) -> u64 {
 }
 
 /// An access that `map` allows.
+/// The device that an IOMMU cannot limit, if there is one.
+const REFUSED: &[u16] = &[0x20];
+
+/// Picks where a device is. There are only a few, so that two programs often want the same one.
+fn device_of(dice: u8) -> u16 {
+    [0, 0x18, 0x19, 0x20, 0x100, 0x7fff, 0x8000, 0xffff][usize::from(dice / 8 % 8)]
+}
+
 fn access(dice: u8) -> u64 {
     [3, 3, 1, 5][usize::from(dice % 4)]
 }
@@ -407,8 +418,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Picks a program with the permission for RAM for a device: one that runs, or one that does
-    /// not.
+    /// Picks a program with a device: one that runs, or one that does not.
     fn driver(&self, dice: u8, is_running: bool) -> Option<u64> {
         let running = self.model.running();
         let mut drivers: Vec<u64> = self.model.drivers.keys().copied().collect();
@@ -456,7 +466,7 @@ impl<'a> Run<'a> {
                 What::Fill
                 | What::GivePorts
                 | What::GiveInterrupts
-                | What::AllowDevicePages
+                | What::GiveDevice
                 | What::GiveShare => self.new_children(*who).next().is_some(),
                 What::Allow | What::Begin | What::Stop | What::Wait | What::WaitAny => {
                     !self.model.children(*who).is_empty()
@@ -721,7 +731,7 @@ impl<'a> Run<'a> {
             }
             What::GiveInterrupts => {
                 let child = self.child_of(who, first, Some(false));
-                let numbers = [0, 1, 4, 12, 16, 176, 177];
+                let numbers = [0, 1, 12, 128, 175, 176, 177];
                 for index in 0..=fourth % 6 {
                     // With 0, it is the same number each time.
                     let number = numbers[usize::from(second % 7 + index * (third % 3)) % 7];
@@ -752,8 +762,11 @@ impl<'a> Run<'a> {
                 if !fourth.is_multiple_of(3) {
                     self.ask(1, &give_share(created, 1 + u64::from(second)));
                 }
+                if third % 8 < 5 {
+                    self.words(1, 0x2_0021, [created, 128 + u64::from(third % 3), 0, 0]);
+                }
                 if !second.is_multiple_of(4) {
-                    self.ask(1, &allow_device_pages(created));
+                    self.ask(1, &give_device_at(created, device_of(third)));
                 }
                 let what = PERMISSIONS[usize::from(fourth / 5 % 3)];
                 self.ask(
@@ -791,12 +804,23 @@ impl<'a> Run<'a> {
                     self.map_device_at(who, physical, pages, 0);
                 }
             }
-            What::AllowDevicePages => {
+            What::InterruptMessage => {
+                let driver = self.driver(first / 8, true);
+                let who = driver.filter(|_| !first.is_multiple_of(8)).unwrap_or(who);
+                let own = self.model.programs.get(&who);
+                let own = own.map_or(&[][..], |own| &own.interrupts);
+                let number = match usize::from(second / 4).checked_rem(own.len()) {
+                    Some(index) if !second.is_multiple_of(4) => own[index],
+                    _ => [1, 127, 128, 130, 175, 176][usize::from(third % 6)],
+                };
+                self.words(who, 0x2_0031, [number, 0, 0, 0]);
+            }
+            What::GiveDevice => {
                 // Others than `init` cannot do it.
                 let who = if first.is_multiple_of(4) { who } else { 1 };
                 let child = self.child_of(who, second, Some(false));
                 for _ in 0..=third % 2 {
-                    self.ask(who, &allow_device_pages(child));
+                    self.ask(who, &give_device_at(child, device_of(fourth)));
                 }
             }
             What::DevicePages => {
@@ -837,7 +861,7 @@ impl<'a> Run<'a> {
                 let Some(who) = self.driver(first, true) else {
                     return;
                 };
-                let ranges = self.model.drivers[&who].iter();
+                let ranges = self.model.drivers[&who].ranges.iter();
                 let ranges: Vec<_> = ranges.filter(|lent| lent.is_mapped).collect();
                 let index = usize::from(second).checked_rem(ranges.len());
                 let Some(lent) = index.map(|index| *ranges[index]) else {
@@ -847,7 +871,8 @@ impl<'a> Run<'a> {
                 let address = lent.address + page * PAGE_SIZE;
                 self.words(who, 0x1_0011, [address, 1, 0, 0]);
                 if fourth.is_multiple_of(2) {
-                    // Its device can still use the old Pages, so these are others.
+                    // If its device is not limited, that can still use the old Pages, so these are
+                    // others.
                     self.device_pages(who, lent.pages, lent.address);
                 }
             }
@@ -869,11 +894,11 @@ impl<'a> Run<'a> {
             What::ManyDrivers => {
                 for _ in 0..17 {
                     let before = self.model.next;
-                    self.ask(1, &create(80, 0));
+                    self.ask(1, &create(80 + DEVICE_COST, 0));
                     if self.model.next == before {
                         break;
                     }
-                    self.ask(1, &allow_device_pages(before));
+                    self.ask(1, &give_device_at(before, device_of(first)));
                     self.ask(1, &stop(before));
                     self.settle();
                     self.ask(1, &wait(before));
@@ -1207,6 +1232,7 @@ impl<'a> Run<'a> {
         assert!(self.model.programs.is_empty());
         let seen = self.world.seen();
         assert!(seen.devices.is_empty(), "a device is still mapped");
+        assert!(seen.reached.is_empty(), "a device still reaches RAM");
         assert_eq!(seen.device_pieces, 0, "a piece is lost");
         self.world.is_checked = true;
         self.world.check(true);
@@ -1245,10 +1271,10 @@ fn cases(default: u32) -> ProptestConfig {
 }
 
 /// A small computer: with RAM for 4 to 24 programs. Half of them have fewer places than the page
-/// says, because otherwise the limits nearly always run out first.
+/// says, because otherwise the limits nearly always run out first. Half of them have an IOMMU.
 pub(super) fn small_computer() -> impl Strategy<Value = Computer> {
-    (4_u64..25, 0_u64..80, 0_u64..12, any::<[bool; 2]>()).prop_map(
-        |(places, more, less, [avx512, is_narrow])| {
+    (4_u64..25, 0_u64..80, 0_u64..12, any::<[bool; 3]>()).prop_map(
+        |(places, more, less, [avx512, is_narrow, has_iommu])| {
             let given = places * 80 + more;
             // The root program keeps up to 10 % for itself.
             let pages = (given - given * less / 100).next_multiple_of(4) + 4;
@@ -1256,6 +1282,7 @@ pub(super) fn small_computer() -> impl Strategy<Value = Computer> {
             Computer {
                 avx512,
                 places: if is_narrow { places / 2 + 1 } else { places },
+                iommu: has_iommu.then_some(REFUSED),
                 ..computer
             }
         },
@@ -1323,8 +1350,13 @@ proptest! {
         steps in steps(1..200, 120),
         chunks in 60_u64..250,
         avx512: bool,
+        has_iommu: bool,
     ) {
-        let computer = Computer { avx512, ..computer(4 * chunks, 4 * chunks + chunks / 2) };
+        let computer = Computer {
+            avx512,
+            iommu: has_iommu.then_some(REFUSED),
+            ..computer(4 * chunks, 4 * chunks + chunks / 2)
+        };
         library::with(computer, |subject| run(subject, computer, &steps));
     }
 }

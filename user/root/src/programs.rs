@@ -558,17 +558,10 @@ impl<'a> Programs<'a> {
                     area: self.computer.pci,
                 }
             }
-            Request::AllowDevicePages { program } => {
-                let place = self.table.new_child(caller, program)?;
-                self.table.needs_init(caller)?;
-                let number = self.table.caller(place)?.number;
-                outside.memory.allow_device_pages(place, number)?;
-                Answer::AllowDevicePages
-            }
             Request::DeviceIsOff { program } => {
                 self.table.needs_init(caller)?;
                 // Its memory is free a little before it has ended.
-                if self.table.is_ending(program) && outside.memory.has_device_pages(program) {
+                if self.table.is_ending(program) && outside.memory.has_driver(program) {
                     return Err(Error::NotAllowed);
                 }
                 Answer::DeviceIsOff {
@@ -584,6 +577,27 @@ impl<'a> Programs<'a> {
             Request::TimeOf { program } => Answer::TimeOf {
                 time: self.time_of(outside.machine, caller, program)?,
             },
+            Request::GiveDevice {
+                program,
+                place: device,
+            } => {
+                let place = self.table.new_child(caller, program)?;
+                self.table.needs_init(caller)?;
+                let number = self.table.caller(place)?.number;
+                let is_ending = |number| self.table.is_ending(number);
+                let (memory, machine) = (&mut *outside.memory, &mut *outside.machine);
+                Answer::GiveDevice {
+                    is_limited: memory.give_device(machine, place, number, device, is_ending)?,
+                }
+            }
+            Request::InterruptMessage { interrupt } => {
+                let device = outside.memory.device(caller).ok_or(Error::NotAllowed)?;
+                if !self.table.caller(caller)?.has_interrupt(interrupt.get()) {
+                    return Err(Error::NotAllowed);
+                }
+                let (address, value) = outside.machine.interrupt_message(interrupt, device);
+                Answer::InterruptMessage { address, value }
+            }
         };
         Ok(Some(answer.into()))
     }

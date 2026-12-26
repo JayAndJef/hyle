@@ -8,6 +8,7 @@ use core::fmt;
 use kcore::acpi::{self, Controllers, PciArea, Root};
 use kcore::addr::PhysAddr;
 use kcore::boot::BootError;
+use kcore::iommu::{dmar, ivrs};
 
 use crate::bootloader::Answers;
 
@@ -22,6 +23,19 @@ pub struct Firmware {
     pub controllers: Controllers,
     /// Where the settings of the PCI devices are, if it says that.
     pub pci: Option<PciArea>,
+}
+
+/// The firmware's tables that describe IOMMUs, if it has them. They lie in RAM that only
+/// the bootloader's page tables map.
+#[derive(Clone, Copy, Default)]
+pub struct IommuTables<'a> {
+    /// The one about the IOMMUs of AMD.
+    pub amd: Option<&'a [u8]>,
+    /// The one about those of Intel.
+    pub intel: Option<&'a [u8]>,
+    /// Whether another table names several groups of PCI buses. The IOMMUs know the places of
+    /// only one.
+    pub has_other_groups: bool,
 }
 
 /// Why the kernel cannot use the firmware's tables.
@@ -48,11 +62,12 @@ impl From<BootError> for Problem {
     }
 }
 
-/// Reads the firmware's tables.
+/// Reads the firmware's tables. Only finds those about IOMMUs, because they are no reason
+/// not to start, whatever they say.
 ///
 /// # Errors
 /// If a table that the kernel needs is missing or damaged.
-pub fn read(answers: &Answers<'_>) -> Result<Firmware, Problem> {
+pub fn read<'a>(answers: &Answers<'a>) -> Result<(Firmware, IommuTables<'a>), Problem> {
     let missing = Problem::Missing;
     let root = answers
         .firmware
@@ -67,6 +82,7 @@ pub fn read(answers: &Answers<'_>) -> Result<Firmware, Problem> {
     root_table.check_list(list)?;
     let mut index = 0;
     let (mut controllers, mut pci) = (None, None);
+    let mut iommus = IommuTables::default();
     while let Some(address) = acpi::list_entry(list, root_table.is_wide, index) {
         index += 1;
         // Real firmware has empty and wrong entries in this list. They are no reason
@@ -77,18 +93,28 @@ pub fn read(answers: &Answers<'_>) -> Result<Firmware, Problem> {
         if controllers.is_none() && acpi::is_madt(table) {
             controllers = Some(Controllers::new(table)?);
         }
-        if pci.is_none() && acpi::is_mcfg(table) {
-            pci = PciArea::new(table);
+        if acpi::is_mcfg(table) {
+            iommus.has_other_groups |= PciArea::has_other_groups(table);
+            if pci.is_none() {
+                pci = PciArea::new(table);
+            }
+        }
+        if iommus.amd.is_none() && ivrs::is_ivrs(table) {
+            iommus.amd = Some(table);
+        }
+        if iommus.intel.is_none() && dmar::is_dmar(table) {
+            iommus.intel = Some(table);
         }
     }
     let controllers = controllers.ok_or(missing(
         "the firmware does not describe the interrupt controllers",
     ))?;
-    Ok(Firmware {
+    let firmware = Firmware {
         root,
         controllers,
         pci,
-    })
+    };
+    Ok((firmware, iommus))
 }
 
 /// Returns the bytes of the table at this address, header included.

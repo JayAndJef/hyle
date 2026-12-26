@@ -47,7 +47,7 @@ impl Model {
         // the 0 first, so it is there while the Thread waits.
         self.put(caller, format.number, 0);
         let result = match registers[format.number] {
-            number @ 22..=28 => self.device_call(caller, number),
+            number @ (22..=28 | 32) => self.device_call(caller, number),
             number => self.message_call(caller, number).map(|()| None),
         };
         result.unwrap_or_else(|error| {

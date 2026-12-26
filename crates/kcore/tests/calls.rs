@@ -64,6 +64,7 @@ const NARROW: u64 = 22;
 const BIND: u64 = 23;
 const ACKNOWLEDGE: u64 = 24;
 const MESSAGE_OF: u64 = 25;
+const CONNECT_DEVICE: u64 = 32;
 const PORT_IN: u64 = 26;
 const PORT_OUT: u64 = 27;
 const SET_TIMER: u64 = 28;
@@ -121,10 +122,11 @@ const SPACE: BootSpace = BootSpace {
 };
 /// The last slot of the program's CapTable.
 const LAST: u64 = 31;
-/// Where `boot_with_devices` puts all interrupts and all ports, and the kernel's table
+/// Where `boot_with_devices` puts all interrupts, all ports and all places, and the kernel's table
 /// for connections.
 const ALL_INTERRUPTS: u64 = 28;
 const ALL_PORTS: u64 = 29;
+const ALL_DEVICES: u64 = 27;
 const CONNECTIONS: u64 = RAM + 0x2_0000;
 
 /// Slot `index` of the table that the caller's slot `table` names.
@@ -202,9 +204,9 @@ impl Os {
         let mut os = Self::boot_on(machine);
         os.core
             .boot_interrupts(PhysAddr::new(CONNECTIONS), sources());
-        let [interrupts, ports] =
-            [ALL_INTERRUPTS, ALL_PORTS].map(|index| os.core.slot(os.table, index).unwrap());
-        os.core.boot_ranges(interrupts, ports);
+        let [interrupts, ports, devices] = [ALL_INTERRUPTS, ALL_PORTS, ALL_DEVICES]
+            .map(|index| os.core.slot(os.table, index).unwrap());
+        os.core.boot_ranges(interrupts, ports, devices);
         os.check();
         os
     }
@@ -459,7 +461,7 @@ fn unknown_numbers_are_refused() {
     let mut os = Os::boot();
     // The two debug calls belong to another crate.
     let debug = [0xd000, 0xd001];
-    let others = [0, 32, 1 << 32 | DELETE, u64::MAX];
+    let others = [0, 33, 1 << 32 | DELETE, u64::MAX];
     for number in debug.into_iter().chain(others) {
         os.fails(number, &[2, 3, 4, 5, 6], INVALID_CALL);
     }
@@ -507,7 +509,7 @@ fn retype_reports_errors_in_order() {
     let through_thread = inside(2, 1);
 
     // The numbers.
-    os.fails(RETYPE, &[past, 9, 3, 0, past], INVALID_TYPE);
+    os.fails(RETYPE, &[past, 10, 3, 0, past], INVALID_TYPE);
     os.fails(RETYPE, &[past, u64::MAX, 3, 0, past], INVALID_TYPE);
     os.fails(RETYPE, &[past, PAGE, 3, 0, past], INVALID_SIZE);
     os.fails(RETYPE, &[past, UNTYPED, 5, 0, past], INVALID_SIZE);
@@ -596,8 +598,8 @@ fn a_caller_without_a_table_can_name_nothing() {
         os.fails(COPY, &[name, name, 7, 0], EMPTY_SLOT);
         os.fails(RETYPE, &[name, PAGE, 0, 1, name], EMPTY_SLOT);
     }
-    os.fails(RETYPE, &[4, 9, 0, 1, 10], INVALID_TYPE);
-    os.fails(32, &[4], INVALID_CALL);
+    os.fails(RETYPE, &[4, 10, 0, 1, 10], INVALID_TYPE);
+    os.fails(33, &[4], INVALID_CALL);
 }
 
 // Calls that end their caller.
@@ -786,7 +788,9 @@ fn a_program_maps_a_page() {
         assert_eq!(os.ram.read(entry), value, "the entry at {entry:#x}");
     }
     let mapped = |os: &Os, slot| match os.cap(slot) {
-        Cap::Page { mapped, .. } | Cap::PageTable { mapped, .. } => mapped.map(PhysAddr::raw),
+        Cap::Page { mapped, .. } | Cap::PageTable { mapped, .. } => {
+            mapped.map(|mapping| mapping.entry.raw())
+        }
         other => panic!("{other:?} cannot be mapped"),
     };
     for (slot, entry) in (11..).zip(entries) {
@@ -2006,6 +2010,7 @@ fn the_calls_about_devices_leave_work_for_the_kernel() {
         demand(&mut os, ACKNOWLEDGE, &[ALL_INTERRUPTS, 176], 0, None);
         demand(&mut os, SET_TIMER, &[ALL_INTERRUPTS, 176, 0], 0, None);
         assert_eq!(MESSAGE_OF, abi::number::MESSAGE_OF);
+        assert_eq!(CONNECT_DEVICE, abi::number::CONNECT_DEVICE);
         assert_eq!(SET_TIMER, abi::number::SET_TIMER);
     }
 }
@@ -2034,7 +2039,7 @@ fn the_value_of_a_port_goes_through_one_register() {
 #[test]
 fn message_of_returns_two_numbers() {
     let mut os = Os::boot_with_devices(X86);
-    let mut registers = prepare(&mut os, MESSAGE_OF, &[ALL_INTERRUPTS, 130]);
+    let mut registers = prepare(&mut os, MESSAGE_OF, &[ALL_INTERRUPTS, 130, ALL_DEVICES, 24]);
     handle_with(&mut os, 1);
     // `rax`, `rdi` and `rsi`.
     (registers[0], registers[5], registers[4]) = (0, 0xfee0_3000, 194);
@@ -2054,7 +2059,7 @@ fn the_calls_about_devices_report_errors_in_order() {
     let [invalid_slot, empty_slot, wrong_kind] = [2, 3, 5];
     let (invalid_size, invalid_count) = (7, 8);
     let (slot_in_use, missing_right) = (4, 22);
-    let (out_of_range, invalid_interrupt) = (27, 28);
+    let (out_of_range, invalid_interrupt, no_iommu) = (27, 28, 31);
     let all = ALL_INTERRUPTS;
     for (number, arguments, error) in [
         (NARROW, [past, past, u64::MAX, 0], invalid_count),
@@ -2078,12 +2083,23 @@ fn the_calls_about_devices_report_errors_in_order() {
         (ACKNOWLEDGE, [1, 177, 0, 0], wrong_kind),
         (ACKNOWLEDGE, [all, 177, 0, 0], out_of_range),
         (ACKNOWLEDGE, [all, 2, 0, 0], invalid_interrupt),
-        (MESSAGE_OF, [past, 177, 0, 0], invalid_slot),
-        (MESSAGE_OF, [20, 177, 0, 0], empty_slot),
-        (MESSAGE_OF, [1, 177, 0, 0], wrong_kind),
-        (MESSAGE_OF, [all, 177, 0, 0], out_of_range),
-        (MESSAGE_OF, [all, 1, 0, 0], invalid_interrupt),
-        (MESSAGE_OF, [all, 176, 0, 0], invalid_interrupt),
+        (MESSAGE_OF, [past, 177, ALL_DEVICES, 24], invalid_slot),
+        (MESSAGE_OF, [20, 177, ALL_DEVICES, 24], empty_slot),
+        (MESSAGE_OF, [1, 177, ALL_DEVICES, 24], wrong_kind),
+        (MESSAGE_OF, [all, 177, ALL_DEVICES, 24], out_of_range),
+        (MESSAGE_OF, [all, 1, ALL_DEVICES, 24], invalid_interrupt),
+        (MESSAGE_OF, [all, 176, 20, 24], invalid_interrupt),
+        (MESSAGE_OF, [all, 177, past, 24], invalid_slot),
+        (MESSAGE_OF, [all, 130, 20, 65_536], empty_slot),
+        (MESSAGE_OF, [all, 130, all, 65_536], wrong_kind),
+        (MESSAGE_OF, [all, 130, ALL_DEVICES, 65_536], out_of_range),
+        (CONNECT_DEVICE, [past, 65_536, past, 0], invalid_slot),
+        (CONNECT_DEVICE, [ALL_DEVICES, 65_536, past, 0], invalid_slot),
+        (CONNECT_DEVICE, [20, 65_536, 20, 0], empty_slot),
+        (CONNECT_DEVICE, [all, 65_536, 20, 0], wrong_kind),
+        (CONNECT_DEVICE, [ALL_DEVICES, 65_536, 20, 0], out_of_range),
+        (CONNECT_DEVICE, [ALL_DEVICES, 24, 20, 0], no_iommu),
+        (CONNECT_DEVICE, [ALL_DEVICES, 24, 0, 0], no_iommu),
         (SET_TIMER, [past, 177, 0, 0], invalid_slot),
         (SET_TIMER, [20, 177, 0, 0], empty_slot),
         (SET_TIMER, [1, 177, 0, 0], wrong_kind),
@@ -2139,8 +2155,8 @@ fn the_operations_on_devices_can_be_called_directly() {
     let mut os = Os::boot_with_devices(ODD);
     os.succeeds(RETYPE, &[4, NOTIFICATION, 0, 1, 10]);
     let slot = |os: &Os, index| os.core.slot(os.table, index).unwrap();
-    let [all, ports, bell, part, empty] =
-        [ALL_INTERRUPTS, ALL_PORTS, 10, 11, 12].map(|index| slot(&os, index));
+    let [all, ports, devices, bell, part, empty] =
+        [ALL_INTERRUPTS, ALL_PORTS, ALL_DEVICES, 10, 11, 12].map(|index| slot(&os, index));
     let core = &mut os.core;
     assert_eq!(core.narrow(all, part, 0, 0), Err(Error::InvalidCount));
     assert_eq!(core.narrow(all, part, 177, 1), Err(Error::OutOfRange));
@@ -2162,9 +2178,15 @@ fn the_operations_on_devices_can_be_called_directly() {
     // "`0xfee0_0000` plus that number shifted by 12 bits, and the vector": `Machine`
     // gives both.
     let message = (ODD.message_address, ODD.first_vector + 175);
-    assert_eq!(core.message_of(all, 175), Ok(message));
-    assert_eq!(core.message_of(part, 175), Err(Error::OutOfRange));
-    assert_eq!(core.message_of(part, 5), Err(Error::InvalidInterrupt));
+    assert_eq!(core.message_of(all, 175, devices, 24), Ok(message));
+    assert_eq!(
+        core.message_of(part, 175, devices, 24),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        core.message_of(part, 5, devices, 24),
+        Err(Error::InvalidInterrupt)
+    );
 
     let read = core.port_in(ports, 0xfffc, PortSize::Four);
     let (port, size) = (0xfffc, 4);
@@ -2322,11 +2344,11 @@ fn any_message() -> impl Strategy<Value = Event> {
     )
 }
 
-/// A call about devices. Slot 28 holds all interrupts, slot 29 all ports, and slot 13 a
-/// Notification.
+/// A call about devices. Slot 27 holds all places, slot 28 all interrupts, slot 29 all
+/// ports, and slot 13 a Notification.
 fn any_device_call() -> impl Strategy<Value = Event> {
     let range = prop_oneof![
-        5 => ALL_INTERRUPTS..=ALL_PORTS,
+        5 => ALL_DEVICES..=ALL_PORTS,
         2 => any_name(),
     ];
     let number = || {
@@ -2339,7 +2361,7 @@ fn any_device_call() -> impl Strategy<Value = Event> {
     };
     let last = prop_oneof![4 => 0..5_u64, 2 => Just(13), 1 => any::<u64>()];
     (
-        NARROW..=SET_TIMER,
+        prop_oneof![9 => NARROW..=SET_TIMER, 1 => Just(CONNECT_DEVICE)],
         range,
         number(),
         number(),
@@ -2349,6 +2371,7 @@ fn any_device_call() -> impl Strategy<Value = Event> {
         .prop_map(|(number, slot, first, second, last, target)| {
             let arguments = match number {
                 NARROW => [slot, target, first, second, 0],
+                MESSAGE_OF => [slot, first, ALL_DEVICES, second, 0],
                 _ => [slot, first, last, second, 0],
             };
             Event::Call(number, arguments)
@@ -2470,8 +2493,9 @@ proptest! {
                 let gone = os.core.current().is_none();
                 prop_assert_eq!(outcome == Outcome::NotCurrent, gone);
                 if let Outcome::Return(result) = outcome {
-                    // The last error in the table of abi.md.
-                    prop_assert!(result <= 29);
+                    // None of the errors about shares, and only `NoIommu` of those about IOMMUs,
+                    // because this computer has none.
+                    prop_assert!(result <= 29 || result == 31);
                 }
             }
             os.core.charge(u64::from(steps));

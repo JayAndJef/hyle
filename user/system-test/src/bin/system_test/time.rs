@@ -53,7 +53,7 @@ impl Init {
         assert_eq!(root.begin(busy.program, busy.start, order), Ok(()));
         // Each time, this waits for a program with the lowest priority.
         for _ in 0..3 {
-            self.settle();
+            self.run_lowest();
         }
         let used = time_of(busy.program).nanoseconds;
         assert!(used >= LEAST, "only {used} ns");

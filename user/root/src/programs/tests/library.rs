@@ -16,16 +16,18 @@ use std::vec::Vec;
 
 use abi::UntypedBlock;
 use protocol::memory::{Access, DeviceAccess, Limit, PAGE_SIZE};
-use protocol::programs::{Amount, Ending, Interrupt, MAX_DEVICE_PROGRAMS, ObjectKind, Permission};
-use protocol::programs::{PortRange, StartAddress};
-use protocol::{Badge, Error, Message, ProgramNumber};
+use protocol::programs::{
+    Amount, Ending, Interrupt, MAX_DEVICE_PROGRAMS, MessageInterrupt, ObjectKind, Permission,
+    PortRange, StartAddress,
+};
+use protocol::{Badge, Error, Message, ProgramNumber, pci};
 
 use super::subject::Thread as SeenThread;
-use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject};
+use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject, message_for};
 use crate::fake::{ChunkState, Fake as Ram, Object};
 use crate::frames::ChunkNote;
 use crate::machine::{
-    Borrowed, Chunk, Contents, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
+    Borrowed, Chunk, Contents, DeviceCopy, DeviceNode, DevicePage, Frame, Machine, Parts, Place,
 };
 use crate::memory::{self, DriverNote, FrameNote, Memory, Program as MemoryNote};
 use crate::program_machine::{
@@ -164,6 +166,10 @@ impl<'a> Real<'a> {
         });
         let mut ram = Ram::new(chunks_of(computer), archive);
         ram.add_devices(&devices);
+        if let Some(refused) = computer.iommu {
+            let refused: Vec<_> = refused.iter().map(|&place| pci::Place(place)).collect();
+            ram.add_iommu(&refused);
+        }
         Self {
             programs,
             memory,
@@ -314,7 +320,7 @@ impl Subject for Real<'_> {
         // An object of 8 KiB is named by its first frame.
         let block = match ram.chunks()[chunk] {
             ChunkState::Free => return RamUse::Unmapped,
-            ChunkState::CapTable(_) => return RamUse::Other,
+            ChunkState::CapTable(_) | ChunkState::CopyTable => return RamUse::Other,
             ChunkState::Split(Parts::Halves) => Frame(frame.0 & !1),
             ChunkState::Split(Parts::Quarters) => frame,
         };
@@ -492,6 +498,11 @@ impl Fake {
             pages.sort_by_key(|(address, ..)| *address);
         }
         seen.device_pieces = self.ram.device_pieces().try_into().unwrap();
+        for device in self.ram.connected() {
+            let pages = self.ram.reached(device);
+            let pages = pages.map(|(address, frame)| (address, Ram::address_of(frame)));
+            seen.reached.insert(device.0, pages.collect());
+        }
         seen
     }
 
@@ -599,6 +610,15 @@ impl ProgramMachine for Fake {
     fn take_interrupt(&mut self, place: Place, index: usize) {
         self.note(Event::TakeInterrupt(self.numbers[&place.index()]));
         assert!(self.interrupts.remove(&(place.index(), index)).is_some());
+    }
+
+    fn interrupt_message(&mut self, interrupt: MessageInterrupt, device: pci::Place) -> (u64, u64) {
+        let interrupt = interrupt.get();
+        let mut given = self.interrupts.values();
+        assert!(given.any(|own| *own == interrupt), "nobody has it");
+        let is_connected = self.ram.connected().any(|one| one == device);
+        assert!(is_connected || !self.ram.has_iommu(), "NotConnected");
+        message_for(interrupt.get(), device.0)
     }
 
     fn set_share(&mut self, share: ShareNumber, amount: Amount) {
@@ -783,6 +803,38 @@ impl Machine for Fake {
 
     fn unmap_device(&mut self, page: DevicePage) {
         self.ram.unmap_device(page);
+    }
+
+    fn has_iommu(&self) -> bool {
+        self.ram.has_iommu()
+    }
+
+    fn can_limit(&self, device: pci::Place) -> bool {
+        self.ram.can_limit(device)
+    }
+
+    fn make_copy_table(&mut self, chunk: Chunk) {
+        self.ram.make_copy_table(chunk);
+    }
+
+    fn make_device_space(&mut self, block: Frame) {
+        self.ram.make_device_space(block);
+    }
+
+    fn map_device_table(&mut self, block: Frame, space: Frame, address: u64) {
+        self.ram.map_device_table(block, space, address);
+    }
+
+    fn connect_device(&mut self, device: pci::Place, space: Frame) {
+        self.ram.connect_device(device, space);
+    }
+
+    fn disconnect_device(&mut self, device: pci::Place) {
+        self.ram.disconnect_device(device);
+    }
+
+    fn map_for_device(&mut self, page: Frame, copy: DeviceCopy, space: Frame, address: u64) {
+        self.ram.map_for_device(page, copy, space, address);
     }
 }
 

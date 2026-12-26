@@ -29,6 +29,7 @@ fn the_example_with_a_page_at_one_tebibyte() {
                 access: Access::Table,
                 device: false,
                 combine: false,
+                device_level: None,
                 by: By::Slot(at(table)),
             };
             assert_eq!(os.entry(above, index), Some(expected));
@@ -166,6 +167,7 @@ fn a_mapping_allows_what_was_asked_if_the_capability_does() {
                         },
                         device: false,
                         combine: false,
+                        device_level: None,
                         by: By::Slot(at(14)),
                     };
                     assert_eq!(os.entry(lowest, index), Some(expected));

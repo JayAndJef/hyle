@@ -107,7 +107,7 @@ impl Memory {
 |---|---|
 | Free | Nothing |
 | Whole | One block of 16 KiB: a CapTable with 256 places |
-| Halves | Two blocks of 8 KiB: PageTables, AddressSpaces, kept tables, rooms for borrowed Pages |
+| Halves | Two blocks of 8 KiB: PageTables, AddressSpaces, DeviceSpaces, kept tables, rooms for borrowed Pages |
 | Quarters | Four blocks of 4 KiB: Pages, Threads, small objects. For [a device](#ram-for-devices), all four are taken at once |
 
 Halves and quarters are Untypeds made from the chunk. So each block can be taken back alone: `revoke` on its Untyped destroys what was made from it, with every copy. When the last block of a chunk is free, `revoke` on the chunk makes it free again. For a CapTable, which is made from the chunk itself, that is the only step.
@@ -131,10 +131,11 @@ The place of every capability follows from a number, so nobody has to search for
 | Notes | 1 to the number of their Pages and PageTables | The memory for the notes |
 | Devices | 1 + 256 × number of the piece + number of the Page in it | A Page of [device memory](#device-memory) |
 | Devices | 16,129 + number of the half | Half of an Untyped of device memory |
-| Own CapTable | 6 + number of Untypeds of RAM + number of the Untyped | An Untyped of device memory, where the kernel has put it |
+| Own CapTable | 8 + number of Untypeds of RAM + number of the Untyped | An Untyped of device memory, where the kernel has put it |
 | Own CapTable | 400 to 412 | The tables above, the Endpoint, what the cleaner needs, and slots for one action |
 | Own CapTable | 416 + place | The kept table of a program |
-| Own CapTable | 416 + number of places + number of the frame ÷ 2 | The room that is made from this block of 8 KiB |
+| Own CapTable | 416 + number of places + number of the frame ÷ 2 | The room that is made from this block of 8 KiB. A [table with copies](#devices-that-the-kernel-limits) of 16 KiB has the slot of its first block |
+| Copies | 1 + 4 × number of the range + number of the Page in it | The second capability of a Page for a device |
 
 The kernel finds a slot only through a table whose capability is in the caller's own CapTable. The capability for the CapTable of a program is in its kept table instead. So the root program copies it to an own slot for a moment when it puts something in there.
 
@@ -186,23 +187,58 @@ A range of device memory has no frames, and nothing in the tree. It notes the sl
 
 ## RAM for devices
 
-A disk reads and writes RAM by itself. It knows nothing about AddressSpaces, and needs the physical address of a range that lies in one piece. [`device_pages`](../spec/memory-server.md#device_pages) gives a driver such a range. The module `memory/lent` keeps the notes about it.
+A disk reads and writes RAM by itself. It knows nothing about the AddressSpace of its driver, and needs an address of its own for a range that lies in one piece. [`device_pages`](../spec/memory-server.md#device_pages) gives a driver such a range. The module `memory/lent` keeps the notes about it.
+
+If the kernel uses an IOMMU, it [limits the device](#devices-that-the-kernel-limits). Otherwise, the device can reach all RAM, and its address is the physical one. The next paragraphs are about both, up to where a device is not limited.
 
 **Each range takes a chunk of its own,** also for a single Page. A chunk is one Untyped of 16 KiB, so its Pages lie next to each other. That is the reason for the limit of 4 Pages. All of them are made and mapped at once, because a device causes no page faults.
 
 **The physical address** follows from the number of the chunk. At the start, the root program cuts each Untyped of RAM into chunks. It notes for each Untyped the number of its first chunk and the address where that one lies. The kernel says where an Untyped begins, but not how much of it is used. So the root program counts that itself, and stops with a message if the last chunk does not end where the Untyped does.
 
-**A device can go on writing after its driver has ended.** So the chunk is not free when the range is gone. A list with 16 entries knows the drivers, each with its number and up to 64 chunks. This is how one goes through its life:
+**Without an IOMMU, a device can go on writing after its driver has ended.** So the chunk is not free when the range is gone. A list with 16 entries knows the drivers, each with its number, its device and up to 63 chunks. This is how one goes through its life:
 
 | Step | The range | The chunk | Counts for the driver |
 |---|---|---|---|
+| `init` calls [`give_device`](../spec/process-server.md#give_device) for program 7 | | | 12 Pages for the device |
 | The driver, program 7, asks for 1 Page | Mapped at `0x2000_0000_0000` | Number 500, noted for 7 | Yes |
 | It calls `unmap`, or ends | Gone | Still noted for 7, and nobody else gets it | No |
 | `init` calls `device_is_off(7)` | | Free | |
 
 The entry stays after the end of the driver, under a number that is never used again. The kernel clears the RAM before its next use, as for all others.
 
-**What this costs:** a range of 1 Page keeps 16 KiB busy, while 4 KiB count for the program. With all 16 entries full, that is 16 MiB.
+**What this costs:** a range of 1 Page keeps 16 KiB busy, while 4 KiB count for the program. With all 16 entries full, that is nearly 16 MiB. The 12 Pages of `give_device` only count: without an IOMMU, no RAM is needed for them.
+
+**A device can get a new driver before `device_is_off`,** because the program that resets it is a driver too. So two entries can name the same device. `give_device` refuses it only while something is left of the older program. `memory` does not know when the last of that is gone, and asks `programs`.
+
+**`interrupt_message`** needs both parts: `memory` knows which device belongs to the caller, and `programs` knows its interrupts.
+
+### Devices that the kernel limits
+
+With an IOMMU, a device has a [DeviceSpace](../spec/device-spaces.md), as a program has an AddressSpace. It reaches the Pages that are mapped there, and nothing else. `give_device` makes all of this, and it is the reason for the 12 Pages:
+
+| Pages | For |
+|---|---|
+| 2 | The DeviceSpace |
+| 6 | Its three PageTables |
+| 4 | A CapTable with 255 slots, for the copies |
+
+Then it connects the device. At first, the device reaches nothing.
+
+**Each Page of a range is mapped twice,** once for the driver and once for the device. A capability allows only one mapping, so the second one needs a copy. Its slot follows from the number of the range.
+
+**The address for the device** is `0x1000_0000` + 16 KiB × the number of the range. A new range gets the lowest number from 0 to 62 that is free. So all of them lie within 1 MiB, and the three PageTables are always enough. The table with the copies is large enough for the same reason: 63 ranges of 4 Pages need 252 slots.
+
+**The RAM is free at once.** `unmap` clears the Pages of the range. This ends both mappings, and when the call returns, the device does not reach them any more. So the chunk is free, and does not count towards the 63 ranges either.
+
+**When the driver ends,** the first step takes the device away, before any of the RAM is free:
+
+1. Connect the device with nothing. From here on, it reaches no RAM.
+2. Clear the table with the copies. All mappings for the device disappear with them.
+3. Clear the three PageTables, from the lowest level to the highest, and then the DeviceSpace.
+
+The entry of the driver stays until `device_is_off` here too, which then frees nothing and answers 0. So the limit of 16 programs is the same on every computer.
+
+**If the kernel cannot limit a device** although it uses an IOMMU, `give_device` refuses it. The library asks for that before it makes anything. The kernel looks at the device before it looks at the DeviceSpace, so a `connect_device` with an empty slot gives the answer and changes nothing.
 
 ## Finding the Page for an address
 
@@ -272,7 +308,7 @@ The Endpoint is made with the program, also if it never offers a service. So `of
 2. `revoke` the kept Endpoint of the root program, the kept ports and interrupts, and all connections of the program. Delete its kept Notification.
 3. `revoke` the frame with its Endpoint and objects. Waiting clients get `Gone`. Its services are gone.
 4. Forget the connections of its clients, 64 in each step.
-5. End its shares and those it has borrowed, unmap its device memory, and free all other blocks apart from [those that a device can use](#ram-for-devices), 256 Pages in each step. A Page of a device counts like others here. A step also ends after a range that has made a piece disappear, so at most two pieces go in one step. The AddressSpace goes last. After that, `init` can permit others to use the same device memory.
+5. End its shares and those it has borrowed, unmap its device memory, and free all other blocks apart from [those that a device can use](#ram-for-devices), 256 Pages in each step. A Page of a device counts like others here. If the kernel [limits its device](#devices-that-the-kernel-limits), the first step takes that away and does little else. A step also ends after a range that has made a piece disappear, so at most two pieces go in one step. The AddressSpace goes last. After that, `init` can permit others to use the same device memory.
 6. Signal those that have watched it, 64 in each step. Then its creator gets the result and the rest of the limit, or a `wait` of the creator is answered. If the creator is ending too, nobody gets the result.
 
 If `init` ends, `is_over` is true at once, and `init_ending` says what the root program has to print. The root program calls `end_all` after each message, which then ends all others.
@@ -352,7 +388,7 @@ The root program uses [the loop of the runtime](runtime.md#many-replies) for man
 
 ## Tests
 
-- **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it.
+- **Random requests** go to the library with `Fake`: valid and invalid ones, page faults and ends, from several programs. A simple model says what each answer must be. After each step, the notes must agree with `Fake`: every block belongs to exactly one owner, `usage` is the sum of what a program has, and no program can reach a Page that is not its own or shared with it. Half of the sequences run on a computer with an IOMMU. There, each device must reach exactly the ranges of its driver, at the right addresses, and nobody else may have one of these Pages.
 - **At the end of each sequence,** all programs end, and every chunk must be free again.
 - **The process server** has a model and random sequences of its own. The real memory server does the work on `Fake`. The model takes over what it says about RAM, and checks everything else. After each step, all amounts together are at most 920, and as much as the living programs with a share have. No two of them have the same number, and each program that runs uses the share of the next one above it that has one, or that of `init`.
 - **Families** of random shape end in random order, while requests come between the steps. After each step, all links must fit together. At the end, nothing may be left.

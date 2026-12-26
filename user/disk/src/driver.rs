@@ -16,6 +16,8 @@ use runtime::root::{Mapping, Root, RootCalls};
 use crate::hardware::{Hardware, Signals};
 use crate::layout::{COMMON_SIZE, Layout, MESSAGE_SIZE, Structure};
 use crate::patience::{Patience, Until};
+#[cfg(feature = "testing")]
+use crate::queue::Mischief;
 use crate::queue::{
     Kind, MOST_DESCRIPTORS, OTHER_DESCRIPTORS, Order, PIECE_SIZE, Pieces, Progress, Queue,
 };
@@ -249,6 +251,25 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         self.note(result)
     }
 
+    /// Does something wrong.
+    #[cfg(feature = "testing")]
+    pub fn misbehave(&mut self, patience: &mut Patience<impl Signals, C>, mischief: Mischief) {
+        let Ok(facts) = self.get_ready(patience) else {
+            return;
+        };
+        if let Ok(queue) = self.queue() {
+            queue.mischief = Some(mischief);
+        }
+        // Nobody hears of this request, and it changes nothing on the disk.
+        let order = Order {
+            kind: Kind::Read,
+            sector: 0,
+            size: 4_096,
+            step: facts.step,
+        };
+        let _ = self.carry_out(patience, facts, order);
+    }
+
     /// Passes a new trouble on to the log.
     fn note<T>(&mut self, result: Result<T, Trouble>) -> Result<T, Trouble> {
         let trouble = result.as_ref().err().copied();
@@ -313,6 +334,14 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         self.queue()?.send(order)?;
         // The number of the queue.
         self.registers.write(facts.notify, Width::Two, 0);
+        #[cfg(feature = "testing")]
+        {
+            let mischief = self.queue()?.mischief.take();
+            assert!(
+                mischief != Some(Mischief::Crash),
+                "somebody has asked for it"
+            );
+        }
         let result = self.wait_for_result(patience);
         // After an error of a request, the device goes on.
         if !matches!(result, Ok(()) | Err(Trouble::Error)) {
@@ -470,7 +499,11 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         if offered & VERSION_1 == 0 {
             return Err(Trouble::TooOld);
         }
-        let mut wanted = VERSION_1 | READ_ONLY | FLUSH;
+        // Section 6 of virtio 1.2: without this feature, the device uses physical addresses.
+        if self.hardware.is_limited() && offered & ACCESS_PLATFORM == 0 {
+            return Err(Trouble::GoesAround);
+        }
+        let mut wanted = VERSION_1 | READ_ONLY | FLUSH | ACCESS_PLATFORM;
         // Without the register for it, a limit cannot be read.
         if disk.size >= SIZE_LIMIT + 4 {
             wanted |= HAS_SIZE_LIMIT;
@@ -489,8 +522,6 @@ impl<H: Hardware, C: RootCalls> Disk<H, C> {
         self.set_status(common, NOTICED | HAS_DRIVER | FEATURES_OK);
         if self.status() & FEATURES_OK != 0 {
             Ok(accepted)
-        } else if offered & ACCESS_PLATFORM != 0 {
-            Err(Trouble::NeedsTranslation)
         } else {
             Err(Trouble::Refused)
         }

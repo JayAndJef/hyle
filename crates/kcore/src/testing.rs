@@ -7,7 +7,8 @@ use abi::Error;
 use crate::addr::{PhysAddr, ProgramAddr, SizeBits};
 use crate::cap::{ObjectType, Rights, ThreadSize};
 use crate::device::{Interrupt, Source};
-use crate::machine::{Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
+use crate::iommu::{IommuFormat, MAX_PIECES, MAX_REFUSED};
+use crate::machine::{DeviceFormat, Machine, REGISTERS, RegisterFormat, TableFormat, VectorFormat};
 use crate::mem::Window;
 use crate::mem::testing::with_window;
 use crate::ops::{BootObject, Budget, Core, Count, Progress};
@@ -40,6 +41,14 @@ pub(crate) const MACHINE: Machine = Machine {
             (0, 0),
         ],
     },
+    // Like the processor's format, but different in every kind of entry.
+    device_tables: DeviceFormat {
+        tables: [0x203, 0x403, 0x603],
+        page: 1 << 60 | 0b1,
+        read: 1 << 61,
+        write: 1 << 62,
+    },
+    iommu: None,
     registers: RegisterFormat {
         initial: {
             let mut initial = [0; REGISTERS];
@@ -73,6 +82,20 @@ pub(crate) const MACHINE: Machine = Machine {
     message_address: 0xfee0_3000,
     first_vector: 64,
 };
+
+/// What the core knows about the IOMMUs in [`with_iommu`].
+pub(crate) const IOMMU: IommuFormat = IommuFormat {
+    table: PhysAddr::new(START + 0x3_c000),
+    refused: {
+        let mut refused = [None; MAX_REFUSED];
+        refused[0] = Some(REFUSED);
+        refused
+    },
+    ram: [None; MAX_PIECES],
+};
+
+/// The place of the only IOMMU there.
+pub(crate) const REFUSED: u16 = 0x10;
 
 /// Where the window of [`with_program`] starts: a multiple of 512 KiB.
 pub(crate) const START: u64 = 0x40_0000;
@@ -171,6 +194,7 @@ pub(crate) const CONNECTIONS: u64 = START + 0xc000;
 /// The slots with the ranges that [`Program::add_devices`] makes.
 pub(crate) const INTERRUPTS: u64 = 60;
 pub(crate) const PORTS: u64 = 61;
+pub(crate) const DEVICES: u64 = 62;
 
 /// Where [`Program::add_shares`] puts the RAM for the queues.
 pub(crate) const QUEUES: u64 = START + 0x1_0000;
@@ -193,10 +217,21 @@ pub(crate) fn sources() -> [Source; Interrupt::COUNT] {
 /// Runs `test` with a first program that is the current Thread. Boot mapped two
 /// Pages for it, so there is a PageTable of every level for the first 2 MiB.
 pub(crate) fn with_program(test: impl FnOnce(Program)) {
+    with_program_on(MACHINE, test);
+}
+
+/// The same on a computer where the kernel uses the IOMMUs.
+pub(crate) fn with_iommu(test: impl FnOnce(Program)) {
+    let iommu = Some(IOMMU);
+    with_program_on(Machine { iommu, ..MACHINE }, test);
+}
+
+/// The same on this machine.
+pub(crate) fn with_program_on(machine: Machine, test: impl FnOnce(Program)) {
     with_window(START, 128, |mut mem| {
         build_boot_tables(&mut mem);
         let space = PhysAddr::new(BOOT_TABLES[0]);
-        let mut core = Core::new(mem, PhysAddr::new(START), MACHINE);
+        let mut core = Core::new(mem, PhysAddr::new(START), machine);
         let size = SizeBits::new(12).unwrap();
         let table = core.boot_table(PhysAddr::new(START + 0x1000), size);
         let mut program = Program { core, table };
@@ -246,16 +281,18 @@ impl Program {
             }
             // As the kernel does between two runs.
             let _ = self.core.take_flush();
+            let _ = self.core.take_iommu_work();
         }
     }
 
     /// Makes the kernel's table for connections, and puts the capabilities for all
-    /// interrupts and ports into the slots [`INTERRUPTS`] and [`PORTS`].
+    /// interrupts, ports and places into the slots [`INTERRUPTS`], [`PORTS`] and [`DEVICES`].
     pub(crate) fn add_devices(&mut self) {
         let table = PhysAddr::new(CONNECTIONS);
         self.core.boot_interrupts(table, sources());
-        let (interrupts, ports) = (self.slot(INTERRUPTS), self.slot(PORTS));
-        self.core.boot_ranges(interrupts, ports);
+        let [interrupts, ports, devices] =
+            [INTERRUPTS, PORTS, DEVICES].map(|index| self.slot(index));
+        self.core.boot_ranges(interrupts, ports, devices);
     }
 
     /// Puts the capability for all shares into the slot [`SHARES`].
@@ -267,10 +304,15 @@ impl Program {
     /// Makes three PageTables in the slots from `first` on, and maps them on the
     /// way to `address`, where none may be yet.
     pub(crate) fn map_three_tables(&mut self, address: u64, first: u64) {
+        self.map_three_tables_in(3, address, first);
+    }
+
+    /// The same for the AddressSpace or DeviceSpace in the slot `space`.
+    pub(crate) fn map_three_tables_in(&mut self, space: u64, address: u64, first: u64) {
         self.retype(ObjectType::PageTable, 3, first);
         let address = ProgramAddr::new(address).unwrap();
         for index in first..first + 3 {
-            let (table, space) = (self.slot(index), self.slot(3));
+            let (table, space) = (self.slot(index), self.slot(space));
             self.core.map_table(table, space, address).unwrap();
         }
     }

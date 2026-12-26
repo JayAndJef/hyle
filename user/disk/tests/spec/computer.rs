@@ -85,6 +85,8 @@ pub struct State {
     pub refuses_switch_on: Option<Failure>,
     /// How often it was asked for that.
     pub switched_on: usize,
+    /// Whether there is an IOMMU.
+    pub is_limited: bool,
 }
 
 /// The computer, which all parts share.
@@ -124,6 +126,7 @@ impl Shared {
                 has_pci: true,
                 refuses_switch_on: None,
                 switched_on: 0,
+                is_limited: false,
             }),
             root,
             network,
@@ -331,6 +334,10 @@ impl Hardware for Shared {
 
     fn message(&mut self) -> (u64, u32) {
         MESSAGE
+    }
+
+    fn is_limited(&self) -> bool {
+        self.state().is_limited
     }
 
     fn report(&mut self, trouble: Trouble) {

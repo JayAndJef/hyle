@@ -10,7 +10,8 @@ use super::scene::{run, scene};
 use crate::common::device::Work;
 use crate::common::model::{Capability, SLOT};
 use crate::common::{
-    ACKNOWLEDGE, BIND, CONNECTIONS, Demand, MESSAGE_OF, NARROW, Os, PORT_IN, PORT_OUT, SET_TIMER,
+    ACKNOWLEDGE, BIND, CONNECTIONS, Demand, MESSAGE_OF, NARROW, Os, PLACES, PORT_IN, PORT_OUT,
+    SET_TIMER,
 };
 
 /// Numbers for each kind of source, from `wire` in `common/wires.rs`.
@@ -76,12 +77,23 @@ pub(super) fn acknowledge(
     result.map(|()| work)
 }
 
-/// `message_of(interrupts, number)`. Returns the address and the value, from the
-/// registers where the badge and the label of a message go.
+/// `message_of(interrupts, number, devices, place)` for some device. Returns the address and
+/// the value, from the registers where the badge and the label of a message go.
 pub(super) fn message_of(os: &mut Os, interrupts: u64, number: u64) -> Result<(u64, u64), Error> {
+    message_for(os, interrupts, number, PLACES, 24)
+}
+
+/// The same with all arguments.
+pub(super) fn message_for(
+    os: &mut Os,
+    interrupts: u64,
+    number: u64,
+    devices: u64,
+    place: u64,
+) -> Result<(u64, u64), Error> {
     let (result, work) = os.demand(&Demand {
         number: MESSAGE_OF,
-        arguments: [interrupts, number, 0xbad, 0xbad],
+        arguments: [interrupts, number, devices, place],
     });
     assert_eq!(work, None);
     result.map(|()| {

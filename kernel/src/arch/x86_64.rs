@@ -7,6 +7,7 @@ pub mod debug_exit;
 pub mod entry;
 pub mod halt;
 pub mod io_apic;
+pub mod iommu;
 pub mod paging;
 pub mod pic;
 pub mod port;

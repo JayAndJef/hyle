@@ -8,6 +8,8 @@
 use crate::addr::PhysAddr;
 use crate::cap::{Rights, ThreadSize};
 use crate::device::INTERRUPTS;
+use crate::iommu::IommuFormat;
+use crate::paging::Level;
 
 /// How many words of registers a Thread holds.
 pub const REGISTERS: usize = 24;
@@ -32,8 +34,12 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 /// What the processor wants its tables and registers to look like.
 #[derive(Clone, Copy, Debug)]
 pub struct Machine {
-    /// How page table entries look.
+    /// How page table entries look that the processor reads.
     pub tables: TableFormat,
+    /// How those look that an IOMMU reads. Programs can make DeviceSpaces without one too.
+    pub device_tables: DeviceFormat,
+    /// What the core must know about the IOMMUs. `None` if the kernel does not use them.
+    pub iommu: Option<IommuFormat>,
     /// Where the kernel saves which register.
     pub registers: RegisterFormat,
     /// How the processor saves its registers for floating point and vectors.
@@ -68,6 +74,21 @@ pub struct TableFormat {
     /// The entries for the kernel that every AddressSpace gets: position, from
     /// 256 to 511, and value. A value of 0 marks an unused place in this list.
     pub kernel: [(usize, u64); 8],
+}
+
+/// The bits of page table entries that an IOMMU reads, besides the address, which uses the
+/// same bits as for the processor. An IOMMU never changes an entry.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceFormat {
+    /// For an entry that leads to a table of level 1, 2 or 3, in this order. Some IOMMUs
+    /// want to read the level there.
+    pub tables: [u64; 3],
+    /// For every entry that maps a Page.
+    pub page: u64,
+    /// Added if the device may read the Page.
+    pub read: u64,
+    /// Added if it may write to it.
+    pub write: u64,
 }
 
 /// Where the kernel puts which register.
@@ -202,6 +223,7 @@ impl Machine {
         let pages = read | write | execute | both | tables.device | tables.combine;
         let bits = tables.table | tables.set_by_processor | pages;
         assert!(bits & ADDRESS == 0, "{bits:#x} overlaps the address");
+        self.device_tables.assert_valid();
         self.vectors.assert_valid();
         assert!(
             Self::is_speed_possible(self.ticks_per_second),
@@ -260,6 +282,45 @@ impl TableFormat {
             }
         }
         found
+    }
+}
+
+impl DeviceFormat {
+    /// Returns the entry that leads to the PageTable at `table`. `level` is that of the
+    /// table which this entry is in. In one of level 1, no entry leads to a table.
+    pub(crate) const fn table_entry(&self, table: PhysAddr, level: Level) -> u64 {
+        let [one, two, three] = self.tables;
+        let bits = match level {
+            Level::One => 0,
+            Level::Two => one,
+            Level::Three => two,
+            Level::Four => three,
+        };
+        table.raw() | bits
+    }
+
+    /// Returns the entry that maps the Page at `page`. A device cannot execute anything, so
+    /// only Read and Write count.
+    pub(crate) const fn page_entry(&self, page: PhysAddr, access: Rights) -> u64 {
+        let read = if access.read { self.read } else { 0 };
+        let write = if access.write { self.write } else { 0 };
+        page.raw() | self.page | read | write
+    }
+
+    /// Stops the kernel if a number cannot be right.
+    ///
+    /// # Panics
+    /// If the format uses bits of the address, or if an entry could be 0, which stands for
+    /// an empty one.
+    fn assert_valid(&self) {
+        let [one, two, three] = self.tables;
+        let bits = one | two | three | self.page | self.read | self.write;
+        assert!(
+            bits & ADDRESS == 0,
+            "{bits:#x} for IOMMUs overlaps the address"
+        );
+        let is_used = one != 0 && two != 0 && three != 0 && self.page != 0;
+        assert!(is_used, "an entry for IOMMUs could look like an empty one");
     }
 }
 
@@ -413,6 +474,39 @@ mod tests {
     }
 
     #[test]
+    fn an_iommu_gets_entries_with_the_level_and_the_access() {
+        let format = MACHINE.device_tables;
+        let object = PhysAddr::new(0x000f_ffff_ffff_e000);
+        let levels = [Level::Two, Level::Three, Level::Four];
+        for (level, bits) in levels.into_iter().zip(format.tables) {
+            let entry = format.table_entry(object, level);
+            assert_eq!(entry, object.raw() | bits);
+            assert_eq!(target(entry), object);
+        }
+        let read_only = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        let entry = format.page_entry(object, read_only);
+        assert_eq!(entry, object.raw() | format.page | format.read);
+        let both = format.page_entry(object, Rights::ALL);
+        assert_eq!(both, entry | format.write);
+        assert_eq!(target(both), object);
+    }
+
+    #[test]
+    #[should_panic(expected = "for IOMMUs overlaps the address")]
+    fn a_format_for_iommus_that_changes_the_address_is_refused() {
+        check(|machine| machine.device_tables.write = 1 << 12);
+    }
+
+    #[test]
+    #[should_panic(expected = "could look like an empty one")]
+    fn an_entry_for_iommus_that_looks_empty_is_refused() {
+        check(|machine| machine.device_tables.tables[2] = 0);
+    }
+
+    #[test]
     #[should_panic(expected = "overlaps the address")]
     fn a_format_for_devices_that_changes_the_address_is_refused() {
         check(|machine| machine.tables.device = 1 << 51);
@@ -428,5 +522,52 @@ mod tests {
     #[should_panic(expected = "too large")]
     fn values_for_interrupts_that_do_not_fit_are_refused() {
         check(|machine| machine.first_vector = u64::MAX - 100);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever bits an IOMMU wants, an entry leads to the object that it was made for, is
+    /// never empty, and allows no more than it should.
+    #[kani::proof]
+    fn an_entry_for_an_iommu_keeps_its_address_and_its_access() {
+        let format = DeviceFormat {
+            tables: kani::any(),
+            page: kani::any(),
+            read: kani::any(),
+            write: kani::any(),
+        };
+        let [one, two, three] = format.tables;
+        let bits = one | two | three | format.page | format.read | format.write;
+        // TRUST: `Core::new` calls `DeviceFormat::assert_valid`, which stops the kernel for
+        // any other format.
+        kani::assume(bits & ADDRESS == 0 && one != 0 && two != 0 && three != 0 && format.page != 0);
+        let object = PhysAddr::new(kani::any());
+        // TRUST: a Page or PageTable starts at a multiple of 4,096, and no processor has
+        // more than 52 bits for addresses.
+        kani::assume(object.raw() & !ADDRESS == 0);
+        let level = match kani::any::<u8>() {
+            0 => Level::Two,
+            1 => Level::Three,
+            _ => Level::Four,
+        };
+        let table = format.table_entry(object, level);
+        assert!(table != 0 && target(table) == object);
+        let access = Rights {
+            read: kani::any(),
+            write: kani::any(),
+            extra: kani::any(),
+        };
+        let page = format.page_entry(object, access);
+        assert!(page != 0 && target(page) == object);
+        // The formats of real IOMMUs have a bit of its own for each right.
+        if format.write & (format.page | format.read) == 0 && format.write != 0 {
+            assert!((page & format.write != 0) == access.write);
+        }
+        if format.read & (format.page | format.write) == 0 && format.read != 0 {
+            assert!((page & format.read != 0) == access.read);
+        }
     }
 }

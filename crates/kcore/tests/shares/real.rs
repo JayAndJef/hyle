@@ -76,9 +76,9 @@ impl Real {
             _ => Source::Missing,
         });
         core.boot_interrupts(PhysAddr::new(CONNECTIONS), sources);
-        let ranges = [INTERRUPTS, PORTS, SHARES].map(|index| slot(&core, index));
-        let [interrupts, ports, shares] = ranges;
-        core.boot_ranges(interrupts, ports);
+        let ranges = [INTERRUPTS, PORTS, SHARES, DEVICES].map(|index| slot(&core, index));
+        let [interrupts, ports, shares, devices] = ranges;
+        core.boot_ranges(interrupts, ports, devices);
         core.boot_shares(shares, PhysAddr::new(QUEUES));
         core.attach(thread, 1, table).unwrap();
         core.attach(thread, 2, space).unwrap();

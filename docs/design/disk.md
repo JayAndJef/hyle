@@ -51,7 +51,7 @@ This happens at the first request:
 
 1. **Reset.** The driver writes 0 to the status, and waits until it reads 0. Now the device knows nothing of an earlier driver.
 2. **Features.** The device offers a list, and the driver accepts what it knows: version 1 of virtio, `flush`, "cannot be written", and two limits for requests.
-3. **Interrupt.** The driver writes the message from the system call `message_of` into the table.
+3. **Interrupt.** The driver asks the root program for the message, with [`interrupt_message`](../spec/process-server.md#interrupt_message), and writes it into the table.
 4. **Switch on.** `pci` lets the device use RAM. This comes only after the reset, so nothing old can be written any more.
 5. **Queue.** The driver says where the queue is in RAM, and which message belongs to it.
 6. **Size.** The driver reads how large the disk is, and sets the status to "ready".

@@ -9,7 +9,7 @@
 //! An empty slot is all zero (rule 15 of the invariants).
 
 use crate::addr::{PhysAddr, SizeBits};
-use crate::cap::{Cap, Fields};
+use crate::cap::{Cap, Fields, Mapping, Reader};
 use crate::mem::Window;
 
 /// The address of a slot.
@@ -125,6 +125,33 @@ pub(crate) fn decode_address(stored: u64, size: SizeBits) -> Option<PhysAddr> {
     Some(address)
 }
 
+/// Turns the place where something is mapped into the number that is stored for it. 0 stands
+/// for none. Otherwise it is the address of the entry plus 1 if the processor reads it, or
+/// plus 2 if the IOMMUs do. An entry starts at a multiple of 8, so there is room for that.
+pub(crate) const fn encode_mapping(mapping: Option<Mapping>) -> u64 {
+    match mapping {
+        Some(Mapping { entry, reader }) => {
+            let reader = match reader {
+                Reader::Processor => 1,
+                Reader::Iommu => 2,
+            };
+            entry.raw().saturating_add(reader)
+        }
+        None => 0,
+    }
+}
+
+/// Undoes [`encode_mapping`]. Stops the kernel if no entry can be there.
+pub(crate) fn decode_mapping(stored: u64) -> Option<Mapping> {
+    let (reader, stored) = if stored & 0b11 == 2 {
+        (Reader::Iommu, stored.saturating_sub(1))
+    } else {
+        (Reader::Processor, stored)
+    };
+    let entry = decode_address(stored, SizeBits::ENTRY)?;
+    Some(Mapping { entry, reader })
+}
+
 /// Turns a link into the number that is stored for it.
 pub(crate) const fn encode_link(link: Option<SlotAddr>) -> u64 {
     match link {
@@ -196,8 +223,13 @@ pub(crate) fn store_used(mem: &mut Window, slot: SlotAddr, used: u64) {
 }
 
 /// Changes where the Page or PageTable in `slot` is mapped, and nothing else.
-pub(crate) fn store_mapped(mem: &mut Window, slot: SlotAddr, entry: Option<PhysAddr>) {
-    mem.write_word(slot.byte(THIRD), encode_address(entry));
+pub(crate) fn store_mapped(mem: &mut Window, slot: SlotAddr, mapping: Option<Mapping>) {
+    mem.write_word(slot.byte(THIRD), encode_mapping(mapping));
+}
+
+/// Reads where the Page or PageTable in `slot` is mapped, and nothing else.
+pub(crate) fn load_mapped(mem: &Window, slot: SlotAddr) -> Option<Mapping> {
+    decode_mapping(mem.read_word(slot.byte(THIRD)))
 }
 
 /// Changes which slot of a dying container is next, and nothing else in its
@@ -213,6 +245,8 @@ pub(crate) fn clear_slot(mem: &mut Window, slot: SlotAddr) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use crate::mem::testing::with_window;
 
@@ -222,6 +256,28 @@ mod tests {
         assert_ne!(encode_link(slot), encode_link(None));
         assert_eq!(decode_link(encode_link(slot)), slot);
         assert_eq!(decode_link(0), None);
+    }
+
+    #[test]
+    fn a_mapping_differs_from_none_and_names_its_reader() {
+        for address in [0, 8, 0x8a018] {
+            let entry = PhysAddr::new(address);
+            let [processor, iommu] = [Reader::Processor, Reader::Iommu].map(|reader| {
+                let mapping = Some(Mapping { entry, reader });
+                assert_eq!(decode_mapping(encode_mapping(mapping)), mapping);
+                encode_mapping(mapping)
+            });
+            assert!(processor != iommu && processor != 0 && iommu != 0);
+        }
+        assert_eq!(decode_mapping(encode_mapping(None)), None);
+    }
+
+    #[test]
+    fn no_other_number_is_a_mapping() {
+        for stored in [3, 4, 5, 6, 7, 8] {
+            let result = std::panic::catch_unwind(|| decode_mapping(stored));
+            assert!(result.is_err(), "{stored}");
+        }
     }
 
     #[test]

@@ -172,10 +172,15 @@ impl Image {
     /// of the kernel's line about the vector registers, if it matters.
     fn passes(self, registers: Option<&'static str>) -> Expected {
         match self {
-            Self::Ktest(_) => Expected {
+            Self::Ktest(program) => Expected {
                 code: Some(PASSED),
                 start: "ktest: passed",
-                end: String::new(),
+                // Only this program has tests for both kinds of computers.
+                end: if program == KTEST {
+                    WITHOUT_IOMMU.to_owned()
+                } else {
+                    String::new()
+                },
                 registers,
                 has_log_server: false,
             },
@@ -203,8 +208,9 @@ const AVX_512: &str = "AVX and AVX-512";
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long the whole system may take. In a debug build, each Page that a program uses for
-/// the first time takes about a thousandth of a second, and `init` uses all of them twice.
-const SYSTEM_TIME_LIMIT: Duration = Duration::from_secs(300);
+/// the first time takes about a thousandth of a second, and `init` uses all of them twice. That is
+/// about four minutes in all, and more if this computer is busy.
+const SYSTEM_TIME_LIMIT: Duration = Duration::from_secs(600);
 
 /// QEMU's exit code when the kernel reports success.
 const PASSED: i32 = 33;
@@ -221,18 +227,99 @@ const PC: &str = "q35";
 /// A PC with half of its RAM above 4 GiB and a large hole below that.
 const PC_WITH_HOLE: &str = "q35,max-ram-below-4g=256M";
 
+/// How the last line of `ktest` ends if the kernel uses no IOMMU.
+const WITHOUT_IOMMU: &str = "passed without an IOMMU";
+
+/// How it ends if the kernel uses one.
+const WITH_IOMMU: &str = "passed with an IOMMU";
+
+/// What the kernel prints at boot if QEMU's IOMMU limits devices.
+pub const IOMMU_IS_ON: &str = "locOS: 1 IOMMU of AMD limits devices";
+
+/// How a line of `ktest` starts that says which line the kernel must print soon after it.
+const ANNOUNCED: &str = "ktest: expect ";
+
+/// The lines of `ktest` before and after it lets a device try 200 times what it may not do.
+const FLOOD: [&str; 2] = [
+    "ktest: many blocked accesses",
+    "ktest: end of the blocked accesses",
+];
+
+/// How many lines about these the kernel may print. One more counts the others.
+const FLOOD_LINES: usize = 10;
+
+/// What limits the devices of the virtual computer.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Iommu {
+    /// Nothing, so each can write to all RAM.
+    None,
+    /// An IOMMU of AMD.
+    Amd,
+}
+
+impl Iommu {
+    /// Returns the value of QEMU's option `-M` for this kind of computer.
+    fn machine(self, machine: &str, cpu: Cpu) -> String {
+        // With hardware virtualisation, Linux imitates the interrupt controllers, unless this
+        // says that QEMU does it. Then interrupts would go around QEMU's IOMMU.
+        if self == Self::Amd && cpu == Cpu::Host {
+            format!("{machine},kernel-irqchip=split")
+        } else {
+            machine.to_owned()
+        }
+    }
+
+    /// Returns the arguments that add it. They must come before all other devices.
+    const fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Amd => &["-device", "amd-iommu,dma-remap=on,intremap=on"],
+        }
+    }
+
+    /// Returns the settings of a disk, so that its accesses go through this.
+    const fn of_disk(self) -> &'static str {
+        match self {
+            Self::None => "",
+            // Without the second one, QEMU stops with an error as soon as the disk is used.
+            Self::Amd => ",iommu_platform=on,ioeventfd=off",
+        }
+    }
+}
+
 /// The computer on which a program is booted.
 #[derive(Clone, Copy)]
-struct Computer {
+pub struct Computer {
     /// What starts the bootloader.
-    firmware: Firmware,
+    pub firmware: Firmware,
     /// The value of QEMU's option `-M`.
     machine: &'static str,
     /// The processor.
     cpu: Cpu,
     /// How much RAM it has, as QEMU wants it.
     ram: &'static str,
+    /// What limits its devices.
+    pub iommu: Iommu,
 }
+
+impl Computer {
+    /// Returns the arguments for QEMU that add the devices for tests, and the IOMMU before them.
+    fn devices(self) -> Vec<&'static str> {
+        let edu = match self.iommu {
+            Iommu::None => "edu",
+            // Without the mask, it would use only the lower 28 bits of an address.
+            Iommu::Amd => "edu,dma_mask=0xffffffffffffffff",
+        };
+        [
+            self.iommu.arguments(),
+            &["-device", TEST_EXIT, "-device", edu],
+        ]
+        .concat()
+    }
+}
+
+/// The device with which the kernel ends QEMU.
+const TEST_EXIT: &str = "isa-debug-exit,iobase=0xf4,iosize=0x04";
 
 /// What a line of the root program starts with that says how `init` has ended.
 const INIT_ENDED: &str = "root: init ended";
@@ -384,9 +471,19 @@ const FORBIDDEN: [Forbidden; 12] = [
 pub fn boot_all() -> Result<String> {
     for build in [Build::Debug, Build::Release] {
         for (firmware, name) in FIRMWARE {
-            boot(1, Image::KTEST, firmware, build, Cpu::Max)
+            let computer = Computer {
+                firmware,
+                ..pc(Image::KTEST, Cpu::Max)
+            };
+            boot(1, Image::KTEST, build, computer)
                 .map_err(|reason| format!("{} build, {name}: {reason}", build.name()))?;
         }
+        let computer = Computer {
+            iommu: Iommu::Amd,
+            ..pc(Image::KTEST, Cpu::Max)
+        };
+        boot(1, Image::KTEST, build, computer)
+            .map_err(|reason| format!("{} build, with an IOMMU: {reason}", build.name()))?;
         boot_system(build).map_err(|reason| {
             format!("{} build, test of the root program: {reason}", build.name())
         })?;
@@ -444,14 +541,14 @@ pub fn boot_all() -> Result<String> {
     let count = FORBIDDEN.len();
     Ok(format!(
         "BIOS and UEFI, each with a debug build, a release build and a hole in RAM; \
-         without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
+         an IOMMU in both builds; without AVX and without XSAVE; {avx_512}; {count} forbidden programs stopped; \
          the test of the root program in both builds"
     ))
 }
 
 /// Boots the test of the root program, and once more on this computer's processor if that has AVX-512.
 fn boot_system(build: Build) -> Result {
-    boot(1, Image::SystemTest, Firmware::Bios, build, Cpu::Max)?;
+    boot(1, Image::SystemTest, build, pc(Image::SystemTest, Cpu::Max))?;
     if missing_for_avx_512().is_none() {
         let _lock = lock()?;
         let iso = build_iso(Image::SystemTest, build)?;
@@ -466,12 +563,13 @@ fn boot_system(build: Build) -> Result {
 }
 
 /// Returns an ordinary PC with this processor, for this image.
-const fn pc(image: Image, cpu: Cpu) -> Computer {
+pub const fn pc(image: Image, cpu: Cpu) -> Computer {
     Computer {
         firmware: Firmware::Bios,
         machine: PC,
         cpu,
         ram: image.ram(cpu),
+        iommu: Iommu::None,
     }
 }
 
@@ -505,25 +603,19 @@ fn lock() -> Result<File> {
 /// # Errors
 /// Fails on the first boot that does not report success, or if another VM of
 /// ours is running.
-pub fn boot(
-    times: u32,
-    image: Image,
-    firmware: Firmware,
-    build: Build,
-    cpu: Cpu,
-) -> Result<String> {
+pub fn boot(times: u32, image: Image, build: Build, computer: Computer) -> Result<String> {
     if times == 0 {
         return Err("asked for 0 boots, which would prove nothing".to_owned());
     }
     let _lock = lock()?;
     let iso = build_iso(image, build)?;
-    let computer = Computer {
-        firmware,
-        ..pc(image, cpu)
-    };
+    let mut expected = image.passes(computer.cpu.report());
+    if computer.iommu != Iommu::None && image == Image::KTEST {
+        WITH_IOMMU.clone_into(&mut expected.end);
+    }
     let start = Instant::now();
     for run in 1..=times {
-        boot_once(&iso, computer, &image.passes(cpu.report()))
+        boot_once(&iso, computer, &expected)
             .map_err(|reason| format!("boot {run} of {times}: {reason}"))?;
     }
     let average =
@@ -585,6 +677,7 @@ impl Machine {
         image: Image,
         build: Build,
         sockets: &[&Path],
+        iommu: Iommu,
         disk: Option<(&Path, Slot)>,
     ) -> Result<Self> {
         let lock = lock()?;
@@ -599,8 +692,9 @@ impl Machine {
             qemu.arg("-qmp")
                 .arg(format!("unix:{},server=on,wait=off", socket.display()));
         }
-        qemu.args(["-M", PC])
+        qemu.args(["-M", &iommu.machine(PC, cpu)])
             .args(cpu.arguments())
+            .args(iommu.arguments())
             .args(["-m", image.ram(cpu)])
             .args(["-display", "none"])
             .arg("-serial")
@@ -608,7 +702,7 @@ impl Machine {
             .arg("-cdrom")
             .arg(&iso);
         if let Some((disk, slot)) = disk {
-            use_disk(&mut qemu, disk, slot);
+            use_disk(&mut qemu, disk, slot, iommu);
         }
         let vm = qemu
             .spawn()
@@ -643,20 +737,21 @@ fn serial_log() -> Result<PathBuf> {
 ///
 /// # Errors
 /// Fails if something cannot be built or started, or if another VM of ours is running.
-pub fn open_window(firmware: Firmware, build: Build, disk: Option<&Path>) -> Result {
+pub fn open_window(firmware: Firmware, build: Build, iommu: Iommu, disk: Option<&Path>) -> Result {
     let _lock = lock()?;
     let iso = build_iso(Image::System, build)?;
     let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
     let mut qemu = memory_limited(QEMU);
-    qemu.args(["-M", PC])
+    qemu.args(["-M", &iommu.machine(PC, cpu)])
         .args(cpu.arguments())
+        .args(iommu.arguments())
         .args(["-m", Image::System.ram(cpu)])
         .args(["-name", "locOS"])
         .args(["-serial", "stdio"])
         .arg("-cdrom")
         .arg(&iso);
     if let Some(disk) = disk {
-        use_disk(&mut qemu, disk, Slot::FirstBus);
+        use_disk(&mut qemu, disk, Slot::FirstBus, iommu);
     }
     use_firmware(&mut qemu, firmware)?;
     let status = qemu
@@ -679,7 +774,7 @@ pub enum Slot {
 }
 
 /// Adds the arguments for QEMU that put a disk into the computer.
-fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot) {
+fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot, iommu: Iommu) {
     // A comma would end the name of the file.
     let file = disk.display().to_string().replace(',', ",,");
     qemu.arg("-drive")
@@ -691,8 +786,11 @@ fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot) {
             ",bus=bridge"
         }
     };
+    let limits = iommu.of_disk();
     qemu.arg("-device")
-        .arg(format!("virtio-blk-pci,drive=disk,disable-legacy=on{bus}"))
+        .arg(format!(
+            "virtio-blk-pci,drive=disk,disable-legacy=on{limits}{bus}"
+        ))
         // Otherwise the firmware first looks for a system on this disk.
         .args(["-boot", "d"]);
 }
@@ -721,17 +819,18 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
     // An old log must not be mistaken for output of this boot.
     let _ = fs::remove_file(&serial);
     let mut qemu = memory_limited(QEMU);
-    qemu.args(["-M", computer.machine])
-        .args(computer.cpu.arguments())
-        .args(["-m", computer.ram])
-        .args(["-display", "none", "-no-reboot"])
-        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        // A device made for testing drivers.
-        .args(["-device", "edu"])
-        .arg("-serial")
-        .arg(format!("file:{}", serial.display()))
-        .arg("-cdrom")
-        .arg(iso);
+    qemu.args([
+        "-M",
+        &computer.iommu.machine(computer.machine, computer.cpu),
+    ])
+    .args(computer.cpu.arguments())
+    .args(["-m", computer.ram])
+    .args(["-display", "none", "-no-reboot"])
+    .args(computer.devices())
+    .arg("-serial")
+    .arg(format!("file:{}", serial.display()))
+    .arg("-cdrom")
+    .arg(iso);
     use_firmware(&mut qemu, computer.firmware)?;
     let mut vm = qemu
         .spawn()
@@ -774,6 +873,10 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
             check_lines(&text)
                 .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
         }
+        if expected.end == WITH_IOMMU {
+            check_blocked(&text)
+                .map_err(|reason| format!("{reason} (serial log: {})", serial.display()))?;
+        }
         let clock = computer.cpu.clock();
         let mut clocks = text.lines().filter(|line| line.starts_with(CLOCK));
         if !clocks.any(|line| line.ends_with(clock)) {
@@ -798,6 +901,53 @@ fn boot_once(iso: &Path, computer: Computer, expected: &Expected) -> Result {
         clue.map_or_else(|| format!("missing: {}", expected.start), str::to_owned),
         serial.display()
     ))
+}
+
+/// Checks what the kernel has printed about an IOMMU and about what it has blocked. `ktest`
+/// cannot see that.
+///
+/// The kernel prints whole lines, but perhaps in the middle of one of `ktest`. So only the
+/// end of a line counts. `ktest` prints the lines of [`FLOOD`] when the kernel is silent.
+fn check_blocked(text: &str) -> Result {
+    if !text.lines().any(|line| line == IOMMU_IS_ON) {
+        return Err(format!("missing: {IOMMU_IS_ON}"));
+    }
+    let mut lines = text.lines();
+    let mut announced = 0;
+    while let Some(line) = lines.next() {
+        if let Some(expected) = line.strip_prefix(ANNOUNCED) {
+            announced += 1;
+            if !lines.clone().any(|line| line.ends_with(expected)) {
+                return Err(format!("missing: {expected}"));
+            }
+        }
+    }
+    if announced == 0 {
+        return Err(format!("missing: {ANNOUNCED}"));
+    }
+    let [start, end] = FLOOD;
+    let flood: Vec<_> = text
+        .lines()
+        .skip_while(|line| *line != start)
+        .skip(1)
+        .take_while(|line| *line != end)
+        .collect();
+    let is_count = |line: &str| line.starts_with("blocked: at least ");
+    match flood.split_last() {
+        Some((last, others))
+            if is_count(last)
+                && others.len() == FLOOD_LINES
+                && others
+                    .iter()
+                    .all(|line| line.starts_with("blocked: device ")) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "after many blocked accesses, there should be {FLOOD_LINES} lines and a count: \
+             {flood:?}"
+        )),
+    }
 }
 
 /// Checks everything that the serial port has printed in the whole system.
@@ -911,9 +1061,20 @@ fn init_has_ended(text: &str) -> bool {
 }
 
 /// Describes a call to `program` that the system stops if it uses over 3 GB of
-/// memory. Without a systemd user session, as in CI, there is no limit.
+/// memory, and that comes before other work of the user, such as builds. QEMU needs only one
+/// processor, and some tests measure time. Without a systemd user session, as in CI, there is
+/// neither.
 fn memory_limited(program: &str) -> Command {
-    let limits = ["--user", "--scope", "--quiet", "-p", "MemoryMax=3G"];
+    let limits = [
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "MemoryMax=3G",
+        // The usual weight is 100.
+        "-p",
+        "CPUWeight=5000",
+    ];
     let available = Command::new("systemd-run")
         .args(limits)
         .arg("true")
@@ -1162,7 +1323,10 @@ fn copy(from: &Path, to: &Path) -> Result {
 mod tests {
     use archive::Archive;
 
-    use super::{check_lines, files_for_ktest, has_steady_counter, init_has_ended};
+    use super::{
+        Computer, Cpu, Image, Iommu, check_blocked, check_lines, files_for_ktest,
+        has_steady_counter, init_has_ended, pc,
+    };
 
     #[test]
     fn a_steady_counter_needs_both_words() {
@@ -1175,6 +1339,73 @@ mod tests {
             "constant_tsc nonstop_tsc_s3",
         ] {
             assert!(!has_steady_counter(&flags(words)), "{words}");
+        }
+    }
+
+    #[test]
+    fn the_iommu_comes_before_all_other_devices() {
+        for cpu in [Cpu::Max, Cpu::Host] {
+            let without = pc(Image::KTEST, cpu);
+            let with = Computer {
+                iommu: Iommu::Amd,
+                ..without
+            };
+            assert_eq!(without.iommu.machine("q35", cpu), "q35");
+            assert!(!without.devices().iter().any(|word| word.contains("iommu")));
+            assert!(with.devices()[1].starts_with("amd-iommu,"));
+            assert_eq!(with.devices().len(), without.devices().len() + 2);
+            // Only with hardware virtualisation, interrupts could go around it.
+            let is_split = with.iommu.machine("q35", cpu) == "q35,kernel-irqchip=split";
+            assert_eq!(is_split, cpu == Cpu::Host);
+        }
+    }
+
+    /// What the serial port prints if a computer has an IOMMU, and all is well.
+    fn printed_with_iommu() -> String {
+        let device = "blocked: device 00:04.0 access 0x";
+        let flood: String = (0..10).map(|n| format!("{device}1000000{n}\n")).collect();
+        format!(
+            "bootloader\nlocOS: 1 IOMMU of AMD limits devices\nktest: started\n\
+             ktest: expect {device}1f37000\nktest: edu{device}1f37000\r\n reaches\n\
+             ktest: many blocked accesses\n{flood}blocked: at least 190 more\n\
+             ktest: end of the blocked accesses\nktest: passed with an IOMMU\n"
+        )
+    }
+
+    #[test]
+    fn what_the_iommu_blocks_is_checked() {
+        let printed = printed_with_iommu();
+        assert_eq!(check_blocked(&printed), Ok(()));
+        for (from, to) in [
+            // The kernel does not use the IOMMU.
+            (
+                "1 IOMMU of AMD limits devices",
+                "devices are not limited: x",
+            ),
+            // Another address, and no line of the kernel at all.
+            (
+                "edublocked: device 00:04.0 access 0x1f37000",
+                "edublocked: device 00:04.0 access 0x1f38000",
+            ),
+            ("edublocked: device 00:04.0 access 0x1f37000", "edu"),
+            ("ktest: expect ", "ktest: "),
+            // One line too few or too many, no count, and two.
+            ("blocked: device 00:04.0 access 0x10000003\n", ""),
+            (
+                "blocked: at",
+                "blocked: device 00:04.0 access 0x0\nblocked: at",
+            ),
+            ("blocked: at least 190 more\n", ""),
+            ("blocked: at", "blocked: at least 3 more\nblocked: at"),
+            // Something after the count.
+            (
+                "190 more\n",
+                "190 more\nblocked: device 00:04.0 access 0x0\n",
+            ),
+            ("many blocked", "blocked"),
+        ] {
+            assert!(printed.contains(from), "{from}");
+            assert!(check_blocked(&printed.replace(from, to)).is_err(), "{to}");
         }
     }
 

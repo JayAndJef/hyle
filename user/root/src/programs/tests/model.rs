@@ -29,10 +29,12 @@ use std::vec::Vec;
 use protocol::memory::{ARCHIVE_START, DeviceAccess, MAP_END, PAGE_SIZE, PIECE_PAGES, Place};
 use protocol::memory::{DEVICE_END, MAX_DEVICE_PAGES, MAX_DEVICE_PAGES_RANGES, MAX_DEVICE_RANGES};
 use protocol::memory::{MAX_PIECES, MAX_RANGES, Request as MemoryRequest};
-use protocol::programs::{Ending, MAX_DEVICE_PROGRAMS, ObjectKind, Permission, Request};
+use protocol::programs::{
+    DEVICE_COST, Ending, MAX_DEVICE_PROGRAMS, ObjectKind, Permission, Request,
+};
 use protocol::{Argument, Error, Message, Name, TypedRequest};
 
-use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject};
+use super::subject::{Arrived, Computer, Event, Given, RamUse, Seen, Subject, message_for};
 
 /// An answer: words and capability, or an error.
 pub(super) type Reply = Result<([u64; 4], Option<Given>), Error>;
@@ -55,6 +57,10 @@ const MOST_TABLES: u64 = 12;
 /// How many free pieces of 4 Pages are always enough for `device_pages`: one for the Pages, and
 /// two for three PageTables.
 const ENOUGH_TO_LEND: u64 = 3;
+
+/// The same for `give_device`, if it takes RAM: one for the table with the slots, and two for the
+/// DeviceSpace with three PageTables.
+const ENOUGH_TO_LIMIT: u64 = 3;
 
 /// Reads an answer.
 pub(super) fn reply_of((message, given): &(Message, Option<Given>)) -> Reply {
@@ -122,7 +128,7 @@ pub(super) struct Program {
     objects: Vec<ObjectKind>,
     ports: Option<(u64, u64)>,
     /// In the order in which `init` has given them.
-    interrupts: Vec<u64>,
+    pub(super) interrupts: Vec<u64>,
     notification: Option<u64>,
     /// The programs that it watches, and those that have ended and that it has not asked
     /// for yet.
@@ -188,6 +194,10 @@ struct Grant {
 pub(super) struct Lent {
     pub(super) address: u64,
     pub(super) pages: u64,
+    /// Where the device finds it. If that is not limited, this is the physical address.
+    device: u64,
+    /// The physical address. The page promises that the Pages are neighbours only for the device,
+    /// and the root program takes neighbours here too.
     physical: u64,
     /// Whether its program can still use it. It is not free in either case.
     pub(super) is_mapped: bool,
@@ -197,6 +207,16 @@ impl Lent {
     fn overlaps(&self, address: u64, pages: u64) -> bool {
         self.is_mapped && overlap((self.address, self.pages), (address, pages))
     }
+}
+
+/// A program with a device, until somebody has said that it is off.
+#[derive(Clone, Debug)]
+pub(super) struct Driver {
+    /// Where its device is.
+    pub(super) device: u16,
+    /// All ranges of RAM that the device can still use. If it is not limited, these are all that
+    /// there have been.
+    pub(super) ranges: Vec<Lent>,
 }
 
 /// What the model compares after a message or a step.
@@ -228,14 +248,15 @@ pub(super) struct Model {
     /// How many pieces were free as a whole then.
     free_pieces: u64,
     grants: Vec<Grant>,
-    /// The programs with the permission for RAM for a device, until somebody has said that it is
-    /// off. Each one has all ranges that there have been.
-    pub(super) drivers: BTreeMap<u64, Vec<Lent>>,
+    /// The programs with a device.
+    pub(super) drivers: BTreeMap<u64, Driver>,
     /// How many Pages of devices were mapped at the end of the last message or step, for each
     /// program that had any.
     device_pages: BTreeMap<u64, u64>,
     /// In which pieces of 1 MiB they lay.
     device_pieces: BTreeSet<u64>,
+    /// What each limited device reaches now, by its PCI place.
+    reached: BTreeMap<u16, BTreeMap<u64, u64>>,
 }
 
 impl Model {
@@ -257,6 +278,7 @@ impl Model {
             drivers: BTreeMap::new(),
             device_pages: BTreeMap::new(),
             device_pieces: BTreeSet::new(),
+            reached: BTreeMap::new(),
         };
         model.add(0, computer.given, 62);
         let init = model.program(1);
@@ -481,6 +503,7 @@ impl Model {
         seen: &Seen,
     ) {
         self.now += 1;
+        self.reached = seen.reached.clone();
         let mut answers = answers_in(events);
         let reply = answers.remove(&who);
         let can_ask = self.programs.get(&who).is_some_and(Program::is_running);
@@ -975,20 +998,18 @@ impl Model {
                 };
                 Self::check(reply, &[Some(expected)]);
             }
-            Request::AllowDevicePages { program } => {
-                let is_full = self.drivers.len() == MAX_DEVICE_PROGRAMS;
-                let expected = match self.new_child(who, program) {
-                    Err(error) => fails(error),
-                    Ok(()) if who != 1 => fails(Error::NotAllowed),
-                    Ok(()) if is_full && !self.drivers.contains_key(&program) => {
-                        fails(Error::LimitReached)
-                    }
-                    Ok(()) => done,
-                };
+            Request::GiveDevice { program, place } => {
+                self.give_device(who, program, place.0, reply);
+            }
+            Request::InterruptMessage { interrupt } => {
+                let interrupt = interrupt.get().get();
+                let has_it = self.programs[&who].interrupts.contains(&interrupt);
+                let driver = self.drivers.get(&who).filter(|_| has_it);
+                let expected = driver.map_or(fails(Error::NotAllowed), |driver| {
+                    let (address, value) = message_for(interrupt, driver.device);
+                    Some(Ok(([address, value, 0, 0], None)))
+                });
                 Self::check(reply, &[expected]);
-                if reply == done {
-                    self.drivers.entry(program).or_default();
-                }
             }
             Request::DeviceIsOff { program } => self.device_is_off(who, program, reply),
             Request::GiveShare { program, amount } => {
@@ -1103,11 +1124,75 @@ impl Model {
     /// Whether one of these Pages in `who` is device memory, or RAM for a device.
     fn has_device(&self, who: u64, address: u64, pages: u64) -> bool {
         let mut devices = self.programs[&who].devices.iter();
-        let mut lent = self.drivers.get(&who).into_iter().flatten();
+        let mut lent = self.lent_of(who);
         // The addresses of other Pages can be so high that the end is no number.
         address < MAP_END.max(ARCHIVE_START)
             && (devices.any(|device| device.overlaps(address, pages))
                 || lent.any(|lent| lent.overlaps(address, pages)))
+    }
+
+    /// All ranges of RAM for its device that a program has had.
+    fn lent_of(&self, who: u64) -> impl Iterator<Item = &Lent> {
+        let driver = self.drivers.get(&who).into_iter();
+        driver.flat_map(|driver| &driver.ranges)
+    }
+
+    fn has_iommu(&self) -> bool {
+        self.computer.iommu.is_some()
+    }
+
+    /// Checks the answer to `give_device`.
+    fn give_device(&mut self, who: u64, program: u64, device: u16, reply: Option<Reply>) {
+        let fails = |error| Some(Err(error));
+        // Whether the device is limited then.
+        let given: Option<Reply> = Some(Ok(([u64::from(self.has_iommu()), 0, 0, 0], None)));
+        if let Err(error) = self.new_child(who, program) {
+            return Self::check(reply, &[fails(error)]);
+        }
+        if who != 1 {
+            return Self::check(reply, &[fails(Error::NotAllowed)]);
+        }
+        if self.drivers.contains_key(&program) {
+            return Self::check(reply, &[fails(Error::AlreadyExists)]);
+        }
+        // Those whose result is gone too have ended for certain.
+        let others = self.drivers.iter();
+        let others = others.filter(|(_, driver)| driver.device == device);
+        let others: Vec<u64> = others
+            .map(|(number, _)| *number)
+            .filter(|number| self.programs.contains_key(number))
+            .collect();
+        let mut allowed = Vec::new();
+        if others.iter().any(|other| !self.programs[other].is_ended) {
+            allowed.push(fails(Error::AlreadyExists));
+        }
+        if others.iter().all(|other| self.may_have_ended(*other)) {
+            let own = self.programs[&program].own;
+            let limit = self.programs[&program].limit;
+            let is_full = self.drivers.len() == MAX_DEVICE_PROGRAMS;
+            if is_full || own.most + DEVICE_COST > limit {
+                allowed.push(fails(Error::LimitReached));
+            }
+            let refused = self.computer.iommu.unwrap_or_default();
+            if is_full || own.least + DEVICE_COST > limit {
+                // Nothing else is right.
+            } else if refused.contains(&device) {
+                allowed.push(fails(Error::NotAllowed));
+            } else {
+                allowed.push(given);
+                if self.has_iommu() && self.free_pieces < ENOUGH_TO_LIMIT {
+                    allowed.push(fails(Error::OutOfMemory));
+                }
+            }
+        }
+        Self::check(reply, &allowed);
+        if let Some(Ok(_)) = reply {
+            let own = &mut self.program(program).own;
+            own.least += DEVICE_COST;
+            own.most += DEVICE_COST;
+            let ranges = Vec::new();
+            self.drivers.insert(program, Driver { device, ranges });
+        }
     }
 
     /// Checks the answer to `device_is_off`, and forgets the RAM that is free again.
@@ -1116,14 +1201,15 @@ impl Model {
         if who != 1 {
             return Self::check(reply, &[fails(Error::NotAllowed)]);
         }
-        let Some(ranges) = self.drivers.get(&program) else {
+        let Some(driver) = self.drivers.get(&program) else {
             return Self::check(reply, &[fails(Error::NotFound)]);
         };
         // Nobody can name it any more after `wait`, but its device can still write.
         let own = self.programs.get(&program);
         let mut allowed = Vec::new();
         if own.is_none() || self.may_have_ended(program) {
-            let pages = ranges.iter().map(|lent| lent.pages).sum();
+            // None are left if the device was limited.
+            let pages = driver.ranges.iter().map(|lent| lent.pages).sum();
             allowed.push(Some(Ok(([pages, 0, 0, 0], None))));
         }
         if own.is_some_and(|own| !own.is_ended) {
@@ -1137,7 +1223,7 @@ impl Model {
 
     /// Checks the answer to `device_pages`.
     fn device_pages(&mut self, who: u64, place: Place, reply: Reply) {
-        let Some(ranges) = self.drivers.get(&who) else {
+        let Some(driver) = self.drivers.get(&who) else {
             return assert_eq!(reply, Err(Error::NotAllowed));
         };
         let pages = pages_of(place);
@@ -1148,20 +1234,32 @@ impl Model {
         if wanted.is_some_and(|at| self.has_device(who, at, pages)) {
             return assert_eq!(reply, Err(Error::AlreadyExists));
         }
-        let is_full = u64::try_from(ranges.len()).unwrap() == MAX_DEVICE_PAGES_RANGES;
+        let is_full = u64::try_from(driver.ranges.len()).unwrap() == MAX_DEVICE_PAGES_RANGES;
         let given = self.given(who);
         let program = &self.programs[&who];
         let most = program.own.most + given.last().unwrap() + pages + MOST_TABLES;
         let least = program.own.least + given.first().unwrap() + pages;
         match reply {
-            Ok(([address, physical, 0, 0], None)) => {
+            Ok(([address, there, 0, 0], None)) => {
                 assert!(!is_full, "{who} has too many ranges for a device");
                 assert!(least <= program.limit, "{who} has not enough left");
                 assert!(wanted.is_none_or(|wanted| wanted == address));
                 assert!(!self.has_device(who, address, pages), "it is in use");
-                assert!(physical.is_multiple_of(PAGE_SIZE), "{physical:#x}");
+                assert!(there.is_multiple_of(PAGE_SIZE), "{there:#x}");
+                let physical = if self.has_iommu() {
+                    assert!(there + pages * PAGE_SIZE <= 1 << 39, "{there:#x}");
+                    let mut others = driver.ranges.iter();
+                    let is_twice =
+                        others.any(|old| overlap((old.device, old.pages), (there, pages)));
+                    assert!(!is_twice, "the device has something else at {there:#x}");
+                    let reached = self.reached.get(&driver.device);
+                    let physical = reached.and_then(|reached| reached.get(&there));
+                    *physical.expect("the device does not reach the range")
+                } else {
+                    there
+                };
                 assert!(physical + pages * PAGE_SIZE <= DEVICE_END);
-                let others = self.drivers.values().flatten();
+                let others = self.drivers.values().flat_map(|driver| &driver.ranges);
                 for other in others {
                     let is_apart = !overlap((other.physical, other.pages), (physical, pages));
                     assert!(is_apart, "a device can still use {physical:#x}: {other:?}");
@@ -1170,9 +1268,10 @@ impl Model {
                 own.own.least += pages;
                 own.own.most += pages + MOST_TABLES;
                 own.ranges += 1;
-                self.drivers.get_mut(&who).unwrap().push(Lent {
+                self.drivers.get_mut(&who).unwrap().ranges.push(Lent {
                     address,
                     pages,
+                    device: there,
                     physical,
                     is_mapped: true,
                 });
@@ -1194,9 +1293,14 @@ impl Model {
     /// Checks what becomes of the RAM that devices can use: only the program that has asked for
     /// it can use it too, and it is not made into anything else.
     pub(super) fn check_lent(&self, subject: &dyn Subject) {
-        for (number, ranges) in &self.drivers {
+        for (number, driver) in &self.drivers {
             let rest = self.programs.get(number).map(|program| program.rest);
-            for lent in ranges {
+            if self.has_iommu() && !self.reached.contains_key(&driver.device) {
+                // The device is gone, so others can have this RAM already.
+                assert!(rest.is_none_or(|rest| rest >= Rest::NoEndpoint));
+                continue;
+            }
+            for lent in &driver.ranges {
                 for offset in (0..lent.pages).map(|page| page * PAGE_SIZE) {
                     let found = subject.ram_at(lent.physical + offset);
                     let own = RamUse::Mapped(Vec::from([(*number, lent.address + offset)]));
@@ -1213,17 +1317,55 @@ impl Model {
         }
     }
 
+    /// Forgets the ranges that a program does not have any more, if its device is limited. Their
+    /// RAM is free.
+    fn forget_limited(&mut self, who: u64) {
+        let driver = self.drivers.get_mut(&who);
+        if let (Some(_), Some(driver)) = (self.computer.iommu, driver) {
+            driver.ranges.retain(|lent| lent.is_mapped);
+        }
+    }
+
+    /// Checks what limited devices reach: exactly the ranges of their drivers.
+    fn check_reached(&self, seen: &Seen) {
+        let mut connected = BTreeSet::new();
+        for (number, driver) in self.drivers.iter().filter(|_| self.has_iommu()) {
+            let program = self.programs.get(number);
+            let rest = program.map_or(Rest::Nothing, |program| program.rest);
+            let found = seen.reached.get(&driver.device);
+            // While the memory is being freed, the device can be gone already.
+            if rest == Rest::Nothing || rest == Rest::NoEndpoint && found.is_none() {
+                continue;
+            }
+            let expected = driver.ranges.iter().flat_map(|lent| {
+                let offsets = (0..lent.pages).map(|page| page * PAGE_SIZE);
+                offsets.map(|at| (lent.device + at, lent.physical + at))
+            });
+            let expected: BTreeMap<u64, u64> = expected.collect();
+            assert_eq!(
+                found,
+                Some(&expected),
+                "what the device of {number} reaches"
+            );
+            connected.insert(driver.device);
+        }
+        let found: BTreeSet<u16> = seen.reached.keys().copied().collect();
+        assert_eq!(found, connected, "a device still reaches something");
+    }
+
     /// How many Pages are not free only because a device can still use them: at least, and at
     /// most. The rest of a piece of 4 Pages is no use to anybody else.
     pub(super) fn withheld(&self) -> (u64, u64) {
         let (mut least, mut most) = (0, 0);
-        for (number, ranges) in &self.drivers {
+        for (number, driver) in &self.drivers {
             let rest = self.programs.get(number).map(|program| program.rest);
-            for lent in ranges {
+            for lent in &driver.ranges {
                 // It is in what counts for the program.
                 let counts = lent.is_mapped && rest.is_some_and(|rest| rest != Rest::Nothing);
                 most += MAX_DEVICE_PAGES - if counts { lent.pages } else { 0 };
-                if !lent.is_mapped || rest != Some(Rest::All) {
+                // If the device is limited, this can be free already.
+                let is_open = self.has_iommu() && rest >= Some(Rest::NoEndpoint);
+                if !is_open && (!lent.is_mapped || rest != Some(Rest::All)) {
                     least += lent.pages;
                 }
             }
@@ -1504,6 +1646,7 @@ impl Model {
         };
         let is_free = new.is_none_or(|(at, pages)| !self.has_device(who, at, pages));
         assert!(is_free, "{who} has a device at {new:?}");
+        let has_driver = self.drivers.contains_key(&who);
         let program = self.program(who);
         let own = &mut program.own;
         match (request, reply) {
@@ -1535,18 +1678,20 @@ impl Model {
                 program.ranges += 1;
             }
             (MemoryRequest::Unmap { range }, Ok(_)) => {
-                own.least = 80;
+                own.least = if has_driver { 80 + DEVICE_COST } else { 80 };
                 let (address, pages) = (range.address().get(), range.pages().get());
                 let devices = &mut program.devices;
                 devices.retain(|device| !device.overlaps(address, pages));
                 // One range can become two.
                 program.ranges += 1;
-                for lent in self.drivers.get_mut(&who).into_iter().flatten() {
+                let driver = self.drivers.get_mut(&who).into_iter();
+                for lent in driver.flat_map(|driver| &mut driver.ranges) {
                     if lent.overlaps(address, pages) {
                         // The device can still use it, so it is not free.
                         lent.is_mapped = false;
                     }
                 }
+                self.forget_limited(who);
             }
             (MemoryRequest::Share { .. }, Ok(_)) => {
                 assert!(may_share, "{who} shares with a stranger");
@@ -1777,9 +1922,11 @@ impl Model {
         }
         if rest == Rest::Nothing {
             self.program(number).devices.clear();
-            for lent in self.drivers.get_mut(&number).into_iter().flatten() {
+            let driver = self.drivers.get_mut(&number).into_iter();
+            for lent in driver.flat_map(|driver| &mut driver.ranges) {
                 lent.is_mapped = false;
             }
+            self.forget_limited(number);
             self.gone.insert(number, self.now);
             for watcher in self.programs.values_mut() {
                 if watcher.watched.contains(&number) && watcher.notification.is_some() {
@@ -1894,6 +2041,7 @@ impl Model {
         }
         self.check_limits();
         self.check_devices(seen);
+        self.check_reached(seen);
         self.check_time(seen);
 
         // No RAM is lost. What a program has is in what counts for it.
@@ -1911,10 +2059,15 @@ impl Model {
             .filter(|program| program.rest == Rest::All)
             .map(|program| program.own.least)
             .sum();
-        // Two Pages of each stand for slots, and the rooms of a share that has ended count
-        // on. So this is only a lower limit.
+        // Two Pages of each stand for slots, the rooms of a share that has ended count on, and
+        // a device counts without any RAM if nothing limits it. So this is only a lower limit.
         let rooms: u64 = self.programs.values().map(|program| program.rooms).sum();
-        let slack = 2 * u64::try_from(self.programs.len()).unwrap() + rooms;
+        let devices = if self.has_iommu() {
+            0
+        } else {
+            DEVICE_COST * u64::try_from(self.drivers.len()).unwrap()
+        };
+        let slack = 2 * u64::try_from(self.programs.len()).unwrap() + rooms + devices;
         assert!(
             seen.free + sum + least <= self.computer.pages + slack,
             "RAM is there twice"

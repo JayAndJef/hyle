@@ -7,7 +7,7 @@ const PAGE: usize = 4096;
 
 /// The size of the stack for ordinary work. Boot needs the most, because it builds
 /// large lists and a debug build copies them several times.
-const MAIN_SIZE: usize = 128 * 1024;
+const MAIN_SIZE: usize = 256 * 1024;
 
 /// The size of the stack for each fault that can strike at any moment.
 const FAULT_SIZE: usize = 16 * 1024;

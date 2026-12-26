@@ -32,6 +32,8 @@ pub(super) struct Computer {
     pub(super) screen: Option<Screen>,
     pub(super) clock: ClockRate,
     pub(super) pci: Option<PciArea>,
+    /// The PCI places of the devices that its IOMMU cannot limit, if it has one.
+    pub(super) iommu: Option<&'static [u16]>,
 }
 
 /// A Page of a device that a program can use: the address, the physical address, and the
@@ -47,6 +49,11 @@ pub(super) enum RamUse {
     Mapped(Vec<(u64, u64)>),
     /// Something else than a Page is made of it, such as a Thread.
     Other,
+}
+
+/// Where a device writes what, to send an interrupt. The real numbers are up to the kernel.
+pub(super) fn message_for(interrupt: u64, device: u16) -> (u64, u64) {
+    (0xfee0_0000 + 16 * u64::from(device), interrupt)
 }
 
 /// A capability that comes with a message.
@@ -134,6 +141,9 @@ pub(super) struct Seen {
     pub(super) devices: BTreeMap<u64, Vec<DevicePage>>,
     /// How many pieces of 1 MiB hold these Pages.
     pub(super) device_pieces: u64,
+    /// What each device reaches that the kernel limits, by its PCI place: addresses of its own, and
+    /// the physical address of the Page there.
+    pub(super) reached: BTreeMap<u16, BTreeMap<u64, u64>>,
     /// How many Pages of RAM belong to nobody.
     pub(super) free: u64,
     /// How many pieces of 4 Pages are free as a whole.

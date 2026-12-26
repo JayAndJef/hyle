@@ -17,6 +17,7 @@ use archive::Archive;
 use ktest::{kernel, kit, program, say};
 
 mod devices;
+mod iommu;
 mod maps;
 mod messages;
 mod servers;
@@ -59,9 +60,12 @@ fn main(info: &'static BootInfo) -> ! {
     servers::run();
     shares::run(info);
     devices::run(info);
+    iommu::run(info);
     timer::run(info);
     vectors::run(info);
-    say!("ktest: passed");
+    // Whoever starts this must see which of both it was.
+    let with = if info.iommu == 0 { "without" } else { "with" };
+    say!("ktest: passed {with} an IOMMU");
     kernel::debug_exit(true)
 }
 
@@ -192,7 +196,7 @@ fn errors(info: &BootInfo) {
     assert_eq!(kernel::delete(past_end), Err(Error::InvalidSlot));
     assert_eq!(kernel::delete(own(0)), Err(Error::InvalidSlot));
     let retype = |kind, size, count, target| kernel::retype(untyped, kind, size, count, target);
-    assert_eq!(retype(9, 0, 1, own(FREE)), Err(Error::InvalidType));
+    assert_eq!(retype(10, 0, 1, own(FREE)), Err(Error::InvalidType));
     assert_eq!(
         retype(object::PAGE, 12, 1, own(FREE)),
         Err(Error::InvalidSize)

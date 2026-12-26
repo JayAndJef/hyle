@@ -187,6 +187,66 @@ impl Clock {
     }
 }
 
+/// How long the kernel waits for an answer from hardware while interrupts are off.
+///
+/// The wait is over after 100 ms on the kernel's clock. But that clock can stand still: if
+/// it is the timer, it stops at 0. Two other limits make sure that **the wait always ends:**
+///
+/// - The processor's counter has counted as far as in one second at the speed that it had
+///   at boot. If the counter is not steady, this can take a few seconds or a fraction of one.
+/// - The kernel has looked 2^30 times. That takes longer than 100 ms on every processor, and
+///   matters only if the counter stands still too.
+///
+/// # Examples
+/// ```
+/// use kcore::clock::Patience;
+///
+/// // The clock ticks 1,000 times per second, and the counter 5,000 times.
+/// let mut patience = Patience::new((70, 1_000), (3_000, 5_000));
+/// assert!(!patience.is_over(169, 3_500));
+/// assert!(patience.is_over(170, 3_500));
+/// // The clock stands still.
+/// assert!(!patience.is_over(70, 7_999));
+/// assert!(patience.is_over(70, 8_000));
+/// ```
+#[derive(Debug)]
+pub struct Patience {
+    /// When the clock shows this, the wait is over.
+    end: u64,
+    /// What the counter showed at the start.
+    start: u64,
+    /// How far it may count.
+    most: u64,
+    /// How often the kernel may still look.
+    looks: u32,
+}
+
+impl Patience {
+    /// Starts to wait. Of the clock and of the counter, this needs what they show now, and
+    /// how often they count in one second.
+    #[must_use]
+    pub const fn new(clock: (u64, u64), counter: (u64, u64)) -> Self {
+        let (now, per_second) = clock;
+        let (start, most) = counter;
+        Self {
+            end: now.saturating_add(per_second.div_ceil(10)),
+            start,
+            most,
+            looks: 1 << 30,
+        }
+    }
+
+    /// Reports whether the kernel has waited long enough, if the clock and the counter show
+    /// this now. It must look at the hardware once more after the answer `true`: something
+    /// outside can have held up the processor since the last look.
+    pub const fn is_over(&mut self, now: u64, counter: u64) -> bool {
+        self.looks = self.looks.saturating_sub(1);
+        // A counter that has jumped back does not end the wait.
+        let counted = counter.saturating_sub(self.start);
+        now >= self.end || counted >= self.most || self.looks == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +256,41 @@ mod tests {
     /// A clock that counts three times as fast as the timer.
     fn three_to_one() -> Clock {
         Clock::with_counter(3_000_000, 1_000_000, 0)
+    }
+
+    #[test]
+    fn a_wait_ends_after_a_tenth_of_a_second() {
+        // A clock that is the counter, and one that is slower.
+        for (start, per_second, end) in [
+            (0, 3_000_000_000, 300_000_000),
+            (5, 10_001, 5 + 1_001),
+            (u64::MAX - 1, 10_000, u64::MAX),
+        ] {
+            let mut patience = Patience::new((start, per_second), (9, u64::MAX));
+            assert!(!patience.is_over(start, 9));
+            assert!(!patience.is_over(end - 1, 9));
+            assert!(patience.is_over(end, 9));
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_also_if_nothing_counts() {
+        let new = || Patience::new((50, 1_000), (700, 2_000));
+        // The clock stands still.
+        assert!(!new().is_over(50, 2_699));
+        assert!(new().is_over(50, 2_700));
+        // The counter jumps back, and later goes on from there.
+        let mut patience = new();
+        assert!(!patience.is_over(50, 0));
+        assert!(!patience.is_over(50, 699));
+        assert!(patience.is_over(150, 699));
+        // Both stand still.
+        let mut patience = new();
+        patience.looks = 3;
+        assert!(!patience.is_over(50, 700));
+        assert!(!patience.is_over(50, 700));
+        assert!(patience.is_over(50, 700));
+        assert!(patience.is_over(50, 700));
     }
 
     #[test]

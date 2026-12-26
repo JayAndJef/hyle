@@ -8,10 +8,11 @@ use abi::SlotName;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use protocol::memory::{Access, Address, DeviceAddress, DeviceRange, Limit, Pages, Range};
+use protocol::pci::Place;
 use protocol::programs::{
-    self, Amount, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, ObjectKind,
-    Overview, Permission, PortRange, Priority, ProgramNote, ProgramState, Request, Screen,
-    SourceAddress, StartAddress, TimeNote, VERSION,
+    self, Amount, Answer, ClockRate, Colour, Crash, Ending, FillRange, Interrupt, MessageInterrupt,
+    ObjectKind, Overview, Permission, PortRange, Priority, ProgramNote, ProgramState, Request,
+    Screen, SourceAddress, StartAddress, TimeNote, VERSION,
 };
 use protocol::{Argument, Error, Failure, Message, Name, ProgramNumber, TypedAnswer, TypedRequest};
 
@@ -43,12 +44,13 @@ const MEMORY: u64 = 0x2_0028;
 const CLOCK_RATE: u64 = 0x2_0029;
 const CREATOR: u64 = 0x2_002a;
 const PCI_AREA: u64 = 0x2_002b;
-const ALLOW_DEVICE_PAGES: u64 = 0x2_002c;
 const DEVICE_IS_OFF: u64 = 0x2_002d;
 const GIVE_SHARE: u64 = 0x2_002e;
 const TIME_OF: u64 = 0x2_002f;
+const GIVE_DEVICE: u64 = 0x2_0030;
+const INTERRUPT_MESSAGE: u64 = 0x2_0031;
 
-const LABELS: [u64; 32] = [
+const LABELS: [u64; 33] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -77,10 +79,11 @@ const LABELS: [u64; 32] = [
     CLOCK_RATE,
     CREATOR,
     PCI_AREA,
-    ALLOW_DEVICE_PAGES,
     DEVICE_IS_OFF,
     GIVE_SHARE,
     TIME_OF,
+    GIVE_DEVICE,
+    INTERRUPT_MESSAGE,
 ];
 
 /// The part that is free for `map`.
@@ -130,7 +133,7 @@ fn wrong(number: u64) -> Error {
 
 /// Values for a word: both sides of every limit, parts of names and text, and Pages
 /// together with access.
-const WORDS: [u64; 40] = [
+const WORDS: [u64; 43] = [
     0,
     1,
     2,
@@ -143,6 +146,10 @@ const WORDS: [u64; 40] = [
     80,
     START,
     0x2000_0000_0800,
+    // The first interrupt that is a message, the last one, and those next to them.
+    127,
+    128,
+    175,
     // The last interrupt, and the one after it.
     176,
     177,
@@ -216,9 +223,9 @@ fn expected_error(message: &Message) -> Option<Error> {
         DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE | PCI_AREA => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
-        ALLOW_DEVICE_PAGES | DEVICE_IS_OFF | TIME_OF => 1,
+        DEVICE_IS_OFF | TIME_OF | INTERRUPT_MESSAGE => 1,
         CREATE | BEGIN | OFFER | CONNECT | CONNECT_LATER | GIVE_PORTS | GIVE_MEMORY => 3,
-        GIVE_INTERRUPT | GIVE_SHARE => 2,
+        GIVE_INTERRUPT | GIVE_SHARE | GIVE_DEVICE => 2,
         FILL | ALLOW | SET_NAME => 4,
         _ => return Some(Error::UnknownOperation),
     };
@@ -252,6 +259,8 @@ fn expected_error(message: &Message) -> Option<Error> {
             (3, third > 0 && third <= 0x1_0000 - second.min(0xffff)),
         ]),
         GIVE_INTERRUPT => first_wrong(&[(2, second <= 176)]),
+        GIVE_DEVICE => first_wrong(&[(2, second <= 0xffff)]),
+        INTERRUPT_MESSAGE => first_wrong(&[(1, (128..=175).contains(&first))]),
         GIVE_SHARE => first_wrong(&[(2, (1..=1000).contains(&second))]),
         GIVE_MEMORY => first_wrong(&[
             (2, second.is_multiple_of(4096) && second < DEVICE_END),
@@ -340,6 +349,8 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
             (3, words[..3] == [0; 3] || (is_place && ends))
         }
         DEVICE_IS_OFF => (1, true),
+        GIVE_DEVICE => (1, first <= 1),
+        INTERRUPT_MESSAGE => (2, true),
         TIME_OF => {
             let is_share = (1..=HIGHEST).contains(&first) && (1..=1000).contains(&second);
             (3, words[..3] == [0; 3] || is_share)
@@ -431,6 +442,20 @@ fn give_share(program: u64, amount: u64) -> Request {
     Request::GiveShare {
         program,
         amount: Amount::new(amount).unwrap(),
+    }
+}
+
+fn give_device(program: u64, place: u16) -> Request {
+    Request::GiveDevice {
+        program,
+        place: Place(place),
+    }
+}
+
+fn interrupt_message(number: u64) -> Request {
+    let interrupt = Interrupt::new(number).unwrap();
+    Request::InterruptMessage {
+        interrupt: MessageInterrupt::new(interrupt).unwrap(),
     }
 }
 
@@ -624,11 +649,6 @@ fn requests() -> Vec<(Request, Message)> {
         ),
         (Request::PciArea, PCI_AREA, [0; 4]),
         (
-            Request::AllowDevicePages { program: 7 },
-            ALLOW_DEVICE_PAGES,
-            [7, 0, 0, 0],
-        ),
-        (
             Request::DeviceIsOff { program: u64::MAX },
             DEVICE_IS_OFF,
             [u64::MAX, 0, 0, 0],
@@ -640,6 +660,15 @@ fn requests() -> Vec<(Request, Message)> {
             [u64::MAX, 1000, 0, 0],
         ),
         (Request::TimeOf { program: 14 }, TIME_OF, [14, 0, 0, 0]),
+        // The disk at `00:03.0`, from the example of `pci`.
+        (give_device(7, 24), GIVE_DEVICE, [7, 24, 0, 0]),
+        (
+            give_device(u64::MAX, u16::MAX),
+            GIVE_DEVICE,
+            [u64::MAX, 0xffff, 0, 0],
+        ),
+        (interrupt_message(128), INTERRUPT_MESSAGE, [128, 0, 0, 0]),
+        (interrupt_message(175), INTERRUPT_MESSAGE, [175, 0, 0, 0]),
     ]
     .into_iter()
     .map(|(request, label, words)| (request, message(label, words)))
@@ -672,7 +701,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 4));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 5));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -701,13 +730,15 @@ fn the_constants_are_those_of_the_page() {
         programs::CLOCK_RATE,
         programs::CREATOR,
         programs::PCI_AREA,
-        programs::ALLOW_DEVICE_PAGES,
         programs::DEVICE_IS_OFF,
         programs::GIVE_SHARE,
         programs::TIME_OF,
+        programs::GIVE_DEVICE,
+        programs::INTERRUPT_MESSAGE,
     ];
-    // There is no operation 30.
-    assert!(operations.into_iter().eq((16..=29).chain(31..=47)));
+    // There are no operations 30 and 44.
+    let numbers = (16..=29).chain(31..=43).chain(45..=49);
+    assert!(operations.into_iter().eq(numbers));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
     let interrupts = programs::INTERRUPT_SLOTS.map(SlotName::raw);
@@ -725,6 +756,9 @@ fn the_constants_are_those_of_the_page() {
     assert_eq!(programs::MAX_WATCHED, 128);
     assert_eq!(programs::MAX_DEVICE_GRANTS, 8);
     assert_eq!(programs::MAX_DEVICE_PROGRAMS, 16);
+    assert_eq!(programs::DEVICE_COST, 12);
+    let messages = (MessageInterrupt::FIRST, MessageInterrupt::LAST);
+    assert_eq!(messages, (128, 175));
     assert_eq!(programs::INIT_NAME, "init");
     let own = [programs::ROOT_TIME, programs::INIT_TIME].map(Amount::get);
     assert_eq!((own, programs::MAX_GIVEN_TIME), ([50, 20], 920));
@@ -815,6 +849,12 @@ fn every_wrong_value_gives_its_number() {
     let valid_share = [9, 125, 0, 0];
     let amounts = [0, 1001, 1024 + 125, (1 << 32) + 125, u64::MAX];
     check_word(GIVE_SHARE, valid_share, 1, &amounts, 2);
+    let valid_device = [7, 24, 0, 0];
+    let places = [0x1_0000, 0x1_0018, (1 << 32) + 24, u64::MAX];
+    check_word(GIVE_DEVICE, valid_device, 1, &places, 2);
+    let valid_message = [128, 0, 0, 0];
+    let others = [0, 1, 127, 176, 177, 256 + 128, (1 << 32) + 128, u64::MAX];
+    check_word(INTERRUPT_MESSAGE, valid_message, 0, &others, 1);
     let valid_memory = [9, 0x8000_0000, 1000, 0];
     let addresses = [
         1,
@@ -854,6 +894,8 @@ fn every_wrong_value_gives_its_number() {
         (GIVE_INTERRUPT, valid_interrupt, 2..4),
         (GIVE_SHARE, valid_share, 2..4),
         (TIME_OF, [2, 0, 0, 0], 1..4),
+        (GIVE_DEVICE, valid_device, 2..4),
+        (INTERRUPT_MESSAGE, valid_message, 1..4),
         (NEXT_GONE, [0; 4], 0..4),
         (SCREEN, [0; 4], 0..4),
         (GIVE_MEMORY, valid_memory, 3..4),
@@ -945,6 +987,8 @@ fn the_first_of_two_errors_counts() {
         (GIVE_INTERRUPT, [2, 177, 0, 1], 0),
         (GIVE_SHARE, [2, 0, 1, 0], 0),
         (GIVE_SHARE, [2, 1001, 0, 1], 0),
+        (GIVE_DEVICE, [2, 0x1_0000, 0, 1], 0),
+        (INTERRUPT_MESSAGE, [127, 1, 0, 0], 0),
         (GIVE_MEMORY, [2, 1, 0, 0], 2),
         (GIVE_MEMORY, [2, 1, 0, 1], 0),
         (GIVE_MEMORY, [2, DEVICE_END, 1, 0], 2),
@@ -955,8 +999,10 @@ fn the_first_of_two_errors_counts() {
         assert_eq!(Request::decode(&message(label, words)), Err(wrong(number)));
     }
     // An unknown operation counts before all others.
-    let unknown = message(0x2_001e, [1, 0, 0, 1]);
-    assert_eq!(Request::decode(&unknown), Err(Error::UnknownOperation));
+    for label in [0x2_001e, 0x2_002c] {
+        let unknown = message(label, [1, 0, 0, 1]);
+        assert_eq!(Request::decode(&unknown), Err(Error::UnknownOperation));
+    }
 }
 
 #[test]
@@ -1040,7 +1086,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 4, 0, 0]),
+            without([2, 5, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1254,6 +1300,24 @@ fn every_answer_of_the_page_has_its_numbers() {
             Answer::TimeOf { time: None },
             without([0; 4]),
         ),
+        (
+            give_device(7, 24),
+            Answer::GiveDevice { is_limited: true },
+            without([1, 0, 0, 0]),
+        ),
+        (
+            give_device(7, 24),
+            Answer::GiveDevice { is_limited: false },
+            without([0; 4]),
+        ),
+        (
+            interrupt_message(128),
+            Answer::InterruptMessage {
+                address: 0xfee0_0000,
+                value: u64::MAX,
+            },
+            without([0xfee0_0000, u64::MAX, 0, 0]),
+        ),
     ] {
         assert_eq!(answer.encode(), sent);
         assert_eq!(Answer::decode(&request, &sent), Ok(answer));
@@ -1397,7 +1461,7 @@ proptest! {
 
     #[test]
     fn random_messages_are_checked_like_the_page(
-        label in prop_oneof![9 => 0x2_0000..0x2_002d_u64, 1 => any::<u64>()],
+        label in prop_oneof![9 => 0x2_0000..0x2_0033_u64, 1 => any::<u64>()],
         first in any_word(),
         second in any_word(),
         third in any_word(),

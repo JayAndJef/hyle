@@ -607,7 +607,10 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let number = loaded.program;
         let result = self.prepare(program, number).and_then(|streams| {
             let words = settings.iter().map(String::as_str);
-            let words = [program.file()].into_iter().chain(words);
+            // Only `prepare` has found this out.
+            let is_limited = program == Program::Disk && self.disk.is_limited == Some(true);
+            let limited = is_limited.then_some("limited=yes");
+            let words = [program.file()].into_iter().chain(words).chain(limited);
             let argument = self.root.give_words(&loaded, &streams, words)?;
             self.root.begin(number, loaded.start, argument)
         });

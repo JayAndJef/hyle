@@ -1,8 +1,9 @@
 //! Tests the whole system as a person uses it: by pressing keys and reading the screen.
 //!
-//! locOS has no special code for this, apart from three things in the image
+//! locOS has no special code for this, apart from four things in the image
 //! [`SystemWithProbe`](crate::qemu::Image::SystemWithProbe): the tool `probe`, ways to make a
-//! terminal and the driver of the disk crash, and one to let a terminal compute without end.
+//! terminal and the driver of the disk crash, one to let a terminal compute without end, and one to
+//! let the driver send the disk to a wrong address.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use crate::Result;
 use crate::control::Control;
 use crate::disk;
 use crate::picture::Font;
-use crate::qemu::{Build, Image, Machine, Slot};
+use crate::qemu::{Build, IOMMU_IS_ON, Image, Iommu, Machine, Slot};
 use crate::run::work_dir;
 
 /// How long the system may take to start.
@@ -36,6 +37,8 @@ const PROMPT: &str = "/home$";
 pub struct Person {
     /// The computer.
     machine: Machine,
+    /// What limits its devices.
+    iommu: Iommu,
     /// Its keyboard and its screen.
     pub control: Control,
     /// To read the screen.
@@ -54,13 +57,15 @@ impl Person {
         image: Image,
         build: Build,
         other_socket: Option<&Path>,
+        iommu: Iommu,
         disk: Option<(&Path, Slot)>,
     ) -> Result<Self> {
         let socket = work_dir()?.join("qemu.sock");
         let sockets: Vec<_> = [&*socket].into_iter().chain(other_socket).collect();
-        let machine = Machine::start(image, build, &sockets, disk)?;
+        let machine = Machine::start(image, build, &sockets, iommu, disk)?;
         Ok(Self {
             machine,
+            iommu,
             control: Control::connect(&socket)?,
             font: Font::new()?,
             picture: work_dir()?.join("screen.ppm"),
@@ -189,6 +194,9 @@ fn check(is_right: bool, what: &str, printed: &[String]) -> Result {
 /// A part of the test, which begins and ends in terminal 1 with an empty line.
 type Part = fn(&mut Person) -> Result;
 
+/// The address to which the driver of the disk sends it, if somebody writes a certain text.
+const WRONG_ADDRESS: u64 = 0x0060_0000;
+
 /// What the user writes into a file that must stay on the disk.
 const KEPT: &str = "this stays";
 
@@ -199,7 +207,12 @@ const KEPT: &str = "this stays";
 pub fn test(build: Build) -> Result<String> {
     let path = work_dir()?.join("test-disk.img");
     disk::make(&path, disk::TEST_SIZE, &[])?;
-    let first: [(&str, Part); 14] = [
+    // Each way once in each build. The user's system is a release build with an IOMMU.
+    let (often, seldom) = match build {
+        Build::Debug => (Iommu::None, Iommu::Amd),
+        Build::Release => (Iommu::Amd, Iommu::None),
+    };
+    let first: [(&str, Part); 16] = [
         ("four terminals", four_terminals),
         ("typing", typing),
         ("files", files),
@@ -210,26 +223,36 @@ pub fn test(build: Build) -> Result<String> {
         ("tools", tools),
         ("pipelines", pipelines),
         ("programs that compute", busy_terminals),
+        ("what the disk reaches", limits_of_the_disk),
+        ("a wrong address for the disk", wrong_address),
         ("the crash of the disk's driver", crash_of_the_driver),
         // From here on, terminal 2 is of no use. The restart brings it back.
         ("a server that hangs", hanging_server),
         ("restart", restart),
         ("editing", editing),
     ];
-    use_computer(build, Some((&path, Slot::FirstBus)), &first)?;
+    use_computer(build, often, Some((&path, Slot::FirstBus)), &first)?;
     // The computer was turned off without a warning. Now the disk is in another place.
-    let second: [(&str, Part); 1] = [("after the power was cut", after_a_cut)];
-    use_computer(build, Some((&path, Slot::BehindBridge)), &second)?;
+    let second: [(&str, Part); 2] = [
+        ("after the power was cut", after_a_cut),
+        ("what this disk reaches", limits_of_the_disk),
+    ];
+    use_computer(build, seldom, Some((&path, Slot::BehindBridge)), &second)?;
     check_from_outside(&path)?;
 
-    let others = other_disks(build)?;
+    let others = other_disks(build, seldom)?;
     let parts = first.len() + second.len() + others;
     Ok(format!("{} build, {parts} parts", build.name()))
 }
 
 /// Turns on a computer, goes through parts of the test, and turns it off without a warning.
-fn use_computer(build: Build, disk: Option<(&Path, Slot)>, parts: &[(&str, Part)]) -> Result {
-    let mut person = Person::new(Image::SystemWithProbe, build, None, disk)?;
+fn use_computer(
+    build: Build,
+    iommu: Iommu,
+    disk: Option<(&Path, Slot)>,
+    parts: &[(&str, Part)],
+) -> Result {
+    let mut person = Person::new(Image::SystemWithProbe, build, None, iommu, disk)?;
     for (name, part) in parts {
         part(&mut person).map_err(|reason| format!("{name}: {reason}"))?;
     }
@@ -238,7 +261,7 @@ fn use_computer(build: Build, disk: Option<(&Path, Slot)>, parts: &[(&str, Part)
 
 /// Starts the system with no disk, and with disks that are not as they should be. There must be
 /// a shell each time, and the log must say what is wrong. Returns how many there were.
-fn other_disks(build: Build) -> Result<usize> {
+fn other_disks(build: Build, iommu: Iommu) -> Result<usize> {
     let path = work_dir()?.join("other-disk.img");
     let write = |bytes: &[u8]| {
         fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -247,11 +270,11 @@ fn other_disks(build: Build) -> Result<usize> {
     let disk = Some((&*path, Slot::FirstBus));
     let size = usize::try_from(disk::TEST_SIZE).map_err(|e| e.to_string())?;
 
-    use_computer(build, None, &[("without a disk", without_a_disk)])?;
+    use_computer(build, iommu, None, &[("without a disk", without_a_disk)])?;
 
     let empty = vec![0; size];
     write(&empty)?;
-    use_computer(build, disk, &[("an empty disk", foreign_disk)])?;
+    use_computer(build, iommu, disk, &[("an empty disk", foreign_disk)])?;
     check(read()? == empty, "an empty disk was changed", &[])?;
 
     // The headers are right, but what they lead to is gone.
@@ -261,14 +284,14 @@ fn other_disks(build: Build) -> Result<usize> {
         rest.fill(0xff);
     }
     write(&bytes)?;
-    use_computer(build, disk, &[("a damaged disk", foreign_disk)])?;
+    use_computer(build, iommu, disk, &[("a damaged disk", foreign_disk)])?;
     check(read()? == bytes, "a damaged disk was changed", &[])?;
 
     let settings = b"font = huge\ntime-zone = +01:00\n";
     let filler = disk::noise(size - (2 << 20));
     let files: [(&str, &[u8]); 2] = [("settings.conf", settings), ("filler", &filler)];
     disk::make(&path, disk::TEST_SIZE, &files)?;
-    use_computer(build, disk, &[("a full disk", full_disk)])?;
+    use_computer(build, iommu, disk, &[("a full disk", full_disk)])?;
     Ok(4)
 }
 
@@ -645,6 +668,42 @@ fn hanging_server(person: &mut Person) -> Result {
     let printed = person.run("ps | grep terminal/2")?;
     let is_running = matches!(&printed[..], [row] if row.contains("running"));
     check(is_running, "terminal 2 does not run", &printed)
+}
+
+/// The log says whether the disk can write to all RAM. With an IOMMU, it has not even tried until
+/// now.
+fn limits_of_the_disk(person: &mut Person) -> Result {
+    let serial = person.machine.serial()?;
+    let is_warned = serial.contains("init: WARN the disk can write to all RAM");
+    let is_right = match person.iommu {
+        Iommu::None => serial.contains("locOS: devices are not limited: ") && is_warned,
+        Iommu::Amd => serial.contains(IOMMU_IS_ON) && !is_warned && !serial.contains("blocked: "),
+    };
+    check(
+        is_right,
+        "the log says something else about what devices reach",
+        &[serial],
+    )
+}
+
+/// With an IOMMU, a disk cannot write to an address that does not belong to its driver, and the log
+/// names both. Then everything goes on. Without one, the disk would reach it, so this does nothing.
+fn wrong_address(person: &mut Person) -> Result {
+    if person.iommu == Iommu::None {
+        return Ok(());
+    }
+    // The driver sends one more request for that, of which nobody else hears.
+    let text = "send the disk to a wrong address";
+    person.expect(&format!("echo {text} > bad; cat bad; rm bad"), &[text])?;
+    let serial = person.machine.serial()?;
+    let is_named = |line: &str| {
+        line.starts_with("blocked: device 00:") && line.ends_with(&format!(" {WRONG_ADDRESS:#x}"))
+    };
+    check(
+        serial.lines().any(is_named) && !serial.contains("init: disk has "),
+        "the log does not name the device and the address, or the driver has ended",
+        &[serial],
+    )
 }
 
 /// After a crash of the driver, files work again without a restart, and the shell goes on.

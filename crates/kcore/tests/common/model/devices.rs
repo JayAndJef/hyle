@@ -13,6 +13,9 @@ use super::{Capability, Held, Kind, Model, SLOT};
 use crate::common::device::{PORTS, Work, fitting};
 use crate::common::wires::{FIRST_MESSAGE, INTERRUPTS, TIMER, Wire, wire};
 
+/// How many places devices can have.
+const PLACES: u64 = 65_536;
+
 /// What the kernel knows about interrupts besides the connections.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Lines {
@@ -52,14 +55,15 @@ impl Model {
         self.lines.table = Some(table);
     }
 
-    /// "All of them, in slot 4" and "in slot 5". They are the last children of the
-    /// root.
+    /// "All of them, in slot 4", "in slot 5" and "in slot 7". They are the last children of
+    /// the root.
     ///
-    /// AMBIGUOUS: which of the two comes first. This takes the order of the slots.
-    pub fn boot_ranges(&mut self, interrupts: u64, ports: u64) {
+    /// AMBIGUOUS: which of them comes first. This takes the order of the slots.
+    pub fn boot_ranges(&mut self, interrupts: u64, ports: u64, devices: u64) {
         for (slot, kind, count) in [
             (interrupts, Kind::Interrupts, INTERRUPTS),
             (ports, Kind::Ports, PORTS),
+            (devices, Kind::Devices, PLACES),
         ] {
             let last = self.node(self.root).children.len();
             self.insert(slot, Capability::range(kind, 0, count), self.root, last);
@@ -136,7 +140,7 @@ impl Model {
         }
     }
 
-    /// Makes one of the calls 22 to 28 for the current Thread.
+    /// Makes one of the calls 22 to 28, or 32, for the current Thread.
     pub(super) fn device_call(&mut self, caller: u64, number: u64) -> Result<Option<Work>, Error> {
         let format = self.rules.format;
         let registers = self.threads[&caller].registers;
@@ -184,9 +188,10 @@ impl Model {
                 self.usable_interrupt(slot, second)?;
                 Ok(self.acknowledge(second))
             }
-            // message_of(interrupts, number)
+            // message_of(interrupts, number, devices, place)
             25 => {
                 let slot = self.named(caller, first)?;
+                let devices = self.named(caller, third)?;
                 let cap = self.cap_of(slot, Kind::Interrupts)?;
                 if !lies_in(second, 1, cap.range.unwrap()) {
                     return Err(Error::OutOfRange);
@@ -194,9 +199,22 @@ impl Model {
                 if !(FIRST_MESSAGE..TIMER).contains(&second) {
                     return Err(Error::InvalidInterrupt);
                 }
-                let (address, value) = self.rules.message;
+                let is_limited = self.give_number(second, devices, fourth)?;
+                let (address, value) = if is_limited {
+                    // docs/design/iommu.md: the value is the position in the device's table.
+                    (0xfee0_0000, second - FIRST_MESSAGE)
+                } else {
+                    (self.rules.message.0, self.rules.message.1 + second)
+                };
                 self.put(caller, format.badge, address);
-                self.put(caller, format.label, value + second);
+                self.put(caller, format.label, value);
+                Ok(None)
+            }
+            // connect_device(devices, place, space)
+            32 => {
+                let devices = self.named(caller, first)?;
+                let space = self.named_or_none(caller, third)?;
+                self.connect_device(devices, second, space)?;
                 Ok(None)
             }
             // port_in(ports, port, size) and port_out(ports, port, size, value)
@@ -396,6 +414,7 @@ impl Model {
                 seen_range = true;
                 let limit = match kind(*child).unwrap() {
                     Kind::Interrupts => INTERRUPTS,
+                    Kind::Devices => PLACES,
                     _ => PORTS,
                 };
                 if count == 0 || !lies_in(first, count, (0, limit)) {

@@ -179,6 +179,21 @@ pub struct PciArea {
 }
 
 impl PciArea {
+    /// Reports whether an MCFG names a group of buses other than number 0. A table that is
+    /// damaged names none.
+    #[must_use]
+    pub fn has_other_groups(table: &[u8]) -> bool {
+        let table = whole_table(table, *b"MCFG").unwrap_or(&[]);
+        let mut at = FIRST_ENTRY;
+        while let Some(group) = u16_at(table, at.saturating_add(8)) {
+            if group != 0 {
+                return true;
+            }
+            at = at.saturating_add(PCI_ENTRY);
+        }
+        false
+    }
+
     /// Reads the MCFG. Only the first group of buses counts, which has the number 0.
     /// Returns `None` if the table is damaged, has no such group, or names a place that
     /// cannot be right.
@@ -250,7 +265,7 @@ pub fn list_entry(list: &[u8], is_wide: bool, index: usize) -> Option<PhysAddr> 
 }
 
 /// Checks a table, and cuts off the bytes after its end.
-fn whole_table(bytes: &[u8], signature: [u8; 4]) -> Result<&[u8], BootError> {
+pub(crate) fn whole_table(bytes: &[u8], signature: [u8; 4]) -> Result<&[u8], BootError> {
     if bytes_at(bytes, 0) != Some(signature) {
         return Err(BootError::WrongSignature);
     }
@@ -292,6 +307,8 @@ pub struct Line {
 /// An I/O APIC.
 #[derive(Clone, Copy, Debug)]
 struct Controller {
+    /// The number by which other tables of the firmware name it.
+    number: u8,
     /// Where its registers are.
     address: PhysAddr,
     /// The number of its first line, counted over all controllers.
@@ -393,6 +410,16 @@ impl Controllers {
     #[must_use]
     pub fn address(&self, index: usize) -> Option<PhysAddr> {
         Some(self.controller(index)?.address)
+    }
+
+    /// Returns the number that the firmware has given to controller `index`, or `None`
+    /// after the last one. The IVRS names it by this number.
+    ///
+    /// Two controllers can have the same number, because nothing else in the kernel
+    /// depends on it.
+    #[must_use]
+    pub fn number(&self, index: usize) -> Option<u8> {
+        Some(self.controller(index)?.number)
     }
 
     /// Says how many lines a controller has. Until then it has none. Does nothing if
@@ -529,6 +556,7 @@ impl Controllers {
 
     /// Adds the I/O APIC that an entry describes.
     fn add_controller(&mut self, entry: &[u8]) -> Result<(), BootError> {
+        let [number] = or_cut_short(bytes_at(entry, 2))?;
         let address = or_cut_short(u32_at(entry, 4))?;
         let first = or_cut_short(u32_at(entry, 8))?;
         let address = PhysAddr::new(u64::from(address));
@@ -543,6 +571,7 @@ impl Controllers {
                 Some(_) => {}
                 None => {
                     *item = Some(Controller {
+                        number,
                         address,
                         first,
                         count: 0,
@@ -724,6 +753,17 @@ mod tests {
             };
             assert_eq!(source, expected, "interrupt {number}");
         }
+    }
+
+    #[test]
+    fn controllers_keep_the_numbers_of_the_firmware() {
+        let (mut first, mut second) = (controller(0x1000, 0), controller(0x2000, 24));
+        (first[2], second[2]) = (33, 34);
+        let controllers = read(&[&first, &second]);
+        assert_eq!(
+            [0, 1, 2].map(|index| controllers.number(index)),
+            [Some(33), Some(34), None]
+        );
     }
 
     #[test]
@@ -990,6 +1030,25 @@ mod tests {
     }
 
     #[test]
+    fn other_groups_of_buses_are_noticed() {
+        let first = (0xb000_0000, 0, 0, 255);
+        let second = (0xc000_0000, 0x100, 0, 255);
+        for (entries, expected) in [
+            (&[][..], false),
+            (&[first], false),
+            (&[first, first], false),
+            (&[first, second], true),
+            (&[second], true),
+        ] {
+            assert_eq!(PciArea::has_other_groups(&mcfg(entries)), expected);
+        }
+        let mut damaged = mcfg(&[first, second]);
+        damaged[45] ^= 1;
+        assert!(!PciArea::has_other_groups(&damaged));
+        assert!(!PciArea::has_other_groups(&qemu()));
+    }
+
+    #[test]
     fn an_impossible_area_counts_as_none() {
         for entry in [
             (0, 0, 0, 255),
@@ -1126,6 +1185,7 @@ mod proofs {
     /// Returns any controller.
     fn any_controller() -> Option<Controller> {
         kani::any::<bool>().then(|| Controller {
+            number: kani::any(),
             address: PhysAddr::new(kani::any()),
             first: kani::any(),
             count: kani::any(),

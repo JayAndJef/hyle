@@ -50,6 +50,9 @@ impl SizeBits {
     /// times 64 bytes.
     pub const CONNECTIONS: Self = Self(14);
 
+    /// The size of the kernel's CapTable for connected devices: 128 times 64 bytes.
+    pub const CONNECTED_DEVICES: Self = Self(13);
+
     /// The registers of an I/O APIC start at a multiple of this: 1 KiB.
     pub(crate) const CONTROLLER: Self = Self(10);
 

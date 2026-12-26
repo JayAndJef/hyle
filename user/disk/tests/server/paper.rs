@@ -522,7 +522,8 @@ impl PaperDisk {
         self.status = status;
         if added & FEATURES_OK != 0 {
             assert_eq!(self.accepted & !self.features, 0);
-            assert_eq!(self.accepted & (OTHERS | ACCESS_PLATFORM), 0);
+            assert_eq!(self.accepted & OTHERS, 0);
+            assert_eq!((self.features & !self.accepted) & ACCESS_PLATFORM, 0);
             if self.refuses || self.accepted & VERSION_1 == 0 {
                 self.status &= !FEATURES_OK;
             }

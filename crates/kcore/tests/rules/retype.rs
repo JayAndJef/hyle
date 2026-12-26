@@ -13,7 +13,7 @@ use crate::common::{
 };
 
 /// The numbers of the types, and their sizes from the table in objects.md.
-const TYPES: [(u64, Kind, u64, u8); 9] = [
+const TYPES: [(u64, Kind, u64, u8); 10] = [
     (0, Kind::Untyped, 9, 9),
     (1, Kind::CapTable, 8, 8),
     (2, Kind::Thread, 0, 11),
@@ -23,6 +23,7 @@ const TYPES: [(u64, Kind, u64, u8); 9] = [
     (6, Kind::PageTable, 0, 13),
     (7, Kind::Page, 0, 12),
     (8, Kind::AddressSpace, 0, 13),
+    (9, Kind::DeviceSpace, 0, 13),
 ];
 
 /// "`type` is a number: 0 Untyped, 1 CapTable, …". objects.md: "A new object's
@@ -101,7 +102,7 @@ fn the_numbers_are_checked_first_and_in_order() {
             };
             os.finish(&call, 1).unwrap_err()
         };
-        assert_eq!(fails(9, 99, 0), Error::InvalidType);
+        assert_eq!(fails(10, 99, 0), Error::InvalidType);
         assert_eq!(fails(u64::MAX, 0, 1), Error::InvalidType);
         assert_eq!(fails(1 << 32, 6, 1), Error::InvalidType);
         assert_eq!(fails(0, 5, 0), Error::InvalidSize);

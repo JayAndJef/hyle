@@ -50,6 +50,7 @@ fn device_memory_is_mapped_without_caching() {
                     },
                     device,
                     combine: false,
+                    device_level: None,
                     by: By::Slot(at(slot)),
                 };
                 assert_eq!(os.entry(lowest, index), Some(expected));
@@ -90,6 +91,7 @@ fn device_memory_can_be_mapped_with_combine() {
                 },
                 device: true,
                 combine: true,
+                device_level: None,
                 by: By::Slot(at(slot)),
             };
             assert_eq!(os.entry(lowest, index), Some(expected));

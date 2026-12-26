@@ -50,13 +50,13 @@ pub mod number {
     pub const SIGNAL: u64 = 20;
     /// Waits until bits are set in a Notification.
     pub const WAIT: u64 = 21;
-    /// Makes a capability for a part of a range of interrupts, ports or shares.
+    /// Makes a capability for a part of a range of interrupts, ports, shares or places.
     pub const NARROW: u64 = 22;
     /// Connects an interrupt with a Notification.
     pub const BIND: u64 = 23;
     /// Says that a driver has served the device behind an interrupt.
     pub const ACKNOWLEDGE: u64 = 24;
-    /// Returns what a device must write to send an interrupt as a message.
+    /// Lets a device send an interrupt as a message, and returns what it must write.
     pub const MESSAGE_OF: u64 = 25;
     /// Reads from an I/O port.
     pub const PORT_IN: u64 = 26;
@@ -70,6 +70,8 @@ pub mod number {
     pub const USE_SHARE: u64 = 30;
     /// Returns how much time the Threads of a share have used.
     pub const TIME_USED: u64 = 31;
+    /// Lets a device use a DeviceSpace.
+    pub const CONNECT_DEVICE: u64 = 32;
     /// Sends one byte to the serial port. Only in kernels with the feature `testing`.
     pub const DEBUG_WRITE: u64 = 0xd000;
     /// Ends QEMU and reports a result. Only in kernels with the feature `testing`.
@@ -96,6 +98,8 @@ pub mod object {
     pub const PAGE: u64 = 7;
     /// The top of the map from addresses to Pages.
     pub const ADDRESS_SPACE: u64 = 8;
+    /// The same for the addresses that a device uses.
+    pub const DEVICE_SPACE: u64 = 9;
 }
 
 /// A bit of the `access` argument of `map_page`, beside the three in [`rights`]. The
@@ -258,6 +262,9 @@ pub struct BootInfo {
     /// 1 if the processor promises that this counter always runs at the same speed,
     /// otherwise 0.
     pub clock_is_steady: u64,
+    /// Whose IOMMUs limit what devices can reach: 0 none, 1 those of AMD, 2 those of
+    /// Intel.
+    pub iommu: u64,
     /// Where the settings of the PCI devices are.
     pub pci: PciArea,
     /// The screen.
@@ -271,7 +278,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     /// "locOS" and the version of this layout.
-    pub const MAGIC: u64 = 0x6c6f_634f_5300_0005;
+    pub const MAGIC: u64 = 0x6c6f_634f_5300_0006;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -286,8 +293,10 @@ impl BootInfo {
     pub const PORTS: u32 = 5;
     /// The slot with the capability for all shares of the processor's time.
     pub const SHARES: u32 = 6;
+    /// The slot with the capability for the places of all devices.
+    pub const DEVICES: u32 = 7;
     /// The slot with the largest Untyped of RAM.
-    pub const FIRST_UNTYPED: u32 = 7;
+    pub const FIRST_UNTYPED: u32 = 8;
     /// The most Untypeds of RAM that fit into the list.
     pub const MAX_UNTYPED: usize = 200;
     /// The most Untypeds of device memory that fit into the list.
@@ -369,11 +378,19 @@ pub enum Error {
     NotificationInUse,
     /// A share cannot be more than 1,000 thousandths.
     InvalidAmount,
+    /// The kernel uses no IOMMU, so nothing limits devices.
+    NoIommu,
+    /// The device is not connected with a DeviceSpace.
+    NotConnected,
+    /// Nobody can connect the device at this place.
+    InvalidDevice,
+    /// 64 other devices are connected.
+    TooManyDevices,
 }
 
 impl Error {
     /// Every error, in the order of their numbers.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 34] = [
         Self::InvalidCall,
         Self::InvalidSlot,
         Self::EmptySlot,
@@ -404,6 +421,10 @@ impl Error {
         Self::InvalidInterrupt,
         Self::NotificationInUse,
         Self::InvalidAmount,
+        Self::NoIommu,
+        Self::NotConnected,
+        Self::InvalidDevice,
+        Self::TooManyDevices,
     ];
 
     /// Returns the number that the kernel puts into `rax`.
@@ -441,6 +462,7 @@ mod tests {
             offset_of!(BootInfo, archive_size),
             offset_of!(BootInfo, clock_rate),
             offset_of!(BootInfo, clock_is_steady),
+            offset_of!(BootInfo, iommu),
             offset_of!(BootInfo, pci.address),
             offset_of!(BootInfo, pci.first_bus),
             offset_of!(BootInfo, pci.bus_count),
@@ -463,10 +485,10 @@ mod tests {
         }
         assert_eq!(offset_of!(UntypedBlock, start), 0);
         assert_eq!(offset_of!(UntypedBlock, size), 8);
-        assert_eq!(offset_of!(BootInfo, untyped), 184);
-        assert_eq!(offset_of!(BootInfo, devices), 184 + 200 * 16);
-        assert_eq!(size_of::<BootInfo>(), 5784);
-        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0005);
+        assert_eq!(offset_of!(BootInfo, untyped), 192);
+        assert_eq!(offset_of!(BootInfo, devices), 192 + 200 * 16);
+        assert_eq!(size_of::<BootInfo>(), 5792);
+        assert_eq!(BootInfo::MAGIC, 0x6c6f_634f_5300_0006);
     }
 
     #[test]
@@ -476,7 +498,7 @@ mod tests {
             assert_eq!(Error::from_number(error.number()), Some(error));
         }
         assert_eq!(Error::from_number(0), None);
-        assert_eq!(Error::from_number(31), None);
+        assert_eq!(Error::from_number(35), None);
     }
 
     #[test]

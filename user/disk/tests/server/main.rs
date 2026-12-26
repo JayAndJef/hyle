@@ -328,10 +328,7 @@ fn a_disk_that_cannot_be_used_is_refused() {
     let features = |features| move |world: &mut World| world.disk.features = features;
     expect_trouble(Trouble::TooOld, features(paper::FLUSH));
     expect_trouble(Trouble::Refused, |world| world.disk.refuses = true);
-    expect_trouble(Trouble::NeedsTranslation, |world| {
-        world.disk.refuses = true;
-        world.disk.features |= paper::ACCESS_PLATFORM;
-    });
+    expect_trouble(Trouble::GoesAround, |world| world.is_limited = true);
     expect_trouble(Trouble::NoInterrupt, |world| {
         world.disk.refuses_messages = true
     });
@@ -359,9 +356,14 @@ fn a_disk_that_cannot_be_used_is_refused() {
 }
 
 #[test]
-fn a_disk_can_offer_translation_without_a_need() {
-    let computer = Computer::with(8, |world| world.disk.features |= paper::ACCESS_PLATFORM);
-    assert!(computer.ask(Request::Size).is_ok());
+fn a_disk_can_have_its_addresses_translated() {
+    for is_limited in [false, true] {
+        let computer = Computer::with(8, |world| {
+            world.disk.features |= paper::ACCESS_PLATFORM;
+            world.is_limited = is_limited;
+        });
+        assert!(computer.ask(Request::Size).is_ok());
+    }
 }
 
 /// Changes some bytes in the settings.

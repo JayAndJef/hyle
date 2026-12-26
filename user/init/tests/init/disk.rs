@@ -14,6 +14,16 @@ fn story(world: &World) -> Vec<String> {
     orders.collect()
 }
 
+/// Starts `init` on a computer where nothing limits the disk.
+fn started_without_limits() -> (World, InitOnPaper) {
+    let world = World::new(Some(screen()));
+    world.root.server().limit_devices(false);
+    let mut init = world.init(archive(""));
+    init.step();
+    world.check(&init);
+    (world, init)
+}
+
 /// The programs for which `init` has said that the device is off.
 fn freed(world: &World) -> Vec<u64> {
     let requests = world.requests();
@@ -46,14 +56,20 @@ fn crash_driver(world: &World, init: &mut InitOnPaper) -> u64 {
 
 #[test]
 fn after_a_crash_the_disk_is_reset_before_its_ram_is_free() {
-    let (world, mut init) = started();
+    // The reset is needed in both cases.
+    for (world, init) in [started_without_limits(), started()] {
+        crash_twice(&world, init);
+    }
+}
+
+fn crash_twice(world: &World, mut init: InitOnPaper) {
     let files = world.running()["files"];
-    let old = crash_driver(&world, &mut init);
+    let old = crash_driver(world, &mut init);
     let new = world.running()["disk"].get();
     // The one that only resets the disk is the first one after the crash.
     let between = new - 1;
     assert_eq!(
-        story(&world),
+        story(world),
         [
             &format!("give to {old}"),
             "take back",
@@ -62,18 +78,18 @@ fn after_a_crash_the_disk_is_reset_before_its_ram_is_free() {
             &format!("give to {new}"),
         ]
     );
-    assert_eq!(freed(&world), [old, between]);
+    assert_eq!(freed(world), [old, between]);
     // `files` finds the new driver by itself.
     assert_eq!(world.running()["files"], files);
 
     // The next time, only the drivers since then count.
-    crash_driver(&world, &mut init);
-    assert_eq!(freed(&world), [old, between, new, new + 1]);
+    crash_driver(world, &mut init);
+    assert_eq!(freed(world), [old, between, new, new + 1]);
 }
 
 #[test]
 fn if_the_reset_fails_the_ram_stays_unused() {
-    let (world, mut init) = started();
+    let (world, mut init) = started_without_limits();
     world.notes.borrow_mut().reset = 1;
     crash_driver(&world, &mut init);
     assert!(world.running().contains_key("disk"));
@@ -99,12 +115,38 @@ fn if_pci_has_ended_too_the_new_one_switches_the_disk_off() {
     assert_eq!(freed(&world), [old, new - 1]);
 }
 
+/// With an IOMMU, nobody has to trust the driver, and only the reset stays the same.
+#[test]
+fn a_disk_with_limits_needs_no_warning() {
+    let (world, mut init) = started();
+    let old = crash_driver(&world, &mut init);
+    let between = world.running()["disk"].get() - 1;
+    assert_eq!(freed(&world), [old, between]);
+    assert_eq!(story(&world).len(), 5);
+    world.notes.borrow_mut().reset = 1;
+    crash_driver(&world, &mut init);
+    assert!(world.running().contains_key("disk"));
+    assert!(logged(&world, "ERROR the disk cannot be reset"));
+    assert!(!world.notes.borrow().log.contains("WARN"));
+}
+
+#[test]
+fn the_warning_comes_once() {
+    let (world, mut init) = started_without_limits();
+    let warning = "init: WARN the disk can write to all RAM, so trust its driver like the kernel\n";
+    assert_eq!(world.notes.borrow().log, warning);
+    assert_eq!(world.words("disk").0, ["disk", "interrupt=128"]);
+    crash_driver(&world, &mut init);
+    let log = world.notes.borrow().log.clone();
+    assert_eq!(log.matches("WARN the disk can write to all RAM").count(), 1);
+}
+
 /// Whatever the root program refuses, the RAM of each driver that has ended is freed once.
 #[test]
 fn no_driver_is_forgotten_if_a_request_fails() {
     // The first two requests ask who has ended, and why. The root program never refuses them.
     for refused in 2..45 {
-        let (world, mut init) = started();
+        let (world, mut init) = started_without_limits();
         world.time.set(60_000);
         world.end("disk", PANICKED);
         let mut root = world.root.server();
@@ -125,7 +167,7 @@ fn no_driver_is_forgotten_if_a_request_fails() {
         let driver = world.running()["disk"];
         let ended = world.requests();
         let ended = ended.iter().filter_map(|request| match request {
-            programs::Request::AllowDevicePages { program } => Some(*program),
+            programs::Request::GiveDevice { program, .. } => Some(*program),
             _ => None,
         });
         let root = world.root.server();

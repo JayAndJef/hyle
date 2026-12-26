@@ -15,8 +15,8 @@ use super::{READ, small_table};
 use crate::common::device::Work;
 use crate::common::model::{Capability, Held, Kind};
 use crate::common::{
-    CONNECTIONS, DEVICE, INTERRUPTS, LARGE, Os, PORTS, ROOMY, ROOT, SMALL, SPACE, THREAD, at,
-    check_devices, inside, own, some,
+    CONNECTIONS, DEVICE, INTERRUPTS, LARGE, Os, PLACES, PORTS, ROOMY, ROOT, SMALL, SPACE, THREAD,
+    at, check_devices, inside, own, some,
 };
 
 fn interrupts(first: u64, count: u64) -> Capability {
@@ -27,18 +27,24 @@ fn ports(first: u64, count: u64) -> Capability {
     Capability::range(Kind::Ports, first, count)
 }
 
-/// "The first program gets: All of them, in slot 4" and "in slot 5". Rule 11: they
+fn places(first: u64, count: u64) -> Capability {
+    Capability::range(Kind::Devices, first, count)
+}
+
+/// "The first program gets: All of them, in slot 4", "in slot 5" and "in slot 7". Rule 11: they
 /// are "below the root only as its last children".
 #[test]
-fn boot_hands_out_all_interrupts_and_ports() {
+fn boot_hands_out_all_interrupts_ports_and_places() {
     check_devices(|os| {
         assert_eq!(os.cap(at(INTERRUPTS)), interrupts(0, 177));
         assert_eq!(os.cap(at(PORTS)), ports(0, 65_536));
+        assert_eq!(os.cap(at(PLACES)), places(0, 65_536));
         // The kernel's own table was made after them, and still comes before them.
         let table = CONNECTIONS + 64;
         let slots = [THREAD, SMALL, 1, LARGE, SPACE].map(at);
         let mut expected = slots.to_vec();
-        expected.extend([table, at(ROOMY), at(DEVICE), at(INTERRUPTS), at(PORTS)]);
+        expected.extend([table, at(ROOMY), at(DEVICE)]);
+        expected.extend([INTERRUPTS, PORTS, PLACES].map(at));
         assert_eq!(os.children(ROOT), expected);
         // "Slot 1 names the table itself", and all others are empty.
         assert_eq!(os.cap(table).address, CONNECTIONS);
@@ -80,7 +86,7 @@ fn a_range_ends_where_its_numbers_end() {
     check_devices(|os| {
         driver_scene(os);
         let far = u64::MAX;
-        for (source, limit) in [(INTERRUPTS, 177), (PORTS, 65_536)] {
+        for (source, limit) in [(INTERRUPTS, 177), (PORTS, 65_536), (PLACES, 65_536)] {
             for (first, count) in [
                 (0, 1),
                 (limit - 1, 1),
@@ -130,7 +136,12 @@ fn a_range_ends_where_its_numbers_end() {
 fn a_part_can_only_become_smaller() {
     check_devices(|os| {
         driver_scene(os);
-        for (source, kind) in [(INTERRUPTS, Kind::Interrupts), (PORTS, Kind::Ports)] {
+        let kinds = [
+            (INTERRUPTS, Kind::Interrupts),
+            (PORTS, Kind::Ports),
+            (PLACES, Kind::Devices),
+        ];
+        for (source, kind) in kinds {
             assert_eq!(narrow(os, source, SPARE, 100, 8), Ok(()));
             assert_eq!(narrow(os, SPARE, SPARE + 1, 102, 4), Ok(()));
             assert_eq!(os.children(at(SPARE)), [at(SPARE + 1)]);
@@ -255,7 +266,8 @@ fn a_range_can_be_moved() {
         assert_eq!(port_in(os, name(60, 3), 0x60, 4), Ok(work));
         assert_eq!(os.move_cap(own(INTERRUPTS), own(TARGET)), Ok(()));
         let children = os.children(ROOT);
-        assert_eq!(children[children.len() - 2..], [at(TARGET), at(PORTS)]);
+        let expected = [TARGET, PORTS, PLACES].map(at);
+        assert_eq!(children[children.len() - 3..], expected);
         assert_eq!(acknowledge(os, TARGET, KEYBOARD), Ok(None));
         assert_eq!(acknowledge(os, INTERRUPTS, KEYBOARD), Err(Error::EmptySlot));
     });
@@ -280,8 +292,8 @@ fn deleting_a_range_hands_on_its_parts() {
             assert_eq!(os.delete(own(slot)), Ok(()));
         }
         let children = os.children(ROOT);
-        let expected = [at(SPARE), parts[0], parts[1]];
-        assert_eq!(children[children.len() - 3..], expected);
+        let expected = [at(SPARE), parts[0], parts[1], at(PLACES)];
+        assert_eq!(children[children.len() - 4..], expected);
         // All ports are gone for good, and one is left.
         let work = Work::Out {
             port: 0x64,

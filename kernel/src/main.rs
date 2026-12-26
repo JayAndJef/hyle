@@ -9,6 +9,7 @@ mod boot;
 mod bootloader;
 mod cell;
 mod firmware;
+mod limits;
 mod state;
 
 use core::arch::naked_asm;

@@ -15,6 +15,7 @@
 //!   of all waits.
 
 mod devices;
+mod links;
 mod mappings;
 mod messages;
 mod threads;
@@ -28,6 +29,8 @@ use kcore::cap::Rights;
 use kcore::machine::Machine;
 
 use devices::Lines;
+use links::Links;
+pub use links::Told;
 pub use mappings::{Access, By, Entry, entry_address, indices};
 use threads::Rules;
 pub use threads::{Contents, Priorities, State, Thread, Vectors};
@@ -50,16 +53,19 @@ pub enum Kind {
     PageTable,
     Page,
     AddressSpace,
+    DeviceSpace,
     /// "Permissions without an object": a range of interrupts. `retype` cannot make
     /// it.
     Interrupts,
     /// The same for I/O ports.
     Ports,
+    /// The places of devices.
+    Devices,
 }
 
 impl Kind {
     /// Every type that `retype` makes. The position of each is its number.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Untyped,
         Self::CapTable,
         Self::Thread,
@@ -69,6 +75,7 @@ impl Kind {
         Self::PageTable,
         Self::Page,
         Self::AddressSpace,
+        Self::DeviceSpace,
     ];
 
     /// Returns the number that a retype call uses for this type.
@@ -82,10 +89,10 @@ impl Kind {
     /// too.
     pub fn fixed_bits(self) -> Option<u8> {
         match self {
-            Self::Untyped | Self::CapTable | Self::Interrupts | Self::Ports => None,
+            Self::Untyped | Self::CapTable | Self::Interrupts | Self::Ports | Self::Devices => None,
             Self::Thread => Some(11),
             Self::Endpoint | Self::Notification | Self::Reply => Some(6),
-            Self::PageTable | Self::AddressSpace => Some(13),
+            Self::PageTable | Self::AddressSpace | Self::DeviceSpace => Some(13),
             Self::Page => Some(12),
         }
     }
@@ -231,8 +238,8 @@ pub struct Picture {
     pub slots: BTreeMap<u64, Held>,
     /// The headers of the dying objects.
     pub dying: BTreeSet<u64>,
-    /// For every live PageTable and AddressSpace, and every table that boot made:
-    /// the entries for programs that are not empty, by index.
+    /// For every live PageTable, AddressSpace and DeviceSpace, and every table that boot
+    /// made: the entries for programs or devices that are not empty, by index.
     pub tables: BTreeMap<u64, BTreeMap<u64, Entry>>,
     /// Every live Thread.
     pub threads: BTreeMap<u64, Thread>,
@@ -426,6 +433,10 @@ pub struct Model {
     boot_tables: BTreeSet<u64>,
     /// Whether the processor may remember an entry that was cleared.
     flush: bool,
+    /// Whether an IOMMU may remember something that is not true any more.
+    flush_devices: bool,
+    /// Whether the kernel uses IOMMUs.
+    has_iommus: bool,
     /// How many entries the last `delete` cleared in a table that it finished.
     /// `None` if it finished no table.
     emptied: Option<usize>,
@@ -453,6 +464,8 @@ pub struct Model {
     /// What the kernel was told about turns and registers.
     rules: Rules,
     lines: Lines,
+    /// The connected devices.
+    links: Links,
     /// What has happened, for the tally.
     events: Vec<String>,
 }
@@ -465,7 +478,7 @@ impl Model {
             parent: None,
             children: Vec::new(),
         };
-        Self {
+        let mut model = Self {
             root,
             nodes: BTreeMap::from([(root, node)]),
             containers: BTreeMap::new(),
@@ -476,6 +489,8 @@ impl Model {
             entries: BTreeMap::new(),
             boot_tables: BTreeSet::new(),
             flush: false,
+            flush_devices: false,
+            has_iommus: machine.iommu.is_some(),
             emptied: None,
             threads: BTreeMap::new(),
             queues: BTreeMap::new(),
@@ -488,8 +503,16 @@ impl Model {
             marks: BTreeMap::new(),
             rules: Rules::new(machine),
             lines: Lines::default(),
+            links: Links::default(),
             events: Vec::new(),
+        };
+        if let Some(iommu) = &machine.iommu {
+            let table = iommu.table.raw();
+            model.boot_table(table, 13);
+            model.links.table = Some(table);
+            model.links.refused = iommu.refused.into_iter().flatten().collect();
         }
+        model
     }
 
     // Boot. See "Where new capabilities go" and `Core::boot_table`.
@@ -612,6 +635,10 @@ impl Model {
     pub fn delete(&mut self, slot: u64) {
         self.emptied = None;
         let Some(cap) = self.cap(slot) else { return };
+        if cap.kind == Kind::DeviceSpace {
+            // "and for a connection that has ended": this may be one.
+            self.announce_to_iommus();
+        }
         self.notice_lost_connection(slot);
         self.clear_mapping_of(slot);
         let node = self.nodes.remove(&slot).unwrap();
@@ -645,7 +672,12 @@ impl Model {
             self.forget_thread(cap.address);
         } else if last && cap.kind == Kind::Page {
             Rc::make_mut(&mut self.pages).remove(&cap.address);
-        } else if last && matches!(cap.kind, Kind::PageTable | Kind::AddressSpace) {
+        } else if last
+            && matches!(
+                cap.kind,
+                Kind::PageTable | Kind::AddressSpace | Kind::DeviceSpace
+            )
+        {
             self.finish_table(&cap);
         } else if last && cap.kind == Kind::Notification {
             self.bits.remove(&cap.address);
@@ -751,7 +783,7 @@ impl Model {
         // The table "Where they start depends on the Untyped's children".
         let children = &self.node(source).children;
         if children.is_empty() && untyped.used > 0 {
-            if self.flush && !untyped.device {
+            if self.needs_flush() && !untyped.device {
                 return Step::Waits;
             }
             return self.reset_step(source, untyped);
@@ -1170,6 +1202,7 @@ impl Model {
         self.check_threads()?;
         self.check_messages()?;
         self.check_devices()?;
+        self.check_links()?;
         self.check_mappings()
     }
 }
@@ -1251,6 +1284,16 @@ impl Sabotage<'_> {
     /// Forgets that the processor may remember old entries.
     pub fn drop_flush(&mut self) {
         self.0.flush = false;
+    }
+
+    /// Forgets the same about the IOMMUs.
+    pub fn drop_device_flush(&mut self) {
+        self.0.flush_devices = false;
+    }
+
+    /// Lets the entry of a table for a device name the level above the right one.
+    pub fn raise_level(&mut self, slot: u64) {
+        self.0.raise_level_of(slot);
     }
 
     /// Changes the order in the queue of a priority.
@@ -1360,6 +1403,21 @@ impl Sabotage<'_> {
     pub fn signal_timer(&mut self) {
         self.0.lines.timer = Some(0);
         self.0.time_passes(0);
+    }
+
+    /// Lets a device keep its numbers although its connection has ended.
+    pub fn keep_numbers(&mut self, before: &Model) {
+        self.0.restore_owners(before);
+    }
+
+    /// Lets the IOMMUs know only what they knew before.
+    pub fn keep_told(&mut self, before: &Model) {
+        self.0.restore_told(before);
+    }
+
+    /// Takes all numbers away from a device.
+    pub fn drop_numbers(&mut self, place: u16) {
+        self.0.drop_numbers_of(place);
     }
 
     /// Forgets that an interrupt came again.

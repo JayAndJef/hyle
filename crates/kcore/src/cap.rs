@@ -5,7 +5,7 @@
 use abi::Error;
 
 use crate::addr::{PhysAddr, SizeBits};
-use crate::slot::{SlotAddr, decode_address, decode_link, encode_address, encode_link};
+use crate::slot::{SlotAddr, decode_link, decode_mapping, encode_link, encode_mapping};
 
 /// What the holder of a capability may do with the object. The meaning depends
 /// on the kind of object.
@@ -125,6 +125,8 @@ pub enum ObjectType {
     Page,
     /// The top of the map from a program's addresses to Pages.
     AddressSpace,
+    /// The top of the map from a device's addresses to Pages.
+    DeviceSpace,
 }
 
 impl ObjectType {
@@ -137,8 +139,8 @@ impl ObjectType {
     /// Decodes the `type` and `size` arguments of a retype call.
     ///
     /// The type numbers are, from 0: Untyped, CapTable, Thread, Endpoint,
-    /// Notification, Reply, PageTable, Page, AddressSpace. `size` is a power of
-    /// two for the first two. For a Thread it is 11 or 12, and 0 means 11. It must be
+    /// Notification, Reply, PageTable, Page, AddressSpace, DeviceSpace. `size` is a power
+    /// of two for the first two. For a Thread it is 11 or 12, and 0 means 11. It must be
     /// 0 for the others.
     ///
     /// # Errors
@@ -169,6 +171,7 @@ impl ObjectType {
             6 => Self::PageTable,
             7 => Self::Page,
             8 => Self::AddressSpace,
+            9 => Self::DeviceSpace,
             _ => return Err(Error::InvalidType),
         };
         if size == 0 {
@@ -194,7 +197,7 @@ impl ObjectType {
             Self::Untyped(size) | Self::CapTable(size) => size,
             Self::Thread(size) => size.bits(),
             Self::Endpoint | Self::Notification | Self::Reply => SizeBits::SMALL_OBJECT,
-            Self::PageTable | Self::AddressSpace => SizeBits::TABLE,
+            Self::PageTable | Self::AddressSpace | Self::DeviceSpace => SizeBits::TABLE,
             Self::Page => SizeBits::PAGE,
         }
     }
@@ -255,6 +258,24 @@ impl Range {
             None => false,
         }
     }
+}
+
+/// Who reads the entry of a table. That decides how the entry looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The processor, for a program.
+    Processor,
+    /// The IOMMUs, for a device.
+    Iommu,
+}
+
+/// Where a capability for a Page or PageTable is mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    /// The address of the entry, a multiple of 8.
+    pub entry: PhysAddr,
+    /// Who reads this entry.
+    pub reader: Reader,
 }
 
 /// What a slot holds.
@@ -331,11 +352,16 @@ pub enum Cap {
     PageTable {
         /// Its first byte.
         object: PhysAddr,
-        /// The address of the entry that leads to it, if it is mapped.
-        mapped: Option<PhysAddr>,
+        /// The entry that leads to it, if it is mapped.
+        mapped: Option<Mapping>,
     },
     /// The top of an address space.
     AddressSpace {
+        /// Its first byte.
+        object: PhysAddr,
+    },
+    /// The top of the address space of a device.
+    DeviceSpace {
         /// Its first byte.
         object: PhysAddr,
     },
@@ -347,8 +373,8 @@ pub enum Cap {
         rights: Rights,
         /// Whether it is device memory instead of ordinary RAM.
         device: bool,
-        /// The address of the entry where this capability is mapped, if it is.
-        mapped: Option<PhysAddr>,
+        /// The entry where this capability is mapped, if it is.
+        mapped: Option<Mapping>,
     },
     /// Permission to use neighbouring interrupts.
     Interrupts {
@@ -371,6 +397,13 @@ pub enum Cap {
         /// How many there are.
         count: u64,
     },
+    /// Permission to say what the devices at neighbouring places can reach.
+    Devices {
+        /// The number of the first place.
+        first: u64,
+        /// How many there are.
+        count: u64,
+    },
 }
 
 /// A capability as a slot stores it: one byte or one 64-bit word per field. A
@@ -383,7 +416,7 @@ pub enum Cap {
 /// | Endpoint, Notification | `object` | `badge` | 0 |
 /// | PageTable, Page | `object` | 0 | `mapped` |
 /// | Other objects | `object` | 0 | 0 |
-/// | Interrupts, Ports, Shares | `first` | `count` | 0 |
+/// | Interrupts, Ports, Shares, Devices | `first` | `count` | 0 |
 /// | Empty, Root | 0 | 0 | 0 |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fields {
@@ -497,6 +530,7 @@ impl Cap {
                 mapped: None,
             },
             ObjectType::AddressSpace => Self::AddressSpace { object },
+            ObjectType::DeviceSpace => Self::DeviceSpace { object },
             ObjectType::Page => Self::Page {
                 object,
                 rights: Rights::ALL,
@@ -515,25 +549,34 @@ impl Cap {
             | Self::Dying { .. }
             | Self::Interrupts { .. }
             | Self::Ports { .. }
-            | Self::Shares { .. } => None,
+            | Self::Shares { .. }
+            | Self::Devices { .. } => None,
             Self::Untyped { start, size, .. } => Some((start, size)),
             Self::CapTable { object, size } => Some((object, size)),
             Self::Thread { object, size } => Some((object, size.bits())),
             Self::Endpoint { object, .. }
             | Self::Notification { object, .. }
             | Self::Reply { object } => Some((object, SizeBits::SMALL_OBJECT)),
-            Self::PageTable { object, .. } | Self::AddressSpace { object } => {
-                Some((object, SizeBits::TABLE))
-            }
+            Self::PageTable { object, .. }
+            | Self::AddressSpace { object }
+            | Self::DeviceSpace { object } => Some((object, SizeBits::TABLE)),
             Self::Page { object, .. } => Some((object, SizeBits::PAGE)),
         }
     }
 
-    /// Returns the address of the table entry where this capability is mapped.
-    pub(crate) const fn mapped(self) -> Option<PhysAddr> {
+    /// Returns where this capability is mapped, and who reads the entry there.
+    pub(crate) const fn mapping(self) -> Option<Mapping> {
         match self {
             Self::PageTable { mapped, .. } | Self::Page { mapped, .. } => mapped,
             _ => None,
+        }
+    }
+
+    /// Returns only the address of the entry where this capability is mapped.
+    pub(crate) const fn mapped(self) -> Option<PhysAddr> {
+        match self.mapping() {
+            Some(mapping) => Some(mapping.entry),
+            None => None,
         }
     }
 
@@ -549,12 +592,13 @@ impl Cap {
     }
 
     /// Returns the numbers that this capability is for, or `None` if it is not one
-    /// for interrupts, ports or shares.
+    /// for interrupts, ports, shares or devices.
     pub(crate) const fn range(self) -> Option<Range> {
         match self {
             Self::Interrupts { first, count }
             | Self::Ports { first, count }
-            | Self::Shares { first, count } => Some(Range { first, count }),
+            | Self::Shares { first, count }
+            | Self::Devices { first, count } => Some(Range { first, count }),
             _ => None,
         }
     }
@@ -562,8 +606,8 @@ impl Cap {
     /// Returns a capability of the same kind for a part of the range.
     ///
     /// # Errors
-    /// `EmptySlot` or `WrongKind` if this is not a capability for interrupts, ports
-    /// or shares, `OutOfRange` if `part` is not in its range.
+    /// `EmptySlot` or `WrongKind` if this is not a capability for interrupts, ports,
+    /// shares or devices, `OutOfRange` if `part` is not in its range.
     pub(crate) const fn narrow(self, part: Range) -> Result<Self, Error> {
         let Range { first, count } = part;
         let (range, narrowed) = match self {
@@ -577,6 +621,9 @@ impl Cap {
             }
             Self::Shares { first: f, count: c } => {
                 (Range { first: f, count: c }, Self::Shares { first, count })
+            }
+            Self::Devices { first: f, count: c } => {
+                (Range { first: f, count: c }, Self::Devices { first, count })
             }
             _ => return Err(Error::WrongKind),
         };
@@ -599,6 +646,7 @@ impl Cap {
             | (Self::Reply { object: a }, Self::Reply { object: b })
             | (Self::PageTable { object: a, .. }, Self::PageTable { object: b, .. })
             | (Self::AddressSpace { object: a }, Self::AddressSpace { object: b })
+            | (Self::DeviceSpace { object: a }, Self::DeviceSpace { object: b })
             | (Self::Page { object: a, .. }, Self::Page { object: b, .. }) => a == b,
             _ => false,
         }
@@ -648,9 +696,11 @@ impl Cap {
             | Self::Reply { .. }
             | Self::PageTable { .. }
             | Self::AddressSpace { .. }
+            | Self::DeviceSpace { .. }
             | Self::Interrupts { .. }
             | Self::Ports { .. }
-            | Self::Shares { .. } => self,
+            | Self::Shares { .. }
+            | Self::Devices { .. } => self,
         }
     }
 
@@ -747,7 +797,7 @@ impl Cap {
             },
             Self::Reply { object } => Fields::object(8, object),
             Self::PageTable { object, mapped } => Fields {
-                third: encode_address(mapped),
+                third: encode_mapping(mapped),
                 ..Fields::object(9, object)
             },
             Self::Page {
@@ -757,13 +807,15 @@ impl Cap {
                 mapped,
             } => Fields {
                 device: u8::from(device),
-                third: encode_address(mapped),
+                third: encode_mapping(mapped),
                 ..Fields::object(10, object).with_rights(rights)
             },
             Self::AddressSpace { object } => Fields::object(11, object),
             Self::Interrupts { first, count } => Fields::range(12, first, count),
             Self::Ports { first, count } => Fields::range(13, first, count),
             Self::Shares { first, count } => Fields::range(14, first, count),
+            Self::DeviceSpace { object } => Fields::object(15, object),
+            Self::Devices { first, count } => Fields::range(16, first, count),
         }
     }
 
@@ -816,13 +868,13 @@ impl Cap {
             8 => Self::Reply { object },
             9 => Self::PageTable {
                 object,
-                mapped: decode_address(fields.third, SizeBits::ENTRY),
+                mapped: decode_mapping(fields.third),
             },
             10 => Self::Page {
                 object,
                 rights: fields.rights(),
                 device: fields.device == 1,
-                mapped: decode_address(fields.third, SizeBits::ENTRY),
+                mapped: decode_mapping(fields.third),
             },
             11 => Self::AddressSpace { object },
             12 => Self::Interrupts {
@@ -834,6 +886,11 @@ impl Cap {
                 count: fields.second,
             },
             14 => Self::Shares {
+                first: fields.first,
+                count: fields.second,
+            },
+            15 => Self::DeviceSpace { object },
+            16 => Self::Devices {
                 first: fields.first,
                 count: fields.second,
             },
@@ -859,6 +916,12 @@ mod tests {
         write: false,
         extra: true,
     };
+
+    /// Returns a mapping at the entry with this address.
+    fn at(entry: u64, reader: Reader) -> Option<Mapping> {
+        let entry = PhysAddr::new(entry);
+        Some(Mapping { entry, reader })
+    }
 
     #[test]
     fn two_capabilities_name_the_same_object_by_kind_and_address() {
@@ -887,6 +950,7 @@ mod tests {
                     mapped: None,
                 },
                 Cap::AddressSpace { object },
+                Cap::DeviceSpace { object },
                 Cap::Page {
                     object,
                     rights,
@@ -984,9 +1048,14 @@ mod tests {
             Cap::PageTable {
                 object,
                 // An entry of a table at address 0.
-                mapped: Some(PhysAddr::new(0)),
+                mapped: at(0, Reader::Processor),
+            },
+            Cap::PageTable {
+                object,
+                mapped: at(0, Reader::Iommu),
             },
             Cap::AddressSpace { object },
+            Cap::DeviceSpace { object },
             Cap::Page {
                 object,
                 rights: SOME,
@@ -997,7 +1066,13 @@ mod tests {
                 object,
                 rights: SOME,
                 device: false,
-                mapped: Some(PhysAddr::new(0x8a018)),
+                mapped: at(0x8a018, Reader::Processor),
+            },
+            Cap::Page {
+                object,
+                rights: SOME,
+                device: false,
+                mapped: at(0x8a018, Reader::Iommu),
             },
             Cap::Interrupts {
                 first: 5,
@@ -1008,6 +1083,10 @@ mod tests {
                 count: 65_536,
             },
             Cap::Shares { first: 3, count: 1 },
+            Cap::Devices {
+                first: 24,
+                count: 65_512,
+            },
         ];
         for cap in caps {
             assert_eq!(Cap::decode(cap.encode()), cap);
@@ -1085,7 +1164,7 @@ mod tests {
             device: false,
             mapped,
         };
-        let mapped = page(Rights::ALL, Some(PhysAddr::new(0x8a018)));
+        let mapped = page(Rights::ALL, at(0x8a018, Reader::Iommu));
         assert_eq!(mapped.copy_with_at_most(SOME), page(SOME, None));
     }
 
@@ -1096,6 +1175,7 @@ mod tests {
             Cap::Interrupts { first, count },
             Cap::Ports { first, count },
             Cap::Shares { first, count },
+            Cap::Devices { first, count },
         ];
         for range in ranges {
             assert_eq!((range.object(), range.mapped()), (None, None));
@@ -1118,6 +1198,10 @@ mod tests {
         let shares = Cap::Shares { first: 1, count: 2 };
         let one = Range { first: 2, count: 1 };
         assert_eq!(shares.narrow(one), Ok(Cap::Shares { first: 2, count: 1 }));
+        let devices = Cap::Devices { first: 1, count: 2 };
+        assert_eq!(devices.narrow(one), Ok(Cap::Devices { first: 2, count: 1 }));
+        let beyond = Range { first: 3, count: 1 };
+        assert_eq!(devices.narrow(beyond), Err(Error::OutOfRange));
         assert_eq!(
             Cap::Reply { object: OBJECT }.narrow(one),
             Err(Error::WrongKind)
@@ -1202,12 +1286,17 @@ mod proofs {
     }
 
     /// Returns any table entry where a capability can be mapped.
-    fn any_mapping() -> Option<PhysAddr> {
-        let address = PhysAddr::new(kani::any());
+    fn any_mapping() -> Option<Mapping> {
+        let entry = PhysAddr::new(kani::any());
         // TRUST: entries are 8 bytes and start at multiples of 8.
-        // `decode_address` stops the kernel for any other address.
-        kani::assume(address.is_aligned(SizeBits::ENTRY));
-        kani::any::<bool>().then_some(address)
+        // `decode_mapping` stops the kernel for any other address.
+        kani::assume(entry.is_aligned(SizeBits::ENTRY));
+        let reader = if kani::any() {
+            Reader::Iommu
+        } else {
+            Reader::Processor
+        };
+        kani::any::<bool>().then_some(Mapping { entry, reader })
     }
 
     /// Returns any value of `Cap`.
@@ -1272,6 +1361,11 @@ mod proofs {
                 count: kani::any(),
             },
             13 => Cap::Shares {
+                first: kani::any(),
+                count: kani::any(),
+            },
+            14 => Cap::DeviceSpace { object },
+            15 => Cap::Devices {
                 first: kani::any(),
                 count: kani::any(),
             },

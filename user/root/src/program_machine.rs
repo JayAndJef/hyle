@@ -6,8 +6,10 @@
 //! moment.
 
 use protocol::ProgramNumber;
+use protocol::pci;
 use protocol::programs::{
-    Amount, Interrupt, MAX_GIVEN_SHARES, ObjectKind, PortRange, Priority, StartAddress,
+    Amount, Interrupt, MAX_GIVEN_SHARES, MessageInterrupt, ObjectKind, PortRange, Priority,
+    StartAddress,
 };
 
 use crate::machine::{Frame, Machine, Place};
@@ -139,6 +141,10 @@ pub trait ProgramMachine: Machine {
     /// Undoes [`give_interrupt`](Self::give_interrupt) for one index, and takes away every
     /// copy.
     fn take_interrupt(&mut self, place: Place, index: usize);
+
+    /// Returns where the device at this place must write, and which value, to send this interrupt
+    /// as a message. The interrupt belongs to the driver of the device.
+    fn interrupt_message(&mut self, interrupt: MessageInterrupt, device: pci::Place) -> (u64, u64);
 
     /// Gives a share this amount, and starts it afresh. No Thread uses it.
     fn set_share(&mut self, share: ShareNumber, amount: Amount);

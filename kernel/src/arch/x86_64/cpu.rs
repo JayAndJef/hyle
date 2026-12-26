@@ -135,6 +135,8 @@ pub struct Features {
     pub avx_512: bool,
     /// Programs can set the bases of `fs` and `gs`.
     pub fsgsbase: bool,
+    /// The CPU has the instruction `cmpxchg16b`, which writes 16 bytes at once.
+    pub cmpxchg16b: bool,
 }
 
 /// How often two things count in one second.
@@ -295,6 +297,7 @@ pub fn features() -> Features {
         avx: basic.ecx & 1 << 26 != 0 && basic.ecx & 1 << 28 != 0,
         avx_512: b & 1 << 16 != 0,
         fsgsbase: b & 1 != 0,
+        cmpxchg16b: basic.ecx & 1 << 13 != 0,
     }
 }
 

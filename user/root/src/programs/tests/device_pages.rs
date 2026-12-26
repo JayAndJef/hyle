@@ -1,15 +1,23 @@
-//! `allow_device_pages`, `device_is_off` and `pci_area`, and RAM for devices in programs that end.
+//! `give_device`, `interrupt_message`, `device_is_off` and `pci_area`, and RAM for devices in
+//! programs that end.
 //!
-//! What `device_pages` answers has tests of its own at the memory server. Here, the permission
+//! What `device_pages` answers has tests of its own at the memory server. Here, the device
 //! comes from the process server, and the Pages have to outlive their program.
 
 use std::vec;
 
+use protocol::Argument;
+use protocol::programs::DEVICE_COST;
+
 use super::*;
 
 const PCI_AREA: u64 = 0x2_002b;
-const ALLOW: u64 = 0x2_002c;
 const IS_OFF: u64 = 0x2_002d;
+const GIVE: u64 = 0x2_0030;
+const MESSAGE: u64 = 0x2_0031;
+
+/// What a program with a device counts at first.
+const COST: u64 = 80 + DEVICE_COST;
 
 /// The most Pages of RAM for one range.
 const MOST: u64 = 4;
@@ -35,11 +43,11 @@ fn turn_off(world: &mut World, program: u64) -> Result<u64, Error> {
     Ok(pages)
 }
 
-/// Makes a program that may have RAM for a device, and starts it.
+/// Makes a program with a device, and starts it.
 fn driver(world: &mut World, limit: u64) -> u64 {
     let driver = world.child_with(1, limit);
-    let answer = world.ok(1, allow_device_pages(driver));
-    assert_eq!(answer, Answer::AllowDevicePages);
+    let answer = world.ok(1, give_device(driver));
+    assert_eq!(answer, Answer::GiveDevice { is_limited: false });
     world.ok(1, begin(driver));
     driver
 }
@@ -133,52 +141,142 @@ fn only_init_can_ask_for_the_area() {
     let child = world.child(1);
     // No other permission helps.
     world.ok(1, allow_inspect(child));
-    world.ok(1, allow_device_pages(child));
+    world.ok(1, give_device(child));
     world.ok(1, give_memory(child, 0x8000_0000, 1000));
     world.ok(1, begin(child));
     assert_eq!(world.refused(child, Request::PciArea), Error::NotAllowed);
 }
 
 #[test]
-fn allow_device_pages_has_its_errors_in_order() {
+fn give_device_has_its_errors_in_order() {
     let mut world = World::new();
     let creator = world.spawn_large(1, 500, &[]);
     let new = world.child(creator);
     let running = world.spawn(creator, &[]);
     let own = world.child(1);
     let own_running = world.spawn(1, &[]);
-    for _ in 0..16 {
-        let driver = world.child_with(1, 80);
-        world.ok(1, allow_device_pages(driver));
+    let poor = world.child_with(1, COST - 1);
+    let enough = world.child_with(1, COST);
+    let word_2 = Error::InvalidArgument(Argument::Word2);
+    let cases = [
+        // The place, before everything else.
+        (creator, 0, 0x1_0000, word_2),
+        (1, own_running, u64::MAX, word_2),
+        (creator, new, 0x1_0000, word_2),
+        // Whose program it is.
+        (creator, 0, 1, Error::NotFound),
+        (creator, 99, 1, Error::NotFound),
+        (creator, own, 1, Error::NotFound),
+        (creator, creator, 1, Error::NotFound),
+        (1, new, 1, Error::NotFound),
+        (1, 1, 1, Error::NotFound),
+        (1, u64::MAX, 1, Error::NotFound),
+        // Whether it is new, and who asks. Both give the same error, before the limits.
+        (creator, running, 1, Error::NotAllowed),
+        (1, own_running, 1, Error::NotAllowed),
+        (creator, new, 1, Error::NotAllowed),
+        // Whether one of the two is taken, before the limit of the program.
+        (1, poor, 0x100, Error::AlreadyExists),
+        (1, poor, 1, Error::LimitReached),
+    ];
+    let first = world.child(1);
+    world.ok(1, give_device_at(first, 0x100));
+    for (program, child, device, expected) in cases {
+        let answer = reply(&mut world, program, GIVE, [child, device, 0, 0]);
+        assert_eq!(answer, Err(expected), "{program} for {child}");
+    }
+    assert_eq!(
+        reply(&mut world, 1, GIVE, [enough, 0xffff, 0, 0]),
+        Ok([0; 4])
+    );
+    world.ok(1, begin(enough));
+    assert_eq!(world.usage(enough), (COST, 0));
+    for _ in 0..14 {
+        let driver = world.child_with(1, COST);
+        world.ok(1, give_device(driver));
     }
     let cases = [
-        // Whose program it is.
-        (creator, 0, Error::NotFound),
-        (creator, 99, Error::NotFound),
-        (creator, own, Error::NotFound),
-        (creator, creator, Error::NotFound),
-        (1, new, Error::NotFound),
-        (1, 1, Error::NotFound),
-        (1, u64::MAX, Error::NotFound),
-        // Whether it is new, and who asks. Both give the same error, before the limit.
-        (creator, running, Error::NotAllowed),
-        (1, own_running, Error::NotAllowed),
-        (creator, new, Error::NotAllowed),
-        // 16 others have the permission.
-        (1, own, Error::LimitReached),
+        // What is taken counts before the limit of 16.
+        (first, 1, Error::AlreadyExists),
+        (first, 0x100, Error::AlreadyExists),
+        (own, 0x100, Error::AlreadyExists),
+        (own, 1, Error::LimitReached),
     ];
-    for (program, words, expected) in cases {
-        let answer = reply(&mut world, program, ALLOW, [words, 0, 0, 0]);
-        assert_eq!(answer, Err(expected), "{program} for {words}");
+    for (child, device, expected) in cases {
+        let answer = reply(&mut world, 1, GIVE, [child, device, 0, 0]);
+        assert_eq!(answer, Err(expected), "{child} for {device:#x}");
+    }
+}
+
+/// A new driver can come before `device_is_off`: the one that resets the device needs it too.
+#[test]
+fn a_device_gets_a_new_driver_when_the_family_of_the_old_one_is_gone() {
+    let mut world = World::in_steps();
+    let old = world.child_with(1, 500);
+    world.ok(1, give_device_at(old, 24));
+    world.ok(1, begin(old));
+    let below = world.spawn_with(old, 200);
+    let next = world.child_with(1, 200);
+    let taken = Error::AlreadyExists;
+    assert_eq!(world.refused(1, give_device_at(next, 24)), taken);
+    world.ok(1, stop(old));
+    let mut steps = 0;
+    while world.seen().memory.contains(&old) || world.seen().memory.contains(&below) {
+        assert_eq!(world.refused(1, give_device_at(next, 24)), taken);
+        world.step();
+        steps += 1;
+    }
+    assert!(steps > 2);
+    world.settle();
+    world.ok(1, give_device_at(next, 24));
+    // Both wait for `device_is_off` now.
+    world.ok(1, stop(next));
+    world.settle();
+    assert_eq!(turn_off(&mut world, old), Ok(0));
+    assert_eq!(turn_off(&mut world, next), Ok(0));
+}
+
+#[test]
+fn interrupt_message_is_for_the_driver_with_the_interrupt() {
+    let mut world = World::new();
+    let driver = world.child(1);
+    world.ok(1, give_device_at(driver, 24));
+    for interrupt in [1, 128, 175] {
+        world.ok(1, give_interrupt(driver, interrupt));
+    }
+    world.ok(1, begin(driver));
+    let other = world.child(1);
+    world.ok(1, give_interrupt(other, 128));
+    world.ok(1, begin(other));
+    for number in [128, 175] {
+        let (address, value) = subject::message_for(number, 24);
+        let answer = reply(&mut world, driver, MESSAGE, [number, 0, 0, 0]);
+        assert_eq!(answer, Ok([address, value, 0, 0]));
+    }
+    let word_1 = Error::InvalidArgument(Argument::Word1);
+    let cases = [
+        // The number, also if it has this interrupt, and before the device.
+        (driver, 1, word_1),
+        (driver, 127, word_1),
+        (driver, 176, word_1),
+        (other, 176, word_1),
+        // Without the interrupt, without the device, and without both.
+        (driver, 129, Error::NotAllowed),
+        (other, 128, Error::NotAllowed),
+        (1, 128, Error::NotAllowed),
+    ];
+    for (program, number, expected) in cases {
+        let answer = reply(&mut world, program, MESSAGE, [number, 0, 0, 0]);
+        assert_eq!(answer, Err(expected), "{program} for {number}");
     }
 }
 
 #[test]
-fn a_driver_cannot_pass_the_permission_on() {
+fn a_driver_cannot_pass_a_device_on() {
     let mut world = World::new();
     let driver = driver(&mut world, 500);
     let child = world.child(driver);
-    let error = world.refused(driver, allow_device_pages(child));
+    let error = world.refused(driver, give_device_at(child, 1));
     assert_eq!(error, Error::NotAllowed);
     world.ok(driver, begin(child));
     assert_eq!(lend(&mut world, child, 1), Err(Error::NotAllowed));
@@ -186,40 +284,16 @@ fn a_driver_cannot_pass_the_permission_on() {
 }
 
 #[test]
-fn without_the_permission_nobody_gets_pages_for_a_device() {
+fn without_a_device_nobody_gets_pages_for_one() {
     let mut world = World::new();
     let other = world.child(1);
     world.ok(1, allow_inspect(other));
     world.ok(1, give_memory(other, 0x8000_0000, 1000));
     world.ok(1, begin(other));
-    // `init` can hand it out, but does not have it.
+    // `init` can hand devices out, but does not have one.
     for program in [1, other] {
         assert_eq!(lend(&mut world, program, 1), Err(Error::NotAllowed));
     }
-}
-
-#[test]
-fn a_second_permission_changes_nothing() {
-    let mut world = World::new();
-    let child = world.child(1);
-    world.ok(1, allow_device_pages(child));
-    let seen = world.seen();
-    for _ in 0..20 {
-        world.ok(1, allow_device_pages(child));
-    }
-    assert_eq!(world.seen(), seen);
-    // It counts once among the 16.
-    for _ in 0..15 {
-        let other = world.child_with(1, 80);
-        world.ok(1, allow_device_pages(other));
-    }
-    // Also when no other program could get it.
-    world.ok(1, allow_device_pages(child));
-    world.ok(1, begin(child));
-    lend(&mut world, child, 1).unwrap();
-    world.ok(1, stop(child));
-    assert_eq!(turn_off(&mut world, child), Ok(1));
-    assert_eq!(turn_off(&mut world, child), Err(Error::NotFound));
 }
 
 #[test]
@@ -236,7 +310,7 @@ fn device_is_off_has_its_errors_in_order() {
             assert_eq!(answer, Err(Error::NotAllowed), "{who} for {program}");
         }
     }
-    // Programs without the permission, although most of them have not ended.
+    // Programs without a device, although most of them have not ended.
     for program in [0, 1, other, ended, 99, u64::MAX] {
         assert_eq!(turn_off(&mut world, program), Err(Error::NotFound));
     }
@@ -247,7 +321,7 @@ fn device_is_off_has_its_errors_in_order() {
 fn a_device_is_never_off_too_early() {
     let mut world = World::in_steps();
     let driver = world.child_with(1, 300);
-    world.ok(1, allow_device_pages(driver));
+    world.ok(1, give_device(driver));
     // While it is new, while it runs, and while it ends.
     assert_eq!(turn_off(&mut world, driver), Err(Error::NotAllowed));
     world.ok(1, begin(driver));
@@ -406,10 +480,10 @@ fn the_pages_count_for_the_driver_and_afterwards_for_nobody() {
     let driver = driver(&mut world, 200);
     let (address, _) = lend(&mut world, driver, 3).unwrap();
     // Three PageTables.
-    assert_eq!(world.usage(driver), (80 + 6 + 3, 0));
+    assert_eq!(world.usage(driver), (COST + 6 + 3, 0));
     assert_eq!(world.usage(1), (INIT_PAGES + 200, 200));
     world.memory(driver, unmap(address, 1)).unwrap();
-    assert_eq!(world.usage(driver), (80, 0));
+    assert_eq!(world.usage(driver), (COST, 0));
     lend(&mut world, driver, 4).unwrap();
     world.exit(driver, 0);
     assert_eq!(world.usage(1), (INIT_PAGES + 80, 80));
@@ -420,12 +494,12 @@ fn the_pages_count_for_the_driver_and_afterwards_for_nobody() {
 }
 
 #[test]
-fn sixteen_programs_have_or_had_the_permission() {
+fn sixteen_programs_have_or_had_a_device() {
     let mut world = World::new();
     let mut drivers = Vec::new();
     for index in 0..16 {
-        let driver = world.child_with(1, 80);
-        world.ok(1, allow_device_pages(driver));
+        let driver = world.child_with(1, COST);
+        world.ok(1, give_device(driver));
         // Some have ended, with and without a result, and some have never run.
         if index % 2 == 0 {
             world.ok(1, stop(driver));
@@ -436,24 +510,24 @@ fn sixteen_programs_have_or_had_the_permission() {
         drivers.push(driver);
     }
     let next = world.child(1);
-    let error = world.refused(1, allow_device_pages(next));
+    let error = world.refused(1, give_device(next));
     assert_eq!(error, Error::LimitReached);
     // One that has ended makes room as soon as its device is off, and only once.
     for ended in [drivers[0], drivers[2]] {
         assert_eq!(turn_off(&mut world, ended), Ok(0));
-        let child = world.child_with(1, 80);
-        world.ok(1, allow_device_pages(child));
-        let error = world.refused(1, allow_device_pages(next));
+        let child = world.child_with(1, COST);
+        world.ok(1, give_device(child));
+        let error = world.refused(1, give_device(next));
         assert_eq!(error, Error::LimitReached);
     }
     assert_eq!(turn_off(&mut world, drivers[1]), Err(Error::NotAllowed));
 }
 
 #[test]
-fn a_program_that_never_ran_has_had_the_permission_too() {
+fn a_program_that_never_ran_has_had_a_device_too() {
     let mut world = World::new();
     let child = world.child(1);
-    world.ok(1, allow_device_pages(child));
+    world.ok(1, give_device(child));
     world.ok(1, stop(child));
     world.ok(1, wait(child));
     assert_eq!(turn_off(&mut world, child), Ok(0));
@@ -498,4 +572,151 @@ fn the_pages_are_not_free_after_the_end_of_init() {
     // Nobody can say any more that the device is off.
     assert!(is_unused(&world, device, 4));
     assert_eq!(world.seen().free, COMPUTER.pages - 4);
+}
+
+/// A computer with an IOMMU, which cannot limit the device at place 7.
+const LIMITED: Computer = Computer {
+    iommu: Some(&[7]),
+    ..COMPUTER
+};
+
+/// What the device at a place reaches, or `None` if it is not connected with anything.
+fn reached(world: &World, device: u16) -> Option<Vec<u64>> {
+    let reached = world.seen().reached;
+    reached
+        .get(&device)
+        .map(|pages| pages.keys().copied().collect())
+}
+
+/// Makes a program with the device at a place, on a computer with an IOMMU, and starts it.
+fn limited_driver(world: &mut World, device: u16) -> u64 {
+    let driver = world.child_with(1, 300);
+    let answer = world.ok(1, give_device_at(driver, device));
+    assert_eq!(answer, Answer::GiveDevice { is_limited: true });
+    world.ok(1, begin(driver));
+    driver
+}
+
+#[test]
+fn a_limited_device_reaches_only_the_ranges_of_its_driver() {
+    let mut world = World::on(LIMITED);
+    let before = free(&mut world);
+    let driver = limited_driver(&mut world, 24);
+    assert_eq!(reached(&world, 24), Some(vec![]));
+    let request = device_pages(2, 0);
+    let [address, device, 0, 0] = world.memory(driver, request).unwrap() else {
+        panic!("words without a meaning");
+    };
+    // The numbers of the example in `memory-server.md`.
+    assert_eq!((address, device), (0x2000_0000_0000, 0x1000_0000));
+    assert_eq!(reached(&world, 24), Some(vec![device, device + PAGE_SIZE]));
+    let physical = world.seen().reached[&24][&device];
+    let users = subject::RamUse::Mapped(vec![(driver, address)]);
+    assert_eq!(world.subject.ram_at(physical), users);
+
+    world.memory(driver, unmap(address + PAGE_SIZE, 1)).unwrap();
+    assert_eq!(reached(&world, 24), Some(vec![]));
+    world.memory(driver, device_pages(4, 0)).unwrap();
+    world.ok(1, stop(driver));
+    world.ok(1, wait(driver));
+    // Everything is free, and nobody had to say that the device is off.
+    assert_eq!(reached(&world, 24), None);
+    assert_eq!(free(&mut world), before);
+    assert_eq!(turn_off(&mut world, driver), Ok(0));
+    assert_eq!(turn_off(&mut world, driver), Err(Error::NotFound));
+}
+
+#[test]
+fn a_limited_device_is_gone_before_any_ram_of_its_driver_is_free() {
+    let mut world = World::in_steps_on(LIMITED);
+    let driver = limited_driver(&mut world, 24);
+    let request = MemoryRequest::Map {
+        place: Place::Any(Pages::new(150).unwrap()),
+        access: protocol::memory::Access::ReadWrite,
+    };
+    world.memory(driver, device_pages(4, 0)).unwrap();
+    world.memory(driver, request).unwrap();
+    world.ok(1, stop(driver));
+    let before = free(&mut world);
+    // Until then, the device reaches the same as before.
+    while reached(&world, 24).is_some() {
+        assert_eq!(reached(&world, 24).unwrap().len(), 4);
+        assert_eq!(free(&mut world), before);
+        world.step();
+    }
+    world.settle();
+    assert_eq!(turn_off(&mut world, driver), Ok(0));
+}
+
+#[test]
+fn a_restarted_driver_gets_the_same_device_with_nothing_in_it() {
+    let mut world = World::on(LIMITED);
+    let first = limited_driver(&mut world, 24);
+    world.memory(first, device_pages(4, 0)).unwrap();
+    world.ok(1, stop(first));
+    // The one that resets it, and the next driver.
+    let reset = limited_driver(&mut world, 24);
+    assert_eq!(reached(&world, 24), Some(vec![]));
+    world.ok(1, stop(reset));
+    for ended in [first, reset] {
+        assert_eq!(turn_off(&mut world, ended), Ok(0));
+    }
+    let next = limited_driver(&mut world, 24);
+    let answer = world.memory(next, device_pages(1, 0)).unwrap();
+    assert_eq!(answer[1], 0x1000_0000);
+}
+
+#[test]
+fn give_device_refuses_what_cannot_be_limited_after_the_limits() {
+    let mut world = World::on(LIMITED);
+    let poor = world.child_with(1, COST - 1);
+    let enough = world.child_with(1, COST);
+    limited_driver(&mut world, 24);
+    let refused = Error::NotAllowed;
+    for (child, device, expected) in [
+        (poor, 24, Error::AlreadyExists),
+        (poor, 7, Error::LimitReached),
+        (enough, 7, refused),
+    ] {
+        let answer = reply(&mut world, 1, GIVE, [child, device, 0, 0]);
+        assert_eq!(answer, Err(expected), "{child} for {device}");
+    }
+    // It can still have another one.
+    let answer = reply(&mut world, 1, GIVE, [enough, 8, 0, 0]);
+    assert_eq!(answer, Ok([1, 0, 0, 0]));
+}
+
+#[test]
+fn give_device_needs_ram_only_with_an_iommu() {
+    for (iommu, expected) in [
+        (None, Ok([0; 4])),
+        (Some(&[7][..]), Err(Error::OutOfMemory)),
+    ] {
+        let mut world = World::on(Computer {
+            pages: 600,
+            iommu,
+            ..COMPUTER
+        });
+        let new = world.child_with(1, COST);
+        use_all_ram(&mut world);
+        // What cannot be limited counts before the RAM.
+        if iommu.is_some() {
+            let answer = reply(&mut world, 1, GIVE, [new, 7, 0, 0]);
+            assert_eq!(answer, Err(Error::NotAllowed));
+        }
+        assert_eq!(reply(&mut world, 1, GIVE, [new, 24, 0, 0]), expected);
+    }
+}
+
+#[test]
+fn interrupt_message_works_for_a_limited_device() {
+    let mut world = World::on(LIMITED);
+    let driver = world.child_with(1, 300);
+    world.ok(1, give_interrupt(driver, 130));
+    world.ok(1, give_device_at(driver, 24));
+    world.ok(1, begin(driver));
+    // The machine on paper refuses this if the device is not connected.
+    let (address, value) = subject::message_for(130, 24);
+    let answer = reply(&mut world, driver, MESSAGE, [130, 0, 0, 0]);
+    assert_eq!(answer, Ok([address, value, 0, 0]));
 }

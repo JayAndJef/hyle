@@ -45,6 +45,10 @@ pub trait Hardware {
     /// Returns to which address the device must write which value to send its interrupt.
     fn message(&mut self) -> (u64, u32);
 
+    /// Returns whether an IOMMU translates every address that the device uses. Otherwise they are
+    /// physical.
+    fn is_limited(&self) -> bool;
+
     /// Tells the user that something is wrong. The same trouble comes only once in a row.
     fn report(&mut self, trouble: Trouble);
 }

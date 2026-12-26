@@ -5,11 +5,11 @@ use core::num::NonZeroU64;
 use abi::SlotName;
 use protocol::memory::{Access, Address, DeviceRange, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Amount, Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, ObjectKind, Overview,
-    PciArea, Permission, PortRange, Priority, ProgramNote, Request, Screen, SourceAddress,
-    StartAddress, TimeNote,
+    Amount, Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, MessageInterrupt,
+    ObjectKind, Overview, PciArea, Permission, PortRange, Priority, ProgramNote, Request, Screen,
+    SourceAddress, StartAddress, TimeNote,
 };
-use protocol::{Argument, Error, Failure, Name, ProgramNumber};
+use protocol::{Argument, Error, Failure, Name, ProgramNumber, pci};
 
 use super::memory::in_64_bits;
 use super::{Root, RootCalls, pieces};
@@ -730,29 +730,62 @@ impl<C: RootCalls> Root<C> {
         }
     }
 
-    /// Lets a new program have [RAM for a device](Self::device_pages). Such a program must be
-    /// trusted completely: its device can write to any RAM.
+    /// Makes a new program the driver of a PCI device. From then on, the program can have
+    /// [RAM for this device](Self::device_pages), and its limit has 12 Pages less room.
+    ///
+    /// Returns whether the device reaches only this RAM. **Otherwise it can write to all RAM,** so
+    /// the driver must be trusted like the kernel. That is so on a computer without an IOMMU.
     ///
     /// # Errors
     /// In this order:
     /// - [`Error::NotFound`] if this program has not created the other one.
     /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
     ///   `init`.
-    /// - [`Error::LimitReached`] if 16 others have the permission, or have left Pages for which
-    ///   nobody has called [`device_is_off`](Self::device_is_off).
-    pub fn allow_device_pages(&self, program: ProgramNumber) -> Result<(), Failure> {
+    /// - [`Error::AlreadyExists`] if the program has a device already, or if another one has this
+    ///   device and has not ended yet, with all that belongs to it.
+    /// - [`Error::LimitReached`] if 16 others have a device, or had one and nobody has called
+    ///   [`device_is_off`](Self::device_is_off). Also if the 12 Pages are too many for the limit.
+    /// - [`Error::NotAllowed`] if the kernel limits other devices and cannot limit this one, or
+    ///   if it needs it itself.
+    /// - [`Error::OutOfMemory`] if not enough RAM is free.
+    pub fn give_device(&self, program: ProgramNumber, place: pci::Place) -> Result<bool, Failure> {
         let program = program.get();
-        self.done(&Request::AllowDevicePages { program })
+        match self
+            .connection
+            .ask(&Request::GiveDevice { program, place })?
+        {
+            Answer::GiveDevice { is_limited } => Ok(is_limited),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns the address to which the device of this program must write, and the value, to send
+    /// one of the interrupts of this program. The number is from 128 to 175.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::InvalidArgument`] with word 1 for another number.
+    /// - [`Error::NotAllowed`] if this program has no device from
+    ///   [`give_device`](Self::give_device), or not this interrupt from
+    ///   [`give_interrupt`](Self::give_interrupt).
+    pub fn interrupt_message(&self, interrupt: u64) -> Result<(u64, u64), Failure> {
+        let number = Interrupt::new(interrupt).and_then(MessageInterrupt::new);
+        let interrupt = number.ok_or(Error::InvalidArgument(Argument::Word1))?;
+        let request = Request::InterruptMessage { interrupt };
+        match self.connection.ask(&request)? {
+            Answer::InterruptMessage { address, value } => Ok((address, value)),
+            _ => Err(OTHER_ANSWER),
+        }
     }
 
     /// Promises that the device of a program that has ended writes to no RAM any more, so that
-    /// others can get its Pages. Returns how many there are.
+    /// others can get its Pages. Returns how many there are. That is 0 if the device was
+    /// limited, because they are free already.
     ///
     /// # Errors
     /// In this order:
     /// - [`Error::NotAllowed`] if this program is not `init`.
-    /// - [`Error::NotFound`] if the other one had no permission for such Pages, or if this was
-    ///   called for it before.
+    /// - [`Error::NotFound`] if the other one had no device, or if this was called for it before.
     /// - [`Error::NotAllowed`] if it has not ended yet, with all that belongs to it.
     pub fn device_is_off(&self, program: ProgramNumber) -> Result<u64, Failure> {
         let program = program.get();

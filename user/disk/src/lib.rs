@@ -147,7 +147,9 @@ impl<H: Hardware, S: Signals, C: RootCalls> DiskServer<H, S, C> {
                 return Err(READ_ONLY);
             }
             #[cfg(feature = "testing")]
-            crash_if_asked(buffer, count);
+            if let Some(mischief) = asked_for(buffer, count) {
+                self.disk.misbehave(&mut self.patience, mischief);
+            }
             let result = self.disk.write(&mut self.patience, first, count, buffer);
             result.map_err(failed)?;
             Ok(Answer::Write)
@@ -159,18 +161,24 @@ impl<H: Hardware, S: Signals, C: RootCalls> DiskServer<H, S, C> {
     }
 }
 
-/// Makes the server crash if this text is in what it is asked to write.
+/// Returns what a text in the blocks that somebody writes asks the driver to do wrong.
 #[cfg(feature = "testing")]
-fn crash_if_asked(buffer: &runtime::root::Mapping, count: u64) {
-    /// The text.
-    const TEXT: &[u8] = b"crash the driver of the disk";
+fn asked_for(buffer: &runtime::root::Mapping, count: u64) -> Option<queue::Mischief> {
+    use queue::Mischief;
+
+    /// The texts.
+    const TEXTS: [(&[u8], Mischief); 2] = [
+        (b"crash the driver of the disk", Mischief::Crash),
+        (b"send the disk to a wrong address", Mischief::WrongAddress),
+    ];
     let mut block = [0; 4_096];
-    for number in 0..count {
+    (0..count).find_map(|number| {
         // `count` is not more than what fits into the buffer.
-        let is_there = buffer.read(number * 4_096, &mut block).is_ok();
-        let asked = is_there && block.windows(TEXT.len()).any(|part| part == TEXT);
-        assert!(!asked, "somebody has asked for it");
-    }
+        buffer.read(number * 4_096, &mut block).ok()?;
+        let has = |text: &[u8]| block.windows(text.len()).any(|part| part == text);
+        let asked = TEXTS.iter().find(|(text, _)| has(text));
+        asked.map(|(_, mischief)| *mischief)
+    })
 }
 
 impl<H: Hardware, S: Signals, C: RootCalls> Server for DiskServer<H, S, C> {

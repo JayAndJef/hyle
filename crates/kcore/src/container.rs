@@ -10,12 +10,12 @@
 //! waits for the answer to a message that came through it. All other objects are
 //! finished at once.
 //!
-//! A PageTable or AddressSpace is finished at once. That unmaps what is mapped
+//! A PageTable, AddressSpace or DeviceSpace is finished at once. That unmaps what is mapped
 //! directly in it, at most 512 short steps. The functions here report it, so that
 //! long calls can count them.
 
 use crate::addr::PhysAddr;
-use crate::cap::{Cap, Container};
+use crate::cap::{Cap, Container, Reader};
 use crate::machine::Machine;
 use crate::mem::Window;
 use crate::message;
@@ -108,6 +108,12 @@ pub(crate) struct Watched {
     /// Whether the processor may remember an entry that was cleared, or a table
     /// that is finished (rule 22 of the invariants).
     pub flush: bool,
+    /// The same for the IOMMUs. It is also set when an entry was empty before, because an
+    /// IOMMU can remember that too.
+    pub flush_devices: bool,
+    /// Whether the kernel uses IOMMUs. Without them, nobody could answer that they have
+    /// forgotten anything, so nothing is announced.
+    has_iommus: bool,
 }
 
 impl Watched {
@@ -118,7 +124,23 @@ impl Watched {
             threads: Scheduler::new(machine),
             owner: None,
             flush: false,
+            flush_devices: false,
+            has_iommus: machine.iommu.is_some(),
         }
+    }
+
+    /// Notes that `reader` may remember something that is not true any more.
+    pub(crate) const fn announce(&mut self, reader: Reader) {
+        match reader {
+            Reader::Processor => self.flush = true,
+            Reader::Iommu => self.flush_devices = self.has_iommus,
+        }
+    }
+
+    /// Reports whether anybody may still use an old translation. Then no RAM can be used
+    /// for something else.
+    pub(crate) const fn has_old_translations(&self) -> bool {
+        self.flush || self.flush_devices
     }
 
     /// Forgets that the processor holds the vector registers of this Thread, if it
@@ -131,8 +153,8 @@ impl Watched {
 }
 
 /// Empties `slot`, as [`Core::delete`](crate::ops::Core::delete) describes.
-/// Returns `true` if that finished a PageTable or AddressSpace, which takes up to
-/// 512 short steps. Anything else takes a few.
+/// Returns `true` if that finished a PageTable, AddressSpace or DeviceSpace, which takes up
+/// to 512 short steps. Anything else takes a few.
 pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) -> bool {
     let cap = load_cap(mem, slot);
     if cap == Cap::Empty {
@@ -149,6 +171,10 @@ pub(crate) fn delete(mem: &mut Window, watched: &mut Watched, slot: SlotAddr) ->
         return false;
     }
     unmap(mem, watched, slot, cap);
+    if matches!(cap, Cap::DeviceSpace { .. }) {
+        // This can be the kernel's own capability, with which a connection ends.
+        watched.announce(Reader::Iommu);
+    }
     tree::remove(mem, slot);
     clear_slot(mem, slot);
     is_last && finish_object(mem, watched, cap)
@@ -173,17 +199,17 @@ fn dies_slowly(mem: &Window, cap: Cap) -> Option<(PhysAddr, Container)> {
 
 /// Removes the mapping of `cap`, which is in `slot`, if it has one.
 pub(crate) fn unmap(mem: &mut Window, watched: &mut Watched, slot: SlotAddr, cap: Cap) {
-    if let Some(entry) = cap.mapped() {
-        paging::disconnect(mem, slot, entry);
-        watched.flush = true;
+    if let Some(mapping) = cap.mapping() {
+        paging::disconnect(mem, slot, mapping.entry);
+        watched.announce(mapping.reader);
     }
 }
 
 /// Unmaps everything that is mapped directly in the first `entries` entries of a
 /// table.
 pub(crate) fn empty_table(mem: &mut Window, watched: &mut Watched, table: PhysAddr, entries: u64) {
-    if paging::empty_table(mem, table, entries) {
-        watched.flush = true;
+    if let Some(reader) = paging::empty_table(mem, table, entries) {
+        watched.announce(reader);
     }
 }
 
@@ -207,16 +233,17 @@ fn names_object_of(mem: &Window, slot: Option<SlotAddr>, cap: Cap) -> bool {
 /// Finishes an object that holds nothing more, after its last capability is gone,
 /// and marks its RAM as dead. The Thread of a Reply and the receiver of a
 /// Notification forget it first.
-/// Returns `true` if it was a PageTable or AddressSpace. The RAM of an Untyped can
+/// Returns `true` if it was a PageTable, AddressSpace or DeviceSpace. The RAM of an Untyped can
 /// still hold live objects, and device memory is never touched, so those stay as
-/// they are. A range of interrupts, ports or shares is no object, so nothing ends with it.
+/// they are. A range of interrupts, ports, shares or devices is no object, so nothing ends with it.
 fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
     match cap {
         Cap::Untyped { .. }
         | Cap::Page { device: true, .. }
         | Cap::Interrupts { .. }
         | Cap::Ports { .. }
-        | Cap::Shares { .. } => false,
+        | Cap::Shares { .. }
+        | Cap::Devices { .. } => false,
         Cap::PageTable { object, .. } => {
             empty_table(mem, watched, object, ENTRIES);
             retire_table(mem, object);
@@ -226,6 +253,12 @@ fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
             empty_table(mem, watched, object, PROGRAM_ENTRIES);
             // The processor may be using this very table, even an empty one.
             watched.flush = true;
+            retire_table(mem, object);
+            true
+        }
+        Cap::DeviceSpace { object } => {
+            // `delete` has announced it to the IOMMUs, which may be using this table.
+            empty_table(mem, watched, object, ENTRIES);
             retire_table(mem, object);
             true
         }
@@ -253,7 +286,7 @@ fn finish_object(mem: &mut Window, watched: &mut Watched, cap: Cap) -> bool {
 }
 
 /// Marks the RAM of a table as dead. Only the back links get the mark. The
-/// processor may still read the entries, where it would look like a mapping.
+/// processor or an IOMMU may still read the entries, where it would look like a mapping.
 fn retire_table(mem: &mut Window, table: PhysAddr) {
     mem.retire(table.plus(LINKS), LINKS);
 }
@@ -316,7 +349,7 @@ pub(crate) struct Emptied {
     /// Nothing was left, so the object is finished. Its slots, and everything that
     /// was in them, must not be used any more.
     pub object_finished: bool,
-    /// The slot held the last capability for a PageTable or AddressSpace. See
+    /// The slot held the last capability for a PageTable, AddressSpace or DeviceSpace. See
     /// [`delete`].
     pub table_finished: bool,
 }

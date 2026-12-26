@@ -39,6 +39,10 @@ pub struct Entry {
     pub device: bool,
     /// Which of these two.
     pub combine: bool,
+    /// For an entry that an IOMMU reads: the level of the table that it leads to, or 0 for
+    /// a Page. "An entry for the IOMMU also names the level that it leads to." `None` for
+    /// an entry that the processor reads.
+    pub device_level: Option<usize>,
     pub by: By,
 }
 
@@ -60,6 +64,7 @@ impl Model {
                 access,
                 device: false,
                 combine: false,
+                device_level: None,
                 by,
             };
             self.entries.insert((table, index), entry);
@@ -122,6 +127,17 @@ impl Model {
         }
     }
 
+    /// Returns the top table in `slot`, and whether it is one for a device: "an AddressSpace
+    /// or a DeviceSpace".
+    fn top_of(&self, slot: u64) -> Result<(u64, bool), Error> {
+        let cap = self.cap(slot).ok_or(Error::EmptySlot)?;
+        match cap.kind {
+            Kind::AddressSpace => Ok((cap.address, false)),
+            Kind::DeviceSpace => Ok((cap.address, true)),
+            _ => Err(Error::WrongKind),
+        }
+    }
+
     /// Check 1 of `map_page` and `map_table`, as far as it is about `address`.
     pub(super) fn check_address(address: u64) -> Result<(), Error> {
         if address < PROGRAM_END {
@@ -140,7 +156,15 @@ impl Model {
         combine: bool,
     ) -> Result<(), Error> {
         let cap = self.cap_of(page, Kind::Page)?;
-        let space = self.cap_of(space, Kind::AddressSpace)?;
+        let (space, for_device) = self.top_of(space)?;
+        if for_device {
+            if is_refused(address) {
+                return Err(Error::InvalidAddress);
+            }
+            if access.extra || combine || cap.device {
+                return Err(Error::InvalidAccess);
+            }
+        }
         let had = cap.rights.unwrap();
         if !had.read || (access.write && !had.write) || (access.extra && !had.extra) {
             return Err(Error::InvalidAccess);
@@ -152,7 +176,7 @@ impl Model {
         if cap.mapped.is_some() {
             return Err(Error::AlreadyMapped);
         }
-        let way = self.way(space.address, address);
+        let way = self.way(space, address);
         if way.len() < 4 {
             return Err(Error::NoPageTable);
         }
@@ -166,34 +190,56 @@ impl Model {
         if cap.device {
             self.happened("a device Page is mapped".to_owned());
         }
-        self.fill(way[3], &cap, access, page);
+        self.fill(way[3], &cap, access, page, for_device.then_some(0));
         self.entries.get_mut(&way[3]).unwrap().combine = combine;
         Ok(())
     }
 
     pub(super) fn map_table(&mut self, table: u64, space: u64, address: u64) -> Result<(), Error> {
         let cap = self.cap_of(table, Kind::PageTable)?;
-        let space = self.cap_of(space, Kind::AddressSpace)?;
+        let (space, for_device) = self.top_of(space)?;
+        if for_device && is_refused(address) {
+            return Err(Error::InvalidAddress);
+        }
         if cap.mapped.is_some() {
             return Err(Error::AlreadyMapped);
         }
         if !self.is_empty_table(cap.address) {
             return Err(Error::TableNotEmpty);
         }
-        let way = self.way(space.address, address);
+        let way = self.way(space, address);
         if way.len() == 4 {
             return Err(Error::AddressInUse);
         }
-        self.fill(*way.last().unwrap(), &cap, Access::Table, table);
+        let level = for_device.then_some(4 - way.len());
+        self.fill(*way.last().unwrap(), &cap, Access::Table, table, level);
         Ok(())
     }
 
-    fn fill(&mut self, at: (u64, u64), cap: &Capability, access: Access, slot: u64) {
+    fn fill(
+        &mut self,
+        at: (u64, u64),
+        cap: &Capability,
+        access: Access,
+        slot: u64,
+        device_level: Option<usize>,
+    ) {
+        if device_level.is_some() {
+            // "That one is also set for an entry that was empty before".
+            self.announce_to_iommus();
+            let what = if access == Access::Table {
+                "PageTable"
+            } else {
+                "Page"
+            };
+            self.happened(format!("a {what} is mapped for a device"));
+        }
         let entry = Entry {
             leads_to: cap.address,
             access,
             device: cap.device,
             combine: false,
+            device_level,
             by: By::Slot(slot),
         };
         assert!(self.entries.insert(at, entry).is_none(), "{at:x?} was full");
@@ -213,11 +259,23 @@ impl Model {
 
     /// Clears every entry that `goes` accepts, and returns how many those were.
     fn clear_entries(&mut self, goes: impl Fn((u64, u64), &Entry) -> bool) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|at, entry| !goes(*at, entry));
-        let cleared = before - self.entries.len();
-        self.flush |= cleared > 0;
-        cleared
+        let mut cleared = [0; 2];
+        self.entries.retain(|at, entry| {
+            let goes = goes(*at, entry);
+            cleared[usize::from(entry.device_level.is_some())] += usize::from(goes);
+            !goes
+        });
+        let [for_programs, for_devices] = cleared;
+        self.flush |= for_programs > 0;
+        if for_devices > 0 {
+            self.announce_to_iommus();
+        }
+        for_programs + for_devices
+    }
+
+    /// "The same goes for the IOMMUs, with a flag of its own." Nobody needs it without them.
+    pub(super) fn announce_to_iommus(&mut self) {
+        self.flush_devices = self.has_iommus;
     }
 
     pub(super) fn clear_mapping_of(&mut self, slot: u64) {
@@ -239,6 +297,14 @@ impl Model {
         }
     }
 
+    pub(super) fn raise_level_of(&mut self, slot: u64) {
+        for entry in self.entries.values_mut() {
+            if entry.by == By::Slot(slot) {
+                entry.device_level = entry.device_level.map(|level| level + 1);
+            }
+        }
+    }
+
     pub(super) fn hand_over_mapping(&mut self, from: u64, to: u64) {
         for entry in self.entries.values_mut() {
             if entry.by == By::Slot(from) {
@@ -254,11 +320,22 @@ impl Model {
         Some(entry_address(*table, *index))
     }
 
+    /// Reports whether a table for devices leads to the object of the capability in `slot`.
+    pub fn is_read_by_a_device(&self, slot: u64) -> bool {
+        let mut entries = self.entries.values();
+        entries.any(|entry| entry.by == By::Slot(slot) && entry.device_level.is_some())
+    }
+
     /// Returns every table with its entries.
     pub(super) fn tables(&self) -> BTreeMap<u64, BTreeMap<u64, Entry>> {
         let named = self
             .caps()
-            .filter(|(_, cap)| matches!(cap.kind, Kind::PageTable | Kind::AddressSpace))
+            .filter(|(_, cap)| {
+                matches!(
+                    cap.kind,
+                    Kind::PageTable | Kind::AddressSpace | Kind::DeviceSpace
+                )
+            })
             .map(|(_, cap)| cap.address);
         let mut tables: BTreeMap<u64, BTreeMap<u64, Entry>> = named
             .chain(self.boot_tables.iter().copied())
@@ -278,10 +355,12 @@ impl Model {
 
     /// Reports whether old translations must go.
     pub fn needs_flush(&self) -> bool {
-        self.flush
+        self.flush || self.flush_devices
     }
 
+    /// Also lets the IOMMUs forget.
     pub fn take_flush(&mut self) -> bool {
+        self.tell_iommus();
         std::mem::take(&mut self.flush)
     }
 
@@ -311,8 +390,13 @@ impl Model {
                 return broken(6, *at);
             }
         }
-        // Rule 19, from every AddressSpace down.
-        for (_, cap) in self.caps().filter(|(_, c)| c.kind == Kind::AddressSpace) {
+        // Rule 19, from every AddressSpace and DeviceSpace down.
+        for (_, cap) in self.caps() {
+            let for_device = match cap.kind {
+                Kind::AddressSpace => false,
+                Kind::DeviceSpace => true,
+                _ => continue,
+            };
             let mut level = vec![cap.address];
             for depth in 0..4 {
                 let mut below = Vec::new();
@@ -320,8 +404,14 @@ impl Model {
                     if !level.contains(table) {
                         continue;
                     }
-                    if (entry.access == Access::Table) != (depth < 3) {
+                    let named = for_device.then_some(3 - depth);
+                    if (entry.access == Access::Table) != (depth < 3) || entry.device_level != named
+                    {
                         return broken(19, (*table, *index));
+                    }
+                    // Rule 30.
+                    if for_device && (entry.device || depth == 0 && *index > 0) {
+                        return broken(30, (*table, *index));
                     }
                     below.push(entry.leads_to);
                 }
@@ -346,6 +436,12 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// "From `0x80_0000_0000` (512 GiB) on, and `0xfee0_0000` to `0xfeef_ffff`, where a write is
+/// an interrupt."
+pub fn is_refused(address: u64) -> bool {
+    address >= 0x80_0000_0000 || (0xfee0_0000..=0xfeef_ffff).contains(&address)
 }
 
 /// Returns the bits of an address that choose the entry in each of the four
