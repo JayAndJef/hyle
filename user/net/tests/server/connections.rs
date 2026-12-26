@@ -563,3 +563,45 @@ fn an_old_connection_does_not_stand_in_the_way() {
         world.pass(20);
     }
 }
+
+/// Says what a packet is, as the page writes it.
+fn describe(packet: &[u8]) -> String {
+    let Some(tcp) = crate::outside::read_tcp(packet) else {
+        return format!("ARP, {} bytes", packet.len());
+    };
+    let flags = [(tcp.syn, "SYN"), (tcp.ack, "ACK"), (tcp.fin, "FIN")];
+    let names = flags.iter().filter(|(is_set, _)| *is_set);
+    let names: Vec<_> = names.map(|(_, name)| *name).collect();
+    format!("{}, {} bytes", names.join(" and "), packet.len())
+}
+
+/// `docs/design/net.md` follows these packets.
+#[test]
+fn the_example_of_the_design_page_is_true() {
+    let world = World::new();
+    world.outside.borrow_mut().computer(ROUTER).listen(80);
+    let driver = world.driver();
+    let program = world.program(30);
+    let request = program.connect((ROUTER, 80));
+    let mut sent = Vec::new();
+    let mut arrived = Vec::new();
+    while driver.hears(world.net) || !arrived.is_empty() {
+        assert!(request.result().is_none());
+        let packets = driver.exchange(&arrived).unwrap();
+        sent.push(packets.iter().map(|one| describe(one)).collect::<Vec<_>>());
+        let mut outside = world.outside.borrow_mut();
+        for packet in packets {
+            outside.take(packet, world.time.now());
+        }
+        arrived = outside.packets(world.time.now(), 64);
+    }
+    // The library asks for the card too.
+    let question = "ARP, 42 bytes";
+    let expected = [
+        vec![question, question],
+        vec!["SYN, 66 bytes"],
+        vec!["ACK, 54 bytes"],
+    ];
+    assert_eq!(sent, expected);
+    assert!(request.result().is_some());
+}
