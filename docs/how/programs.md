@@ -1,6 +1,6 @@
 # All programs at a glance
 
-After the start, 19 programs run: the root program, `init`, nine servers, four terminals and four shells. For each USB controller, there is one driver more. Each command that you type adds another one while it runs.
+After the start, 19 programs run: the root program, `init`, nine servers, four terminals and four shells. With a USB controller, there is also `stick`, and one driver for each controller. Each command that you type adds another one while it runs.
 
 The picture shows who sends requests to whom. An arrow goes from the one that asks to the one that answers. Follow it downwards to get nearer to the hardware.
 
@@ -23,7 +23,8 @@ flowchart TB
 
 ## What the picture leaves out
 
-- **`usb/1` to `usb/8`,** the drivers for USB. They ask `keyboard`, `pci` and `clock`, and nobody asks them for anything.
+- **`usb/1` to `usb/8`,** the drivers for USB. They ask `keyboard`, `stick`, `pci` and `clock`, and nobody asks them for anything.
+- **`stick`,** for the files on a USB stick. `files` asks it, as it asks `disk`. It has no way to the controller itself, so the drivers for USB fetch its orders.
 - **The root program.** Everybody asks it for memory.
 - **`log`.** All servers print there. The shells use it too, for a mistake in their settings. The tool `log` reads old lines from it.
 - **`power`.** Only the shells may use it, and the tools `reboot` and `shutdown`.
@@ -42,7 +43,8 @@ flowchart TB
 | `files` | Makes files and folders out of blocks. `/bin` is in its own RAM. For `/usb`, it asks the program `stick`, and serves others until the answer comes |
 | `pipes` | Keeps what one program writes until another one reads it |
 | `power` | Restarts the computer, and switches it off |
-| `usb/1` to `usb/8` | Hear from USB keyboards which keys are pressed, and tell `keyboard`. Each one drives one controller |
+| `stick` | Makes files and folders out of a USB stick with the file system FAT. `files` shows them as `/usb` |
+| `usb/1` to `usb/8` | Hear from USB keyboards which keys are pressed, and tell `keyboard`. Carry data between a USB stick and `stick`. Each one drives one controller |
 | `keyboard` | Turns the bytes of the PS/2 keyboard, and what the drivers for USB say, into keys |
 | `screen` | Draws characters, and knows which terminal is visible |
 | `terminal/1` to `terminal/4` | Keep the text of one terminal, and the line that is being typed |

@@ -14,6 +14,8 @@ After some building, a window opens with a shell. It looks like bash, and [what 
 
 **Files in `/home` stay.** They are on a disk of the virtual computer, which is the file `disk.img` in the main folder.
 
+**Files on a USB stick** appear in the folder `/usb` on [a real computer](guide/real-computer.md#a-usb-stick), if the stick has the file system FAT. Only one stick at a time works, and no real one has been tried yet. You can pull it out as soon as the last program that has written to it has ended.
+
 ## Six things to try
 
 | Type | What it shows |

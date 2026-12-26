@@ -50,8 +50,8 @@ fn the_examples_of_the_table() {
     check_one("shell.memory = 7\nshell.memory = 1/6", "shell", |shell| {
         shell.memory = share(1, 6)
     });
-    check_one("shell.time = 7\nshell.time = 120", "shell", |shell| {
-        shell.time = Some(120);
+    check_one("shell.time = 7\nshell.time = 117", "shell", |shell| {
+        shell.time = Some(117);
     });
     check_one(
         "keyboard.ports = 0-1\nkeyboard.ports = 0x60-0x64",
@@ -296,7 +296,7 @@ fn if_the_shares_are_too_many_none_counts() {
     let (programs, mistakes) = read_system(file);
     let mut expected = table();
     expected[0].memory = pages(600);
-    expected[5].priority = 51;
+    expected[6].priority = 51;
     assert_eq!(
         (programs, mistakes),
         (expected, vec![too_many(1), too_many(2)])
@@ -312,7 +312,7 @@ fn if_the_shares_are_too_many_none_counts() {
 #[test]
 fn time() {
     check_one("shell.time = 1", "shell", |shell| shell.time = Some(1));
-    check_one("shell.time = 0x78", "shell", |shell| shell.time = Some(120));
+    check_one("shell.time = 0x75", "shell", |shell| shell.time = Some(117));
     check_wrong("log.time", &["", "0", "1001", "-1", "1/2", "12.5", "5 %"]);
     // Up to 8 drivers share it, and each of them needs something.
     check_one("usb.time = 8", "usb", |usb| usb.time = Some(8));
@@ -332,7 +332,7 @@ fn if_the_time_is_too_much_no_amount_counts() {
     for file in [
         "power.time = 1",
         "log.time = 31",
-        "shell.time = 121",
+        "shell.time = 118",
         "terminal.time = 26",
     ] {
         let (programs, mistakes) = read_system(file.as_bytes());
@@ -340,8 +340,8 @@ fn if_the_time_is_too_much_no_amount_counts() {
     }
     // Each of the four counts.
     for (file, fits) in [
-        ("shell.time = 119\npower.time = 4", true),
-        ("shell.time = 119\npower.time = 5", false),
+        ("shell.time = 116\npower.time = 4", true),
+        ("shell.time = 116\npower.time = 5", false),
         ("terminal.time = 26\nfiles.time = 66", true),
         ("terminal.time = 26\nfiles.time = 67", false),
     ] {
@@ -357,7 +357,7 @@ fn if_the_time_is_too_much_no_amount_counts() {
     let (programs, mistakes) = read_system(file);
     let mut expected = table();
     expected[0].memory = pages(600);
-    expected[5].priority = 51;
+    expected[6].priority = 51;
     assert_eq!(
         (programs, mistakes),
         (expected, vec![too_much(1), too_much(3)])
@@ -403,6 +403,12 @@ fn a_priority_that_breaks_the_order_does_not_count() {
         "disk.priority = 56",
         // Its servers are `keyboard` and `clock`, with 56.
         "usb.priority = 56",
+        // These two have `stick` as a server, with 55.
+        "usb.priority = 55",
+        "files.priority = 55",
+        // Its server `clock` has 56, and its client `usb` 54.
+        "stick.priority = 56",
+        "stick.priority = 54",
     ] {
         let (programs, mistakes) = read_system(file.as_bytes());
         assert_eq!((programs, mistakes), (table(), vec![wrong(1)]), "{file}");
@@ -429,7 +435,7 @@ fn a_wrong_order_leaves_other_priorities_alone() {
     // `log` is too low for everybody. The others are right without it.
     let (programs, mistakes) = read_system(b"shell.priority = 30\nlog.priority = 35");
     let mut expected = table();
-    expected[11].priority = 30;
+    expected[12].priority = 30;
     assert_eq!((programs, mistakes), (expected, vec![wrong(2)]));
     // If two of the file do not fit together, both do not count.
     let (programs, mistakes) = read_system(b"files.priority = 45\nshell.priority = 45");

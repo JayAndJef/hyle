@@ -10,7 +10,7 @@
   - PS/2. In most laptops, the one built in is of this kind.
   - [USB](#a-usb-keyboard), at a computer from about 2015 or later.
 
-**Hyle does not write to your disks,** unless one has [a partition with Hyle's own mark](../spec/partitions.md). It does not make one by itself. Without one, files in `/home` lie in RAM, and are gone when you switch off.
+**Hyle does not write to the disks in your computer,** unless one has [a partition with Hyle's own mark](../spec/partitions.md). It does not make one by itself. Without one, files in `/home` lie in RAM, and are gone when you switch off.
 
 ## Install it
 
@@ -26,7 +26,7 @@ This builds a folder with the bootloader, the kernel and all programs. It change
 
 | Works | Does not work |
 |---|---|
-| Keyboards in any port, also behind a hub | Mice, sticks and all other devices |
+| Keyboards in any port, also behind a hub | Mice and all other devices, except for [sticks](#a-usb-stick) |
 | Plugging one in or out while Hyle runs | The lights for Caps Lock, and keys for the volume |
 | Up to 8 USB controllers that speak xHCI | Controllers of the older kinds. Some computers from about 2012 to 2014 connect their ports to these |
 
@@ -36,6 +36,28 @@ This builds a folder with the bootloader, the kernel and all programs. It change
 2. Run `cargo xtask laptop` again, and copy the folder as before.
 
 Hyle then touches no USB controller. Whether the firmware imitates a keyboard, and how well, is up to the firmware.
+
+## A USB stick
+
+**No real stick has been tried yet.** So use one whose files you also have somewhere else.
+
+While a stick is plugged in, its files are in the folder `/usb`. Without one, there is no such folder. The programs [`stick`](../spec/stick.md) and `usb` do the work.
+
+| Works | Does not work |
+|---|---|
+| The file system FAT, which most small sticks have when they are bought | exFAT, which many sticks with more than 32 GB have, and NTFS |
+| One stick at a time | A second one. Hyle ignores it until you pull it out and plug it in again |
+| Reading, writing and removing files, and making folders | Making a new file system, repairing one, and keeping `/home` on a stick |
+
+**When you can pull it out:** as soon as the last program that has written to it has ended. Its data is on the stick then. If you wait one second more, the stick is also marked as clean. Otherwise another computer may offer to check it, but nothing is lost.
+
+**If you pull it out while a program writes,** that file can be incomplete. The other files usually stay as they are, but that is not certain.
+
+**Example:** `cp notes /usb` copies a file to the stick. When the shell shows its next line, count to two, and pull the stick out.
+
+If `/usb` does not appear, type `log`. The lines that begin with `stick:` say why.
+
+With `usb.interrupts = none`, as above, there are no sticks either.
 
 ## What you see
 

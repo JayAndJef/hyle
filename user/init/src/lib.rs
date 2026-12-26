@@ -634,6 +634,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             }
             let result = match program {
                 Program::Disk => self.start_disk(),
+                Program::Stick => self.start_stick(),
                 Program::Usb(number) => self.start_usb(number),
                 _ => self.start(program),
             };
@@ -729,7 +730,11 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             let is_limited = own_file == Driver::Virtio.file() && self.devices.is_limited();
             let limited = is_limited.then_some("limited=yes");
             let words = [own_file].into_iter().chain(words).chain(limited);
-            let argument = self.root.give_words(&loaded, &streams, words)?;
+            let argument = match program {
+                // It expects no start page.
+                Program::Stick => 0,
+                _ => self.root.give_words(&loaded, &streams, words)?,
+            };
             self.root.begin(number, loaded.start, argument)
         });
         if let Err(failure) = result {
@@ -751,15 +756,17 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     }
 
     /// Returns how much of the processor's time a program gets, in thousandths. Without a USB
-    /// controller, the shells share the part of its driver.
+    /// controller, the shells share the part of its driver, and that of `stick`.
     fn time(&self, program: Program) -> Option<u64> {
         let time = self.resources(program)?.time?;
         Some(match program {
             Program::Usb(_) => self.part_of_usb(time),
             Program::Shell(_) if self.usb.count() == 0 => {
-                let usb = self.resources(Program::Usb(UsbNumber::FIRST));
-                let usb = usb.and_then(|entry| entry.time).unwrap_or(0);
-                time.saturating_add(usb / SHELLS)
+                let unused = [Program::Stick, Program::Usb(UsbNumber::FIRST)];
+                let unused = unused
+                    .into_iter()
+                    .filter_map(|one| self.resources(one)?.time);
+                time.saturating_add(unused.sum::<u64>() / SHELLS)
             }
             _ => time,
         })
@@ -791,7 +798,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             words.cloned().unwrap_or_default()
         };
         Ok(match program {
-            Program::Log | Program::Clock | Program::Pipes => Vec::new(),
+            Program::Log | Program::Clock | Program::Stick | Program::Pipes => Vec::new(),
             Program::Power => {
                 let Some(power_off) = self.power_off else {
                     return Ok(Vec::new());
@@ -1051,7 +1058,11 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             Program::Screen => link.ask(&screen::Request::Describe).is_ok(),
             Program::Terminal(_) => link.ask(&terminal::Request::Describe).is_ok(),
             // Nobody waits for these.
-            Program::Usb(_) | Program::Pipes | Program::Power | Program::Shell(_) => false,
+            Program::Stick
+            | Program::Usb(_)
+            | Program::Pipes
+            | Program::Power
+            | Program::Shell(_) => false,
         }
     }
 

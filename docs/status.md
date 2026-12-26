@@ -66,7 +66,8 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - A shell that ends at once without a crash is started again without limit.
 - **Switching off** works only on computers that name the numbers for it in [a simple form](spec/abi.md#switching-off). The kernel does not run the program of the firmware. On all others, you hold the power button.
 - If a server or `init` waits for ever before the shell appears, the screen shows only the last line of the kernel.
-- **USB keyboards work only in QEMU so far.** [The driver](spec/usb.md) follows the public specifications, but nobody has tried it with a real controller. It knows only controllers with xHCI, and no other USB devices. There are [six layouts](spec/settings.md#settings-of-the-user) for all keyboards.
+- **USB keyboards work only in QEMU so far.** [The driver](spec/usb.md) follows the public specifications, but nobody has tried it with a real controller. It knows only controllers with xHCI, and besides keyboards only [sticks](spec/stick.md). There are [six layouts](spec/settings.md#settings-of-the-user) for all keyboards.
+- **Nobody has tried a real USB stick.** Only one at a time works, only with the file system FAT, and its files are in `/usb`.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
 - [A disk with very many gaps](design/disk-files.md#what-it-costs) holds up all who use `files` for seconds at a time.
