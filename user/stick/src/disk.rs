@@ -19,6 +19,9 @@ const READY_STEP: u32 = 100;
 /// How often a command is tried if nobody knows how it has ended.
 const ATTEMPTS: u32 = 2;
 
+/// How often in a row a stick may refuse the command for its cache in a way that needs a reset.
+const MOST_REFUSALS: u32 = 2;
+
 /// How often a stick may say about one command that somebody has reset it. A real one says so
 /// once.
 const MOST_RESETS: u32 = 8;
@@ -266,18 +269,26 @@ impl<L: Line> Disk<L> {
             return Ok(());
         }
         let command = Command::SYNCHRONIZE_CACHE;
-        let result = match self.attempt(&command, &mut Data::None) {
-            Err(Failed::Broken(Trouble::NoAnswer)) => {
-                // Some sticks never answer. They count like those that do not know the command.
-                self.recover()?;
-                Err(Failed::Unknown)
+        let mut result = self.attempt(&command, &mut Data::None);
+        let mut refusals = 0_u32;
+        for is_last in [false, true] {
+            let Err(Failed::Broken(trouble)) = result else {
+                break;
+            };
+            refusals = refusals.saturating_add(u32::from(is_refusal(trouble)));
+            let is_known = trouble != Trouble::NoAnswer && refusals < MOST_REFUSALS;
+            if is_known && is_last {
+                break;
             }
-            Err(Failed::Broken(_)) => {
-                self.recover()?;
-                self.attempt(&command, &mut Data::None)
+            self.recover()?;
+            if !is_known {
+                // Some sticks never answer, and others refuse it like something that is no command
+                // at all. They count like those that say that they do not know it.
+                result = Err(Failed::Unknown);
+                break;
             }
-            result => result,
-        };
+            result = self.attempt(&command, &mut Data::None);
+        }
         match result {
             Ok(_) => Ok(()),
             Err(Failed::Unknown) => {
@@ -356,6 +367,12 @@ impl<L: Line> Disk<L> {
             Err(Failed::Broken(Trouble::NoReset))
         }
     }
+}
+
+/// Returns whether a device has refused a command in a way that needs a reset. An error on the line
+/// says nothing about the command, and neither does a status that could be of another one.
+const fn is_refusal(trouble: Trouble) -> bool {
+    matches!(trouble, Trouble::Stalls | Trouble::LostStep)
 }
 
 /// Turns a failure of the transport into one of the command.

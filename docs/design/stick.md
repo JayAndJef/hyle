@@ -97,7 +97,8 @@ So before a job does anything, `names` reads the folder itself. It chooses the e
 
 ## When something fails
 
-- **The transport** knows three results: the command has worked, it has failed, or both sides have lost step. In the last case `disk` resets the stick and tries once more.
+- **The transport** knows three results: the command has worked, it has failed, or both sides have lost step. In the last case `disk` resets the stick and tries once more. A status above 1 means that too.
+- **The command for the cache** is the only one that a stick may refuse. If it says that it does not know it, does not answer, or has to be reset twice in a row, it never gets it again.
 - **`sectors` keeps a failure.** The library tries some things again after an error, and even writes while it is dropped. As long as the failure is there, nothing reaches the stick.
 - **After a failed write, the library begins anew,** because the numbers that it has in RAM can be wrong. The mark "in use" then stays on the stick, so another computer offers a check.
 - **After the end of a device,** `work` waits for the next one. The driver gets the signal "forget", unless the device was pulled out.
