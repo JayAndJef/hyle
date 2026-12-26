@@ -17,6 +17,9 @@ const CYCLE: u32 = 1;
 /// meaning of the cycle bit (section 6.4.4.1).
 const LINK: u32 = 6 << 10 | 1 << 1;
 
+/// The type of a command that does nothing (section 6.4.3.1).
+const NOTHING: u32 = 23 << 10;
+
 /// An entry. The cycle bit does not count.
 pub(crate) type Entry = [u32; 4];
 
@@ -62,6 +65,23 @@ impl Ring {
     /// controller wants it so for each kind of ring (sections 5.4.5, 6.2.3 and 6.4.3.9).
     pub(crate) fn position(&self, ram: &Ram) -> u64 {
         ram.address(self.frame, self.place(self.next)) | u64::from(self.cycle)
+    }
+
+    /// Returns where it starts, for the controller. That is a multiple of 64.
+    pub(crate) fn address(&self, ram: &Ram) -> u64 {
+        ram.address(self.frame, self.start)
+    }
+
+    /// Makes the last entry a command that does nothing. The ring stands still, so it belongs to
+    /// the driver (section 4.6.1.1).
+    pub(crate) fn cancel_last(&self, ram: &Ram) {
+        let (number, cycle) = match self.next.checked_sub(1) {
+            Some(number) => (number, self.cycle),
+            None => (self.size - 1, !self.cycle),
+        };
+        let command = [0, 0, 0, NOTHING | u32::from(cycle)];
+        ram.write_all(self.frame, self.place(number), &command);
+        ram.keep_order();
     }
 
     /// Writes a job of 1 to 3 entries, and returns the address of each. The controller can begin

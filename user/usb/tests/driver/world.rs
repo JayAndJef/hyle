@@ -1,0 +1,460 @@
+//! Everything around the driver: time, a clock, the keyboard server, the log, and the controller
+//! on paper. The program is on paper too: it calls the driver as `src/bin/server.rs` does.
+
+use std::cell::{RefCell, RefMut};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::rc::Rc;
+
+use protocol::memory::{DeviceAddress, Limit};
+use protocol::pci::{Place, Setting};
+use protocol::programs::{Priority, StartAddress};
+use protocol::{Error, Failure, ProgramNumber};
+use runtime::root::Root;
+use runtime::stand_in::root::RootStandIn;
+use runtime::stand_in::{Client, StandIn};
+use usb::{End, Hardware, Page, Settings, Signals, Usb, start};
+
+use crate::bus::Device;
+use crate::paper::{Build, MESSAGE, Paper};
+
+type Calls = Client<'static, RootStandIn>;
+
+/// The number of the interrupt.
+pub const INTERRUPT: u64 = 131;
+
+/// Something that happens at a certain time, also while the driver works.
+type Event = Box<dyn FnOnce(&mut World)>;
+
+pub struct World {
+    pub root: &'static StandIn<RootStandIn>,
+    /// The number of the program.
+    pub driver: ProgramNumber,
+    pub paper: Paper,
+    /// The time, in microseconds.
+    pub now: u64,
+    /// How much time each access to a register takes.
+    pub tick: u64,
+    pub has_clock: bool,
+    alarm: Option<u64>,
+    /// How often an alarm was set.
+    pub alarms: usize,
+    signals: Signals,
+    /// The number of the keyboard server that runs.
+    pub keyboard: Option<u64>,
+    /// The one to which the driver is connected.
+    connected: Option<u64>,
+    /// How many servers there have been.
+    keyboards: u64,
+    /// What the server answers instead of success.
+    pub refusal: Option<Failure>,
+    /// Every key that has arrived, with its time.
+    pub keys: Vec<(u64, u8, bool)>,
+    pub log: Vec<(u64, String)>,
+    mapped: BTreeSet<u64>,
+    /// What the driver does not get.
+    pub has_pci: bool,
+    pub has_registers: bool,
+    pub message: Result<(u64, u64), Failure>,
+    pub switch_on: Result<(), Failure>,
+    pub interrupt: Result<(), abi::Error>,
+    has_interrupt: bool,
+    events: BTreeMap<(u64, u64), Event>,
+    count: u64,
+}
+
+/// The world, for everybody who needs it.
+#[derive(Clone)]
+pub struct Shared(Rc<RefCell<World>>);
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Shared")
+    }
+}
+
+impl World {
+    /// Returns when something happens next.
+    fn due(&self) -> Option<u64> {
+        let event = self.events.keys().next().map(|(due, _)| *due);
+        let dues = [self.paper.due(), self.alarm, event];
+        dues.into_iter().flatten().min()
+    }
+
+    /// Lets time pass until then.
+    fn pass_to(&mut self, end: u64) {
+        while let Some(due) = self.due()
+            && due <= end
+        {
+            self.now = self.now.max(due);
+            self.paper.pass_to(self.now);
+            if self.alarm.is_some_and(|alarm| alarm <= self.now) {
+                self.alarm = None;
+                self.signals.alarm = true;
+            }
+            if let Some(entry) = self.events.first_entry()
+                && entry.key().0 <= self.now
+            {
+                entry.remove()(self);
+            }
+        }
+        self.now = self.now.max(end);
+        self.paper.pass_to(self.now);
+    }
+
+    /// Lets something happen after so many microseconds.
+    pub fn after(&mut self, time: u64, event: impl FnOnce(&mut Self) + 'static) {
+        self.count += 1;
+        let key = (self.now + time, self.count);
+        self.events.insert(key, Box::new(event));
+    }
+
+    pub fn end_clock(&mut self) {
+        if std::mem::take(&mut self.has_clock) {
+            self.alarm = None;
+            self.signals.clock_ended = true;
+        }
+    }
+
+    pub fn start_keyboard(&mut self) {
+        self.keyboards += 1;
+        self.keyboard = Some(self.keyboards);
+    }
+
+    /// Takes the reasons to wake the program, if there are any.
+    fn take_signals(&mut self) -> Option<Signals> {
+        let mut signals = std::mem::take(&mut self.signals);
+        signals.interrupt = std::mem::take(&mut self.paper.interrupts) != 0;
+        assert!(!signals.interrupt || self.has_interrupt);
+        (signals != Signals::default()).then_some(signals)
+    }
+}
+
+impl Shared {
+    pub fn get(&self) -> RefMut<'_, World> {
+        self.0.borrow_mut()
+    }
+
+    fn tick(&self) -> RefMut<'_, World> {
+        let mut world = self.get();
+        let end = world.now + world.tick;
+        world.pass_to(end);
+        world
+    }
+}
+
+impl Hardware for Shared {
+    type Page = PaperPage;
+
+    fn setting(&mut self, setting: Setting) -> Option<u32> {
+        let world = self.get();
+        let first = usize::from(setting.first());
+        let last = first + usize::from(setting.width().bytes());
+        let bytes = world.paper.settings[first..last].iter().rev();
+        let value = bytes.fold(0, |value, byte| value << 8 | u32::from(*byte));
+        world.has_pci.then_some(value)
+    }
+
+    fn map(&mut self, address: DeviceAddress) -> Option<PaperPage> {
+        let address = address.get();
+        assert_eq!(address % 4_096, 0);
+        let mut world = self.get();
+        if !world.paper.has(address) || !world.has_registers {
+            return None;
+        }
+        assert!(world.mapped.insert(address), "a Page is mapped only once");
+        drop(world);
+        Some(PaperPage {
+            world: self.clone(),
+            address,
+        })
+    }
+
+    fn message(&mut self, interrupt: u64) -> Result<(u64, u64), Failure> {
+        assert_eq!(interrupt, INTERRUPT);
+        self.get().message
+    }
+
+    fn switch_on(&mut self, address: u64, value: u16) -> Result<(), Failure> {
+        let mut world = self.get();
+        world.switch_on?;
+        let paper = &mut world.paper;
+        assert!(paper.resets > 0, "it could still use old addresses");
+        paper.is_on = true;
+        if address == 0 {
+            assert!(paper.build.has_table && value == 0);
+        } else {
+            assert!(paper.build.has_message);
+            assert_eq!((address, value.into()), MESSAGE);
+            paper.own_message = Some((address, value));
+        }
+        Ok(())
+    }
+
+    fn connect_interrupt(&mut self, interrupt: u64) -> Result<(), abi::Error> {
+        assert_eq!(interrupt, INTERRUPT);
+        let mut world = self.get();
+        world.has_interrupt = world.interrupt.is_ok();
+        world.interrupt
+    }
+
+    fn now(&mut self) -> u64 {
+        self.tick().now
+    }
+
+    fn pause(&mut self, milliseconds: u32) {
+        let mut world = self.get();
+        assert!(!world.has_interrupt || world.paper.count_slots() == 0);
+        let end = world.now + 1_000 * u64::from(milliseconds);
+        world.pass_to(end);
+    }
+
+    fn set_alarm(&mut self, milliseconds: u32) -> bool {
+        let mut world = self.get();
+        world.alarms += 1;
+        let due = world.now + 1_000 * u64::from(milliseconds);
+        world.alarm = (milliseconds != 0 && world.has_clock).then_some(due);
+        world.has_clock
+    }
+
+    fn log(&mut self, line: fmt::Arguments<'_>) {
+        let mut world = self.get();
+        let line = (world.now, line.to_string());
+        assert!(line.1.bytes().all(|byte| (b' '..=b'~').contains(&byte)));
+        world.log.push(line);
+    }
+
+    fn connect_keyboard(&mut self) -> Result<(), Failure> {
+        let mut world = self.get();
+        world.connected = world.keyboard;
+        world.connected.map(drop).ok_or(Error::NotFound.into())
+    }
+
+    fn key(&mut self, usage: u8, is_down: bool) -> Result<(), Failure> {
+        let mut world = self.get();
+        if world.connected.is_none() || world.connected != world.keyboard {
+            return Err(Error::Gone.into());
+        }
+        if let Some(refusal) = world.refusal {
+            return Err(refusal);
+        }
+        let key = (world.now, usage, is_down);
+        world.keys.push(key);
+        Ok(())
+    }
+}
+
+/// A Page with registers.
+pub struct PaperPage {
+    world: Shared,
+    address: u64,
+}
+
+impl fmt::Debug for PaperPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PaperPage({:#x})", self.address)
+    }
+}
+
+impl Page for PaperPage {
+    fn read(&self, place: u16) -> u32 {
+        assert!(place < 4_096 && place.is_multiple_of(4));
+        let address = self.address + u64::from(place);
+        self.world.tick().paper.read(address)
+    }
+
+    fn write(&self, place: u16, value: u32) {
+        assert!(place < 4_096 && place.is_multiple_of(4));
+        let address = self.address + u64::from(place);
+        self.world.tick().paper.write(address, value);
+    }
+}
+
+/// The program with its driver.
+pub struct Computer {
+    pub world: Shared,
+    pub usb: Usb<Shared, Calls>,
+    /// How the program has ended.
+    pub end: Option<End>,
+    /// How often the driver was called, and when it was the last time.
+    pub calls: usize,
+    last_call: u64,
+}
+
+/// Makes a world, and starts the driver in it. Returns the world too if the program ends.
+pub fn try_start(
+    build: Build,
+    settings: Settings,
+    change: impl FnOnce(&mut World),
+) -> (Shared, Result<Computer, End>) {
+    let root: &'static _ = Box::leak(Box::new(StandIn::root()));
+    let init = Root::with_calls(root.client(1));
+    // As `init` does it.
+    let limit = Limit::new(400).unwrap();
+    let driver = init
+        .create(limit, Priority::new(5).unwrap(), false)
+        .unwrap();
+    init.give_device(driver, Place(24)).unwrap();
+    init.begin(driver, StartAddress::new(0x40_0000).unwrap(), 0)
+        .unwrap();
+    let mut world = World {
+        root,
+        driver,
+        paper: Paper::new(root, build),
+        now: 77,
+        tick: 1,
+        has_clock: true,
+        alarm: None,
+        alarms: 0,
+        signals: Signals::default(),
+        keyboard: None,
+        connected: None,
+        keyboards: 0,
+        refusal: None,
+        keys: Vec::new(),
+        log: Vec::new(),
+        mapped: BTreeSet::new(),
+        has_pci: true,
+        has_registers: true,
+        message: Ok(MESSAGE),
+        switch_on: Ok(()),
+        interrupt: Ok(()),
+        has_interrupt: false,
+        events: BTreeMap::new(),
+        count: 0,
+    };
+    world.paper.now = world.now;
+    world.start_keyboard();
+    change(&mut world);
+    let world = Shared(Rc::new(RefCell::new(world)));
+    let calls = Root::with_calls(root.client(driver.get()));
+    let usb = start(calls, world.clone(), &settings);
+    let computer = usb.map(|usb| Computer {
+        world: world.clone(),
+        usb,
+        end: None,
+        calls: 0,
+        last_call: 0,
+    });
+    (world, computer)
+}
+
+/// The settings that `init` gives the program.
+pub const SETTINGS: Settings = Settings {
+    interrupt: Some(INTERRUPT),
+    number: 1,
+    reset: false,
+};
+
+impl Computer {
+    pub fn new(build: Build) -> Self {
+        Self::with(build, |_| {})
+    }
+
+    /// The same, after a change to the world.
+    pub fn with(build: Build, change: impl FnOnce(&mut World)) -> Self {
+        let (world, computer) = try_start(build, SETTINGS, change);
+        computer.unwrap_or_else(|end| panic!("{end:?}: {:?}", world.get().log))
+    }
+
+    /// Lets so many milliseconds pass.
+    pub fn wait(&mut self, milliseconds: u64) {
+        let end = self.world.get().now + 1_000 * milliseconds;
+        let mut calls = (0, 0);
+        while self.end.is_none() {
+            let mut world = self.world.get();
+            let signals = world.take_signals();
+            let now = world.now;
+            if signals.is_none() {
+                let due = world.due();
+                // Without a clock, the program looks for one again and again.
+                let look = self.usb.misses_clock();
+                let look = look.then_some((self.last_call + 20_000).max(now));
+                let next = due.into_iter().chain(look).min();
+                let next = next.unwrap_or(u64::MAX);
+                if next > end {
+                    world.pass_to(end);
+                    if world.signals == Signals::default() && world.paper.interrupts == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                world.pass_to(next);
+                if look != Some(next) {
+                    continue;
+                }
+            }
+            drop(world);
+            calls = if calls.0 == now {
+                (now, calls.1 + 1)
+            } else {
+                (now, 0)
+            };
+            assert!(calls.1 < 100, "the driver does not come to rest");
+            self.handle(signals.unwrap_or_default());
+        }
+    }
+
+    /// Lets time pass without calling the driver, as if the program did not get the processor.
+    pub fn sleep(&mut self, milliseconds: u64) {
+        let mut world = self.world.get();
+        let end = world.now + 1_000 * milliseconds;
+        world.pass_to(end);
+    }
+
+    pub fn handle(&mut self, signals: Signals) {
+        self.calls += 1;
+        self.last_call = self.world.get().now;
+        self.end = self.usb.handle(signals).err();
+        self.world.get().paper.check();
+    }
+
+    pub fn plug(&mut self, way: &[u8], device: Device) {
+        let mut world = self.world.get();
+        assert!(world.paper.plug(way, Some(device)).is_none());
+    }
+
+    pub fn pull(&mut self, way: &[u8]) {
+        let mut world = self.world.get();
+        assert!(world.paper.plug(way, None).is_some());
+    }
+
+    /// Lets a keyboard send this report.
+    pub fn press(&mut self, way: &[u8], report: [u8; 8]) {
+        self.report(way, &report);
+    }
+
+    pub fn report(&mut self, way: &[u8], report: &[u8]) {
+        let mut world = self.world.get();
+        let device = world.paper.device(way).unwrap();
+        device.reports.push_back(report.to_vec());
+    }
+
+    /// Returns the keys that have arrived since the last call.
+    pub fn keys(&mut self) -> Vec<(u8, bool)> {
+        let keys = std::mem::take(&mut self.world.get().keys);
+        let keys = keys.into_iter();
+        keys.map(|(_, usage, is_down)| (usage, is_down)).collect()
+    }
+
+    /// Returns the lines of the log since the last call.
+    pub fn log(&mut self) -> Vec<String> {
+        let log = std::mem::take(&mut self.world.get().log);
+        log.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// Checks that this keyboard works.
+    #[track_caller]
+    pub fn try_keyboard(&mut self, way: &[u8]) {
+        self.keys();
+        self.press(way, [0, 0, 0x1d, 0, 0, 0, 0, 0]);
+        self.press(way, [0; 8]);
+        self.wait(100);
+        assert_eq!(
+            self.keys(),
+            [(0x1d, true), (0x1d, false)],
+            "{:?}",
+            self.log()
+        );
+    }
+}

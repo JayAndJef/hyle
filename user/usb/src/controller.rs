@@ -515,15 +515,12 @@ impl<P: Page> Controller<P> {
         self.registers.write(address, target.into());
     }
 
-    /// Tells the controller to give up the command that is in progress (section 4.6.1.2).
-    pub(crate) fn abort(&self) {
-        // The address counts only while the ring stands still.
-        self.write_long(COMMAND_RING, ABORT.into());
-    }
-
-    /// Tells the controller where it must go on with commands. The ring stands still.
-    pub(crate) fn go_on_at(&self, position: u64) {
-        self.write_long(COMMAND_RING, position);
+    /// Tells the controller to give up the command that is in progress (section 4.6.1.2). `ring` is
+    /// where the ring starts.
+    pub(crate) fn abort(&self, ring: u64) {
+        // The address counts only while the ring stands still (section 5.4.5). But it can stop
+        // between the two halves of this write. Then the higher half counts, and must be right.
+        self.write_long(COMMAND_RING, ring | u64::from(ABORT));
     }
 
     /// Makes an entry of the table for messages reachable (section 5.2.8.3).

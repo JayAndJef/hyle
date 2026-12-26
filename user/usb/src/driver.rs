@@ -520,9 +520,9 @@ impl<H: Hardware, C> Usb<H, C> {
             if !command.is_aborted {
                 return Ok(());
             }
-            // Whatever the controller has not begun must not run later, with other contents of the
-            // RAM that it names.
-            self.controller.go_on_at(self.commands.position(&self.ram));
+            // If the controller has not begun with it, it would do that later, with other contents
+            // of the RAM that the command names.
+            self.commands.cancel_last(&self.ram);
             let command = *command;
             self.command = None;
             if command.is_over {
@@ -596,8 +596,12 @@ impl<H: Hardware, C> Usb<H, C> {
             Order::Reset(side) | Order::Stop(side) => {
                 let next = place.after_stop(side);
                 if !place.pipe(side).has_stopped(result, next) {
-                    place.pipe(side).flow = Flow::Move;
                     place.is_broken = true;
+                    // The hub must forget the request in any case. The rest is of no use any more.
+                    place.pipe(side).flow = match next {
+                        Flow::Forget => next,
+                        _ => Flow::Move,
+                    };
                 }
                 return Ok(());
             }
@@ -668,7 +672,7 @@ impl<H: Hardware, C> Usb<H, C> {
         if command.is_aborted {
             return Err(Trouble::Hangs);
         }
-        self.controller.abort();
+        self.controller.abort(self.commands.address(&self.ram));
         self.command = Some(Command {
             timer: Timer::new(now, ABORT_TIME),
             is_aborted: true,
