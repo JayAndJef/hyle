@@ -91,13 +91,142 @@ fn the_first_partition_with_a_file_system_counts() {
     let right = (6, 64, 2_880);
     for entries in [
         // Another type, an empty one, one without a file system, and one that is outside.
-        [(0x82, 1, 10), (0, 0, 0), (0x83, 2, 10), right],
+        [(0x82, 1, 10), (0, 0, 0), (0x83, 20, 10), right],
         [(6, 5_000, 10), (6, 64, 0), (6, 0, 64), right],
-        [(6, u32::MAX, u32::MAX), right, (6, 65, 1), (0, 0, 0)],
+        [(6, u32::MAX, u32::MAX), right, (6, 3_000, 1), (0, 0, 0)],
     ] {
         let log = log_of(with_entries(&entries));
         assert!(log[0].starts_with("stick: /usb is a stick"), "{log:?}");
     }
+}
+
+#[test]
+fn partitions_in_an_mbr_must_not_share_sectors() {
+    let shared = "two of its partitions share sectors";
+    let right = (6, 64, 2_880);
+    let end = 64 + 2_880;
+    for other in [
+        // One sector at each end, or in the middle.
+        (6, end - 1, 1),
+        (6, 63, 2),
+        (6, 64, 1),
+        (0x83, 1_000, 10),
+        // It covers the right one, and also the table, or all sectors that have a number.
+        (7, 1, 3_000),
+        (0x17, 0, 3_000),
+        (0xef, 10, u32::MAX),
+        // It is not on the stick, apart from its first sector.
+        (6, end - 1, 1_000_000),
+        // The same one twice, and types that mean nothing to Hyle.
+        right,
+        (0xff, 100, 100),
+        (0x80, 100, 100),
+        // An extended one contains others, but none of the first four.
+        (5, 1_000, 10),
+        (0x0f, 10, 3_000),
+        (0x85, end - 1, 50),
+    ] {
+        let none = (0, 0, 0);
+        for entries in [
+            [right, other, none, none],
+            [other, none, none, right],
+            [none, (7, 5_000, 10), right, other],
+        ] {
+            assert_refused(with_entries(&entries), shared);
+        }
+    }
+    // Two others share sectors, and not the one for Hyle.
+    assert_refused(
+        with_entries(&[right, (7, 2_950, 10), (5, 2_959, 1)]),
+        shared,
+    );
+}
+
+#[test]
+fn some_entries_in_an_mbr_cover_nothing() {
+    let right = (6, 64, 2_880);
+    let end = 64 + 2_880;
+    for entries in [
+        // Type 0 means "empty", whatever else is there.
+        [(0, 64, 2_880), right, (0, 0, u32::MAX), (0, 1_000, 1)],
+        // These have no sectors.
+        [(7, 1_000, 0), right, (5, 64, 0), (6, 0, 0)],
+        // Those next to it.
+        [(5, 1, 63), (0x83, end, 100), right, (0, 0, 0)],
+    ] {
+        let mut table = Table::new(with_entries(&entries));
+        table.job(make("a"));
+        assert!(table.run_one().is_ok(), "{:?}", table.log);
+    }
+}
+
+#[test]
+fn the_reason_is_not_a_table_without_sense() {
+    // The first sector of NTFS has a program and text where the entries would be.
+    let mut stick = Stick::new(image::junk(512 * 100), 512, 0..0);
+    stick.bytes[446..510].fill(0xf4);
+    stick.bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let mut table = Table::new(stick);
+    assert!(table.run().is_empty());
+    assert!(!table.log[0].contains("share"), "{:?}", table.log);
+}
+
+#[test]
+fn partitions_in_a_gpt_must_not_share_sectors() {
+    // `sfdisk` makes no such table. So this changes a good one, with its checksums.
+    let shared = "two of its partitions share sectors";
+    let good = in_gpt("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
+    // The one for EFI has the sectors 100 to 299.
+    for (last, reason) in [
+        (299_u64, None),
+        (300, Some(shared)),
+        (u64::MAX, Some(shared)),
+        (
+            99,
+            Some("it has a wrong table: a partition ends before it begins"),
+        ),
+    ] {
+        let mut stick = Stick::new(good.bytes.clone(), 512, 300..3_180);
+        stick.bytes[1_024 + 40..1_024 + 48].copy_from_slice(&last.to_le_bytes());
+        let list = checksum(&stick.bytes[1_024..1_024 + 128 * 128]);
+        stick.bytes[512 + 88..512 + 92].copy_from_slice(&list.to_le_bytes());
+        stick.bytes[512 + 16..512 + 20].fill(0);
+        let header = checksum(&stick.bytes[512..512 + 92]);
+        stick.bytes[512 + 16..512 + 20].copy_from_slice(&header.to_le_bytes());
+        match reason {
+            Some(reason) => assert_refused(stick, reason),
+            None => assert!(log_of(stick)[0].starts_with("stick: /usb is a stick")),
+        }
+    }
+}
+
+#[test]
+fn a_partition_behind_the_last_usable_sector_does_not_count() {
+    let good = in_gpt("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
+    // The one with the file system has the sectors 300 to 3,179.
+    for (last_usable, is_right) in [(3_179_u64, true), (3_178, false)] {
+        let mut stick = Stick::new(good.bytes.clone(), 512, 300..3_180);
+        stick.bytes[512 + 48..512 + 56].copy_from_slice(&last_usable.to_le_bytes());
+        stick.bytes[512 + 16..512 + 20].fill(0);
+        let header = checksum(&stick.bytes[512..512 + 92]);
+        stick.bytes[512 + 16..512 + 20].copy_from_slice(&header.to_le_bytes());
+        if is_right {
+            assert!(log_of(stick)[0].starts_with("stick: /usb is a stick"));
+        } else {
+            assert_refused(stick, NO_FILE_SYSTEM);
+        }
+    }
+}
+
+/// The checksum of a GPT, which is CRC-32.
+fn checksum(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |mut sum, byte| {
+        sum ^= u32::from(*byte);
+        for _ in 0..8 {
+            sum = (sum >> 1) ^ (0xedb8_8320 * (sum & 1));
+        }
+        sum
+    })
 }
 
 #[test]

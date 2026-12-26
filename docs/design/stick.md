@@ -85,6 +85,7 @@ This is the same idea as [for NVMe](nvme.md#no-write-leaves-the-partition):
 - Only `command.rs` can build a command, because its fields are private.
 - `Command::write` is the only function there that builds a write, and it needs a value of the type `Borders`. It refuses sectors outside of them.
 - `Borders::find` is the only way to such a value. It has read the first sector of a file system before it returns one. The borders are the smaller one of the partition and of what this sector says.
+- If two partitions share sectors, there are no borders. In a table of the kind MBR, an entry counts if its type is not 0 and it has sectors. An extended partition counts as a whole, because the partitions in it belong there. A GPT also does not count if a partition ends before it begins.
 
 The stick on paper stops a test at the first write to a sector outside of the file system. A test with many random jobs also compares every byte around it.
 

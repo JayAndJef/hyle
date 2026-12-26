@@ -16,7 +16,7 @@ pub enum Wanted {
     BootDisk(Id),
 }
 
-/// A partition of a disk. One from [`find`] is one that Hyle may use.
+/// The partition of a disk that Hyle may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition {
     /// The number of the disk.
@@ -107,18 +107,35 @@ pub fn find<S: Sectors>(disk: &mut S, wanted: Wanted) -> Result<Partition, Reaso
     })
 }
 
-/// Passes every partition with one of these types to `each`, in the order of the list, if the
-/// rules for the whole table hold. It is for a disk that is no disk of Hyle, such as a USB stick
-/// with files for other systems.
+/// A partition of any system, from [`list`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// Its type, which is not 0.
+    pub kind: Id,
+    /// Its number.
+    pub id: Id,
+    /// Its first sector.
+    pub first_sector: u64,
+    /// Its last sector, which is not before the first one. The partition contains it.
+    pub last_sector: u64,
+    /// Whether it lies between the first and the last usable sector, and so on the disk. Nobody
+    /// may use it otherwise.
+    pub is_usable: bool,
+}
+
+/// Passes every partition to `each`, in the order of the list, if the rules for the whole table
+/// hold. It is for a disk that is no disk of Hyle, such as a USB stick with files for other
+/// systems.
 ///
-/// **What `each` has seen counts only if this succeeds.** Every partition that it gets lies
-/// between the first and the last usable sector, and so on the disk. Others with such a type are
-/// left out. Unlike with [`find`], it can share sectors with another one, and begin anywhere.
+/// **What `each` has seen counts only if this succeeds.** Unlike with [`find`], a partition can
+/// share sectors with another one, and begin anywhere. Whoever wants to write to one has to compare
+/// it with all others, also with those of unknown types and those that are not usable.
 ///
 /// It never panics, and writes nothing.
 ///
 /// # Errors
-/// Why the table does not count.
+/// Why the table does not count, or [`Reason::Backwards`]: nobody knows then what that partition
+/// covers.
 ///
 /// # Examples
 /// ```
@@ -128,30 +145,38 @@ pub fn find<S: Sectors>(disk: &mut S, wanted: Wanted) -> Result<Partition, Reaso
 /// fn starts<S: Sectors>(disk: &mut S) -> Result<Vec<u64>, Reason<S::Error>> {
 ///     let kind = Id::parse("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7").unwrap();
 ///     let mut starts = Vec::new();
-///     list(disk, &[kind], |partition| starts.push(partition.first_sector))?;
+///     list(disk, |partition| {
+///         if partition.kind == kind && partition.is_usable {
+///             starts.push(partition.first_sector);
+///         }
+///     })?;
 ///     Ok(starts)
 /// }
 /// ```
 pub fn list<S: Sectors>(
     disk: &mut S,
-    kinds: &[Id],
-    mut each: impl FnMut(Partition),
+    mut each: impl FnMut(Listed),
 ) -> Result<(), Reason<S::Error>> {
     let mut buffer = [0; PIECE];
     let table = Table::read(disk, &mut buffer)?;
+    let mut is_backwards = false;
     table.entries(disk, &mut buffer, |_, entry| {
-        let is_usable = entry.first <= entry.last
-            && entry.first >= table.first_usable
-            && entry.last <= table.last_usable;
-        if is_usable && kinds.contains(&entry.kind) {
-            each(Partition {
-                disk: table.disk,
-                id: entry.id,
-                first_sector: entry.first,
-                last_sector: entry.last,
-            });
+        if entry.last < entry.first {
+            is_backwards = true;
+            return;
         }
-    })
+        each(Listed {
+            kind: entry.kind,
+            id: entry.id,
+            first_sector: entry.first,
+            last_sector: entry.last,
+            is_usable: entry.first >= table.first_usable && entry.last <= table.last_usable,
+        });
+    })?;
+    if is_backwards {
+        return Err(Reason::Backwards);
+    }
+    Ok(())
 }
 
 /// Checks every rule for the partition alone.

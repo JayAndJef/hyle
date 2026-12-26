@@ -23,6 +23,8 @@ pub enum Trouble {
     Unreadable,
     /// Its table of partitions is of the kind GPT, and does not count.
     Table(Reason<()>),
+    /// Two of its partitions share sectors.
+    Shared,
     /// It has no file system of the kind FAT.
     NoFileSystem,
     /// The partition or the file system is larger than what contains it.
@@ -62,6 +64,7 @@ impl fmt::Display for Trouble {
             Self::Refuses => "it refuses a command that it must know",
             Self::Unreadable => "its first sectors cannot be read",
             Self::Table(reason) => return write!(formatter, "it has a wrong table: {reason}"),
+            Self::Shared => "two of its partitions share sectors",
             Self::NoFileSystem => "it has no file system of the kind FAT",
             Self::Outside => "its file system or partition is larger than its place",
             Self::Damaged => "its file system is damaged",

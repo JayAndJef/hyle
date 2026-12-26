@@ -5,7 +5,7 @@
 //! to, and the disk can belong to other systems too. So each rule of the page must hold.
 //!
 //! [`list()`] is for USB sticks, whose partitions belong to other systems. It checks the same rules
-//! for the table, but finds partitions of other types.
+//! for the table, but returns all partitions, whatever their type.
 //!
 //! **No disk can make this crate panic,** whatever it returns. The crate needs one buffer with
 //! 4,096 bytes on the stack and no other memory. It reads the first two sectors once, and the
@@ -65,7 +65,7 @@ mod id;
 mod reason;
 mod table;
 
-pub use find::{Partition, Wanted, find, list};
+pub use find::{Listed, Partition, Wanted, find, list};
 pub use id::{HYLE, Id};
 pub use reason::Reason;
 
