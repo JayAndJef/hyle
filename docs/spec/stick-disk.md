@@ -42,6 +42,8 @@ A stick with more than 2 TiB says only that it is larger than READ CAPACITY (10)
 
 A stick that is pulled out before the decision, or whose driver ends after it has looked, keeps its result if that is "does not fit". Otherwise it counts as unknown.
 
+**Before it offers `disk`,** it sends the chosen stick one SYNCHRONIZE CACHE, for 3 seconds at most, and recovers if the stick does not answer. So it knows from the start whether [this command works](#reading-and-writing). Otherwise the first `flush` with a write before it would fail on every stick that hangs there. If less than 10 of the 20 seconds are left, it leaves this out.
+
 **After the decision, it never looks at another stick.** It answers 0 to every `arrived`, so all others belong to `stick`. When it ends, `usb` offers all sticks to `stick`.
 
 **A copy that is plugged in after the start is not noticed,** and `stick-disk` never writes to it. A stick is also not compared with the NVMe disks: `init` looks at those first, and uses a stick only if none of them fits for certain.
@@ -61,7 +63,15 @@ The protocol is that of [the disk](disk.md), with the same buffer, places and er
 1. `stick-disk` reads the table again. The number of the disk must be the same, and also the number, the type, the first and the last sector of the partition. If they differ, or cannot be read, the stick is gone. Otherwise a write could land on a card that somebody has changed.
 2. The stick may have lost its cache. So if a write has succeeded that no `flush` has covered yet, the `flush` in progress fails, or otherwise the next one, even if everything works again. A SYNCHRONIZE CACHE that is repeated after such an event proves nothing: the cache can be empty by then. This is [the same rule as for other disks](disk.md#flush).
 
-**It takes messages while it waits for a device.** `describe`, `buffer` and the operations for `usb` never wait for the stick, apart from what [an earlier client](disk.md#who-may-use-it) has begun. For its times, it uses `clock` as [every disk server](disk.md#operations) does, and counts with the counter of the processor if there is none.
+**What the stick says with the sense key 6, or that it has no card,** decides how the command goes on:
+
+| It says | Then |
+|---|---|
+| Its card may have been changed (6 with `0x28`), or there is none (2 with `0x3a`) | [The stick is gone](#when-the-stick-is-gone), also with the same table: another computer could have changed what is on it |
+| It has started again (6 with `0x29`) | The command is repeated, after the two steps above |
+| Anything else with 6 | This request fails. The two steps above come before the next one |
+
+**It takes messages while it waits for a device.** `describe`, `buffer` and the operations for `usb` never wait for the stick, apart from what [an earlier client](disk.md#who-may-use-it) has begun. For its times, it uses `clock` as [every disk server](disk.md#operations) does, and counts with the counter of the processor if there is none. **Without a clock, nothing wakes it.** It then notices that a time is over only at its next message or signal, so an answer can take longer than 20 seconds. `init` starts the clock again at once, so this lasts only if it crashes again and again.
 
 ## When the stick is gone
 
