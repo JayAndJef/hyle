@@ -12,8 +12,6 @@ use crate::trouble::Trouble;
 
 /// The maker of all virtio devices.
 const MAKER: u32 = 0x1af4;
-/// The models that are disks: the modern one, and one that is also older.
-const MODELS: [u32; 2] = [0x1042, 0x1001];
 
 /// Where the settings say whether there is a list of capabilities.
 const STATUS: u16 = 0x06;
@@ -39,15 +37,22 @@ const MESSAGES: u32 = 0x11;
 const COMMON: u32 = 1;
 /// The registers for notifying the device.
 const NOTIFY: u32 = 2;
-/// The structure of this kind of device, a disk.
+/// The structure of this kind of device.
 const OF_DEVICE: u32 = 4;
 
 /// How much of the common structure the driver uses.
 pub const COMMON_SIZE: u64 = 56;
-/// How many bytes of the structure of the disk must be there: its size.
-const SMALLEST_DISK: u64 = 8;
 /// The size of an entry of the table for messages.
 pub const MESSAGE_SIZE: u64 = 16;
+
+/// A kind of virtio device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kind {
+    /// The numbers of its models: the modern one, and one that is also older.
+    pub models: [u32; 2],
+    /// How many bytes of the structure of its own must be there.
+    pub smallest: u64,
+}
 
 /// Some registers in a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +72,8 @@ pub struct Layout {
     pub notify: Option<Structure>,
     /// How many bytes lie between two of them.
     pub multiplier: u32,
-    /// The structure of the disk, with at least 8 bytes.
-    pub disk: Option<Structure>,
+    /// The structure of this kind of device, with at least [`Kind::smallest`] bytes.
+    pub own: Option<Structure>,
     /// The first entry of the table for messages.
     pub message: Option<u64>,
 }
@@ -80,11 +85,11 @@ impl Layout {
     /// # Errors
     /// [`Trouble::NoSettings`] and [`Trouble::WrongDevice`]. What is missing is `None` in the
     /// result.
-    pub fn find(hardware: &mut impl Hardware) -> Result<Self, Trouble> {
+    pub fn find(hardware: &mut impl Hardware, kind: &Kind) -> Result<Self, Trouble> {
         let mut settings = Settings(hardware);
         let maker = settings.read(0, Width::Two)?;
         let model = settings.read(2, Width::Two)?;
-        if maker != MAKER || !MODELS.contains(&model) {
+        if maker != MAKER || !kind.models.contains(&model) {
             return Err(Trouble::WrongDevice);
         }
         let mut layout = Self::default();
@@ -97,7 +102,7 @@ impl Layout {
                 break;
             }
             match settings.read(place, Width::One)? {
-                OF_MAKER => layout.take_structure(&mut settings, place)?,
+                OF_MAKER => layout.take_structure(&mut settings, place, kind.smallest)?,
                 MESSAGES if layout.message.is_none() => {
                     layout.message = settings.message(place)?;
                 }
@@ -116,6 +121,7 @@ impl Layout {
         &mut self,
         settings: &mut Settings<'_, H>,
         place: u16,
+        smallest: u64,
     ) -> Result<(), Trouble> {
         let kind = settings.read(place + 3, Width::One)?;
         // The size of the capability itself, the least size of its structure, and the number of
@@ -123,7 +129,7 @@ impl Layout {
         let (own_size, least, step) = match kind {
             COMMON if self.common.is_none() => (16, COMMON_SIZE, 4),
             NOTIFY if self.notify.is_none() => (20, 2, 2),
-            OF_DEVICE if self.disk.is_none() => (16, SMALLEST_DISK, 4),
+            OF_DEVICE if self.own.is_none() => (16, smallest, 4),
             _ => return Ok(()),
         };
         if place + own_size > END || settings.read(place + 2, Width::One)? < own_size.into() {
@@ -144,7 +150,7 @@ impl Layout {
                 self.multiplier = settings.read(place + 16, Width::Four)?;
                 self.notify = structure;
             }
-            _ => self.disk = structure,
+            _ => self.own = structure,
         }
         Ok(())
     }

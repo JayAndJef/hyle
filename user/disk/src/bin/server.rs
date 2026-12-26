@@ -14,14 +14,15 @@
 
 use block_server::Disk;
 use block_server::program::{End, Parts};
-use disk::{Hardware, Page, Settings, Trouble, Virtio};
-use protocol::memory::{DeviceAccess, DeviceAddress, DeviceRange};
-use protocol::pci::{self, Setting, Width};
+use disk::{Hardware, Settings, Trouble, Virtio};
+use protocol::memory::DeviceAddress;
+use protocol::pci::{self, Setting};
 use protocol::start_page::Words;
 use protocol::{Error, Failure, Name};
 use runtime::command::Command;
 use runtime::links::Link;
-use runtime::root::{DeviceMapping, Root};
+use runtime::root::Root;
+use virtio::program::{self, Mapped};
 
 runtime::command!(main);
 
@@ -37,33 +38,19 @@ struct Device {
     is_limited: bool,
 }
 
-/// A Page of its registers.
-#[derive(Debug)]
-struct Mapped(DeviceMapping);
-
-impl Hardware for Device {
+impl virtio::Hardware for Device {
     type Page = Mapped;
 
     fn setting(&mut self, setting: Setting) -> Option<u32> {
-        match self.pci.ask(&pci::Request::ReadSetting(setting)) {
-            Ok(pci::Answer::ReadSetting { value }) => Some(value),
-            _ => None,
-        }
+        program::setting(self.pci, setting)
     }
 
     fn switch_on(&mut self) -> Result<(), Failure> {
-        // Its messages are in the table of the device, so there is none for the settings.
-        let request = pci::Request::SwitchOn {
-            address: 0,
-            value: 0,
-        };
-        self.pci.ask(&request).map(drop)
+        program::switch_on(self.pci)
     }
 
     fn map(&mut self, address: DeviceAddress) -> Option<Mapped> {
-        let range = DeviceRange::new(address, 1)?;
-        let mapping = self.root.map_device(range, DeviceAccess::Registers);
-        mapping.ok().map(Mapped)
+        Mapped::new(&self.root, address)
     }
 
     fn message(&mut self) -> (u64, u32) {
@@ -73,33 +60,11 @@ impl Hardware for Device {
     fn is_limited(&self) -> bool {
         self.is_limited
     }
-
-    fn report(&mut self, trouble: Trouble) {
-        runtime::println!("ERROR disk: {trouble}");
-    }
 }
 
-impl Page for Mapped {
-    fn read(&self, place: u16, width: Width) -> u32 {
-        let place = place.into();
-        let value = match width {
-            Width::One => self.0.read_register::<u8>(place).map(u32::from),
-            Width::Two => self.0.read_register::<u16>(place).map(u32::from),
-            Width::Four => self.0.read_register::<u32>(place),
-        };
-        // The server names only places that exist.
-        value.unwrap_or(u32::MAX)
-    }
-
-    fn write(&self, place: u16, width: Width, value: u32) {
-        let place = place.into();
-        let [a, b, ..] = value.to_le_bytes();
-        // As above.
-        let _ = match width {
-            Width::One => self.0.write_register(place, a),
-            Width::Two => self.0.write_register(place, u16::from_le_bytes([a, b])),
-            Width::Four => self.0.write_register(place, value),
-        };
+impl Hardware for Device {
+    fn report(&mut self, trouble: Trouble) {
+        runtime::println!("ERROR disk: {trouble}");
     }
 }
 

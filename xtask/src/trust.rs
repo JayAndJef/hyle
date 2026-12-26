@@ -92,6 +92,7 @@ const UNSAFE: [(&str, &[&str]); 26] = [
     ("user/stick-common", &[]),
     ("user/stick-disk", &[]),
     ("user/usb", &[]),
+    ("user/virtio", &[]),
     ("user/keyboard", &[]),
     ("user/net", &[]),
     ("user/power", &[]),

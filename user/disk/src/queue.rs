@@ -24,6 +24,7 @@ use protocol::disk::BLOCK_SIZE;
 use protocol::memory::Pages;
 use runtime::buffer::OutsideBuffer;
 use runtime::root::{DevicePages, Root, RootCalls};
+use virtio::Addresses;
 
 use crate::trouble::Trouble;
 
@@ -127,17 +128,6 @@ pub struct Queue {
     used: u64,
     /// The requests in progress, by their tags.
     requests: [Option<Sent>; TAGS],
-}
-
-/// Where the device finds the parts of the queue.
-#[derive(Clone, Copy, Debug)]
-pub struct Addresses {
-    /// The descriptors.
-    pub descriptors: u64,
-    /// The available ring.
-    pub available: u64,
-    /// The used ring.
-    pub used: u64,
 }
 
 /// The driver itself has computed a wrong place, which cannot happen. The request fails then.

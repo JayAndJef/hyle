@@ -1,12 +1,10 @@
-//! The driver for virtio disks. Together with the crate [`block_server`], it is the program `disk`,
-//! as `docs/spec/disk.md` specifies it.
+//! The driver for virtio disks. Together with the crates [`block_server`] and [`virtio`], it is the
+//! program `disk`, as `docs/spec/disk.md` specifies it.
 //!
 //! | File | Has |
 //! |---|---|
 //! | `src/driver.rs` | [`Virtio`]: getting the device ready, and its requests |
-//! | `src/hardware.rs` | The traits [`Hardware`] and [`Page`]: what a test imitates of the device |
-//! | `src/layout.rs` | Finding the registers, from the list of capabilities in the settings |
-//! | `src/registers.rs` | Reaching the registers, Page by Page |
+//! | `src/hardware.rs` | The trait [`Hardware`]: what a test imitates of the outside |
 //! | `src/queue.rs` | The RAM through which the driver and the device talk about requests |
 //! | `src/trouble.rs` | [`Trouble`]: what can go wrong, for the log |
 //! | `src/settings.rs` | The words of the start page |
@@ -21,14 +19,12 @@
 
 mod driver;
 mod hardware;
-mod layout;
 mod queue;
-mod registers;
 mod settings;
 mod trouble;
 
 pub use driver::Virtio;
-pub use hardware::{Hardware, Page};
+pub use hardware::Hardware;
 pub use settings::{Mistake, Settings};
 pub use trouble::Trouble;
 

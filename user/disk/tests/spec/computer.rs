@@ -6,13 +6,14 @@ use std::rc::Rc;
 
 use abi::SlotName;
 use block_server::{ALARM, GONE, INTERRUPT, Signals};
-use disk::{Hardware, Page, Trouble};
+use disk::{Hardware, Trouble};
 use protocol::memory::DeviceAddress;
 use protocol::pci::{Setting, Width};
 use protocol::{Error, Failure, Name, clock};
 use runtime::server::{Call, Outcome, Server};
 use runtime::stand_in::root::RootStandIn;
 use runtime::stand_in::{Network, StandIn};
+use virtio::Page;
 
 use super::device::{Device, Effect};
 use super::layout::Layout;
@@ -287,7 +288,7 @@ impl Signals for Shared {
     }
 }
 
-impl Hardware for Shared {
+impl virtio::Hardware for Shared {
     type Page = Registers;
 
     fn setting(&mut self, setting: Setting) -> Option<u32> {
@@ -340,7 +341,9 @@ impl Hardware for Shared {
     fn is_limited(&self) -> bool {
         self.state().is_limited
     }
+}
 
+impl Hardware for Shared {
     fn report(&mut self, trouble: Trouble) {
         self.state().reports.push(trouble);
     }
