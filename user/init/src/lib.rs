@@ -7,6 +7,7 @@
 //! | `src/plan.rs` | Which programs there are, and who depends on whom |
 //! | `src/config.rs` | Reading the settings of the system and of the user |
 //! | `src/disk.rs` | Finding the disk, and starting its driver again after a crash |
+//! | `src/kernel_text.rs` | What the kernel has written, as lines for the log |
 //! | `src/crashes.rs` | Counting crashes, to give up at some point |
 //! | `src/bin/init.rs` | The program itself |
 //! | `tests/init.rs` | Its tests, for any system, with real servers |
@@ -34,6 +35,7 @@ extern crate alloc;
 mod config;
 mod crashes;
 mod disk;
+mod kernel_text;
 pub mod plan;
 
 use alloc::collections::VecDeque;
@@ -46,7 +48,9 @@ use abi::SlotName;
 use archive::Archive;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::memory::{DeviceRange, Limit};
-use protocol::programs::{Amount, Ending, Interrupt, PciArea, PortRange, Priority, Screen};
+use protocol::programs::{
+    Amount, Ending, Interrupt, PciArea, PortRange, PowerOff, Priority, Screen,
+};
 use protocol::start_page::{Stream, Streams};
 use protocol::terminal::{INPUT, OUTPUT, TerminalNumber};
 use protocol::{
@@ -215,6 +219,12 @@ pub struct Init<'a, S, C = SystemCalls> {
     resources: Resources,
     /// Where the settings of the PCI devices are.
     pci_area: Option<PciArea>,
+    /// How to switch the computer off, if the kernel knows it.
+    power_off: Option<PowerOff>,
+    /// What the kernel has written at the start, as lines for the log.
+    kernel_lines: String,
+    /// Whether the present log server has got all of them.
+    log_has_kernel_lines: bool,
     /// The disk and its drivers.
     disk: Disk,
     /// The file server.
@@ -239,7 +249,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
     /// Starts nothing yet. The root program signals `notification` when a program has ended.
     ///
     /// # Errors
-    /// As for [`Root::listen`], [`Root::usage`], [`Root::screen`] and [`Root::pci_area`].
+    /// As for [`Root::listen`], [`Root::usage`], [`Root::screen`], [`Root::pci_area`],
+    /// [`Root::power_off`] and [`Root::kernel_text`].
     pub fn new(
         root: Root<C>,
         notification: SlotName,
@@ -251,6 +262,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         let free = usage.limit.get().saturating_sub(usage.used);
         let screen = root.screen()?;
         let pci_area = root.pci_area()?;
+        let power_off = root.power_off()?;
+        let kernel_lines = kernel_text::lines(&kernel_text::fetch(&root)?);
         let width = screen.map_or(0, |screen| screen.width);
         let file = archive.file(SYSTEM_FILE);
         let (resources, mistakes) = Resources::read(file, width, free.saturating_sub(OWN_PAGES));
@@ -263,6 +276,9 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             states: Default::default(),
             resources,
             pci_area,
+            power_off,
+            kernel_lines,
+            log_has_kernel_lines: false,
             disk: Disk::default(),
             files: FilesState::default(),
             user: None,
@@ -329,7 +345,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
 
     /// Writes to the log what has been noted. Without a log server, it stays noted.
     fn write_messages(&mut self) {
-        if self.number(Program::Log).is_none() {
+        // Without a server, there are never all lines. A server that was too slow gets them now.
+        if !self.write_kernel_lines() {
             return;
         }
         // It connects again by itself.
@@ -341,6 +358,20 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             }
             self.messages.pop_front();
         }
+    }
+
+    /// Writes to the log what the kernel has written, if the present server does not have it yet.
+    /// Returns whether it has everything now.
+    fn write_kernel_lines(&mut self) -> bool {
+        if self.number(Program::Log).is_none() {
+            return false;
+        }
+        if !self.log_has_kernel_lines {
+            let log = Log::with_calls(self.root.calls());
+            // If the server ends meanwhile, the new one gets all of them.
+            self.log_has_kernel_lines = log.print(&self.kernel_lines).is_ok();
+        }
+        self.log_has_kernel_lines
     }
 
     /// Returns what there is to know about a program.
@@ -419,6 +450,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         }
         match program {
             Program::Clock => self.clock_has_zone = false,
+            Program::Log => self.log_has_kernel_lines = false,
             // A new server knows none of them.
             Program::Files => self.left.clear(),
             Program::Shell(_) => self.left.push(number),
@@ -537,6 +569,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 // `start_disk` has waited for it. `files` can also do without.
                 Program::Disk => self.is_still_there(program) || self.is_given_up(program),
                 Program::Files => self.prepare_files(),
+                // The lines of the kernel come before anything else starts.
+                Program::Log => self.await_all(&[Program::Log]),
                 _ => true,
             };
             if !is_ready {
@@ -636,7 +670,18 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             words.cloned().unwrap_or_default()
         };
         Ok(match program {
-            Program::Log | Program::Clock | Program::Pipes | Program::Power => Vec::new(),
+            Program::Log | Program::Clock | Program::Pipes => Vec::new(),
+            Program::Power => {
+                let Some(power_off) = self.power_off else {
+                    return Ok(Vec::new());
+                };
+                let [first, second, command, _] = power_off.words();
+                Vec::from([
+                    format!("off_a={first}"),
+                    format!("off_b={second}"),
+                    format!("command={command}"),
+                ])
+            }
             Program::Pci => {
                 let [address, first, count, _] = self.pci_area.ok_or(Error::NotFound)?.words();
                 Vec::from([format!("area={address},{first},{count}")])
@@ -697,6 +742,12 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 root.give_memory(number, range.ok_or(Failure::Malformed)?)?;
             }
             Program::Disk => self.hand_over_disk(number)?,
+            Program::Power => {
+                let ranges = self.power_off.into_iter().flat_map(PowerOff::ports);
+                for ports in ranges {
+                    root.give_more_ports(number, ports)?;
+                }
+            }
             Program::Screen => {
                 let memory = self.screen.and_then(|screen| screen.memory());
                 root.give_memory(number, memory.ok_or(Error::NotFound)?)?;
@@ -802,6 +853,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 }
                 let name = name_of(*server);
                 self.note(&format!("ERROR {name} does not answer"));
+            } else if *server == Program::Log {
+                self.write_kernel_lines();
             }
             if let Some(state) = self.state_mut(*server) {
                 state.was_awaited = true;
