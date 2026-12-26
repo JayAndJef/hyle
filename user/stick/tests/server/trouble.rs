@@ -54,7 +54,7 @@ fn assert_old(mut table: Table) {
     assert!(result.unwrap().1 == OLD, "{:?}", table.log);
 }
 
-const MISSTEPS: [Misstep; 14] = [
+const MISSTEPS: [Misstep; 15] = [
     Misstep::Refuses,
     Misstep::Line,
     Misstep::TooLong,
@@ -68,7 +68,8 @@ const MISSTEPS: [Misstep; 14] = [
     Misstep::Status(Wrong::Length(0)),
     Misstep::Status(Wrong::Length(12)),
     Misstep::Status(Wrong::Code(2)),
-    Misstep::Status(Wrong::Code(77)),
+    Misstep::Status(Wrong::Code(3)),
+    Misstep::Status(Wrong::Code(255)),
 ];
 
 /// Returns whether nobody may notice this misstep, because the second attempt works.
@@ -215,7 +216,7 @@ fn the_second_failure_ends_everything() {
             status,
             Misstep::Status(Wrong::Code(3)),
             4,
-            "it answers in a wrong form",
+            "it has lost step",
         ),
         (
             status,

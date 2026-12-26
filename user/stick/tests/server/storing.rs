@@ -3,7 +3,7 @@
 use protocol::files::{DISK_FAILED, EntryKind};
 
 use super::image::{self, FAT12, FAT16, FAT32, Kind};
-use super::paper::{Cache, Stick};
+use super::paper::{Cache, Misstep, Stick};
 use super::table::{Table, look_up, make, make_folder, read, remove, rename, values};
 
 /// Returns the byte and the bit that mark a file system as "in use".
@@ -84,6 +84,88 @@ fn sticks_without_the_command_for_the_cache_work() {
         assert_eq!(table.log.len(), 2);
         image::assert_clean(&stick.bytes);
     }
+}
+
+#[test]
+fn a_stick_can_refuse_the_command_for_the_cache_in_a_way_that_needs_a_reset() {
+    for cache in [
+        Cache::Refuses,
+        Cache::LosesStep(2),
+        Cache::LosesStep(3),
+        Cache::LosesStep(255),
+    ] {
+        let mut stick = image::plain(FAT16);
+        stick.cache = cache;
+        let mut table = Table::new(stick);
+        table.job(make("a")).write("a", None, b"x").quiet();
+        table.write("a", None, b"y").quiet().job(read("a", 0, 9));
+        let results = table.run();
+        assert!(results.iter().all(Result::is_ok), "{:?}", table.log);
+        assert_eq!(results[3].as_ref().unwrap().1, b"xy");
+        // Twice in a row, and never again.
+        assert_eq!((table.used[0].count(0x35), table.used[0].resets), (2, 2));
+        assert_eq!(table.log.len(), 2, "{:?}", table.log);
+        image::assert_clean(&table.used[0].bytes);
+    }
+}
+
+/// Lets the next commands for the cache go wrong like this, one after the other. Each of them is
+/// known by the number of its order: the first comes `distance` orders from now.
+fn spoil(stick: &mut Stick, distance: usize, missteps: &[Misstep]) {
+    for (index, misstep) in missteps.iter().enumerate() {
+        // After the command that has failed comes the reset, and then the next one.
+        let order = stick.orders + distance + 2 * index;
+        stick.missteps.insert(order, *misstep);
+    }
+}
+
+/// How many orders come before the command for the cache if a file is overwritten in place: one
+/// WRITE.
+const BEFORE: usize = 3;
+
+#[test]
+fn one_refusal_of_the_command_for_the_cache_is_not_enough() {
+    let mut table = Table::new(image::plain(FAT16));
+    table.job(make("a")).write("a", None, &[1; 512]);
+    for byte in [2, 3] {
+        table.change(|stick| spoil(stick, BEFORE, &[Misstep::Refuses]));
+        table.write("a", Some(0), &[byte; 512]);
+    }
+    table.change(|stick| {
+        assert_eq!((stick.resets, stick.missteps.len()), (2, 0));
+        stick.commands.clear();
+    });
+    table.write("a", Some(0), &[4; 512]);
+    // It still gets the command.
+    table.change(|stick| assert_eq!(stick.count(0x35), 1));
+    assert!(table.run().iter().all(Result::is_ok), "{:?}", table.log);
+}
+
+#[test]
+fn a_bad_line_says_nothing_about_the_command_for_the_cache() {
+    for missteps in [
+        [Misstep::Line, Misstep::Line],
+        [Misstep::Line, Misstep::Refuses],
+        [Misstep::Refuses, Misstep::Line],
+    ] {
+        let mut table = Table::new(image::plain(FAT16));
+        table.job(make("a")).write("a", None, &[1; 512]);
+        table.change(move |stick| spoil(stick, BEFORE, &missteps));
+        table.write("a", Some(0), &[2; 512]);
+        let results = table.run();
+        assert_eq!(values(&results[2]), Err(DISK_FAILED));
+        let last = table.log.last().unwrap();
+        assert!(last.starts_with("WARN stick: given up: "), "{last}");
+    }
+    // No answer is reason enough, also after a refusal.
+    let mut table = Table::new(image::plain(FAT16));
+    table.job(make("a")).write("a", None, &[1; 512]);
+    table.change(|stick| spoil(stick, BEFORE, &[Misstep::Refuses, Misstep::TooLong]));
+    table.write("a", Some(0), &[2; 512]);
+    table.change(|stick| stick.commands.clear());
+    table.write("a", Some(0), &[3; 512]);
+    assert!(table.run().iter().all(Result::is_ok), "{:?}", table.log);
+    assert_eq!(table.used[0].count(0x35), 0);
 }
 
 #[test]

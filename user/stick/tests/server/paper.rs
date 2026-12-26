@@ -59,6 +59,10 @@ pub enum Cache {
     Unknown,
     /// It never answers this command, and only a reset helps.
     Hangs,
+    /// It refuses the 31 bytes, as if they were no command at all.
+    Refuses,
+    /// It takes the command, but says with this number that both sides have lost step.
+    LosesStep(u8),
 }
 
 /// What the stick waits for.
@@ -349,6 +353,10 @@ impl Stick {
                 }
                 _ => {
                     self.take_command(bytes);
+                    if bytes[15] == 0x35 && self.cache == Cache::Refuses {
+                        self.ignores_cache = true;
+                        return self.lose(0, Ending::Refused);
+                    }
                     done(31)
                 }
             },
@@ -612,6 +620,11 @@ impl Stick {
             if self.cache == Cache::Hangs {
                 // The next order receives nothing.
                 self.missteps.insert(self.orders, Misstep::TooLong);
+            }
+            if let Cache::LosesStep(code) = self.cache {
+                self.ignores_cache = true;
+                self.phase = Phase::Status(State { code, missing: 0 });
+                return;
             }
             self.unstored = 0;
             Phase::Status(WORKED)

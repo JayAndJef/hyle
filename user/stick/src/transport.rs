@@ -101,8 +101,8 @@ impl Transport {
                 missing: number_32(&status, 8).unwrap_or(0),
             }),
             Some(1) => Ok(Status::Failed),
-            Some(2) => Err(Broken::OutOfStep(Trouble::LostStep)),
-            _ => Err(Broken::OutOfStep(Trouble::WrongStatus)),
+            // 2 means that, and everything above means nothing.
+            _ => Err(Broken::OutOfStep(Trouble::LostStep)),
         }
     }
 }

@@ -75,11 +75,8 @@ fn a_transport_has_three_parts() {
         (2, Misstep::Status(Wrong::Missing(7)), Ok(passed(512, 7))),
         (2, Misstep::Status(Wrong::Code(1)), Ok(Status::Failed)),
         (2, Misstep::Status(Wrong::Code(2)), Err(Trouble::LostStep)),
-        (
-            2,
-            Misstep::Status(Wrong::Code(3)),
-            Err(Trouble::WrongStatus),
-        ),
+        (2, Misstep::Status(Wrong::Code(3)), Err(Trouble::LostStep)),
+        (2, Misstep::Status(Wrong::Code(255)), Err(Trouble::LostStep)),
         (2, Misstep::Status(Wrong::Number), Err(Trouble::WrongStatus)),
         (
             2,
