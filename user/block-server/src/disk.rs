@@ -3,7 +3,7 @@
 use runtime::calls::SystemCalls;
 use runtime::root::RootCalls;
 
-use crate::driver::{Driver, Ended, Facts, Order, TAGS, Tag, Trouble, Until, Wait};
+use crate::driver::{Driver, Ended, Facts, NotReady, Order, TAGS, Tag, Trouble, Until, Wait};
 use crate::patience::{LONGEST_START, Patience, READY, TIME_LIMIT};
 use crate::signals::Signals;
 
@@ -18,8 +18,18 @@ enum State {
     Empty,
     /// It works.
     Working(Facts),
-    /// It has not finished a reset. Its RAM can never be used again.
-    Lost,
+    /// It is given up: it has not finished a reset, so its RAM can never be used again, or it is
+    /// not the same disk any more.
+    Lost(Loss),
+}
+
+/// Why a disk is given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loss {
+    /// It has not finished a reset.
+    NoReset,
+    /// It has become ready, but must not be used.
+    Changed,
 }
 
 /// A disk with its driver, and the times that it may take.
@@ -37,6 +47,8 @@ pub struct Disk<D: Driver, S, C = SystemCalls> {
     state: State,
     /// What the log has got last, unless a request has succeeded since then.
     reported: Option<D::Trouble>,
+    /// How many blocks it had when it was ready for the first time.
+    size: Option<u64>,
 }
 
 impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
@@ -47,6 +59,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
             patience,
             state: State::Unknown,
             reported: None,
+            size: None,
         }
     }
 
@@ -57,7 +70,12 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
     /// # Errors
     /// Whatever keeps the driver from it. After [`Trouble::NoReset`], the device can still write.
     pub fn reset(&mut self) -> Result<(), D::Trouble> {
+        let before = self.state;
         let result = self.finish_reset();
+        if before == State::Lost(Loss::Changed) && self.state == State::Empty {
+            // It stays given up.
+            self.state = before;
+        }
         self.end_start();
         self.note(result)
     }
@@ -68,10 +86,12 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
     /// # Errors
     /// Whatever keeps the driver from it.
     pub fn ready(&mut self) -> Result<Facts, D::Trouble> {
-        if let State::Working(facts) = self.state {
-            return Ok(facts);
-        }
-        let result = self.get_ready();
+        let result = match self.state {
+            State::Working(facts) => return Ok(facts),
+            // The log has the real reason already.
+            State::Lost(Loss::Changed) => return Err(Trouble::OtherSize.into()),
+            _ => self.get_ready(),
+        };
         self.end_start();
         self.note(result)
     }
@@ -87,17 +107,31 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
         self.finish_reset()?;
         // Whatever happens now, the device needs a reset before the next attempt.
         self.state = State::Unknown;
-        let facts = self.driver.get_ready(&mut self.patience)?;
-        self.state = State::Working(facts);
-        Ok(facts)
+        let result = self.driver.get_ready(&mut self.patience);
+        let result = result.and_then(|facts| {
+            let has_changed = *self.size.get_or_insert(facts.blocks) != facts.blocks;
+            let changed = NotReady::Forever(Trouble::OtherSize.into());
+            if has_changed { Err(changed) } else { Ok(facts) }
+        });
+        match result {
+            Ok(facts) => {
+                self.state = State::Working(facts);
+                Ok(facts)
+            }
+            Err(NotReady::ThisTime(trouble)) => Err(trouble),
+            Err(NotReady::Forever(trouble)) => {
+                self.state = State::Lost(Loss::Changed);
+                Err(trouble)
+            }
+        }
     }
 
     /// Begins a reset unless one is in progress or over, and waits until it is done.
     fn finish_reset(&mut self) -> Result<(), D::Trouble> {
         match self.state {
-            State::Lost => return Err(Trouble::NoReset.into()),
+            State::Lost(Loss::NoReset) => return Err(Trouble::NoReset.into()),
             State::Resetting | State::Empty => {}
-            State::Unknown | State::Working(_) => {
+            State::Unknown | State::Working(_) | State::Lost(Loss::Changed) => {
                 self.driver.begin_reset()?;
                 self.state = State::Resetting;
             }
@@ -110,7 +144,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
             } else if has_time {
                 has_time = self.patience.wait(Until::Change);
             } else {
-                self.state = State::Lost;
+                self.state = State::Lost(Loss::NoReset);
                 return Err(Trouble::NoReset.into());
             }
         }
@@ -138,7 +172,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
         if self.driver.is_reset() {
             self.state = State::Empty;
         } else if is_over {
-            self.state = State::Lost;
+            self.state = State::Lost(Loss::NoReset);
             let _ = self.note::<()>(Err(Trouble::NoReset.into()));
         } else {
             return false;
@@ -158,11 +192,6 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
             State::Working(facts) => Some(facts),
             _ => None,
         }
-    }
-
-    /// Returns whether the disk is never used again.
-    pub(crate) fn is_lost(&self) -> bool {
-        self.state == State::Lost
     }
 
     /// Begins a command, and its time.

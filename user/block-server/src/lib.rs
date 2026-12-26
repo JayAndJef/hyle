@@ -63,7 +63,7 @@ mod signals;
 
 pub use disk::Disk;
 pub use driver::{
-    Driver, Ended, Facts, Memory, Order, PIECE_BLOCKS, TAGS, Tag, Trouble, Until, Wait,
+    Driver, Ended, Facts, Memory, NotReady, Order, PIECE_BLOCKS, TAGS, Tag, Trouble, Until, Wait,
 };
 pub use patience::{LONGEST_START, Patience, TIME_LIMIT};
 pub use server::BlockServer;

@@ -140,7 +140,7 @@ fn carry_out(world: &mut World, model: &mut Model, step: Step) {
     let client = model.client;
     match step {
         Step::Read(first, count) => {
-            let answer = world.ask(client, READ, [first, count]);
+            let answer = world.run(client, READ, [first, count]);
             match Model::check(first, count) {
                 Err(error) if error == wrong(1) && answer == failure(DISK_FAILED) => {}
                 Err(error) => assert_eq!(answer, error),
@@ -157,7 +157,7 @@ fn carry_out(world: &mut World, model: &mut Model, step: Step) {
         Step::Write(first, count, seed) => {
             let new = pattern(16, seed);
             world.fill(&new);
-            let answer = world.ask(client, WRITE, [first, count]);
+            let answer = world.run(client, WRITE, [first, count]);
             match Model::check(first, count) {
                 Err(error) if error == wrong(1) && answer == failure(DISK_FAILED) => {}
                 Err(error) => assert_eq!(answer, error),
@@ -213,8 +213,9 @@ fn carry_out(world: &mut World, model: &mut Model, step: Step) {
         Step::NextClient(time) => {
             world.computer.plan(time, Event::End(client));
             // It can end in the middle of this request.
-            let answer = world.ask(client, READ, [0, 1]);
-            assert!([0, DISK_FAILED].contains(&answer.0), "{answer:?}");
+            let answer = world.run(client, READ, [0, 1]);
+            let answers = [0, DISK_FAILED, GONE, NOT_ALLOWED];
+            assert!(answers.contains(&answer.0), "{answer:?}");
             world.pass(time);
             model.client += 1;
             world.open_buffer(model.client);
@@ -281,10 +282,10 @@ proptest! {
         state.device.reset_time = 0;
         drop(state);
         world.pass(20 * SECOND);
-        let _ = world.ask(model.client, READ, [0, 1]);
+        let _ = world.run(model.client, READ, [0, 1]);
         for number in 0..BLOCKS {
             let first = u64::try_from(number).unwrap();
-            prop_assert_eq!(world.ask(model.client, READ, [first, 1]), success([]));
+            prop_assert_eq!(world.run(model.client, READ, [first, 1]), success([]));
             model.found(number, &world.bytes(BLOCK));
         }
     }
@@ -294,7 +295,7 @@ proptest! {
     fn any_message(messages in prop::collection::vec(
         (
             prop::sample::select(vec![1, FILES, 10]),
-            prop_oneof![8 => 0xd_0000..0xd_0016_u64, 1 => any::<u64>()],
+            prop_oneof![8 => 0xd_0000..0xd_0018_u64, 1 => any::<u64>()],
             prop::array::uniform4(prop_oneof![6 => 0..20_u64, 6 => Just(0), 1 => any::<u64>()]),
         ),
         1..40,
@@ -303,7 +304,7 @@ proptest! {
         for (program, label, words) in messages {
             let (error, words) = world.ask(program, label, words);
             prop_assert!(error == 0 || error != INVALID_ARGUMENT && words == [0; 4]
-                || words[0] <= 2 && words[1..] == [0; 3]);
+                || words[0] <= 3 && words[1..] == [0; 3]);
         }
     }
 }

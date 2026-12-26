@@ -18,7 +18,7 @@ fn dead() -> Device {
 fn everybody_can_ask_for_the_version() {
     let mut world = World::without_buffer(dead(), true);
     for program in [1, FILES, 1 << 40] {
-        assert_eq!(world.ask(program, DESCRIBE, []), success([13, 1]));
+        assert_eq!(world.ask(program, DESCRIBE, []), success([13, 2]));
         assert!(world.took < SECOND / 1_000);
     }
     assert_eq!(world.state().device.accesses, 0);
@@ -28,18 +28,21 @@ fn everybody_can_ask_for_the_version() {
 fn the_buffer_does_not_wait_for_the_disk() {
     let mut world = World::without_buffer(dead(), true);
     let (label, [number, pages, rest @ ..]) = world.ask(FILES, BUFFER, []);
-    assert_eq!((label, pages, rest), (0, 16, [0, 0]));
+    assert_eq!((label, pages, rest), (0, PAGES, [0, 0]));
     assert!(world.took < SECOND / 1_000);
     assert_eq!(world.state().device.accesses, 0);
     // Asking again gives the same one.
-    assert_eq!(world.ask(FILES, BUFFER, []), success([number, 16]));
+    assert_eq!(world.ask(FILES, BUFFER, []), success([number, PAGES]));
 }
 
 #[test]
 fn unknown_operations() {
     let mut world = World::new(Device::new(4));
     let others = [0xc_0010, 0xe_0010, 0x10, 0xffff, 1 << 32 | 0xd_0010];
-    let labels = (2..16).chain(20..40).map(|number| 0xd_0000 + number);
+    let labels = (2..16)
+        .chain([17, 18])
+        .chain(23..40)
+        .map(|number| 0xd_0000 + number);
     for label in labels.chain([0xd_ffff]).chain(others) {
         let answer = world.ask(FILES, label, [9, 9, 9, 9]);
         assert_eq!(answer, failure(UNKNOWN_OPERATION), "{label:#x}");
@@ -54,9 +57,10 @@ fn words_that_are_not_used() {
         (0, DESCRIBE),
         (0, BUFFER),
         (0, SIZE),
-        (2, READ),
-        (2, WRITE),
+        (3, READ),
+        (3, WRITE),
         (0, FLUSH),
+        (1, FINISH),
     ];
     for (used, label) in operations {
         for unused in used..4 {
@@ -183,10 +187,10 @@ fn numbers_of_blocks_at_their_limits() {
             (u64::MAX - 15, 16),
             (u64::MAX, 16),
         ] {
-            let answer = world.ask(FILES, label, [first, count]);
+            let answer = world.run(FILES, label, [first, count]);
             assert_eq!(answer, wrong(1), "{first}, {count}");
         }
-        assert_eq!(world.ask(FILES, label, [4, 16]), success([]));
+        assert_eq!(world.run(FILES, label, [4, 16]), success([]));
     }
     // Nothing else has reached the disk. The server may split a request for it.
     let mut sectors = Vec::new();
@@ -300,13 +304,13 @@ fn the_next_client_gets_the_place_at_once() {
         }
         // The signal of the root program has not reached the server yet, so it must ask.
         let (label, [number, pages, ..]) = world.ask_at_once(10, BUFFER, []);
-        assert_eq!((label, pages), (0, 16));
+        assert_eq!((label, pages), (0, PAGES));
         assert_ne!(number, old);
         let root = world.computer.0.network.root(10);
         world.buffer = Some(root.map_shared(number, None).unwrap());
         // Nobody sees what the old client has written.
         assert_eq!(world.bytes(BUFFER_SIZE), vec![0; BUFFER_SIZE]);
-        assert_eq!(world.ask(10, READ, [0, 1]), success([]));
+        assert_eq!(world.run(10, READ, [0, 1]), success([]));
         assert_eq!(world.bytes(BLOCK), world.contents(0, 1));
         // A request of the old one arrives late.
         let late = world.ask(FILES, READ, [0, 1]);
@@ -323,7 +327,7 @@ fn a_program_that_has_ended_gets_no_buffer() {
     assert_eq!(world.ask(FILES, BUFFER, []), failure(GONE));
     // It does not take the place of the real client.
     world.open_buffer(10);
-    assert_eq!(world.ask(10, READ, [0, 1]), success([]));
+    assert_eq!(world.run(10, READ, [0, 1]), success([]));
 }
 
 #[test]
@@ -332,7 +336,7 @@ fn many_clients_one_after_another() {
     for program in 10..60 {
         world.computer.0.root.end(program - 1);
         world.open_buffer(program);
-        assert_eq!(world.ask(program, READ, [1, 2]), success([]));
+        assert_eq!(world.run(program, READ, [1, 2]), success([]));
         assert_eq!(world.bytes(2 * BLOCK), world.contents(1, 2));
     }
 }
@@ -346,15 +350,17 @@ fn a_client_that_ends_in_the_middle() {
         assert_eq!(world.ask(FILES, SIZE, []), success([20, 1]));
         world.fill(&pattern(16, 0));
         world.computer.plan(SECOND / 2, Event::End(FILES));
-        let words = if label == FLUSH { [0, 0] } else { [2, 16] };
         // Nobody waits for this answer, but the disk must have finished before anybody else can
         // get the memory.
-        let _ = world.ask(FILES, label, words);
+        let _ = match label {
+            FLUSH => world.ask(FILES, FLUSH, []),
+            _ => world.run(FILES, label, [2, 16]),
+        };
         let (label, _) = world.ask_at_once(10, BUFFER, []);
         assert_eq!(label, 0);
         world.open_buffer(10);
         assert_eq!(world.bytes(BUFFER_SIZE), vec![0; BUFFER_SIZE]);
-        assert_eq!(world.ask(10, READ, [2, 16]), success([]));
+        assert_eq!(world.run(10, READ, [2, 16]), success([]));
         assert_eq!(world.bytes(BUFFER_SIZE), world.contents(2, 16));
         assert_eq!(world.ask(10, BUFFER, []).0, 0);
     }

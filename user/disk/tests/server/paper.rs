@@ -130,6 +130,8 @@ pub struct PaperDisk {
     running: Vec<Running>,
     /// The most requests that were running at once.
     pub most_running: usize,
+    /// The addresses that an IOMMU has blocked. Without one, this would be the RAM of others.
+    pub blocked: Vec<u64>,
     /// The Pages of RAM that it has ever used.
     known: BTreeSet<u64>,
     /// When the reset ends, and what the RAM must still hold then.
@@ -177,6 +179,7 @@ impl PaperDisk {
             finished: 0,
             running: Vec::new(),
             most_running: 0,
+            blocked: Vec::new(),
             known: BTreeSet::new(),
             reset: None,
         }
@@ -310,6 +313,12 @@ impl PaperDisk {
             let flags = self.load_number(place + 12, 2);
             assert_eq!(flags & !3, 0);
             assert!(length > 0);
+            if cfg!(feature = "testing") && address == 0x60_0000 {
+                // As in QEMU, the disk stops then.
+                self.blocked.push(address);
+                self.status |= NEEDS_RESET;
+                return;
+            }
             // It must be RAM for the device from the first to the last byte.
             self.find(address, length.try_into().unwrap());
             chain.push((address, length, flags & 2 != 0));

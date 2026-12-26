@@ -19,7 +19,7 @@ fn check_fails(world: &mut World) {
         assert_eq!(world.read(0, 1), failure(DISK_FAILED));
         assert_eq!(world.write(0, &pattern(1, 0)), failure(DISK_FAILED));
         assert_eq!(world.ask(FILES, FLUSH, []), failure(DISK_FAILED));
-        assert_eq!(world.ask(FILES, DESCRIBE, []), success([13, 1]));
+        assert_eq!(world.ask(FILES, DESCRIBE, []), success([13, 2]));
         assert_eq!(world.ask(FILES, BUFFER, []).0, 0);
     }
     assert_eq!(world.state().device.requests, []);
@@ -433,8 +433,14 @@ fn no_memory_for_the_disk() {
         let root = world.computer.0.root;
         root.server()
             .refuse_program_after(server, count, Error::OutOfMemory);
-        let answer = world.ask(FILES, SIZE, []);
-        assert!([success([4, 1]), failure(DISK_FAILED)].contains(&answer));
+        // The server gets memory when it needs it, so either request can be the one that fails.
+        let size = world.ask(FILES, SIZE, []);
+        assert!([success([4, 1]), failure(DISK_FAILED)].contains(&size));
+        let read = world.read(0, 1);
+        if size == failure(DISK_FAILED) {
+            assert_eq!(read, success([]), "{count}");
+        }
+        assert!([success([]), failure(DISK_FAILED)].contains(&read));
         world.check_works();
     }
 }
@@ -445,8 +451,8 @@ fn only_a_reset() {
         let mut device = Device::new(4);
         device.leave_in_use();
         device.reset_time = time;
-        let (computer, mut disk, mut patience, _) = parts(device, true);
-        assert_eq!(disk.reset(&mut patience), Ok(()));
+        let (computer, mut disk, _) = parts(device, true);
+        assert_eq!(disk.reset(), Ok(()));
         let state = computer.state();
         assert!(state.now - SECOND >= time);
         // It does nothing but this reset.
@@ -469,8 +475,8 @@ fn only_a_reset_that_does_not_end() {
             let mut device = Device::new(4);
             device.leave_in_use();
             device.reset_time = time;
-            let (computer, mut disk, mut patience, _) = parts(device, has_clock);
-            assert_eq!(disk.reset(&mut patience), Err(Trouble::NoReset));
+            let (computer, mut disk, _) = parts(device, has_clock);
+            assert_eq!(disk.reset(), Err(Trouble::NoReset));
             let state = computer.state();
             let took = state.now - SECOND;
             assert!((5 * SECOND..5_200 * MS).contains(&took), "{took}");
@@ -483,8 +489,8 @@ fn only_a_reset_that_does_not_end() {
 fn only_a_reset_of_a_disk_that_has_vanished() {
     let mut device = Device::new(4);
     device.is_gone = true;
-    let (_, mut disk, mut patience, _) = parts(device, true);
-    assert!(disk.reset(&mut patience).is_err());
+    let (_, mut disk, _) = parts(device, true);
+    assert!(disk.reset().is_err());
 }
 
 #[test]

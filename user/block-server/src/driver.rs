@@ -95,10 +95,28 @@ pub enum Trouble {
     TimeOut,
     /// A reset has come between a write and its flush.
     CacheLost,
-    /// The disk has not finished its reset in time. It is never used again.
+    /// The disk has not finished its reset in time. It is given up.
     NoReset,
+    /// The disk has another size since a reset. It is given up.
+    OtherSize,
     /// The root program gives the server no RAM for the device.
     NoMemory(Failure),
+}
+
+/// Why a disk does not become ready. `?` turns a trouble into [`NotReady::ThisTime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotReady<T> {
+    /// Only this request fails. The next one begins with a reset and tries again.
+    ThisTime(T),
+    /// The disk is given up, for example because it is another one now. Every later request that
+    /// needs it fails.
+    Forever(T),
+}
+
+impl<T> From<T> for NotReady<T> {
+    fn from(trouble: T) -> Self {
+        Self::ThisTime(trouble)
+    }
 }
 
 /// For what a driver waits.
@@ -163,12 +181,14 @@ pub trait Driver {
         TIME_LIMIT
     }
 
-    /// Gets a device ready that has ended its reset, and returns what it is like. It may have
-    /// changed since the last time.
+    /// Gets a device ready that has ended its reset, and returns what it is like.
+    ///
+    /// The driver remembers what must stay the same after a reset, and compares it. The server
+    /// itself compares only the size.
     ///
     /// # Errors
-    /// Whatever keeps the driver from it. The server begins with a reset the next time.
-    fn get_ready(&mut self, wait: &mut impl Wait) -> Result<Facts, Self::Trouble>;
+    /// Whatever keeps the driver from it, and whether trying again can help. See [`NotReady`].
+    fn get_ready(&mut self, wait: &mut impl Wait) -> Result<Facts, NotReady<Self::Trouble>>;
 
     /// Begins a command. `tag` is not in progress. It does not wait, and the command can fail
     /// later.

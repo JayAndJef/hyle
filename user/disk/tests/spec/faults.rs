@@ -91,6 +91,10 @@ fn a_write_that_goes_wrong() {
         let all = world.contents(0, 20);
         assert_eq!(all[..2 * BLOCK], old[..2 * BLOCK]);
         assert_eq!(all[7 * BLOCK..], old[7 * BLOCK..]);
+        if answer != success([]) {
+            // The next `flush` tells of it once more.
+            assert_eq!(world.ask(FILES, FLUSH, []), failure(DISK_FAILED));
+        }
         check_next(&mut world, fault);
     }
 }
@@ -172,7 +176,7 @@ fn a_late_answer_during_the_reset() {
             world.state().device.reset_time = 2 * SECOND;
             world.state().device.faults.push_back(Fault::Takes(time));
             world.fill(&pattern(16, 1));
-            assert_eq!(world.ask(FILES, kind, [2, 16]), failure(DISK_FAILED));
+            assert_eq!(world.run(FILES, kind, [2, 16]), failure(DISK_FAILED));
             assert!(world.took >= 5 * SECOND);
             // The next request uses other blocks, so that any old byte shows.
             world.fill(&[0; BUFFER_SIZE]);
@@ -210,7 +214,7 @@ fn a_reset_after_a_failure_that_does_not_end() {
         assert!(world.took <= 6 * SECOND);
         // The others work as before.
         assert_eq!(world.read(0, 0), wrong(2));
-        assert_eq!(world.ask(FILES, DESCRIBE, []), success([13, 1]));
+        assert_eq!(world.ask(FILES, DESCRIBE, []), success([13, 2]));
         assert_eq!(world.ask(FILES, BUFFER, []).0, 0);
     }
     assert_eq!(world.state().device.requests, []);
@@ -251,16 +255,22 @@ fn several_failures_in_a_row() {
     world.check_works();
 }
 
-/// A disk that has failed can have changed until the next request.
+/// "The same goes for a virtio disk that has another size after a reset."
 #[test]
 fn another_size_after_a_reset() {
     let mut world = World::new(Device::new(20));
     assert_eq!(world.read(19, 1), success([]));
     world.state().device.faults.push_back(Fault::Forgets);
     assert_eq!(world.read(19, 1), failure(DISK_FAILED));
-    world.state().device.capacity = 10 * 8;
-    assert_eq!(world.read(19, 1), wrong(1));
-    assert_eq!(world.ask(FILES, SIZE, []), success([10, 1]));
+    for capacity in [10 * 8, 20 * 8] {
+        world.state().device.capacity = capacity;
+        assert_eq!(world.read(0, 1), failure(DISK_FAILED));
+        assert_eq!(world.write(0, &pattern(1, 0)), failure(DISK_FAILED));
+        assert_eq!(world.ask(FILES, SIZE, []), failure(DISK_FAILED));
+        assert_eq!(world.ask(FILES, FLUSH, []), failure(DISK_FAILED));
+        assert_eq!(world.ask(FILES, DESCRIBE, []), success([13, 2]));
+        assert_eq!(world.ask(FILES, BUFFER, []).0, 0);
+    }
 }
 
 #[test]
@@ -287,9 +297,9 @@ fn the_client_ends_while_the_disk_does_not_answer() {
     world.state().device.faults.push_back(Fault::Takes(NEVER));
     world.fill(&pattern(16, 3));
     world.computer.plan(SECOND, Event::End(FILES));
-    let _ = world.ask(FILES, WRITE, [0, 16]);
+    let _ = world.run(FILES, WRITE, [0, 16]);
     world.open_buffer(10);
-    assert_eq!(world.ask(10, READ, [0, 16]), success([]));
+    assert_eq!(world.run(10, READ, [0, 16]), success([]));
     assert_eq!(world.bytes(BUFFER_SIZE), world.contents(0, 16));
 }
 

@@ -7,7 +7,7 @@
 //! blocks one has. They run one after another. And a small queue can be full. So the driver keeps
 //! what it cannot send yet, and sends it as soon as others have finished, the oldest first.
 
-use block_server::{Driver, Ended, Facts, Memory, Order, TAGS, Tag, Wait};
+use block_server::{Driver, Ended, Facts, Memory, NotReady, Order, TAGS, Tag, Wait};
 use protocol::disk::{BLOCK_SIZE, MAX_BLOCKS};
 use protocol::pci::Width;
 use runtime::calls::SystemCalls;
@@ -437,12 +437,13 @@ impl<H: Hardware, C: RootCalls> Driver for Virtio<H, C> {
         self.status() == 0
     }
 
-    fn get_ready(&mut self, _wait: &mut impl Wait) -> Result<Facts, Trouble> {
+    fn get_ready(&mut self, _wait: &mut impl Wait) -> Result<Facts, NotReady<Trouble>> {
         let (layout, common) = self.find_registers()?;
-        self.set_up(&layout, common).inspect_err(|_| {
+        let result = self.set_up(&layout, common).inspect_err(|_| {
             // A driver may set bits, but clear none.
             self.set_status(common, self.status() | GIVEN_UP);
-        })
+        });
+        Ok(result?)
     }
 
     fn begin(&mut self, tag: Tag, order: Order) -> Result<(), Trouble> {

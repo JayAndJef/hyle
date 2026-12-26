@@ -5,7 +5,8 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use abi::SlotName;
-use disk::{ALARM, GONE, Hardware, INTERRUPT, Page, Signals, Trouble};
+use block_server::{ALARM, GONE, INTERRUPT, Signals};
+use disk::{Hardware, Page, Trouble};
 use protocol::memory::DeviceAddress;
 use protocol::pci::{Setting, Width};
 use protocol::{Error, Failure, Name, clock};
@@ -186,7 +187,7 @@ impl Shared {
     }
 
     /// Returns when the next thing happens.
-    fn next(&self) -> Option<u64> {
+    pub fn next(&self) -> Option<u64> {
         let state = self.state();
         let events = state.events.iter().map(|event| event.0);
         events
