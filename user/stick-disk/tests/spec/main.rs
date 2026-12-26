@@ -24,6 +24,7 @@ mod judge;
 mod stick;
 mod world;
 
+mod cache;
 mod clocks;
 mod finding;
 mod gone;

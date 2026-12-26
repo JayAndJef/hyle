@@ -217,6 +217,41 @@ fn a_short_read_brings_nothing_wrong() {
     }
 }
 
+/// "The command was not carried out, and is repeated after the two steps above."
+#[test]
+fn an_error_about_an_earlier_command() {
+    let senses = [
+        (3, 0x0c),
+        (4, 0x44),
+        (1, 0x17),
+        UNREADABLE,
+        UNKNOWN_COMMAND,
+        NOT_READY_YET,
+    ];
+    for (format, sense) in senses
+        .iter()
+        .flat_map(|sense| [(0x71, *sense), (0x73, *sense)])
+    {
+        for code in [READ, WRITE] {
+            let test = move |served: Served| async move {
+                let Served { stick, files, .. } = &served;
+                let trouble = Trouble::Deferred(format, sense);
+                stick.borrow_mut().fail(code, 0, 1, trouble);
+                let answer = if code == READ {
+                    files.read(0, 1).await
+                } else {
+                    files.write(0, 1).await
+                };
+                // The stick checks that the table is read before the second attempt.
+                assert_eq!(answer, Ok(()), "{format:#x} {sense:x?} at {code:#x}");
+                assert!(stick.borrow().resets.is_empty());
+                files.assert_works().await;
+            };
+            serve(|_| {}, test);
+        }
+    }
+}
+
 /// "It has started again: the command is repeated, after the two steps above."
 #[test]
 fn a_restart_is_no_failed_attempt() {
@@ -379,6 +414,7 @@ fn another_table_after_a_recovery_is_the_end() {
             (READ, Trouble::Line(Part::Command)),
             (WRITE, Trouble::Fail(RESTARTED)),
             (WRITE, Trouble::Fail(OTHER_ATTENTION)),
+            (WRITE, Trouble::Deferred(0x71, (3, 0x0c))),
         ] {
             serve(
                 |_| {},
@@ -467,9 +503,9 @@ fn a_stick_that_becomes_protected() {
                 .judge()
                 .excuse(served.world.now(), "it is protected now");
             assert_eq!(files.write(0, 1).await, Err(DISK_FAILED));
-            // The page does not say whether `size` knows it now. Both are safe.
-            let answer = files.write(0, 1).await;
-            assert!(answer == Err(DISK_FAILED) || answer == Err(READ_ONLY));
+            // "`size` says so too, whenever `stick-disk` learns it."
+            assert_eq!(files.size().await, Ok((100, false)));
+            assert_eq!(files.write(0, 1).await, Err(READ_ONLY));
             files.read(0, 5).await.unwrap();
             assert!(stick.borrow().left.is_none());
         },

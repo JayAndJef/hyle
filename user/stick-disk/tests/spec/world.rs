@@ -195,12 +195,25 @@ impl World {
     /// There is no clock between these moments.
     pub fn stop_clock(&self, from: u64, to: u64) {
         self.0.clock_gaps.borrow_mut().push((from, to));
+        self.trace(|| format!("there is no clock from {} to {} ms", from / MS, to / MS));
         // Something has to happen at this moment.
         let world = self.clone();
         self.spawn(async move {
             world.until(Some(from), || false).await;
             world.look_at_clock();
         });
+    }
+
+    /// Prints what happens, for whoever sets `STICK_DISK_TRACE` to look at one seed.
+    pub fn trace(&self, text: impl FnOnce() -> String) {
+        if std::env::var_os("STICK_DISK_TRACE").is_some_and(|value| !value.is_empty()) {
+            println!(
+                "{:>9}.{:03} ms  {}",
+                self.now() / MS,
+                self.now() % MS,
+                text()
+            );
+        }
     }
 
     /// Returns whether there is a clock now, and tells the server if it has just ended.
@@ -448,6 +461,7 @@ impl World {
         let line = line.to_string();
         assert!(!line.contains('\n') && !line.contains('\x1b'), "{line:?}");
         assert!(!line.contains("EVIL"), "a text from the stick: {line:?}");
+        self.trace(|| line.clone());
         self.0.lines.borrow_mut().push((self.now(), line));
     }
 }
@@ -681,7 +695,7 @@ where
             None,
             "it ends after it has offered `disk`"
         );
-        assert!(world.now() <= 20_000 * MS + SLACK || !world.had_clock_since(0));
+        assert!(world.now() <= 30_000 * MS + SLACK || !world.had_clock_since(0));
     }
 
     // "at most 20 lines within a minute"

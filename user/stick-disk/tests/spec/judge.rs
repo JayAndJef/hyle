@@ -33,6 +33,8 @@ const AT_START: Write = Write {
 struct State {
     /// Since when the service `disk` is there.
     offered: Option<u64>,
+    /// Whether the server finds out what the stick does with SYNCHRONIZE CACHE.
+    is_asking: bool,
     /// How many drivers there are, and how many have looked.
     drivers: usize,
     looked: usize,
@@ -79,12 +81,23 @@ impl Judge {
             state.looked >= state.drivers,
             "offered before all have looked"
         );
+        assert!(
+            state.is_asking,
+            "nobody has asked whether the stick can store its cache"
+        );
+        state.is_asking = false;
         state.offered = Some(now);
         state.excuses_at_flush = state.excuses.len();
     }
 
     pub fn offered(&self) -> Option<u64> {
         self.0.borrow().offered
+    }
+
+    /// The chosen stick gets its first SYNCHRONIZE CACHE.
+    pub fn ask_for_cache(&self) {
+        let mut state = self.0.borrow_mut();
+        state.is_asking = state.offered.is_none();
     }
 
     pub fn looked(&self) {
@@ -146,19 +159,20 @@ impl Judge {
     /// "One order for the device has 10 seconds, or what is left of the 20 if that is less."
     pub fn check_time(&self, now: u64, milliseconds: u32) {
         let state = self.0.borrow();
+        if state.is_asking {
+            // "This has 10 seconds in addition to the 20."
+            assert!(
+                milliseconds <= 10_000,
+                "{milliseconds} ms for the first try"
+            );
+            return;
+        }
         if state.offered.is_none() {
             assert!(milliseconds <= 5_000, "{milliseconds} ms for a first look");
             return;
         }
         assert!(milliseconds <= 10_000, "{milliseconds} ms for one order");
         for since in state.waits.values() {
-            if std::env::var("STICK_DISK_TRACE").is_ok() {
-                println!(
-                    "order at {} for {milliseconds} ms, waits since {}",
-                    now / MS,
-                    since / MS
-                );
-            }
             assert!(
                 now + u64::from(milliseconds) * MS <= since + 20_000 * MS + SLACK,
                 "{milliseconds} ms, but somebody waits since {} ms",
