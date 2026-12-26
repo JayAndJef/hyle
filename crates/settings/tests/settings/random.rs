@@ -61,12 +61,12 @@ fn number(number: u64, is_hexadecimal: bool) -> String {
     }
 }
 
-/// An amount of memory, and how it is written. With 17 programs, all shares together are at
-/// most 68/70.
+/// An amount of memory, and how it is written. With 18 programs, all shares together are at
+/// most 72/75.
 fn memory() -> impl Strategy<Value = (Memory, String)> {
     let pages = (1..=u64::MAX, any::<bool>())
         .prop_map(|(pages, hexadecimal)| (Memory::Pages(pages), number(pages, hexadecimal)));
-    let share = (1_u64..=4, 70_u64..=1_000, any::<[bool; 2]>()).prop_map(|(parts, whole, how)| {
+    let share = (1_u64..=4, 75_u64..=1_000, any::<[bool; 2]>()).prop_map(|(parts, whole, how)| {
         let text = format!("{}/{}", number(parts, how[0]), number(whole, how[1]));
         (Memory::Share(Share::new(parts, whole).unwrap()), text)
     });
@@ -80,20 +80,29 @@ prop_compose! {
         first in 0_u64..=0xffff,
         last in 0_u64..=0xffff,
         interrupts in prop::collection::btree_set(0_u64..=176, 1..=4),
+        range in (0_u64..=169, 0_u64..=8),
         hexadecimal in any::<bool>(),
-    ) -> (Memory, Ports, Interrupts, [String; 3]) {
+    ) -> (Memory, Ports, [Interrupts; 2], [String; 4]) {
         let (first, last) = (first.min(last), first.max(last));
         let written = |one| number(one, hexadecimal);
         let numbers: Vec<_> = interrupts.iter().map(|one| written(*one)).collect();
         let ports_text = format!("{}-{}", written(first), written(last));
         let ports = Ports::new(first, last).unwrap();
-        let texts = [memory_text, ports_text, numbers.join(" ")];
-        (memory, ports, Interrupts::new(interrupts).unwrap(), texts)
+        let (range, range_text) = match range {
+            (_, 0) => (Interrupts::EMPTY_RANGE, "none".to_owned()),
+            (first, count) => {
+                let last = first + count - 1;
+                let text = format!("{}-{}", written(first), written(last));
+                (Interrupts::range(first, last).unwrap(), text)
+            }
+        };
+        let texts = [memory_text, ports_text, numbers.join(" "), range_text];
+        (memory, ports, [Interrupts::new(interrupts).unwrap(), range], texts)
     }
 }
 
 /// Priorities for the whole table that keep the order, by moving all of them.
-fn priorities() -> impl Strategy<Value = [u64; 11]> {
+fn priorities() -> impl Strategy<Value = [u64; 12]> {
     // The built-in ones are from 40 to 58, and the shell needs at least 21.
     (0_u64..=19, 0_u64..=3)
         .prop_map(|(down, up)| table().map(|program| (program.priority - down + up).min(61)))
@@ -102,18 +111,23 @@ fn priorities() -> impl Strategy<Value = [u64; 11]> {
 prop_compose! {
     /// Settings for all programs, and their lines.
     fn system_file()(
-        resources in prop::collection::vec(resources(), 11),
+        resources in prop::collection::vec(resources(), 12),
         priorities in priorities(),
-        // With 17 programs, that is at most 918.
-        times in prop::collection::vec(1_u64..=54, 11),
-    ) -> ([Program<'static>; 11], Vec<Setting>) {
+        // With 18 programs, that is at most 918. `usb` needs 8.
+        times in prop::collection::vec(8_u64..=51, 12),
+    ) -> ([Program<'static>; 12], Vec<Setting>) {
         let mut programs = table();
         let mut settings = Vec::new();
         for (((program, resources), priority), time) in
             programs.iter_mut().zip(resources).zip(priorities).zip(times)
         {
             program.time = Some(time);
-            let (memory, ports, interrupts, [a, b, c]) = resources;
+            let (memory, ports, [list, range], [a, b, list_text, range_text]) = resources;
+            let (interrupts, c) = if program.name == "usb" {
+                (range, range_text)
+            } else {
+                (list, list_text)
+            };
             program.priority = priority;
             program.memory = memory;
             program.ports = Some(ports);
@@ -168,6 +182,8 @@ fn broken() -> impl Strategy<Value = String> {
         "(keyboard|font|colours|time-zone) = [?-]{0,5}",
         "prompt = a{101,200}",
         "(files|shell)\\.(priority|memory|time|ports|interrupts) = [a-z/-]{0,9}",
+        // Without an `n`, because `none` is right.
+        "usb\\.(priority|memory|time|ports|interrupts) = [a-m/-]{0,9}",
         "(files|shell|log)\\.priority = (0|62|999)",
         "(files|shell|log)\\.time = (0|1001)",
         "keyboard = a{1014,1100}",
@@ -197,7 +213,7 @@ proptest! {
                 "\\PC{0,3}",
                 prop::sample::select(&[
                     "keyboard", "font", "colours", "time-zone", "prompt", "files", "shell",
-                    "log", "screen", ".priority", ".memory", ".time", ".ports", ".interrupts", " = ",
+                    "log", "screen", "usb", "none", "-", ".priority", ".memory", ".time", ".ports", ".interrupts", " = ",
                     "\n", "0x", "18446744073709551615", "/18446744073709551557", "+14:00",
                 ][..]).prop_map(String::from),
             ],
@@ -266,9 +282,9 @@ proptest! {
     /// count is reported, and all the rest counts.
     #[test]
     fn the_result_always_keeps_the_rules(
-        priorities in prop::collection::btree_map(0..11_usize, 1_u64..=61, 0..6),
-        shares in prop::collection::btree_map(0..11_usize, (1_u64..=4, 4_u64..=60), 0..6),
-        times in prop::collection::btree_map(0..11_usize, 1_u64..=150, 0..6),
+        priorities in prop::collection::btree_map(0..12_usize, 1_u64..=61, 0..6),
+        shares in prop::collection::btree_map(0..12_usize, (1_u64..=4, 4_u64..=60), 0..6),
+        times in prop::collection::btree_map(0..12_usize, 8_u64..=150, 0..6),
     ) {
         let mut lines = Vec::new();
         for (index, priority) in &priorities {

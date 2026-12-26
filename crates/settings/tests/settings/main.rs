@@ -17,7 +17,7 @@ fn read_user(file: &[u8]) -> (User<'_>, Vec<(u32, Reason)>) {
 }
 
 /// Reads settings of the system, with the table of `docs/spec/init.md`.
-fn read_system(file: &[u8]) -> ([Program<'static>; 11], Vec<(u32, Reason)>) {
+fn read_system(file: &[u8]) -> ([Program<'static>; 12], Vec<(u32, Reason)>) {
     let mut mistakes = Vec::new();
     let programs = settings::system(file, &table(), |mistake| mistakes.push(numbered(mistake)));
     (programs, mistakes)
@@ -30,13 +30,13 @@ fn numbered(mistake: Mistake) -> (u32, Reason) {
 }
 
 /// The names of the table, in its order.
-const NAMES: [&str; 11] = [
-    "log", "clock", "pci", "disk", "files", "pipes", "power", "keyboard", "screen", "terminal",
-    "shell",
+const NAMES: [&str; 12] = [
+    "log", "clock", "pci", "disk", "usb", "files", "pipes", "power", "keyboard", "screen",
+    "terminal", "shell",
 ];
 
 /// The table of `docs/spec/init.md`. Its shares are those of today's `init`.
-fn table() -> [Program<'static>; 11] {
+fn table() -> [Program<'static>; 12] {
     let ports = |first, last| Some(Ports::new(first, last).unwrap());
     let interrupts = |number| Interrupts::new([number]).unwrap();
     let share = |parts| Memory::Share(Share::new(parts, 6).unwrap());
@@ -48,6 +48,7 @@ fn table() -> [Program<'static>; 11] {
         lowest_priority: 1,
         memory: Memory::Pages(500),
         time: Some(time),
+        lowest_time: 1,
         ports: None,
         interrupts: Interrupts::default(),
     };
@@ -59,12 +60,18 @@ fn table() -> [Program<'static>; 11] {
         Program {
             ports: ports(0x70, 0x71),
             interrupts: interrupts(176),
-            ..server("clock", 55, 30, &["log"])
+            ..server("clock", 56, 30, &["log"])
         },
         server("pci", 57, 10, &["log"]),
         Program {
             interrupts: interrupts(128),
             ..server("disk", 54, 60, &["log", "clock", "pci"])
+        },
+        Program {
+            memory: Memory::Pages(1_600),
+            lowest_time: 8,
+            interrupts: Interrupts::range(129, 136).unwrap(),
+            ..server("usb", 55, 20, &["log", "clock", "pci", "keyboard"])
         },
         Program {
             memory: share(2),
@@ -93,7 +100,7 @@ fn table() -> [Program<'static>; 11] {
             ..server(
                 "shell",
                 40,
-                125,
+                120,
                 &["log", "files", "clock", "pipes", "power", "terminal"],
             )
         },

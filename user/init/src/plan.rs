@@ -2,16 +2,20 @@
 //!
 //! This is the table of `docs/spec/init.md`. [`built_in`] has what `system.conf` can change.
 
+use alloc::format;
+
 use protocol::programs::Permission;
 use protocol::terminal::TerminalNumber;
 use protocol::{Name, clock, disk, files, keyboard, log, pci, pipes, power, screen};
 use settings::{Interrupts, Memory, Ports, Share};
 
-/// How many programs there are: nine servers, four terminals and four shells.
-pub const COUNT: usize = 17;
+/// How many programs there are: nine servers, up to eight drivers for USB, four terminals and four
+/// shells.
+pub const COUNT: usize = 25;
 
-/// How many entries the settings have. All terminals have one together, and so have the shells.
-pub const KINDS: usize = 11;
+/// How many entries the settings have. All terminals have one together, and so have the shells and
+/// the drivers for USB.
+pub const KINDS: usize = 12;
 
 /// The name of all terminals in the settings, and of their file in the archive.
 const TERMINAL: &str = "terminal";
@@ -19,17 +23,56 @@ const TERMINAL: &str = "terminal";
 /// The same for the shells.
 const SHELL: &str = "shell";
 
+/// The same for the drivers of the USB controllers.
+const USB: &str = "usb";
+
 /// The priority of all tools, so a shell needs a higher one.
 const TOOL_PRIORITY: u64 = 20;
 
 /// The interrupt of the disk. It is the first one that a device can send as a message.
 const DISK_INTERRUPT: u64 = 128;
 
+/// The interrupts of the USB controllers, the first and the last one. They follow that of the disk.
+const USB_INTERRUPTS: (u64, u64) = (129, 136);
+
 /// How much `files` gets of what is left after all numbers of Pages.
 const FILES_SHARE: Share = Share::new(2, 6).unwrap();
 
 /// How much each shell gets of it.
 const SHELL_SHARE: Share = Share::new(1, 6).unwrap();
+
+/// The number of a USB controller that Hyle uses, from 1 to 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UsbNumber(u8);
+
+impl UsbNumber {
+    /// All numbers.
+    pub const ALL: [Self; 8] = [
+        Self(1),
+        Self(2),
+        Self(3),
+        Self(4),
+        Self(5),
+        Self(6),
+        Self(7),
+        Self(8),
+    ];
+
+    /// The number of the first controller.
+    pub const FIRST: Self = Self(1);
+
+    /// Returns the number.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Returns the position in a list, from 0 on.
+    #[must_use]
+    pub fn index(self) -> usize {
+        usize::from(self.0.saturating_sub(1))
+    }
+}
 
 /// One of the programs that `init` keeps running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +85,8 @@ pub enum Program {
     Pci,
     /// The driver of the disk. [`Driver`] says which one.
     Disk,
+    /// The driver of this USB controller.
+    Usb(UsbNumber),
     /// The file server.
     Files,
     /// The server for pipes.
@@ -62,11 +107,20 @@ impl Program {
     /// All programs, in the order in which they are started. Nobody depends on a later one.
     pub const ALL: [Self; COUNT] = {
         let [a, b, c, d] = TerminalNumber::ALL;
+        let [e, f, g, h, i, j, k, l] = UsbNumber::ALL;
         [
             Self::Log,
             Self::Clock,
             Self::Pci,
             Self::Disk,
+            Self::Usb(e),
+            Self::Usb(f),
+            Self::Usb(g),
+            Self::Usb(h),
+            Self::Usb(i),
+            Self::Usb(j),
+            Self::Usb(k),
+            Self::Usb(l),
             Self::Files,
             Self::Pipes,
             Self::Power,
@@ -91,6 +145,7 @@ impl Program {
             Self::Clock => clock::SERVICE,
             Self::Pci => pci::SERVICE,
             Self::Disk => disk::SERVICE,
+            Self::Usb(_) => USB,
             Self::Files => files::SERVICE,
             Self::Pipes => pipes::SERVICE,
             Self::Power => power::SERVICE,
@@ -101,7 +156,8 @@ impl Program {
         }
     }
 
-    /// Returns the name for lists. For a server, it is also that of its service.
+    /// Returns the name for lists. For a server, it is also that of its service. The drivers for
+    /// USB offer none.
     #[must_use]
     pub fn name(self) -> Option<Name> {
         match self {
@@ -112,6 +168,7 @@ impl Program {
                 3 => Name::new("shell/3"),
                 _ => Name::new("shell/4"),
             },
+            Self::Usb(number) => Name::new(&format!("{USB}/{}", number.get())),
             _ => Name::new(self.file()),
         }
     }
@@ -124,6 +181,12 @@ impl Program {
             Self::Log => &[],
             Self::Clock | Self::Pci | Self::Pipes | Self::Power | Self::Keyboard => &[log::SERVICE],
             Self::Disk => &[log::SERVICE, clock::SERVICE, pci::SERVICE],
+            Self::Usb(_) => &[
+                log::SERVICE,
+                clock::SERVICE,
+                pci::SERVICE,
+                keyboard::SERVICE,
+            ],
             Self::Files => &[log::SERVICE, clock::SERVICE, disk::SERVICE],
             Self::Screen => &[log::SERVICE, keyboard::SERVICE],
             Self::Terminal(_) => &[log::SERVICE, screen::SERVICE],
@@ -143,7 +206,7 @@ impl Program {
     #[must_use]
     pub fn needs(self, other: Self) -> bool {
         match self {
-            Self::Disk => other == Self::Pci,
+            Self::Disk | Self::Usb(_) => other == Self::Pci,
             Self::Screen => other == Self::Keyboard,
             Self::Terminal(_) => other == Self::Screen,
             Self::Shell(number) => {
@@ -157,12 +220,13 @@ impl Program {
     /// Either this program connects to it at once and does not try again, or `init` has to ask
     /// it for something.
     ///
-    /// `files` is not here, because `init` waits for it and for `disk` in any case.
+    /// `files` is not here, because `init` waits for it and for `disk` in any case. The drivers for
+    /// USB connect to `keyboard` only when somebody presses a key.
     #[must_use]
     pub fn waits_for(self, other: Self) -> bool {
         match self {
             Self::Log => false,
-            Self::Disk => [Self::Log, Self::Clock, Self::Pci].contains(&other),
+            Self::Disk | Self::Usb(_) => [Self::Log, Self::Clock, Self::Pci].contains(&other),
             Self::Screen => [Self::Log, Self::Keyboard].contains(&other),
             Self::Terminal(_) => [Self::Log, Self::Screen].contains(&other),
             Self::Shell(number) => [Self::Log, Self::Terminal(number)].contains(&other),
@@ -175,7 +239,7 @@ impl Program {
     pub const fn works_without_screen(self) -> bool {
         !matches!(
             self,
-            Self::Keyboard | Self::Screen | Self::Terminal(_) | Self::Shell(_)
+            Self::Usb(_) | Self::Keyboard | Self::Screen | Self::Terminal(_) | Self::Shell(_)
         )
     }
 
@@ -185,7 +249,7 @@ impl Program {
     pub const fn waits_for_settings(self) -> bool {
         !matches!(
             self,
-            Self::Log | Self::Clock | Self::Pci | Self::Disk | Self::Files
+            Self::Log | Self::Clock | Self::Pci | Self::Disk | Self::Usb(_) | Self::Files
         )
     }
 
@@ -200,7 +264,7 @@ impl Program {
                 each(name, Permission::Connect);
             }
         }
-        if !matches!(self, Self::Shell(_))
+        if !matches!(self, Self::Shell(_) | Self::Usb(_))
             && let Some(name) = self.name()
         {
             each(name, Permission::Offer);
@@ -241,7 +305,10 @@ impl Driver {
 /// screens, with up to 16 bytes for each character. The smallest characters are 8 pixels wide,
 /// so that is 0.6 Pages for each pixel of a row.
 ///
-/// **Time:** together, this is all that `init` can give away. The tools use that of their shell.
+/// The drivers for USB share theirs, so with 8 controllers each one has 200 Pages.
+///
+/// **Time:** together, this is all that `init` can give away. The tools use that of their shell. The
+/// drivers for USB share theirs too.
 #[must_use]
 pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
     let [number, ..] = TerminalNumber::ALL;
@@ -253,6 +320,7 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
         lowest_priority: 1,
         memory,
         time: Some(time),
+        lowest_time: 1,
         ports: None,
         interrupts: Interrupts::default(),
     };
@@ -267,12 +335,18 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
         settings::Program {
             ports: ports(clock::FIRST_PORT, clock::PORT_COUNT),
             interrupts: interrupt(clock::INTERRUPT),
-            ..entry(Program::Clock, 55, 30, Memory::Pages(500))
+            ..entry(Program::Clock, 56, 30, Memory::Pages(500))
         },
         entry(Program::Pci, 57, 10, Memory::Pages(500)),
         settings::Program {
             interrupts: interrupt(DISK_INTERRUPT),
             ..entry(Program::Disk, 54, 60, Memory::Pages(500))
+        },
+        settings::Program {
+            // At least 1 for each.
+            lowest_time: 8,
+            interrupts: Interrupts::range(USB_INTERRUPTS.0, USB_INTERRUPTS.1).unwrap_or_default(),
+            ..entry(Program::Usb(UsbNumber::FIRST), 55, 20, Memory::Pages(1_600))
         },
         entry(Program::Files, 52, 70, Memory::Share(FILES_SHARE)),
         entry(Program::Pipes, 51, 20, Memory::Pages(2_000)),
@@ -298,15 +372,13 @@ pub fn built_in(width: u32) -> [settings::Program<'static>; KINDS] {
         settings::Program {
             count: 4,
             lowest_priority: TOOL_PRIORITY + 1,
-            ..entry(Program::Shell(number), 40, 125, Memory::Share(SHELL_SHARE))
+            ..entry(Program::Shell(number), 40, 120, Memory::Share(SHELL_SHARE))
         },
     ]
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
-
     use protocol::programs::{MAX_GIVEN_SHARES, MAX_GIVEN_TIME};
 
     use super::*;
@@ -327,9 +399,13 @@ mod tests {
         for entry in table {
             let programs = Program::ALL.into_iter();
             let count = programs.filter(|one| one.file() == entry.name).count();
-            assert_eq!(count, usize::try_from(entry.count).unwrap(), "{entry:?}");
+            // The drivers for USB share what one program would get.
+            let expected = if entry.name == USB { 8 } else { entry.count };
+            assert_eq!(count, usize::try_from(expected).unwrap(), "{entry:?}");
         }
-        assert_eq!(table.iter().map(|one| one.count).sum::<u32>(), 17);
+        assert_eq!(table.iter().map(|one| one.count).sum::<u32>(), 18);
+        let lowest = table.map(|one| one.lowest_time);
+        assert_eq!(lowest, [1, 1, 1, 1, 8, 1, 1, 1, 1, 1, 1, 1]);
     }
 
     #[test]
@@ -348,7 +424,7 @@ mod tests {
     fn the_time_is_all_that_init_can_give_away() {
         let table = built_in(1_280);
         let times = table.map(|one| one.time.unwrap_or(0));
-        assert_eq!(times, [30, 30, 10, 60, 70, 20, 10, 30, 60, 25, 125]);
+        assert_eq!(times, [30, 30, 10, 60, 20, 70, 20, 10, 30, 60, 25, 120]);
         let all = table.map(|one| one.time.unwrap_or(0) * u64::from(one.count));
         assert_eq!(all.iter().sum::<u64>(), MAX_GIVEN_TIME);
         // The two crates do not know each other.
@@ -378,7 +454,11 @@ mod tests {
             memory: Memory::Pages(1),
             time: None,
             ports: None,
-            interrupts: Interrupts::default(),
+            interrupts: if entry.name == USB {
+                Interrupts::EMPTY_RANGE
+            } else {
+                Interrupts::default()
+            },
             ..entry
         });
         let read = settings::system(text.as_bytes(), &empty, |mistake| panic!("{mistake:?}"));

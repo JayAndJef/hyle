@@ -45,7 +45,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 
 ## Not done
 
-- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk`, and `init` says so in the log. The kernel writes why it uses no IOMMU, and `log` shows it.
+- Without an IOMMU that the kernel can use, nothing limits a device that writes to RAM by itself. Whoever controls one must then be trusted like the kernel. Today that is `disk` and each driver for USB, and `init` says so in the log. The kernel writes why it uses no IOMMU, and `log` shows it.
 - With an IOMMU too, [a device can lie about its place](spec/device-spaces.md#what-a-device-can-reach).
 - **NVMe disks work only in QEMU so far.** The driver follows the public specification, but nobody has tried it with a real one. SATA disks do not work.
 - Hyle cannot format a disk, or repair a damaged file system. `cargo xtask run --new-disk` makes a new one.
@@ -66,7 +66,7 @@ Most of the time before went into trips to the host, for the timer and for AVX-5
 - A shell that ends at once without a crash is started again without limit.
 - **Switching off** works only on computers that name the numbers for it in [a simple form](spec/abi.md#switching-off). The kernel does not run the program of the firmware. On all others, you hold the power button.
 - If a server or `init` waits for ever before the shell appears, the screen shows only the last line of the kernel.
-- The keyboard must be PS/2. There are [six layouts](spec/settings.md#settings-of-the-user). USB keyboards work only if the firmware imitates PS/2.
+- **USB keyboards work only in QEMU so far.** [The driver](spec/usb.md) follows the public specifications, but nobody has tried it with a real controller. It knows only controllers with xHCI, and no other USB devices. There are [six layouts](spec/settings.md#settings-of-the-user) for all keyboards.
 - The larger fonts lack some characters, such as `Ω`, `λ` and `π`. A box appears instead.
 - One program can keep its terminal busy for up to 0.1 s with a single request, by clearing the screen thousands of times in it. Measured on the host.
 - [A disk with very many gaps](design/disk-files.md#what-it-costs) holds up all who use `files` for seconds at a time.

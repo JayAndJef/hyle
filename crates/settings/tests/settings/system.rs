@@ -50,8 +50,8 @@ fn the_examples_of_the_table() {
     check_one("shell.memory = 7\nshell.memory = 1/6", "shell", |shell| {
         shell.memory = share(1, 6)
     });
-    check_one("shell.time = 7\nshell.time = 125", "shell", |shell| {
-        shell.time = Some(125);
+    check_one("shell.time = 7\nshell.time = 120", "shell", |shell| {
+        shell.time = Some(120);
     });
     check_one(
         "keyboard.ports = 0-1\nkeyboard.ports = 0x60-0x64",
@@ -62,6 +62,11 @@ fn the_examples_of_the_table() {
         "clock.interrupts = 8\nclock.interrupts = 176",
         "clock",
         |clock| clock.interrupts = Interrupts::new([176]).unwrap(),
+    );
+    check_one(
+        "usb.interrupts = 8-9\nusb.interrupts = 129-136",
+        "usb",
+        |usb| usb.interrupts = Interrupts::range(129, 136).unwrap(),
     );
 }
 
@@ -83,8 +88,13 @@ fn every_program_has_all_settings() {
         check_one(&format!("{name}.ports = 1-2"), name, |one| {
             one.ports = Ports::new(1, 2);
         });
-        check_one(&format!("{name}.interrupts = 5 6"), name, |one| {
-            one.interrupts = Interrupts::new([5, 6]).unwrap();
+        let (text, interrupts) = if name == "usb" {
+            ("5-6", Interrupts::range(5, 6))
+        } else {
+            ("5 6", Interrupts::new([5, 6]))
+        };
+        check_one(&format!("{name}.interrupts = {text}"), name, |one| {
+            one.interrupts = interrupts.unwrap();
         });
         let priority = program(&table(), name).priority;
         check_one(&format!("{name}.priority = {priority}"), name, |_| {});
@@ -230,6 +240,47 @@ fn interrupts() {
             "1 x",
             "x 1",
             "1 -2",
+            // Only `usb` has a range.
+            "1-2",
+            "none",
+        ],
+    );
+}
+
+#[test]
+fn a_range_of_interrupts() {
+    for (text, numbers) in [
+        ("129-136", 129..137),
+        ("0-0", 0..1),
+        ("0x81-130", 129..131),
+        ("169-176", 169..177),
+        ("none", 0..0),
+    ] {
+        let (programs, mistakes) = read_system(format!("usb.interrupts = {text}").as_bytes());
+        let found = program(&programs, "usb").interrupts;
+        assert!(found.numbers().eq(numbers), "{text}: {found:?}");
+        assert_eq!(mistakes, []);
+    }
+    check_wrong(
+        "usb.interrupts",
+        &[
+            "",
+            "129",
+            "129 130",
+            "129-",
+            "-136",
+            "130-129",
+            // Nine of them.
+            "129-137",
+            "0-18446744073709551615",
+            // There is no interrupt 177.
+            "170-177",
+            "177-177",
+            "129-130-131",
+            "129 - 130",
+            "None",
+            "no",
+            "none-none",
         ],
     );
 }
@@ -245,7 +296,7 @@ fn if_the_shares_are_too_many_none_counts() {
     let (programs, mistakes) = read_system(file);
     let mut expected = table();
     expected[0].memory = pages(600);
-    expected[4].priority = 51;
+    expected[5].priority = 51;
     assert_eq!(
         (programs, mistakes),
         (expected, vec![too_many(1), too_many(2)])
@@ -261,8 +312,11 @@ fn if_the_shares_are_too_many_none_counts() {
 #[test]
 fn time() {
     check_one("shell.time = 1", "shell", |shell| shell.time = Some(1));
-    check_one("shell.time = 0x7d", "shell", |shell| shell.time = Some(125));
+    check_one("shell.time = 0x78", "shell", |shell| shell.time = Some(120));
     check_wrong("log.time", &["", "0", "1001", "-1", "1/2", "12.5", "5 %"]);
+    // Up to 8 drivers share it, and each of them needs something.
+    check_one("usb.time = 8", "usb", |usb| usb.time = Some(8));
+    check_wrong("usb.time", &["0", "1", "7", "1001"]);
     // 1,000 is a right value, but never fits, because the others have something too.
     let (programs, mistakes) = read_system(b"log.time = 1000");
     assert_eq!(
@@ -278,7 +332,7 @@ fn if_the_time_is_too_much_no_amount_counts() {
     for file in [
         "power.time = 1",
         "log.time = 31",
-        "shell.time = 126",
+        "shell.time = 121",
         "terminal.time = 26",
     ] {
         let (programs, mistakes) = read_system(file.as_bytes());
@@ -286,8 +340,8 @@ fn if_the_time_is_too_much_no_amount_counts() {
     }
     // Each of the four counts.
     for (file, fits) in [
-        ("shell.time = 124\npower.time = 4", true),
-        ("shell.time = 124\npower.time = 5", false),
+        ("shell.time = 119\npower.time = 4", true),
+        ("shell.time = 119\npower.time = 5", false),
         ("terminal.time = 26\nfiles.time = 66", true),
         ("terminal.time = 26\nfiles.time = 67", false),
     ] {
@@ -303,7 +357,7 @@ fn if_the_time_is_too_much_no_amount_counts() {
     let (programs, mistakes) = read_system(file);
     let mut expected = table();
     expected[0].memory = pages(600);
-    expected[4].priority = 51;
+    expected[5].priority = 51;
     assert_eq!(
         (programs, mistakes),
         (expected, vec![too_much(1), too_much(3)])
@@ -346,7 +400,9 @@ fn a_priority_that_breaks_the_order_does_not_count() {
         "terminal.priority = 40",
         "terminal.priority = 54",
         "shell.priority = 50",
-        "disk.priority = 55",
+        "disk.priority = 56",
+        // Its servers are `keyboard` and `clock`, with 56.
+        "usb.priority = 56",
     ] {
         let (programs, mistakes) = read_system(file.as_bytes());
         assert_eq!((programs, mistakes), (table(), vec![wrong(1)]), "{file}");
@@ -373,7 +429,7 @@ fn a_wrong_order_leaves_other_priorities_alone() {
     // `log` is too low for everybody. The others are right without it.
     let (programs, mistakes) = read_system(b"shell.priority = 30\nlog.priority = 35");
     let mut expected = table();
-    expected[10].priority = 30;
+    expected[11].priority = 30;
     assert_eq!((programs, mistakes), (expected, vec![wrong(2)]));
     // If two of the file do not fit together, both do not count.
     let (programs, mistakes) = read_system(b"files.priority = 45\nshell.priority = 45");

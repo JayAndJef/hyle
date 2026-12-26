@@ -95,12 +95,9 @@ impl World {
     pub fn run_nvme(&self, program: ProgramNumber) -> bool {
         let words = self.words("nvme").0;
         let mut notes = self.notes.borrow_mut();
-        assert_eq!(notes.driver, Some(program), "it does not have the disk");
-        let place = notes.orders.iter().rev().find_map(|order| match order {
-            pci::Request::HandOver { place, .. } => Some(*place),
-            _ => None,
-        });
-        let place = place.unwrap();
+        let mut drivers = notes.drivers.iter();
+        let (place, _) = drivers.find(|(_, driver)| **driver == program).unwrap();
+        let place = *place;
         let behaviour = notes.nvme[&place];
         let mut run = Run {
             place,
