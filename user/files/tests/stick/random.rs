@@ -191,7 +191,7 @@ impl Model {
                             Err(vec![Error::NotAllowed])
                         }
                         // See the test `removing_a_folder_with_an_open_file`.
-                        _ if self.holds_open(&path) => Err(vec![NOT_EMPTY, Error::NotAllowed]),
+                        _ if self.holds_open(&path) => Err(vec![Error::NotAllowed]),
                         _ => self
                             .tree
                             .remove(&path, *kind == 2)
