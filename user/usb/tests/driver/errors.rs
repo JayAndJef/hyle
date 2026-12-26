@@ -159,6 +159,12 @@ fn a_command_can_fail_or_hang_once() {
     for (way, device) in devices() {
         for kind in kinds.into_iter().chain(endpoints) {
             for trick in [Code(5), Code(19), Hangs, HangsAndWorks, IsNotSeen] {
+                // These end the program, and have a test of their own.
+                if let Code(code) = trick
+                    && (kind == LEAVE_SLOT || kind == STOP_ENDPOINT && code == 5)
+                {
+                    continue;
+                }
                 let mut computer = computer_with_hubs();
                 let mut device = device.clone();
                 if endpoints.contains(&kind) {
@@ -222,14 +228,33 @@ fn a_controller_that_hangs_ends_the_program() {
 
 #[test]
 fn a_controller_must_forget_a_device() {
-    for (count, end) in [(2, None), (3, Some(End::Broken))] {
+    // A refusal is the end. A command that was given up gets three attempts.
+    let (refusal, hangs) = (CommandTrick::Code(5), CommandTrick::Hangs);
+    let broken = Some(End::Broken);
+    for (trick, count, end) in [(refusal, 1, broken), (hangs, 2, None), (hangs, 3, broken)] {
         let mut computer = computer();
-        let trick = (LEAVE_SLOT, 0, CommandTrick::Code(5));
-        computer.world.get().paper.command_tricks = vec![trick; count];
+        computer.world.get().paper.command_tricks = vec![(LEAVE_SLOT, 0, trick); count];
         computer.pull(&[8]);
-        computer.wait(200);
+        computer.wait(4_000);
         assert_eq!(computer.end, end);
+        let line = "ERROR usb/1: the controller does not forget a device";
+        assert_eq!(computer.log().contains(&line.into()), end.is_some());
     }
+}
+
+#[test]
+fn a_controller_must_stop_an_endpoint() {
+    let mut computer = computer();
+    let trick = (STOP_ENDPOINT, 0, CommandTrick::Code(5));
+    computer.world.get().paper.command_tricks = vec![trick];
+    let mut device = Device::keyboard();
+    device.tricks.insert(2, Trick::Never);
+    computer.plug(&[5], device);
+    computer.wait(4_000);
+    assert_eq!(computer.end, Some(End::Broken));
+    let log = computer.log();
+    let line = "ERROR usb/1: the controller does not stop an endpoint";
+    assert_eq!(log, [line]);
 }
 
 #[test]

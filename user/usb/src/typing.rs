@@ -42,27 +42,32 @@ impl Typing {
         }
     }
 
-    /// Tells the server about a key of the keyboard at `path`. `held` has the bits of those
-    /// modifiers that are held down on any keyboard.
+    /// Tells the server about a key of the keyboard at `path`. The time until it comes again begins
+    /// at `start`. `held` has the bits of those modifiers that are held down on any keyboard.
     pub(crate) fn tell(
         &mut self,
         hardware: &mut impl Hardware,
         path: Path,
         change: Change,
+        start: u64,
         held: u8,
     ) {
         let Change { usage, is_down } = change;
         if is_down {
-            // Pressing any other key ends the repetition too, also if that one does not repeat.
             self.repeated = (modifier_bit(usage) == 0).then(|| Repeated {
                 path,
                 usage,
-                timer: Timer::new(hardware.now(), FIRST_TIME),
+                timer: Timer::new(start, FIRST_TIME),
             });
         } else if self.is_repeated(path, usage) {
             self.repeated = None;
         }
         self.send(hardware, change, held);
+    }
+
+    /// Lets no key come again. Pressing any other key does that, also one that does not repeat.
+    pub(crate) const fn end_repetition(&mut self) {
+        self.repeated = None;
     }
 
     /// Returns whether this key is the one that comes again.
@@ -97,8 +102,9 @@ impl Typing {
         self.is_connected
     }
 
-    /// Presses the key again if it is time.
-    pub(crate) fn repeat(&mut self, hardware: &mut impl Hardware, now: u64, held: u8) {
+    /// Presses the key again if it is time. If the driver was late, the time until the next one
+    /// begins at `start`.
+    pub(crate) fn repeat(&mut self, hardware: &mut impl Hardware, now: u64, start: u64, held: u8) {
         let Some(key) = &mut self.repeated else {
             return;
         };
@@ -109,7 +115,7 @@ impl Typing {
         // driver was late, and does not make up for it.
         let next = Timer::new(key.timer.end(), NEXT_TIMES);
         key.timer = if next.is_over(now) {
-            Timer::new(now, NEXT_TIMES)
+            Timer::new(start, NEXT_TIMES)
         } else {
             next
         };

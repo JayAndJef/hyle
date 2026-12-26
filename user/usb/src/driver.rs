@@ -95,12 +95,19 @@ const STAY_TIME: u32 = 100;
 const COMMAND_TIME: u32 = 1_000;
 /// How long it may take to give a command up.
 const ABORT_TIME: u32 = 5_000;
-/// How often the controller may fail to forget a device.
-const MOST_REFUSALS: u8 = 3;
+/// How often the command to forget a device may be given up.
+const MOST_ATTEMPTS: u8 = 3;
 /// How many reports in a row may fail.
 pub(crate) const MOST_ERRORS: u8 = 3;
+/// How long an attempt with a new device may take, in thousandths of a second.
+const ATTEMPT_TIME: u32 = 5_000;
 /// How many attempts a new device has.
 const MOST_FAILURES: u8 = 3;
+/// How long an alarm is at most while a time is running, in thousandths of a second. New times begin
+/// when it comes, so none of them is longer than it should be by more than this.
+const STEP: u32 = 10;
+/// How long it is while the driver only watches the controller. The page allows 2 seconds.
+const WATCH_TIME: u32 = 1_500;
 /// How often one call of [`Usb::handle`] looks for new events. So even a keyboard that types
 /// without end does not keep the program from hearing its other signals.
 const ROUNDS: usize = 64;
@@ -120,6 +127,16 @@ struct Command {
     is_aborted: bool,
     /// Whether it is over, and only the ring has not stopped yet.
     is_over: bool,
+}
+
+/// The alarm that is set.
+#[derive(Clone, Copy, Debug)]
+struct Alarm {
+    /// When it comes.
+    end: u64,
+    /// Whether a time is running that it measures. Otherwise the driver only looks at the
+    /// controller then, and any other alarm can replace it.
+    is_needed: bool,
 }
 
 /// The driver of one controller, and of all devices behind it.
@@ -146,6 +163,8 @@ pub struct Usb<H: Hardware, C = SystemCalls> {
     pub(crate) places: Vec<Place>,
     /// Whose turn it is to have a command.
     turn: usize,
+    /// The place that the next device gets, if it is free.
+    pub(crate) next_place: usize,
     /// The devices that are connected, in no particular order.
     pub(crate) devices: Vec<Device>,
     /// Makes the order of the devices.
@@ -154,8 +173,8 @@ pub struct Usb<H: Hardware, C = SystemCalls> {
     typing: Typing,
     /// Whether there is a clock, as far as the driver knows. Without one, no time is ever over.
     has_clock: bool,
-    /// When the alarm comes, if one is set.
-    alarm: Option<u64>,
+    /// The alarm that is set, if there is one.
+    alarm: Option<Alarm>,
     /// Which kernel has the root program that has given the RAM.
     calls: PhantomData<fn() -> C>,
 }
@@ -220,6 +239,7 @@ pub fn start<H: Hardware, C: RootCalls>(
         command: None,
         events,
         turn: 0,
+        next_place: 0,
         devices: Vec::new(),
         count: 0,
         typing: Typing::new(),
@@ -404,7 +424,8 @@ impl<H: Hardware, C> Usb<H, C> {
         let now = self.hardware.now();
         if self.has_clock {
             let held = self.held();
-            self.typing.repeat(&mut self.hardware, now, held);
+            let next = self.beginning();
+            self.typing.repeat(&mut self.hardware, now, next, held);
         }
         self.set_alarm(is_done);
         Ok(())
@@ -576,8 +597,9 @@ impl<H: Hardware, C> Usb<H, C> {
                         self.ram.write_long(LISTS, 8 * u16::from(place.slot), 0);
                         place.slot = 0;
                     }
-                    (_, Use::Leaving(refusals)) if refusals + 1 < MOST_REFUSALS => {
-                        place.usage = Use::Leaving(refusals + 1);
+                    // It was given up, so the controller has not refused yet.
+                    (Err(Fault::Late), Use::Leaving(attempts)) if attempts + 1 < MOST_ATTEMPTS => {
+                        place.usage = Use::Leaving(attempts + 1);
                     }
                     _ => return Err(Trouble::NotForgotten),
                 }
@@ -593,6 +615,8 @@ impl<H: Hardware, C> Usb<H, C> {
             }
             Order::AddReports if result.is_ok() => place.reports.flow = Flow::Idle,
             Order::TakeSlot | Order::SetPacketSize | Order::AddReports => {}
+            // Nobody knows which RAM the endpoint still uses.
+            Order::Stop(_) if is_refusal(result) => return Err(Trouble::NotStopped),
             Order::Reset(side) | Order::Stop(side) => {
                 let next = place.after_stop(side);
                 if !place.pipe(side).has_stopped(result, next) {
@@ -638,8 +662,8 @@ impl<H: Hardware, C> Usb<H, C> {
             has_changed |= self.tend_device(device, now)?;
             number += 1;
         }
-        has_changed |= self.choose_next(now);
-        has_changed |= self.send_command(now);
+        has_changed |= self.choose_next();
+        has_changed |= self.send_command();
         Ok(has_changed)
     }
 
@@ -654,6 +678,30 @@ impl<H: Hardware, C> Usb<H, C> {
         let is_in_use =
             |device: &&Device| matches!(device.state, State::Keyboard(_) | State::Hub(_));
         devices.filter(is_in_use).count()
+    }
+
+    /// Returns when a time begins that is measured from now on.
+    ///
+    /// On some computers, [`now`](Hardware::now) stands still while the processor sleeps, and
+    /// catches up when the alarm comes. Until then, nobody knows how much of the alarm is over.
+    /// So the time begins only with the end of the alarm. Otherwise it could be too short.
+    fn beginning(&mut self) -> u64 {
+        let now = self.hardware.now();
+        let is_running = self.next_time().is_some();
+        match &mut self.alarm {
+            Some(alarm) if alarm.is_needed && is_running => alarm.end.max(now),
+            Some(alarm) => {
+                // Nobody would miss it, so the new time gets an alarm of its own.
+                alarm.is_needed = false;
+                now
+            }
+            None => now,
+        }
+    }
+
+    /// Begins a time of so many thousandths of a second.
+    pub(crate) fn begin(&mut self, milliseconds: u32) -> Timer {
+        Timer::new(self.beginning(), milliseconds)
     }
 
     /// Returns whether a time is over. Without a clock, none is.
@@ -673,8 +721,9 @@ impl<H: Hardware, C> Usb<H, C> {
             return Err(Trouble::Hangs);
         }
         self.controller.abort(self.commands.address(&self.ram));
+        let timer = self.begin(ABORT_TIME);
         self.command = Some(Command {
-            timer: Timer::new(now, ABORT_TIME),
+            timer,
             is_aborted: true,
             ..command
         });
@@ -723,7 +772,7 @@ impl<H: Hardware, C> Usb<H, C> {
             // Bit 7 is the direction (section 9.3.4 of USB 2.0).
             let request = Request::clear_halt(place.reports.index >> 1 | 0x80);
             place.is_resuming = true;
-            self.send_request(number, request, now);
+            self.send_request(number, request);
             return true;
         }
         false
@@ -735,21 +784,10 @@ impl<H: Hardware, C> Usb<H, C> {
         let is_broken = self.place_of(&device).is_some_and(|place| place.is_broken);
         match device.state {
             State::New(timer) if self.is_over(timer, now) => {
-                if let Some((hub, port)) = path.hub() {
-                    self.change(path, |device| device.state = State::Checked);
-                    self.change_hub(hub, |hub| hub.unseen |= 1 << port);
-                } else {
-                    self.look_at_port(path.root())?;
-                    self.change(path, |found| {
-                        // If it was pulled out meanwhile, this is another one.
-                        if found.order == device.order {
-                            found.state = State::Waiting;
-                        }
-                    });
-                }
+                self.change(path, |device| device.state = State::Waiting);
                 return Ok(true);
             }
-            State::New(_) | State::Checked | State::Waiting | State::Ignored(_) => {
+            State::New(_) | State::Waiting | State::Ignored(_) => {
                 if device.is_on && path.hub().is_none() {
                     self.controller.disable_port(path.root());
                     self.change(path, |device| device.is_on = false);
@@ -760,7 +798,7 @@ impl<H: Hardware, C> Usb<H, C> {
                 self.fail(path, Fault::Stuck);
                 return Ok(true);
             }
-            State::Preparing(preparing) => return Ok(self.prepare(device, preparing, now)),
+            State::Preparing(preparing) => return self.prepare(device, preparing, now),
             State::Keyboard(_) | State::Hub(_) if is_broken => {
                 self.begin_anew(path);
                 return Ok(true);
@@ -786,12 +824,12 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Sends a request to the device with this place. Its endpoint 0 is idle.
-    pub(crate) fn send_request(&mut self, number: usize, request: Request, now: u64) {
+    pub(crate) fn send_request(&mut self, number: usize, request: Request) {
+        let timer = self.begin(COMMAND_TIME);
         let Some(place) = self.places.get_mut(number) else {
             return;
         };
         let buffer = place.answers(&self.ram);
-        let timer = Timer::new(now, COMMAND_TIME);
         place.control.ask(&self.ram, request, buffer, timer);
         if !place.is_resuming {
             place.work = Work::Request;
@@ -800,7 +838,7 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Gives the controller the next command, if it has none. All places take turns.
-    fn send_command(&mut self, now: u64) -> bool {
+    fn send_command(&mut self) -> bool {
         if self.command.is_some() {
             return false;
         }
@@ -817,13 +855,14 @@ impl<H: Hardware, C> Usb<H, C> {
         let Some(entry) = self.command_entry(number, order) else {
             return false;
         };
+        let timer = self.begin(COMMAND_TIME);
         let [entry] = self.commands.push(&self.ram, [entry]);
         self.controller.ring(0, 0);
         self.command = Some(Command {
             place: number,
             order,
             entry,
-            timer: Timer::new(now, COMMAND_TIME),
+            timer,
             is_aborted: false,
             is_over: false,
         });
@@ -887,7 +926,7 @@ impl<H: Hardware, C> Usb<H, C> {
     }
 
     /// Looks at a port of the controller, if it speaks USB 2.
-    fn look_at_port(&mut self, port: u8) -> Result<(), Trouble> {
+    pub(crate) fn look_at_port(&mut self, port: u8) -> Result<(), Trouble> {
         if self.controller.ports_with(port).is_some() {
             let look = self.controller.look(port)?;
             self.see(Path::new(port), look);
@@ -913,7 +952,7 @@ impl<H: Hardware, C> Usb<H, C> {
         }
         let Some(device) = self.device(path) else {
             let order = self.next_order();
-            let timer = Timer::new(self.hardware.now(), STAY_TIME);
+            let timer = self.begin(STAY_TIME);
             self.devices.push(Device {
                 path,
                 order,
@@ -936,7 +975,6 @@ impl<H: Hardware, C> Usb<H, C> {
             self.change(path, |device| device.is_on = true);
         }
         match state {
-            State::Checked => self.change(path, |device| device.state = State::Waiting),
             State::Preparing(preparing) => self.see_prepared(path, preparing, look),
             // The port has switched itself off after an error (section 4.19.1.1.6, and section
             // 11.8.1 of USB 2.0).
@@ -1072,7 +1110,12 @@ impl<H: Hardware, C> Usb<H, C> {
                 }
             });
             let held = self.held();
-            self.typing.tell(&mut self.hardware, path, change, held);
+            if change.is_down {
+                self.typing.end_repetition();
+            }
+            let start = self.beginning();
+            self.typing
+                .tell(&mut self.hardware, path, change, start, held);
         }
         self.change_keys(path, |keys| *keys = new);
     }
@@ -1142,37 +1185,59 @@ impl<H: Hardware, C> Usb<H, C> {
 
     /// Sets the alarm for the time that is over next, unless one comes early enough anyway.
     /// `is_done` is `false` if there can be more events. Then it comes at once.
+    ///
+    /// **While a time is running, the alarm is short, and nothing replaces it** as long as it comes
+    /// early enough. On a computer whose counter stands still, all time since the last alarm would
+    /// be lost otherwise, and whoever types would stop all other times.
     fn set_alarm(&mut self, is_done: bool) {
         let now = self.hardware.now();
-        // A device that waits for its turn has no time of its own. But without a clock, its turn
-        // does not come. So this one also finds out whether there is a clock.
+        let after = |time: u32| now.saturating_add(u64::from(time) * 1_000);
+        let next = if is_done { self.next_time() } else { Some(now) };
+        let is_needed = next.is_some();
+        // A broken controller need not interrupt, so the driver looks at it from time to time. And
+        // a device that waits for its turn gets none without a clock, so the driver must notice
+        // that there is none.
         let mut devices = self.devices.iter();
-        let is_waiting = devices.any(|device| matches!(device.state, State::Waiting));
-        let turn = is_waiting.then(|| now + u64::from(STAY_TIME) * 1_000);
-        let next = if is_done {
-            self.next_time().or(turn)
-        } else {
-            Some(now)
+        let is_watching = devices.any(|device| {
+            matches!(
+                device.state,
+                State::Keyboard(_) | State::Hub(_) | State::Waiting
+            )
+        });
+        let next = match next {
+            Some(next) => next.min(after(STEP)),
+            None if is_watching => after(WATCH_TIME),
+            None => {
+                // Nothing needs a clock.
+                self.has_clock = true;
+                if let Some(alarm) = &mut self.alarm {
+                    alarm.is_needed = false;
+                }
+                return;
+            }
         };
-        let Some(next) = next else {
-            // Nothing needs a clock.
-            self.has_clock = true;
+        if !self.has_clock {
             return;
-        };
-        if !self.has_clock || self.alarm.is_some_and(|alarm| alarm <= next) {
+        }
+        if let Some(alarm) = &mut self.alarm
+            && alarm.end <= next
+            && (alarm.is_needed || !is_needed)
+        {
+            alarm.is_needed = is_needed;
             return;
         }
         // An alarm that comes a moment too early would only be followed by another one.
         let time = next.saturating_sub(now).div_ceil(1_000).max(1);
         let time = u32::try_from(time).unwrap_or(u32::MAX);
         self.has_clock = self.hardware.set_alarm(time);
-        self.alarm = self
-            .has_clock
-            .then(|| now.saturating_add(u64::from(time) * 1_000));
+        self.alarm = self.has_clock.then(|| Alarm {
+            end: after(time),
+            is_needed,
+        });
     }
 
     /// Chooses the next device to get ready, if none is.
-    fn choose_next(&mut self, now: u64) -> bool {
+    fn choose_next(&mut self) -> bool {
         if self.count_in_use() < MOST_IN_USE {
             for device in &mut self.devices {
                 if let State::Ignored(true) = device.state {
@@ -1203,8 +1268,22 @@ impl<H: Hardware, C> Usb<H, C> {
         let Some(device) = waiting.min_by_key(|device| device.order) else {
             return false;
         };
-        device.state = State::Preparing(Preparing::new(now));
+        let path = device.path;
+        let timer = self.begin(ATTEMPT_TIME);
+        self.change(path, |device| {
+            device.state = State::Preparing(Preparing::new(timer));
+        });
         true
+    }
+}
+
+/// Returns whether the controller has refused to stop an endpoint. If it was not running, or the
+/// controller does not know the device any more, it stands still already. And a command that was
+/// given up is no refusal: the device is forgotten next.
+const fn is_refusal(result: Result<(), Fault>) -> bool {
+    match result {
+        Err(Fault::Code(code)) => !matches!(code, code::WRONG_STATE | code::NO_SLOT),
+        _ => false,
     }
 }
 

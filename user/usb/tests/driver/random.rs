@@ -245,7 +245,11 @@ fn act(computer: &mut Computer, step: &Step) -> bool {
             return true;
         }
         Step::Command(kind, after, trick) => {
-            // After three refusals to forget a device, the driver would end.
+            // A refusal of these two ends the program, and so do three late ones.
+            let can_end = matches!(*kind, LEAVE_SLOT | STOP_ENDPOINT);
+            if can_end && matches!(trick, CommandTrick::Code(_)) {
+                return false;
+            }
             if *kind != LEAVE_SLOT || paper.command_tricks.iter().all(|other| other.0 != *kind) {
                 paper.command_tricks.push((*kind, *after, *trick));
             }
