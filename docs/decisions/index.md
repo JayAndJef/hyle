@@ -797,6 +797,7 @@ The blocks are still copied between the RAM for the device and the buffer. [The 
 A mistake here can destroy somebody's other system, and nothing brings the files back. So [the rules](../spec/partitions.md) need the mark of Hyle on the partition, and in addition either its number in `system.conf` or that Hyle has started from this disk. In doubt, files stay in RAM.
 
 - **The driver decides, and not `init` or `files`.** So there is one place that knows the borders, and it is the last one before the disk. A server between `files` and the driver could do it for all kinds of disks, but then the driver would still reach everything.
+- **If two disks fit, none is used.** One of them can be a backup of the other, and the first start of `files` would already change it. So `init` looks at all NVMe disks before it uses one. With several disks, the start takes a little longer.
 - **Hyle never writes a table,** and has no tool that makes partitions. Linux has good ones.
 - **Only the first copy of the table counts,** and only if everything in it is right. Linux also takes the second one, which helps with a damaged disk. Hyle leaves that to the user.
 - **A virtio disk needs no mark,** because somebody has made it for this virtual computer.
