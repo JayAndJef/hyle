@@ -47,6 +47,7 @@ pub mod share;
 pub mod slot;
 #[cfg(test)]
 mod testing;
+pub mod text;
 pub mod thread;
 mod tree;
 mod untyped;
