@@ -142,37 +142,77 @@ fn a_connection_that_fails_later() {
     }
 }
 
-/// "The port gets a "warm reset", 3 times at most until something is connected there."
+/// "The port gets a "warm reset". After three of them, it gets another one only every 10 seconds,
+/// until something is connected there."
 #[test]
 fn a_connection_that_never_works() {
     for failure in [Compliance, Inactive] {
         let mut computer = with_keyboard();
         let bad = || Device::stick(SUPER, 7).trains(&[failure; 50]);
+        // "A pause always has its full time, and never more than twice that."
+        let check = |resets: &[(u64, bool)], least: usize| {
+            assert!(resets.len() >= least, "{failure:?}: {resets:?}");
+            for (number, pair) in (1..).zip(resets.windows(2)) {
+                let time = (pair[1].0 - pair[0].0) / MS;
+                let limits = if number < 3 {
+                    999..=2_300
+                } else {
+                    9_999..=20_010
+                };
+                assert!(limits.contains(&time), "{failure:?}: {time} ms");
+            }
+        };
         computer.plug(&[6], bad());
         computer.plug(&[3], Device::keyboard());
         type_for(&mut computer, 15_000);
-        assert_eq!(resets(&computer, 6).len(), 3, "{failure:?}");
         // Events of other ports change nothing.
-        for _ in 0..5 {
+        for _ in 0..12 {
             computer.plug(&[2], Device::keyboard());
             computer.run(1_500);
             computer.pull(&[2]);
             computer.run(1_500);
         }
-        assert_eq!(resets(&computer, 6).len(), 3, "{failure:?}");
+        let first = resets(&computer, 6);
+        check(&first, 5);
         computer.check_keyboard(&[3]);
         // Something is connected, so the next one gets 3 again.
         computer.pull(&[6]);
         computer.run(500);
-        computer.plug_stick(&[6], Device::stick(SUPER, 8));
+        computer.plug_stick_within(&[6], Device::stick(SUPER, 8), 21_000);
         check_stick(&mut computer, &[6], 8);
+        let before = resets(&computer, 6).len();
         computer.pull(&[6]);
         computer.run(500);
         computer.plug(&[6], bad());
         computer.plug(&[2], Device::keyboard());
-        type_for(&mut computer, 15_000);
-        assert_eq!(resets(&computer, 6).len(), 6, "{failure:?}");
+        type_for(&mut computer, 30_000);
+        check(&resets(&computer, 6)[before..], 4);
         assert_eq!(computer.get().controller.used_slots(), 3);
+    }
+}
+
+/// "`usb` never gives up, because somebody can have exchanged the device, and the port does not
+/// tell."
+#[test]
+fn one_bad_connection_after_the_other() {
+    for failure in [Compliance, Inactive] {
+        for pause in [0, 1, 50, 3_000] {
+            let mut computer = with_keyboard();
+            for _ in 0..4 {
+                computer.plug(&[6], Device::stick(SUPER, 7).trains(&[failure; 50]));
+                computer.plug(&[2], Device::keyboard());
+                computer.run(2_500);
+                computer.pull(&[2]);
+                computer.pull(&[6]);
+                computer.run(pause);
+            }
+            computer.plug(&[6], Device::stick(SUPER, 8).trains(&[failure]));
+            // "For the first of these there is not even an event", so another port must have one.
+            computer.run(500);
+            computer.plug(&[2], Device::keyboard());
+            computer.run(41_000);
+            check_stick(&mut computer, &[6], 8);
+        }
     }
 }
 

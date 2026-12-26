@@ -1667,7 +1667,12 @@ impl Controller {
             && self.bus.is_reachable(&place)
         {
             let speed = u32::from(self.shape.speed(device.speed));
-            assert_eq!(input[0] >> 20 & 15, speed, "the speed of {place:?}");
+            // The driver cannot know the new speed while it has not heard that somebody has
+            // exchanged the device.
+            assert!(
+                input[0] >> 20 & 15 == speed || self.bus.has_news(&place),
+                "the speed of {place:?}"
+            );
             let is_right = match device.speed {
                 Speed::Low => packet == 8,
                 Speed::Full => [8, 16, 32, 64].contains(&packet),
