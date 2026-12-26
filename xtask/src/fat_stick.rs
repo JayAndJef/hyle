@@ -5,7 +5,7 @@
 //! **Everything outside of the file system is noise,** and a test can compare every byte of it
 //! afterwards.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -145,6 +145,22 @@ impl FatStick {
             })
             .map_err(failed("copy", &path))?;
         Ok(FileSystem(path))
+    }
+
+    /// Writes a file system that was repaired back to the stick. That one must be pulled out.
+    ///
+    /// # Errors
+    /// Fails if a file cannot be read or written.
+    pub fn put_back(&self, system: &FileSystem) -> Result {
+        let mut copy = File::open(&system.0).map_err(failed("open", &system.0))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .map_err(failed("open", &self.path))?;
+        file.seek(SeekFrom::Start(self.place.start))
+            .and_then(|_| std::io::copy(&mut copy, &mut file))
+            .map_err(failed("write", &self.path))?;
+        Ok(())
     }
 }
 
