@@ -368,18 +368,25 @@ fn a_port_can_switch_itself_on() {
 }
 
 #[test]
-fn a_controller_must_stop_an_endpoint() {
-    let mut computer = computer();
-    let trick = (STOP_ENDPOINT, 0, CommandTrick::Code(5));
-    computer.world.get().paper.command_tricks = vec![trick];
-    let mut device = Device::keyboard();
-    device.tricks.insert(2, Trick::Never);
-    computer.plug(&[5], device);
-    computer.wait(4_000);
-    assert_eq!(computer.end, Some(End::Broken));
-    let log = computer.log();
-    let line = "ERROR usb/1: the controller does not stop an endpoint";
-    assert_eq!(log, [line]);
+fn a_device_is_forgotten_if_an_endpoint_does_not_stop() {
+    for trick in [CommandTrick::Code(5), CommandTrick::Hangs] {
+        let mut computer = computer();
+        computer.world.get().paper.command_tricks = vec![(STOP_ENDPOINT, 0, trick)];
+        let mut device = Device::keyboard();
+        device.tricks.insert(2, Trick::Never);
+        computer.plug(&[5], device);
+        wait_and_type(&mut computer, 30);
+        // The endpoint can still use its RAM until the controller has forgotten the device.
+        let done = std::mem::take(&mut computer.world.get().paper.commands_done);
+        let stop = done.iter().position(|(kind, ..)| *kind == STOP_ENDPOINT);
+        let slot = done[stop.unwrap()].1;
+        let mut next = done[stop.unwrap() + 1..].iter();
+        let next = next.find(|(_, other, _)| *other == slot);
+        assert_eq!(next, Some(&(LEAVE_SLOT, slot, 1)));
+        // The next attempt works.
+        computer.try_keyboard(&[5]);
+        assert_eq!(computer.end, None);
+    }
 }
 
 #[test]
