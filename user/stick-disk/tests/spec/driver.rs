@@ -277,14 +277,10 @@ impl Driver {
                 answer.set(Some(is_wanted));
             }
             Wish::Gone(stick) => {
-                let mut devices = self.0.devices.borrow_mut();
-                let position = devices
-                    .iter()
-                    .position(|device| Rc::ptr_eq(&device.stick, &stick));
                 // The server may have said "forget" before.
-                let Some(position) = position else { return };
-                let device = devices.remove(position).number;
-                drop(devices);
+                let Some(device) = self.remove(&stick) else {
+                    return;
+                };
                 current.take_if(|current| Rc::ptr_eq(&current.stick, &stick));
                 if stick.borrow().is_home() {
                     world
@@ -298,6 +294,14 @@ impl Driver {
                 assert_eq!(self.ask(Request::Looked).await, Answer::Looked);
             }
         }
+    }
+
+    /// Forgets a stick, and returns its number.
+    fn remove(&self, stick: &Handle) -> Option<u64> {
+        let mut devices = self.0.devices.borrow_mut();
+        let mut all = devices.iter();
+        let position = all.position(|device| Rc::ptr_eq(&device.stick, stick))?;
+        Some(devices.remove(position).number)
     }
 
     /// Fetches an order, and begins to carry it out.

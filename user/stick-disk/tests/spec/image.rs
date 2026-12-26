@@ -251,7 +251,7 @@ impl Disk {
             sector,
             sectors,
             changes: BTreeMap::new(),
-            table: vec![0..1],
+            table: std::iter::once(0..1).collect(),
         }
     }
 

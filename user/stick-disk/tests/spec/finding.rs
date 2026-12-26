@@ -11,7 +11,7 @@ use crate::files::Files;
 use crate::image::{Disk, Image, LINUX, OTHER, PART};
 use crate::judge::Judge;
 use crate::stick::*;
-use crate::world::{MS, Over, World, boot_disk, partition, run_with};
+use crate::world::{MS, Over, boot_disk, partition, run_with};
 
 const NONE_FITS: &str = "stick-disk: no stick has a partition for /home";
 const TWO_FIT: &str = "WARN stick-disk: two sticks fit, so Hyle uses none of them for /home";
