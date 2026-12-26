@@ -5,9 +5,9 @@ use core::num::NonZeroU64;
 use abi::SlotName;
 use protocol::memory::{Access, Address, DeviceRange, Limit, PAGE_SIZE, Pages, Range};
 use protocol::programs::{
-    Amount, Answer, ClockRate, Ending, FillRange, Interrupt, MAX_FILL_PAGES, MessageInterrupt,
-    ObjectKind, Overview, PciArea, Permission, PortRange, Priority, ProgramNote, Request, Screen,
-    SourceAddress, StartAddress, TimeNote,
+    Amount, Answer, ClockRate, Ending, FillRange, Interrupt, KERNEL_TEXT_PIECE, MAX_FILL_PAGES,
+    MessageInterrupt, ObjectKind, Overview, PciArea, Permission, PortRange, PowerOff, Priority,
+    ProgramNote, Request, Screen, SourceAddress, StartAddress, TimeNote,
 };
 use protocol::{Argument, Error, Failure, Name, ProgramNumber, pci};
 
@@ -566,6 +566,39 @@ impl<C: RootCalls> Root<C> {
         })
     }
 
+    /// Hands another range of I/O ports to a new program, which finds a capability for them in the
+    /// first of [`MORE_PORTS_SLOTS`](protocol::programs::MORE_PORTS_SLOTS) that is still empty. So
+    /// a program can have up to 4 ranges with that of [`give_ports`](Self::give_ports). Only
+    /// `init` may do this.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::NotFound`] if this program has not created the other one.
+    /// - [`Error::NotAllowed`] if that one is not new any more, or if this program is not
+    ///   `init`.
+    /// - [`Error::NotFound`] if the new program has no ports from [`give_ports`](Self::give_ports).
+    /// - [`Error::LimitReached`] if it has 3 other ranges.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use protocol::ProgramNumber;
+    /// use protocol::programs::PortRange;
+    /// use runtime::root::Root;
+    ///
+    /// # let new_program = ProgramNumber::new(2).unwrap();
+    /// let root = Root::new();
+    /// // The first range goes into slot 2, and the second one into slot 7.
+    /// root.give_ports(new_program, PortRange::new(0xcf9, 1).unwrap())?;
+    /// root.give_more_ports(new_program, PortRange::new(0x604, 2).unwrap())?;
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn give_more_ports(&self, program: ProgramNumber, ports: PortRange) -> Result<(), Failure> {
+        self.done(&Request::GiveMorePorts {
+            program: program.get(),
+            ports,
+        })
+    }
+
     /// Hands one interrupt to a new program, which finds a capability for it in the first of
     /// [`INTERRUPT_SLOTS`](protocol::programs::INTERRUPT_SLOTS) that is still empty. A program
     /// can have up to 4. Only `init` may do this.
@@ -741,6 +774,49 @@ impl<C: RootCalls> Root<C> {
     pub fn pci_area(&self) -> Result<Option<PciArea>, Failure> {
         match self.connection.ask(&Request::PciArea)? {
             Answer::PciArea { area } => Ok(area),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns how to switch the computer off, or `None` if the kernel does not know it.
+    ///
+    /// # Errors
+    /// [`Error::NotAllowed`] if this program is not `init`.
+    pub fn power_off(&self) -> Result<Option<PowerOff>, Failure> {
+        match self.connection.ask(&Request::PowerOff)? {
+            Answer::PowerOff(power_off) => Ok(power_off),
+            _ => Err(OTHER_ANSWER),
+        }
+    }
+
+    /// Returns a part of what the kernel has written at the start: how many bytes there are, and
+    /// the bytes, which start at this place of the text. At the end of the text there are none.
+    ///
+    /// # Errors
+    /// In this order:
+    /// - [`Error::InvalidArgument`] if the place is above
+    ///   [`MAX_KERNEL_TEXT`](protocol::programs::MAX_KERNEL_TEXT).
+    /// - [`Error::NotAllowed`] if this program is not `init`.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use runtime::root::Root;
+    ///
+    /// let mut place = 0;
+    /// loop {
+    ///     let (length, bytes) = Root::new().kernel_text(place)?;
+    ///     if length == 0 {
+    ///         break;
+    ///     }
+    ///     // Here it uses the first `length` bytes.
+    ///     # let _ = bytes;
+    ///     place += length as u64;
+    /// }
+    /// # Ok::<(), protocol::Failure>(())
+    /// ```
+    pub fn kernel_text(&self, place: u64) -> Result<(usize, [u8; KERNEL_TEXT_PIECE]), Failure> {
+        match self.connection.ask(&Request::KernelText { place })? {
+            Answer::KernelText { length, bytes } => Ok((length, bytes)),
             _ => Err(OTHER_ANSWER),
         }
     }

@@ -2,7 +2,7 @@
 
 use core::arch::asm;
 
-use abi::{Error, SlotName, number};
+use abi::{Error, LAST_WORDS, LAST_WORDS_LENGTH, SlotName, number};
 
 /// Makes a system call.
 ///
@@ -544,9 +544,66 @@ pub fn debug_forgotten() -> Result<(u64, u64), Error> {
 
 /// Ends QEMU and reports whether the test passed.
 pub fn debug_exit(passed: bool) -> ! {
-    let _ = call(number::DEBUG_EXIT, [u64::from(!passed), 0, 0, 0, 0]);
-    // The kernel has no such call.
+    try_debug_exit(passed);
     crash()
+}
+
+/// Does the same as [`debug_exit`], but returns if the kernel has no such call.
+pub fn try_debug_exit(passed: bool) {
+    // It fails only in a kernel without the feature `testing`, which is no mistake here.
+    let _ = call(number::DEBUG_EXIT, [u64::from(!passed), 0, 0, 0, 0]);
+}
+
+/// Stops the first program and leaves the reason in its registers, where the kernel looks for
+/// it. In any other program, this is the same as [`crash`].
+///
+/// Only the first 80 bytes fit. Those that the kernel cannot draw become `?`.
+pub fn stop_with(reason: &str) -> ! {
+    let [a, b, c, d, e, f, g, h, i, j] = last_words(reason);
+    // SAFETY: `ud2` causes a fault and does nothing else.
+    unsafe {
+        asm!(
+            "ud2",
+            in("rax") LAST_WORDS,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r8") d,
+            in("r9") e,
+            in("r10") f,
+            in("r12") g,
+            in("r13") h,
+            in("r14") i,
+            in("r15") j,
+            options(noreturn, nomem, nostack),
+        )
+    }
+}
+
+/// Puts the start of a text into 10 registers. The first byte is the lowest one of the first
+/// register, and what is left is 0.
+///
+/// # Examples
+/// ```
+/// let [first, second, ..] = runtime::kernel::last_words("no archive\n");
+/// assert_eq!(first.to_le_bytes(), *b"no archi");
+/// assert_eq!(second.to_le_bytes(), *b"ve?\0\0\0\0\0");
+/// ```
+#[must_use]
+pub fn last_words(reason: &str) -> [u64; LAST_WORDS_LENGTH / 8] {
+    let mut bytes = [0; LAST_WORDS_LENGTH];
+    for (place, byte) in bytes.iter_mut().zip(reason.bytes()) {
+        *place = match byte {
+            b' '..=b'~' => byte,
+            _ => b'?',
+        };
+    }
+    let mut words = [0; LAST_WORDS_LENGTH / 8];
+    let (parts, _) = bytes.as_chunks();
+    for (word, part) in words.iter_mut().zip(parts) {
+        *word = u64::from_le_bytes(*part);
+    }
+    words
 }
 
 /// Stops the program with an invalid instruction, which is fault 6.

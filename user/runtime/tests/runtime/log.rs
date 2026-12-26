@@ -49,6 +49,7 @@ impl Server for Collector {
                 self.texts.push(text.as_str().to_owned());
                 Answer::Write
             }
+            Request::Buffer | Request::Read { .. } => return Err(Error::UnknownOperation),
         }))
     }
 }

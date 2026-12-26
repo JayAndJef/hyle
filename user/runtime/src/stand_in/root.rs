@@ -57,9 +57,9 @@ use protocol::memory::{
 };
 use protocol::programs::{
     self, Amount, ClockRate, DEVICE_COST, Ending, INIT_TIME, INTERRUPT_SLOTS, Interrupt,
-    MAX_DEVICE_GRANTS, MAX_DEVICE_PROGRAMS, MAX_GIVEN_SHARES, MAX_GIVEN_TIME, MAX_WATCHED,
-    ObjectKind, Overview, PciArea, Permission, PortRange, ProgramNote, ProgramState, Screen,
-    TimeNote,
+    KERNEL_TEXT_PIECE, MAX_DEVICE_GRANTS, MAX_DEVICE_PROGRAMS, MAX_GIVEN_SHARES, MAX_GIVEN_TIME,
+    MAX_WATCHED, MORE_PORTS_SLOTS, ObjectKind, Overview, PciArea, Permission, PortRange, PowerOff,
+    ProgramNote, ProgramState, Screen, TimeNote,
 };
 use protocol::{Argument, Error, Name, ProgramNumber, pci};
 
@@ -171,6 +171,8 @@ struct Program {
     names: Vec<(Name, Permission)>,
     /// Its I/O ports.
     ports: Option<PortRange>,
+    /// Its other ranges of ports, in the order of their slots.
+    more_ports: Vec<PortRange>,
     /// Its interrupts, in the order of their slots.
     interrupts: Vec<Interrupt>,
     /// Its own share of the processor's time.
@@ -213,6 +215,7 @@ impl Program {
             contents: BTreeMap::new(),
             names: Vec::new(),
             ports: None,
+            more_ports: Vec::new(),
             interrupts: Vec::new(),
             time: None,
             nanoseconds: 0,
@@ -352,6 +355,10 @@ pub struct RootStandIn {
     screen: Option<Screen>,
     /// What [`Root::pci_area`](crate::root::Root::pci_area) returns.
     pci: Option<PciArea>,
+    /// What [`Root::power_off`](crate::root::Root::power_off) returns.
+    power_off: Option<PowerOff>,
+    /// What [`Root::kernel_text`](crate::root::Root::kernel_text) returns.
+    kernel_text: Vec<u8>,
     /// How many Pages have been given out for devices.
     lent: u64,
     /// Whether devices reach only the RAM of their drivers.
@@ -394,6 +401,16 @@ impl RootStandIn {
     /// Sets what `init` hears about the settings of the PCI devices. At first, there are none.
     pub const fn set_pci_area(&mut self, area: Option<PciArea>) {
         self.pci = area;
+    }
+
+    /// Sets what `init` hears about switching the computer off. At first, it is not known.
+    pub const fn set_power_off(&mut self, power_off: Option<PowerOff>) {
+        self.power_off = power_off;
+    }
+
+    /// Sets what the kernel has written at the start. At first, that is nothing.
+    pub fn set_kernel_text(&mut self, text: impl Into<Vec<u8>>) {
+        self.kernel_text = text.into();
     }
 
     /// Sets whether the computer limits what devices can reach. At first, it does not. This has
@@ -517,6 +534,14 @@ impl RootStandIn {
     #[must_use]
     pub fn ports(&self, program: ProgramNumber) -> Option<PortRange> {
         self.programs.get(&program)?.ports
+    }
+
+    /// Returns the other ranges of ports that a program has been given. The first one is in the
+    /// first of [`MORE_PORTS_SLOTS`], and so on.
+    #[must_use]
+    pub fn more_ports(&self, program: ProgramNumber) -> &[PortRange] {
+        let program = self.programs.get(&program);
+        program.map_or(&[], |program| &program.more_ports)
     }
 
     /// Returns the interrupts that a program has been given. The first one is in the first of
@@ -1031,6 +1056,20 @@ impl RootStandIn {
                 program.ports = Some(ports);
                 programs::Answer::GivePorts
             }
+            programs::Request::GiveMorePorts { program, ports } => {
+                let program = self.new_one(client, program)?;
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                if program.ports.is_none() {
+                    return Err(Error::NotFound);
+                }
+                if program.more_ports.len() == MORE_PORTS_SLOTS.len() {
+                    return Err(Error::LimitReached);
+                }
+                program.more_ports.push(ports);
+                programs::Answer::GiveMorePorts
+            }
             programs::Request::Unwatch { program } => {
                 let client = self.running(client)?;
                 client.watched.retain(|watched| watched.get() != program);
@@ -1158,6 +1197,25 @@ impl RootStandIn {
                     return Err(Error::NotAllowed);
                 }
                 programs::Answer::PciArea { area: self.pci }
+            }
+            programs::Request::PowerOff => {
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                programs::Answer::PowerOff(self.power_off)
+            }
+            programs::Request::KernelText { place } => {
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                let start = usize::try_from(place).unwrap_or(usize::MAX);
+                let rest = self.kernel_text.get(start..).unwrap_or(&[]);
+                let mut bytes = [0; KERNEL_TEXT_PIECE];
+                for (place, byte) in bytes.iter_mut().zip(rest) {
+                    *place = *byte;
+                }
+                let length = rest.len().min(bytes.len());
+                programs::Answer::KernelText { length, bytes }
             }
             programs::Request::GiveDevice { program, place } => {
                 let own = self.new_one(client, program)?;

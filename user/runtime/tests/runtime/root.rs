@@ -10,12 +10,13 @@ use protocol::memory::{
 };
 use protocol::pci::Place;
 use protocol::programs::{
-    self, Amount, Ending, Interrupt, PciArea, Permission, PortRange, Priority, ProgramState,
-    Screen, StartAddress,
+    self, Amount, Ending, Interrupt, PciArea, Permission, PortRange, PowerOff, Priority,
+    ProgramState, Screen, StartAddress,
 };
 use protocol::{Argument, Error, Failure, ProgramNumber};
 use runtime::buffer::OutsideBuffer;
 use runtime::either::Either;
+use runtime::kernel;
 use runtime::root::{MarkError, Root, RootCalls};
 use runtime::slots::FreeSlots;
 use runtime::stand_in::StandIn;
@@ -293,7 +294,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 6)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 7)));
 }
 
 #[test]
@@ -301,29 +302,32 @@ fn objects_and_services_go_into_free_slots() {
     let stand_in = StandIn::root();
     let [server, client] = [7, 12].map(|n| Root::with_calls(stand_in.client(n)));
     let mut slots = FreeSlots::new();
-    assert_eq!(server.make_notification(&mut slots), Ok(SlotName::own(7)));
-    assert_eq!(server.make_reply(&mut slots), Ok(SlotName::own(8)));
-    assert_eq!(server.offer(name("echo"), &mut slots), Ok(SlotName::own(9)));
+    assert_eq!(server.make_notification(&mut slots), Ok(SlotName::own(10)));
+    assert_eq!(server.make_reply(&mut slots), Ok(SlotName::own(11)));
+    assert_eq!(
+        server.offer(name("echo"), &mut slots),
+        Ok(SlotName::own(12))
+    );
     // A failure uses up no slot.
     let again = server.offer(name("echo"), &mut slots);
     assert_eq!(again, Err(failure(Error::AlreadyExists)));
-    assert_eq!(slots.count(), 233);
+    assert_eq!(slots.count(), 230);
 
     let mut slots = FreeSlots::new();
     let missing = client.connect(name("other"), &mut slots);
     assert_eq!(missing.unwrap_err(), failure(Error::NotFound));
     let connection = client.connect(name("echo"), &mut slots).unwrap();
     assert_eq!(connection.server(), Some(number(7)));
-    assert_eq!(connection.slot(), SlotName::own(7));
+    assert_eq!(connection.slot(), SlotName::own(10));
     let later = client.connect_later(name("echo"), &mut slots).unwrap();
     assert_eq!(
         (later.server(), later.slot()),
-        (Some(number(7)), SlotName::own(8))
+        (Some(number(7)), SlotName::own(11))
     );
     assert_eq!(client.connection().server(), None);
 
     slots.delete(&mut stand_in.client(12), connection.slot());
-    assert_eq!(slots.take(), Some(SlotName::own(7)));
+    assert_eq!(slots.take(), Some(SlotName::own(10)));
 }
 
 #[test]
@@ -343,11 +347,11 @@ fn a_slot_that_is_not_empty_is_not_given_out_again() {
     let stand_in = StandIn::root();
     let root = Root::with_calls(stand_in.client(7));
     let first = root.make_reply(&mut FreeSlots::new());
-    assert_eq!(first, Ok(SlotName::own(7)));
-    // A second list does not know that slot 7 is in use.
+    assert_eq!(first, Ok(SlotName::own(10)));
+    // A second list does not know that slot 10 is in use.
     let mut slots = FreeSlots::new();
     assert_eq!(root.make_reply(&mut slots), Err(Failure::Malformed));
-    assert_eq!(root.make_reply(&mut slots), Ok(SlotName::own(8)));
+    assert_eq!(root.make_reply(&mut slots), Ok(SlotName::own(11)));
 }
 
 #[test]
@@ -416,6 +420,81 @@ fn only_init_gives_ports_and_only_once() {
     );
     assert_eq!(stand_in.server().ports(first), Some(ports));
     assert_eq!(stand_in.server().ports(second), None);
+}
+
+#[test]
+fn only_init_gives_more_ports_and_only_after_the_first() {
+    let stand_in = StandIn::root();
+    let [init, other] = [1, 7].map(|n| Root::with_calls(stand_in.client(n)));
+    let limit = memory::Limit::new(80).unwrap();
+    let priority = Priority::new(5).unwrap();
+    let [first, second] = [init, other].map(|root| root.create(limit, priority, false).unwrap());
+    let ports = [0xcf9, 0x604, 0x704, 0xb2, 0x80].map(|port| PortRange::new(port, 1).unwrap());
+    // Before the question whether there are ports already.
+    let not_allowed = other.give_more_ports(second, ports[1]);
+    assert_eq!(not_allowed, Err(failure(Error::NotAllowed)));
+    let not_found = Err(failure(Error::NotFound));
+    assert_eq!(other.give_more_ports(first, ports[1]), not_found);
+    assert_eq!(init.give_more_ports(first, ports[1]), not_found);
+    init.give_ports(first, ports[0]).unwrap();
+    assert!(stand_in.server().more_ports(first).is_empty());
+    for more in &ports[1..4] {
+        assert_eq!(init.give_more_ports(first, *more), Ok(()));
+    }
+    let one_too_many = init.give_more_ports(first, ports[4]);
+    assert_eq!(one_too_many, Err(failure(Error::LimitReached)));
+    assert_eq!(stand_in.server().ports(first), Some(ports[0]));
+    assert_eq!(stand_in.server().more_ports(first), &ports[1..4]);
+    assert!(stand_in.server().more_ports(second).is_empty());
+}
+
+#[test]
+fn only_init_hears_how_to_switch_off() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    assert_eq!(init.power_off(), Ok(None));
+    let power_off = PowerOff::from_words([0x604, 0, 0x2_00b2, 0]);
+    assert!(power_off.is_some());
+    stand_in.server().set_power_off(power_off);
+    assert_eq!(init.power_off(), Ok(power_off));
+    let other = Root::with_calls(stand_in.client(2));
+    assert_eq!(other.power_off(), Err(failure(Error::NotAllowed)));
+}
+
+#[test]
+fn only_init_reads_what_the_kernel_has_written() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    assert_eq!(init.kernel_text(0), Ok((0, [0; 24])));
+    let text = "hyle: a line of the kernel\n";
+    stand_in.server().set_kernel_text(text);
+    let mut found = Vec::new();
+    loop {
+        let (length, bytes) = init.kernel_text(found.len() as u64).unwrap();
+        if length == 0 {
+            break;
+        }
+        assert!(bytes[length..].iter().all(|byte| *byte == 0));
+        found.extend_from_slice(&bytes[..length]);
+    }
+    assert_eq!(found, text.as_bytes());
+    assert_eq!(init.kernel_text(2048), Ok((0, [0; 24])));
+    let too_far = Err(failure(Error::InvalidArgument(Argument::Word1)));
+    let other = Root::with_calls(stand_in.client(2));
+    assert_eq!(init.kernel_text(2049), too_far);
+    assert_eq!(other.kernel_text(2049), too_far);
+    assert_eq!(other.kernel_text(0), Err(failure(Error::NotAllowed)));
+}
+
+#[test]
+fn the_last_words_lie_in_ten_registers() {
+    let words = kernel::last_words(&"0123456789".repeat(9));
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert_eq!(bytes, "0123456789".repeat(8).as_bytes());
+    assert_eq!(kernel::last_words(""), [0; 10]);
+    // What the kernel cannot draw, and nothing that would end the text.
+    let [first, ..] = kernel::last_words("a\0\n\u{e9}~ ");
+    assert_eq!(&first.to_le_bytes(), b"a????~ \0");
 }
 
 #[test]
