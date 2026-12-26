@@ -8,6 +8,7 @@ mod pci;
 mod pipes;
 mod start_page;
 mod stick;
+mod sticks_by_page;
 mod streams;
 mod terminal;
 mod usb_devices;
