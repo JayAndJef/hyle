@@ -1,6 +1,7 @@
-//! Protocol 13: reads and writes the blocks of a disk. The server `disk` serves it.
+//! Protocol 13: reads and writes the blocks of a disk. The servers `disk` and `nvme` serve it.
 //!
-//! `docs/spec/disk.md` specifies it.
+//! `docs/spec/disk.md` specifies it. The buffer has [`PLACES`] places with [`MAX_BLOCKS`] blocks
+//! each. A client begins a request at one of them, and finishes it later.
 
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -12,7 +13,7 @@ use crate::message::{Message, TypedAnswer, TypedRequest};
 pub const NUMBER: NonZeroU16 = NonZeroU16::new(13).unwrap();
 
 /// The version that this module describes.
-pub const VERSION: NonZeroU64 = NonZeroU64::new(1).unwrap();
+pub const VERSION: NonZeroU64 = NonZeroU64::new(2).unwrap();
 
 /// The name of the service.
 pub const SERVICE: &str = "disk";
@@ -20,14 +21,17 @@ pub const SERVICE: &str = "disk";
 /// The number of [`Request::Size`].
 pub const SIZE: u16 = 16;
 
-/// The number of [`Request::Read`].
-pub const READ: u16 = 17;
-
-/// The number of [`Request::Write`].
-pub const WRITE: u16 = 18;
-
-/// The number of [`Request::Flush`].
+/// The number of [`Request::Flush`]. In version 1, 17 and 18 read and wrote blocks at once.
 pub const FLUSH: u16 = 19;
+
+/// The number of [`Request::BeginRead`].
+pub const BEGIN_READ: u16 = 20;
+
+/// The number of [`Request::BeginWrite`].
+pub const BEGIN_WRITE: u16 = 21;
+
+/// The number of [`Request::Finish`].
+pub const FINISH: u16 = 22;
 
 /// The disk reports an error, or does not answer.
 pub const DISK_FAILED: Error = own_error(100);
@@ -38,15 +42,19 @@ pub const READ_ONLY: Error = own_error(101);
 /// How many bytes a block has.
 pub const BLOCK_SIZE: u64 = 4_096;
 
-/// How many Pages the buffer has.
-pub const BUFFER_PAGES: u64 = 16;
-
-/// The most blocks in one request.
+/// The most blocks in one request, and how many Pages a place in the buffer has.
 pub const MAX_BLOCKS: u64 = 16;
+
+/// How many places the buffer has, and so how many requests can be in progress at once. Place `p`
+/// begins at the byte `p * MAX_BLOCKS * BLOCK_SIZE`.
+pub const PLACES: u64 = 8;
+
+/// How many Pages the buffer has.
+pub const BUFFER_PAGES: u64 = PLACES * MAX_BLOCKS;
 
 /// Everything that a client can ask.
 ///
-/// Decoding does not check the blocks, because a missing buffer counts before them. So the
+/// Decoding does not check blocks and places, because a missing buffer counts before them. So the
 /// server has to do that.
 ///
 /// # Examples
@@ -54,8 +62,9 @@ pub const MAX_BLOCKS: u64 = 16;
 /// use protocol::TypedRequest;
 /// use protocol::disk::Request;
 ///
-/// let message = Request::Write { first: 9_000, count: 1 }.encode();
-/// assert_eq!((message.label, message.words), (0xd_0012, [9_000, 1, 0, 0]));
+/// let request = Request::BeginWrite { first: 9_000, count: 16, place: 1 };
+/// let message = request.encode();
+/// assert_eq!((message.label, message.words), (0xd_0015, [9_000, 16, 1, 0]));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -65,22 +74,31 @@ pub enum Request {
     Buffer,
     /// Asks how large the disk is.
     Size,
-    /// Reads blocks into the buffer.
-    Read {
-        /// The number of the first one.
-        first: u64,
-        /// How many.
-        count: u64,
-    },
-    /// Writes blocks from the buffer.
-    Write {
-        /// The number of the first one.
-        first: u64,
-        /// How many.
-        count: u64,
-    },
     /// Waits until everything written is stored.
     Flush,
+    /// Begins to read blocks. They are in the buffer after [`Request::Finish`].
+    BeginRead {
+        /// The number of the first one.
+        first: u64,
+        /// How many, up to [`MAX_BLOCKS`].
+        count: u64,
+        /// The place in the buffer, below [`PLACES`].
+        place: u64,
+    },
+    /// Begins to write blocks. The server has copied them out of the buffer when it answers.
+    BeginWrite {
+        /// The number of the first one.
+        first: u64,
+        /// How many, up to [`MAX_BLOCKS`].
+        count: u64,
+        /// The place in the buffer, below [`PLACES`].
+        place: u64,
+    },
+    /// Waits until the request at this place has ended, and frees the place.
+    Finish {
+        /// The place in the buffer, below [`PLACES`].
+        place: u64,
+    },
 }
 
 /// What the server answers on success, with one variant for each [`Request`].
@@ -100,12 +118,14 @@ pub enum Answer {
         /// Whether it can be written.
         is_writable: bool,
     },
-    /// The blocks are in the buffer.
-    Read,
-    /// The disk has taken the blocks.
-    Write,
     /// Everything is stored.
     Flush,
+    /// The request has begun. This says nothing about its success.
+    BeginRead,
+    /// The same.
+    BeginWrite,
+    /// The request has succeeded. After a read, its blocks are in the buffer.
+    Finish,
 }
 
 impl TypedRequest for Request {
@@ -116,9 +136,18 @@ impl TypedRequest for Request {
             Self::Describe => (DESCRIBE, [0; 4]),
             Self::Buffer => (BUFFER, [0; 4]),
             Self::Size => (SIZE, [0; 4]),
-            Self::Read { first, count } => (READ, [first, count, 0, 0]),
-            Self::Write { first, count } => (WRITE, [first, count, 0, 0]),
             Self::Flush => (FLUSH, [0; 4]),
+            Self::BeginRead {
+                first,
+                count,
+                place,
+            } => (BEGIN_READ, [first, count, place, 0]),
+            Self::BeginWrite {
+                first,
+                count,
+                place,
+            } => (BEGIN_WRITE, [first, count, place, 0]),
+            Self::Finish { place } => (FINISH, [place, 0, 0, 0]),
         };
         Message::request(NUMBER, operation, words)
     }
@@ -129,15 +158,22 @@ impl TypedRequest for Request {
             DESCRIBE => none(Self::Describe),
             BUFFER => none(Self::Buffer),
             SIZE => none(Self::Size),
-            READ => {
-                let [first, count] = message.arguments()?;
-                Ok(Self::Read { first, count })
-            }
-            WRITE => {
-                let [first, count] = message.arguments()?;
-                Ok(Self::Write { first, count })
-            }
             FLUSH => none(Self::Flush),
+            BEGIN_READ => message
+                .arguments()
+                .map(|[first, count, place]| Self::BeginRead {
+                    first,
+                    count,
+                    place,
+                }),
+            BEGIN_WRITE => message
+                .arguments()
+                .map(|[first, count, place]| Self::BeginWrite {
+                    first,
+                    count,
+                    place,
+                }),
+            FINISH => message.arguments().map(|[place]| Self::Finish { place }),
             _ => Err(Error::UnknownOperation),
         }
     }
@@ -158,7 +194,9 @@ impl TypedAnswer for Answer {
                 blocks,
                 is_writable,
             } => Message::success([blocks, u64::from(is_writable), 0, 0]),
-            Self::Read | Self::Write | Self::Flush => Message::success([0; 4]),
+            Self::Flush | Self::BeginRead | Self::BeginWrite | Self::Finish => {
+                Message::success([0; 4])
+            }
         }
     }
 
@@ -182,9 +220,10 @@ impl TypedAnswer for Answer {
                     is_writable,
                 })
             }
-            Request::Read { .. } => done(Self::Read),
-            Request::Write { .. } => done(Self::Write),
             Request::Flush => done(Self::Flush),
+            Request::BeginRead { .. } => done(Self::BeginRead),
+            Request::BeginWrite { .. } => done(Self::BeginWrite),
+            Request::Finish { .. } => done(Self::Finish),
         }
     }
 }
