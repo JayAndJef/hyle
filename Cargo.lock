@@ -504,6 +504,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lamfat"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6680feddb56260d7e6424c829aaf8cffd1da87c94f066029ff69a084ceea08f7"
+dependencies = [
+ "bitflags",
+ "log 0.4.35",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -926,6 +936,18 @@ name = "spleen-font"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43744d8a750592871f6182fd1b9ba6a341d31da3ebf430c9d9d3634d49296600"
+
+[[package]]
+name = "stick"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "lamfat",
+ "partitions",
+ "proptest",
+ "protocol",
+ "runtime",
+]
 
 [[package]]
 name = "strsim"

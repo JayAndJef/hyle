@@ -1,0 +1,32 @@
+[package]
+name = "stick"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../runtime/link.rs"
+
+[features]
+# For the program. Without it, there is only the library, and its tests run on any system.
+program = ["runtime/program", "runtime/panic-handler"]
+
+[[bin]]
+name = "stick-server"
+path = "src/bin/server.rs"
+required-features = ["program"]
+test = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+# The file system. `docs/decisions/index.md` says why it is this one.
+lamfat = { version = "=0.5.0", default-features = false, features = ["alloc", "lfn", "unicode"] }
+partitions = { path = "../../crates/partitions" }
+protocol = { path = "../../crates/protocol" }
+runtime = { path = "../runtime", features = ["heap"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+
+[lints]
+workspace = true
