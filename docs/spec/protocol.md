@@ -29,6 +29,8 @@ A client sends every request with `call`, so it always waits for an answer.
 | Words | The arguments, as the page of the protocol says. Words that the request does not use are 0 |
 | Capability | None, unless the page says so |
 
+**The label holds two numbers in one.** 65,536 is `0x1_0000`, so in hexadecimal the last four digits are the operation, and those before them the protocol. For example, `map` is operation 16 of protocol 1, the memory server. Its label is 1 × 65,536 + 16 = 65,552, or `0x1_0010`. The server divides by 65,536 to get both back: the result is the protocol, and the rest is the operation.
+
 Protocols have numbers from 1 to 65,535, and operations from 0 to 65,535. The protocols from 65,000 on are for tests and examples: they have no page here, and two of them can have the same number. So no label of a request can equal `0xfa17`, the label of a fault. Any other label, below 65,536 or from 2^32 on, gets the answer `UnknownOperation`. A server can offer several protocols on one Endpoint.
 
 | Number | Protocol |

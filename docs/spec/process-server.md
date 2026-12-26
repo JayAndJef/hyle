@@ -4,7 +4,7 @@ The process server starts programs, ends them, and connects them with each other
 
 What holds for all servers is in [The protocol for servers](protocol.md). The other part of the root program is [the memory server](memory-server.md).
 
-**Not done:** several Threads in one program, copying a running program (`fork`), an environment as text, handing over a running program to another creator, and a file with settings: the largest number of programs, and which program gets which ports and interrupts. For now, ports, interrupts and device memory are in the code of `init`. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. Only `init` can give [processor time](#processor-time) to a program. A program cannot divide its own among those that it starts.
+**Not done:** several Threads in one program, copying a running program (`fork`), an environment as text, handing over a running program to another creator, and a setting for the largest number of programs. Arguments as text are not a matter of the root program: [the start page](start-page.md) holds them. Only `init` can give [processor time](#processor-time) to a program. A program cannot divide its own among those that it starts.
 
 ## The life of a program
 
@@ -429,7 +429,7 @@ Error: the caller is not `init`: `NotAllowed`.
 
 The new program may use this [device memory](devices.md#device-memory) from now on. Nothing is mapped yet: the program does that itself, with [`map_device`](memory-server.md#map_device). So a large range costs nothing. The permission ends when the program is [cleaned up](#how-a-program-ends), after its Pages have been taken back.
 
-**Only `init` can do this,** as for the ports, and it cannot pass on this permission. The registers of a device can control what that device writes to RAM. So whoever gets them must be trusted like the root program.
+**Only `init` can do this,** as for the ports, and it cannot pass on this permission. The registers of a device can control what that device writes to RAM. So whoever gets them must be trusted like the root program, unless an IOMMU [limits this device](#give_device).
 
 Errors, in order:
 

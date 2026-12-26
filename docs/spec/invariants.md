@@ -43,7 +43,7 @@ The processor sets some bits of an entry by itself, to record that it was used. 
 23. **Every Thread can be returned to.** The saved registers of a Thread have the segments of a program and only flags that a program can set, besides the one that lets interrupts in. Its `mxcsr` and its bases of `fs` and `gs` are values that the processor accepts.
 31. **The IOMMUs know what the kernel knows.** Whenever a program runs, they let a device through only to its DeviceSpace if it is in the list, and to the areas that the firmware asks for if nobody has connected or disconnected it yet. They let only those interrupts through that belong to the device. Every access of a connected device goes through the processor's caches.
 
-32. **An untrusted program finds and leaves no targets of jumps.** Before a marked Thread runs, the processor has forgotten where the returns and indirect jumps of other Threads lead. Before the kernel makes such a jump, or another Thread runs, it has forgotten those of a marked one. At each return to a marked Thread, the buffers are clear, if that matters on this processor.
+32. **An untrusted program finds and leaves no targets of jumps.** Before a marked Thread runs, the processor has forgotten where the returns and indirect jumps of other Threads lead. Before the kernel makes such a jump, or another Thread runs, it has forgotten those that a Thread has taught it while it was marked. At each return to a marked Thread, the buffers are clear, if that matters on this processor.
 
 ## Devices
 
