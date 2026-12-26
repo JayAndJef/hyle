@@ -25,6 +25,10 @@ pub const TIME_LIMIT: u32 = 5_000;
 /// How long a disk may take to get ready that asks for more, in thousandths of a second.
 pub const LONGEST_START: u32 = 20_000;
 
+/// The same if the server does nothing but a reset. The disk can still be on its way to being
+/// ready because of an earlier driver, and must not be reset until then.
+pub(crate) const LONGEST_RESET: u32 = 25_000;
+
 /// How long the server sleeps between two looks at a disk that does not signal, in thousandths
 /// of a second.
 const STEP: u32 = 10;

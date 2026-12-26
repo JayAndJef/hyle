@@ -4,7 +4,7 @@ use runtime::calls::SystemCalls;
 use runtime::root::RootCalls;
 
 use crate::driver::{Driver, Ended, Facts, NotReady, Order, TAGS, Tag, Trouble, Until, Wait};
-use crate::patience::{LONGEST_START, Patience, READY, TIME_LIMIT};
+use crate::patience::{LONGEST_RESET, LONGEST_START, Patience, READY, TIME_LIMIT};
 use crate::signals::Signals;
 
 /// How far the device is.
@@ -71,7 +71,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
     /// Whatever keeps the driver from it. After [`Trouble::NoReset`], the device can still write.
     pub fn reset(&mut self) -> Result<(), D::Trouble> {
         let before = self.state;
-        let result = self.finish_reset();
+        let result = self.finish_reset(LONGEST_RESET);
         if before == State::Lost(Loss::Changed) && self.state == State::Empty {
             // It stays given up.
             self.state = before;
@@ -104,7 +104,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
 
     /// Does the same as [`ready`](Self::ready) for a disk that does not work yet.
     fn get_ready(&mut self) -> Result<Facts, D::Trouble> {
-        self.finish_reset()?;
+        self.finish_reset(LONGEST_START)?;
         // Whatever happens now, the device needs a reset before the next attempt.
         self.state = State::Unknown;
         let result = self.driver.get_ready(&mut self.patience);
@@ -126,8 +126,9 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
         }
     }
 
-    /// Begins a reset unless one is in progress or over, and waits until it is done.
-    fn finish_reset(&mut self) -> Result<(), D::Trouble> {
+    /// Begins a reset unless one is in progress or over, and waits until it is done, for `longest`
+    /// at most.
+    fn finish_reset(&mut self, longest: u32) -> Result<(), D::Trouble> {
         match self.state {
             State::Lost(Loss::NoReset) => return Err(Trouble::NoReset.into()),
             State::Resetting | State::Empty => {}
@@ -136,7 +137,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
                 self.state = State::Resetting;
             }
         }
-        self.begin_start();
+        self.begin_start(longest);
         let mut has_time = true;
         while self.state == State::Resetting {
             if self.driver.is_reset() {
@@ -151,11 +152,10 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
         Ok(())
     }
 
-    /// Lets the time for getting ready begin.
-    fn begin_start(&mut self) {
+    /// Lets the time for getting ready begin, which is never longer than `longest`.
+    fn begin_start(&mut self, longest: u32) {
         let limit = self.driver.time_to_get_ready();
-        self.patience
-            .begin(READY, limit.clamp(TIME_LIMIT, LONGEST_START));
+        self.patience.begin(READY, limit.clamp(TIME_LIMIT, longest));
     }
 
     /// Looks whether the reset is done that is in progress, without waiting. Returns `false` if
@@ -165,7 +165,7 @@ impl<D: Driver, S: Signals, C: RootCalls> Disk<D, S, C> {
             return true;
         }
         if !self.patience.runs(READY) {
-            self.begin_start();
+            self.begin_start(LONGEST_START);
         }
         // The time comes first, so that the driver looks once more after its end.
         let [.., is_over] = self.patience.over();
