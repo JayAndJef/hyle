@@ -35,7 +35,7 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs).
 - `/bin` holds every file of the archive whose name starts with `bin/`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
-- **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `usb` nor `screen`, terminals or shells.
+- **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `stick`, `usb` nor `screen`, terminals or shells.
 
 ### The disk
 
@@ -90,7 +90,7 @@ These ends do not count as crashes. "The next disk" means the next one to look a
 - **Each controller gets a driver of its own,** from the file `usb` of the archive. The first is called `usb/1`. `init` gives it the registers and the device as [the driver of a disk](#the-disk) gets them, and the interrupt with the same position in `usb.interrupts`. It tells the driver both numbers with [`number` and `interrupt`](usb.md#settings).
 - **They share time and memory.** Each driver gets the same part of `usb.time` and of `usb.memory`, rounded down, and at most 400 Pages.
 - **Nobody waits for them, and nobody waits for `stick`.** `init` starts them after the driver of the disk, and before `files`. A keyboard that is plugged in at the start works as soon as `keyboard` runs too.
-- **If one cannot be started,** the log says why, and everything else goes on. That includes a part of `usb.memory` that is too small: these drivers have no other minimum. If the archive has no file `usb`, `init` leaves all controllers to the firmware.
+- **If one cannot be started,** the log says why, and everything else goes on. That includes a part of `usb.memory` that is too small: these drivers have no other minimum. If the archive has no file `usb`, `init` leaves all controllers to the firmware, writes that to the log once, and uses no controller: there is no `stick` either, and each shell has 125.
 
 ## When a program ends
 
