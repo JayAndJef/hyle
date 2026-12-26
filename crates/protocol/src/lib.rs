@@ -85,9 +85,11 @@ pub mod power;
 pub mod programs;
 pub mod screen;
 pub mod start_page;
+pub mod stick;
 pub mod streams;
 pub mod terminal;
 mod text;
+pub mod usb_devices;
 
 pub use badge::{Badge, ProgramNumber, ThreadNumber};
 pub use error::{Argument, Error, ErrorNumber, Failure};
