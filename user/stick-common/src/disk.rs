@@ -61,6 +61,10 @@ pub enum NotDone {
     /// one, which can be repeated. What the earlier one has written is lost. The value is what the
     /// reason would mean for this command.
     Earlier(Failed),
+    /// The device has reported a failure, but not said what it was: it does not know, nobody can
+    /// read the answer, or the question itself has failed. The value is what that means for this
+    /// command. After [`Failed::Broken`], the device must be reset, as below.
+    Unexplained(Failed),
     /// It needs more time.
     GettingReady,
     /// Every other reason. After [`Failed::Broken`], the device must be reset before anything else.
@@ -75,6 +79,8 @@ struct Sense {
     /// Whether something has happened to the device of which nobody has told Hyle: the sense key
     /// is 6, the reason is about an earlier command, or nobody can read it.
     ends_era: bool,
+    /// Whether the reason is about an earlier command.
+    is_late: bool,
 }
 
 impl Sense {
@@ -95,9 +101,10 @@ impl Sense {
                 reason: if is_earlier {
                     NotDone::Earlier(failed)
                 } else {
-                    NotDone::Failed(failed)
+                    NotDone::Unexplained(failed)
                 },
                 ends_era: true,
+                is_late: is_earlier,
             };
         };
         let reason = match (key, code.unwrap_or(0)) {
@@ -108,6 +115,8 @@ impl Sense {
             (7, _) | (_, 0x27) => NotDone::Failed(Failed::Protected),
             (5, _) => NotDone::Failed(Failed::Unknown),
             (6, _) => NotDone::Event,
+            // Neither the key nor the code says anything.
+            (0, 0) if !is_earlier => NotDone::Unexplained(Failed::Command),
             _ => NotDone::Failed(Failed::Command),
         };
         let reason = match reason {
@@ -123,6 +132,7 @@ impl Sense {
         Self {
             reason,
             ends_era: key == 6 || is_earlier,
+            is_late: is_earlier,
         }
     }
 }
@@ -151,6 +161,10 @@ pub struct Attempts<L> {
     /// Whether it says about complete answers that something is missing. Then this number means
     /// nothing.
     counts_wrong: bool,
+    /// Whether the last reason for a failure came with a wrong number of missing bytes.
+    is_doubtful: bool,
+    /// How often it has said that an earlier command has failed.
+    late_errors: u64,
     /// The present one.
     era: Era,
 }
@@ -180,6 +194,12 @@ impl<L: Line> Attempts<L> {
     /// Returns the present era.
     pub const fn era(&self) -> Era {
         self.era
+    }
+
+    /// Returns how often the stick has said that an earlier command has failed. After each of
+    /// these, nobody knows what it has lost.
+    pub const fn late_errors(&self) -> u64 {
+        self.late_errors
     }
 
     /// Reads sectors. `bytes` has exactly their size.
@@ -275,21 +295,34 @@ impl<L: Line> Attempts<L> {
         Err(reason)
     }
 
+    /// Returns whether the status contradicts the number of bytes that have moved.
+    fn contradicts(&self, (moved, missing): (usize, u32), size: usize) -> bool {
+        let missing = usize::try_from(missing).unwrap_or(usize::MAX);
+        !self.counts_wrong && moved.checked_add(missing) != Some(size)
+    }
+
     /// Asks why the last command has failed. If the answer gets lost, a reset is necessary, and
-    /// after that the device does not know it any more. So then the last command counts as one of
-    /// which nobody knows how it has ended.
+    /// after that the device does not know it any more. So then nobody ever learns the reason.
     fn ask_for_reason(&mut self) -> Result<NotDone, NotDone> {
         let mut answer = [0; 18];
         let mut data = Data::In(&mut answer);
         let command = &Command::REQUEST_SENSE;
         let status = self.transport.carry_out(&mut self.line, command, &mut data);
-        let moved = match status.map_err(failed)? {
-            Status::Passed { moved, .. } => moved,
-            Status::Failed => 0,
+        let status = status.map_err(|broken| match failed(broken) {
+            NotDone::Failed(failed @ Failed::Broken(_)) => NotDone::Unexplained(failed),
+            lost => lost,
+        })?;
+        let (moved, missing) = match status {
+            Status::Passed { moved, missing } => (moved, missing),
+            Status::Failed => (0, 0),
         };
+        self.is_doubtful = self.contradicts((moved, missing), answer.len());
         let sense = Sense::read(answer.get(..moved).unwrap_or_default());
         if sense.ends_era {
             self.end_era();
+        }
+        if sense.is_late {
+            self.late_errors = self.late_errors.saturating_add(1);
         }
         Ok(sense.reason)
     }
@@ -310,6 +343,8 @@ impl<L> Attempts<L> {
             count: self.count,
             is_writable: self.is_writable,
             counts_wrong: self.counts_wrong,
+            is_doubtful: self.is_doubtful,
+            late_errors: self.late_errors,
             era: self.era,
         }
     }
@@ -324,6 +359,10 @@ pub struct Demands {
     pub card_limit: u64,
     /// Whether it may have more sectors than READ CAPACITY (10) can tell.
     pub takes_too_large: bool,
+    /// Whether an answer does not count if its status contradicts the number of its bytes. A stick
+    /// that also counts wrong for a complete answer to INQUIRY always does so, and is no worse for
+    /// it.
+    pub wants_true_counts: bool,
 }
 
 /// When these times are over.
@@ -333,6 +372,8 @@ struct Until {
     ready: u64,
     /// For a card.
     card: u64,
+    /// The same as in [`Demands`].
+    wants_true_counts: bool,
 }
 
 /// A stick that gets a command again if that makes sense.
@@ -362,6 +403,8 @@ impl<L: Line> Disk<L> {
                 count: 0,
                 is_writable: true,
                 counts_wrong: false,
+                is_doubtful: false,
+                late_errors: 0,
                 era: Era(0),
             },
             has_cache_command: true,
@@ -403,13 +446,16 @@ impl<L: Line> Disk<L> {
         let until = Until {
             ready: now.saturating_add(demands.ready_limit),
             card: now.saturating_add(demands.card_limit),
+            wants_true_counts: demands.wants_true_counts,
         };
         self.ready_until = Some(until.ready);
 
         let mut answer = [0; 36];
         let (moved, missing) = self.run_patiently(&Command::INQUIRY, &mut answer, until)?;
         self.attempts.counts_wrong = moved == answer.len() && missing > 0;
-        if moved == 0 {
+        let is_doubtful =
+            demands.wants_true_counts && self.attempts.contradicts((moved, missing), answer.len());
+        if moved == 0 || is_doubtful {
             return Err(Failed::Broken(Trouble::NoKind));
         }
         // The upper three bits say whether there is such a unit at all.
@@ -424,9 +470,12 @@ impl<L: Line> Disk<L> {
         }
 
         let mut answer = [0; 8];
-        let (moved, _) = self.run_patiently(&Command::READ_CAPACITY, &mut answer, until)?;
+        let (moved, missing) = self.run_patiently(&Command::READ_CAPACITY, &mut answer, until)?;
+        let is_complete = moved == answer.len()
+            && !(demands.wants_true_counts
+                && self.attempts.contradicts((moved, missing), answer.len()));
         let numbers = answer.split_first_chunk().zip(answer.last_chunk());
-        let Some(((last, _), size)) = numbers.filter(|_| moved == answer.len()) else {
+        let Some(((last, _), size)) = numbers.filter(|_| is_complete) else {
             return Err(Failed::Broken(Trouble::Refuses));
         };
         let sector_size = u32::from_be_bytes(*size);
@@ -490,7 +539,8 @@ impl<L: Line> Disk<L> {
     /// Waits a moment, unless the time for getting ready is over.
     fn wait_until(&mut self, until: Until, failed: Failed) -> Result<(), Failed> {
         let now = self.line().now();
-        let has_card = failed != Failed::NoCard;
+        let is_doubtful = until.wants_true_counts && self.attempts.is_doubtful;
+        let has_card = failed != Failed::NoCard || is_doubtful;
         if now >= until.ready || (!has_card && now >= until.card) {
             return Err(Failed::Broken(if has_card {
                 Trouble::NotReady
@@ -600,7 +650,11 @@ impl<L: Line> Disk<L> {
                     self.line().pause(READY_STEP).map_err(Failed::Lost)?;
                 }
                 Err(NotDone::Event) => return Err(Failed::Command),
-                Err(NotDone::Failed(failed) | NotDone::Earlier(failed)) => return Err(failed),
+                Err(
+                    NotDone::Failed(failed)
+                    | NotDone::Earlier(failed)
+                    | NotDone::Unexplained(failed),
+                ) => return Err(failed),
             }
         }
     }

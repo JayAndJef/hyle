@@ -223,6 +223,7 @@ where
             ready_limit: READY_LIMIT,
             card_limit: CARD_LIMIT,
             takes_too_large: true,
+            wants_true_counts: true,
         };
         let wanted = self.pump.desk().settings().wanted;
         let disk = Disk::begin(&mut *self.pump, demands).map_err(NotFound::Failed)?;

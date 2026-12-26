@@ -144,8 +144,8 @@ impl<L: Line> Home<L> {
     /// gets that.
     pub(crate) fn new(stick: Found<L>, knows_cache: bool) -> Self {
         Self {
+            ledger: Ledger::new(stick.disk.late_errors()),
             stick,
-            ledger: Ledger::default(),
             knows_cache,
         }
     }
@@ -191,9 +191,11 @@ impl<L: Line> Home<L> {
         } else {
             Ok(())
         };
-        let era = self.stick.disk.era();
-        let is_stored = self.ledger.end_flush(result.is_ok(), era);
-        result.and(is_stored.then_some(()).ok_or(Failure::Request))
+        let disk = &self.stick.disk;
+        let is_kept = self
+            .ledger
+            .end_flush(self.knows_cache, disk.era(), disk.late_errors());
+        result.and(is_kept.then_some(()).ok_or(Failure::Request))
     }
 
     /// Carries out a command. If nobody knows how it has ended, this resets the stick and tries once
@@ -226,11 +228,15 @@ impl<L: Line> Home<L> {
                         return Err(failed.into());
                     }
                 }
-                Err(NotDone::Failed(Failed::Broken(_))) if !has_recovered => {
+                Err(
+                    NotDone::Failed(Failed::Broken(_)) | NotDone::Unexplained(Failed::Broken(_)),
+                ) if !has_recovered => {
                     stick.recover()?;
                     has_recovered = true;
                 }
-                Err(NotDone::Failed(failed)) => return Err(failed.into()),
+                Err(NotDone::Failed(failed) | NotDone::Unexplained(failed)) => {
+                    return Err(failed.into());
+                }
             }
         }
     }

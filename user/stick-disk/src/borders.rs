@@ -211,7 +211,7 @@ impl<L: Line> Sectors for Reader<'_, L> {
                 self.watch(first, bytes);
                 Ok(())
             }
-            Err(NotDone::Failed(failed)) => {
+            Err(NotDone::Failed(failed) | NotDone::Unexplained(failed)) => {
                 self.failed = Some(failed);
                 Err(())
             }

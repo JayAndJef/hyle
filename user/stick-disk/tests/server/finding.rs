@@ -2,14 +2,18 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use partitions::Wanted;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::select;
 use protocol::disk::{Answer, READ_ONLY, Request};
 use protocol::usb_devices::Task;
 use stick_disk::{End, Settings, Useless};
 
 use super::gpt::{DISK, LINUX, OWN};
-use super::paper::{Cache, Misstep, Stick};
+use super::paper::{Cache, Misstep, Stick, Way, Wrong};
 use super::world::{
     BLOCKS, DRIVER, SERVED, START, UNSTORED, World, block, home, other, right, run, sized_stick,
     stick_with,
@@ -158,6 +162,49 @@ fn an_answer_without_the_kind_of_device_is_unknown() {
 }
 
 #[test]
+fn an_answer_that_contradicts_its_status_is_unknown() {
+    // These are the number of sectors and their size, which would be a reason not to use the stick.
+    let mut odd = home();
+    odd.capacity = Some([0, 0, 16, 0, 0, 0, 2, 8]);
+    let world = World::with(odd);
+    run(&world);
+    // The last command was this question. Its last order is for the status.
+    let last = world.borrow_mut().stick().orders - 1;
+    assert_eq!(world.borrow_mut().stick().commands.last().unwrap()[0], 0x25);
+    for missing in [1, 7, 8, 9, u32::MAX] {
+        let mut odd = home();
+        odd.capacity = Some([0, 0, 16, 0, 0, 0, 2, 8]);
+        let misstep = Misstep::Status(Wrong::Missing(missing));
+        odd.missteps.insert(last, misstep);
+        assert_eq!(find_none([odd, home()]), [UNREADABLE], "{missing}");
+    }
+    // It is no disk, but sends less than it says. The third order is for the status.
+    for (count, end) in [(5, SERVED), (4, End::NoStick)] {
+        let mut printer = home();
+        printer.inquiry[0] = 2;
+        printer.missteps.insert(1, Misstep::ShortSecretly(count));
+        let missing = Misstep::Status(Wrong::Missing(31));
+        printer.missteps.insert(2, missing);
+        let world = World::new();
+        world.borrow_mut().driver().plug(1, printer);
+        world.borrow_mut().driver().plug(2, home());
+        assert_eq!(run(&world), end);
+    }
+    // A reader without a card, whose reasons do not count.
+    let mut reader = home();
+    reader.no_card = true;
+    for order in 3..1_000 {
+        let misstep = Misstep::Status(Wrong::Missing(3));
+        reader.missteps.insert(order, misstep);
+    }
+    assert_eq!(find_none([reader, home()]), [UNREADABLE]);
+    // One that also counts wrong for a complete answer to INQUIRY always does so.
+    let mut stick = home();
+    stick.always_missing = 5;
+    assert_eq!(find([stick]).0, SERVED);
+}
+
+#[test]
 fn there_is_room_for_32_sticks() {
     let sticks = |count| std::iter::once(home()).chain((1..count).map(|_| other()));
     assert_eq!(find(sticks(32)), (SERVED, vec![HOME.to_owned()]));
@@ -194,22 +241,19 @@ fn a_reset_during_the_search_does_not_matter() {
     }
 }
 
-/// Returns how many commands the stick gets before the one for its cache.
-fn commands_before_the_cache() -> usize {
-    let world = World::with(home());
-    run(&world);
-    let mut world = world.borrow_mut();
-    world.stick().commands.len() - 1
-}
-
-/// Returns how many orders the stick gets before the command for its cache.
-fn orders_before_the_cache() -> usize {
-    let world = World::with(home());
-    run(&world);
-    let mut world = world.borrow_mut();
-    assert_eq!(world.stick().commands.last().unwrap()[0], 0x35);
-    // This command has no data.
-    world.stick().orders - 2
+/// Returns how many commands and orders the stick gets before the command for its cache.
+fn before_the_cache() -> (usize, usize) {
+    // Each world keeps some memory for ever, so one has to be enough.
+    static BEFORE: OnceLock<(usize, usize)> = OnceLock::new();
+    *BEFORE.get_or_init(|| {
+        let world = World::with(home());
+        run(&world);
+        let mut world = world.borrow_mut();
+        let stick = world.stick();
+        assert_eq!(stick.commands.last().unwrap()[0], 0x35);
+        // This command has no data.
+        (stick.commands.len() - 1, stick.orders - 2)
+    })
 }
 
 /// What the server has found out about the command for the cache.
@@ -217,6 +261,8 @@ fn orders_before_the_cache() -> usize {
 enum Knows {
     /// The stick knows it.
     Yes,
+    /// The same, and it can only be read.
+    OnlyRead,
     /// It does not know it.
     No,
     /// Nobody knows, so no stick is used.
@@ -224,13 +270,12 @@ enum Knows {
 }
 
 /// Lets a stick do something at the command for its cache. `prepare` gets the numbers of this
-/// command and of its first order. Returns what the server has found out, how often the stick has
-/// got the command until then, and how often it was reset.
+/// command and of its first order. Returns what the server has found out, how many attempts there
+/// were until then, and how often the stick was reset.
 ///
 /// If the stick is used, this also checks that both `flush` work, and that the blocks are stored.
 fn at_the_cache(prepare: impl FnOnce(&mut Stick, usize, usize)) -> (Knows, usize, usize) {
-    let command = commands_before_the_cache();
-    let order = orders_before_the_cache();
+    let (command, order) = before_the_cache();
     let world = World::with(home());
     let before = Rc::new(Cell::new((0, 0)));
     {
@@ -240,32 +285,38 @@ fn at_the_cache(prepare: impl FnOnce(&mut Stick, usize, usize)) -> (Knows, usize
         let files = world.files();
         files.then(move |world| {
             let stick = world.stick();
-            before.set((stick.count(0x35), stick.resets));
+            before.set((stick.cache_orders, stick.resets));
+            stick.at_cache.clear();
         });
         for byte in [7, 8] {
             files.write(0, 1, 0, byte);
             files.ask(Request::Flush);
             files.then(move |world| {
                 let contents = world.after_flush().unwrap();
-                assert!(block(&contents, 0) == [byte; 4_096]);
+                if !world.files().answers().contains(&Err(READ_ONLY)) {
+                    assert!(block(&contents, 0) == [byte; 4_096]);
+                }
             });
             files.finish(0);
         }
     }
     let end = run(&world);
     let mut world = world.borrow_mut();
-    let (commands, resets) = before.get();
+    let (attempts, resets) = before.get();
     if end == End::NoStick {
         assert_eq!(world.log, [UNREADABLE]);
         let stick = world.stick();
-        return (Knows::Nobody, stick.count(0x35), stick.resets);
+        return (Knows::Nobody, stick.cache_orders, stick.resets);
     }
     assert_eq!(end, SERVED);
     if world.log == [HOME] {
-        return (Knows::Yes, commands, resets);
+        return (Knows::Yes, attempts, resets);
+    }
+    if world.log == [format!("{HOME}, only for reading")] {
+        return (Knows::OnlyRead, attempts, resets);
     }
     assert_eq!(world.log, [HOME, UNSTORED]);
-    (Knows::No, commands, resets)
+    (Knows::No, attempts, resets)
 }
 
 #[test]
@@ -273,9 +324,8 @@ fn the_cache_is_tested_before_the_offer() {
     for (cache, expected) in [
         (Cache::Stores, (Knows::Yes, 1, 0)),
         (Cache::Unknown, (Knows::No, 1, 0)),
-        (Cache::Refuses, (Knows::No, 1, 1)),
-        (Cache::LosesStep(2), (Knows::No, 1, 1)),
-        // This one gets a second attempt.
+        (Cache::Refuses, (Knows::No, 2, 2)),
+        (Cache::LosesStep(2), (Knows::No, 2, 2)),
         (Cache::Hangs, (Knows::No, 2, 2)),
     ] {
         let found = at_the_cache(|stick, _, _| stick.cache = cache);
@@ -291,7 +341,7 @@ fn one_error_at_the_cache_says_nothing() {
             let found = at_the_cache(|stick, _, order| {
                 stick.missteps.insert(order + place, misstep);
             });
-            assert_eq!(found, (Knows::Yes, 1 + place, 1), "{misstep:?} {place}");
+            assert_eq!(found, (Knows::Yes, 2, 1), "{misstep:?} {place}");
         }
     }
     let twice = at_the_cache(|stick, command, order| {
@@ -300,7 +350,7 @@ fn one_error_at_the_cache_says_nothing() {
         let next = orders_after_a_reset(command, order);
         stick.missteps.insert(next, Misstep::Line);
     });
-    assert_eq!(twice, (Knows::Nobody, 0, 2));
+    assert_eq!(twice, (Knows::Nobody, 2, 2));
 }
 
 /// Returns the number of the first order of the second attempt, if the first one has failed at the
@@ -329,51 +379,158 @@ fn a_stick_that_is_busy_for_long_is_unknown() {
             stick.missteps.insert(order, Misstep::TooLong);
         }
     });
-    assert_eq!(found, (Knows::Nobody, 0, 1));
+    assert_eq!(found, (Knows::Nobody, 1, 1));
+}
+
+/// The lines of the table in `docs/spec/stick-disk.md`, with one for each reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    Works,
+    Protected,
+    Unknown,
+    Refuses,
+    Silent,
+    Restarted,
+    Changed,
+    Earlier,
+    Damaged,
+    Unexplained,
+    Else,
+}
+
+/// Every way to each line of the table. The orders are the command, the status, and then the command
+/// REQUEST SENSE, its data and its status.
+fn ways() -> Vec<(Line, Way)> {
+    let missteps = |line, missteps: &[(usize, Misstep)]| {
+        let missteps = missteps.to_vec();
+        (
+            line,
+            Way {
+                missteps,
+                reason: None,
+            },
+        )
+    };
+    let says = |line, form, key, code| {
+        let reason = Some((form, key, code));
+        (
+            line,
+            Way {
+                missteps: vec![],
+                reason,
+            },
+        )
+    };
+    let asked = |place, misstep| {
+        let reason = Some((0x70, 5, 0x20));
+        (
+            Line::Unexplained,
+            Way {
+                missteps: vec![(place, misstep)],
+                reason,
+            },
+        )
+    };
+    let wrong = Misstep::Status;
+    vec![
+        missteps(Line::Works, &[]),
+        says(Line::Protected, 0x70, 7, 0x27),
+        says(Line::Unknown, 0x70, 5, 0x20),
+        missteps(Line::Refuses, &[(0, Misstep::Refuses)]),
+        missteps(Line::Refuses, &[(0, Misstep::Short(10))]),
+        missteps(Line::Refuses, &[(1, wrong(Wrong::Code(2)))]),
+        // The status, and once more after its endpoint was cleared.
+        missteps(
+            Line::Refuses,
+            &[(1, Misstep::Refuses), (3, Misstep::Refuses)],
+        ),
+        missteps(Line::Silent, &[(0, Misstep::TooLong)]),
+        missteps(Line::Silent, &[(1, Misstep::TooLong)]),
+        says(Line::Restarted, 0x70, 6, 0x29),
+        says(Line::Changed, 0x70, 6, 0x2a),
+        says(Line::Changed, 0x70, 6, 0x3f),
+        says(Line::Earlier, 0x71, 3, 0x0c),
+        says(Line::Earlier, 0x73, 3, 0x0c),
+        // The earlier command is meant, so this one can be known.
+        says(Line::Earlier, 0x71, 5, 0x20),
+        missteps(Line::Damaged, &[(0, Misstep::Line)]),
+        missteps(Line::Damaged, &[(1, Misstep::Line)]),
+        missteps(Line::Damaged, &[(1, wrong(Wrong::Number))]),
+        missteps(Line::Damaged, &[(1, wrong(Wrong::Length(4)))]),
+        // The reason would be that it does not know the command, but nobody hears of it.
+        asked(2, Misstep::Refuses),
+        asked(2, Misstep::Line),
+        asked(2, Misstep::TooLong),
+        asked(3, Misstep::Refuses),
+        asked(3, Misstep::ShortSecretly(0)),
+        asked(4, Misstep::TooLong),
+        asked(4, wrong(Wrong::Code(1))),
+        asked(4, wrong(Wrong::Code(2))),
+        says(Line::Unexplained, 0x70, 0, 0),
+        says(Line::Unexplained, 0x72, 5, 0x20),
+        says(Line::Unexplained, 0, 0, 0),
+        says(Line::Else, 0x70, 3, 0x0c),
+        says(Line::Else, 0x70, 2, 0x04),
+        says(Line::Else, 0x70, 6, 0x28),
+        says(Line::Else, 0x71, 6, 0x28),
+        says(Line::Else, 0x70, 2, 0x3a),
+    ]
+}
+
+/// Returns what the table says about these lines after each other, and how many attempts that takes.
+/// Afterwards, the command works.
+fn expected(lines: &[Line]) -> (Knows, usize) {
+    for (index, line) in lines.iter().enumerate() {
+        let is_again = lines[..index].contains(line);
+        let result = match line {
+            Line::Works => Knows::Yes,
+            Line::Protected => Knows::OnlyRead,
+            Line::Unknown => Knows::No,
+            Line::Refuses | Line::Silent if is_again => Knows::No,
+            Line::Else => Knows::Nobody,
+            _ if is_again => Knows::Nobody,
+            _ => continue,
+        };
+        return (result, index + 1);
+    }
+    (Knows::Yes, lines.len() + 1)
+}
+
+/// Lets the stick go these ways, and compares the result with the table.
+fn check_ways(ways: &[(Line, Way)]) {
+    let lines: Vec<_> = ways.iter().map(|(line, _)| *line).collect();
+    let (knows, attempts, _) = at_the_cache(|stick, _, _| {
+        stick.at_cache = ways.iter().map(|(_, way)| way.clone()).collect();
+    });
+    assert_eq!((knows, attempts), expected(&lines), "{ways:?}");
 }
 
 #[test]
-fn what_the_stick_says_at_the_cache() {
-    use Knows::{No, Nobody, Yes};
-    // The form, the sense key and the code, and the results if it says so once and twice.
-    for (form, key, code, once, twice) in [
-        (0x70, 6, 0x29, (Yes, 2), (Nobody, 2)),
-        (0x70, 6, 0x2a, (Yes, 2), (Nobody, 2)),
-        (0x71, 3, 0x0c, (Yes, 2), (Nobody, 2)),
-        (0x73, 3, 0x0c, (Yes, 2), (Nobody, 2)),
-        // The earlier command is meant, so this one can be known.
-        (0x71, 5, 0x20, (Yes, 2), (Nobody, 2)),
-        (0x70, 5, 0x20, (No, 1), (No, 1)),
-        (0x70, 3, 0x0c, (Nobody, 1), (Nobody, 1)),
-        (0x70, 2, 0x04, (Nobody, 1), (Nobody, 1)),
-        (0x70, 6, 0x28, (Nobody, 1), (Nobody, 1)),
-        (0x71, 6, 0x28, (Nobody, 1), (Nobody, 1)),
-        // Nobody can read this.
-        (0, 0, 0, (Nobody, 1), (Nobody, 1)),
-    ] {
-        for (times, expected) in [(1, once), (2, twice)] {
-            let (knows, commands, resets) = at_the_cache(|stick, command, _| {
-                stick.reasons_at.insert(command, (key, code));
-                stick.forms_at.insert(command, form);
-                if times == 2 {
-                    // In between are the question for the reason, and 10 commands for the table.
-                    stick.reasons_at.insert(command + 12, (key, code));
-                    stick.forms_at.insert(command + 12, form);
-                }
-            });
-            let found = ((knows, commands), resets);
-            assert_eq!(found, (expected, 0), "{form:#x} {key} {code:#x} {times}");
+fn every_line_of_the_table_for_the_cache_and_all_pairs() {
+    for first in ways() {
+        check_ways(std::slice::from_ref(&first));
+        // All ways to the same line, and one to each other line. More would need much memory.
+        let mut seen = Vec::new();
+        for second in ways() {
+            let is_new = !seen.contains(&second.0);
+            seen.push(second.0);
+            if is_new || first.0 == second.0 {
+                check_ways(&[first.clone(), second]);
+            }
         }
     }
 }
 
-#[test]
-fn each_kind_of_failure_at_the_cache_gets_its_own_attempt() {
-    let found = at_the_cache(|stick, command, _| {
-        stick.cache = Cache::Hangs;
-        stick.reasons_at.insert(command, (6, 0x29));
-    });
-    assert_eq!(found, (Knows::No, 3, 2));
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 300, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn many_lines_of_the_table_after_each_other(
+        // Most ways end the search, so these are only the others.
+        ways in vec(select(ways().split_off(3)), 2..12),
+    ) {
+        check_ways(&ways);
+    }
 }
 
 #[test]
@@ -383,7 +540,7 @@ fn protection_that_shows_only_at_the_cache() {
         {
             let mut world = world.borrow_mut();
             let stick = world.stick();
-            let command = commands_before_the_cache();
+            let (command, _) = before_the_cache();
             stick.reasons_at.insert(command, (7, 0x27));
             stick.forms_at.insert(command, form);
             let files = world.files();
@@ -441,7 +598,7 @@ fn the_cache_has_10_seconds_of_its_own() {
 
 #[test]
 fn a_stick_that_is_gone_before_the_offer() {
-    let before = orders_before_the_cache();
+    let (_, before) = before_the_cache();
     // Pulled out, another card, and a driver that hangs. No client ever sees such a stick.
     for trouble in 0..4 {
         let world = World::with(home());

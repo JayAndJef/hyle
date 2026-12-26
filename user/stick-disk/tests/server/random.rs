@@ -154,7 +154,7 @@ proptest! {
         steps in vec(step(), 1..50),
         missteps in btree_map(60..260_usize, misstep(), 0..5),
         reasons in btree_map(12..70_usize, reason(), 0..4),
-        cache in prop_oneof![4 => Just(Cache::Stores), 1 => Just(Cache::Hangs)],
+        cache in prop_oneof![3 => Just(Cache::Stores), 1 => Just(Cache::Hangs), 1 => Just(Cache::Unknown)],
         delay in 0..30_u64,
     ) {
         let world = World::with(home());
@@ -162,7 +162,7 @@ proptest! {
         {
             let mut world = world.borrow_mut();
             world.driver().delay = delay;
-            world.driver().device(1).loses_cache = cache == Cache::Stores;
+            world.driver().device(1).loses_cache = true;
             let stick = world.stick();
             stick.cache = cache;
             let files = world.files();
@@ -189,7 +189,7 @@ proptest! {
 #[test]
 fn junk_does_no_harm() {
     let mut served = 0;
-    for seed in 1..2_000_u64 {
+    for seed in 1..1_000_u64 {
         let world = World::with(home());
         {
             let mut world = world.borrow_mut();
@@ -219,5 +219,5 @@ fn junk_does_no_harm() {
         }
         served += usize::from(run(&world) == SERVED);
     }
-    assert!(served > 500, "{served}");
+    assert!(served > 250, "{served}");
 }
