@@ -1,7 +1,7 @@
 //! The program around the [driver for USB](usb). It expects a [start page](protocol::start_page),
 //! whose words can hold [`Settings`]. It needs the registers of the controller, its interrupt in
 //! slot 3, and the controller itself from `give_device`. It may connect to `pci`, `keyboard`,
-//! `clock` and `log`. It offers no service.
+//! `usb-devices`, `clock` and `log`. It offers no service.
 //!
 //! `docs/spec/usb.md` lists the codes for the end. After a panic it is 101, and 102 for a wrong
 //! start page.
@@ -15,13 +15,13 @@ use protocol::memory::{DeviceAccess, DeviceAddress, DeviceRange};
 use protocol::pci::{self, Setting};
 use protocol::programs::INTERRUPT_SLOTS;
 use protocol::start_page::Words;
-use protocol::{Error, Failure, Name, keyboard};
+use protocol::{Error, Failure, Name, ProgramNumber, keyboard, usb_devices};
 use runtime::calls::SystemCalls;
 use runtime::client::Connection;
 use runtime::command::Command;
 use runtime::kernel;
 use runtime::links::Link;
-use runtime::root::{DeviceMapping, Root};
+use runtime::root::{DeviceMapping, Mapping, Root};
 use runtime::slots::FreeSlots;
 use usb::clock::{Clock, Counter, connect};
 use usb::{End, Hardware, Page, Settings, Signals, start};
@@ -34,7 +34,7 @@ const INTERRUPT_SLOT: SlotName = {
     first
 };
 
-/// The bit for the end of the clock.
+/// The bit for the end of the clock, or of the server for devices.
 const GONE: u64 = 1 << 0;
 /// The bit for the interrupt of the controller.
 const INTERRUPT: u64 = 1 << 1;
@@ -42,6 +42,8 @@ const INTERRUPT: u64 = 1 << 1;
 const ALARM: u64 = 1 << 2;
 /// The bit for a signal of the program itself.
 const ITSELF: u64 = 1 << 3;
+/// The bit for the server for devices.
+const ORDER: u64 = 1 << 4;
 
 /// How long the program looks for a new clock again and again after the old one has ended, in
 /// millionths of a second. `init` starts another one within this time. After that, the program looks
@@ -101,6 +103,62 @@ struct Computer {
     keyboard: SlotName,
     /// The capability that the interrupt signals.
     interrupt: SlotName,
+    /// The server for devices.
+    devices: Devices,
+}
+
+/// The connection to the server for devices.
+struct Devices {
+    /// The slot for it. Nobody else uses it.
+    slot: SlotName,
+    /// The capability that it signals.
+    order: SlotName,
+    /// The server, while the program is connected to one.
+    server: Option<ProgramNumber>,
+    /// The buffer that it has given out.
+    buffer: Option<Mapping>,
+}
+
+impl Devices {
+    /// Forgets the server.
+    fn forget(&mut self, root: &Root) {
+        self.server = None;
+        if let Some(buffer) = self.buffer.take() {
+            // If this fails, the program only has a little less room for memory.
+            let _ = root.unmap(buffer);
+        }
+    }
+
+    /// Connects to the server that runs now.
+    fn connect(&mut self, root: &Root) -> Result<(), Failure> {
+        self.forget(root);
+        let server = connect(root, usb_devices::SERVICE, self.slot)?;
+        // Before anything else. Otherwise nobody would say when it ends.
+        root.watch(server)?;
+        let connection = Connection::new(self.slot);
+        let notification = self.order;
+        connection.ask(&usb_devices::Request::Listen { notification })?;
+        let buffer = connection.open_buffer(root, usb_devices::NUMBER)?;
+        let is_large_enough = buffer.size() as u64 >= usb_devices::MAX_BYTES;
+        self.buffer = Some(buffer);
+        if !is_large_enough {
+            self.forget(root);
+            return Err(Failure::Malformed);
+        }
+        self.server = Some(server);
+        Ok(())
+    }
+
+    /// Returns whether the server has ended. It is forgotten then.
+    fn hear_end(&mut self, root: &Root) -> bool {
+        let has_ended = self
+            .server
+            .is_some_and(|server| root.watch(server).is_err());
+        if has_ended {
+            self.forget(root);
+        }
+        has_ended
+    }
 }
 
 /// A Page of registers.
@@ -161,6 +219,33 @@ impl Hardware for Computer {
         let request = keyboard::Request::Key { usage, is_down };
         server.ask(&request).map(drop)
     }
+
+    fn connect_devices(&mut self) -> Result<(), Failure> {
+        self.devices.connect(&self.root)
+    }
+
+    fn ask_devices(
+        &mut self,
+        request: usb_devices::Request,
+    ) -> Result<usb_devices::Answer, Failure> {
+        // Without a server, the slot can be full after an attempt that has failed.
+        self.devices.server.ok_or(Error::Gone)?;
+        Connection::new(self.devices.slot).ask(&request)
+    }
+
+    fn read_buffer(&mut self, place: usize, copy: &mut [u8]) {
+        if let Some(buffer) = &self.devices.buffer {
+            // The driver names only places that exist.
+            let _ = buffer.read(place as u64, copy);
+        }
+    }
+
+    fn write_buffer(&mut self, place: usize, bytes: &[u8]) {
+        if let Some(buffer) = &self.devices.buffer {
+            // As above.
+            let _ = buffer.write(place as u64, bytes);
+        }
+    }
 }
 
 impl Page for Mapped {
@@ -198,8 +283,10 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
     let alarm = with_badge(notification, ALARM, &mut slots)?;
     let interrupt = with_badge(notification, INTERRUPT, &mut slots)?;
     let itself = with_badge(notification, ITSELF, &mut slots)?;
+    let order = with_badge(notification, ORDER, &mut slots)?;
     let clock = slots.take().ok_or(Error::LimitReached)?;
     let keyboard = slots.take().ok_or(Error::LimitReached)?;
+    let devices = slots.take().ok_or(Error::LimitReached)?;
     root.listen(gone)?;
     let name = Name::new(pci::SERVICE).ok_or(Error::NotFound)?;
     let processor = Processor {
@@ -213,6 +300,12 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
         clock: Clock::new(root, processor, root.clock_rate()?, clock, alarm),
         keyboard,
         interrupt,
+        devices: Devices {
+            slot: devices,
+            order,
+            server: None,
+            buffer: None,
+        },
     };
     let mut usb = match start(root, computer, &settings) {
         Ok(usb) => usb,
@@ -238,6 +331,7 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
             let bits = usb.hardware().clock.counter().wait()?;
             let mut signals = Signals {
                 interrupt: bits & INTERRUPT != 0,
+                has_order: bits & ORDER != 0,
                 ..Signals::default()
             };
             if signals.interrupt {
@@ -245,7 +339,9 @@ fn run(command: &'static Command, settings: Settings) -> Result<End, Failure> {
                 let _ = kernel::acknowledge(INTERRUPT_SLOT, settings.interrupt.unwrap_or_default());
             }
             let computer = usb.hardware();
-            signals.clock_ended = bits & GONE != 0 && computer.clock.hear_end();
+            let has_ended = bits & GONE != 0;
+            signals.clock_ended = has_ended && computer.clock.hear_end();
+            signals.devices_ended = has_ended && computer.devices.hear_end(&computer.root);
             signals.alarm = bits & ALARM != 0 && computer.clock.hear_alarm();
             signals
         };
