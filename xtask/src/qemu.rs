@@ -1386,7 +1386,7 @@ const TEST_FILES: [(&str, &str); 5] = [
 ];
 
 /// The programs that `init` starts, and `init` itself.
-const FILES: [(&str, &str); 14] = [
+const FILES: [(&str, &str); 15] = [
     ("init", "init"),
     ("log", "log-server"),
     ("clock", "clock-server"),
@@ -1394,6 +1394,7 @@ const FILES: [(&str, &str); 14] = [
     ("disk", "disk-server"),
     ("nvme", "nvme-server"),
     ("stick", "stick-server"),
+    ("usb", "usb-server"),
     ("files", "files-server"),
     ("pipes", "pipes-server"),
     ("power", "power-server"),
@@ -1510,7 +1511,10 @@ pub fn build_files_with(image: Image, build: Build, more_settings: &str) -> Resu
     if !matches!(image, Image::Ktest(_)) {
         let mut others = build_programs(&PROGRAM_PACKAGES);
         if image == Image::SystemWithProbe {
-            others.args(["--features", "terminal/testing,disk/testing,nvme/testing"]);
+            others.args([
+                "--features",
+                "terminal/testing,disk/testing,nvme/testing,usb/testing",
+            ]);
         }
         // The archive lies in RAM, and names of functions would make up most of it.
         others
