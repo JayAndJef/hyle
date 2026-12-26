@@ -1,6 +1,6 @@
 # How a program starts
 
-You type `ls -l` in terminal 1. The shell, program 20, reads the file `/bin/ls` and builds a new program from it, piece by piece. The root program makes the number 31 for it.
+You type `ls -l` in terminal 1. The shell, program 20, reads the file `/bin/ls` and builds a new program from it, piece by piece. In this example, the new one has the number 31.
 
 The picture shows all requests that matter, in their order. From step 2 to step 8, the new program exists but does not run.
 

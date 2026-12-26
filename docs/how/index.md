@@ -1,11 +1,12 @@
 # The big picture
 
-On Linux, the kernel does nearly everything: it knows files, keyboards, terminals, pipes and the network. In locOS, the kernel knows none of them. It only does four things:
+On Linux, the kernel does nearly everything: it knows files, keyboards, terminals, pipes and the network. In locOS, the kernel knows none of them. It only does five things:
 
 - It keeps the memory of programs apart.
 - It divides the time of the processor.
 - It passes [messages](message.md) between programs.
 - It checks what each program [may use](permissions.md).
+- It lets drivers use their devices, and tells them when one interrupts.
 
 Everything else is a **server**: an ordinary program that answers requests from others. The file system is a program, and so are the driver of the disk and each terminal.
 

@@ -33,7 +33,7 @@ flowchart LR
 | `init` | Everything, because it hands out the devices |
 | The root program, the kernel | Everything |
 
-On Linux, all drivers and file systems belong to the last row. Here, that row is short, and the kernel is small.
+On Linux, nearly all drivers and file systems belong to the last row. Here, that row is short, and the kernel is small.
 
 ## Example
 
