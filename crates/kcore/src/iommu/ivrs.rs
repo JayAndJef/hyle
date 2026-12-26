@@ -420,6 +420,11 @@ fn alias(entry: &[u8], rest: &[u8]) -> Result<Option<Alias>, BootError> {
     Ok(Some(Alias { first, last, seen }))
 }
 
+/// Reports whether a block is about an area that a device must reach.
+pub(super) fn is_area(block: &[u8]) -> bool {
+    matches!(block.first(), Some(0x20..=0x22))
+}
+
 /// Returns the addresses that a block names, if it names any. This does not check
 /// whether the kernel can use them.
 pub(super) fn kept(block: &[u8]) -> Option<Block> {

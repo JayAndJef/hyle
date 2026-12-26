@@ -242,6 +242,26 @@ pub struct PciArea {
     pub bus_count: u64,
 }
 
+/// How to switch the computer off: which numbers go to which I/O ports. All fields are 0 if
+/// the kernel does not know it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PowerOff {
+    /// The first port. It has 16 bits.
+    pub control_a: u64,
+    /// The number that means "off" there, 0 to 7. It goes into bits 10 to 12.
+    pub kind_a: u64,
+    /// A second port, or 0 if there is none.
+    pub control_b: u64,
+    /// The number that means "off" at the second port.
+    pub kind_b: u64,
+    /// The port that hands the others over from the firmware to the system, or 0 if nothing
+    /// needs to be handed over. It has 8 bits.
+    pub command: u64,
+    /// The number to write there for that.
+    pub enable: u64,
+}
+
 /// What the kernel tells the first program about its capabilities and the computer. It
 /// lies at the start of two Pages, whose address is in `rdi` when the program starts.
 /// The rest of them is 0.
@@ -276,16 +296,22 @@ pub struct BootInfo {
     pub pci: PciArea,
     /// The screen.
     pub screen: Screen,
+    /// How to switch the computer off.
+    pub power_off: PowerOff,
+    /// How many bytes of `text` are used.
+    pub text_size: u64,
     /// Each Untyped of RAM, largest first. The first is in slot
     /// [`BootInfo::FIRST_UNTYPED`], and the others follow.
     pub untyped: [UntypedBlock; Self::MAX_UNTYPED],
     /// Each Untyped of device memory. They are in the slots after those of RAM.
     pub devices: [UntypedBlock; Self::MAX_DEVICES],
+    /// The last lines that the kernel has written, each with the character 10 after it.
+    pub text: [u8; Self::TEXT],
 }
 
 impl BootInfo {
     /// "hyle" and the version of this layout.
-    pub const MAGIC: u64 = 0x6879_6c65_0000_0007;
+    pub const MAGIC: u64 = 0x6879_6c65_0000_0008;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -308,7 +334,18 @@ impl BootInfo {
     pub const MAX_UNTYPED: usize = 200;
     /// The most Untypeds of device memory that fit into the list.
     pub const MAX_DEVICES: usize = 150;
+    /// How many bytes of text fit.
+    pub const TEXT: usize = 2048;
 }
+
+/// What the first program puts into `rax` before a wrong instruction, if other registers
+/// hold the reason why it stops: "hylestop".
+pub const LAST_WORDS: u64 = 0x6879_6c65_7374_6f70;
+
+/// How many characters such a reason has at most. They are in `rdi`, `rsi`, `rdx`, `r8`,
+/// `r9`, `r10`, `r12`, `r13`, `r14` and `r15`, with the first one in the lowest byte of
+/// `rdi`.
+pub const LAST_WORDS_LENGTH: usize = 80;
 
 /// Why the kernel refused a system call.
 ///
@@ -488,6 +525,13 @@ mod tests {
             offset_of!(BootInfo, screen.green_size),
             offset_of!(BootInfo, screen.blue_shift),
             offset_of!(BootInfo, screen.blue_size),
+            offset_of!(BootInfo, power_off.control_a),
+            offset_of!(BootInfo, power_off.kind_a),
+            offset_of!(BootInfo, power_off.control_b),
+            offset_of!(BootInfo, power_off.kind_b),
+            offset_of!(BootInfo, power_off.command),
+            offset_of!(BootInfo, power_off.enable),
+            offset_of!(BootInfo, text_size),
             offset_of!(BootInfo, untyped),
         ];
         // Every field before the lists is one number.
@@ -496,10 +540,13 @@ mod tests {
         }
         assert_eq!(offset_of!(UntypedBlock, start), 0);
         assert_eq!(offset_of!(UntypedBlock, size), 8);
-        assert_eq!(offset_of!(BootInfo, untyped), 200);
-        assert_eq!(offset_of!(BootInfo, devices), 200 + 200 * 16);
-        assert_eq!(size_of::<BootInfo>(), 5800);
-        assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0007);
+        assert_eq!(offset_of!(BootInfo, untyped), 256);
+        assert_eq!(offset_of!(BootInfo, devices), 256 + 200 * 16);
+        assert_eq!(offset_of!(BootInfo, text), 256 + 350 * 16);
+        assert_eq!(size_of::<BootInfo>(), 7904);
+        assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0008);
+        assert_eq!(BootInfo::MAGIC.to_be_bytes()[..4], *b"hyle");
+        assert_eq!(LAST_WORDS.to_be_bytes(), *b"hylestop");
     }
 
     #[test]

@@ -388,9 +388,20 @@ pub struct Kept<'a> {
     maker: Maker,
     /// Where the next part of the table starts.
     at: usize,
+    /// Whether only the registers count.
+    only_registers: bool,
 }
 
 impl<'a> Kept<'a> {
+    /// As [`Kept::new`], but without the areas that a device must reach.
+    #[must_use]
+    pub fn registers(table: &'a [u8]) -> Self {
+        Self {
+            only_registers: true,
+            ..Self::new(table)
+        }
+    }
+
     /// Starts with an IVRS or a DMAR. Any other table, and one that is damaged, names
     /// nothing.
     #[must_use]
@@ -404,6 +415,7 @@ impl<'a> Kept<'a> {
             table: whole_table(table, signature).unwrap_or(&[]),
             maker,
             at,
+            only_registers: false,
         }
     }
 }
@@ -415,11 +427,11 @@ impl Iterator for Kept<'_> {
         loop {
             let block = block_at(self.table, self.at).ok()??;
             self.at = self.at.saturating_add(block.len());
-            let kept = match self.maker {
-                Maker::Amd => ivrs::kept(block),
-                Maker::Intel => dmar::kept(block),
+            let (kept, is_area) = match self.maker {
+                Maker::Amd => (ivrs::kept(block), ivrs::is_area(block)),
+                Maker::Intel => (dmar::kept(block), dmar::is_area(block)),
             };
-            if kept.is_some() {
+            if kept.is_some() && !(is_area && self.only_registers) {
                 return kept;
             }
         }

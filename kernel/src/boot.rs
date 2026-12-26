@@ -612,8 +612,11 @@ fn build_core(
         protection: u64::from(machine.can_protect),
         pci: pci.unwrap_or_default(),
         screen: taken.hardware.screen,
+        power_off: taken.hardware.firmware.power_off.unwrap_or_default(),
+        text_size: 0,
         untyped: [UntypedBlock::default(); BootInfo::MAX_UNTYPED],
         devices: [UntypedBlock::default(); BootInfo::MAX_DEVICES],
+        text: [0; BootInfo::TEXT],
     };
     for (index, block) in (BootInfo::FIRST_UNTYPED..).zip(&mut info.untyped) {
         let target = slot(&core, index);
