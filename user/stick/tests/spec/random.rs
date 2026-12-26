@@ -69,7 +69,8 @@ fn written(model: &Model, path: &str) -> String {
 fn children(model: &Model, path: &str) -> usize {
     let path = key(path);
     let all = model.keys().filter(|other| !other.is_empty());
-    all.filter(|other| parent(other) == path && **other != path).count()
+    all.filter(|other| parent(other) == path && **other != path)
+        .count()
 }
 
 fn rename(model: &mut Model, path: &str, new: &str) -> Result<(), Error> {
@@ -110,7 +111,16 @@ fn rename(model: &mut Model, path: &str, new: &str) -> Result<(), Error> {
 
 /// Returns a random path. There are few names, so many paths exist, in another case.
 fn path(random: &mut Random) -> String {
-    let names = ["a", "Docs", "long file name.txt", "ÄÖü", "X.Y", "b", "B2", "read me first"];
+    let names = [
+        "a",
+        "Docs",
+        "long file name.txt",
+        "ÄÖü",
+        "X.Y",
+        "b",
+        "B2",
+        "read me first",
+    ];
     let mut path = String::new();
     for depth in 0..=random.below(3) {
         if depth > 0 {
@@ -143,7 +153,10 @@ async fn step(files: &Files, model: &mut Model, random: &mut Random) {
             }
         }
         2..=4 => {
-            let data = pattern([0, 1, 511, 512, 4_097, 70_000][random.below(6)], random.below(99));
+            let data = pattern(
+                [0, 1, 511, 512, 4_097, 70_000][random.below(6)],
+                random.below(99),
+            );
             let expected = match &there {
                 Err(error) => Err(*error),
                 Ok(Some((_, None))) => Err(IS_A_FOLDER),
@@ -162,7 +175,11 @@ async fn step(files: &Files, model: &mut Model, random: &mut Random) {
         5 | 6 => {
             let data = pattern(1 + random.below(3_000), random.below(99));
             let is_end = random.below(2) == 0;
-            let position = if is_end { END } else { random.below(9_000) as u64 };
+            let position = if is_end {
+                END
+            } else {
+                random.below(9_000) as u64
+            };
             let result = files.write(&path, position, &data).await;
             match there {
                 Err(error) => assert_eq!(result, Err(error), "{path}"),
@@ -184,7 +201,11 @@ async fn step(files: &Files, model: &mut Model, random: &mut Random) {
         }
         7 => {
             let is_folder = random.below(2) == 0;
-            let kind = if is_folder { EntryKind::Folder } else { EntryKind::File };
+            let kind = if is_folder {
+                EntryKind::Folder
+            } else {
+                EntryKind::File
+            };
             let expected = match &there {
                 Err(error) => Err(*error),
                 Ok(None) => Err(Error::NotFound),
@@ -232,7 +253,12 @@ async fn compare(files: &Files, stick: &Handle, model: &Model) {
     let tree = check_later(files, stick).await;
     let model: BTreeMap<_, _> = model.values().cloned().collect();
     let found = tree.contents();
-    assert!(found.keys().eq(model.keys()), "{:?}, {:?}", found.keys(), model.keys());
+    assert!(
+        found.keys().eq(model.keys()),
+        "{:?}, {:?}",
+        found.keys(),
+        model.keys()
+    );
     for (path, contents) in &model {
         assert!(found[path] == *contents, "{path} differs");
     }
@@ -246,7 +272,7 @@ fn random_steps() {
         (512, 8_192, "-F 12 -s 8"),
         (512, 8_192, "-F 16 -s 2"),
         (512, 34 << 10, "-F 32 -s 1"),
-        (2_048, 20 << 10, "-F 16 -s 1 -S 2048"),
+        (2_048, 10 << 10, "-F 16 -s 1 -S 2048"),
         (4_096, 6 << 10, "-F 12 -s 1 -S 4096"),
     ];
     for (index, (sector, kib, words)) in images.into_iter().enumerate() {

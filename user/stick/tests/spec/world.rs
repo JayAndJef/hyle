@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::{Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use abi::SlotName;
@@ -265,7 +266,11 @@ impl World {
     }
 
     /// Sends a request, and returns the answer.
-    pub async fn ask<R: TypedRequest>(&self, client: u64, request: R) -> Result<R::Answer, Failure> {
+    pub async fn ask<R: TypedRequest>(
+        &self,
+        client: u64,
+        request: R,
+    ) -> Result<R::Answer, Failure> {
         let answer = self.call_raw(client, request.encode()).await;
         R::Answer::decode(&request, &answer)
     }
@@ -452,11 +457,39 @@ impl Time for PaperTime {
     }
 }
 
+/// How many worlds there are at the same time, which limits the memory of all tests together.
+const MOST_WORLDS: usize = 4;
+
+/// One place for a world. It is free again when this is dropped, also after a panic.
+struct Place;
+
+static WORLDS: Mutex<usize> = Mutex::new(0);
+static IS_FREE: Condvar = Condvar::new();
+
+impl Place {
+    fn take() -> Self {
+        let worlds = WORLDS.lock().unwrap();
+        let mut worlds = IS_FREE
+            .wait_while(worlds, |worlds| *worlds == MOST_WORLDS)
+            .unwrap();
+        *worlds += 1;
+        Self
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *WORLDS.lock().unwrap() -= 1;
+        IS_FREE.notify_one();
+    }
+}
+
 /// Runs the server, and a test beside it. Everything ends with the test.
 pub fn run<F>(test: impl FnOnce(World) -> F)
 where
     F: Future<Output = ()> + 'static,
 {
+    let _place = Place::take();
     let world = World::new();
     let main = test(world.clone());
     let over = world.clone();

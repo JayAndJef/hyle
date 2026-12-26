@@ -7,7 +7,7 @@ use std::rc::Rc;
 use protocol::files::{DISK_FAILED, EntryKind, How};
 use protocol::stick::{self, Answer, DATA, SECOND};
 use protocol::usb_devices::{self, Ending, Order, Task};
-use protocol::{Argument, Error, Failure, Message};
+use protocol::{Argument, Error, Failure, Message, TypedRequest as _};
 use runtime::root::Mapping;
 
 use crate::client::{FILES, Files};
@@ -86,6 +86,76 @@ fn a_file_server_that_is_not_ready() {
     }
 }
 
+/// "A kind or `how` that does not exist counts before all others, because the request cannot be read
+/// then": also before `NotAllowed`, and before a wrong length.
+#[test]
+fn a_kind_that_does_not_exist() {
+    fn requests(stick: u64) -> Vec<(Message, Argument)> {
+        let mut requests = Vec::new();
+        for path in [1, 5_000] {
+            for number in [0, 3, 1 << 32 | 1, u64::MAX] {
+                let kind = EntryKind::File;
+                let mut message = stick::Request::Remove { stick, path, kind }.encode();
+                message.words[2] = number;
+                requests.push((message, Argument::Word3));
+            }
+            for number in [0, 4, 5, 33, 34, 64, 1 << 32 | 1, u64::MAX] {
+                let how = How::Read;
+                let mut message = stick::Request::Open { stick, path, how }.encode();
+                message.words[2] = number;
+                requests.push((message, Argument::Word3));
+            }
+        }
+        requests
+    }
+
+    run(|world| async move {
+        for (message, word) in requests(7) {
+            let text = format!("{message:?}");
+            let answer = world.call_raw(FILES, message).await;
+            assert_eq!(answer, wrong(word).encode(), "{text}");
+        }
+    });
+    with_stick(usual(), |files, _, _| async move {
+        files.put(0, b"Readme");
+        let stick = files.stick();
+        files
+            .begin(stick::Request::LookUp { stick, path: 6 })
+            .await
+            .unwrap();
+        // There is a job, too.
+        for (message, word) in requests(stick) {
+            let answer = files.world().call_raw(FILES, message).await;
+            assert_eq!(answer, wrong(word).encode());
+        }
+        assert_eq!(files.finish().await.unwrap().second, 7);
+    });
+}
+
+/// "Whoever speaks one of the two protocols cannot use the other one." The page does not say with
+/// which error it fails.
+#[test]
+fn one_protocol_for_each_program() {
+    // The place of `files` is free here, and a driver does not get it.
+    run(|world| async move {
+        let _driver = Raw::new(&world, DRIVER).await.unwrap();
+        assert!(world.ask(DRIVER, stick::Request::Buffer).await.is_err());
+        let notification = world.bell();
+        let listen = stick::Request::Listen { notification };
+        assert!(world.ask(DRIVER, listen).await.is_err());
+        let files = Files::new(&world).await;
+        let stick = Driver::new(&world, DRIVER + 1).plug(usual());
+        files.find(&stick).await;
+        assert_eq!(files.read_all("Readme").await.unwrap(), b"read me");
+
+        assert!(Raw::new(&world, FILES).await.is_err());
+        let notification = world.bell();
+        let listen = usb_devices::Request::Listen { notification };
+        assert!(world.ask(FILES, listen).await.is_err());
+        assert_eq!(files.read_all("Readme").await.unwrap(), b"read me");
+    });
+}
+
 /// "A length is above 4,096, […] or a number of bytes is not from 1 to 65,536: `InvalidArgument`
 /// with the number of the word."
 #[test]
@@ -103,9 +173,17 @@ fn wrong_numbers_in_jobs() {
                     assert_eq!(files.begin(job).await, Err(wrong(Word2)), "{job:?}");
                 }
                 let (after, new) = (path, path);
-                let list = Request::List { stick, path: 1, after };
+                let list = Request::List {
+                    stick,
+                    path: 1,
+                    after,
+                };
                 assert_eq!(files.begin(list).await, Err(wrong(Word3)));
-                let rename = Request::Rename { stick, path: 1, new };
+                let rename = Request::Rename {
+                    stick,
+                    path: 1,
+                    new,
+                };
                 assert_eq!(files.begin(rename).await, Err(wrong(Word3)));
                 let both = Request::Rename { stick, path, new };
                 assert_eq!(files.begin(both).await, Err(wrong(Word2)));
@@ -227,7 +305,17 @@ fn the_order_of_errors() {
 fn requests_that_nobody_knows() {
     with_stick(usual(), |files, _, _| async move {
         let world = files.world();
-        for label in [0, 1, 0xf_0002, 0xf_0015, 0x10_0002, 0x10_0013, 0x10_0028, 0x6_0010, u64::MAX] {
+        for label in [
+            0,
+            1,
+            0xf_0002,
+            0xf_0015,
+            0x10_0002,
+            0x10_0013,
+            0x10_0028,
+            0x6_0010,
+            u64::MAX,
+        ] {
             for client in [FILES, DRIVER, 99] {
                 let message = Message {
                     label,
@@ -494,7 +582,10 @@ fn a_driver_that_is_not_ready() {
         world.ask(30, Request::Buffer).await.unwrap();
         assert_eq!(world.ask(30, arrived).await, refused);
         let notification = world.bell();
-        world.ask(31, Request::Listen { notification }).await.unwrap();
+        world
+            .ask(31, Request::Listen { notification })
+            .await
+            .unwrap();
         assert_eq!(world.ask(31, arrived).await, refused);
         assert_eq!(world.ask(31, Request::Next).await, refused);
     });
@@ -539,7 +630,10 @@ fn a_driver_that_ends() {
                 let start = world.now();
                 let error = files.read_all("long name.text").await;
                 assert_eq!(error, Err(DISK_FAILED));
-                assert!(world.now() - start < 2_100 * MS, "it has waited for a dead driver");
+                assert!(
+                    world.now() - start < 2_100 * MS,
+                    "it has waited for a dead driver"
+                );
             } else {
                 driver.end();
             }
@@ -570,7 +664,11 @@ fn a_driver_that_hangs() {
         let orders = driver.orders().len();
         driver.set_silent(false);
         world.sleep(5_000 * MS).await;
-        assert_eq!(driver.orders().len(), orders, "an order for a driver that is ignored");
+        assert_eq!(
+            driver.orders().len(),
+            orders,
+            "an order for a driver that is ignored"
+        );
         assert!(driver.offer(&stick).await);
         files.find(&stick).await;
         assert_eq!(files.read_all("Readme").await.unwrap(), b"read me");
@@ -783,7 +881,10 @@ fn a_stick_that_is_pulled_out_while_it_starts() {
             }
             files.find(&stick).await;
             assert_eq!(files.look_up("Photos").await.unwrap().path, "Photos");
-            assert_eq!(files.read_all("Photos/One.jpg").await, Ok(pattern(1_300, 4)));
+            assert_eq!(
+                files.read_all("Photos/One.jpg").await,
+                Ok(pattern(1_300, 4))
+            );
         });
     }
 }

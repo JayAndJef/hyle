@@ -176,7 +176,10 @@ impl Files {
 
     /// Begins a job, and does not wait for its end.
     pub async fn begin(&self, request: Request) -> Result<(), Error> {
-        let answer = self.0.world.call_raw(self.0.number, protocol::TypedRequest::encode(&request));
+        let answer = self
+            .0
+            .world
+            .call_raw(self.0.number, protocol::TypedRequest::encode(&request));
         let answer = answer.await;
         match Error::decode(&answer) {
             Some(error) => Err(error),
@@ -242,7 +245,10 @@ impl Files {
             if stick.cache == Cache::Works {
                 let unstored = stick.unstored.keys();
                 let unstored: Vec<u64> = unstored.copied().collect();
-                assert!(unstored.is_empty(), "{request:?} has not stored {unstored:?}");
+                assert!(
+                    unstored.is_empty(),
+                    "{request:?} has not stored {unstored:?}"
+                );
             }
         }
         result
@@ -301,7 +307,8 @@ impl Files {
         let mut rest = &bytes[..];
         let mut entries = Vec::new();
         while !rest.is_empty() {
-            let number = |place: usize| u64::from_le_bytes(rest[place..place + 8].try_into().unwrap());
+            let number =
+                |place: usize| u64::from_le_bytes(rest[place..place + 8].try_into().unwrap());
             let is_folder = match rest[16] {
                 1 => false,
                 2 => true,
@@ -408,7 +415,10 @@ impl Files {
             bytes: data.len() as u64,
         };
         let outcome = self.job(request, path, "", data).await?;
-        assert!((1..=data.len() as u64).contains(&outcome.first), "{outcome:?}");
+        assert!(
+            (1..=data.len() as u64).contains(&outcome.first),
+            "{outcome:?}"
+        );
         assert_eq!(outcome.third, 0);
         Ok((outcome.first, outcome.second))
     }

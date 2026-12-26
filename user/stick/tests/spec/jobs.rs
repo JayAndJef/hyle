@@ -19,7 +19,10 @@ const OLD_TIME: u64 = 1_714_731_630;
 /// of the last change | The path as it is written on the stick"
 #[test]
 fn look_up_says_what_is_there() {
-    assert_eq!(seconds((44 << 9 | 5 << 5 | 3, 10 << 11 | 20 << 5 | 15)), OLD_TIME);
+    assert_eq!(
+        seconds((44 << 9 | 5 << 5 | 3, 10 << 11 | 20 << 5 | 15)),
+        OLD_TIME
+    );
     with_stick(usual(), |files, _, _| async move {
         for (path, written, is_folder, size) in [
             ("Readme", "Readme", false, 7),
@@ -91,7 +94,10 @@ fn open_makes_and_empties() {
         assert_eq!(files.open("Readme", How::Read).await.unwrap().size, 7);
         assert_eq!(files.open("README", OLD).await.unwrap().size, 7);
         assert_eq!(files.open("readme", NEW).await.unwrap().path, "Readme");
-        assert_eq!(files.open("readme", ONLY_NEW).await, Err(Error::AlreadyExists));
+        assert_eq!(
+            files.open("readme", ONLY_NEW).await,
+            Err(Error::AlreadyExists)
+        );
         assert_eq!(files.read_all("Readme").await.unwrap(), b"read me");
         assert_eq!(files.open("new", How::Read).await, Err(Error::NotFound));
         assert_eq!(files.open("new", OLD).await, Err(Error::NotFound));
@@ -102,7 +108,10 @@ fn open_makes_and_empties() {
             empty: true,
         };
         assert_eq!(files.open("new", only_empty).await, Err(Error::NotFound));
-        assert_eq!(files.open("NEW one", ONLY_NEW).await.unwrap().path, "NEW one");
+        assert_eq!(
+            files.open("NEW one", ONLY_NEW).await.unwrap().path,
+            "NEW one"
+        );
         let folder = files.open("photos/new two", NEW).await.unwrap();
         assert_eq!((&*folder.path, folder.size), ("Photos/new two", 0));
         let emptied = files.open("LONG NAME.TEXT", only_empty).await.unwrap();
@@ -110,7 +119,10 @@ fn open_makes_and_empties() {
         assert_eq!(files.read_all("long name.text").await.unwrap(), b"");
         let tree = check_later(&files, &stick).await;
         assert_eq!(tree.file("long name.text"), Some(&b""[..]));
-        assert_eq!(tree.nodes["long name.text"].first, 0, "an empty file has no cluster");
+        assert_eq!(
+            tree.nodes["long name.text"].first, 0,
+            "an empty file has no cluster"
+        );
         assert_eq!(tree.file("NEW one"), Some(&b""[..]));
         assert_eq!(tree.nodes.len(), 6);
     });
@@ -137,10 +149,15 @@ fn a_list_in_pieces() {
         assert!(goes_on && first.len() < 750);
         // As many as there is room for.
         assert!((first.len() + 1) * (18 + 120) > 65_536, "{}", first.len());
-        assert!(first.iter().all(|entry| entry.time == OLD_TIME && entry.size == 0));
+        assert!(
+            first
+                .iter()
+                .all(|entry| entry.time == OLD_TIME && entry.size == 0)
+        );
 
         // Behind a name that is not there, and behind the last one.
-        let behind = |entries: Vec<crate::client::Entry>| entries.first().map(|entry| entry.name.clone());
+        let behind =
+            |entries: Vec<crate::client::Entry>| entries.first().map(|entry| entry.name.clone());
         let (rest, _) = files.list_from("many", "3").await.unwrap();
         assert_eq!(behind(rest).as_deref(), Some(&*names[300]));
         let (rest, _) = files.list_from("many", &names[740]).await.unwrap();
@@ -148,7 +165,10 @@ fn a_list_in_pieces() {
         let end = files.list_from("many", &names[749]).await;
         assert_eq!(end, Ok((Vec::new(), false)));
         assert_eq!(files.list_from("empty", "").await, Ok((Vec::new(), false)));
-        assert_eq!(files.list_from("empty", "zzz").await, Ok((Vec::new(), false)));
+        assert_eq!(
+            files.list_from("empty", "zzz").await,
+            Ok((Vec::new(), false))
+        );
         let (all, _) = files.list_from("", "").await.unwrap();
         assert!(all.iter().all(|entry| entry.is_folder && entry.size == 0));
         assert_eq!(all.len(), 2);
@@ -160,7 +180,20 @@ fn a_list_in_pieces() {
 fn read_at_every_place() {
     with_stick(usual(), |files, _, _| async move {
         let all = pattern(5_000, 3);
-        let places = [0, 1, 511, 512, 513, 1_024, 4_607, 4_608, 4_999, 5_000, 5_001, 1 << 32];
+        let places = [
+            0,
+            1,
+            511,
+            512,
+            513,
+            1_024,
+            4_607,
+            4_608,
+            4_999,
+            5_000,
+            5_001,
+            1 << 32,
+        ];
         for position in places.into_iter().chain([u64::MAX, u64::MAX - 1, 1 << 63]) {
             for bytes in [1, 2, 511, 512, 513, 5_000, 65_536] {
                 let read = files.read("long name.text", position, bytes).await.unwrap();
@@ -181,7 +214,9 @@ fn read_at_every_place() {
 fn write_at_every_place() {
     for kind in [Kind::Fat12, Kind::Fat16, Kind::Fat32] {
         let mut builder = Builder::new(small(kind));
-        builder.file("file", &pattern(3_000, 1)).file("other", &pattern(700, 2));
+        builder
+            .file("file", &pattern(3_000, 1))
+            .file("other", &pattern(700, 2));
         // Old bytes are in all free clusters.
         let shape = builder.shape;
         for cluster in 2..600 {
@@ -257,7 +292,9 @@ fn a_gap_has_a_limit() {
 fn a_full_stick() {
     for kind in [Kind::Fat12, Kind::Fat16] {
         let mut builder = Builder::new(small(kind));
-        builder.file("old", &pattern(2_000, 1)).make_folder("folder");
+        builder
+            .file("old", &pattern(2_000, 1))
+            .make_folder("folder");
         let shape = builder.shape;
         let used = |cluster: &u32| shape.entry(&builder.bytes, 0, *cluster) != 0;
         let used = (2..shape.clusters + 2).filter(used).count();
@@ -368,7 +405,10 @@ fn a_file_of_4_gib() {
         for position in [(1 << 32) - 1, 1 << 32, (1 << 32) + 5] {
             assert_eq!(files.write("LARGE", position, b"x").await, Err(FULL));
         }
-        assert_eq!(files.write("LARGE", (1 << 32) - 2, b"x").await, Ok((1, (1 << 32) - 1)));
+        assert_eq!(
+            files.write("LARGE", (1 << 32) - 2, b"x").await,
+            Ok((1, (1 << 32) - 1))
+        );
         assert_eq!(files.write("LARGE", END, b"x").await, Err(FULL));
         assert_eq!(files.look_up("LARGE").await.unwrap().size, (1 << 32) - 1);
     });
@@ -388,7 +428,9 @@ fn a_long_file_is_read_without_the_table() {
         let reads = stick.commands.iter().filter(|command| command.code == READ);
         let reads: Vec<_> = reads.collect();
         // 6,144 clusters fill 48 sectors of the table.
-        let table = reads.iter().filter(|command| tables.contains(&command.first));
+        let table = reads
+            .iter()
+            .filter(|command| tables.contains(&command.first));
         assert!(table.count() < 100, "{} commands to read", reads.len());
         assert!(reads.len() < 3_000, "{} commands to read", reads.len());
     });
@@ -432,7 +474,10 @@ fn rename_moves_and_replaces() {
     with_stick(plain(builder.finish()), |files, _, stick| async move {
         // Into another folder, and back under another name.
         files.rename("a", "FULL/moved").await.unwrap();
-        assert_eq!(files.look_up("full/MOVED").await.unwrap().path, "full/moved");
+        assert_eq!(
+            files.look_up("full/MOVED").await.unwrap().path,
+            "full/moved"
+        );
         files.rename("full/moved", "a2").await.unwrap();
         // A file replaces a file.
         files.rename("a2", "B").await.unwrap();
@@ -447,8 +492,14 @@ fn rename_moves_and_replaces() {
         assert_eq!(files.read_all("empty/x").await.unwrap(), b"file x");
         assert_eq!(files.make_folder("empty/inner/deep").await, Ok(()));
         assert_eq!(files.rename("empty/inner", "empty").await, Err(NOT_EMPTY));
-        assert_eq!(files.rename("empty/x", "empty/inner").await, Err(IS_A_FOLDER));
-        assert_eq!(files.rename("empty/inner", "empty/x").await, Err(NOT_A_FOLDER));
+        assert_eq!(
+            files.rename("empty/x", "empty/inner").await,
+            Err(IS_A_FOLDER)
+        );
+        assert_eq!(
+            files.rename("empty/inner", "empty/x").await,
+            Err(NOT_A_FOLDER)
+        );
         // A folder that has gone somewhere else knows where it is.
         files.rename("empty/inner", "inner").await.unwrap();
         let tree = check_later(&files, &stick).await;
@@ -483,9 +534,15 @@ fn rename_to_the_same_name() {
         let changed = stick.borrow().disk.changed().count();
         assert_eq!(changed, 0, "nothing has changed");
         files.rename("readme", "README").await.unwrap();
-        files.rename("Photos/One.jpg", "photos/ONE.jpg").await.unwrap();
+        files
+            .rename("Photos/One.jpg", "photos/ONE.jpg")
+            .await
+            .unwrap();
         files.rename("photos", "photoS").await.unwrap();
-        files.rename("LONG NAME.TEXT", "Long Name.Text").await.unwrap();
+        files
+            .rename("LONG NAME.TEXT", "Long Name.Text")
+            .await
+            .unwrap();
         let names = files.names("").await.unwrap();
         assert_eq!(names, ["Long Name.Text", "README", "photoS"]);
         assert_eq!(files.names("photos").await.unwrap(), ["ONE.jpg"]);
@@ -535,13 +592,22 @@ fn times_are_local() {
             world.set_date(Some(now), minutes);
             files.open(name, NEW).await.unwrap();
             let found = files.look_up(name).await.unwrap();
-            assert!((now - 2..=now + 2).contains(&found.time), "{name}: {found:?}");
+            assert!(
+                (now - 2..=now + 2).contains(&found.time),
+                "{name}: {found:?}"
+            );
             assert_eq!(found.time % 2, 0);
             // On the stick, it is the time of the clock on the wall.
             let bytes = volume(&stick.borrow());
             let tree = crate::fat::read(&bytes);
             let local = seconds(tree.nodes[name].modified);
-            assert_eq!(local, found.time.checked_add_signed(i64::from(minutes) * 60).unwrap());
+            assert_eq!(
+                local,
+                found
+                    .time
+                    .checked_add_signed(i64::from(minutes) * 60)
+                    .unwrap()
+            );
         }
         // Old files move with the zone.
         world.set_date(Some(1_835_481_597), 60);
@@ -628,7 +694,10 @@ fn a_sector_that_cannot_be_read() {
         // "An error that only concerns a sector […] fails only this job."
         assert_eq!(files.read_all("good").await, Ok(pattern(3_000, 1)));
         assert_eq!(files.read("bad", 0, 1_024).await, Ok(pattern(1_024, 2)));
-        assert_eq!(files.read("bad", 2_560, 440).await, Ok(pattern(3_000, 2)[2_560..].to_vec()));
+        assert_eq!(
+            files.read("bad", 2_560, 440).await,
+            Ok(pattern(3_000, 2)[2_560..].to_vec())
+        );
         files.copy("new", b"new").await.unwrap();
         files.remove("bad", EntryKind::File).await.unwrap();
         assert!(!stick.borrow().is_forgotten);

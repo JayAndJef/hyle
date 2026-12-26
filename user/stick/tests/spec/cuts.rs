@@ -30,9 +30,7 @@ impl Step {
     async fn carry_out(self, files: &Files) -> Result<(), Error> {
         match self {
             Self::Copy(path, size) => files.copy(path, &pattern(size, size)).await,
-            Self::Append(path, size) => {
-                files.append(path, &pattern(size, size)).await.map(drop)
-            }
+            Self::Append(path, size) => files.append(path, &pattern(size, size)).await.map(drop),
             Self::MakeFolder(path) => files.make_folder(path).await,
             Self::Remove(path) => files.remove(path, EntryKind::File).await,
             Self::Rename(path, new) => files.rename(path, new).await,
@@ -65,9 +63,10 @@ impl Step {
     /// Returns whether a step can change this path.
     fn touches(self, path: &str) -> bool {
         match self {
-            Self::Copy(own, _) | Self::Append(own, _) | Self::MakeFolder(own) | Self::Remove(own) => {
-                own == path
-            }
+            Self::Copy(own, _)
+            | Self::Append(own, _)
+            | Self::MakeFolder(own)
+            | Self::Remove(own) => own == path,
             Self::Rename(own, new) => own == path || new == path,
         }
     }
@@ -103,7 +102,11 @@ fn check(tree: &Tree, model: &Contents, step: Option<Step>, text: &str) {
         if step.is_none_or(|step| !step.touches(path)) {
             let found = tree.nodes.get(path).map(|node| &node.data);
             let is_same = found == Some(contents);
-            assert!(is_same, "{text}: {path} is not as before: {:?}", tree.problems);
+            assert!(
+                is_same,
+                "{text}: {path} is not as before: {:?}",
+                tree.problems
+            );
         }
     }
     for path in tree.nodes.keys() {
@@ -173,7 +176,9 @@ fn cut(kind: Kind, order: usize, part: usize, ends_order_first: bool, seed: Opti
             // "that one can be gone, and the other one still has its old name"
             let contents = &model[old];
             let is_there = [old, new].iter().any(|path| {
-                tree.nodes.get(*path).is_some_and(|node| node.data == *contents)
+                tree.nodes
+                    .get(*path)
+                    .is_some_and(|node| node.data == *contents)
             });
             assert!(is_there, "{text}: the file that was renamed is lost");
         }
@@ -187,7 +192,10 @@ fn cut(kind: Kind, order: usize, part: usize, ends_order_first: bool, seed: Opti
             if let Some(contents) = contents
                 && cut.is_none_or(|step| !step.touches(path))
             {
-                assert!(files.read_all(path).await.unwrap() == *contents, "{text}: {path}");
+                assert!(
+                    files.read_all(path).await.unwrap() == *contents,
+                    "{text}: {path}"
+                );
             }
         }
     });
@@ -210,7 +218,13 @@ fn a_cut_at_every_order() {
 #[test]
 fn a_cut_in_the_middle_of_an_order() {
     let mut orders = 0;
-    while cut(Kind::Fat16, orders, [512, 700, 65_536][orders % 3], orders % 2 == 0, None) {
+    while cut(
+        Kind::Fat16,
+        orders,
+        [512, 700, 65_536][orders % 3],
+        orders % 2 == 0,
+        None,
+    ) {
         orders += 1;
     }
 }
@@ -237,19 +251,22 @@ fn a_cut_with_fat12() {
 /// lost then."
 #[test]
 fn a_cut_right_after_the_answer() {
-    with_stick(plain(image(Kind::Fat32)), |files, driver, stick| async move {
-        let mut model = read(&volume(&stick.borrow())).contents();
-        for step in STEPS {
-            step.carry_out(&files).await.unwrap();
-            step.change(&mut model);
-            driver.pull(&stick);
-            files.wait_until_gone().await;
-            stick.borrow_mut().lose_cache();
-            let tree = read(&volume(&stick.borrow()));
-            assert_eq!(tree.contents(), model);
-            assert_eq!(tree.problems, Vec::<String>::new());
-            assert!(driver.offer(&stick).await);
-            files.find(&stick).await;
-        }
-    });
+    with_stick(
+        plain(image(Kind::Fat32)),
+        |files, driver, stick| async move {
+            let mut model = read(&volume(&stick.borrow())).contents();
+            for step in STEPS {
+                step.carry_out(&files).await.unwrap();
+                step.change(&mut model);
+                driver.pull(&stick);
+                files.wait_until_gone().await;
+                stick.borrow_mut().lose_cache();
+                let tree = read(&volume(&stick.borrow()));
+                assert_eq!(tree.contents(), model);
+                assert_eq!(tree.problems, Vec::<String>::new());
+                assert!(driver.offer(&stick).await);
+                files.find(&stick).await;
+            }
+        },
+    );
 }

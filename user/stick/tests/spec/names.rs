@@ -30,7 +30,11 @@ fn case_does_not_differ() {
             let contents = format!("contents {index}");
             files.copy(name, contents.as_bytes()).await.unwrap();
             let found = files.look_up(other).await;
-            assert_eq!(found.as_ref().map(|found| &*found.path), Ok(name), "{other}");
+            assert_eq!(
+                found.as_ref().map(|found| &*found.path),
+                Ok(name),
+                "{other}"
+            );
             assert_eq!(files.read_all(other).await.unwrap(), contents.as_bytes());
             // It is there already, so this makes nothing new.
             files.open(other, NEW).await.unwrap();
@@ -50,7 +54,9 @@ fn case_does_not_differ() {
 fn other_characters_differ() {
     with_stick(usual(), |files, _, stick| async move {
         // Turkish letters, an accent of its own, and a wide letter.
-        let names = ["e\u{301}", "é", "i", "İ", "A", "Ａ", "a b", "a  b", "x", "x.y", "x.y.z"];
+        let names = [
+            "e\u{301}", "é", "i", "İ", "A", "Ａ", "a b", "a  b", "x", "x.y", "x.y.z",
+        ];
         for (index, name) in names.into_iter().enumerate() {
             let contents = [u8::try_from(index).unwrap(); 3];
             files.copy(name, &contents).await.unwrap();
@@ -60,7 +66,10 @@ fn other_characters_differ() {
             assert_eq!(contents, [u8::try_from(index).unwrap(); 3], "{name}");
         }
         assert_eq!(files.names("").await.unwrap().len(), 3 + names.len());
-        assert_eq!(check_later(&files, &stick).await.nodes.len(), 4 + names.len());
+        assert_eq!(
+            check_later(&files, &stick).await.nodes.len(),
+            4 + names.len()
+        );
     });
 }
 
@@ -89,7 +98,11 @@ fn several_names_that_differ_only_in_case() {
         let error = files.remove("f/nAME", EntryKind::File).await;
         assert_eq!(error, Err(Error::NotFound));
 
-        for (path, contents) in [("f/Name", "first"), ("f/NAME", "second"), ("f/name", "third")] {
+        for (path, contents) in [
+            ("f/Name", "first"),
+            ("f/NAME", "second"),
+            ("f/name", "third"),
+        ] {
             match files.look_up(path).await {
                 Ok(found) => assert_eq!((&*found.path, found.size), (path, contents.len() as u64)),
                 Err(error) => assert_eq!(error, DISK_FAILED),
@@ -112,7 +125,11 @@ fn several_names_that_differ_only_in_case() {
             let after = read(&volume(&stick.borrow())).contents();
             for (other, contents) in &before {
                 if other != path && !(other == "f/NAME" && path == "f/name") {
-                    assert_eq!(after.get(other), Some(contents), "{path} has changed {other}");
+                    assert_eq!(
+                        after.get(other),
+                        Some(contents),
+                        "{path} has changed {other}"
+                    );
                 }
             }
         }
@@ -146,7 +163,10 @@ fn several_folders_that_differ_only_in_case() {
     with_stick(plain(builder.finish()), |files, _, stick| async move {
         assert_eq!(files.read_all("Dir/file").await.unwrap(), b"one");
         let second = files.read_all("DIR/file").await;
-        assert!(second == Ok(b"two".to_vec()) || second == Err(DISK_FAILED), "{second:?}");
+        assert!(
+            second == Ok(b"two".to_vec()) || second == Err(DISK_FAILED),
+            "{second:?}"
+        );
         assert_eq!(files.read_all("dir/file").await, Err(Error::NotFound));
         assert_eq!(files.open("dir/new", NEW).await, Err(Error::NotFound));
         let new = files.open("DIR/new", NEW).await.map(drop);
@@ -207,7 +227,9 @@ fn many_names_that_begin_alike() {
         }
         let tree = check_later(&files, &stick).await;
         let nodes = tree.nodes.iter();
-        let nodes: Vec<_> = nodes.filter(|(path, _)| path.starts_with("alike/")).collect();
+        let nodes: Vec<_> = nodes
+            .filter(|(path, _)| path.starts_with("alike/"))
+            .collect();
         assert_eq!(nodes.len(), 40);
         let shorts: std::collections::BTreeSet<_> =
             nodes.iter().map(|(_, node)| node.short).collect();
@@ -270,7 +292,10 @@ fn the_longest_names() {
         assert!(names.iter().all(|name| listed.contains(name)));
         let folder = "y".repeat(252);
         files.make_folder(&folder).await.unwrap();
-        files.copy(&format!("{folder}/{folder}"), b"deep").await.unwrap();
+        files
+            .copy(&format!("{folder}/{folder}"), b"deep")
+            .await
+            .unwrap();
         let tree = check_later(&files, &stick).await;
         for name in &names {
             assert_eq!(tree.file(name), Some(name.as_bytes()));
@@ -284,7 +309,14 @@ fn the_longest_names() {
 #[test]
 fn names_that_hyle_does_not_show() {
     let long = "漢".repeat(255);
-    let names = [&*long, &"x".repeat(253), &"é".repeat(127), "a:b", "a/b", "\u{1}\0"];
+    let names = [
+        &*long,
+        &"x".repeat(253),
+        &"é".repeat(127),
+        "a:b",
+        "a/b",
+        "\u{1}\0",
+    ];
     for name in names {
         let mut builder = Builder::new(small(Kind::Fat16));
         builder.make_folder("f").file("f/good", b"good");
@@ -294,7 +326,10 @@ fn names_that_hyle_does_not_show() {
             let before = read(&volume(&stick.borrow())).contents();
             let listed = files.names("f").await.unwrap();
             // The last name ends before its 0, so it is an ordinary one for FAT.
-            assert!(listed == ["good"] || listed == ["\u{1}", "good"], "{listed:?}");
+            assert!(
+                listed == ["good"] || listed == ["\u{1}", "good"],
+                "{listed:?}"
+            );
             let error = files.remove("f", EntryKind::Folder).await;
             assert_eq!(error, Err(NOT_EMPTY));
             files.remove("f/good", EntryKind::File).await.unwrap();
@@ -306,9 +341,9 @@ fn names_that_hyle_does_not_show() {
             files.rename("f", "g").await.unwrap();
             let after = read(&volume(&stick.borrow())).contents();
             assert_eq!(after.len(), before.len());
-            let hidden = after.iter().find(|(path, _)| {
-                path.starts_with("g/") && !path.ends_with("/good")
-            });
+            let hidden = after
+                .iter()
+                .find(|(path, _)| path.starts_with("g/") && !path.ends_with("/good"));
             assert_eq!(hidden.unwrap().1.as_deref(), Some(&b"hidden"[..]));
         });
     }
@@ -317,7 +352,10 @@ fn names_that_hyle_does_not_show() {
 /// "The label of the stick does not appear either."
 #[test]
 fn the_label_is_hidden() {
-    for (kib, words) in [(4_096, "-F 16 -s 1 -n MYSTICK"), (34 << 10, "-F 32 -s 1 -n MYSTICK")] {
+    for (kib, words) in [
+        (4_096, "-F 16 -s 1 -n MYSTICK"),
+        (34 << 10, "-F 32 -s 1 -n MYSTICK"),
+    ] {
         with_stick(plain(mkfs(kib, words)), |files, _, stick| async move {
             assert_eq!(files.names("").await.unwrap(), Vec::<String>::new());
             assert_eq!(files.look_up("MYSTICK").await, Err(Error::NotFound));
@@ -336,7 +374,12 @@ fn the_label_is_hidden() {
 #[test]
 fn hidden_files_appear() {
     let mut builder = Builder::new(small(Kind::Fat16));
-    builder.add(0, "System Volume Information", FOLDER | HIDDEN | SYSTEM, &[]);
+    builder.add(
+        0,
+        "System Volume Information",
+        FOLDER | HIDDEN | SYSTEM,
+        &[],
+    );
     builder.add(0, ".Trash", ARCHIVE | HIDDEN, b"trash");
     builder.add_as(0, &[], *b"LABEL      ", LABEL, &[]);
     with_stick(plain(builder.finish()), |files, _, _| async move {

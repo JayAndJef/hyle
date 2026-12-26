@@ -75,10 +75,11 @@ impl Disk {
 
     /// Returns everything.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut bytes = self.base.to_vec();
         // A huge stick only shows what is in use.
         let size = usize::try_from(self.sectors).unwrap() * self.sector;
-        bytes.resize(size.clamp(bytes.len(), 80 << 20), 0);
+        let size = size.clamp(self.base.len(), 80 << 20);
+        let mut bytes = vec![0; size];
+        bytes[..self.base.len()].copy_from_slice(&self.base);
         for (number, changed) in &self.changes {
             let start = usize::try_from(*number).unwrap() * self.sector;
             if bytes.len() < start + self.sector {
@@ -395,7 +396,10 @@ impl Stick {
     pub fn send(&mut self, bytes: &[u8], now: u64) -> Reply {
         assert!((1..=65_536).contains(&bytes.len()));
         let part = self.begin();
-        assert!(!self.is_sending_halted, "sent to an endpoint that stands still");
+        assert!(
+            !self.is_sending_halted,
+            "sent to an endpoint that stands still"
+        );
         match std::mem::replace(&mut self.phase, Phase::Command) {
             Phase::Lost(why) => panic!("no reset, although {why}"),
             Phase::Command => {
@@ -657,7 +661,9 @@ impl Stick {
             MODE_SENSE if self.has_modes => {
                 // The head, and one page.
                 let flags = if self.says_protected { 0x80 } else { 0 };
-                Ok(vec![15, 0, flags, 0, 0x1c, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                Ok(vec![
+                    15, 0, flags, 0, 0x1c, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ])
             }
             READ => {
                 let all = first..first + count;
@@ -710,7 +716,10 @@ impl Stick {
     }
 
     fn send_data(&mut self, mut data: Vec<u8>, left: usize, mut ends: Ends, most: usize) -> Reply {
-        assert!(most <= left, "asked for {most} bytes, but only {left} belong to the data");
+        assert!(
+            most <= left,
+            "asked for {most} bytes, but only {left} belong to the data"
+        );
         if let Some(reply) = self.disturb(Part::Data, ends.trouble, false) {
             return reply;
         }
@@ -793,7 +802,9 @@ impl Stick {
             let (code, _, count) = ends.command;
             left = match code {
                 INQUIRY => 36,
-                READ | WRITE => u32::try_from(count).unwrap() * u32::try_from(self.disk.sector).unwrap(),
+                READ | WRITE => {
+                    u32::try_from(count).unwrap() * u32::try_from(self.disk.sector).unwrap()
+                }
                 _ => left,
             };
         }
