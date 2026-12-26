@@ -100,7 +100,7 @@ enum What {
     /// `next_program`, `name_of`, `time_of`, `is_untrusted` and `memory`.
     Look,
     Creator,
-    /// `screen`, `clock_rate`, `pci_area`, `power_off` and `kernel_text`.
+    /// `screen`, `clock_rate`, `pci_area`, `power_off`, `boot_disk` and `kernel_text`.
     Hardware,
     Share,
     Map,
@@ -1049,6 +1049,7 @@ impl<'a> Run<'a> {
                 self.words(who, 0x2_0029, [0; 4]);
                 self.words(who, 0x2_002b, [0; 4]);
                 self.words(who, 0x2_0034, [0; 4]);
+                self.words(who, 0x2_0037, [0; 4]);
                 // Around the end of the text and the largest place, or anywhere before.
                 let place = match second % 4 {
                     0 => 1_003 - 32 + u64::from(third % 40),

@@ -357,6 +357,8 @@ pub struct RootStandIn {
     pci: Option<PciArea>,
     /// What [`Root::power_off`](crate::root::Root::power_off) returns.
     power_off: Option<PowerOff>,
+    /// What [`Root::boot_disk`](crate::root::Root::boot_disk) returns.
+    boot_disk: [u64; 2],
     /// What [`Root::kernel_text`](crate::root::Root::kernel_text) returns.
     kernel_text: Vec<u8>,
     /// How many Pages have been given out for devices.
@@ -406,6 +408,11 @@ impl RootStandIn {
     /// Sets what `init` hears about switching the computer off. At first, it is not known.
     pub const fn set_power_off(&mut self, power_off: Option<PowerOff>) {
         self.power_off = power_off;
+    }
+
+    /// Sets the number of the disk from which Hyle has started. At first, nobody knows it.
+    pub const fn set_boot_disk(&mut self, id: [u64; 2]) {
+        self.boot_disk = id;
     }
 
     /// Sets what the kernel has written at the start. At first, that is nothing.
@@ -1203,6 +1210,12 @@ impl RootStandIn {
                     return Err(Error::NotAllowed);
                 }
                 programs::Answer::PowerOff(self.power_off)
+            }
+            programs::Request::BootDisk => {
+                if client != ProgramNumber::INIT {
+                    return Err(Error::NotAllowed);
+                }
+                programs::Answer::BootDisk { id: self.boot_disk }
             }
             programs::Request::KernelText { place } => {
                 if client != ProgramNumber::INIT {

@@ -35,6 +35,7 @@ pub(super) struct Computer {
     pub(super) clock: ClockRate,
     pub(super) pci: Option<PciArea>,
     pub(super) power_off: Option<PowerOff>,
+    pub(super) boot_disk: [u64; 2],
     /// What the kernel has written before the first program ran.
     pub(super) kernel_text: &'static [u8],
     /// The PCI places of the devices that its IOMMU cannot limit, if it has one.

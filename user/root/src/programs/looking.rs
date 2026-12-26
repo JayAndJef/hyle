@@ -26,6 +26,9 @@ pub struct Computer {
     pub pci: Option<PciArea>,
     /// How to switch the computer off, if the kernel knows it.
     pub power_off: Option<PowerOff>,
+    /// The number of the disk from which Hyle has started, as the kernel has it. Both words are
+    /// 0 if nobody knows it.
+    pub boot_disk: [u64; 2],
     /// The last lines that the kernel has written, at most 2,048 bytes.
     pub kernel_text: &'static [u8],
 }
@@ -41,6 +44,7 @@ impl Computer {
         pages: 0,
         pci: None,
         power_off: None,
+        boot_disk: [0; 2],
         kernel_text: &[],
     };
 

@@ -97,6 +97,10 @@ pub(super) enum Mistake {
     PowerOffForEverybody,
     /// `power_off` says that nobody knows it.
     PowerOffIsMissing,
+    /// Everybody can ask from which disk Hyle has started.
+    BootDiskForEverybody,
+    /// The two halves of the disk's number are in the wrong order.
+    BootDiskIsTurned,
     /// Everybody can read the text of the kernel.
     TextForEverybody,
     /// `kernel_text` returns at most 23 bytes.
@@ -338,7 +342,7 @@ pub(super) enum Mistake {
 }
 
 impl Mistake {
-    pub(super) const ALL: [Self; 157] = [
+    pub(super) const ALL: [Self; 159] = [
         Self::GivesTooMuch,
         Self::GivesTooLittle,
         Self::LimitComesBackEarly,
@@ -377,6 +381,8 @@ impl Mistake {
         Self::MorePortsOnce,
         Self::PowerOffForEverybody,
         Self::PowerOffIsMissing,
+        Self::BootDiskForEverybody,
+        Self::BootDiskIsTurned,
         Self::TextForEverybody,
         Self::TextIsShort,
         Self::TextHasNoEnd,
@@ -1352,7 +1358,7 @@ impl Tiny {
     ) -> Result<Option<Words>, Error> {
         let nothing = Ok(Some(([0; 4], None)));
         match request {
-            Request::Describe => Ok(Some(([2, 7, 0, 0], None))),
+            Request::Describe => Ok(Some(([2, 8, 0, 0], None))),
             Request::Create {
                 limit,
                 priority,
@@ -1736,6 +1742,16 @@ impl Tiny {
                 let own = self.computer.power_off;
                 let own = own.filter(|_| !self.does(Mistake::PowerOffIsMissing));
                 Ok(Some((own.map_or([0; 4], |own| own.words()), None)))
+            }
+            Request::BootDisk => {
+                if who != 1 && !self.does(Mistake::BootDiskForEverybody) {
+                    return Err(Error::NotAllowed);
+                }
+                let mut own = self.computer.boot_disk;
+                if self.does(Mistake::BootDiskIsTurned) {
+                    own.reverse();
+                }
+                Ok(Some(([own[0], own[1], 0, 0], None)))
             }
             Request::KernelText { place } => {
                 if who != 1 && !self.does(Mistake::TextForEverybody) {

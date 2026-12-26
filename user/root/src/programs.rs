@@ -569,6 +569,12 @@ impl<'a> Programs<'a> {
                 self.table.needs_init(caller)?;
                 Answer::PowerOff(self.computer.power_off)
             }
+            Request::BootDisk => {
+                self.table.needs_init(caller)?;
+                Answer::BootDisk {
+                    id: self.computer.boot_disk,
+                }
+            }
             Request::KernelText { place } => {
                 self.table.needs_init(caller)?;
                 self.computer.text_from(place)

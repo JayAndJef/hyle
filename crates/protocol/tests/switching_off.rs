@@ -40,13 +40,13 @@ const QEMU: PowerOff = PowerOff {
 #[test]
 fn the_versions_are_those_of_the_pages() {
     assert_eq!((power::NUMBER.get(), power::VERSION.get()), (11, 2));
-    assert_eq!((programs::NUMBER.get(), programs::VERSION.get()), (2, 7));
+    assert_eq!((programs::NUMBER.get(), programs::VERSION.get()), (2, 8));
     let version = power::VERSION;
     let answer = power::Answer::Describe { version };
     assert_eq!(answer.encode(), message(0, [11, 2, 0, 0]));
     let version = programs::VERSION;
     let answer = Answer::Describe { version };
-    assert_eq!(answer.encode(), message(0, [2, 7, 0, 0]));
+    assert_eq!(answer.encode(), message(0, [2, 8, 0, 0]));
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn every_wrong_word_gives_its_number() {
         assert_eq!((error.label, error.words), (expected, [number, 0, 0, 0]));
     }
     // No operation comes after them.
-    let decoded = Request::decode(&message(0x2_0037, [0; 4]));
+    let decoded = Request::decode(&message(0x2_0038, [0; 4]));
     assert_eq!(decoded, Err(Error::UnknownOperation));
 }
 

@@ -294,7 +294,7 @@ fn a_program_lives_and_ends() {
     assert_eq!(root.wait_for_any(), Ok((first, Ending::Exited { code: 9 })));
     assert_eq!(root.wait(second), Ok(Ending::Stopped));
     assert_eq!(root.wait(second), Err(failure(Error::NotFound)));
-    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 7)));
+    assert_eq!(root.versions().map(|(a, b)| (a.get(), b.get())), Ok((3, 8)));
 }
 
 #[test]
@@ -459,6 +459,17 @@ fn only_init_hears_how_to_switch_off() {
     assert_eq!(init.power_off(), Ok(power_off));
     let other = Root::with_calls(stand_in.client(2));
     assert_eq!(other.power_off(), Err(failure(Error::NotAllowed)));
+}
+
+#[test]
+fn only_init_hears_from_which_disk_hyle_has_started() {
+    let stand_in = StandIn::root();
+    let init = Root::with_calls(stand_in.client(1));
+    assert_eq!(init.boot_disk(), Ok([0; 2]));
+    stand_in.server().set_boot_disk([1, u64::MAX]);
+    assert_eq!(init.boot_disk(), Ok([1, u64::MAX]));
+    let other = Root::with_calls(stand_in.client(2));
+    assert_eq!(other.boot_disk(), Err(failure(Error::NotAllowed)));
 }
 
 #[test]

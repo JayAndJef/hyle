@@ -164,6 +164,7 @@ impl<'a> Real<'a> {
             pages: computer.given,
             pci: computer.pci,
             power_off: computer.power_off,
+            boot_disk: computer.boot_disk,
             kernel_text: computer.kernel_text,
         });
         let mut ram = Ram::new(chunks_of(computer), archive);

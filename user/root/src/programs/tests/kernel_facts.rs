@@ -1,4 +1,4 @@
-//! `power_off` and `kernel_text`: what `init` learns from the kernel.
+//! `power_off`, `boot_disk` and `kernel_text`: what `init` learns from the kernel.
 
 use std::vec;
 
@@ -8,6 +8,7 @@ use super::*;
 
 const POWER: u64 = 0x2_0034;
 const KERNEL_TEXT: u64 = 0x2_0035;
+const DISK: u64 = 0x2_0037;
 
 /// Sends a request with these words. It never changes anything.
 fn reply(world: &mut World, program: u64, label: u64, words: [u64; 4]) -> Result<[u64; 4], Error> {
@@ -168,6 +169,21 @@ fn without_these_numbers_all_words_are_0() {
 }
 
 #[test]
+fn boot_disk_passes_the_words_of_the_kernel_on() {
+    for boot_disk in [BOOT_DISK, [0; 2], [0, 1], [u64::MAX, 0]] {
+        let mut world = World::on(Computer {
+            boot_disk,
+            ..COMPUTER
+        });
+        let [first, second] = boot_disk;
+        let answer = reply(&mut world, 1, DISK, [0; 4]);
+        assert_eq!(answer, Ok([first, second, 0, 0]));
+        let answer = world.ok(1, Request::BootDisk);
+        assert_eq!(answer, Answer::BootDisk { id: boot_disk });
+    }
+}
+
+#[test]
 fn only_init_learns_these_things() {
     let mut world = World::new();
     let child = world.child(1);
@@ -178,13 +194,15 @@ fn only_init_learns_these_things() {
     world.ok(1, give_more_ports(child, 0x1804, 2));
     world.ok(1, begin(child));
     let text = Request::KernelText { place: 0 };
-    for request in [Request::PowerOff, text] {
+    for request in [Request::PowerOff, Request::BootDisk, text] {
         assert_eq!(world.refused(child, request), Error::NotAllowed);
     }
     for words in [[1, 0, 0, 0], [0, 0, 0, 1]] {
-        let answer = reply(&mut world, child, POWER, words);
-        let expected = Error::InvalidArgument(Argument::Unused);
-        assert_eq!(answer, Err(expected));
+        for label in [POWER, DISK] {
+            let answer = reply(&mut world, child, label, words);
+            let expected = Error::InvalidArgument(Argument::Unused);
+            assert_eq!(answer, Err(expected));
+        }
     }
 }
 
@@ -200,5 +218,7 @@ fn the_answers_stay_the_same() {
         assert_eq!(again, first);
         let answer = world.ok(1, Request::PowerOff);
         assert_eq!(answer, Answer::PowerOff(Some(POWER_OFF)));
+        let answer = world.ok(1, Request::BootDisk);
+        assert_eq!(answer, Answer::BootDisk { id: BOOT_DISK });
     }
 }

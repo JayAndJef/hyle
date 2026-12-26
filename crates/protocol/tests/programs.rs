@@ -54,8 +54,9 @@ const IS_UNTRUSTED: u64 = 0x2_0033;
 const POWER_OFF: u64 = 0x2_0034;
 const KERNEL_TEXT: u64 = 0x2_0035;
 const GIVE_MORE_PORTS: u64 = 0x2_0036;
+const BOOT_DISK: u64 = 0x2_0037;
 
-const LABELS: [u64; 38] = [
+const LABELS: [u64; 39] = [
     DESCRIBE,
     CREATE,
     FILL,
@@ -94,6 +95,7 @@ const LABELS: [u64; 38] = [
     POWER_OFF,
     KERNEL_TEXT,
     GIVE_MORE_PORTS,
+    BOOT_DISK,
 ];
 
 /// The part that is free for `map`.
@@ -231,7 +233,7 @@ fn expected_error(message: &Message) -> Option<Error> {
     let words = message.words;
     let used = match message.label {
         DESCRIBE | LISTEN | NEXT_GONE | SCREEN | MEMORY | CLOCK_RATE | PCI_AREA => 0,
-        POWER_OFF => 0,
+        POWER_OFF | BOOT_DISK => 0,
         EXIT | STOP | WAIT | MAKE | WATCH | UNWATCH => 1,
         ALLOW_INSPECT | NEXT_PROGRAM | NAME_OF | CREATOR => 1,
         DEVICE_IS_OFF | TIME_OF | INTERRUPT_MESSAGE => 1,
@@ -382,7 +384,7 @@ fn is_answer(request: &Message, answer: &Message) -> bool {
             let mut unused = bytes.iter().skip(first.min(24) as usize);
             (4, first <= 24 && unused.all(|byte| *byte == 0))
         }
-        INTERRUPT_MESSAGE => (2, true),
+        INTERRUPT_MESSAGE | BOOT_DISK => (2, true),
         TIME_OF => {
             let is_share = (1..=HIGHEST).contains(&first) && (1..=1000).contains(&second);
             (3, words[..3] == [0; 3] || is_share)
@@ -729,6 +731,7 @@ fn requests() -> Vec<(Request, Message)> {
             [u64::MAX, 0, 0, 0],
         ),
         (Request::PowerOff, POWER_OFF, [0; 4]),
+        (Request::BootDisk, BOOT_DISK, [0; 4]),
         (Request::KernelText { place: 0 }, KERNEL_TEXT, [0; 4]),
         (
             Request::KernelText { place: 2048 },
@@ -778,7 +781,7 @@ fn every_request_of_the_page_has_its_numbers() {
 
 #[test]
 fn the_constants_are_those_of_the_page() {
-    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 7));
+    assert_eq!((programs::NUMBER.get(), VERSION.get()), (2, 8));
     let operations = [
         programs::CREATE,
         programs::FILL,
@@ -817,9 +820,10 @@ fn the_constants_are_those_of_the_page() {
         programs::POWER_OFF,
         programs::KERNEL_TEXT,
         programs::GIVE_MORE_PORTS,
+        programs::BOOT_DISK,
     ];
     // There are no operations 30 and 44.
-    let numbers = (16..=29).chain(31..=43).chain(45..=54);
+    let numbers = (16..=29).chain(31..=43).chain(45..=55);
     assert!(operations.into_iter().eq(numbers));
     assert_eq!(programs::ROOT_SLOT.raw(), 1);
     assert_eq!(programs::PORTS_SLOT.raw(), 2);
@@ -989,6 +993,7 @@ fn every_wrong_value_gives_its_number() {
         (MARK_UNTRUSTED, [2, 0, 0, 0], 1..4),
         (IS_UNTRUSTED, [2, 0, 0, 0], 1..4),
         (POWER_OFF, [0; 4], 0..4),
+        (BOOT_DISK, [0; 4], 0..4),
         (KERNEL_TEXT, [0; 4], 1..4),
         (GIVE_MORE_PORTS, valid_ports, 3..4),
         (NEXT_GONE, [0; 4], 0..4),
@@ -1184,7 +1189,7 @@ fn every_answer_of_the_page_has_its_numbers() {
         (
             Request::Describe,
             Answer::Describe { version: VERSION },
-            without([2, 7, 0, 0]),
+            without([2, 8, 0, 0]),
         ),
         // Steps 1 and 4 of the example.
         (create(1000, 10, false), created(2), without([2, 0, 0, 0])),
@@ -1434,6 +1439,19 @@ fn every_answer_of_the_page_has_its_numbers() {
             without([0; 4]),
         ),
         (Request::PowerOff, Answer::PowerOff(None), without([0; 4])),
+        (
+            Request::BootDisk,
+            Answer::BootDisk { id: [0; 2] },
+            without([0; 4]),
+        ),
+        // The first bytes of the page's example are 2e 0a 1c 5d.
+        (
+            Request::BootDisk,
+            Answer::BootDisk {
+                id: [0x1122_3344_5d1c_0a2e, u64::MAX],
+            },
+            without([0x1122_3344_5d1c_0a2e, u64::MAX, 0, 0]),
+        ),
         // The example of the page, which is QEMU.
         (
             Request::PowerOff,

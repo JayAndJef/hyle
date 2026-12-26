@@ -298,6 +298,9 @@ pub struct BootInfo {
     pub screen: Screen,
     /// How to switch the computer off.
     pub power_off: PowerOff,
+    /// The number of the disk from which Hyle has started, as its GPT has it: 16 bytes, with the
+    /// first one lowest. Both words are 0 if nobody knows it.
+    pub boot_disk: [u64; 2],
     /// How many bytes of `text` are used.
     pub text_size: u64,
     /// Each Untyped of RAM, largest first. The first is in slot
@@ -311,7 +314,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     /// "hyle" and the version of this layout.
-    pub const MAGIC: u64 = 0x6879_6c65_0000_0008;
+    pub const MAGIC: u64 = 0x6879_6c65_0000_0009;
     /// The size of the Pages that hold it, in bytes.
     pub const SPACE: usize = 2 * 4096;
     /// The slot with the capability for the program's own CapTable.
@@ -531,6 +534,8 @@ mod tests {
             offset_of!(BootInfo, power_off.kind_b),
             offset_of!(BootInfo, power_off.command),
             offset_of!(BootInfo, power_off.enable),
+            offset_of!(BootInfo, boot_disk),
+            offset_of!(BootInfo, boot_disk) + size_of::<u64>(),
             offset_of!(BootInfo, text_size),
             offset_of!(BootInfo, untyped),
         ];
@@ -540,11 +545,11 @@ mod tests {
         }
         assert_eq!(offset_of!(UntypedBlock, start), 0);
         assert_eq!(offset_of!(UntypedBlock, size), 8);
-        assert_eq!(offset_of!(BootInfo, untyped), 256);
-        assert_eq!(offset_of!(BootInfo, devices), 256 + 200 * 16);
-        assert_eq!(offset_of!(BootInfo, text), 256 + 350 * 16);
-        assert_eq!(size_of::<BootInfo>(), 7904);
-        assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0008);
+        assert_eq!(offset_of!(BootInfo, untyped), 272);
+        assert_eq!(offset_of!(BootInfo, devices), 272 + 200 * 16);
+        assert_eq!(offset_of!(BootInfo, text), 272 + 350 * 16);
+        assert_eq!(size_of::<BootInfo>(), 7920);
+        assert_eq!(BootInfo::MAGIC, 0x6879_6c65_0000_0009);
         assert_eq!(BootInfo::MAGIC.to_be_bytes()[..4], *b"hyle");
         assert_eq!(LAST_WORDS.to_be_bytes(), *b"hylestop");
     }
