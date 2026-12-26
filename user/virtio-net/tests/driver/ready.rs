@@ -28,12 +28,15 @@ fn features() {
     Program::start(&world, 12).unwrap();
     assert_eq!(world.card().accepted, VERSION_1 | MAC | STATUS);
 
-    let world = Shared::new();
-    world.card().features |= ACCESS_PLATFORM;
-    world.get().is_limited = true;
-    Program::start(&world, 12).unwrap();
-    let wanted = VERSION_1 | MAC | STATUS | ACCESS_PLATFORM;
-    assert_eq!(world.card().accepted, wanted);
+    // Also without an IOMMU: the card could refuse a driver that leaves this one out.
+    for is_limited in [true, false] {
+        let world = Shared::new();
+        world.card().features |= ACCESS_PLATFORM;
+        world.get().is_limited = is_limited;
+        Program::start(&world, 12).unwrap();
+        let wanted = VERSION_1 | MAC | STATUS | ACCESS_PLATFORM;
+        assert_eq!(world.card().accepted, wanted);
+    }
 }
 
 #[test]

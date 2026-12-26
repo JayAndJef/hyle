@@ -145,11 +145,9 @@ fn set_up<H: Hardware>(
     if offered & HAS_NUMBER == 0 {
         return Err(Trouble::NoNumber);
     }
-    let mut accepted = VERSION_1 | HAS_NUMBER;
-    if virtio::Hardware::is_limited(device.hardware()) {
-        // `greet` has checked that the card offers it.
-        accepted |= ACCESS_PLATFORM;
-    }
+    // With an IOMMU, `greet` has checked that the card offers the last one. Without, a card that
+    // offers it can still refuse a driver that leaves it out.
+    let mut accepted = VERSION_1 | HAS_NUMBER | (offered & ACCESS_PLATFORM);
     // Without the register for it, neither of the other two can be read.
     if own_size >= STATUS + 2 {
         accepted |= offered & HAS_STATUS;
