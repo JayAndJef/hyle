@@ -1,7 +1,13 @@
 //! Makes objects for one test, and takes all of them back at its end.
+#![expect(
+    clippy::missing_panics_doc,
+    clippy::panic,
+    reason = "a test fails by panicking"
+)]
 
 use abi::{BootInfo, Error, SlotName, object, rights};
-use ktest::kernel;
+
+use crate::kernel;
 
 /// This program's CapTable.
 pub const TABLE: SlotName = SlotName::own(BootInfo::TABLE);
@@ -28,6 +34,12 @@ pub struct Kit {
     address: u64,
     /// The Threads made by [`Kit::thread`], as far as they are filled in.
     threads: [Option<SlotName>; 12],
+}
+
+impl Default for Kit {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Kit {

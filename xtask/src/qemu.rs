@@ -506,6 +506,42 @@ pub fn boot(
     Ok(format!("boots passed: {times}, {average:.1}s each"))
 }
 
+/// Builds the image with this program of `ktest`, boots it once on this computer's own processor,
+/// and returns what the serial port has printed.
+///
+/// # Errors
+/// Fails if the program does not report success, or if another VM of ours is running.
+pub fn output_of(program: &'static str) -> Result<String> {
+    let _lock = lock()?;
+    let image = Image::Ktest(program);
+    let iso = build_iso(image, Build::Release)?;
+    boot_once(&iso, pc(image, Cpu::Host), &image.passes(None))?;
+    serial_log().map(|log| read_serial(&log))
+}
+
+/// Returns the names and the files of all programs in the whole system, as they were built last.
+///
+/// # Errors
+/// Fails if one cannot be read.
+pub fn programs(build: Build) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let folder = root()
+        .join("target")
+        .join(PROGRAM_TARGET)
+        .join(build.name());
+    let tools = TOOLS.iter().map(|tool| (*tool, *tool));
+    [(ROOT, ROOT)]
+        .into_iter()
+        .chain(FILES)
+        .chain(tools)
+        .map(|(name, program)| {
+            let path = folder.join(program);
+            let file = fs::read(&path);
+            let file = file.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((name, file))
+        })
+        .collect()
+}
+
 /// A virtual computer with the whole system that goes on until it is dropped.
 pub struct Machine {
     /// QEMU.
@@ -515,26 +551,33 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// Builds the whole system with [`PROBE`], and turns on a computer without a window. QEMU
-    /// opens its control socket at `socket`.
+    /// Builds the image, and turns on a computer without a window. QEMU opens a control socket at
+    /// each of `sockets`.
     ///
     /// # Errors
     /// Fails if something cannot be built or started, or if another VM of ours is running.
-    pub fn start(build: Build, socket: &Path, disk: Option<(&Path, Slot)>) -> Result<Self> {
+    pub fn start(
+        image: Image,
+        build: Build,
+        sockets: &[&Path],
+        disk: Option<(&Path, Slot)>,
+    ) -> Result<Self> {
         let lock = lock()?;
-        let image = Image::SystemWithProbe;
         let iso = build_iso(image, build)?;
         let cpu = if has_kvm() { Cpu::Host } else { Cpu::Max };
         let mut qemu = memory_limited(QEMU);
-        // An old socket would let nobody in, and an old log would be mistaken for a new one.
-        let _ = fs::remove_file(socket);
+        // An old log would be mistaken for a new one.
         let _ = fs::remove_file(serial_log()?);
+        for socket in sockets {
+            // An old one would let nobody in.
+            let _ = fs::remove_file(socket);
+            qemu.arg("-qmp")
+                .arg(format!("unix:{},server=on,wait=off", socket.display()));
+        }
         qemu.args(["-M", PC])
             .args(cpu.arguments())
             .args(["-m", image.ram(cpu)])
             .args(["-display", "none"])
-            .arg("-qmp")
-            .arg(format!("unix:{},server=on,wait=off", socket.display()))
             .arg("-serial")
             .arg(format!("file:{}", serial_log()?.display()))
             .arg("-cdrom")
@@ -630,7 +673,7 @@ fn use_disk(qemu: &mut Command, disk: &Path, slot: Slot) {
 }
 
 /// Reports whether this computer lets us use hardware virtualisation.
-fn has_kvm() -> bool {
+pub fn has_kvm() -> bool {
     let kvm = File::options().read(true).write(true).open("/dev/kvm");
     kvm.is_ok()
 }

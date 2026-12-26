@@ -46,8 +46,8 @@ impl Control {
         Ok(control)
     }
 
-    /// Sends a command and waits until QEMU has carried it out.
-    fn execute(&mut self, command: &str) -> Result {
+    /// Sends a command, waits until QEMU has carried it out, and returns the line with its answer.
+    fn execute(&mut self, command: &str) -> Result<String> {
         let fail = |e| format!("no connection to QEMU: {e}");
         writeln!(self.commands, "{command}").map_err(fail)?;
         loop {
@@ -57,7 +57,7 @@ impl Control {
             }
             // Everything else is a greeting or an event.
             if line.starts_with(r#"{"return""#) {
-                return Ok(());
+                return Ok(line);
             }
             if line.starts_with(r#"{"error""#) {
                 return Err(format!("QEMU refuses {command}: {}", line.trim_end()));
@@ -107,6 +107,18 @@ impl Control {
         self.execute(&format!(
             r#"{{"execute":"screendump","arguments":{{"filename":"{}"}}}}"#,
             file.display()
+        ))
+        .map(drop)
+    }
+
+    /// Runs a command of QEMU's monitor for people, and returns the line with its answer. The
+    /// ends of lines in it are written as in JSON. The command must have no `"` and no `\`.
+    ///
+    /// # Errors
+    /// Fails if QEMU has ended. A mistake in the command is only in the answer.
+    pub fn monitor(&mut self, command: &str) -> Result<String> {
+        self.execute(&format!(
+            r#"{{"execute":"human-monitor-command","arguments":{{"command-line":"{command}"}}}}"#
         ))
     }
 }

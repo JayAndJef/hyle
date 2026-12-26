@@ -9,10 +9,12 @@ mod disk;
 mod docs;
 mod gates;
 mod lexer;
+mod measure;
 mod picture;
 mod prose;
 mod qemu;
 mod run;
+mod samples;
 mod sources;
 mod system;
 mod trust;
@@ -66,6 +68,12 @@ enum Command {
         /// Use this computer's own processor. Only this can test AVX-512
         #[arg(long)]
         kvm: bool,
+    },
+    /// Measures how long system calls take, on this computer's own processor
+    Measure {
+        /// Measure how much of the processor's time each program of the system uses instead
+        #[arg(long)]
+        programs: bool,
     },
     /// Opens locOS in a window. What the log server prints appears in this terminal. Files are
     /// kept in disk.img
@@ -133,6 +141,8 @@ fn run(command: &Command) -> Result {
             };
             qemu::boot(*times, image, firmware, build, cpu).map(|summary| println!("{summary}"))
         }
+        Command::Measure { programs: false } => measure::calls(),
+        Command::Measure { programs: true } => measure::programs(),
         Command::Run {
             debug,
             uefi,

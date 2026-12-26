@@ -2,6 +2,8 @@
 //! The rest comes from the [`runtime`].
 #![no_std]
 
+pub mod kit;
+
 pub use runtime::{kernel, program, say};
 
 use core::panic::PanicInfo;
