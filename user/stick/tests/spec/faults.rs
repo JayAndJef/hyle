@@ -14,7 +14,7 @@ use crate::device::{
     UNREADABLE, WRITE,
 };
 use crate::driver::{Driver, Handle};
-use crate::fat::{Builder, Kind, read};
+use crate::fat::{Builder, Kind, Shape, read};
 use crate::images::{pattern, plain, small, usual, volume};
 use crate::start::{all_are_refused, check_later, with_stick};
 
@@ -28,7 +28,10 @@ async fn work(files: &Files) -> Result<(), Error> {
     files.rename("new", "folder/moved").await?;
     assert_eq!(files.read_all("long name.text").await?, pattern(5_000, 3));
     files.remove("Readme", EntryKind::File).await?;
-    assert_eq!(files.names("").await?, ["Photos", "folder", "long name.text"]);
+    assert_eq!(
+        files.names("").await?,
+        ["Photos", "folder", "long name.text"]
+    );
     Ok(())
 }
 
@@ -98,10 +101,15 @@ fn errors_on_the_line() {
     for code in [READ, WRITE, SYNCHRONIZE] {
         for part in [Command, Data, Status] {
             if code != SYNCHRONIZE || part != Data {
-                once(code, Trouble::Line(part), |_| (), |result, stick| {
-                    assert_eq!(*result, Ok(()), "there is a second attempt");
-                    assert_eq!(stick.resets.len(), 1);
-                });
+                once(
+                    code,
+                    Trouble::Line(part),
+                    |_| (),
+                    |result, stick| {
+                        assert_eq!(*result, Ok(()), "there is a second attempt");
+                        assert_eq!(stick.resets.len(), 1);
+                    },
+                );
             }
         }
     }
@@ -112,10 +120,15 @@ fn errors_on_the_line() {
 fn a_stick_that_hangs_once() {
     for code in [READ, WRITE] {
         for part in [Command, Data, Status] {
-            once(code, Trouble::Hang(part), |_| (), |result, stick| {
-                assert_eq!(*result, Ok(()), "there is a second attempt");
-                assert_eq!(stick.resets.len(), 1);
-            });
+            once(
+                code,
+                Trouble::Hang(part),
+                |_| (),
+                |result, stick| {
+                    assert_eq!(*result, Ok(()), "there is a second attempt");
+                    assert_eq!(stick.resets.len(), 1);
+                },
+            );
         }
     }
 }
@@ -135,10 +148,15 @@ fn both_sides_lose_step() {
     ];
     for code in [READ, WRITE] {
         for trouble in troubles {
-            once(code, trouble, |_| (), |_, stick| {
-                // The stick itself notices if a command comes before the reset.
-                assert_eq!(stick.resets.len(), 1);
-            });
+            once(
+                code,
+                trouble,
+                |_| (),
+                |_, stick| {
+                    // The stick itself notices if a command comes before the reset.
+                    assert_eq!(stick.resets.len(), 1);
+                },
+            );
         }
     }
 }
@@ -147,10 +165,15 @@ fn both_sides_lose_step() {
 #[test]
 fn a_status_that_is_refused_once() {
     for code in [READ, WRITE, SYNCHRONIZE] {
-        once(code, Trouble::RefuseStatus(1), |_| (), |result, stick| {
-            assert_eq!(*result, Ok(()));
-            assert_eq!(stick.resets.len(), 0, "clearing is enough");
-        });
+        once(
+            code,
+            Trouble::RefuseStatus(1),
+            |_| (),
+            |result, stick| {
+                assert_eq!(*result, Ok(()));
+                assert_eq!(stick.resets.len(), 0, "clearing is enough");
+            },
+        );
     }
 }
 
@@ -169,9 +192,14 @@ fn data_that_is_refused() {
             Trouble::Missing(512),
             Trouble::Missing(1),
         ] {
-            once(code, trouble, |_| (), |_, stick| {
-                assert_eq!(stick.resets.len(), 0, "clearing is enough");
-            });
+            once(
+                code,
+                trouble,
+                |_| (),
+                |_, stick| {
+                    assert_eq!(stick.resets.len(), 0, "clearing is enough");
+                },
+            );
         }
     }
 }
@@ -188,9 +216,14 @@ fn a_command_that_fails() {
         (WRITE, (5, 0x21)),
         (WRITE, (0, 0)),
     ] {
-        once(code, Trouble::Fail(sense), |_| (), |_, stick| {
-            assert_eq!(stick.resets.len(), 0);
-        });
+        once(
+            code,
+            Trouble::Fail(sense),
+            |_| (),
+            |_, stick| {
+                assert_eq!(stick.resets.len(), 0);
+            },
+        );
     }
 }
 
@@ -200,7 +233,9 @@ fn a_command_that_fails() {
 fn a_cache_that_cannot_be_stored() {
     for sense in [WRITE_ERROR, (4, 0x44)] {
         with_stick(usual(), move |files, _, stick| async move {
-            stick.borrow_mut().fail(SYNCHRONIZE, 0, 9, Trouble::Fail(sense));
+            stick
+                .borrow_mut()
+                .fail(SYNCHRONIZE, 0, 9, Trouble::Fail(sense));
             assert_eq!(files.make_folder("new").await, Err(DISK_FAILED));
             check_untouched(&stick.borrow());
         });
@@ -212,10 +247,15 @@ fn a_cache_that_cannot_be_stored() {
 #[test]
 fn a_reset_that_nobody_wanted() {
     for code in [READ, WRITE, SYNCHRONIZE] {
-        once(code, Trouble::Fail(RESET_HAPPENED), |_| (), |result, stick| {
-            assert_eq!(*result, Ok(()));
-            assert_eq!(stick.resets.len(), 0);
-        });
+        once(
+            code,
+            Trouble::Fail(RESET_HAPPENED),
+            |_| (),
+            |result, stick| {
+                assert_eq!(*result, Ok(()));
+                assert_eq!(stick.resets.len(), 0);
+            },
+        );
         // Together with a failed attempt, there are still two.
         once(
             code,
@@ -233,7 +273,9 @@ fn a_stick_that_rests_in_between() {
     for code in [READ, WRITE] {
         for (times, works) in [(1, true), (30, true), (500, false)] {
             with_stick(usual(), move |files, _, stick| async move {
-                stick.borrow_mut().fail(code, 0, times, Trouble::Fail(NOT_READY_YET));
+                stick
+                    .borrow_mut()
+                    .fail(code, 0, times, Trouble::Fail(NOT_READY_YET));
                 let start = files.world().now();
                 let result = files.copy("long name.text", b"other").await;
                 let time = files.world().now() - start;
@@ -285,7 +327,10 @@ async fn is_given_up(files: &Files, stick: &Handle) {
     let world = files.world();
     let is_forgotten = || stick.borrow().is_forgotten;
     let end = world.now() + 1_000 * MS;
-    assert!(world.until(Some(end), is_forgotten).await, "no order to forget it");
+    assert!(
+        world.until(Some(end), is_forgotten).await,
+        "no order to forget it"
+    );
     assert_eq!(files.state().await, (0, false));
     world.sleep(1_000 * MS).await;
     assert_eq!(world.count_lines("WARN stick: given up: "), 1);
@@ -319,6 +364,7 @@ fn a_stick_without_a_command_for_the_cache() {
 /// command that means nothing to the device. The page does not say whether this counts as "do not
 /// know". If not, nobody can write to such a stick.
 #[test]
+#[ignore = "an open question for `docs/spec/stick.md`"]
 fn a_stick_that_refuses_the_command_for_the_cache() {
     without_cache(Cache::Refuses);
 }
@@ -374,7 +420,9 @@ fn a_stick_that_is_very_slow_once() {
 #[test]
 fn a_job_that_takes_too_long() {
     let mut stick = plain(
-        Builder::new(small(Kind::Fat16)).file("long", &pattern(1 << 20, 1)).finish(),
+        Builder::new(small(Kind::Fat16))
+            .file("long", &pattern(1 << 20, 1))
+            .finish(),
     );
     stick.fail(READ, 12, usize::MAX, Trouble::Slow(Data, 11_000));
     with_stick(stick, |files, _, stick| async move {
@@ -386,7 +434,10 @@ fn a_job_that_takes_too_long() {
                 Ok(data) => place += data.len() as u64,
                 Err(error) => break (error, files.world().now() - begin),
             }
-            assert!(files.world().now() - start < 5_000_000 * MS, "no job was slow");
+            assert!(
+                files.world().now() - start < 5_000_000 * MS,
+                "no job was slow"
+            );
             // A single job must need more than 90 seconds, or this says nothing.
             if place >= 1 << 20 {
                 return;
@@ -488,6 +539,109 @@ fn clients_do_not_wait_for_work_in_ram() {
         is_over.set(true);
         // 6,000 entries are at least 6,000 accesses, apart from those that need an order.
         assert!(answers >= 20, "{answers} answers during {orders} orders");
+    });
+}
+
+/// "marks the file system as clean, if it was so before, and if no write has failed since: a part of
+/// that write can be on the stick."
+#[test]
+fn no_mark_after_a_write_that_has_failed() {
+    // Each command to write fails once, in the data of the file or in the tables.
+    let is_over = Rc::new(Cell::new(false));
+    let tried = Rc::new(Cell::new(0));
+    for skip in 0..60 {
+        let (over, count) = (is_over.clone(), tried.clone());
+        with_stick(usual(), move |files, driver, stick| async move {
+            stick
+                .borrow_mut()
+                .fail(WRITE, skip, 1, Trouble::Fail(WRITE_ERROR));
+            let before = volume(&stick.borrow());
+            let result = files.copy("new", &pattern(5_000, 8)).await;
+            files.world().sleep(3_000 * MS).await;
+            let is_clean = |stick: &Handle| {
+                let bytes = volume(&stick.borrow());
+                Shape::new(&bytes).is_clean(&bytes)
+            };
+            if stick.borrow().faults[0].times != 0 {
+                over.set(true);
+                assert!(result.is_ok() && is_clean(&stick));
+                return;
+            }
+            if result.is_ok() {
+                // It was the mark itself, before the work or after it.
+                return;
+            }
+            assert_eq!(result, Err(DISK_FAILED));
+            let failed = {
+                let stick = stick.borrow();
+                let mut writes = stick
+                    .commands
+                    .iter()
+                    .filter(|command| command.code == WRITE);
+                writes.nth(skip).unwrap().first
+            };
+            if failed == 0 || volume(&stick.borrow()) == before {
+                // It was the mark itself, or nothing has changed. So there is no mark that could
+                // stay.
+                return;
+            }
+            count.set(count.get() + 1);
+            assert!(
+                !is_clean(&stick),
+                "{skip}: marked as clean after a failed write"
+            );
+            // Neither good work nor a new start makes it better.
+            files.copy("another", b"another").await.unwrap();
+            files.world().sleep(3_000 * MS).await;
+            assert!(
+                !is_clean(&stick),
+                "{skip}: later work does not repair anything"
+            );
+            driver.pull(&stick);
+            files.wait_until_gone().await;
+            assert!(driver.offer(&stick).await);
+            files.find(&stick).await;
+            files.copy("third", b"third").await.unwrap();
+            files.world().sleep(3_000 * MS).await;
+            assert!(!is_clean(&stick), "{skip}: it was not clean when it came");
+            check_untouched(&stick.borrow());
+        });
+        if is_over.get() {
+            break;
+        }
+    }
+    assert!(is_over.get());
+    assert!(tried.get() > 5, "{}", tried.get());
+}
+
+/// "Without a clock, it notices a driver that hangs only at the next message, waits nowhere, and
+/// marks the file system as clean at once."
+#[test]
+fn clean_at_once_without_a_clock() {
+    with_stick(usual(), |files, driver, stick| async move {
+        let world = files.world().clone();
+        world.set_clock(false);
+        for name in ["new", "another"] {
+            files.copy(name, &pattern(3_000, 1)).await.unwrap();
+            world.sleep(100 * MS).await;
+            let bytes = volume(&stick.borrow());
+            assert!(Shape::new(&bytes).is_clean(&bytes), "not at once");
+        }
+        driver.set_silent(true);
+        files.put(0, b"long name.text");
+        let job = Request::Read {
+            stick: files.stick(),
+            path: 14,
+            position: 0,
+            bytes: 100,
+        };
+        files.begin(job).await.unwrap();
+        world.sleep(60_000 * MS).await;
+        // This message is the next one. The server may still need a moment after its answer.
+        let _ = files.state().await;
+        world.sleep(100 * MS).await;
+        assert_eq!(files.state().await, (0, false));
+        assert_eq!(files.finish().await, Err(DISK_FAILED));
     });
 }
 

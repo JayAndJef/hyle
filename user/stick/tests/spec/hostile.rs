@@ -96,7 +96,10 @@ fn survive(stick: Stick) -> usize {
         let start = world.now();
         while files.state().await.0 == 0 && !stick.borrow().is_forgotten {
             world.sleep(10 * MS).await;
-            assert!(world.now() - start < 95_000 * MS, "neither used nor refused");
+            assert!(
+                world.now() - start < 95_000 * MS,
+                "neither used nor refused"
+            );
         }
         let (number, _) = files.state().await;
         if number != 0 {
@@ -326,7 +329,9 @@ fn hostile_names() {
         builder.add_as(folder, name, short, FOLDER, &[]);
     }
     // Long names whose parts are missing, wrong, or belong to another short name.
-    let long: Vec<u16> = "a name with more than two parts, so three".encode_utf16().collect();
+    let long: Vec<u16> = "a name with more than two parts, so three"
+        .encode_utf16()
+        .collect();
     let short = builder.new_short();
     let good = long_entries(&long, checksum(&short));
     let end = builder.entry(short, ARCHIVE, 0, 0);
@@ -343,7 +348,13 @@ fn hostile_names() {
         builder.add_entries(folder, &entries);
     }
     // Short names with bytes that no name has.
-    for short in [*b"../../..   ", *b"A/B     C/D", [0x20; 11], [0xff; 11], [0x05; 11]] {
+    for short in [
+        *b"../../..   ",
+        *b"A/B     C/D",
+        [0x20; 11],
+        [0xff; 11],
+        [0x05; 11],
+    ] {
         let entry = builder.entry(short, ARCHIVE, 0, 0);
         builder.add_entries(folder, &[entry]);
     }
@@ -366,11 +377,24 @@ fn hostile_names() {
 #[test]
 fn no_way_out_of_a_folder() {
     with_stick(usual(), |files, _, _| async move {
-        for path in [".", "..", "Photos/..", "Photos/../Readme", "./Readme", "Photos/."] {
+        for path in [
+            ".",
+            "..",
+            "Photos/..",
+            "Photos/../Readme",
+            "./Readme",
+            "Photos/.",
+        ] {
             let error = files.look_up(path).await.unwrap_err();
-            assert!(matches!(error, Error::InvalidArgument(_)), "{path}: {error:?}");
+            assert!(
+                matches!(error, Error::InvalidArgument(_)),
+                "{path}: {error:?}"
+            );
             let error = files.open(path, NEW).await.unwrap_err();
-            assert!(matches!(error, Error::InvalidArgument(_)), "{path}: {error:?}");
+            assert!(
+                matches!(error, Error::InvalidArgument(_)),
+                "{path}: {error:?}"
+            );
         }
     });
 }
@@ -381,7 +405,9 @@ fn sizes_that_lie() {
     for size in [0_u32, 1, 4_096, 4_097, 1 << 20, 1 << 31, u32::MAX] {
         for has_cluster in [false, true] {
             let mut builder = Builder::new(small(Kind::Fat16));
-            builder.file("lies", &pattern(4_000, 1)).file("other", b"other");
+            builder
+                .file("lies", &pattern(4_000, 1))
+                .file("other", b"other");
             let mut bytes = builder.finish();
             let place = read(&bytes).nodes["lies"].place;
             put(&mut bytes, place + 28, &size.to_le_bytes());
@@ -406,7 +432,10 @@ fn sizes_that_lie() {
 #[test]
 fn damage_at_random() {
     let mut worked = 0;
-    for (index, kind) in [Kind::Fat12, Kind::Fat16, Kind::Fat32].into_iter().enumerate() {
+    for (index, kind) in [Kind::Fat12, Kind::Fat16, Kind::Fat32]
+        .into_iter()
+        .enumerate()
+    {
         let mut builder = Builder::new(small(kind));
         builder
             .file("Readme", b"read me")

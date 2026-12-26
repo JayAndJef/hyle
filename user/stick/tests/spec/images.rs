@@ -6,8 +6,8 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::device::{Disk, Stick};
 use crate::fat::{Builder, Kind, Tree, put, read};
@@ -37,6 +37,11 @@ pub fn mkfs(kib: usize, words: &str) -> Vec<u8> {
 
 /// Returns the first `kept` KiB of a large file system. All others hold only zeros.
 pub fn mkfs_large(kib: usize, words: &str, kept: usize) -> Vec<u8> {
+    let is_costly = (16 * KIB + 1..32 * KIB).contains(&kept);
+    assert!(
+        !is_costly,
+        "glibc would then fill the empty memory of the imitated kernel with zeros"
+    );
     let file = new_file();
     let made = Command::new("mkfs.fat")
         .args(["--invariant", "-C"])
@@ -48,7 +53,9 @@ pub fn mkfs_large(kib: usize, words: &str, kept: usize) -> Vec<u8> {
     assert!(made.status.success(), "{made:?}");
     let mut bytes = Vec::with_capacity(kept * KIB + 1);
     let all = std::fs::File::open(&file).unwrap();
-    all.take((kept * KIB) as u64).read_to_end(&mut bytes).unwrap();
+    all.take((kept * KIB) as u64)
+        .read_to_end(&mut bytes)
+        .unwrap();
     std::fs::remove_file(&file).unwrap();
     bytes
 }
@@ -125,7 +132,9 @@ pub fn usual_bytes() -> Vec<u8> {
 /// Returns bytes that show where they come from.
 pub fn pattern(count: usize, seed: usize) -> Vec<u8> {
     let byte = |index: usize| (index * 7 + index / 251 + seed * 31) % 255 + 1;
-    (0..count).map(|index| u8::try_from(byte(index)).unwrap()).collect()
+    (0..count)
+        .map(|index| u8::try_from(byte(index)).unwrap())
+        .collect()
 }
 
 /// Returns the bytes of the file system on a stick.

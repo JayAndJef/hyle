@@ -70,8 +70,8 @@ pub async fn refuse(world: &World, driver: &Driver, stick: Stick) -> u64 {
 }
 
 /// Checks that the server uses none of these sticks, one after the other. A good one works after
-/// them.
-pub fn all_are_refused(sticks: Vec<Stick>) {
+/// them. An iterator can make each one when it is needed, and saves memory.
+pub fn all_are_refused(sticks: impl IntoIterator<Item = Stick> + 'static) {
     run(|world| async move {
         let files = Files::new(&world).await;
         let driver = Driver::new(&world, DRIVER);
@@ -149,6 +149,8 @@ fn all_sizes_of_sectors() {
                 16 => 5 * 1_024 * sector / 512,
                 _ => 34 * 1_024 * sector / 512,
             };
+            // `mkfs` does not make images between these sizes.
+            let kib = if kib > 15_000 { kib.max(33_000) } else { kib };
             // FAT32 with larger sectors needs more than a test should use.
             if kib > 70_000 {
                 continue;
@@ -196,7 +198,7 @@ fn other_sizes_of_sectors() {
         stick.capacity = Some((8_191, size));
         stick
     });
-    all_are_refused(sticks.into());
+    all_are_refused(sticks);
 }
 
 /// "**Not done:** […] more than 2 TiB". Such a stick answers READ CAPACITY (10) with `0xffff_ffff`.
@@ -216,7 +218,7 @@ fn a_device_that_is_no_disk() {
         stick.kind = kind;
         stick
     });
-    all_are_refused(sticks.into());
+    all_are_refused(sticks);
 }
 
 /// "is ready within 5 seconds after the first command", and "Tries again every 100 ms"

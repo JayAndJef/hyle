@@ -290,7 +290,14 @@ pub fn read(bytes: &[u8]) -> Tree {
             } else {
                 let data = read_file(&shape, bytes, node.first, size);
                 if node.first != 0 {
-                    claim(&shape, bytes, &path, node.first, &mut used, &mut tree.problems);
+                    claim(
+                        &shape,
+                        bytes,
+                        &path,
+                        node.first,
+                        &mut used,
+                        &mut tree.problems,
+                    );
                 }
                 node.data = Some(data.unwrap_or_else(|problem| {
                     tree.problems.push(format!("{path}: {problem}"));
@@ -343,10 +350,16 @@ pub fn folder_places(shape: &Shape, bytes: &[u8], first: u32) -> Result<Vec<usiz
     if first == 0 && shape.kind != Kind::Fat32 {
         return Ok(entries(shape.root, shape.root_size).collect());
     }
-    let first = if first == 0 { shape.root_cluster } else { first };
+    let first = if first == 0 {
+        shape.root_cluster
+    } else {
+        first
+    };
     let chain = shape.chain(bytes, first)?;
     let clusters = chain.iter().map(|cluster| shape.place(*cluster));
-    Ok(clusters.flat_map(|start| entries(start, shape.cluster)).collect())
+    Ok(clusters
+        .flat_map(|start| entries(start, shape.cluster))
+        .collect())
 }
 
 fn read_file(shape: &Shape, bytes: &[u8], first: u32, size: usize) -> Result<Vec<u8>, String> {
@@ -651,7 +664,8 @@ pub fn long_entries(units: &[u16], sum: u8) -> Vec<[u8; ENTRY]> {
 pub fn seconds((day, time): (u16, u16)) -> u64 {
     let [day, time] = [u64::from(day), u64::from(time)];
     let (year, month, date) = (1980 + (day >> 9), day >> 5 & 15, day & 31);
-    let is_leap = |year: u64| year.is_multiple_of(4) && !year.is_multiple_of(100) || year.is_multiple_of(400);
+    let is_leap =
+        |year: u64| year.is_multiple_of(4) && !year.is_multiple_of(100) || year.is_multiple_of(400);
     let years = (1970..year).map(|year| 365 + u64::from(is_leap(year)));
     let february = 28 + u64::from(is_leap(year));
     let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];

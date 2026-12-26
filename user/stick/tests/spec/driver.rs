@@ -81,7 +81,10 @@ impl Driver {
 
     /// Pulls a stick out.
     pub fn pull(&self, stick: &Handle) {
-        self.0.wishes.borrow_mut().push_back(Wish::Pull(stick.clone()));
+        self.0
+            .wishes
+            .borrow_mut()
+            .push_back(Wish::Pull(stick.clone()));
     }
 
     /// The driver answers nothing any more, or answers again.
@@ -178,7 +181,9 @@ impl Driver {
         loop {
             let device = {
                 let mut devices = self.0.devices.borrow_mut();
-                let gone = devices.iter().position(|device| device.stick.borrow().is_gone);
+                let gone = devices
+                    .iter()
+                    .position(|device| device.stick.borrow().is_gone);
                 gone.map(|index| devices.remove(index).number)
             };
             let Some(device) = device else { return };
@@ -198,7 +203,9 @@ impl Driver {
         self.0.orders.borrow_mut().push((world.now(), order));
         let position = {
             let devices = self.0.devices.borrow();
-            devices.iter().position(|device| device.number == order.device)
+            devices
+                .iter()
+                .position(|device| device.number == order.device)
         };
         let position = position.expect("an order for a device that is there");
         let stick = self.0.devices.borrow()[position].stick.clone();
