@@ -453,10 +453,6 @@ impl Frame {
         self.ip()?.tcp()
     }
 
-    pub fn udp(&self) -> Option<Udp> {
-        self.ip()?.udp()
-    }
-
     pub fn icmp(&self) -> Option<Icmp> {
         self.ip()?.icmp()
     }

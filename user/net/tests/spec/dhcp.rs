@@ -347,26 +347,27 @@ fn answers_that_are_not_for_this_question() {
         assert_eq!(question.kind(), if kind == 2 { 1 } else { 3 });
         let offer = lie();
         let right = offer.answer(&question, kind);
-        let mut wrong = Vec::new();
-        wrong.push(Dhcp {
-            number: right.number ^ 1,
-            ..right.clone()
-        });
-        wrong.push(Dhcp {
-            number: right.number.wrapping_add(1),
-            ..right.clone()
-        });
-        wrong.push(Dhcp {
-            card: [2, 0, 0, 0, 0, 1],
-            ..right.clone()
-        });
-        wrong.push(Dhcp {
-            operation: 1,
-            ..right.clone()
-        });
         let mut without_kind = right.clone();
         without_kind.options.remove(0);
-        wrong.push(without_kind);
+        let wrong = [
+            Dhcp {
+                number: right.number ^ 1,
+                ..right.clone()
+            },
+            Dhcp {
+                number: right.number.wrapping_add(1),
+                ..right.clone()
+            },
+            Dhcp {
+                card: [2, 0, 0, 0, 0, 1],
+                ..right.clone()
+            },
+            Dhcp {
+                operation: 1,
+                ..right.clone()
+            },
+            without_kind,
+        ];
         for wrong in wrong {
             world.give(&offer.pack(&wrong));
             assert_eq!(world.state(), NO_ADDRESS, "{wrong:?}");
