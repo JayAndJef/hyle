@@ -52,12 +52,16 @@ They compare the [numbers](files.md#look_up) of the files for that.
 
 **[Links](files.md#links):**
 
-- `rm` removes a link itself, and never goes through one, also not inside a folder. A path to a link with `/` at its end is refused.
-- `cp` follows a link that is named in the command. With `-r`, it copies links inside a folder as links.
-- `mv` renames a link itself. To [another place](files.md#rename), it makes a new link with the same target.
+- `rm` removes a link itself, and never goes through one, also not inside a folder. A path to a link to a folder with `/` at its end is refused, also with `-f`.
+- `cp` follows a link that is named in the command. With `-r`, it copies links inside a folder as links. A link that is named counts as what is behind it, also with `-r`, unlike on Linux.
+- **`cp -r` never goes through a link that it finds inside the target.** If a folder or file would have to go there, `cp` leaves the link, prints a message and goes on. Linux writes a file to where the link leads. `cp` also writes nothing through a link that it has made itself.
+- `cp a gone` makes the target of the link `gone`, if that does not exist.
+- `mv` renames a link itself. To [another place](files.md#rename), it makes a new link with the same target. What the new link replaces is removed only when the link exists.
+- `mkdir -p gone` fails if `gone` is a link that leads to nothing.
 - `ls` shows links too, and `ls -l` with their target. A link to a folder that is named in the command counts as the folder, but with `-l` only if the path ends with `/`.
 - `find` and `grep -r` do not follow links inside a folder.
-- `edit` and `fetch -o` replace the file to which a link leads, and the link stays.
+- `edit` and `fetch -o` replace the file to which a link leads, and the link stays. If `NAME.new` is a link, neither writes through it: `fetch` refuses it, and `edit` replaces it after a question.
+- **Somebody can exchange a folder for a link while `rm -r` or `cp -r` works in it.** Nothing behind this link changes. The rest of this folder fails, or with `rm -f` counts as gone.
 - All comparisons above use [numbers](files.md#look_up) and the real folders from the file server. **A path must never be shortened as text,** because `a/..` need not be the folder of `a`.
 
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
