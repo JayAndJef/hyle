@@ -985,7 +985,9 @@ A signal that nobody handles [ends the program](../spec/copies.md#signals) at on
 
 ## 117. What becomes part of a C program has the MIT licence
 
-Hyle has the GPL, version 3 or later. The layer below `musl` ends up inside of each Unix program. Some of them, such as `vim` and `git`, have licences that may not fit to the GPL 3. So the layer has the MIT licence, and so does what it uses: `abi`, `protocol`, and parts of `runtime`. The kernel, the root program and the servers keep the GPL, because a program only sends messages to them.
+Hyle has the GPL, version 3 or later. The layer below `musl` ends up inside of each Unix program. Some of them, such as `vim` and `git`, have licences that may not fit to the GPL 3. So the layer has the MIT licence, and so does what it uses: `abi`, `protocol`, `elf`, and `runtime` without its stand-in for the kernel. The kernel, the root program and the servers keep the GPL, because a program only sends messages to them.
+
+**The reader of ELF files is a crate of its own for this reason.** It was a part of `kcore` before, and `kcore` has the GPL. `elf` uses no other crate, and the kernel uses it as well.
 
 *Decided in M16.*
 
