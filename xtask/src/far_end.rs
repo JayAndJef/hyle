@@ -85,6 +85,8 @@ struct State {
     packets: usize,
     /// How many bytes the web server has received.
     received: usize,
+    /// The port of the last one who has sent something to the web server.
+    visitor: u16,
     /// How often Hyle has got an address.
     leases: usize,
     /// The names for which it has asked.
@@ -174,6 +176,11 @@ impl FarEnd {
     /// Returns how many bytes the web server has received.
     pub fn received(&self) -> usize {
         self.shared.state().received
+    }
+
+    /// Returns the port in Hyle of the last one who has sent something to the web server.
+    pub fn visitor(&self) -> u16 {
+        self.shared.state().visitor
     }
 
     /// Returns how often Hyle has got an address.
@@ -509,7 +516,11 @@ impl Computer {
                     }
                     (bytes.len(), bytes.len())
                 });
-                self.shared.state().received += count.unwrap_or(0);
+                let mut state = self.shared.state();
+                state.received += count.unwrap_or(0);
+                if let Some(end) = socket.remote_endpoint() {
+                    state.visitor = end.port;
+                }
             }
             let Some(answer) = &mut visitor.answer else {
                 if visitor.request.windows(4).any(|four| four == b"\r\n\r\n") {
