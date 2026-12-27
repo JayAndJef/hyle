@@ -79,6 +79,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask gate home-stick` | The same with `/home` on a USB stick |
 | `cargo xtask gate network` | The same with a network card. The other computer is a part of the test, so nothing reaches a real network |
 | `cargo xtask gate posix` | Builds the Unix programs, and tests the C library in Hyle with programs in C |
+| `cargo xtask gate unix` | Builds the Unix programs, and runs the same scripts with `bash` on this computer and in Hyle. Both must print the same |
 | `cargo xtask qemu --os` | Boots the test of the root program in QEMU |
 | `cargo xtask measure` | Measures how long system calls, messages, signals and mappings take, in a release build, also for an [untrusted](spec/untrusted-programs.md) program. The numbers come from a virtual computer, where some steps take longer than on a real one. It needs hardware virtualisation, and a computer that does nothing else |
 | `cargo xtask measure --programs` | Measures how much of the processor's time each program of the whole system uses, at rest and during six activities. It asks QEMU several hundred times per second which program runs, and takes about two minutes |

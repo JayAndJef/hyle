@@ -2,3 +2,11 @@
 	path = ports/musl/src
 	url = https://git.musl-libc.org/git/musl
 	shallow = true
+[submodule "ports/vim/src"]
+	path = ports/vim/src
+	url = https://github.com/vim/vim.git
+	shallow = true
+[submodule "ports/tcc/src"]
+	path = ports/tcc/src
+	url = https://github.com/TinyCC/tinycc.git
+	shallow = true

@@ -276,7 +276,10 @@ impl Person {
     }
 
     /// Switches to another terminal.
-    fn switch(&mut self, number: &str) -> Result {
+    ///
+    /// # Errors
+    /// Fails if the keys cannot be pressed.
+    pub fn switch(&mut self, number: &str) -> Result {
         self.control.press(&["alt", number])
     }
 }

@@ -18,3 +18,15 @@
        /* musl libc */
        const char *name = nl_langinfo_l (NL_LOCALE_NAME (category), locale);
        return (struct string_with_storage) { name, STORAGE_OBJECT };
+--- a/src/ioblksize.h
++++ b/src/ioblksize.h
+@@ -76,7 +76,8 @@
+    In the future we could use the above method if available
+    and default to io_blksize() if not.
+  */
+-enum { IO_BUFSIZE = 256 * 1024 };
++/* Hyle gives a program all its memory at once, and these buffers would be 2.5 MB of it. */
++enum { IO_BUFSIZE = 32 * 1024 };
+ static inline idx_t
+ io_blksize (struct stat const *st)
+ {

@@ -1,0 +1,109 @@
+diff --git a/include/tccdefs.h b/include/tccdefs.h
+index d7596ac..180764e 100644
+--- a/include/tccdefs.h
++++ b/include/tccdefs.h
+@@ -38,7 +38,7 @@
+     #define __SIZE_TYPE__ unsigned long
+     #define __PTRDIFF_TYPE__ long
+     #define __LP64__ 1
+-# if defined __linux__
++# if defined __linux__ || defined __hyle__
+     #define __INT64_TYPE__ long
+ # else /* APPLE, BSD */
+     #define __INT64_TYPE__ long long
+@@ -60,7 +60,7 @@
+ #if defined _WIN32
+     #define __WCHAR_TYPE__ unsigned short
+     #define __WINT_TYPE__ unsigned short
+-#elif defined __linux__
++#elif defined __linux__ || defined __hyle__
+     #define __WCHAR_TYPE__ int
+     #define __WINT_TYPE__ unsigned int
+ #else
+@@ -171,7 +171,7 @@
+ 
+     #define __builtin_offsetof(type, field) ((__SIZE_TYPE__)&((type*)0)->field)
+     #define __builtin_extract_return_addr(x) x
+-#if !defined __linux__ && !defined _WIN32
++#if !defined __linux__ && !defined __hyle__ && !defined _WIN32
+     /* used by math.h */
+     #define __builtin_huge_val() 1e500
+     #define __builtin_huge_valf() 1e50f
+diff --git a/tccelf.c b/tccelf.c
+index 76cd058..278630e 100644
+--- a/tccelf.c
++++ b/tccelf.c
+@@ -1868,6 +1868,10 @@ static void tcc_add_linker_symbols(TCCState *s1)
+ #if TARGETOS_OpenBSD
+     set_global_sym(s1, "__executable_start", NULL, ELF_START_ADDR);
+ #endif
++#if TARGETOS_Hyle
++    /* the start of a program reads its own header */
++    set_global_sym(s1, "__ehdr_start", NULL, ELF_START_ADDR);
++#endif
+ #ifdef TCC_TARGET_RISCV64
+     /* XXX should be .sdata+0x800, not .data+0x800 */
+     set_global_sym(s1, "__global_pointer$", data_section, 0x800);
+@@ -2309,6 +2313,13 @@ static ElfW(Phdr) *fill_phdr(ElfW(Phdr) *ph, int type, Section *s)
+     return ph;
+ }
+ 
++/* In a program for Hyle, each segment begins at the start of a page, also in the file. */
++#if TARGETOS_Hyle
++# define HYLE 1
++#else
++# define HYLE 0
++#endif
++
+ /* Assign sections to segments and decide how are sections laid out when loaded
+    in memory. This function also fills corresponding program headers. */
+ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
+@@ -2383,7 +2394,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
+ 
+         if ((f & 1<<8) && n) {
+             /* different rwx section flags */
+-            if (s1->output_format == TCC_OUTPUT_FORMAT_ELF) {
++            if (s1->output_format == TCC_OUTPUT_FORMAT_ELF && !HYLE) {
+                 /* if in the middle of a page, w e duplicate the page in
+                    memory so that one copy is RX and the other is RW */
+                 if ((addr & (s_align - 1)) != 0)
+@@ -2616,6 +2627,10 @@ static int tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr)
+     ehdr.e_ident[EI_OSABI] = ELFOSABI_OPENBSD;
+ #elif TARGETOS_NetBSD
+     ehdr.e_ident[EI_OSABI] = ELFOSABI_NETBSD;
++#elif TARGETOS_Hyle
++    /* the mark of a finished Unix program */
++    if (file_type == TCC_OUTPUT_EXE)
++        ehdr.e_ident[EI_OSABI] = 72;
+ #elif defined TCC_TARGET_ARM && defined TCC_ARM_EABI
+     ehdr.e_flags = EF_ARM_EABI_VER5;
+     ehdr.e_flags |= s1->float_abi == ARM_HARD_FLOAT
+diff --git a/tccpp.c b/tccpp.c
+index e19e850..582c9e3 100644
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -3603,6 +3603,8 @@ static const char * const target_os_defs =
+     "__NetBSD__\0"
+ # elif TARGETOS_OpenBSD
+     "__OpenBSD__\0"
++# elif TARGETOS_Hyle
++    "__hyle__\0"
+ # else
+     "__linux__\0"
+     "__linux\0"
+diff --git a/x86_64-link.c b/x86_64-link.c
+index 62e20ff..86d896a 100644
+--- a/x86_64-link.c
++++ b/x86_64-link.c
+@@ -13,7 +13,11 @@
+ #define R_NUM       R_X86_64_NUM
+ 
+ #define ELF_START_ADDR 0x400000
++#if TARGETOS_Hyle
++#define ELF_PAGE_SIZE  0x1000
++#else
+ #define ELF_PAGE_SIZE  0x200000
++#endif
+ 
+ #define PCRELATIVE_DLLPLT 1
+ #define RELOCATE_DLLPLT 1

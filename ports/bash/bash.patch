@@ -1,0 +1,115 @@
+--- a/subst.c
++++ b/subst.c
+@@ -6344,6 +6344,55 @@
+ 
+ #endif /* HAVE_DEV_FD */
+ 
++/* Hyle ends everything that a program has started when the program itself ends. On other systems,
++   the command in `>(...)' goes on for a moment, and reads what is left in the pipe. So a shell that
++   has started one closes all its files before it ends, and waits for it. */
++static pid_t *hyle_outputs;
++static int hyle_noutputs;
++static pid_t hyle_owner;
++
++int
++hyle_has_outputs (void)
++{
++  return (hyle_noutputs > 0 && hyle_owner == getpid ());
++}
++
++void
++hyle_wait_for_outputs (void)
++{
++  int i, fd;
++
++  if (hyle_has_outputs () == 0)
++    return;
++  /* Otherwise the handler could fetch them first. */
++  signal (SIGCHLD, SIG_DFL);
++  fflush (stdout);
++  fflush (stderr);
++  for (fd = getdtablesize () - 1; fd >= 0; fd--)
++    close (fd);
++  for (i = 0; i < hyle_noutputs; i++)
++    while (waitpid (hyle_outputs[i], (int *)NULL, 0) < 0 && errno == EINTR)
++      ;
++  hyle_noutputs = 0;
++}
++
++static void
++hyle_note_output (pid_t pid)
++{
++  static int registered;
++
++  if (hyle_owner != getpid ())
++    {
++      /* What a copy finds here belongs to its original. */
++      hyle_owner = getpid ();
++      hyle_noutputs = 0;
++    }
++  hyle_outputs = (pid_t *)xrealloc (hyle_outputs, (hyle_noutputs + 1) * sizeof (pid_t));
++  hyle_outputs[hyle_noutputs++] = pid;
++  if (registered == 0)
++    registered = atexit (hyle_wait_for_outputs) == 0;
++}
++
+ /* Return a filename that will open a connection to the process defined by
+    executing STRING.  HAVE_DEV_FD, if defined, means open a pipe and return
+    a filename in /dev/fd corresponding to a descriptor that is one of the
+@@ -6484,6 +6533,8 @@
+ #endif
+ 
+       last_made_pid = old_pid;
++      if (open_for_read_in_child)
++	hyle_note_output (pid);
+ 
+ #if defined (JOB_CONTROL) && defined (PGRP_PIPE)
+       close_pgrp_pipe ();
+--- a/execute_cmd.c
++++ b/execute_cmd.c
+@@ -5735,6 +5735,36 @@
+     }
+ }
+ 
++/* In subst.c. */
++extern int hyle_has_outputs (void);
++extern void hyle_wait_for_outputs (void);
++
++/* Returns only in a copy of this shell, which then becomes the command. This shell stays, and ends
++   like the command, after the commands in `>(...)' that it has started. */
++static void
++hyle_stay_for_outputs (void)
++{
++  pid_t pid;
++  int status;
++
++  /* Otherwise the handler could fetch the command first. */
++  signal (SIGCHLD, SIG_DFL);
++  pid = fork ();
++  if (pid <= 0)
++    return;
++  while (waitpid (pid, &status, 0) < 0)
++    if (errno != EINTR)
++      exit (EXECUTION_FAILURE);
++  if (WIFSIGNALED (status))
++    {
++      hyle_wait_for_outputs ();
++      signal (WTERMSIG (status), SIG_DFL);
++      kill (getpid (), WTERMSIG (status));
++      exit (128 + WTERMSIG (status));
++    }
++  exit (WEXITSTATUS (status));
++}
++
+ /* Execute a simple command that is hopefully defined in a disk file
+    somewhere.
+ 
+@@ -5928,6 +5958,8 @@
+ 	 leave it there, in the same format that the user used to
+ 	 type it in. */
+       args = strvec_from_word_list (words, 0, 0, (int *)NULL);
++      if (hyle_has_outputs ())
++	hyle_stay_for_outputs ();
+       exit (shell_execve (command, args, export_env));
+     }
+   else

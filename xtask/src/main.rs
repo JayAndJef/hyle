@@ -20,6 +20,8 @@ mod qemu;
 mod real_disk;
 mod run;
 mod samples;
+mod screens;
+mod scripts;
 mod sources;
 mod stick_image;
 mod stops;
@@ -137,7 +139,8 @@ enum Command {
         /// Their names
         names: Vec<String>,
     },
-    /// Starts Hyle with the Unix programs, and runs lines in its shell
+    /// Starts Hyle with the Unix programs, and runs lines in its shell. Without a line, it runs the
+    /// tests of vim and others that use the whole screen
     TryUnix {
         /// The lines
         lines: Vec<String>,

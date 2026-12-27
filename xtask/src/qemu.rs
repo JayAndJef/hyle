@@ -178,8 +178,11 @@ impl Image {
             // needs, so that this does not take too long.
             (Self::SystemTest, _) => "160M",
             (Self::System | Self::SystemWithProbe, _) => "512M",
-            // The files of `/usr` are in RAM twice.
-            (Self::SystemWithUnix | Self::SystemWithUnixTests, _) => "1G",
+            // The files of `/usr` are in RAM twice. One terminal can use a twelfth of the RAM for
+            // all its programs together, and each copy of `bash` counts more than 3 MiB.
+            (Self::SystemWithUnix, _) => "2G",
+            // One script has 41 programs at the same time.
+            (Self::SystemWithUnixTests, _) => "3G",
         }
     }
 
@@ -1486,7 +1489,7 @@ fn init_has_ended(text: &str) -> bool {
     lines.any(|line| line.starts_with(INIT_ENDED) && line.ends_with('\n'))
 }
 
-/// Describes a call to `program` that the system stops if it uses over 3 GB of
+/// Describes a call to `program` that the system stops if it uses over 4 GB of
 /// memory, and that comes before other work of the user, such as builds. QEMU needs only one
 /// processor, and some tests measure time. Without a systemd user session, as in CI, there is
 /// neither.
@@ -1496,7 +1499,7 @@ fn memory_limited(program: &str) -> Command {
         "--scope",
         "--quiet",
         "-p",
-        "MemoryMax=3G",
+        "MemoryMax=4G",
         // The usual weight is 100.
         "-p",
         "CPUWeight=5000",
