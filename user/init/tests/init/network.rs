@@ -352,6 +352,7 @@ fn each_one_gets_what_the_page_lists() {
                 "network-listen",
                 "pipes",
                 "power",
+                "random",
                 "terminal/2"
             ]
         );

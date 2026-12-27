@@ -341,8 +341,12 @@ impl<'a> Judge<'a> {
         let Some(place) = ORDER.iter().position(|other| *other == name) else {
             return;
         };
-        let has_card = self.setup.used().is_some();
-        self.demand(has_card, &format!("`{name}` starts without a card"));
+        let is_right = if name == "random" {
+            self.setup.wants_random()
+        } else {
+            self.setup.used().is_some()
+        };
+        self.demand(is_right, &format!("`{name}` starts without a card"));
         // "As soon as the shells have started".
         let is_shell = |name: &String| name.starts_with("shell/");
         let shells = self.began.iter().filter(|name| is_shell(name)).count();
@@ -610,7 +614,12 @@ impl<'a> Judge<'a> {
         let has_pci = running.contains_key("pci");
         let runs = |name: &str| running.contains_key(name);
         for name in FILES {
-            let mut must_stop = !has_card || self.is_bad || self.must_be_given_up(name);
+            let is_wanted = if name == "random" {
+                self.setup.wants_random()
+            } else {
+                has_card
+            };
+            let mut must_stop = !is_wanted || self.is_bad || self.must_be_given_up(name);
             let mut may_stop =
                 must_stop || self.can_be_given_up(name) || self.setup.refused.is_some();
             if name == CARD {
@@ -671,6 +680,23 @@ pub fn check(computer: &Computer) {
     for (name, number) in &*running {
         for problem in rights(&root, &setup, name, *number) {
             judge.problems.push(format!("{name}: {problem}"));
+        }
+    }
+    // "Before a shell runs, […] It also gives it `inspect` and `copies`." Nobody else gets one of
+    // them: "our own servers and tools can never be copied".
+    let mut permitted = BTreeMap::from([("inspect", BTreeSet::new()), ("copies", BTreeSet::new())]);
+    for (_, request) in root.requests() {
+        let (permission, program) = match request {
+            Either::Second(programs::Request::AllowInspect { program }) => ("inspect", *program),
+            Either::Second(programs::Request::AllowCopies { program }) => ("copies", *program),
+            _ => continue,
+        };
+        permitted.get_mut(permission).unwrap().insert(program);
+    }
+    for (name, number) in &*running {
+        for (permission, programs) in &permitted {
+            let is_right = programs.contains(&number.get()) == name.starts_with("shell/");
+            judge.demand(is_right, &format!("{name}: wrong about `{permission}`"));
         }
     }
     // "Together this is 920, which is all that `init` can give away."
@@ -738,6 +764,7 @@ fn rights(root: &RootStandIn, setup: &Setup, name: &str, number: ProgramNumber) 
             "clock",
             "pipes",
             "power",
+            "random",
             "network",
             "network-listen",
             &own,
@@ -760,8 +787,13 @@ fn rights(root: &RootStandIn, setup: &Setup, name: &str, number: ProgramNumber) 
     // The column "Time".
     if setup.conf.is_none() {
         let has_usb = !setup.controllers.is_empty();
-        let shell =
-            109 + [0, 8][usize::from(!has_usb)] + [0, 8][usize::from(setup.used().is_none())];
+        // "If `random` runs without a network card, they have only 7 more instead of 8."
+        let of_network = match (setup.used(), setup.wants_random()) {
+            (Some(_), _) => 0,
+            (None, true) => 7,
+            (None, false) => 8,
+        };
+        let shell = 109 + [0, 8][usize::from(!has_usb)] + of_network;
         let time = root.time(number).map(|time| time.get());
         let expected = match name.split('/').next() {
             Some("random") => Some(2),

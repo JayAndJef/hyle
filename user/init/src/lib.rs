@@ -56,7 +56,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use abi::SlotName;
-use archive::Archive;
+use archive::{Archive, Contents};
 use partitions::Id;
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::memory::{DeviceRange, Limit};
@@ -89,6 +89,9 @@ use usb::Usb;
 /// What the start of a name in the archive must be, so that the file goes to `/bin`.
 const TOOLS: &str = "bin/";
 
+/// The same for `/usr`.
+const UNIX: &str = "usr/";
+
 /// How many Pages `init` keeps for itself: its heap, and programs that it makes to
 /// [settle](System::settle).
 const OWN_PAGES: u64 = 1_000;
@@ -96,14 +99,14 @@ const OWN_PAGES: u64 = 1_000;
 /// How many Pages of its limit the file server needs for itself and for the buffers of its
 /// clients. The others are for files.
 ///
-/// With 128 clients, the buffers alone take 2,816: 64 for each of the first 16, and 16 for each
-/// of the others. The copy of one of them takes 64. A larger number here is not harmless: with
-/// 200 MiB of RAM, a disk, USB and a network card, 1,405 are left for files in RAM, and the tools
-/// in `/bin` need 740. With 192 MiB, they do not fit any more.
+/// With 256 clients, the buffers alone take 3,328: 64 for each of 16, 16 for each of the next 112, and
+/// 4 for each of the others. The copy of one of them takes 64. A larger number here is not
+/// harmless: with 200 MiB of RAM, a disk, USB and a network card, 893 are left for files in RAM, and
+/// the tools in `/bin` need 740. With 192 MiB, they do not fit any more.
 ///
 /// It also needs PageTables and lists for the bytes of files, which take about 1 Page for every
 /// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
-const FILES_OWN_PAGES: u64 = 3_316;
+const FILES_OWN_PAGES: u64 = 3_828;
 
 /// How many Pages more it needs with a disk: 1,024 for the blocks that it remembers, 256 for a
 /// larger stack, and about 1,060 for the work of RedoxFS.
@@ -112,8 +115,14 @@ const DISK_PAGES: u64 = 2_364;
 /// How many Pages the driver of a USB controller gets at most.
 const MOST_USB_PAGES: u64 = 400;
 
-/// How few Pages for files the file server accepts.
+/// How few Pages for files the file server accepts, apart from `/bin`, `/usr` and `/tmp`.
 const LEAST_FILES: u64 = 3;
+
+/// How many Pages `/tmp` gets at most.
+const MOST_TMP: u64 = 4_096;
+
+/// It gets at most this part of what is left.
+const TMP_PART: u64 = 8;
 
 /// How many Pages of memory a program gets at least, whatever its share is.
 const LEAST_PAGES: u64 = 200;
@@ -139,6 +148,51 @@ const FAILED: [u64; 2] = [PANICKED, WRONG_PAGE];
 
 /// How many messages wait for a log server at most.
 const MAX_MESSAGES: usize = 200;
+
+/// How the file server uses its memory for files, in Pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    /// For everything that has no other room.
+    limit: u64,
+    /// For `/tmp`.
+    tmp: u64,
+    /// Whether the files for `/usr` fit.
+    has_unix: bool,
+}
+
+/// Returns how many Pages the files and links with this start of their names need in RAM, and the
+/// folders in which they lie. That is 0 if there are none.
+fn pages_for(archive: &Archive<'_>, start: &str) -> u64 {
+    let mut pages = 0_u64;
+    let mut last = "";
+    for (name, contents) in archive.entries() {
+        if !name.starts_with(start) {
+            continue;
+        }
+        let bytes = match contents {
+            Contents::File(bytes) => bytes.len(),
+            Contents::Link(_) => 0,
+        };
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let folders = new_folders(last, name).count();
+        pages = pages
+            .saturating_add(bytes.div_ceil(protocol::memory::PAGE_SIZE))
+            .saturating_add(u64::try_from(folders).unwrap_or(u64::MAX))
+            .saturating_add(1);
+        last = name;
+    }
+    pages
+}
+
+/// Returns the folders on the way to `name` that are not on the way to `last`, the name before it.
+/// The names are in the order of their bytes, so everything in a folder follows directly.
+fn new_folders<'a>(last: &str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    let ends = name.match_indices('/');
+    let folders = ends.filter_map(|(end, _)| name.get(..=end));
+    let last = String::from(last);
+    let folders = folders.filter(move |folder| !last.starts_with(folder));
+    folders.map(|folder| folder.trim_end_matches('/'))
+}
 
 /// What only the real system can do.
 pub trait System {
@@ -861,21 +915,24 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 self.can_use_usb()
             };
             has_devices && is_used
-        } else if network::PROGRAMS.iter().any(is_one) {
-            let is_used = if is_known {
+        } else if [Program::Random, Program::Net, Program::VirtioNet]
+            .iter()
+            .any(is_one)
+        {
+            let has_card = if is_known {
                 self.network.has_card()
             } else {
-                self.uses_network && self.missing_network_file().is_none()
+                has_devices && self.uses_network && self.missing_network_file().is_none()
             };
-            has_devices && is_used
+            self.screen.is_some() && self.network_programs(has_card).iter().any(is_one)
         } else {
             true
         }
     }
 
     /// Returns how much of the processor's time a program gets, in thousandths. Without a USB
-    /// controller, the shells share the part of its driver, and that of `stick`. Without a network
-    /// card, they share those of the programs for the network.
+    /// controller, the shells share the part of its driver, and that of `stick`. They also share those
+    /// of the programs for the network that do not run.
     fn time(&self, program: Program) -> Option<u64> {
         let time = self.resources(program)?.time?;
         Some(match program {
@@ -891,10 +948,8 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                     let programs = [Program::Stick, Program::Usb(UsbNumber::FIRST)];
                     time = time.saturating_add(part_of(&programs));
                 }
-                if !self.network.has_card() {
-                    time = time.saturating_add(part_of(&network::PROGRAMS));
-                }
-                time
+                let missing: Vec<_> = self.missing_network_programs().collect();
+                time.saturating_add(part_of(&missing))
             }
             _ => time,
         })
@@ -920,6 +975,31 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             // Each controller has the one at its position.
             Program::Usb(number) => numbers.skip(number.index()).take(1).collect(),
             _ => numbers.collect(),
+        }
+    }
+
+    /// Returns whether the archive has files for `/usr`.
+    fn has_unix_files(&self) -> bool {
+        let mut entries = self.archive.entries();
+        entries.any(|(name, _)| name.starts_with(UNIX))
+    }
+
+    /// Returns how the file server uses its memory. This stays the same while it runs.
+    fn room_for_files(&self) -> Room {
+        let pages = self.pages(Program::Files);
+        let for_disk = if self.files.has_disk { DISK_PAGES } else { 0 };
+        let own = FILES_OWN_PAGES + for_disk + pages / 64;
+        let left = pages.saturating_sub(own);
+        let left = left.saturating_sub(pages_for(&self.archive, TOOLS));
+        let unix = pages_for(&self.archive, UNIX);
+        // The others need a few Pages in any case.
+        let has_unix = unix > 0 && unix.saturating_add(LEAST_FILES) < left;
+        let left = left.saturating_sub(if has_unix { unix } else { 0 });
+        let tmp = (left / TMP_PART).clamp(1, MOST_TMP);
+        Room {
+            limit: left.saturating_sub(tmp).max(LEAST_FILES),
+            tmp,
+            has_unix,
         }
     }
 
@@ -975,12 +1055,13 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
                 words.chain(disks).collect()
             }
             Program::Files => {
-                let pages = self.pages(program);
-                let for_disk = if self.files.has_disk { DISK_PAGES } else { 0 };
-                let own = FILES_OWN_PAGES + for_disk + pages / 64;
-                let limit = pages.saturating_sub(own).max(LEAST_FILES);
+                let Room { limit, tmp, .. } = self.room_for_files();
                 let disk = if self.files.has_disk { "yes" } else { "no" };
-                Vec::from([format!("limit={limit}"), format!("disk={disk}")])
+                Vec::from([
+                    format!("limit={limit}"),
+                    format!("disk={disk}"),
+                    format!("tmp={tmp}"),
+                ])
             }
             Program::Keyboard => user(|user| &user.keyboard),
             Program::Screen => {
@@ -1050,13 +1131,15 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         Ok(Streams::default())
     }
 
-    /// Lets a shell control its terminal, see all files and look at other programs.
+    /// Lets a shell control its terminal, see all files, look at other programs, and start programs
+    /// that can copy themselves.
     fn prepare_shell(
         &self,
         terminal: TerminalNumber,
         number: ProgramNumber,
     ) -> Result<Streams, Failure> {
         self.root.allow_inspect(number)?;
+        self.root.allow_copies(number)?;
         let server = Program::Terminal(terminal);
         Terminal::new(self.link(server)?).control(number)?;
         let files = Files::new(self.link(Program::Files)?);
@@ -1081,7 +1164,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         })
     }
 
-    /// Waits for `files`, fills `/bin`, and reads the settings of the user. Returns `false` if any
+    /// Waits for `files`, fills `/bin` and `/usr`, and reads the settings of the user. Returns `false` if any
     /// program has ended meanwhile.
     ///
     /// Without its driver, `files` can say nothing about the disk. So what `init` has learned then
@@ -1091,7 +1174,7 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
             if !self.wait_for_files() {
                 return false;
             }
-            self.fill_folder();
+            self.fill_folders();
             self.files.has_tools = true;
             if !self.has_everybody() {
                 return false;
@@ -1268,28 +1351,58 @@ impl<'a, S: System, C: RootCalls> Init<'a, S, C> {
         }
     }
 
-    /// Puts the tools into `/bin`. If one does not fit, the others can still work.
-    fn fill_folder(&mut self) {
-        for (name, contents) in self.archive.files() {
-            if let Some(tool) = name.strip_prefix(TOOLS)
-                && let Err(failure) = self.add_tool(tool, contents)
-            {
-                self.note(&format!("ERROR cannot put {tool} into /bin: {failure:?}"));
-            }
+    /// Puts the tools into `/bin`, and the files of Unix programs into `/usr`. If one does not fit
+    /// into `/bin`, the others can still work. Half of `/usr` would only be confusing.
+    fn fill_folders(&mut self) {
+        self.fill_folder(TOOLS);
+        if !self.has_unix_files() {
+            return;
+        }
+        if self.room_for_files().has_unix {
+            self.fill_folder(UNIX);
+        } else {
+            self.note("ERROR there is no /usr, because there is not enough RAM for its files");
         }
     }
 
-    /// Puts one tool into `/bin`.
-    fn add_tool(&self, tool: &str, contents: &[u8]) -> Result<(), Failure> {
+    /// Puts everything with this start of its name into the folder with this name.
+    fn fill_folder(&mut self, start: &str) {
+        let mut last = "";
+        for (name, contents) in self.archive.entries() {
+            if !name.starts_with(start) {
+                continue;
+            }
+            if let Err(failure) = self.add_file(last, name, contents) {
+                self.note(&format!("ERROR cannot make /{name}: {failure:?}"));
+            }
+            last = name;
+        }
+    }
+
+    /// Makes one file or link from the archive, and the folders on the way there. `last` is the name
+    /// of the one before.
+    fn add_file(&self, last: &str, name: &str, contents: Contents<'_>) -> Result<(), Failure> {
         let files = Files::new(self.link(Program::Files)?);
+        for folder in new_folders(last, name) {
+            match files.make_folder(&format!("/{folder}")) {
+                // `/bin` is there from the start.
+                Ok(()) | Err(Failure::Error(Error::AlreadyExists)) => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        let path = format!("/{name}");
+        let bytes = match contents {
+            Contents::File(bytes) => bytes,
+            Contents::Link(target) => return files.make_link(target, &path),
+        };
         let how = How::Write {
             also_read: false,
             append: false,
             create: Create::MustBeNew,
             empty: false,
         };
-        let stream = files.open(&format!("/bin/{tool}"), how)?.stream;
-        let result = stream.write(contents);
+        let stream = files.open(&path, how)?.stream;
+        let result = stream.write(bytes);
         stream.close()?;
         result
     }
