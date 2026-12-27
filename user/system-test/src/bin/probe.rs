@@ -7,6 +7,9 @@
 //! | `probe files` | Starts itself in a folder that it must not be able to leave |
 //! | `probe crash-terminal` | Makes the terminal crash, if that was built for it |
 //! | `probe hang-terminal` | Lets the terminal compute without end, in the same way |
+//! | `probe sum /home/a` | Prints a number that depends on every byte of a file |
+//! | `probe network` | Tries to connect to 10.0.2.2, and to listen |
+//! | `probe serve 8080 3` | Listens at this port, and sends 3 visitors back what they have sent |
 //!
 //! It starts itself with three other words, which are of no use in the shell: `caged`, `inner`
 //! and `stranger`.
@@ -16,6 +19,8 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
+use core::num::NonZeroU16;
 
 use protocol::files::{Create, EntryKind, How, Rights};
 use protocol::memory::Limit;
@@ -24,7 +29,9 @@ use protocol::start_page::{Streams, Words};
 use protocol::{Error, Failure, Name, power};
 use runtime::command::Command;
 use runtime::files::Files;
+use runtime::network::{Listener, Network};
 use runtime::root::Settings;
+use runtime::streams::Stream;
 use runtime::{eprintln, print, println};
 
 runtime::command!(main);
@@ -34,6 +41,9 @@ const CAGE: &str = "/home/cage";
 
 /// The path of this program in it, as the second program sees it.
 const COPY: &str = "/probe";
+
+/// The port of web servers.
+const HTTP: NonZeroU16 = NonZeroU16::new(80).unwrap();
 
 /// Something at which the test of the whole system makes a terminal crash.
 const CRASH: &str = "\u{1b}[666z";
@@ -58,6 +68,29 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
             print!("{HANG}");
             Ok(0)
         }
+        Some("sum") => {
+            // FNV-1a with 64 bits.
+            let bytes = read(command, words.next().unwrap_or_default());
+            bytes.map(|bytes| {
+                let sum = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
+                    (sum ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+                println!("{sum:016x}");
+                0
+            })
+        }
+        Some("network") => {
+            try_network(command);
+            Ok(0)
+        }
+        Some("serve") => {
+            let port = words.next().and_then(|word| word.parse().ok());
+            let count = words.next().and_then(|word| word.parse().ok());
+            match port.zip(count) {
+                Some((port, count)) => serve(command, port, count).map(|()| 0),
+                None => Ok(1),
+            }
+        }
         // The codes say which check has failed. Nobody can print in there.
         Some("caged") => {
             Ok(look_around(command).map_or_else(|code| code, |()| start_more(command)))
@@ -66,7 +99,8 @@ fn main(command: &'static Command, words: Words<'static>) -> u64 {
         Some("stranger") => Ok(u64::from(read(command, COPY).is_ok())),
         _ => {
             eprintln!(
-                "probe: one of these is missing: power, files, crash-terminal, hang-terminal"
+                "probe: one of these is missing: power, files, crash-terminal, hang-terminal, \
+                 sum, network, serve"
             );
             Ok(1)
         }
@@ -86,6 +120,52 @@ fn ask_power(command: &Command) {
         Err(Failure::Error(error)) => println!("power: {error:?}"),
         Err(failure) => println!("power: {failure:?}"),
     }
+}
+
+/// Says which of the two permissions for the network it has.
+fn try_network(command: &Command) {
+    let say = |what: &str, result: Result<(), Failure>| match result {
+        Ok(()) => println!("{what}: works"),
+        Err(Failure::Error(error)) => println!("{what}: {error:?}"),
+        Err(failure) => println!("{what}: {failure:?}"),
+    };
+    let there = Ipv4Addr::new(10, 0, 2, 2);
+    let connect = Network::new(command.links())
+        .and_then(|network| network.connect(there, HTTP))
+        .and_then(Stream::close);
+    say("connect", connect);
+    let listen = Network::new(command.links())
+        .and_then(|network| network.listen(HTTP).and_then(Listener::stop));
+    say("listen", listen);
+}
+
+/// Sends so many visitors back what they have sent, one after the other.
+fn serve(command: &Command, port: NonZeroU16, count: u32) -> Result<(), Failure> {
+    let network = Network::new(command.links())?;
+    let listener = network.listen(port)?;
+    println!("listening");
+    for _ in 0..count {
+        let visitor = listener.accept()?.stream;
+        let mut bytes = [0; 4_096];
+        loop {
+            let size = match visitor.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(size) => size,
+                Err(failure) => {
+                    println!("a visitor is lost: {failure:?}");
+                    break;
+                }
+            };
+            if let Err(failure) = visitor.write(&bytes[..size]) {
+                println!("a visitor does not listen: {failure:?}");
+                break;
+            }
+        }
+        visitor.close()?;
+    }
+    listener.stop()?;
+    println!("served {count}");
+    Ok(())
 }
 
 /// Returns the connection to the files.

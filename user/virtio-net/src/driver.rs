@@ -169,6 +169,8 @@ impl<H: Hardware> Driver<H> {
             let arrived = bytes.get_mut(..written).ok_or(Trouble::Nonsense)?;
             queue.read(place, arrived)?;
             let packet = arrived.get(HEADER_SIZE..).ok_or(Trouble::Nonsense)?;
+            #[cfg(feature = "testing")]
+            crash_if_asked(packet);
             // The whole place, so that nothing of an older packet stays there.
             let place = in_buffer(packet).ok_or(Trouble::Nonsense)?;
             self.device
@@ -288,4 +290,17 @@ fn for_card(place: &[u8; PLACE_SIZE], largest: u64) -> Option<([u8; PLACE_SIZE],
     let end = HEADER_SIZE + length;
     bytes.get_mut(HEADER_SIZE..end)?.copy_from_slice(packet);
     Some((bytes, end))
+}
+
+/// Panics at a packet of the protocol 0x88b5, which is kept free for experiments, with the name of
+/// this program behind it. So a test of the whole system can see what `init` does then.
+#[cfg(feature = "testing")]
+#[expect(clippy::panic, reason = "the test asks for a crash")]
+fn crash_if_asked(packet: &[u8]) {
+    let is_asked = packet
+        .get(12..)
+        .is_some_and(|rest| rest.starts_with(b"\x88\xb5virtio-net crash"));
+    if is_asked {
+        panic!("a packet has asked for it");
+    }
 }
