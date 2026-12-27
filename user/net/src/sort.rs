@@ -119,7 +119,7 @@ pub(crate) fn renumber(packet: &mut [u8], number: i32) {
 }
 
 /// Changes something in the header of a packet of TCP. `None` if it is not one.
-fn change(packet: &mut [u8], work: impl FnOnce(&mut TcpPacket<&mut [u8]>)) -> Option<()> {
+pub(crate) fn change(packet: &mut [u8], work: impl FnOnce(&mut TcpPacket<&mut [u8]>)) -> Option<()> {
     let mut frame = EthernetFrame::new_checked(packet).ok()?;
     let mut inner = Ipv4Packet::new_checked(frame.payload_mut()).ok()?;
     let (source, target) = (inner.src_addr(), inner.dst_addr());

@@ -13,6 +13,7 @@
 //! | `stack` | The only part that lets the library `smoltcp` work, which carries out TCP |
 //! | `neighbors` | Asks which card belongs to an address in this network |
 //! | `queue` | The packets that wait for the driver |
+//! | `refusals` | Corrects what the library says when it refuses a packet |
 //! | `clock` | The time |
 //!
 //! **Nothing here believes a packet.** The library is made of code that others have written, so
@@ -44,6 +45,7 @@ mod neighbors;
 mod number;
 mod pings;
 mod queue;
+mod refusals;
 mod server;
 mod sort;
 mod stack;

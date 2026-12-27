@@ -25,6 +25,7 @@ use smoltcp::wire::{
 
 use crate::neighbors::Neighbors;
 use crate::queue::{Line, Queue};
+use crate::refusals;
 
 /// The most sockets at once: the connections, the names, the `ping`s, and one for DHCP.
 const MAX_SOCKETS: usize = MAX_CONNECTIONS + MAX_LOOK_UPS + MAX_PINGS + 1;
@@ -182,17 +183,22 @@ impl Stack {
         self.receive(packet, now);
     }
 
-    /// Passes a packet from outside to the library.
+    /// Passes a packet from outside to the library, and corrects its answer if that is a refusal.
     pub(crate) fn receive(&mut self, packet: &[u8], now: u64) {
         let (Some(card), Some(interface)) = (self.card, &mut self.interface) else {
             return;
         };
+        let before = self.queue.len();
         let mut line = Line {
             arrived: Some(packet),
             queue: &mut self.queue,
             largest: card.largest,
         };
         interface.poll_ingress_single(instant(now), &mut line, &mut self.sockets);
+        if self.queue.len() > before {
+            let correct = |answer: &mut _, length| refusals::correct(answer, length, packet);
+            self.queue.change_newest(correct);
+        }
     }
 
     /// Does the same with an interface that lives only for this packet. So the number with which

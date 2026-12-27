@@ -87,6 +87,19 @@ impl Queue {
         }
     }
 
+    /// Lets `work` change the newest packet. It gets all bytes that a packet can have and the length,
+    /// and returns a new length, or `None` if that stays.
+    pub(crate) fn change_newest(
+        &mut self,
+        work: impl FnOnce(&mut [u8; MAX_PACKET], usize) -> Option<usize>,
+    ) {
+        if let Some(packet) = self.packets.back_mut()
+            && let Some(length) = work(&mut packet.bytes, packet.length)
+        {
+            packet.length = length.min(MAX_PACKET);
+        }
+    }
+
     /// Adds a packet, or drops it if there is no room for one of this kind.
     fn add(&mut self, packet: Packet) {
         if self.free() == 0 || (packet.is_reply && self.replies >= MOST_REPLIES) {
