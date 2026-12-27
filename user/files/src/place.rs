@@ -8,8 +8,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use protocol::files::{
-    FULL, MAX_FROM_TOP, MAX_LINKS, MAX_PATH, NOT_A_FOLDER, PATH_TOO_LONG, Place as Part, Rights,
-    TOO_MANY_LINKS, Thing, check_path,
+    FULL, MAX_FROM_TOP, MAX_LINKS, MAX_NAMES, MAX_PATH, NOT_A_FOLDER, PATH_TOO_LONG, Place as Part,
+    Rights, TOO_MANY_LINKS, Thing, check_path,
 };
 use protocol::{Error, ProgramNumber};
 
@@ -71,6 +71,12 @@ impl View {
         } else {
             &self.current
         }
+    }
+
+    /// Returns the same view for another program, with these rights and another top folder. Its
+    /// current folder need not exist any more. Returns `None` if that is not in the top folder.
+    pub(crate) fn for_other(&self, top: &str, rights: Rights) -> Option<Self> {
+        Self::new(top, self.current.clone(), rights)
     }
 
     /// Returns the path of its current folder, as the program sees it.
@@ -274,7 +280,13 @@ pub(crate) fn follow<S: Store>(
     rest.add(path)?;
     let mut ends_with_slash = path.ends_with('/');
     let mut links = 0_usize;
+    let mut names = 0_usize;
     while let Some(part) = rest.next() {
+        // Each one is a search in a folder, and everybody waits meanwhile.
+        names = names.saturating_add(1);
+        if names > MAX_NAMES {
+            return Err(TOO_MANY_LINKS);
+        }
         match part.as_str() {
             "." => {
                 way.stay()?;

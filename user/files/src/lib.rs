@@ -1166,13 +1166,20 @@ impl<K: Clock, C: RootCalls, S: Store> FileServer<K, C, S> {
         }
         let (top, current) = lengths;
         let place = self.place(client, 0, top, Argument::Word2, AtEnd::Follow)?;
-        let current = self.place(client, top, current, Argument::Word3, AtEnd::Follow)?;
-        let top = place;
-        // If the second one is missing, that counts before a file at the first one.
-        current.existing()?;
-        top.existing_folder()?;
-        current.existing_folder()?;
-        let view = View::new(&top.path, current.path, rights);
+        let current = self.path(client, top, current, Argument::Word3)?;
+        let view = if current == "." {
+            // Its own current folder can be gone, and the program can still have others.
+            place.existing_folder()?;
+            view_of(&mut self.clients, client)?.for_other(&place.path, rights)
+        } else {
+            let current = self.follow(client, &current, AtEnd::Follow)?;
+            let top = place;
+            // If the second one is missing, that counts before a file at the first one.
+            current.existing()?;
+            top.existing_folder()?;
+            current.existing_folder()?;
+            View::new(&top.path, current.path, rights)
+        };
         let view = view.ok_or(Error::InvalidArgument(Argument::Word3))?;
         if !view_of(&mut self.clients, client)?.has(rights) {
             return Err(Error::NotAllowed.into());

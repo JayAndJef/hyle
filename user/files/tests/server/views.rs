@@ -616,3 +616,34 @@ fn the_current_folder_can_be_removed() {
     assert_eq!(init.make_folder("b"), Ok(()));
     assert_eq!(init.names("/a").unwrap(), ["b"]);
 }
+
+/// "`.` is always the current folder of the caller, also if it does not exist any more."
+#[test]
+fn a_program_can_pass_on_a_current_folder_that_is_gone() {
+    let root = StandIn::root();
+    let world = World::new(&root, 100);
+    let init = world.init();
+    make_work(&init);
+    let program = world.child(20, &init, ("/home/work", "/home/work/a"), READ_ONLY);
+    init.remove("/home/work/a", FOLDER_KIND).unwrap();
+    assert_eq!(program.folder(), Ok("/a".into()));
+    let child = world.child(21, &program, ("/", "."), READ_ONLY);
+    assert_eq!(child.folder(), Ok("/a".into()));
+    assert_eq!(child.look_up("."), Err(Error::NotFound));
+    assert!(child.look_up("/").is_ok());
+    // It gets no more than the caller has, and other mistakes count as before.
+    assert_eq!(
+        program.let_into(22, "/", ".", READ_WRITE),
+        Err(Error::NotAllowed)
+    );
+    assert_eq!(
+        program.let_into(22, "/", "a", READ_ONLY),
+        Err(Error::NotFound)
+    );
+    init.make_folder("/home/work/b").unwrap();
+    let result = program.let_into(22, "/b", ".", READ_ONLY);
+    assert_eq!(result, Err(wrong(3)));
+    // If somebody makes the folder again, both see it.
+    init.make_folder("/home/work/a").unwrap();
+    assert!(child.look_up(".").is_ok());
+}

@@ -1123,7 +1123,11 @@ impl Model {
                 unless(*to != who, wrong(1))?;
                 let (top, current) = self.both(
                     self.find_folder(who, top, 2),
-                    self.find_folder(who, current, 3),
+                    // "`.` is always the current folder of the caller."
+                    match &program.view {
+                        Some(view) if **current == b"."[..] => Ok(view.current.clone()),
+                        _ => self.find_folder(who, current, 3),
+                    },
                     also,
                 )?;
                 unless(is_in(&current, &top), wrong(3))?;
@@ -1587,7 +1591,11 @@ impl Model {
             } => {
                 let view = View {
                     top: place(self, top),
-                    current: place(self, current),
+                    current: if **current == b"."[..] {
+                        self.programs[&who].view.as_ref().unwrap().current.clone()
+                    } else {
+                        place(self, current)
+                    },
                     writes: *rights == READ_WRITE,
                 };
                 self.waiting.retain(|waiting| {
