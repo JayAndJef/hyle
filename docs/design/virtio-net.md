@@ -2,7 +2,7 @@
 
 This page follows a packet from the network card to the server `net`, and one in the other direction. It is for readers who know Rust, but have never written a driver. [Network cards](../spec/network-cards.md) says what the driver `virtio-net` promises. [From the disk into a program](disk.md) explains registers, RAM for devices and interrupts, and how a driver finds the registers. All that is the same here.
 
-**Not done:** nothing starts this driver yet, and nobody has tried it with the card of QEMU. Its tests use a card on paper. Real computers have other cards. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the card writes in RAM.**
+**Not done:** drivers for the cards of real computers. This one has only been tried in QEMU, and with a card on paper. **Without an [IOMMU](../spec/device-spaces.md), nothing limits where the card writes in RAM.**
 
 ## Who takes part
 

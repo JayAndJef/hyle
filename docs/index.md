@@ -35,8 +35,8 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/log` | [The log server](spec/log-server.md), which writes the text of all programs to the serial port and keeps the last lines |
 | `user/init` | [The first program](spec/init.md), which starts all others |
 | `user/clock`, `user/power` | The servers for [date, time and pauses](spec/clock.md) and for [restarting and switching off](spec/power.md) |
-| `user/random` | [The server for random numbers](spec/random.md), which checks the generator of the processor. Nothing starts it yet |
-| `user/net` | [The server for the network](spec/network.md): TCP/IP, DHCP, names and `ping`. [From a program to another computer](design/net.md) explains how it works. Nothing starts it yet |
+| `user/random` | [The server for random numbers](spec/random.md), which checks the generator of the processor. |
+| `user/net` | [The server for the network](spec/network.md): TCP/IP, DHCP, names and `ping`. [From a program to another computer](design/net.md) explains how it works |
 | `user/keyboard`, `user/screen`, `user/terminal` | From the key to the text on the screen: [the keyboard](spec/keyboard.md), [the screen](spec/screen.md) and [the terminals](spec/terminal.md) |
 | `user/pci` | The server for [the settings of devices](spec/pci.md) |
 | `user/block-server`, `user/disk`, `user/nvme` | What all servers for [disks](spec/disk.md) have in common, the one for virtio, and [the one for NVMe](design/nvme.md) |
@@ -45,7 +45,7 @@ The design follows [seL4](https://sel4.systems), a microkernel whose behaviour h
 | `user/stick-disk` | [The server for `/home` on a USB stick](spec/stick-disk.md). It serves [the blocks of one partition](design/stick-disk.md) |
 | `user/stick-common` | What `user/stick` and `user/stick-disk` have in common: commands for a stick, orders for `usb`, and waiting for both |
 | `user/usb` | [The driver for USB controllers](spec/usb.md) and the keyboards and sticks behind them. [From a USB keyboard to a key](design/usb.md) explains how it works |
-| `user/virtio-net` | [The driver for the network card](spec/network-cards.md#virtio-net) of virtual computers, and [how a packet gets through it](design/virtio-net.md). Nothing starts it yet |
+| `user/virtio-net` | [The driver for the network card](spec/network-cards.md#virtio-net) of virtual computers, and [how a packet gets through it](design/virtio-net.md) |
 | `user/driver-clock` | How a driver measures time and wakes itself, also while there is no clock |
 | `user/files` | [The file server](spec/files.md) |
 | `user/pipes` | [The server for pipes](spec/pipes.md) |
@@ -67,6 +67,7 @@ The split matters for finding bugs. A mistake in `kcore` can be caught by a test
 | `cargo xtask qemu --iommu amd` | The same on a computer with an IOMMU of AMD, where it also tests what a hostile device cannot do. `--iommu intel` has one of Intel, and `--iommu intel-without-snoop` one behind which nobody can connect a device |
 | `cargo xtask run` | Opens Hyle in a window. What the log server prints appears in the terminal. Files are on the disk `disk.img` in the main folder, which is made at the first start and kept |
 | `cargo xtask run --new-disk` | The same with a new disk. It asks before it deletes the files on the old one. `--no-disk` runs without one |
+| `cargo xtask run --network` | The same with a network card. QEMU connects it with the network of your computer, and also with the internet. `fetch example.org` shows a page |
 | `cargo xtask run --iommu none` | The same without an IOMMU. Usually, one of AMD keeps the disk from writing to the RAM of others. `--iommu intel` has one of Intel |
 | `cargo xtask run --nvme` | The same with an NVMe disk, as in a laptop. Hyle has one partition of several on it. Its files are on a disk of their own, `disk-nvme.img` |
 | `cargo xtask run --usb` | The same with a keyboard on USB, and no other one. `--stick FILE` plugs in a USB stick whose contents are in this file, and changes it |

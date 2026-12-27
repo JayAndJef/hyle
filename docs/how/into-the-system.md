@@ -5,7 +5,7 @@ A new computer has no files yet. Where does `/bin/ls` come from? It travels in t
 ```mermaid
 flowchart TB
     source["user/tools<br/>src/bin/ls.rs"] -->|"cargo builds"| elf["The program ls<br/>an ELF file"]
-    elf -->|"xtask packs"| archive["The archive<br/>38 files, one is bin/ls"]
+    elf -->|"xtask packs"| archive["The archive<br/>49 files, one is bin/ls"]
     archive -->|"xtask makes"| image["Disc image<br/>kernel, root program, archive"]
     image -->|"Limine loads"| ram["The archive in RAM"]
     ram -->|"root program<br/>hands over"| init["init"]
@@ -38,7 +38,7 @@ A program without it is possible, but would have to do all of this itself.
 
 You want to add a tool `lines`. Its code goes to `user/tools`, and its name into the list `TOOLS` in `xtask/src/qemu.rs`. After the next `cargo xtask run`, `/bin/lines` is there. [Write your first tool](../guide/first-tool.md) has all steps.
 
-There is no other way for a program into `/bin`. Hyle cannot compile, and it has no network.
+There is no other way for a program into `/bin`. Hyle cannot compile. What `fetch` gets from the network is a file like any other, and [untrusted](protection.md).
 
 ## Exact pages
 
