@@ -234,11 +234,11 @@ fn a_program_that_never_reads_cannot_collect_bytes_for_ever() {
 }
 
 #[test]
-fn a_program_can_use_32_streams() {
+fn a_program_can_use_64_streams() {
     let world = World::new();
     let program = world.program(20);
     let mut there = Vec::new();
-    for _ in 0..32 {
+    for _ in 0..64 {
         let mut outside = world.outside.borrow_mut();
         let socket = outside.computer(ROUTER).listen(80);
         drop(outside);

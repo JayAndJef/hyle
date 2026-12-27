@@ -60,6 +60,11 @@ pub const CLOSE: u64 = 0x5_0012;
 pub const ADMIT: u64 = 0x5_0013;
 pub const TAKE_BACK: u64 = 0x5_0014;
 pub const KIND: u64 = 0x5_0015;
+pub const READ_NOW: u64 = 0x5_0016;
+pub const WRITE_NOW: u64 = 0x5_0017;
+pub const READY: u64 = 0x5_0018;
+/// `listen` of the streams, and not of the network.
+pub const HEAR: u64 = 0x5_0019;
 pub const CARD_BUFFER: u64 = 0x12_0001;
 pub const CARD_LISTEN: u64 = 0x12_0010;
 pub const ARRIVED: u64 = 0x12_0011;

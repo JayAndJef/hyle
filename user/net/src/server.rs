@@ -2,7 +2,8 @@
 //!
 //! After each request and each signal, [`NetServer::go_on`] looks at everything that can have
 //! changed: time limits, answers that somebody waits for, packets to send, and the next alarm. So
-//! no other part has to know who waits for what.
+//! no other part has to know who waits for what. At its end, [`NetServer::tell`] signals the programs
+//! that do not wait, but have asked for something that is so by now.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -24,10 +25,12 @@ use runtime::calls::SystemCalls;
 use runtime::clients::Clients;
 use runtime::either::Either;
 use runtime::links::Links;
+use runtime::questions::{self, Questions, split};
 use runtime::random::Random;
 use runtime::reserve::has_memory;
 use runtime::root::{Root, RootCalls};
 use runtime::server::{Call, Context, Kept, Outcome, Server};
+use runtime::slots::FreeSlots;
 use runtime::users::Users;
 
 use crate::clock::{Clock, GONE, MILLISECOND, SECOND};
@@ -177,6 +180,8 @@ pub struct NetServer<N, C = SystemCalls> {
     last_key: u64,
     /// The requests without an answer, the oldest one first. It has its memory from the start.
     waiting: VecDeque<Waiting>,
+    /// Who wants to hear that a stream is ready.
+    questions: Questions,
     /// Room for the bytes of one `read` or `write`. Nobody else can change them here.
     scratch: Vec<u8>,
 }
@@ -185,6 +190,34 @@ pub struct NetServer<N, C = SystemCalls> {
 fn draw<C: RootCalls>(links: &Links<C>) -> Option<[u64; 4]> {
     let link = links.get(Name::new(random::SERVICE)?).ok()?;
     Random::new(link).draw().ok()
+}
+
+/// Returns whether a stream is ready, as `docs/spec/streams.md` says it: `read` or `write` would
+/// not wait. That is so too if they would fail.
+fn is_stream_ready(
+    connections: &Connections,
+    stack: &Stack,
+    stream: u64,
+    wish: questions::Wish,
+) -> bool {
+    match wish {
+        questions::Wish::Read => connections.can_read(stream, stack),
+        questions::Wish::Write => connections.room(stream, stack).is_some(),
+    }
+}
+
+/// Turns the answer to `read` or `write` into the one to `read_now` or `write_now`.
+const fn at_once(answer: Answer) -> Answer {
+    use streams::Answer::{Read, ReadNow, Write, WriteNow};
+    match answer {
+        Either::Second(Either::First(Read { count })) => {
+            Either::Second(Either::First(ReadNow { count }))
+        }
+        Either::Second(Either::First(Write { count })) => {
+            Either::Second(Either::First(WriteNow { count }))
+        }
+        other => other,
+    }
 }
 
 /// Returns the sooner one of two times.
@@ -232,8 +265,22 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
             pings: Pings::new()?,
             last_key: 0,
             waiting,
+            questions: Questions::new(FreeSlots::new()),
             scratch,
         })
+    }
+
+    /// Gives the server the slots for the Notifications of the programs that `listen` for their
+    /// streams. It needs at most [`MAX_CLIENTS`] of them. The drivers have [slots](Listeners) of
+    /// their own, so neither can take those of the other.
+    ///
+    /// Without this, it takes the first ones of [`FreeSlots::new`], and nothing else may be there.
+    #[must_use]
+    pub fn with_slots(self, slots: FreeSlots) -> Self {
+        Self {
+            questions: Questions::new(slots),
+            ..self
+        }
     }
 
     // What happens after each request and each signal.
@@ -258,9 +305,24 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
     /// Does everything that can be done now, and makes sure that somebody wakes the server when
     /// there is more.
     fn go_on(&mut self, context: &mut Context<'_, Request>) {
-        if let Some(due) = self.work(context) {
+        let due = self.work(context);
+        self.tell(context);
+        if let Some(due) = due {
             self.clock.wake_at(due);
         }
+    }
+
+    /// Signals those who have asked for something that is so by now.
+    fn tell(&mut self, context: &mut Context<'_, Request>) {
+        let Self {
+            questions,
+            connections,
+            stack,
+            ..
+        } = self;
+        questions.signal(context, |stream, wish| {
+            is_stream_ready(connections, stack, stream, wish)
+        });
     }
 
     /// Does everything that can be done now. Returns when there is more.
@@ -625,6 +687,51 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
         }
     }
 
+    /// Carries out `read_now` or `write_now`.
+    ///
+    /// # Errors
+    /// Those of `read` and `write`, and then:
+    /// - [`Error::NotYet`] if it would have to wait. The server remembers the question.
+    /// - As for [`remember`](Self::remember).
+    fn move_now(
+        &mut self,
+        (stream, question): (u64, questions::Wish),
+        count: u64,
+        call: &mut Call<'_, Request>,
+    ) -> Result<Outcome<Answer>, Error> {
+        let program = call.client();
+        let count = self.check_bytes(program, stream, count)?;
+        let wish = match question {
+            questions::Wish::Read => Wish::Read(stream, count),
+            questions::Wish::Write => Wish::Write(stream, count),
+        };
+        if !self.is_ready(wish) {
+            self.remember(program, stream, [question])?;
+            return Err(Error::NotYet);
+        }
+        self.complete(program, wish, |answer| call.answer_now(answer.map(at_once)));
+        Ok(Outcome::NoAnswer)
+    }
+
+    /// Remembers what a program has asked and what is not so yet.
+    ///
+    /// # Errors
+    /// [`Error::LimitReached`] if there is no memory for that.
+    fn remember(
+        &mut self,
+        program: ProgramNumber,
+        stream: u64,
+        wishes: impl IntoIterator<Item = questions::Wish>,
+    ) -> Result<(), Error> {
+        for wish in wishes {
+            if !has_memory(RESERVE) {
+                return Err(Error::LimitReached);
+            }
+            self.questions.remember(program, stream, wish);
+        }
+        Ok(())
+    }
+
     /// Makes sure that one more program can wait.
     fn check_waiting(&self) -> Result<(), Error> {
         if self.waiting.len() < MAX_WAITING {
@@ -649,8 +756,10 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
             connections,
             stack,
             now,
+            questions,
             ..
         } = self;
+        questions.close(program, stream);
         // It is a user, so this works.
         let _ = users.close(program, stream, |stream| {
             connections.release(stream, stack, *now);
@@ -919,6 +1028,30 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
                 let count = self.check_bytes(client, stream, count)?;
                 return self.answer_or_keep(Wish::Write(stream, count), call);
             }
+            Request::ReadNow { stream, most } => {
+                return self.move_now((stream, questions::Wish::Read), most, call);
+            }
+            Request::WriteNow { stream, count } => {
+                return self.move_now((stream, questions::Wish::Write), count, call);
+            }
+            Request::Ready { stream, direction } => {
+                self.check_user(client, stream)?;
+                let is_ready = |wish| is_stream_ready(&self.connections, &self.stack, stream, wish);
+                let (ready, asked) = split(direction, Direction::Both, is_ready);
+                self.remember(client, stream, asked.into_iter().flatten())?;
+                Answer::Ready {
+                    ready,
+                    is_gone: self.connections.is_over(stream),
+                }
+            }
+            Request::Listen { .. } => {
+                if !has_memory(RESERVE) {
+                    return Err(Error::LimitReached);
+                }
+                // It is a client by now, so the server hears of its end.
+                self.questions.listen(call)?;
+                Answer::Listen
+            }
             Request::Close { stream } => {
                 self.check_user(client, stream)?;
                 self.give_up_stream(client, stream);
@@ -930,7 +1063,9 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
                 if is_right && !has_memory(RESERVE) {
                     return Err(Error::LimitReached);
                 }
-                self.users.let_in(client, program, stream)?;
+                let clients = &self.clients;
+                let watch = |program| clients.expect(program);
+                self.users.let_in(client, program, stream, watch)?;
                 Answer::Admit
             }
             Request::TakeBack { program } => {
@@ -941,9 +1076,10 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
                     now,
                     ..
                 } = self;
-                users.take_back(client, program, |stream| {
+                let idle = users.take_back(client, program, |stream| {
                     connections.release(stream, stack, *now);
                 });
+                self.stop_expecting(idle);
                 Answer::TakeBack
             }
             Request::Kind { stream } => {
@@ -1265,10 +1401,23 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
                 connections,
                 stack,
                 now,
+                questions,
                 ..
             } = self;
+            questions.forget(program, context);
             connections.forget_program(program, stack, *now);
-            users.forget(program, |stream| connections.release(stream, stack, *now));
+            let idle = users.forget(program, |stream| connections.release(stream, stack, *now));
+            self.stop_expecting(idle);
+        }
+    }
+
+    /// Ends the watch over programs for which no admission waits any more. The clock is watched
+    /// for another reason.
+    fn stop_expecting(&mut self, idle: Vec<ProgramNumber>) {
+        for program in idle {
+            if !self.clock.is_server(program) {
+                self.clients.stop_expecting(program);
+            }
         }
     }
 
@@ -1290,8 +1439,18 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
             let answer = self.cards(request, call)?;
             return Ok(Outcome::Answer(Either::Second(Either::Second(answer))));
         }
-        let rights = self.rights(client)?;
-        self.arrive(client)?;
+        let rights = match self.rights(client) {
+            Ok(rights) => self.arrive(client).map(|()| rights),
+            Err(error) => Err(error),
+        };
+        if rights.is_err()
+            && let Either::Second(Either::First(streams::Request::Listen { .. })) = request
+        {
+            // A wrong capability counts before the missing place for another client, and only a
+            // signal shows it.
+            call.try_notification()?;
+        }
+        let rights = rights?;
         match request {
             Either::First(request) => self.network(rights, request, call),
             Either::Second(Either::First(request)) => self.streams(request, call),

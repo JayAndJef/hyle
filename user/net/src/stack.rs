@@ -274,6 +274,13 @@ impl Stack {
         let (_, socket) = sockets.find(|(other, _)| *other == handle)?;
         S::downcast_mut(socket)
     }
+
+    /// The same for somebody who only looks at it.
+    pub(crate) fn peek<S: AnySocket<'static>>(&self, handle: SocketHandle) -> Option<&S> {
+        let mut sockets = self.sockets.iter();
+        let (_, socket) = sockets.find(|(other, _)| *other == handle)?;
+        S::downcast(socket)
+    }
 }
 
 /// Tells an interface its address and its router.
