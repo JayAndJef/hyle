@@ -141,8 +141,8 @@ fn an_empty_page() {
 
 #[test]
 fn every_byte_arrives_as_it_is() {
-    let body: Vec<u8> = (0..=255).cycle().take(200_000).collect();
-    let mut answer = page("").replace(" 0", " 200000").into_bytes();
+    let body: Vec<u8> = (0..=255).cycle().take(600_000).collect();
+    let mut answer = page("").replace(" 0", " 600000").into_bytes();
     answer.extend(&body);
     let online = Online::saying(&answer);
     let (result, out, errors) = online.run_bytes("fetch 10.0.2.2/");

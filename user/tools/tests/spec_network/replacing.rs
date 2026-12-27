@@ -104,7 +104,8 @@ fn places_where_nothing_can_be_written() {
 
 #[test]
 fn a_file_server_that_fails_at_any_step() {
-    let body = "x".repeat(200_000);
+    // It takes four requests to write.
+    let body = "x".repeat(800_000);
     let steps = [
         (files::NUMBER.get(), files::OPEN),
         (files::NUMBER.get(), files::RENAME),
@@ -120,7 +121,8 @@ fn a_file_server_that_fails_at_any_step() {
                 let old = online.world.read("old");
                 if result == 0 {
                     // There were fewer such requests.
-                    assert!(after > 0, "{operation}");
+                    let least = if operation == streams::WRITE { 4 } else { 1 };
+                    assert!(after >= least, "{operation}: {after}");
                     assert!(old == body.as_bytes());
                     break;
                 }

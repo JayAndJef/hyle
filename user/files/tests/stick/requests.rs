@@ -636,3 +636,35 @@ fn removing_a_folder_with_an_open_file() {
     init.open("/usb/photos/one.jpg", 1).unwrap();
     assert_eq!(init.remove("/usb/photos", 2), Err(Error::NotAllowed));
 }
+
+/// A program with a small buffer, because 16 others have a large one, can do the same at `/usb`.
+#[test]
+fn a_program_with_a_small_buffer() {
+    let world = World::with(usual());
+    let init = world.init();
+    for number in 100..115 {
+        world.program(number, 1);
+    }
+    let small = world.child(200, &init, "/", "/", 3);
+    assert_eq!(small.ask(0x6_0001, &[]).unwrap()[1], 16);
+    let bytes: Vec<u8> = (0..150_000_u32).map(|n| (n % 251) as u8).collect();
+    let (stream, _) = small.open("/usb/new", 3 | 8).unwrap();
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let part = &rest[..rest.len().min(65_536)];
+        let taken = small.write(stream, part).unwrap() as usize;
+        assert!((1..=part.len()).contains(&taken));
+        rest = &rest[taken..];
+    }
+    assert_eq!(small.read(stream, 65_537), Err(wrong(2)));
+    assert_eq!(small.close(stream), Ok(()));
+    assert!(small.contents("/usb/new").unwrap() == bytes);
+    assert!(init.contents("/usb/new").unwrap() == bytes);
+    // More entries than fit into its buffer.
+    let names: Vec<_> = (0..400).map(|n| format!("{n:0200}")).collect();
+    for name in &names {
+        small.make_folder(&format!("/usb/empty/{name}")).unwrap();
+    }
+    assert!(small.list_once("/usb/empty", "").unwrap().1);
+    assert_eq!(small.names("/usb/empty").unwrap(), names);
+}

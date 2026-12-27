@@ -73,21 +73,21 @@ fn fill(files: Files<'_, Node<'_, '_>>, path: &str, bytes: &[u8]) {
 
 #[test]
 fn files_are_written_and_read() {
-    with_files(100, |files, _| {
-        // More than fits into the buffer.
-        let bytes: Vec<u8> = (0..200_000_u32)
+    with_files(400, |files, _| {
+        // More than three times what fits into the buffer.
+        let bytes: Vec<u8> = (0..800_000_u32)
             .map(|number| (number % 249) as u8)
             .collect();
         let opened = files.open("/home/a", MAKE_AND_READ).unwrap();
         assert_eq!(opened.size, 0);
         assert_eq!(opened.stream.write(&bytes), Ok(()));
         assert_eq!(files.read_all("/home/a"), Ok(bytes.clone()));
-        assert_eq!(files.open("home/a", How::Read).unwrap().size, 200_000);
+        assert_eq!(files.open("home/a", How::Read).unwrap().size, 800_000);
 
-        assert_eq!(files.move_to(opened.stream, 199_998), Ok(200_000));
+        assert_eq!(files.move_to(opened.stream, 799_998), Ok(800_000));
         let mut part = [0; 5];
         assert_eq!(opened.stream.read(&mut part), Ok(2));
-        assert_eq!(part, [bytes[199_998], bytes[199_999], 0, 0, 0]);
+        assert_eq!(part, [bytes[799_998], bytes[799_999], 0, 0, 0]);
         assert_eq!(opened.stream.read(&mut part), Ok(0));
         assert_eq!(opened.stream.close(), Ok(()));
         assert_eq!(opened.stream.close(), failure(Error::NotFound));
@@ -130,19 +130,20 @@ fn every_way_to_open_reaches_the_server() {
 
 #[test]
 fn a_long_folder_is_listed_completely() {
-    with_files(1_000, |files, world| {
+    with_files(3_000, |files, world| {
         world.clock.set(2_000);
         assert_eq!(files.list("/home"), Ok(vec![]));
-        let name = |number: usize| format!("{number:03}{}", "n".repeat(249));
-        for number in 0..500 {
+        // Three times what fits into the buffer.
+        let name = |number: usize| format!("{number:04}{}", "n".repeat(248));
+        for number in 0..2_100 {
             files
                 .make_folder(&format!("/home/{}", name(number)))
                 .unwrap();
         }
         fill(files, "/home/z", b"12345");
         let list = files.list("/home/").unwrap();
-        assert_eq!(list.len(), 501);
-        for (number, listed) in list.iter().take(500).enumerate() {
+        assert_eq!(list.len(), 2_101);
+        for (number, listed) in list.iter().take(2_100).enumerate() {
             assert_eq!(
                 (&listed.name, listed.kind),
                 (&name(number), EntryKind::Folder)

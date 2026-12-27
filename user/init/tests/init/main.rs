@@ -50,7 +50,7 @@ const INIT: u64 = 1;
 /// The number that these tests use to look at the programs.
 const VISITOR: u64 = 2;
 /// The files of the archive that go to `/bin`.
-const TOOLS: [(&str, &[u8]); 2] = [("ls", b"list"), ("cat", &[7; 70_000])];
+const TOOLS: [(&str, &[u8]); 2] = [("ls", b"list"), ("cat", &[7; 300_000])];
 /// How many Pages `init` has in these tests.
 const LIMIT: u64 = 60_000;
 

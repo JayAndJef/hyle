@@ -246,14 +246,16 @@ pub fn waiting(iommu: Iommu) -> Result {
 fn flushes(person: &mut Person) -> Result<u64> {
     let answer = person.control.monitor("info blockstats")?;
     // One table for each disk, with a row such as "Flush:  6  4978705": how many, and how long.
-    let counts = answer.split("Flush:").skip(1);
+    let mut counts = answer.split("Flush:").skip(1).peekable();
+    let has_any = counts.peek().is_some();
     let counts = counts.map(|row| {
         row.split_whitespace()
             .next()
             .and_then(|n| n.parse::<u64>().ok())
     });
     let sum = counts.sum::<Option<u64>>();
-    sum.ok_or_else(|| format!("no number of flushes in {answer}"))
+    sum.filter(|_| has_any)
+        .ok_or_else(|| format!("no number of flushes in {answer}"))
 }
 
 /// Clears the screen, and waits until only the prompt is there.
@@ -277,6 +279,10 @@ fn wait(
     loop {
         let picture = person.glance()?;
         let time = start.elapsed();
+        if time > LONGEST {
+            let rows = person.look()?.join("\n");
+            return Err(format!("{what} takes too long. The screen:\n{rows}"));
+        }
         if pictures.back().is_none_or(|(_, last)| *last != picture) {
             pictures.push_back((time, picture));
             is_read = false;
@@ -284,10 +290,6 @@ fn wait(
                 pictures.pop_front();
             }
             continue;
-        }
-        if time > LONGEST {
-            let rows = person.look()?.join("\n");
-            return Err(format!("{what} takes too long. The screen:\n{rows}"));
         }
         let since = pictures.back().map_or(time, |(since, _)| *since);
         if is_read || time - since < STILL {

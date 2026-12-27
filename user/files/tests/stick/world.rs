@@ -449,7 +449,7 @@ impl Program<'_> {
         let (stream, size) = self.open(path, 1)?;
         let mut bytes = Vec::new();
         loop {
-            let part = self.read(stream, BUFFER as u64)?;
+            let part = self.read(stream, self.buffer.as_ref().unwrap().size() as u64)?;
             if part.is_empty() {
                 break;
             }

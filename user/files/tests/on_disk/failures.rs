@@ -368,8 +368,9 @@ fn a_large_folder_stays_in_order() {
     let root = StandIn::root();
     let world = World::with(&root, 50, Some(DiskFiles::open(disk.clone(), 300).unwrap()));
     let init = world.init();
-    let mut names: Vec<_> = (0..700)
-        .map(|number| format!("{:0>252}", number * 7919 % 701))
+    // `list` needs three requests for them.
+    let mut names: Vec<_> = (0..2_100)
+        .map(|number| format!("{:0>252}", number * 7919 % 2_111))
         .collect();
     for name in &names {
         init.fill(&format!("/home/{name}"), name.as_bytes());

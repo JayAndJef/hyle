@@ -11,6 +11,7 @@
 //! - Most sequences have 4 to 24 Pages for files, so the server is often full.
 //! - Programs end in the middle, with all that they have created. New ones take their place.
 //! - Some steps repeat a request until a limit is reached: 32 streams, and 64 admissions.
+//! - In half of the sequences, some or all other programs have a small buffer.
 //! - Every step can name what does not exist, or be wrong in another way.
 //!
 //! **What the test does by itself,** because the pages leave the result open otherwise:
@@ -21,8 +22,9 @@
 //! - After a write at the end of a file, it sets the position, if somebody can read there.
 //!
 //! **How often each answer comes** was measured in three runs. Every request succeeds at least
-//! 280 times in a run, and most of the errors come more than 50 times. The rarest are a wrong
-//! length of a path in `admit_to` and the like, with 7 or more. After a change of the weights,
+//! 150 times in a run, `read` and `write` also more than 200 times with a small buffer. Most of
+//! the errors come more than 50 times. The rarest is a word that must be 0 and is not, in requests
+//! without any other word: 1 to 4 times each. After a change of the weights,
 //! measure again: a case that never comes is not tested.
 #![expect(clippy::unwrap_used, reason = "a test fails by panicking")]
 
@@ -49,6 +51,10 @@ const FIRST: u64 = 20;
 
 /// The first number of programs that never exist.
 const FAR: u64 = 100_000;
+
+/// The number of the first program that only has a buffer. With 16 of these, everybody else has a
+/// small one.
+const STRANGERS: u64 = 50_000;
 
 /// What `admit_to` gets for a new program: top folder, current folder, and rights.
 type Folders = (Text, Text, u64);
@@ -163,9 +169,9 @@ fn count() -> impl Strategy<Value = u64> {
         6 => 1..20_u64,
         4 => 4_090..4_102_u64,
         3 => 1..20_000_u64,
-        1 => 65_530..65_540_u64,
+        2 => 65_530..65_540_u64,
         2 => 262_138..262_145_u64,
-        1 => select(vec![0, 262_145, u64::MAX]),
+        1 => select(vec![0, 65_537, 262_145, u64::MAX]),
     ]
 }
 
@@ -438,7 +444,7 @@ impl<'w, 'a> Runner<'w, 'a> {
                 count,
                 first,
             } => {
-                program.put(&pattern((*count).min(BUFFER_SIZE as u64), *first));
+                program.put(&pattern((*count).min(program.room() as u64), *first));
                 (WRITE, [*stream, *count, 0, 0])
             }
             Request::Close { stream } => (CLOSE, [*stream, 0, 0, 0]),
@@ -726,7 +732,7 @@ impl<'w, 'a> Runner<'w, 'a> {
             let mut streams = self.model.streams_of(1);
             streams.retain(|stream| !before.contains(stream));
             let stream = streams[0];
-            let most = BUFFER_SIZE as u64;
+            let most = self.members[0].program.room() as u64;
             while !self.model.is_at_the_end(stream) {
                 assert_eq!(self.ask(0, &Request::Read { stream, most }), Ok(()));
             }
@@ -754,10 +760,15 @@ impl<'w, 'a> Runner<'w, 'a> {
 }
 
 /// Carries out the steps with the server and with the model.
-fn compare(limit: u64, begins: Vec<(usize, Option<Folders>)>, steps: Vec<Step>) {
+fn compare(limit: u64, strangers: u64, begins: Vec<(usize, Option<Folders>)>, steps: Vec<Step>) {
     let root = StandIn::root();
     let world = World::new(&root, limit);
+    for number in 0..strangers {
+        let stranger = world.new_program(STRANGERS + number, 1);
+        assert_eq!(stranger.ask(0x6_0001, &[]).unwrap()[1], 64);
+    }
     let mut runner = Runner::new(&world, limit);
+    runner.model.strangers = strangers as usize;
     for (creator, folders) in begins {
         runner.begin(creator, folders);
     }
@@ -783,9 +794,10 @@ proptest! {
     #[test]
     fn it_behaves_like_a_list_of_paths(
         limit in prop_oneof![9 => 4..25_u64, 1 => Just(400_u64)],
+        strangers in prop_oneof![1 => Just(0), 1 => 11..=16_u64],
         begins in vec((0..=OTHERS, prop::option::weighted(0.95, folders())), OTHERS),
         steps in vec(step(), 0..300),
     ) {
-        compare(limit, begins, steps);
+        compare(limit, strangers, begins, steps);
     }
 }

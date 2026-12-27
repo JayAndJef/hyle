@@ -98,7 +98,8 @@ const OWN_PAGES: u64 = 1_000;
 ///
 /// With 128 clients, the buffers alone take 2,816: 64 for each of the first 16, and 16 for each
 /// of the others. The copy of one of them takes 64. A larger number here is not harmless: with
-/// 200 MiB of RAM, there is little more room than the tools in `/bin` need.
+/// 200 MiB of RAM, a disk, USB and a network card, 1,405 are left for files in RAM, and the tools
+/// in `/bin` need 740. With 192 MiB, they do not fit any more.
 ///
 /// It also needs PageTables and lists for the bytes of files, which take about 1 Page for every
 /// 100. So it gets 1 for every 64 on top. This was measured with one file that uses everything.
