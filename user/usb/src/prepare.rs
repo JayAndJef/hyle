@@ -440,6 +440,9 @@ impl<H: Hardware, C> Usb<H, C> {
                     return Some(Next::Over);
                 }
                 self.change(path, |device| device.names = names);
+                if names.is_hub() && path.hub().is_none() {
+                    self.see_hub(path.root());
+                }
                 Step::ReadHead(0)
             }
             Step::ReadHead(index) => Step::ReadConfiguration(index, total_size(answer)?),
@@ -476,6 +479,9 @@ impl<H: Hardware, C> Usb<H, C> {
                     return None;
                 };
                 self.finish(&device, hub(endpoint, facts));
+                if facts.ports > LAST_PORT {
+                    self.change(path, |device| device.doubt = Some(Doubt::Ports));
+                }
                 let names = device.names;
                 self.write(
                     path,

@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use crate::controller::Look;
+use crate::device::{Doubt, State};
 use crate::driver::Usb;
 use crate::hardware::Hardware;
 use crate::path::Path;
@@ -30,7 +31,7 @@ const LOOKS_BETWEEN: u8 = 9;
 enum OtherHalf {
     /// Nothing was connected there since something came to this port.
     Empty,
-    /// Something is connected there.
+    /// Something is connected there. Only [`Usb::has_half`] knows whether it is a hub.
     There,
     /// It was there, and is gone.
     Gone,
@@ -150,7 +151,7 @@ impl<H: Hardware, C> Usb<H, C> {
             };
             if link.is_off {
                 // The controller was not ready for that before.
-                if link.wait.is_none() && link.other.is_some() && link.half != OtherHalf::There {
+                if link.wait.is_none() && link.other.is_some() && self.is_half_missing(&link) {
                     self.switch_link_on(link.port);
                 }
                 continue;
@@ -215,6 +216,13 @@ impl<H: Hardware, C> Usb<H, C> {
             let Some(link) = self.links.links.get(number).copied() else {
                 break;
             };
+            if link.is_off && self.is_half_undecided(&link) {
+                let wait = self.begin(HALF_TIME);
+                if let Some(link) = self.links.find(link.port) {
+                    link.wait = Some(wait);
+                }
+                continue;
+            }
             if !self.is_half_missing(&link) {
                 continue;
             }
@@ -233,13 +241,35 @@ impl<H: Hardware, C> Usb<H, C> {
         Ok(has_waited)
     }
 
+    /// Returns whether the other half of a hub is at the port of USB 2 at the same hole. `None` if
+    /// something is there that has not said what it is.
+    ///
+    /// Another hub counts too. The number of ports says nothing, because the halves of one hub can have
+    /// different ones.
+    fn has_half(&self, link: &Link) -> Option<bool> {
+        if link.half != OtherHalf::There {
+            return Some(false);
+        }
+        let device = self.device(Path::new(link.other?))?;
+        let is_hub = device.names.is_hub();
+        (is_hub || device.doubt != Some(Doubt::Silent)).then_some(is_hub)
+    }
+
+    /// Returns whether the device at the port of USB 2 at the same hole will still say what it is. If it
+    /// has failed three times, it never does, and keeps the driver from calling `looked` itself.
+    fn is_half_undecided(&self, link: &Link) -> bool {
+        let device = link.other.and_then(|port| self.device(Path::new(port)));
+        let has_failed = device.is_some_and(|device| matches!(device.state, State::Ignored(_)));
+        link.other.is_some() && self.has_half(link).is_none() && !has_failed
+    }
+
     /// Returns whether a port is off because of a hub whose other half is not there.
     fn is_half_missing(&self, link: &Link) -> bool {
         if !link.is_off {
             return false;
         }
         if link.other.is_some() {
-            return link.half != OtherHalf::There;
+            return self.has_half(link) == Some(false);
         }
         // Nobody knows which half belongs to which. So there must be as many as ports that are off.
         let links = self.links.links.iter();
@@ -312,12 +342,17 @@ impl<H: Hardware, C> Usb<H, C> {
             (false, true) => OtherHalf::Gone,
             (false, false) => link.half,
         };
-        if link.half == OtherHalf::There {
-            link.is_told = false;
-        }
         if is_gone && link.is_off {
             let port = link.port;
             self.switch_link_on(port);
+        }
+    }
+
+    /// Notes that a hub is at this port of USB 2. If its other half goes later, the log says so again.
+    pub(crate) fn see_hub(&mut self, port: u8) {
+        let mut links = self.links.links.iter_mut();
+        if let Some(link) = links.find(|link| link.other == Some(port)) {
+            link.is_told = false;
         }
     }
 
