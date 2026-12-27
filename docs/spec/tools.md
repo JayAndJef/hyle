@@ -50,6 +50,14 @@ They compare the [numbers](files.md#look_up) of the files for that.
 
 **On [a stick](files.md#usb), some things differ:** `mv a A` changes the case of the name, and is not refused. `mv` between `/usb` and another place fails, and says that `cp` can copy it. `cp -r` refuses the second one of two names that are the same there, such as `a` and `A`, instead of replacing the first one.
 
+**[Links](files.md#links):**
+
+- `rm` removes a link itself, and never goes through one, also not inside a folder. A path to a link with `/` at its end is refused.
+- `cp` follows a link that is named in the command. With `-r`, it copies links inside a folder as links.
+- `mv` renames a link itself. To [another place](files.md#rename), it makes a new link with the same target.
+- `ls` shows links too, and `ls -l` with their target.
+- All comparisons above use [numbers](files.md#look_up) and the real folders from the file server. **A path must never be shortened as text,** because `a/..` need not be the folder of `a`.
+
 **If `to` is a folder,** `cp` and `mv` put everything into it, under the old names. With several sources, it must be one.
 
 ## ps

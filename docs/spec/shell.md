@@ -2,7 +2,7 @@
 
 The shell reads commands from a [terminal](terminal.md) and starts programs. Hyle has one for each terminal. It offers no service.
 
-**The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash, with [three exceptions](#where-it-differs-from-bash). Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
+**The rule for its language:** it is a strict part of bash. Every line that the shell accepts does the same in bash, with [four exceptions](#where-it-differs-from-bash). Everything else that has a meaning in bash is refused with a message, before any part of the line runs. So nobody has to learn a second language, and a real bash can replace this shell later.
 
 **Not done:** variables, scripts, programs in the background, and everything else that is [refused](#what-is-refused).
 
@@ -29,7 +29,7 @@ A command is a row of words, with redirections anywhere between them. The first 
 
 **In this order,** right before each command runs: the shell replaces `~`, `$?` and `*` in all its words, then it carries out the redirections, and then it starts the command. So `echo * > new` does not see `new`.
 
-`*` never stands for `/`, and does not find a name that starts with `.` unless the pattern has this point too. The names that fit become words of their own, in the order of their bytes, as in bash with `LC_ALL=C`. If none fits, the word stays as it is. A pattern with a `/` at its end finds only folders, and they keep the `/`.
+`*` never stands for `/`, and does not find a name that starts with `.` unless the pattern has this point too. The names that fit become words of their own, in the order of their bytes, as in bash with `LC_ALL=C`. If none fits, the word stays as it is. A pattern with a `/` at its end finds only folders, and they keep the `/`. [Links](files.md#links) are found like files, also if they lead to nothing, and those to a folder count as folders too. The same goes for Tab.
 
 **Redirections:**
 
@@ -53,6 +53,7 @@ They are carried out from left to right before the command runs, so with `> a > 
 | `cat < folder` | Opens the folder, and `cat` fails | The redirection fails, and `cat` does not run |
 | Somebody renames the current folder, or removes it | Stays in the folder, whatever its name is | [Keeps the path](files.md#what-a-program-sees). Commands fail with "not found", or work in a new folder with the old name |
 | `cd //` | `pwd` prints `//` | `pwd` prints `/` |
+| `cd link`, where `link` is a [link](files.md#links) to a folder | `pwd` prints the path with `link`, and `cd ..` leads back to the folder that holds it | `pwd` prints the path of the real folder, and `cd ..` leads to the folder above that one. In bash, `cd -P` does this |
 
 **The second one matters:** after `mv ~/a ~/b; mv ~/c ~/a`, a shell in `~/a` sees the files that were in `c`. So `rm *` would remove those.
 
@@ -108,7 +109,7 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 
 **In a pipeline,** the shell starts `/bin/echo` for `echo`, which prints the same.
 
-**All others are programs.** A name with a `/` is a path. Without one, the shell looks in `/bin`, and then in `/usr/bin`. A [link](files.md#links) counts as what it leads to.
+**All others are programs.** A name with a `/` is a path. Without one, the shell looks in `/bin`, and then in `/usr/bin`. A [link](files.md#links) counts as what it leads to. Unix programs [search the other way round](unix.md#what-a-program-finds), so `cat` can be another program in `bash`.
 
 **What a program gets:**
 
@@ -127,7 +128,9 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | Trust | If its file is not in `/bin` or `/usr`, it is [untrusted](untrusted-programs.md) |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
-Trust, `inspect`, `power`, `log` and `network` depend on the file itself, by its [number](files.md#look_up), and not on the name in the command. Only `init` can change files in `/bin` and `/usr`, so no other program can get them by taking the name. A copy of `/bin/ls` in `/home` is untrusted.
+Trust, `inspect`, `power`, `log` and `network` depend on the file itself, and not on the name in the command. Only `init` can change files in `/bin` and `/usr`, so no other program can get them by taking the name.
+
+**The shell opens the file first, and then asks [`look_at`](files.md#look_at) about this stream.** The place in the answer decides about trust, and the [number](files.md#look_up) about the other four. It reads the program from the same stream, and never uses the path a second time. Otherwise another program could exchange a link between the check and the start. A copy of `/bin/ls` in `/home` is untrusted.
 
 **On a processor on which the kernel [cannot protect others](untrusted-programs.md#if-the-processor-cannot-do-this),** the shell does not start untrusted programs. It prints `untrusted, and this processor offers no protection` after the name, and the result is 126. If the file is no program, that counts first.
 
