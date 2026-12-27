@@ -11,6 +11,7 @@
 //! | `waiting` | Who waits, for how long, and how many can |
 //! | `admissions` | `admit` and `take_back`, and who is a user |
 //! | `errors` | Each error, and which one counts if several apply |
+//! | `now` | The requests that do not wait, and who gets a signal |
 //! | `endings` | Programs that end while they wait, before they begin, and as the last user |
 //! | `random` | Long random sequences, compared with the rules in `model` |
 //!
@@ -28,5 +29,6 @@ mod errors;
 mod examples;
 mod make;
 mod model;
+mod now;
 mod random;
 mod waiting;

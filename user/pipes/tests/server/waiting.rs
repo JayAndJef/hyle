@@ -307,7 +307,11 @@ fn a_request_without_a_caller_does_no_harm() {
     reader.buffer();
     let words = [pipe.reading, 10, 0, 0];
     writer.put(pipe.writing, b"abc");
-    let request = Raw { label: READ, words };
+    let request = Raw {
+        label: READ,
+        words,
+        capability: None,
+    };
     reader.client.send(&request);
     assert_eq!(reader.get(pipe.reading, 10), b"abc");
     for _ in 0..100 {

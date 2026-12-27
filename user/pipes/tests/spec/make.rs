@@ -64,13 +64,13 @@ fn a_program_without_a_buffer_can_make_a_pipe() {
 }
 
 #[test]
-fn a_user_of_30_streams_can_make_a_pipe_and_one_of_31_cannot() {
+fn a_user_of_62_streams_can_make_a_pipe_and_one_of_63_cannot() {
     let root = StandIn::root();
     let world = World::new(&root);
     let program = world.new_program(20, 1);
     let mut pipes = Vec::new();
-    // The 16th call comes from a user of 30 streams, and makes 32 of them.
-    for _ in 0..16 {
+    // The 32nd call comes from a user of 62 streams, and makes 64 of them.
+    for _ in 0..32 {
         pipes.push(program.make().unwrap());
     }
     assert_eq!(program.make(), Err(Error::LimitReached));
@@ -91,7 +91,7 @@ fn streams_from_admissions_count_before_make() {
     let world = World::new(&root);
     let creator = world.new_program(20, 1);
     let child = world.new_program(21, 20);
-    for _ in 0..15 {
+    for _ in 0..31 {
         child.make().unwrap();
     }
     let (reading, _) = creator.make().unwrap();
@@ -192,8 +192,8 @@ fn without_memory_make_fails_with_full_or_succeeds() {
     while program.make().is_ok() {
         made += 1;
     }
-    assert_eq!(made, 16);
-    assert_eq!(world.free_pipes(100), MAX_PIPES - 16);
+    assert_eq!(made, 32);
+    assert_eq!(world.free_pipes(100), MAX_PIPES - 32);
 }
 
 #[test]
@@ -203,14 +203,14 @@ fn both_limits_of_make_count_before_the_memory() {
     let program = world.new_program(20, 1);
     let other = world.new_program(21, 1);
     other.say_hello();
-    for _ in 0..16 {
+    for _ in 0..32 {
         program.make().unwrap();
     }
     world.take_memory();
     assert_eq!(program.make(), Err(Error::LimitReached));
     assert_eq!(other.ask(MAKE, &[0, 0, 0, 1]), Err(wrong(0)));
     world.set_limit(3_000);
-    for number in 30..37 {
+    for number in 30..36 {
         let program = world.new_program(number, 1);
         for _ in 0..16 {
             program.make().unwrap();

@@ -2,11 +2,12 @@
 
 use protocol::memory::Access;
 use protocol::pipes::{FULL, MAX_PIPES, NO_READER, PIPE_SIZE};
-use protocol::streams::Direction;
+use protocol::streams::{Direction, WHOLE};
 use protocol::{Error, Failure};
+use runtime::questions::Wish;
 use runtime::root::{Mapping, Root, RootCalls};
 
-use crate::bytes::Bytes;
+use crate::bytes::{Bytes, in_64_bits};
 
 /// How many Pages the bytes of one pipe need.
 const PAGES: u64 = 16;
@@ -146,6 +147,35 @@ impl<C: RootCalls> Pipes<C> {
                 Direction::Read => pipe.bytes.is_empty() && pipe.has_writer,
                 _ => pipe.bytes.is_full() && pipe.has_reader,
             })
+    }
+
+    /// Returns how many bytes fit into the pipe of a stream for writing, or `None` if nobody can
+    /// read them.
+    pub(crate) fn room(&self, stream: u64) -> Option<usize> {
+        let (pipe, _) = self.find(stream).ok()?;
+        pipe.has_reader.then(|| pipe.bytes.room())
+    }
+
+    /// Returns whether somebody who has asked for this should hear that it is so. For writing, a
+    /// short text must fit as a whole.
+    pub(crate) fn is_ready(&self, stream: u64, wish: Wish) -> bool {
+        match wish {
+            Wish::Read => !self.must_wait(stream),
+            Wish::Write => self
+                .room(stream)
+                .is_none_or(|room| in_64_bits(room) >= WHOLE),
+        }
+    }
+
+    /// Returns whether the other stream of the pipe has no user any more.
+    pub(crate) fn is_other_end_gone(&self, stream: u64) -> bool {
+        self.find(stream).is_ok_and(|(pipe, direction)| {
+            !(if direction == Direction::Read {
+                pipe.has_writer
+            } else {
+                pipe.has_reader
+            })
+        })
     }
 
     /// Copies bytes from the pipe to the start of the buffer of a client, or from there into the

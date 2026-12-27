@@ -1,8 +1,8 @@
 //! Everything that can happen to one end of a pipe, and who hears of it at the other one.
 //!
 //! An end has no user any more when the last one closes it or ends, when its last admission is
-//! taken back or does not count, or when whoever has given that admission ends. Each of these is
-//! tried with a reader and with a writer that waits, and also without anybody who waits.
+//! taken back or does not count, or when one of the two programs of that admission ends. Each of
+//! these is tried with a reader and with a writer that waits, and also without anybody who waits.
 
 use protocol::Error;
 use runtime::stand_in::StandIn;
@@ -21,6 +21,10 @@ enum Way {
     /// The program that was admitted has never asked anything, and the creator calls
     /// `take_back`.
     TakenBack,
+    /// The program that was admitted ends without ever having asked anything.
+    NeverAsked,
+    /// The program that was admitted has ended before, so the admission never counts.
+    EndedBefore,
     /// The program that was admitted has never asked anything, and its creator ends.
     CreatorEnded,
     /// The admission is from a program that is not the creator. So it is gone with the first
@@ -28,15 +32,17 @@ enum Way {
     NotFromCreator,
     /// The same, and the first request fails.
     NotFromCreatorAndWrong,
-    /// The program that was admitted uses 32 streams already.
+    /// The program that was admitted uses 64 streams already.
     NoRoom,
 }
 
-const WAYS: [Way; 8] = [
+const WAYS: [Way; 10] = [
     Way::Closed,
     Way::ClosedByTool,
     Way::Ended,
     Way::TakenBack,
+    Way::NeverAsked,
+    Way::EndedBefore,
     Way::CreatorEnded,
     Way::NotFromCreator,
     Way::NotFromCreatorAndWrong,
@@ -66,10 +72,23 @@ fn let_go(world: &World<'_>, maker: &Program<'_, '_>, last: u64, way: Way, look:
         Way::TakenBack => {
             world.tool(maker, 50, &[last]);
             close();
-            // Its end alone changes nothing.
-            world.end(50);
             look();
             maker.take_back(50);
+        }
+        Way::NeverAsked => {
+            world.tool(maker, 50, &[last]);
+            close();
+            look();
+            world.end(50);
+            // "That is not needed, but does no harm."
+            maker.take_back(50);
+        }
+        Way::EndedBefore => {
+            world.program_of(maker.number, 50);
+            world.end(50);
+            assert_eq!(maker.let_in(last, 50), Ok(()));
+            look();
+            close();
         }
         Way::CreatorEnded => {
             world.tool(maker, 50, &[last]);
@@ -90,7 +109,7 @@ fn let_go(world: &World<'_>, maker: &Program<'_, '_>, last: u64, way: Way, look:
         }
         Way::NoRoom => {
             let tool = world.program_of(maker.number, 50);
-            for _ in 0..16 {
+            for _ in 0..32 {
                 tool.make().unwrap();
             }
             maker.let_in(last, 50).unwrap();
@@ -268,4 +287,53 @@ fn both_ends_can_go_at_the_same_time() {
     assert_eq!(requests.each_ref().map(count), [None, Some(Ok(0))]);
     world.end(32);
     assert_eq!(world.used(), 0);
+}
+
+/// Whoever has asked whether there is something to read hears of the end, however the last writer
+/// goes.
+#[test]
+fn a_question_is_answered_by_the_end() {
+    for way in WAYS {
+        let root = StandIn::root();
+        let world = World::new(&root);
+        let shell = world.shell();
+        let (reading, writing) = shell.make().unwrap();
+        let reader = world.tool(&shell, 31, &[reading]);
+        let notification = reader.listen();
+        let before = world.server.signals(notification);
+        assert_eq!(reader.ask(READY, &[reading, 3]), Ok([0; 4]));
+        let signals = || world.server.signals(notification) - before;
+        let look = || assert_eq!(signals(), 0, "{way:?}");
+        let_go(&world, &shell, writing, way, look);
+        assert_eq!(signals(), 1, "{way:?}");
+        assert_eq!(reader.ask(READY, &[reading, 3]), Ok([1, 1, 0, 0]));
+        reader.buffer();
+        assert_eq!(reader.ask(READ_NOW, &[reading, 9]), Ok([0; 4]), "{way:?}");
+        assert_eq!(signals(), 1, "nothing is left to say");
+    }
+}
+
+/// The same for somebody who has asked for room.
+#[test]
+fn a_question_is_answered_when_nobody_reads() {
+    for way in WAYS {
+        let root = StandIn::root();
+        let world = World::new(&root);
+        let shell = world.shell();
+        let (reading, writing) = shell.make().unwrap();
+        let writer = world.tool(&shell, 31, &[writing]);
+        let notification = writer.listen();
+        writer.put(writing, &pattern(1, SIZE));
+        let not_yet = Err(Error::NotYet);
+        assert_eq!(writer.ask(WRITE_NOW, &[writing, 5]), not_yet);
+        let before = world.server.signals(notification);
+        let signals = || world.server.signals(notification) - before;
+        let look = || assert_eq!(signals(), 0, "{way:?}");
+        let_go(&world, &shell, reading, way, look);
+        assert_eq!(signals(), 1, "{way:?}");
+        assert_eq!(writer.ask(READY, &[writing, 2]), Ok([2, 1, 0, 0]));
+        let no_reader = Err(own(NO_READER));
+        assert_eq!(writer.ask(WRITE_NOW, &[writing, 5]), no_reader, "{way:?}");
+        assert_eq!(signals(), 1, "nothing is left to say");
+    }
 }

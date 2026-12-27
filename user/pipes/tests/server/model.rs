@@ -40,6 +40,21 @@ pub enum Request {
     Kind {
         stream: u64,
     },
+    ReadNow {
+        stream: u64,
+        most: u64,
+    },
+    /// The bytes are in the buffer already.
+    WriteNow {
+        stream: u64,
+        count: u64,
+    },
+    Ready {
+        stream: u64,
+        direction: u64,
+    },
+    /// `listen` of the streams, with a Notification or without one.
+    Listen(bool),
     /// An operation that does not exist.
     Unknown(u64),
     /// The same request, but with the last word 1.
@@ -92,6 +107,21 @@ struct Admission {
     stream: u64,
 }
 
+/// Why a program gets a signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reason {
+    /// It has called `listen`.
+    Start,
+    /// Somebody has written.
+    Bytes,
+    /// Nobody can write any more, and nothing is left.
+    End,
+    /// 4,096 bytes are free.
+    Room,
+    /// Nobody can read any more.
+    NoReader,
+}
+
 /// All that the server has to know.
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -101,6 +131,8 @@ pub struct Model {
     creators: BTreeMap<u64, u64>,
     /// Those that have ended, but of which the server has not heard yet.
     ended: BTreeSet<u64>,
+    /// Those of which it has heard.
+    over: BTreeSet<u64>,
     /// Those with a buffer.
     buffers: BTreeSet<u64>,
     /// Program and stream.
@@ -111,6 +143,13 @@ pub struct Model {
     next: u64,
     /// The first one has waited longest.
     waiting: Vec<Waiting>,
+    /// The programs that have called `listen`.
+    listening: BTreeSet<u64>,
+    /// The questions that the server remembers: the program and the stream. A stream of a pipe has
+    /// one direction, so there can be only one question for each.
+    asked: BTreeSet<(u64, u64)>,
+    /// What programs should have heard since the last look.
+    signals: Vec<(u64, Reason)>,
 }
 
 impl Model {
@@ -119,12 +158,16 @@ impl Model {
             limit,
             creators: BTreeMap::new(),
             ended: BTreeSet::new(),
+            over: BTreeSet::new(),
             buffers: BTreeSet::new(),
             uses: BTreeSet::new(),
             admissions: Vec::new(),
             pipes: Vec::new(),
             next: 1,
             waiting: Vec::new(),
+            listening: BTreeSet::new(),
+            asked: BTreeSet::new(),
+            signals: Vec::new(),
         }
     }
 
@@ -137,6 +180,65 @@ impl Model {
         self.waiting
             .iter()
             .any(|waiting| waiting.program == program)
+    }
+
+    pub fn listens(&self, program: u64) -> bool {
+        self.listening.contains(&program)
+    }
+
+    /// Returns whether the server remembers any question of this program.
+    pub fn asks(&self, program: u64) -> bool {
+        self.asked.iter().any(|(asker, _)| *asker == program)
+    }
+
+    /// Returns whether it remembers one about this stream.
+    pub fn has_asked(&self, program: u64, stream: u64) -> bool {
+        self.asked.contains(&(program, stream))
+    }
+
+    /// Returns whether it remembers one of anybody about this stream.
+    pub fn has_question(&self, stream: u64) -> bool {
+        self.asked.iter().any(|(_, asked)| *asked == stream)
+    }
+
+    /// Returns whether an admission waits for this program.
+    pub fn is_admitted(&self, program: u64) -> bool {
+        self.admissions.iter().any(|one| one.program == program)
+    }
+
+    /// Returns whether the program has ended, whether or not the server has heard of it.
+    pub fn is_over(&self, program: u64) -> bool {
+        self.ended.contains(&program) || self.over.contains(&program)
+    }
+
+    /// Returns how many programs have ended of which the server has not heard yet.
+    pub fn unheard(&self) -> usize {
+        self.ended.len()
+    }
+
+    /// Returns the streams whose last user is an admission for a program that has ended, and
+    /// that has never used them. The server has not heard of it yet.
+    pub fn last_admissions(&self) -> Vec<u64> {
+        let lasts = |program: &u64| !self.ended.contains(program);
+        let mut streams: Vec<_> = self.admissions.iter().map(|one| one.stream).collect();
+        streams.sort_unstable();
+        streams.dedup();
+        streams.retain(|stream| {
+            let mut uses = self.uses.iter().filter(|(_, used)| used == stream);
+            let mut admissions = self.admissions.iter().filter(|one| one.stream == *stream);
+            uses.next().is_none() && admissions.all(|one| lasts(&one.by) && !lasts(&one.program))
+        });
+        streams
+    }
+
+    /// Returns whether somebody waits for something at this stream, or has asked about it.
+    pub fn is_awaited(&self, stream: u64) -> bool {
+        self.has_question(stream) || self.waiting.iter().any(|one| one.stream == stream)
+    }
+
+    /// Returns who should have got a signal since the last call, and why.
+    pub fn take_signals(&mut self) -> Vec<(u64, Reason)> {
+        std::mem::take(&mut self.signals)
     }
 
     pub fn has_buffer(&self, program: u64) -> bool {
@@ -189,6 +291,7 @@ impl Model {
             Err(error) => answers.push((program, Outcome::Error(error))),
         }
         self.settle(&mut answers);
+        self.signal();
         answers
     }
 
@@ -200,6 +303,8 @@ impl Model {
                 Request::Unknown(_) => Err(Error::UnknownOperation),
                 _ => Err(wrong(0)),
             },
+            Request::Ready { direction, .. } if !(1..=3).contains(direction) => Err(wrong(2)),
+            Request::Listen(false) => Err(wrong(5)),
             Request::Admit { program, .. } if *program == 0 || *program >= 1 << 48 => Err(wrong(2)),
             _ => Ok(()),
         }
@@ -220,8 +325,8 @@ impl Model {
         mine.sort_by_key(|admission| admission.stream);
         for admission in mine {
             let is_right = self.creators.get(&program) == Some(&admission.by);
-            // "If it is a user of 32 streams, the server forgets the admission."
-            if is_right && self.streams_of(program).len() < 32 {
+            // "If it is a user of 64 streams, the server forgets the admission."
+            if is_right && self.streams_of(program).len() < 64 {
                 self.uses.insert((program, admission.stream));
             }
         }
@@ -244,7 +349,7 @@ impl Model {
     ) -> Result<Option<Outcome>, Error> {
         Ok(Some(match *request {
             Request::Describe(14) => Outcome::Words([14, 1, 0, 0]),
-            Request::Describe(protocol) => Outcome::Words([protocol, 2, 0, 0]),
+            Request::Describe(protocol) => Outcome::Words([protocol, 3, 0, 0]),
             Request::Buffer(_) => {
                 if !self.has_buffer(program) {
                     if self.used() + PAGES > self.limit {
@@ -255,7 +360,7 @@ impl Model {
                 Outcome::Buffer
             }
             Request::Make => {
-                if self.streams_of(program).len() > 30 || self.pipes.len() >= 128 {
+                if self.streams_of(program).len() > 62 || self.pipes.len() >= 128 {
                     return Err(Error::LimitReached);
                 }
                 if self.used() + PAGES > self.limit {
@@ -284,6 +389,8 @@ impl Model {
                 if !self.uses.remove(&(program, stream)) {
                     return Err(Error::NotFound);
                 }
+                // "A question is forgotten [...] when the program closes the stream."
+                self.asked.remove(&(program, stream));
                 self.remove_pipes();
                 DONE
             }
@@ -303,10 +410,15 @@ impl Model {
                 // "Admitting the same program twice changes nothing."
                 if !self.admissions.contains(&admission) {
                     let own = self.admissions.iter().filter(|one| one.by == program);
-                    if own.count() >= 64 {
+                    if own.count() >= 256 {
                         return Err(Error::LimitReached);
                     }
-                    self.admissions.push(admission);
+                    // "This also succeeds if there is no such program [...]. Then the server keeps
+                    // nothing." If others wait for the same program, it hears of the end anyway,
+                    // and forgets all of them then.
+                    if !self.is_over(other) || self.is_admitted(other) {
+                        self.admissions.push(admission);
+                    }
                 }
                 DONE
             }
@@ -321,8 +433,96 @@ impl Model {
                 let direction = if self.is_for_reading(stream) { 1 } else { 2 };
                 Outcome::Words([3, direction, 0, 0])
             }
+            Request::ReadNow { stream, most } => {
+                self.check_bytes(program, stream, most, true)?;
+                let outcome = self.attempt(stream, &What::Read(most as usize));
+                return self.or_not_yet(program, stream, outcome);
+            }
+            Request::WriteNow { stream, count } => {
+                self.check_bytes(program, stream, count, false)?;
+                // "`write_now` with up to 4,096 bytes into a pipe takes all of them or none."
+                let has_room = count > 4_096 || self.room(stream) >= count;
+                let what = What::Write(buffer[..count as usize].to_vec());
+                let can_fail = !self.has_user(stream - 1);
+                let outcome = (has_room || can_fail).then(|| self.attempt(stream, &what));
+                return self.or_not_yet(program, stream, outcome.flatten());
+            }
+            Request::Ready { stream, direction } => {
+                self.check_use(program, stream)?;
+                let own = if self.is_for_reading(stream) { 1 } else { 2 };
+                // The numbers of both ends follow each other.
+                let other = if own == 1 { stream + 1 } else { stream - 1 };
+                let is_asked = direction & own != 0;
+                let is_ready = is_asked && self.why_ready(stream).is_some();
+                // "What the program has asked for and what is not ready is remembered."
+                if is_asked && !is_ready {
+                    self.remember(program, stream);
+                }
+                let ready = if is_ready { own } else { 0 };
+                Outcome::Words([ready, u64::from(!self.has_user(other)), 0, 0])
+            }
+            Request::Listen(_) => {
+                self.listening.insert(program);
+                self.signals.push((program, Reason::Start));
+                DONE
+            }
             Request::Unknown(_) | Request::Spoiled(_) => unreachable!("`check` has refused it"),
         }))
+    }
+
+    /// "If the server would let the program wait, the answer is `NotYet`", and the question is
+    /// remembered.
+    fn or_not_yet(
+        &mut self,
+        program: u64,
+        stream: u64,
+        outcome: Option<Outcome>,
+    ) -> Result<Option<Outcome>, Error> {
+        if outcome.is_none() {
+            self.remember(program, stream);
+            return Err(Error::NotYet);
+        }
+        Ok(outcome)
+    }
+
+    /// "Without `listen`, nothing is remembered."
+    fn remember(&mut self, program: u64, stream: u64) {
+        if self.listening.contains(&program) {
+            self.asked.insert((program, stream));
+        }
+    }
+
+    /// Returns how many bytes are free in the pipe of a stream.
+    fn room(&self, stream: u64) -> u64 {
+        let mut pipes = self.pipes.iter();
+        let pipe = pipes.find(|pipe| [pipe.reading, pipe.writing].contains(&stream));
+        SIZE - pipe.unwrap().bytes.len() as u64
+    }
+
+    /// Returns why a stream is ready for what it is made for, or `None` if it is not.
+    fn why_ready(&self, stream: u64) -> Option<Reason> {
+        if self.is_for_reading(stream) {
+            if self.room(stream) < SIZE {
+                Some(Reason::Bytes)
+            } else {
+                (!self.has_user(stream + 1)).then_some(Reason::End)
+            }
+        } else if self.has_user(stream - 1) {
+            (self.room(stream) >= 4_096).then_some(Reason::Room)
+        } else {
+            Some(Reason::NoReader)
+        }
+    }
+
+    /// The server "signals once as soon as the answer would be another one", and forgets the
+    /// question.
+    fn signal(&mut self) {
+        for (program, stream) in self.asked.clone() {
+            if let Some(reason) = self.why_ready(stream) {
+                self.asked.remove(&(program, stream));
+                self.signals.push((program, reason));
+            }
+        }
     }
 
     fn check_use(&self, program: u64, stream: u64) -> Result<(), Error> {
@@ -426,15 +626,20 @@ impl Model {
     /// The server hears of all that have ended. Returns who gets an answer now.
     pub fn hear(&mut self) -> Vec<(u64, Outcome)> {
         for program in std::mem::take(&mut self.ended) {
-            // "A program that never uses its stream keeps its admission, also after its end."
+            self.over.insert(program);
             self.waiting.retain(|waiting| waiting.program != program);
             self.uses.retain(|(user, _)| *user != program);
+            self.listening.remove(&program);
+            self.asked.retain(|(asker, _)| *asker != program);
             self.buffers.remove(&program);
-            self.admissions.retain(|one| one.by != program);
+            // "It ends with that program, and with the one that is admitted."
+            self.admissions
+                .retain(|one| ![one.by, one.program].contains(&program));
         }
         self.remove_pipes();
         let mut answers = Vec::new();
         self.settle(&mut answers);
+        self.signal();
         answers
     }
 }

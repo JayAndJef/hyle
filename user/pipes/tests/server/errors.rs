@@ -11,7 +11,7 @@ fn both_protocols_say_who_they_are() {
     let world = World::new(&root);
     let program = world.program(31);
     assert_eq!(program.ask(0xe_0000, &[]), Ok([14, 1, 0, 0]));
-    assert_eq!(program.ask(0x5_0000, &[]), Ok([5, 2, 0, 0]));
+    assert_eq!(program.ask(0x5_0000, &[]), Ok([5, 3, 0, 0]));
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn other_operations_are_unknown() {
         0xe_000f,
         0xe_0011,
         0x5_0002,
-        0x5_0016,
+        0x5_001a,
         0x6_0010,
         0x1_000e_0010,
         u64::MAX,
@@ -67,6 +67,10 @@ fn unused_words_must_be_0() {
         (ADMIT, 2),
         (TAKE_BACK, 1),
         (KIND, 1),
+        (READ_NOW, 2),
+        (WRITE_NOW, 2),
+        (READY, 2),
+        (LISTEN, 0),
     ];
     for (label, used) in requests {
         for place in used..4 {
@@ -86,7 +90,12 @@ fn the_first_error_of_read_and_write_counts() {
     let world = World::new(&root);
     let program = world.program(31);
     let (reading, writing) = program.make().unwrap();
-    for (label, wrong_stream) in [(READ, writing), (WRITE, reading)] {
+    for (label, wrong_stream) in [
+        (READ, writing),
+        (WRITE, reading),
+        (READ_NOW, writing),
+        (WRITE_NOW, reading),
+    ] {
         let fresh = world.program(32 + label);
         // 1: no buffer.
         for words in [
@@ -172,22 +181,22 @@ fn take_back_has_no_other_errors() {
 }
 
 #[test]
-fn a_program_can_use_32_streams() {
+fn a_program_can_use_64_streams() {
     let root = StandIn::root();
     let world = World::new(&root);
     let shell = world.shell();
     let mut last = (0, 0);
-    for pipe in 0..16 {
+    for pipe in 0..32 {
         last = shell.make().unwrap();
         // Numbers start at 1, and none comes twice.
         assert_eq!(last, (2 * pipe + 1, 2 * pipe + 2));
     }
     assert_eq!(shell.make(), Err(Error::LimitReached));
-    // With 31 streams, there is still no room for two.
+    // With 63 streams, there is still no room for two.
     shell.close(last.0).unwrap();
     assert_eq!(shell.make(), Err(Error::LimitReached));
     shell.close(last.1).unwrap();
-    assert_eq!(shell.make(), Ok((33, 34)));
+    assert_eq!(shell.make(), Ok((65, 66)));
 }
 
 #[test]
@@ -215,9 +224,9 @@ fn there_can_be_128_pipes() {
 #[test]
 fn a_limit_counts_before_missing_memory() {
     let root = StandIn::root();
-    let world = World::with_limit(&root, OWN_PAGES + 16 * PAGES);
+    let world = World::with_limit(&root, OWN_PAGES + 32 * PAGES);
     let shell = world.shell();
-    for _ in 0..16 {
+    for _ in 0..32 {
         shell.make().unwrap();
     }
     assert_eq!(shell.make(), Err(Error::LimitReached));
@@ -225,19 +234,19 @@ fn a_limit_counts_before_missing_memory() {
 }
 
 #[test]
-fn a_program_can_have_64_admissions_waiting() {
+fn a_program_can_have_256_admissions_waiting() {
     let root = StandIn::root();
     let world = World::new(&root);
     let shell = world.shell();
     let (reading, writing) = shell.make().unwrap();
-    for program in 100..132 {
+    for program in 100..228 {
         shell.let_in(reading, program).unwrap();
         shell.let_in(writing, program).unwrap();
     }
-    assert_eq!(shell.let_in(reading, 132), Err(Error::LimitReached));
-    assert_eq!(shell.let_in(99, 132), Err(Error::NotFound));
+    assert_eq!(shell.let_in(reading, 228), Err(Error::LimitReached));
+    assert_eq!(shell.let_in(99, 228), Err(Error::NotFound));
     // The same again changes nothing.
     assert_eq!(shell.let_in(reading, 100), Ok(()));
     shell.take_back(100);
-    assert_eq!(shell.let_in(reading, 132), Ok(()));
+    assert_eq!(shell.let_in(reading, 228), Ok(()));
 }

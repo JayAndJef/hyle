@@ -6,7 +6,7 @@ use runtime::stand_in::StandIn;
 use crate::common::*;
 
 /// Every operation, with how many words it uses.
-const OPERATIONS: [(u64, usize); 11] = [
+const OPERATIONS: [(u64, usize); 15] = [
     (DESCRIBE_STREAMS, 0),
     (BUFFER_OF_STREAMS, 0),
     (READ, 2),
@@ -15,6 +15,10 @@ const OPERATIONS: [(u64, usize); 11] = [
     (ADMIT, 2),
     (TAKE_BACK, 1),
     (KIND, 1),
+    (READ_NOW, 2),
+    (WRITE_NOW, 2),
+    (READY, 2),
+    (LISTEN, 0),
     (DESCRIBE, 0),
     (BUFFER, 0),
     (MAKE, 0),
@@ -25,7 +29,7 @@ fn describe_names_both_protocols() {
     let root = StandIn::root();
     let world = World::new(&root);
     let program = world.new_program(20, 1);
-    assert_eq!(program.ask(DESCRIBE_STREAMS, &[]), Ok([5, 2, 0, 0]));
+    assert_eq!(program.ask(DESCRIBE_STREAMS, &[]), Ok([5, 3, 0, 0]));
     assert_eq!(program.ask(DESCRIBE, &[]), Ok([14, 1, 0, 0]));
 }
 
@@ -65,7 +69,7 @@ fn operations_that_do_not_exist_are_unknown() {
     let program = world.new_program(20, 1);
     let mut labels = vec![0, 1, 16, 0xfa17, 0x4_0010, 0x6_0010, 0x7_0010, 0xf_0010];
     labels.extend((2..16).flat_map(|number| [0x5_0000 + number, 0xe_0000 + number]));
-    labels.extend([0x5_0016, 0x5_ffff, 0xe_0011, 0xe_0015, 0xe_ffff]);
+    labels.extend([0x5_001a, 0x5_ffff, 0xe_0011, 0xe_0015, 0xe_ffff]);
     labels.extend([READ, MAKE].map(|label| label + (1 << 32)));
     labels.extend([1 << 63 | DESCRIBE, u64::MAX]);
     for label in labels {
@@ -102,7 +106,7 @@ fn read_and_write_need_a_buffer_first() {
     let world = World::new(&root);
     let program = world.new_program(20, 1);
     let (reading, writing) = program.make().unwrap();
-    for label in [READ, WRITE] {
+    for label in [READ, WRITE, READ_NOW, WRITE_NOW] {
         for stream in [reading, writing, 0, 999] {
             for count in [0, 1, 65_536, 65_537, u64::MAX] {
                 let result = program.ask(label, &[stream, count]);
@@ -122,7 +126,7 @@ fn a_wrong_number_of_bytes_counts_before_the_stream() {
     let (reading, writing) = program.make().unwrap();
     let (closed, without_reader) = program.make().unwrap();
     program.close(closed).unwrap();
-    for label in [READ, WRITE] {
+    for label in [READ, WRITE, READ_NOW, WRITE_NOW] {
         for stream in [reading, writing, closed, without_reader, 0, u64::MAX] {
             for count in [0, 65_537, 1 << 32, u64::MAX] {
                 let result = program.ask(label, &[stream, count]);
@@ -152,7 +156,16 @@ fn who_is_no_user_gets_not_found() {
     let (closed, _) = other.make().unwrap();
     other.close(closed).unwrap();
     for stream in [reading, writing, closed, 0, 999, u64::MAX] {
-        for (label, second) in [(READ, 1), (WRITE, 1), (CLOSE, 0), (ADMIT, 30), (KIND, 0)] {
+        for (label, second) in [
+            (READ, 1),
+            (WRITE, 1),
+            (CLOSE, 0),
+            (ADMIT, 30),
+            (KIND, 0),
+            (READ_NOW, 1),
+            (WRITE_NOW, 1),
+            (READY, 3),
+        ] {
             let result = other.ask(label, &[stream, second]);
             assert_eq!(result, Err(Error::NotFound), "{label:#x} {stream}");
         }
@@ -205,18 +218,21 @@ fn let_in_checks_the_program_then_the_stream_then_the_limit() {
     let root = StandIn::root();
     let world = World::new(&root);
     let program = world.new_program(20, 1);
-    let (reading, _) = program.make().unwrap();
+    let streams = world.many_streams(&program, 4);
+    let reading = streams[0];
     let bad = [0, 20, LAST_PROGRAM + 1, u64::MAX];
     for number in bad {
         assert_eq!(program.let_in(reading, number), Err(wrong(2)));
         assert_eq!(program.let_in(999, number), Err(wrong(2)));
     }
     assert_eq!(program.let_in(reading, LAST_PROGRAM), Ok(()));
-    for number in 100..163 {
-        program.let_in(reading, number).unwrap();
+    for stream in &streams[..3] {
+        for number in 100..185 {
+            program.let_in(*stream, number).unwrap();
+        }
     }
-    assert_eq!(program.let_in(reading, 163), Err(Error::LimitReached));
-    assert_eq!(program.let_in(999, 163), Err(Error::NotFound));
+    assert_eq!(program.let_in(reading, 185), Err(Error::LimitReached));
+    assert_eq!(program.let_in(999, 185), Err(Error::NotFound));
     for number in bad {
         assert_eq!(program.let_in(reading, number), Err(wrong(2)));
         assert_eq!(program.let_in(999, number), Err(wrong(2)));

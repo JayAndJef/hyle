@@ -33,7 +33,7 @@ fn the_shell_runs_ls_and_cat() {
     shell.take_back(32);
 }
 
-/// `sleep 1 | cat`: the first program never uses its stream.
+/// `sleep 1 | cat`: the first program never uses its stream, and its end is the end of the pipe.
 #[test]
 fn the_shell_runs_sleep_and_cat() {
     let root = StandIn::root();
@@ -46,10 +46,10 @@ fn the_shell_runs_sleep_and_cat() {
     shell.close(writing).unwrap();
 
     let request = cat.read(reading, 100);
-    world.end(31);
     assert_eq!(count(&request), None);
-    shell.take_back(31);
+    world.end(31);
     assert_eq!(count(&request), Some(Ok(0)));
+    shell.take_back(31);
 }
 
 /// The example of `docs/design/pipes.md`.

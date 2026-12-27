@@ -6,6 +6,7 @@
     reason = "a test fails by panicking"
 )]
 
+use abi::SlotName;
 use pipes::{PipeServer, REPLIES};
 use protocol::memory::Limit;
 use protocol::{Argument, Error, Failure, Message, ProgramNumber, TypedAnswer, TypedRequest};
@@ -40,6 +41,10 @@ pub const CLOSE: u64 = 0x5_0012;
 pub const ADMIT: u64 = 0x5_0013;
 pub const TAKE_BACK: u64 = 0x5_0014;
 pub const KIND: u64 = 0x5_0015;
+pub const READ_NOW: u64 = 0x5_0016;
+pub const WRITE_NOW: u64 = 0x5_0017;
+pub const READY: u64 = 0x5_0018;
+pub const LISTEN: u64 = 0x5_0019;
 pub const DESCRIBE: u64 = 0xe_0000;
 pub const BUFFER: u64 = 0xe_0001;
 pub const MAKE: u64 = 0xe_0010;
@@ -176,6 +181,17 @@ impl<'a> World<'a> {
         (reader, writer, reading, writing)
     }
 
+    /// Lets a program make so many streams, which must be an even number. Returns them, the
+    /// one for reading first.
+    pub fn many_streams(&self, maker: &Program<'_, 'a>, count: usize) -> Vec<u64> {
+        let mut streams = Vec::new();
+        while streams.len() < count {
+            let (reading, writing) = maker.make().unwrap();
+            streams.extend([reading, writing]);
+        }
+        streams
+    }
+
     /// Ends a program. The server has not heard of it yet.
     pub fn end_silently(&self, number: u64) {
         self.server.client(number).end();
@@ -294,6 +310,54 @@ impl<'w, 'a> Program<'w, 'a> {
         Waiter {
             pending: self.world.server.client(self.number).begin(request),
         }
+    }
+
+    /// Calls `listen` with a new Notification, and returns it.
+    pub fn listen(&self) -> SlotName {
+        let notification = self.world.server.notification();
+        assert_eq!(self.listen_at(Some(notification)), Ok([0; 4]));
+        notification
+    }
+
+    /// Calls `listen` with this capability.
+    pub fn listen_at(&self, capability: Option<SlotName>) -> Words {
+        let request = Raw(Message {
+            label: LISTEN,
+            words: [0; 4],
+            capability,
+        });
+        let pending = self.world.server.client(self.number).begin(request);
+        let result = Waiter { pending }.result();
+        result.expect("`listen` never waits")
+    }
+
+    /// Reads without waiting. The answer can be `NotYet`.
+    pub fn read_now(&self, stream: u64, most: usize) -> Result<Vec<u8>, Error> {
+        let [count, 0, 0, 0] = self.ask(READ_NOW, &[stream, most as u64])? else {
+            panic!("words that are not used");
+        };
+        let bytes = self.get(usize::try_from(count).unwrap());
+        assert!(bytes.len() <= most);
+        Ok(bytes)
+    }
+
+    /// Writes without waiting. Returns how many bytes the server has taken, at least one.
+    pub fn write_now(&self, stream: u64, bytes: &[u8]) -> Result<usize, Error> {
+        let count = self.put(bytes);
+        let [taken, 0, 0, 0] = self.ask(WRITE_NOW, &[stream, count])? else {
+            panic!("words that are not used");
+        };
+        let taken = usize::try_from(taken).unwrap();
+        assert!((1..=bytes.len()).contains(&taken));
+        Ok(taken)
+    }
+
+    /// Returns the two words that `ready` answers.
+    pub fn ready(&self, stream: u64, direction: u64) -> Result<(u64, u64), Error> {
+        let [ready, is_gone, 0, 0] = self.ask(READY, &[stream, direction])? else {
+            panic!("words that are not used");
+        };
+        Ok((ready, is_gone))
     }
 
     /// Sends a request that must not wait. Returns all four words of the answer.
