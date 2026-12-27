@@ -16,7 +16,12 @@ protocol = { path = "../../crates/protocol" }
 runtime = { path = "../runtime", features = ["heap"] }
 
 [dev-dependencies]
+clock = { path = "../clock" }
+files = { path = "../files" }
+pipes = { path = "../pipes" }
 proptest = { version = "1", default-features = false, features = ["std"] }
+runtime = { path = "../runtime", features = ["stand-in"] }
+terminal = { path = "../terminal" }
 
 [lints]
 workspace = true

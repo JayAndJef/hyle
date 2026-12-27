@@ -200,6 +200,19 @@ impl<C: RootCalls> Link<C> {
         Ok(result)
     }
 
+    /// Returns the server at the other end. `None` if it has ended, or if nobody has asked it
+    /// for anything yet.
+    pub fn server(&self) -> Option<ProgramNumber> {
+        let server = self.server.get()?;
+        // The slot becomes empty when the server ends.
+        (!{ self.root.calls() }.is_empty(self.slot)).then_some(server)
+    }
+
+    /// Returns whether there was a server that has ended.
+    pub fn has_ended(&self) -> bool {
+        self.server.get().is_some() && self.server().is_none()
+    }
+
     /// Returns whether there is a buffer.
     fn has_buffer(&self) -> bool {
         self.buffer.get().is_some() || self.spare.borrow().is_some()

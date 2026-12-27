@@ -227,6 +227,7 @@ fn copy<C: RootCalls, M: Machine>(layer: &RefCell<Layer<C, M>>) -> Answer {
         (layer.root, layer.machine)
     };
     let error = |failure| About::NewProgram.errno(failure);
+    { layer.borrow_mut() }.look_for_unknown()?;
     // From here on, no memory may be mapped or given back until the copy is complete.
     let (program, mut next) = root.copy(None).map_err(error)?;
     while let Some(address) = next {
@@ -548,6 +549,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         if wish.flags & SCHEDULE != 0 {
             return Err(Errno::ENOSYS);
         }
+        self.look_for_unknown()?;
         // While the new program is prepared, the table and the folder are those of it.
         let own = self.table.clone();
         let result = self.prepare(caller, &wish);
@@ -767,6 +769,20 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         if copies {
             let allowed = self.root.allow_copies(program);
             allowed.map_err(|failure| About::NewProgram.errno(failure))?;
+        }
+        Ok(())
+    }
+
+    /// Finds out whether there are children of which the layer does not know, before the first one
+    /// of which it does. It has them only after `exec`.
+    fn look_for_unknown(&mut self) -> Result<(), Errno> {
+        if self.has_unknown && self.children.is_empty() {
+            let found = self.root.wait_now(None, true);
+            if found == Err(Error::NotFound.into()) {
+                self.has_unknown = false;
+            } else {
+                found.map_err(|failure| About::Program.errno(failure))?;
+            }
         }
         Ok(())
     }

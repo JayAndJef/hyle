@@ -22,6 +22,8 @@ use crate::system::Person;
 
 /// The C library. All others need it.
 const LIBRARY: &str = "musl";
+/// The folder of a port with its source, if that is a submodule.
+const MODULE: &str = "src";
 /// A file in a folder of `ports/` with the names of others, whose libraries it uses.
 const NEEDS: &str = "needs";
 /// The folder in which a finished program puts what is only for others that need it.
@@ -203,6 +205,9 @@ fn build_port(port: &str, tools: u64) -> Result {
     for path in inside(&recipe)?.iter().filter(|path| path.is_file()) {
         (name_of(path), read(path)?).hash(&mut hash);
     }
+    if recipe.join(MODULE).exists() {
+        commit_of(port)?.hash(&mut hash);
+    }
     let stamp = hash.finish().to_string();
     if stamp_of(port).as_ref() == Some(&stamp) {
         return Ok(());
@@ -228,6 +233,14 @@ fn build_port(port: &str, tools: u64) -> Result {
         &format!("unix-{port}"),
         &mut in_a_box(&recipe, &source, &out, &needs),
     )?;
+    // Later steps follow these names outside of the box, where a link could lead anywhere.
+    for name in [FOR_OTHERS, "usr", "bin"] {
+        if out.join(name).is_symlink() {
+            return Err(format!(
+                "{port} has made a link instead of the folder {name}"
+            ));
+        }
+    }
     if port != LIBRARY {
         finish_all(&out)?;
     }
@@ -310,22 +323,46 @@ fn unpack(port: &str, recipe: &Path, folder: &Path) -> Result {
     let log = format!("unix-{port}");
     let archive = if recipe.join("source").exists() {
         fetch(port, &recipe.join("source"))?
-    } else if !recipe.join("src").exists() {
+    } else if !recipe.join(MODULE).exists() {
         return Ok(());
     } else {
-        let module = format!("ports/{port}/src");
-        if !recipe.join("src/.git").exists() {
+        let module = format!("ports/{port}/{MODULE}");
+        let commit = commit_of(port)?;
+        if !recipe.join(MODULE).join(".git").exists() {
             let mut update = command("git", &["submodule", "update", "--init", "--depth", "1"]);
             logged(&log, update.arg("--").arg(&module))?;
+        }
+        // After an update of this repository, the submodule can still have the last version. What
+        // is checked out there stays as it is.
+        let object = format!("{commit}^{{commit}}");
+        let mut look = command("git", &["-C", &module, "cat-file", "-e", &object]);
+        if logged(&log, &mut look).is_err() {
+            let fetch = ["-C", &module, "fetch", "--depth", "1", "origin", &commit];
+            logged(&log, &mut command("git", &fetch))?;
         }
         // Only what belongs to the version, and nothing that somebody has left there.
         let archive = work_dir()?.join(format!("{port}.tar"));
         let mut pack = command("git", &["-C", &module, "archive", "--prefix=src/"]);
-        logged(&log, pack.arg("--output").arg(&archive).arg("HEAD"))?;
+        logged(&log, pack.arg("--output").arg(&archive).arg(&commit))?;
         archive
     };
     let mut tar = command("tar", &["--extract", "--strip-components=1", "--file"]);
     logged(&log, tar.arg(&archive).arg("--directory").arg(folder))
+}
+
+/// Returns the commit of the submodule of a port, as this repository names it.
+fn commit_of(port: &str) -> Result<String> {
+    let module = format!("ports/{port}/{MODULE}");
+    let list = ["ls-files", "--stage", "--", &module];
+    let output = command("git", &list).output();
+    let output = output.map_err(|error| format!("cannot start git: {error}"))?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    // The kind for a submodule, the commit, 0 and the path.
+    let mut words = text.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("160000"), Some(commit)) => Ok(commit.to_owned()),
+        _ => Err(format!("{module} is no submodule")),
+    }
 }
 
 /// Downloads an archive into `vendor/`, unless it is there, and checks its SHA-256.

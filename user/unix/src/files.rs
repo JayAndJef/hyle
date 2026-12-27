@@ -17,7 +17,7 @@ use crate::caller::Caller;
 use crate::errno::{About, Answer, Errno};
 use crate::layer::{Layer, Machine};
 use crate::numbers::{file, request};
-use crate::path::{self, Own, Target, check_new_name, find, is_fixed, join};
+use crate::path::{self, Own, Target, check_new_name, find, is_fixed, join, needs_links};
 use crate::table::{Description, Folder, Listed, Object, Open};
 use crate::time::{BILLION, Timespec};
 
@@ -26,6 +26,15 @@ pub const USER: u32 = 1000;
 
 /// The largest request that the file server takes. Programs use it as the size of their buffers.
 const BLOCK: i64 = 262_144;
+
+/// Which links [`Layer::follow`] replaces by their targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Followed {
+    /// Those that have `..` somewhere behind them.
+    BeforeParents,
+    /// All.
+    All,
+}
 
 /// How many links a path can lead through, as at the file server.
 const MAX_LINKS: u32 = 40;
@@ -212,13 +221,18 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         let Ok(name) = service() else {
             return Err(gone);
         };
-        match work(Files::new(self.links.get(name)?)) {
-            Err(failure) if failure == gone => {}
-            result => return result,
+        let mut result = work(Files::new(self.links.get(name)?));
+        if result.as_ref().err() == Some(&gone) {
+            self.links.reset(name);
+            self.table.lose(name);
+            result = work(Files::new(self.links.get(name)?));
         }
-        self.links.reset(name);
-        self.table.lose(name);
-        work(Files::new(self.links.get(name)?))
+        // Then it is the server that does not exist, and not the file.
+        let is_missing = result.as_ref().err() == Some(&Error::NotFound.into());
+        if is_missing && self.links.get(name)?.server().is_none() {
+            return Err(gone);
+        }
+        result
     }
 
     /// Returns the folder at which a path begins. `None` for the current one.
@@ -233,14 +247,33 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     }
 
     /// Finds out where a path leads.
-    pub(crate) fn target(&self, folder: u64, path: &[u8]) -> Result<Target, Errno> {
+    pub(crate) fn target(&mut self, folder: u64, path: &[u8]) -> Result<Target, Errno> {
         // A path from the top needs no folder, so that one may be anything.
         let base = if path.starts_with(b"/") {
             None
         } else {
             self.base(folder)?
         };
-        find(base, path)
+        let text = path::check(path)?;
+        if !needs_links(base, text) {
+            return find(base, path);
+        }
+        let begun = base.map_or_else(|| String::from(text), |base| join(base, text));
+        let whole = self.whole_path(&begun)?;
+        let mut whole = self.follow(whole, Followed::BeforeParents)?;
+        if text.ends_with('/') || text.ends_with("/.") {
+            whole.push('/');
+        }
+        find(None, whole.as_bytes())
+    }
+
+    /// Looks whether a path leads through a link to `/dev`, after the file server has not found it.
+    /// Returns what it means there.
+    fn behind_links(&mut self, path: &str) -> Option<Target> {
+        let whole = self.whole_path(path).ok()?;
+        let whole = self.follow(whole, Followed::All).ok()?;
+        let target = find(None, whole.as_bytes()).ok()?;
+        (!matches!(target, Target::File(_))).then_some(target)
     }
 
     /// Returns a path from the top of the tree.
@@ -254,10 +287,8 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     }
 
     /// Returns a path from the top without `..`, by looking where it leads.
-    ///
-    /// `rm -r` opens `a/b/..`, removes `b`, and goes on with what it has opened.
-    fn without_parents(&mut self, path: String) -> Result<String, Errno> {
-        if !path.split('/').any(|part| part == "..") {
+    fn follow(&mut self, path: String, which: Followed) -> Result<String, Errno> {
+        if which == Followed::BeforeParents && !path.split('/').any(|part| part == "..") {
             return Ok(path);
         }
         let mut done = String::new();
@@ -274,9 +305,10 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
                 _ => {}
             }
             let next = join(&done, &part);
-            // Only before `..` does it matter whether this is a link.
-            let matters = rest.iter().any(|part| part == "..");
-            if !matters || self.details(&next, false)?.thing != Thing::Link {
+            // The file server does not know `/dev`, which has no links.
+            let is_own = next == "/dev" || next.starts_with("/dev/");
+            let matters = which == Followed::All || rest.iter().any(|part| part == "..");
+            if is_own || !matters || self.details(&next, false)?.thing != Thing::Link {
                 done = next;
                 continue;
             }
@@ -361,34 +393,55 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
     /// `newfstatat` and its relatives.
     fn stat(&mut self, caller: Caller, [folder, path, to, flags]: [u64; 4]) -> Answer {
         let path = caller.text(path);
+        if flags & !(file::AT_NO_LINK | file::AT_EMPTY | file::AT_NO_MOUNT) != 0 {
+            return Err(Errno::EINVAL);
+        }
         let stat = if path.is_empty() && flags & file::AT_EMPTY != 0 {
             self.stat_of(folder)?
         } else {
-            match self.target(folder, path)? {
-                Target::Nothing => return Err(Errno::ENOENT),
-                Target::File(path) => {
-                    let follow = flags & file::AT_NO_LINK == 0;
-                    Stat::of_file(&self.details(&path, follow)?)
-                }
-                Target::Own(Own::Descriptor(number)) => self.stat_of(number.into())?,
-                Target::Own(Own::Terminal) => {
-                    let terminal = self.terminal.ok_or(Errno::ENXIO)?;
-                    let number = terminal_number(terminal);
-                    Stat::of_other(3, number, mode(file::IS_DEVICE, 0o620))
-                }
-                Target::Own(own) => Stat::of_own(own).ok_or(Errno::EIO)?,
-            }
+            let target = self.target(folder, path)?;
+            self.stat_target(target, flags & file::AT_NO_LINK == 0)?
         };
         caller.write(to, stat);
         Ok(0)
     }
 
+    /// Returns what `stat` says about what a path leads to.
+    fn stat_target(&mut self, target: Target, follow: bool) -> Result<Stat, Errno> {
+        match target {
+            Target::Nothing => Err(Errno::ENOENT),
+            Target::File(path) => match self.details(&path, follow) {
+                Err(Errno::ENOENT) => match self.behind_links(&path) {
+                    Some(target) => self.stat_target(target, follow),
+                    None => Err(Errno::ENOENT),
+                },
+                details => Ok(Stat::of_file(&details?)),
+            },
+            Target::Own(Own::Descriptor(number)) => self.stat_of(number.into()),
+            Target::Own(Own::Terminal) => {
+                let terminal = self.terminal.ok_or(Errno::ENXIO)?;
+                let number = terminal_number(terminal);
+                Ok(Stat::of_other(3, number, mode(file::IS_DEVICE, 0o620)))
+            }
+            Target::Own(own) => Stat::of_own(own).ok_or(Errno::EIO),
+        }
+    }
+
     /// `faccessat`. All rights but that to change something are always there.
     fn access(&mut self, caller: Caller, [folder, path, wanted, flags]: [u64; 4]) -> Answer {
-        if wanted > 7 {
+        let known = file::AT_NO_LINK | file::AT_EMPTY | file::AT_REAL_USER;
+        if wanted > 7 || flags & !known != 0 {
             return Err(Errno::EINVAL);
         }
-        let path = match self.target(folder, caller.text(path))? {
+        let follow = flags & file::AT_NO_LINK == 0;
+        let mut target = self.target(folder, caller.text(path))?;
+        if let Target::File(path) = &target
+            && self.details(path, follow) == Err(Errno::ENOENT)
+            && let Some(other) = self.behind_links(path)
+        {
+            target = other;
+        }
+        let path = match target {
             Target::Nothing => return Err(Errno::ENOENT),
             Target::File(path) => path,
             Target::Own(Own::Folder) if wanted & 2 != 0 => return Err(Errno::EROFS),
@@ -398,7 +451,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             }
             Target::Own(_) => return Ok(0),
         };
-        let details = self.details(&path, flags & file::AT_NO_LINK == 0)?;
+        let details = self.details(&path, follow)?;
         if wanted & 2 == 0 || details.may_change {
             return Ok(0);
         }
@@ -453,7 +506,6 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             Errno::ENOENT if is_wrong_name => Errno::EILSEQ,
             errno => errno,
         })?;
-        let ends_at_exec = flags & file::CLOSE_AT_EXEC != 0;
         let mut usage = match flags & file::ACCESS {
             _ if flags & file::PATH != 0 => Use::NONE,
             0 => Use::READ,
@@ -467,25 +519,43 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         if flags & file::NEVER_WAIT != 0 {
             usage = usage.with(Use::NEVER_WAIT);
         }
+        match self.open_target(&target, flags, usage) {
+            // Only a link to `/dev` can lead further.
+            Err(Errno::ENOENT) => {
+                let other = match &target {
+                    Target::File(path) => self.behind_links(path),
+                    _ => None,
+                };
+                let other = other.ok_or(Errno::ENOENT)?;
+                self.open_target(&other, flags, usage)
+            }
+            result => result,
+        }
+    }
+
+    /// Opens what a path leads to.
+    fn open_target(&mut self, target: &Target, flags: u64, usage: Use) -> Answer {
+        let creates = flags & file::CREATE != 0;
+        let ends_at_exec = flags & file::CLOSE_AT_EXEC != 0;
         let wants_folder = flags & file::FOLDER != 0;
         let path = match target {
             Target::Nothing if creates => return Err(Errno::EROFS),
             Target::Nothing => return Err(Errno::ENOENT),
-            Target::Own(own) if wants_folder && own != Own::Folder => return Err(Errno::ENOTDIR),
+            Target::Own(own) if wants_folder && *own != Own::Folder => return Err(Errno::ENOTDIR),
             Target::Own(_) if creates && flags & file::EXCLUSIVE != 0 => {
                 return Err(Errno::EEXIST);
             }
-            Target::Own(own) => return self.open_own(own, usage, ends_at_exec),
+            Target::Own(own) => return self.open_own(*own, usage, ends_at_exec),
             Target::File(path) => path,
         };
         let follow = flags & file::NO_LINK == 0;
         if wants_folder && !creates {
-            return match self.details(&path, follow)?.thing {
-                Thing::Folder => self.open_folder(&path, usage, ends_at_exec),
+            return match self.details(path, follow)?.thing {
+                Thing::Folder => self.open_folder(path, usage, ends_at_exec),
                 Thing::File | Thing::Link => Err(Errno::ENOTDIR),
             };
         }
-        let opened = self.open_file(&path, flags, follow, usage);
+        let opened = self.open_file(path, flags, follow, usage);
         match opened {
             Ok(number) => {
                 let object = Object::Stream(Open {
@@ -495,7 +565,7 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
                 self.table.open(Description { object, usage }, ends_at_exec)
             }
             Err(Errno::EISDIR) if !usage.has(Use::WRITE) && !creates => {
-                self.open_folder(&path, usage, ends_at_exec)
+                self.open_folder(path, usage, ends_at_exec)
             }
             Err(Errno::EISDIR) if creates && flags & file::EXCLUSIVE != 0 => Err(Errno::EEXIST),
             Err(errno) => Err(errno),
@@ -550,7 +620,8 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
         }
         let whole = self.whole_path(path)?;
         let object = Object::Folder(Folder {
-            path: self.without_parents(whole)?,
+            // `rm -r` opens `a/b/..`, removes `b`, and goes on with what it has opened.
+            path: self.follow(whole, Followed::BeforeParents)?,
             ..Folder::default()
         });
         self.table.open(Description { object, usage }, ends_at_exec)
@@ -672,6 +743,9 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
 
     /// `unlinkat`.
     fn remove(&mut self, folder: u64, path: &[u8], flags: u64) -> Answer {
+        if flags & !file::AT_REMOVE_FOLDER != 0 {
+            return Err(Errno::EINVAL);
+        }
         let kind = if flags & file::AT_REMOVE_FOLDER == 0 {
             EntryKind::File
         } else {
@@ -814,6 +888,9 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
 
     /// `utimensat`. Without a path, `folder` is a file that is open.
     fn change_time(&mut self, caller: Caller, [folder, path, times, flags]: [u64; 4]) -> Answer {
+        if flags & !(file::AT_NO_LINK | file::AT_EMPTY) != 0 {
+            return Err(Errno::EINVAL);
+        }
         let [_, wanted] = match caller.read_some::<[Timespec; 2]>(times) {
             Some(times) => times,
             None => {
@@ -1063,6 +1140,9 @@ impl<C: RootCalls, M: Machine> Layer<C, M> {
             request::CHOWN => self.change_owner(HERE, Some(text(a)), [b, c], true),
             request::LCHOWN => self.change_owner(HERE, Some(text(a)), [b, c], false),
             request::FCHOWN => self.change_owner(a, None, [b, c], true),
+            request::FCHOWNAT if e & !(file::AT_NO_LINK | file::AT_EMPTY) != 0 => {
+                Err(Errno::EINVAL)
+            }
             request::FCHOWNAT => {
                 let path = Some(text(b)).filter(|path| !path.is_empty() || e & file::AT_EMPTY == 0);
                 self.change_owner(a, path, [c, d], e & file::AT_NO_LINK == 0)

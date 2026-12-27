@@ -108,8 +108,12 @@ const UNSAFE: [(&str, &[&str]); 30] = [
     ("user/screen", &[]),
     // One of its tests counts the memory, with an allocator of its own.
     ("user/terminal", &["server/memory.rs"]),
-    // The memory of the C program, to which the library passes addresses, and the start of it.
-    ("user/unix", &["src/caller.rs", "src/start.rs"]),
+    // The memory of the C program, to which the library passes addresses, and the start of it. The
+    // tests pass addresses as such a program does.
+    (
+        "user/unix",
+        &["src/caller.rs", "src/start.rs", "layer/memory.rs"],
+    ),
 ];
 
 /// One thing taken on trust.
