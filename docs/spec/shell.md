@@ -124,7 +124,7 @@ Those that are built in are refused with quotes too. If `*` puts one of them, or
 | The service [`network`](network.md#who-may-do-what) | Only `/bin/net`, `/bin/ping`, `/bin/host` and `/bin/fetch`, and what [`allow`](#programs-that-may-use-the-network) starts |
 | The service `network-listen` | Only what `allow` starts |
 | Priority | 20 |
-| Memory | 16,384 Pages, or half of what the shell has left if that is less. In a pipeline, all commands together get this half, in equal parts |
+| Memory | Half of what the shell has left. In a pipeline, all commands together get this half, in equal parts. A program gets at most 16,384 Pages, and only a [Unix program](#unix-programs) more, because all its copies [share its limit](copies.md#the-pot) |
 | Trust | If its file is not in `/bin` or `/usr`, it is [untrusted](untrusted-programs.md) |
 | Name for lists | The last part of its path, up to 24 bytes, with `_` for everything that [a name](protocol.md#text) cannot have |
 
