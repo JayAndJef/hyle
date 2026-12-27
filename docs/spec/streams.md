@@ -48,7 +48,7 @@ An admission belongs to the program that has given it, until it is used. It ends
 | Number | Label | Operation | Does |
 |---|---|---|---|
 | 0 | `0x5_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
-| 1 | `0x5_0001` | `buffer` | The same. The buffer has at least 16 Pages |
+| 1 | `0x5_0001` | `buffer` | The same. The buffer has at least 16 Pages. A server with many clients can give the later ones less, but at least 1, as its page says |
 | 16 | `0x5_0010` | [`read`](#read) | Returns the next bytes. Can **wait** |
 | 17 | `0x5_0011` | [`write`](#write) | Adds bytes. Can **wait** |
 | 18 | `0x5_0012` | [`close`](#close) | Gives up a stream |

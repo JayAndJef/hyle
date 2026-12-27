@@ -80,9 +80,9 @@ A server gets its settings as words too. Each has the form `name=value`, such as
 A creator can do whatever it wants with a new program anyway. So a mistake here harms only the new program. The runtime checks before `main` runs:
 
 1. The bytes 0 to 11 are as above, and the number of used bytes is from 120, or 216 in version 2, to 262,144.
-2. Every word ends within the used bytes, and is UTF-8. After the last word, no used byte is left.
+2. Every word ends within the used bytes. In version 1, it is UTF-8, and after the last word, no used byte is left.
 3. The name of a stream is a valid name or empty, and its number is 0 exactly if the name is empty.
-4. In version 2, the same for the environment and the descriptors, and all that is 0 above is 0. A stream that leads nowhere has no name. A program for Hyle checks only what it uses.
+4. In version 2, no word and no entry of the environment has the byte 0. Every entry and every descriptor with its path ends within the used bytes, and after the last descriptor, none is left. The numbers of the descriptors rise, and all that is 0 above is 0. A stream that leads nowhere has no name. A program for Hyle checks only what it uses, and that its words are UTF-8.
 
 If something is wrong, the program ends with the code 358, which is 256 + 102. After a panic, it is 357, or 256 + 101. A shell shows the lowest 8 bits. It cannot end with a code above 255 itself, so nobody can take its `exit` for such a failure.
 

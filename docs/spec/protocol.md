@@ -96,7 +96,7 @@ The numbers 1 to 99 mean the same for every server:
 | 8 | `Gone` | The server has ended, or has given up this request |
 | 9 | `NotYet` | The server would have to let the client wait, and the request is one that never waits. The server signals when it makes sense to ask again, if its page says so |
 
-If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them. A badge that [the root program gives nobody](#who-is-asking) counts before all of them.
+If several errors apply, the first one in this order counts: `UnknownOperation`, a word that is not used and not 0, wrong arguments from word 1 to the capability, and then the others in the order in which the page of the protocol lists them. If that list itself names a wrong argument in another place, the list counts. A badge that [the root program gives nobody](#who-is-asking) counts before all of them.
 
 Two kinds of `InvalidArgument` count later, because the server cannot see them in the message alone. A mistake in a place or a length for [the buffer](#the-buffer) counts after all other wrong arguments. One that depends on what the server knows counts where the page of the protocol lists it.
 

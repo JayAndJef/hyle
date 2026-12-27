@@ -222,7 +222,7 @@ It never fails for lack of memory, because the new program has everything alread
 
 If `wait` would have to wait, the answer is the error [`NotYet`](protocol.md#errors). With 1 in word 2, the result stays, so that the next request finds it again.
 
-Errors, in order: word 2 is above 1: `InvalidArgument` with 2. Those of `wait`. The program has not ended yet, or for 0 none of the caller has: `NotYet`.
+Errors, in order: word 2 is above 1: `InvalidArgument` with 2. Those of `wait`. The program has not ended yet, or for 0, none of the caller's programs has: `NotYet`.
 
 ## handle
 
@@ -262,7 +262,7 @@ Errors, in order:
 | Request | A set of signals, or 0 | 0 | 0 | 0 |
 | Answer | The lowest signal of this set that waits, or 0 | The set of all others that wait | 0 | 0 |
 
-The signal in word 1 waits no more. With 0 in the request, all stay. It has no errors.
+The signal in word 1 waits no more. With 0 in the request, all stay. Signal 9 is never in an answer, because it ends a program at once. It has no errors.
 
 ## set_group
 

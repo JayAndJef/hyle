@@ -51,7 +51,7 @@ The first three boxes are one program. On Linux, the kernel does the work of the
 | | As in POSIX | Different |
 |---|---|---|
 | `fork` | The copy has the same memory, descriptors, folder and settings for signals | It fails with `ENOMEM` if the [pot](copies.md#the-pot) has too little left, and with `EAGAIN` if it has 64 programs. All memory of a copy counts at once, also what nobody changes. **A program with several Threads cannot use it** |
-| `exec` and its relatives | Number, children, descriptors, folder, alarm, and which signals are ignored or blocked | A file that is not in `/bin` or `/usr` makes the program [untrusted](untrusted-programs.md) for good. If the processor offers no protection, that is `EACCES` |
+| `exec` and its relatives | Number, children, descriptors, folder, alarm, and which signals are ignored or blocked | A file that is not in `/bin` or `/usr` makes the program [untrusted](untrusted-programs.md) for good. The library opens the file first, asks about the place of this stream, and loads it from there, as [the shell](shell.md#commands) does. The same goes for the program after `#!`. If the processor offers no protection, that is `EACCES` |
 | `posix_spawn` | The result is the same | It copies nothing, so it is the better choice for a large program |
 | `wait` and its relatives | All, also for groups | `WUNTRACED` and `WCONTINUED` never find anything |
 | `_exit` | The lowest 8 bits reach the parent | **All programs that it has started end too,** and what they have started |

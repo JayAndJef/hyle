@@ -27,17 +27,17 @@ In this order, each with the [ports, interrupts and memory](process-server.md#gi
 | [`terminal`](terminal.md), four times | 50 | 25 each | `log`, `screen` | |
 | [`shell`](shell.md), four times | 40 | 109 each | `log`, `files`, `clock`, `pipes`, `power`, `random`, `network`, `network-listen`, its terminal | |
 | [`random`](random.md), if there is a [network card](#network-cards) or the archive has `usr/` | 57 | 2 | `log` | |
-| [`net`](network.md), the same | 53 | 20 | `log`, `clock`, `random` | |
+| [`net`](network.md), if there is a network card | 53 | 20 | `log`, `clock`, `random` | |
 | [`virtio-net`](network-cards.md#virtio-net), if there is a network card | 52 | 10 | `log`, `clock`, `pci`, `network-cards` | The registers of the card, interrupt 137, the card itself |
 
-- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **A server for a device that Hyle does not use is not started, and the four shells share its part:** each one has 8 more without a USB controller, or if `usb.interrupts` is `none`, and 8 more without a network card, or if [`network`](settings.md#settings-of-the-system) is `no`. Without both, that is 125.
+- **Time** is the program's [share of the processor's time](process-server.md#processor-time), in thousandths. Tools use that of their shell. Together this is 920, which is all that `init` can give away. **A server for a device that Hyle does not use is not started, and the four shells share its part:** each one has 8 more without a USB controller, or if `usb.interrupts` is `none`, and 8 more without a network card, or if [`network`](settings.md#settings-of-the-system) is `no`. Without both, that is 125. If `random` runs without a network card, they have only 7 more instead of 8.
 - **`pipes` starts only after `/home/settings.conf` has been read,** with everything below it. So [the settings of the user](settings.md#settings-of-the-user) count for `keyboard`, `screen` and the shells. `init` also passes the time zone to `clock`, with [`set_zone`](clock.md#zone), and does so again after a crash of `clock`.
 - **`init` waits until a server offers its service,** before it starts a program that needs it from the start. That does not go for [the network](#network-cards). It waits for each server only once, for 30 seconds at most. After that, it writes to the log that the server does not answer, and goes on. So a slow server does not make another one fail.
 - **As soon as `log` offers its service,** and before it starts anything else, `init` writes [the lines of the kernel](process-server.md#kernel_text) there. Each one begins with `kernel: ` instead of `hyle: `, or in front of any other beginning. A line with more than 100 characters goes on in a new one, with `kernel: ` too. After a crash of `log`, `init` does the same for the new one.
 - **If nothing limits a device,** `init` writes to the log that its driver must be trusted like the kernel.
 - **Before a terminal runs,** `init` calls [`give`](screen.md#give) for it.
 - **Before a shell runs,** `init` calls [`control`](terminal.md#control) at its terminal, and [`admit_to`](files.md#admit_to) for the whole tree with the current folder `/home`. It also gives it [`inspect`](process-server.md#looking-at-other-programs) and [`copies`](copies.md#the-permission).
-- `/bin` holds every file of the archive whose name starts with `bin/`, and `/usr` every one with `usr/`. If the archive has none of the second kind, `init` makes no `/usr`. If there is not enough RAM for all files of `/usr`, `init` makes none of them, and says so in the log. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
+- `/bin` holds every file of the archive whose name starts with `bin/`, and `/usr` every one with `usr/`. If the archive has none of the second kind, `init` makes no `/usr`. If there is not enough RAM for all files of `/usr`, `init` makes none of them, and says so in the log. It gives [`files`](files.md#settings) for `tmp` at most 4,096 Pages, and at most an eighth of what is left after `/bin` and `/usr`. If there is no folder `/home`, `init` makes one. If that fails, because the disk is full or can only be read, the shells begin in `/`.
 - A program gets the name in the table for lists. The terminals and shells have their number behind it, such as `shell/1`.
 - **Without a screen,** `init` writes that to the log. It then starts neither `keyboard`, `stick`, `usb` nor `screen`, terminals or shells, and nothing for the network.
 
@@ -133,7 +133,7 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 
 ### Network cards
 
-`init` asks `pci` for a device of the maker `0x1af4` with the model `0x1041` or `0x1000`, which is a network card of a virtual computer. It uses the first one, and the log says if there are others. If `system.conf` has `network = no`, or the archive lacks one of the files `random`, `net` and `virtio-net`, it uses none.
+`init` asks `pci` for a device of the maker `0x1af4` with the model `0x1041` or `0x1000`, which is a network card of a virtual computer. It uses the first one, and the log says if there are others. If `system.conf` has `network = no`, or the archive lacks one of the files `random`, `net` and `virtio-net`, it uses none. **`random` also runs without a card,** and with `network = no`, if the archive has `usr/`, because Unix programs need it.
 
 **If `init` starts no network, the log says why,** in one line at the start. If `pci` or the screen is missing, only the log lines about those say it:
 
@@ -146,7 +146,7 @@ In all other cases, `usb` gets `disks=no`, or no such word, which means the same
 
 A network card is a device of the class 2.
 
-**Nobody waits for the network.** As soon as the shells have started, `init` starts `random`, `net` and `virtio-net`, and waits for none of them: they find each other by themselves. It gives `virtio-net` the registers and the device as [the driver of a disk](#the-disk) gets them. What fails here is only written to the log. `init` also never asks `net` anything.
+**Nobody waits for the network.** As soon as the shells have started, `init` starts `random`, `net` and `virtio-net`, and waits for none of them: they find each other by themselves. A Unix program that needs random numbers before that waits for the service. It gives `virtio-net` the registers and the device as [the driver of a disk](#the-disk) gets them. What fails here is only written to the log. `init` also never asks `net` anything.
 
 **If `random` ends with [the code 2](random.md#where-the-numbers-come-from),** the processor has no good source of random numbers. Then `init` stops `net`, stops `virtio-net` and resets its card, and leaves all three stopped until the computer restarts. The log says why. Their shares of the time stay unused.
 

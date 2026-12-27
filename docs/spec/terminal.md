@@ -51,8 +51,9 @@ A line can have 1,024 bytes together with the byte 10, so Enter always fits. Cha
 | Enter | 10, or 13 if the mode says so |
 | Backspace, Ctrl+H, Tab, Escape | 127, 8, 9, 27 |
 | Shift+Tab | `ESC [ Z` |
-| Ctrl with a letter | 1 to 26 |
-| Ctrl with Space, `[`, `]`, `^`, `_` | 0, 27, 29, 30, 31 |
+| Ctrl with a letter | 1 to 26. So Ctrl+M is always 13, and Ctrl+J always 10, whatever Enter gives |
+| Ctrl with Space or `@`, `[`, `]`, `^`, `_` or `/`, `?` | 0, 27, 29, 30, 31, 127 |
+| Ctrl with any other character, Enter, Tab or Backspace | The same as without Ctrl |
 | Up, Down, Right, Left | `ESC [ A`, `B`, `C`, `D` |
 | Home, End | `ESC [ H`, `ESC [ F` |
 | Insert, Delete, Page Up, Page Down | `ESC [ 2 ~`, `3`, `5`, `6` |
@@ -63,7 +64,8 @@ A line can have 1,024 bytes together with the byte 10, so Enter always fits. Cha
 
 `ESC` stands for the byte 27, and the spaces are not sent. These are the bytes of `xterm`. **Ctrl+\ never becomes a byte.** Shift with Page Up and Page Down neither, because they scroll.
 
-- When a terminal changes from lines to bytes, what was typed and not read can be read at once, also the unfinished line. When it changes back, unread bytes stay as they are, and count as finished.
+- If the mode says that the terminal shows what is typed, it shows characters as usual, goes to the next row for 10 and 13, and shows every other byte below 32 as `^` and a letter, such as `^A`, and 127 as `^?`.
+- When a terminal changes from lines to bytes, what was typed and not read can be read at once, also the unfinished line. A Ctrl+D that nobody has read becomes the byte 4. When it changes back, unread bytes stay as they are, and count as finished.
 - While a program reads by keys, that comes first.
 - The bytes of one key are never separated by those of another one, but one `read` can end in the middle of them.
 
@@ -83,7 +85,7 @@ For Ctrl+C and Ctrl+\, the terminal shows `^C` or `^\`, unless they are ordinary
 
 ## What can be printed
 
-Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character can be split over several requests, if the same program sends its parts one after the other. **A character takes one column, or two** if it is a wide one, such as those of Chinese and most pictures. The widths are those of `musl`, so that programs and the terminal agree. One without a width, such as an accent that belongs to the character before, is not shown. A wide one that does not fit into the last column goes to the next row. If a half of a wide one is replaced, the other half becomes a space. If the font does not have a character, a box appears, with the same width.
+Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character can be split over several requests, if the same program sends its parts one after the other. **A character takes one column, or two** if it is a wide one, such as those of Chinese and most pictures. The widths are those of `musl`, so that programs and the terminal agree. One without a width, such as an accent that belongs to the character before, is not shown. A wide one that does not fit into the last column goes to the next row. If a half of a wide one is replaced, the other half becomes a space. If the font does not have a character, a box appears. The [font](screen.md) has no wide ones, so such a character appears as a box with an empty column behind it.
 
 **After the last column,** the cursor stays there until the next character comes, which then goes to the next row. So a full row followed by the character 10 leaves no empty row.
 
@@ -91,8 +93,8 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 |---|---|
 | 7 | Nothing |
 | 8 | One column to the left |
-| 9 | To the next column that is a multiple of 8 |
-| 10 | To the start of the next row. In the last row, everything moves up |
+| 9 | To the next column that is a multiple of 8, or to the last one |
+| 10 | To the start of the next row. In the last row of [the region](#the-region), the region moves up |
 | 13 | To the start of the row |
 | All others below 32, and 127 to 159 | Nothing |
 
@@ -110,7 +112,7 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 | `@`, `P`, `X` | Inserts empty places, removes places, or clears places, from the cursor on in its row |
 | `L`, `M` | Inserts empty rows at the cursor, or removes rows there. What is below moves, down to the end of the region |
 | `S`, `T` | Moves the region up or down |
-| `r` | Chooses the region that moves, by its first and last row. Without numbers, that is all. The cursor goes to the start |
+| `r` | Chooses [the region](#the-region) that moves, by its first and last row. Without numbers, that is all. The cursor goes to the start |
 | `s`, `u` | Remembers the place and the look of the cursor, and returns to it |
 | `n` | With 6, the terminal answers with the place of the cursor, as `ESC [ row ; column R`. With 5, it answers `ESC [ 0 n` |
 | `c` | The terminal answers `ESC [ ? 1 ; 2 c` |
@@ -118,18 +120,26 @@ Text is UTF-8. Bytes that are not appear as the character U+FFFD. A character ca
 | `?25h`, `?25l` | Shows or hides the cursor |
 | `?1049h`, `?1049l` | Changes to an empty second screen without scrolling back, and returns to the first, with the cursor and the look from before |
 
-**Some codes have no `[`:** `ESC 7` and `ESC 8` are `s` and `u`. `ESC D` moves the cursor one row down, `ESC M` one row up, and `ESC E` to the start of the next row. At the edge of the region, the region moves. `ESC c` puts all of the screen back to the start.
+**Some codes have no `[`:** `ESC 7` and `ESC 8` are `s` and `u`. `ESC D` moves the cursor one row down, `ESC M` one row up, and `ESC E` to the start of the next row. At the edge of the region, the region moves. `ESC c` clears the screen, and puts all of it back to its normal state.
 
-**The answers to `n` and `c` come as if somebody had typed them,** and only while the terminal reads as bytes. So a text that is only shown cannot type anything into a shell.
+**The answers to `n` and `c` come as if somebody had typed them,** and only while the terminal reads as bytes. One that does not fit as a whole is left out. **Those that nobody has read are thrown away** when the terminal stops reading as bytes, or a program changes to keys. So neither a text nor a program that has ended can type anything into a shell.
 
-Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. When the program that has asked for keys ends, or the controller sets the mode, the terminal shows the cursor, makes the region the whole screen, returns to the first screen and to the normal look.
+### The region
+
+Some programs keep a row at the edge, such as `vim` its last one, and move only the rest. The region is these rows, and usually the whole screen.
+
+- Going to the next row, by the character 10 or because a row is full, moves the region up if the cursor is in its last row. In the last row of the screen below the region, nothing moves.
+- `L` and `M` do nothing outside the region. `A` and `B` stop at its edge if the cursor is in it, and otherwise at the edge of the screen. `H`, `f` and `d` can leave it.
+- A row that leaves the screen is kept for scrolling back only if the region is the whole screen, and not on the second screen.
+
+Cleared places take the chosen colour behind. It ignores every other code as a whole, also one with more than 32 numbers. A code can be split over several requests. **The normal state:** the cursor is shown, the region is the whole screen, a full row goes on in the next one, the first screen is there with the normal look, and `u` has nothing to return to. The terminal returns to it when the program that has asked for keys ends, when the controller sets the mode, and with [`control`](#control).
 
 ## Operations
 
 | Number | Label | Operation | Does |
 |---|---|---|---|
 | 0 | `0x7_0000` | `describe` | [The same for every protocol](protocol.md#operations-that-every-protocol-has) |
-| 1 | `0x7_0001` | `buffer` | The same. The buffer has 16 Pages |
+| 1 | `0x7_0001` | `buffer` | The same. The buffer has 16 Pages. If 32 programs have one already, it has 1 |
 | 16 | `0x7_0010` | [`control`](#control) | Names the controller |
 | 17 | `0x7_0011` | [`listen`](#listen) | Says where a program hears of keys |
 | 18 | `0x7_0012` | [`set_keys`](#set_keys) | Changes the way of reading |
@@ -151,7 +161,7 @@ None of these waits. Of the requests of [streams](streams.md), only `read` does.
 | Request | The program | 0 | 0 | 0 |
 | Answer | 0 | 0 | 0 | 0 |
 
-The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. If it waits in `read`, it gets `NotFound`. Keys that it has not fetched count as typed. The new program need not exist yet, or be a client.
+The program is the controller and a user of both streams. The one before is not the controller any more, and loses keys and streams. If it waits in `read`, it gets `NotFound`. Keys that it has not fetched count as typed. **The terminal starts afresh for the new one:** the [mode](#set_mode) is 15, its number and the group in front are 0, and the screen is in its [normal state](#what-can-be-printed). The new program need not exist yet, or be a client.
 
 Errors, in order: the program is 0 or above 2^48 − 1: `InvalidArgument` with 1. The caller is not `init`: `NotAllowed`.
 
