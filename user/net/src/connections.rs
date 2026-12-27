@@ -14,12 +14,13 @@ use protocol::network::{
     MAX_OWN_LISTENERS, MAX_PENDING, NO_NETWORK, REFUSED, RESET, TIMED_OUT,
 };
 use protocol::{Error, ProgramNumber};
+use runtime::reserve::has_memory;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::Socket;
 use smoltcp::socket::tcp::{self, CongestionControl, SocketBuffer, State};
 
 use crate::clock::SECOND;
-use crate::sort::{Sent, Wish, renumber, with_room};
+use crate::sort::{Sent, Wish, only_end, renumber, shorten, with_room};
 use crate::stack::{Stack, choose_port, listen_end_of};
 
 /// How long `connect` waits.
@@ -109,6 +110,26 @@ struct Connection {
     expected: Option<i32>,
     /// Whether it takes no more bytes at the moment.
     is_full: bool,
+    /// The number up to which this side has confirmed everything, as far as it has said so.
+    confirmed: Option<i32>,
+    /// The number after the last byte that has come, also if others are missing before it.
+    farthest: Option<i32>,
+    /// The number after the last byte that the other computer has, as soon as it has named its end.
+    last: Option<i32>,
+}
+
+/// What of a packet the library gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// Everything.
+    All,
+    /// Only the first bytes, and not the end.
+    First(usize),
+    /// Only the end, because all bytes before it are there already. Otherwise the library would drop
+    /// the packet as an old one, and the end with it.
+    End,
+    /// Nothing.
+    Nothing,
 }
 
 /// Returns whether one number of TCP comes after another. They begin again after the last one, so
@@ -121,6 +142,57 @@ impl Connection {
     /// Returns whether it counts towards the limits.
     const fn counts(&self) -> bool {
         !matches!(self.stage, Stage::Over { .. })
+    }
+
+    /// Returns whether the numbers of a packet can be those of the other computer. Everybody can
+    /// forge a packet, but does not know them. An old number is no lie.
+    fn is_near(&self, wish: &Wish) -> bool {
+        let is_near = |confirmed| {
+            let distance = wish.number.wrapping_sub(confirmed).unsigned_abs();
+            usize::try_from(distance).is_ok_and(|distance| distance <= MAX_BYTES)
+        };
+        self.confirmed.is_some_and(is_near)
+    }
+
+    /// Finds out how much of a packet lies before the end that the other computer has named, and
+    /// notes this end when it comes. The library also takes bytes behind the end, and confirms them.
+    fn check_end(&mut self, wish: &Wish) -> Part {
+        if wish.begins || wish.resets {
+            return Part::All;
+        }
+        let end = wish.end();
+        if let Some(last) = self.last {
+            if wish.ends && end == last && wish.count > 0 && self.confirmed == Some(last) {
+                return Part::End;
+            }
+            let is_empty = wish.count == 0 && !wish.ends;
+            if is_empty || end == last || (is_after(last, end) && !wish.ends) {
+                return Part::All;
+            }
+            let before = last.wrapping_sub(wish.number).clamp(0, wish.count);
+            return Part::First(usize::try_from(before).unwrap_or(0));
+        }
+        if wish.ends
+            && self
+                .farthest
+                .is_some_and(|farthest| is_after(farthest, end))
+        {
+            // Bytes have come already from behind this end, so one of both is a lie.
+            return Part::Nothing;
+        }
+        let is_new = self
+            .confirmed
+            .is_some_and(|confirmed| !is_after(confirmed, end));
+        if is_new && self.is_near(wish) && wish.expects.is_some() && wish.expects == self.expected {
+            // A packet without bytes says nothing: its number can lie behind an end that got lost.
+            if wish.count > 0 && self.farthest.is_none_or(|old| is_after(end, old)) {
+                self.farthest = Some(end);
+            }
+            if wish.ends {
+                self.last = Some(end);
+            }
+        }
+        Part::All
     }
 }
 
@@ -228,15 +300,28 @@ impl Connections {
 
     // Making room.
 
+    /// Returns how many bytes of a connection that has ended nobody has read yet.
+    fn count_unread(&self, number: u64, connection: &Connection) -> usize {
+        let mut full = self.full.iter();
+        match full.find(|(other, _)| *other == number) {
+            Some((_, Socket::Tcp(socket))) => socket.recv_queue(),
+            _ => connection.unread.len(),
+        }
+    }
+
     /// Finds out whether there is room for one more connection, and which half-open ones have to go
     /// for it. Nothing changes yet.
     fn plan(&self, limits: &[Limit], owner: ProgramNumber) -> Option<Victims> {
-        let unread = |connection: &&Connection| connection.unread.len();
-        let own = self.all.values().filter(|one| one.owner == owner);
-        let full = self.full.len().saturating_mul(MAX_BYTES);
-        let own: usize = own.map(|one| unread(&one)).sum();
-        let together: usize = self.all.values().map(|one| unread(&one)).sum();
-        if own >= MAX_OWN_UNREAD || together.saturating_add(full) >= MAX_UNREAD {
+        let mut own = 0_usize;
+        let mut together = 0_usize;
+        for (number, connection) in &self.all {
+            let count = self.count_unread(*number, connection);
+            together = together.saturating_add(count);
+            if connection.owner == owner {
+                own = own.saturating_add(count);
+            }
+        }
+        if own >= MAX_OWN_UNREAD || together >= MAX_UNREAD {
             return None;
         }
         let mut victims = Victims::default();
@@ -352,7 +437,18 @@ impl Connections {
             // connection.
             if !(wish.opens && !connection.counts()) {
                 let silent = now.saturating_sub(connection.heard);
-                self.note(number, wish);
+                let part = self.note(number, wish);
+                let copy = match part {
+                    Part::All => None,
+                    Part::First(count) => shorten(packet, count),
+                    Part::End => only_end(packet, wish.end()),
+                    Part::Nothing => return,
+                };
+                let packet = match &copy {
+                    None if part == Part::All => packet,
+                    None => return,
+                    Some((copy, length)) => copy.get(..*length).unwrap_or_default(),
+                };
                 // Room that comes and goes makes the library begin again with short times.
                 if wish.is_full
                     && silent >= ASK_MORE_TIME
@@ -362,7 +458,7 @@ impl Connections {
                     stack.receive(copy, now);
                 }
                 stack.receive(packet, now);
-                self.look_after(number, wish.resets, stack, now);
+                self.look_after(number, wish, stack, now);
                 return;
             }
             if self.listeners.iter().any(|one| one.port == own.port) {
@@ -375,19 +471,26 @@ impl Connections {
         }
     }
 
-    /// Notes what the other computer expects. A number that was never sent is a mistake, or a
-    /// stranger has guessed it.
-    fn note(&mut self, number: u64, wish: Wish) {
+    /// Notes what the other computer expects, and where its bytes end. A number that was never sent
+    /// is a mistake, or a stranger has guessed it. Returns what of the packet the library gets.
+    fn note(&mut self, number: u64, wish: Wish) -> Part {
         let Some(connection) = self.all.get_mut(&number) else {
-            return;
+            return Part::Nothing;
         };
-        connection.is_full = wish.is_full;
-        if let (Some(expects), Some(sent)) = (wish.expects, connection.sent)
+        // Before the first confirmation, only the answer that opens the connection counts.
+        let is_answer = wish.begins && wish.expects == connection.sent;
+        let is_real = is_answer || connection.is_near(&wish);
+        if is_real {
+            connection.is_full = wish.is_full;
+        }
+        if is_real
+            && let (Some(expects), Some(sent)) = (wish.expects, connection.sent)
             && !is_after(expects, sent)
             && connection.expected.is_none_or(|old| is_after(expects, old))
         {
             connection.expected = Some(expects);
         }
+        connection.check_end(&wish)
     }
 
     /// Corrects a packet right before the driver gets it.
@@ -398,7 +501,7 @@ impl Connections {
     /// with it. If both computers do this at once, their connection stands still for ever. So a
     /// packet without bytes gets the number that the other one expects.
     pub(crate) fn correct(&mut self, packet: &mut [u8]) {
-        let Some(sent) = Sent::read(packet) else {
+        let Some(sent) = Sent::read(packet).filter(|sent| !sent.refuses) else {
             return;
         };
         let connection = self.all.values_mut().find(|connection| {
@@ -410,6 +513,13 @@ impl Connections {
         let Some(connection) = connection else {
             return;
         };
+        if let Some(confirms) = sent.confirms
+            && connection
+                .confirmed
+                .is_none_or(|old| is_after(confirms, old))
+        {
+            connection.confirmed = Some(confirms);
+        }
         let end = sent.number.wrapping_add(sent.count);
         // A byte that only asks whether there is room does not count as sent.
         let is_question = connection.is_full && sent.bytes == 1;
@@ -477,7 +587,7 @@ impl Connections {
     // What packets and time change.
 
     /// Finds out what a packet has changed.
-    fn look_after(&mut self, number: u64, resets: bool, stack: &mut Stack, now: u64) {
+    fn look_after(&mut self, number: u64, wish: Wish, stack: &mut Stack, now: u64) {
         let Some(connection) = self.all.get_mut(&number) else {
             return;
         };
@@ -517,9 +627,12 @@ impl Connections {
             state,
             State::CloseWait | State::Closing | State::LastAck | State::TimeWait
         );
+        if connection.others_end {
+            connection.last = connection.last.or(Some(wish.end()));
+        }
         match state {
             State::Closed => {
-                let error = resets.then_some(RESET);
+                let error = wish.resets.then_some(RESET);
                 self.end(number, error, Leave::Forget, stack, now);
             }
             // Nobody will read this.
@@ -543,6 +656,20 @@ impl Connections {
             next = rest.next().map(|(number, _)| *number);
         }
         due
+    }
+
+    /// Lets all limits begin again.
+    pub(crate) fn begin_again(&mut self, now: u64) {
+        for connection in self.all.values_mut() {
+            connection.begun = now;
+            connection.heard = now;
+            for since in [&mut connection.waits_since, &mut connection.unused_since] {
+                *since = since.and(Some(now));
+            }
+            if let Stage::Over { since, .. } = &mut connection.stage {
+                *since = now;
+            }
+        }
     }
 
     /// Returns the other computers to which something goes at the moment, or soon.
@@ -821,8 +948,12 @@ impl Connections {
         if !connection.unread.is_empty() {
             let count = count.min(connection.unread.len());
             connection.unread.drain(..count);
-            if connection.unread.is_empty() {
+            let left = connection.unread.len();
+            if left == 0 {
                 connection.unread = VecDeque::new();
+            } else if connection.unread.capacity() / 4 >= left && has_memory(left) {
+                // Only what is still there counts towards the limit, so only that takes memory.
+                connection.unread.shrink_to_fit();
             }
             return;
         }
@@ -1018,6 +1149,9 @@ fn begin(
         sent: None,
         expected: None,
         is_full: false,
+        confirmed: None,
+        farthest: None,
+        last: None,
     }
 }
 

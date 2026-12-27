@@ -159,6 +159,8 @@ pub struct NetServer<N, C = SystemCalls> {
     clock: Clock<N, C>,
     /// What it was when the last message or signal came.
     now: u64,
+    /// The same for measuring, which goes on without the server `clock`.
+    real: u64,
     /// The card.
     card: Option<Card>,
     /// The library for TCP/IP.
@@ -221,6 +223,7 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
             links: Links::new(root),
             clock,
             now: 0,
+            real: 0,
             card: None,
             stack: Stack::new()?,
             dhcp: Dhcp::new(),
@@ -235,9 +238,33 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
 
     // What happens after each request and each signal.
 
+    /// Notes the time. If there is a new clock, all limits begin again.
+    fn note_time(&mut self) {
+        let is_new = self.clock.look();
+        self.now = self.clock.now();
+        self.real = self.clock.real();
+        if !is_new {
+            return;
+        }
+        self.dhcp.begin_again(self.now);
+        self.connections.begin_again(self.now);
+        self.names.begin_again(self.now);
+        self.pings.begin_again(self.now);
+        if let Some(card) = &mut self.card {
+            card.no_cable_since = card.no_cable_since.and(Some(self.now));
+        }
+    }
+
     /// Does everything that can be done now, and makes sure that somebody wakes the server when
     /// there is more.
     fn go_on(&mut self, context: &mut Context<'_, Request>) {
+        if let Some(due) = self.work(context) {
+            self.clock.wake_at(due);
+        }
+    }
+
+    /// Does everything that can be done now. Returns when there is more.
+    fn work(&mut self, context: &mut Context<'_, Request>) -> Option<u64> {
         let due = self.advance(context);
         let has_cable = self.has_cable();
         if has_cable {
@@ -251,9 +278,7 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
             let soonest = self.now.saturating_add(SHORTEST_WAIT);
             due = sooner(due, next.map(|time| time.max(soonest)));
         }
-        if let Some(due) = due {
-            self.clock.wake_at(due);
-        }
+        due
     }
 
     /// Looks at all time limits, and answers whoever need not wait any more. Returns when the next
@@ -308,7 +333,7 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
     /// Lets the library prepare packets, until `count` wait or there are no more.
     fn prepare(&mut self, count: usize) {
         while self.stack.queue.len() < count && self.stack.round(self.now) {
-            self.pings.note_sent(&mut self.stack, self.now);
+            self.pings.note_sent(&mut self.stack, self.real);
         }
     }
 
@@ -768,10 +793,9 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
                 self.check_host(host)?;
                 let key = self.next_key();
                 let limit = milliseconds.saturating_mul(MILLISECOND);
-                let ends_at = self.now.saturating_add(limit);
                 let size = narrow(bytes);
-                self.pings
-                    .begin(key, host, size, ends_at, &mut self.stack)?;
+                let limit = (limit, self.now);
+                self.pings.begin(key, host, size, limit, &mut self.stack)?;
                 return self.answer_or_keep(Wish::Ping(key), call);
             }
             Request::State => Answer::State(self.state()),
@@ -1209,7 +1233,7 @@ impl<N: FnMut() -> u64, C: RootCalls> NetServer<N, C> {
                 number,
                 sequence,
                 bytes,
-            } => pings.receive(other, (number, sequence), bytes, now),
+            } => pings.receive(other, (number, sequence), bytes, self.real),
         }
     }
 
@@ -1291,8 +1315,8 @@ impl<N: FnMut() -> u64, C: RootCalls> Server for NetServer<N, C> {
         request: Request,
         call: &mut Call<'_, Request>,
     ) -> Result<Outcome<Answer>, Error> {
-        self.now = self.clock.now();
-        // Without a clock, nobody has done this at the right time.
+        self.note_time();
+        // Before the request, so that it does not find an address whose time is over.
         self.check_cable();
         let result = self.carry_out(request, call);
         self.go_on(call);
@@ -1301,7 +1325,7 @@ impl<N: FnMut() -> u64, C: RootCalls> Server for NetServer<N, C> {
 
     fn signal(&mut self, bits: u64, context: &mut Context<'_, Request>) {
         self.clock.hear(bits);
-        self.now = self.clock.now();
+        self.note_time();
         if bits & GONE != 0 {
             self.forget_ended(context);
         }

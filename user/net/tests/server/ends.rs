@@ -136,16 +136,19 @@ fn a_new_clock_gets_the_alarms_again() {
     world.start_clock();
     // Somebody else asks something, and it finds the new clock.
     world.state();
-    world.pass(SECOND);
+    // It has the full time once more.
+    world.pass(30 * SECOND - 1);
+    assert_eq!(stream(&request), None);
+    world.pass(2);
     assert_eq!(stream(&request), Some(Err(TIMED_OUT)));
 
-    // Without a pause in between, no time is lost.
+    // The same without a pause in between.
     let request = program.connect((nobody, 80));
     world.pass(10 * SECOND);
     world.end_clock();
     world.start_clock();
     world.state();
-    world.pass(20 * SECOND - 1);
+    world.pass(30 * SECOND - 1);
     assert_eq!(stream(&request), None);
     world.pass(2);
     assert_eq!(stream(&request), Some(Err(TIMED_OUT)));

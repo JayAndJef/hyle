@@ -189,6 +189,22 @@ impl Dhcp {
         }
     }
 
+    /// Lets the time of the address begin again, because nobody knows how much of it has passed. So
+    /// it asks the server at once whether it can keep the address.
+    pub(crate) const fn begin_again(&mut self, now: u64) {
+        if let State::Has {
+            length,
+            due,
+            rebind_at,
+            ends_at,
+            ..
+        } = &mut self.state
+        {
+            *due = now;
+            (*rebind_at, *ends_at) = limits(now, *length);
+        }
+    }
+
     /// Asks again if it is time for that.
     pub(crate) fn act(
         &mut self,
@@ -317,12 +333,16 @@ impl Dhcp {
             },
             State::Has {
                 number: Some(number),
+                lease,
                 server,
                 rebind_at,
                 ..
             } if number == answer.number && (server == answer.server || now >= rebind_at) => {
                 match answer.kind {
-                    DhcpMessageType::Ack => self.take(&answer, now),
+                    // With another address, all connections would end.
+                    DhcpMessageType::Ack if answer.own == Some(lease.place.own) => {
+                        self.take(&answer, now)
+                    }
                     DhcpMessageType::Nak => {
                         self.state = look_at(now.saturating_add(PAUSE));
                         Some(Change::Lost)
@@ -338,10 +358,8 @@ impl Dhcp {
     fn take(&mut self, answer: &Answer, now: u64) -> Option<Change> {
         let lease = answer.lease()?;
         let length = answer.seconds.saturating_mul(SECOND);
-        let ends_at = now.saturating_add(length);
-        // Half of the time, and seven eighths of it.
         let renew_at = now.saturating_add(length / 2);
-        let rebind_at = ends_at.saturating_sub(length / 8);
+        let (rebind_at, ends_at) = limits(now, length);
         self.state = State::Has {
             lease,
             server: answer.server,
@@ -422,6 +440,13 @@ impl Dhcp {
             self.socket = Some(stack.add(socket));
         }
     }
+}
+
+/// Returns when the client asks all servers, which is after seven eighths of the time, and when the
+/// address cannot be used any more.
+const fn limits(now: u64, length: u64) -> (u64, u64) {
+    let ends_at = now.saturating_add(length);
+    (ends_at.saturating_sub(length / 8), ends_at)
 }
 
 /// Returns the state in which the client looks for a server from this time on.

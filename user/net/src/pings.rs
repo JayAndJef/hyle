@@ -37,9 +37,11 @@ struct Ping {
     size: usize,
     /// Its socket. What arrives never goes through it.
     socket: Option<SocketHandle>,
+    /// How long it may take in all.
+    limit: u64,
     /// When it is over.
     ends_at: u64,
-    /// When the packet was sent.
+    /// When the packet was sent, by the clock for measuring.
     sent_at: Option<u64>,
     /// How long the answer took, or what went wrong.
     result: Option<Result<u64, Error>>,
@@ -80,7 +82,7 @@ impl Pings {
         self.all.len() < MAX_PINGS
     }
 
-    /// Sends a `ping` with `size` bytes. `key` names it from now on.
+    /// Sends a `ping` with `size` bytes, which ends after `limit`. `key` names it from now on.
     ///
     /// # Errors
     /// [`Error::LimitReached`] if there is no room or no memory.
@@ -89,7 +91,7 @@ impl Pings {
         key: u64,
         host: Host,
         size: usize,
-        ends_at: u64,
+        (limit, now): (u64, u64),
         stack: &mut Stack,
     ) -> Result<(), Error> {
         if !self.has_room() || !has_memory(RESERVE) {
@@ -123,7 +125,8 @@ impl Pings {
             number,
             size,
             socket: Some(stack.add(socket)),
-            ends_at,
+            limit,
+            ends_at: now.saturating_add(limit),
             sent_at: None,
             result: None,
         });
@@ -137,25 +140,33 @@ impl Pings {
         waiting.map(|ping| ping.host.get())
     }
 
+    /// Lets all limits begin again.
+    pub(crate) fn begin_again(&mut self, now: u64) {
+        for ping in &mut self.all {
+            ping.ends_at = now.saturating_add(ping.limit);
+        }
+    }
+
     /// Notes which ones were sent in the last round of the library. A packet waits in its socket
-    /// until the number of the other card is known, and that time does not count.
-    pub(crate) fn note_sent(&mut self, stack: &mut Stack, now: u64) {
+    /// until the number of the other card is known, and that time does not count. `real` is the time
+    /// for measuring.
+    pub(crate) fn note_sent(&mut self, stack: &mut Stack, real: u64) {
         for ping in &mut self.all {
             let handle = ping.socket.filter(|_| ping.sent_at.is_none());
             let socket = handle.and_then(|handle| stack.get::<icmp::Socket<'_>>(handle));
             if socket.is_some_and(|socket| socket.send_queue() == 0) {
-                ping.sent_at = Some(now);
+                ping.sent_at = Some(real);
             }
         }
     }
 
-    /// Reads an answer. It counts only if everything in it is right.
+    /// Reads an answer. It counts only if everything in it is right. `real` is as above.
     pub(crate) fn receive(
         &mut self,
         other: Host,
         (number, sequence): (u16, u16),
         bytes: &[u8],
-        now: u64,
+        real: u64,
     ) {
         for ping in &mut self.all {
             let is_it = ping.host == other
@@ -163,7 +174,7 @@ impl Pings {
                 && sequence == SEQUENCE
                 && bytes.iter().copied().eq(pattern(number, ping.size));
             if let Some(sent_at) = ping.sent_at.filter(|_| is_it && ping.result.is_none()) {
-                ping.result = Some(Ok(now.saturating_sub(sent_at)));
+                ping.result = Some(Ok(real.saturating_sub(sent_at)));
             }
         }
     }

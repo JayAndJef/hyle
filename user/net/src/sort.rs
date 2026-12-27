@@ -66,12 +66,27 @@ pub(crate) enum Sorted<'a> {
 pub(crate) struct Wish {
     /// Whether it wants to open a connection.
     pub(crate) opens: bool,
+    /// Whether it has the mark for that, whatever else it wants.
+    pub(crate) begins: bool,
     /// Whether it breaks one off.
     pub(crate) resets: bool,
     /// Whether the other computer takes no more bytes at the moment.
     pub(crate) is_full: bool,
     /// The number of the byte that it expects next, if it says that.
     pub(crate) expects: Option<i32>,
+    /// The number of its first byte.
+    pub(crate) number: i32,
+    /// How many bytes it has.
+    pub(crate) count: i32,
+    /// Whether it says that nothing more comes after them.
+    pub(crate) ends: bool,
+}
+
+impl Wish {
+    /// Returns the number after its last byte.
+    pub(crate) const fn end(&self) -> i32 {
+        self.number.wrapping_add(self.count)
+    }
 }
 
 /// What a packet of TCP is that this computer sends.
@@ -87,6 +102,11 @@ pub(crate) struct Sent {
     pub(crate) count: i32,
     /// How many bytes it has.
     pub(crate) bytes: usize,
+    /// The number of the byte that this computer expects next, if the packet says that.
+    pub(crate) confirms: Option<i32>,
+    /// Whether it refuses a packet that belongs to no connection. Its number is then the one that
+    /// this packet has asked for.
+    pub(crate) refuses: bool,
 }
 
 impl Sent {
@@ -107,6 +127,8 @@ impl Sent {
             number: segment.seq_number().0,
             count: i32::try_from(segment.segment_len()).ok()?,
             bytes: segment.payload().len(),
+            confirms: segment.ack().then(|| segment.ack_number().0),
+            refuses: segment.rst() && !segment.ack(),
         })
     }
 }
@@ -119,7 +141,10 @@ pub(crate) fn renumber(packet: &mut [u8], number: i32) {
 }
 
 /// Changes something in the header of a packet of TCP. `None` if it is not one.
-pub(crate) fn change(packet: &mut [u8], work: impl FnOnce(&mut TcpPacket<&mut [u8]>)) -> Option<()> {
+pub(crate) fn change(
+    packet: &mut [u8],
+    work: impl FnOnce(&mut TcpPacket<&mut [u8]>),
+) -> Option<()> {
     let mut frame = EthernetFrame::new_checked(packet).ok()?;
     let mut inner = Ipv4Packet::new_checked(frame.payload_mut()).ok()?;
     let (source, target) = (inner.src_addr(), inner.dst_addr());
@@ -136,6 +161,34 @@ pub(crate) fn with_room(packet: &[u8]) -> Option<([u8; MAX_PACKET], usize)> {
     bytes.copy_from_slice(packet);
     change(bytes, |segment| segment.set_window_len(1))?;
     Some((copy, packet.len()))
+}
+
+/// Returns a copy of a packet of TCP that has only its first `count` bytes, and does not say that
+/// nothing more comes.
+pub(crate) fn shorten(packet: &[u8], count: usize) -> Option<([u8; MAX_PACKET], usize)> {
+    let mut copy = [0; MAX_PACKET];
+    let bytes = copy.get_mut(..packet.len())?;
+    bytes.copy_from_slice(packet);
+    let mut frame = EthernetFrame::new_checked(&mut *bytes).ok()?;
+    let mut inner = Ipv4Packet::new_checked(frame.payload_mut()).ok()?;
+    let segment = TcpPacket::new_checked(inner.payload_mut()).ok()?;
+    let segment = usize::from(segment.header_len()).saturating_add(count);
+    let total = usize::from(inner.header_len()).saturating_add(segment);
+    inner.set_total_len(u16::try_from(total).ok()?.min(inner.total_len()));
+    inner.fill_checksum();
+    change(bytes, |segment| segment.set_fin(false))?;
+    Some((copy, packet.len()))
+}
+
+/// Returns a copy of a packet of TCP that has no bytes, and only says that nothing more comes after
+/// this number.
+pub(crate) fn only_end(packet: &[u8], end: i32) -> Option<([u8; MAX_PACKET], usize)> {
+    let (mut copy, length) = shorten(packet, 0)?;
+    change(copy.get_mut(..length)?, |segment| {
+        segment.set_seq_number(TcpSeqNumber(end));
+        segment.set_fin(true);
+    })?;
+    Some((copy, length))
 }
 
 /// Says what a packet is. `None` means that nobody shall get it.
@@ -218,10 +271,14 @@ fn sort_tcp(payload: &[u8], source: Host, target: Ipv4Addr) -> Option<Sorted<'_>
         other: end(source, packet.src_port())?,
         port: NonZeroU16::new(packet.dst_port())?,
         wish: Wish {
+            begins: packet.syn(),
             opens: packet.syn() && !packet.ack() && !packet.rst() && !packet.fin(),
             resets: packet.rst(),
             is_full: packet.window_len() == 0,
             expects: packet.ack().then(|| packet.ack_number().0),
+            number: packet.seq_number().0,
+            count: i32::try_from(packet.payload().len()).ok()?,
+            ends: packet.fin(),
         },
     })
 }
