@@ -23,7 +23,7 @@ Built into the shell:
                     Runs a program that may use the network. The permissions are
                     network, to reach others, listen, to be reached, or both:
                     allow network,listen ./program
-All other commands are programs in /bin. ls /bin lists them.
+All other commands are programs in /bin or /usr/bin. ls /bin lists the first ones.
 ";
 
 /// The result after wrong arguments.

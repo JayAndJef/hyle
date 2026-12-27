@@ -7,19 +7,20 @@
 //! it. This costs little: the memory of the programs stays anyway.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 
 use abi::SlotName;
 use pipes::{PipeServer, REPLIES};
 use protocol::files::{
-    self, Entry, EntryKind, How, IS_A_FOLDER, NOT_A_FOLDER, Rights, check_name, check_path,
+    self, Details, EntryKind, How, IS_A_FOLDER, LongEntry, MAX_LINKS, Moment, NOT_A_FOLDER, Place,
+    Rights, TOO_MANY_LINKS, Thing, What, check_name, check_path,
 };
 use protocol::keyboard::{Key, KeyCode};
 use protocol::memory::{PROGRAM_PAGES, Pages};
 use protocol::programs::{self, Permission};
-use protocol::start_page::{self, StartPage, Streams};
-use protocol::terminal::{self, Stop, Way};
+use protocol::start_page::{self, StartPage, Streams, UnixPage};
+use protocol::terminal::{self, Mode, Stop, Way};
 use protocol::{
     Argument, Error, Failure, Message, Name, ProgramNumber, TypedRequest, pipes as pipe_protocol,
     streams,
@@ -95,10 +96,29 @@ impl Refusal {
 
 /// An open file.
 struct OpenFile {
-    /// Its path. The stand-in cannot rename anything.
+    /// Its path, or the one that it had.
     path: String,
+    /// Its contents, if something else has its path now.
+    removed: Option<Vec<u8>>,
+    number: u64,
     position: usize,
     how: How,
+}
+
+/// What can take the place of something in the tree.
+#[derive(Clone, Debug)]
+pub enum Content {
+    File(Vec<u8>),
+    Link(&'static str),
+}
+
+/// Something that another program does while the shell runs a line.
+#[derive(Clone, Debug)]
+pub struct Exchange {
+    /// Before which request of the shell to the file server, from 0 on.
+    pub after: usize,
+    pub path: &'static str,
+    pub content: Content,
 }
 
 /// A file server with one tree. Paths are written from the top, without `/` at both ends.
@@ -109,24 +129,42 @@ pub struct FileServer<C: RootCalls> {
     folders: BTreeMap<ProgramNumber, String>,
     /// The contents of each file, and `None` for a folder.
     pub tree: BTreeMap<String, Option<Vec<u8>>>,
+    /// Where each link leads. No path is also in `tree`.
+    pub links: BTreeMap<String, String>,
+    /// The numbers of everything that somebody has asked about.
+    numbers: BTreeMap<String, u64>,
+    last_number: u64,
+    pub exchange: Option<Exchange>,
     open: BTreeMap<u64, OpenFile>,
     last_stream: u64,
     pub refusal: Refusal,
+    /// The request that was refused last.
+    pub refused: Option<FilesRequest>,
     /// What was opened, in order.
     pub opened: Vec<(String, How)>,
+    /// The bytes from place 120 on of each of these files, as they were at that moment. In a
+    /// program, that is its code.
+    pub codes: Vec<Vec<u8>>,
+    /// How many bytes the shell has read.
+    pub bytes_read: usize,
     /// The paths of these requests, as the client has written them.
     pub written: Vec<String>,
+    /// The same for all other requests of the shell with a path.
+    pub asked: Vec<String>,
 }
 
 type FilesRequest = Either<files::Request, streams::Request>;
 
 impl<C: RootCalls> FileServer<C> {
-    /// Follows a path from name to name.
-    fn full(&self, folder: &str, path: &str) -> Result<String, Error> {
+    /// Follows a path from name to name, and through links. `follow` says whether a link at its end
+    /// is meant itself.
+    fn full(&self, folder: &str, path: &str, follow: bool) -> Result<String, Error> {
         check_path(path.as_bytes()).ok_or(Error::InvalidArgument(Argument::Word1))?;
         let start = if path.starts_with('/') { "" } else { folder };
         let mut names: Vec<&str> = start.split('/').filter(|name| !name.is_empty()).collect();
-        for name in path.split('/') {
+        let mut rest: VecDeque<&str> = path.split('/').collect();
+        let mut links = 0;
+        while let Some(name) = rest.pop_front() {
             match self.tree.get(&names.join("/")) {
                 _ if names.is_empty() => {}
                 Some(None) => {}
@@ -138,25 +176,113 @@ impl<C: RootCalls> FileServer<C> {
                 ".." => drop(names.pop()),
                 name => names.push(name),
             }
+            // A `/` at the end leaves an empty name in `rest`. So the target is meant then.
+            let is_meant = rest.is_empty() && !follow;
+            let Some(target) = self.links.get(&names.join("/")).filter(|_| !is_meant) else {
+                continue;
+            };
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(TOO_MANY_LINKS);
+            }
+            check_path(target.as_bytes()).ok_or(Error::NotFound)?;
+            names.pop();
+            if target.starts_with('/') {
+                names.clear();
+            }
+            for name in target.split('/').rev() {
+                rest.push_front(name);
+            }
         }
         Ok(names.join("/"))
     }
 
-    /// Returns what a path leads to.
-    fn kind(&self, full: &str) -> Option<EntryKind> {
+    /// Returns what is at a path that has been followed.
+    fn thing(&self, full: &str) -> Option<Thing> {
+        if self.links.contains_key(full) {
+            return Some(Thing::Link);
+        }
         match self.tree.get(full) {
-            _ if full.is_empty() => Some(EntryKind::Folder),
-            Some(Some(_)) => Some(EntryKind::File),
-            Some(None) => Some(EntryKind::Folder),
+            _ if full.is_empty() => Some(Thing::Folder),
+            Some(Some(_)) => Some(Thing::File),
+            Some(None) => Some(Thing::Folder),
             None => None,
         }
     }
 
+    /// Returns whether a path leads to a file or a folder.
+    fn kind(&self, full: &str) -> Option<EntryKind> {
+        match self.thing(full)? {
+            Thing::File => Some(EntryKind::File),
+            Thing::Folder => Some(EntryKind::Folder),
+            Thing::Link => None,
+        }
+    }
+
+    /// Returns the number of what is at a path. Those of files in RAM have bit 63 set, and the
+    /// others can be the same but for this bit.
+    fn number(&mut self, full: &str) -> u64 {
+        let Self {
+            numbers,
+            last_number,
+            ..
+        } = self;
+        let number = *numbers.entry(full.to_owned()).or_insert_with(|| {
+            *last_number += 1;
+            *last_number
+        });
+        match place(full) {
+            Place::Main | Place::Stick => number,
+            Place::Bin | Place::Usr | Place::Tmp => number | 1 << 63,
+        }
+    }
+
+    /// Puts something else at a path. What was there stays for those who have opened it.
+    pub fn put(&mut self, path: &str, content: Content) {
+        let old = self.tree.remove(path).flatten();
+        self.links.remove(path);
+        self.numbers.remove(path);
+        for file in self.open.values_mut() {
+            if file.path == path && file.removed.is_none() {
+                file.removed.clone_from(&old);
+            }
+        }
+        match content {
+            Content::File(contents) => drop(self.tree.insert(path.into(), Some(contents))),
+            Content::Link(target) => drop(self.links.insert(path.into(), target.into())),
+        }
+    }
+
+    /// Returns all about something in the tree.
+    fn details(&mut self, full: &str) -> Result<Details, Error> {
+        let thing = self.thing(full).ok_or(Error::NotFound)?;
+        let size = match thing {
+            Thing::Link => self.links[full].len(),
+            _ => self
+                .tree
+                .get(full)
+                .and_then(Option::as_ref)
+                .map_or(0, Vec::len),
+        };
+        Ok(details(thing, size, self.number(full), full))
+    }
+
     /// Reads a path out of the buffer, and follows it.
     fn path(&mut self, client: ProgramNumber, at: u64, length: u64) -> Result<String, Error> {
+        self.path_or_link(client, at, length, true)
+    }
+
+    /// Does the same, but a link at the end can be meant itself.
+    fn path_or_link(
+        &mut self,
+        client: ProgramNumber,
+        at: u64,
+        length: u64,
+        follow: bool,
+    ) -> Result<String, Error> {
         let path = self.text(client, at, length)?;
         let folder = self.folders.get(&client).ok_or(Error::NotAllowed)?.clone();
-        self.full(&folder, &path)
+        self.full(&folder, &path, follow)
     }
 
     fn text(&mut self, client: ProgramNumber, at: u64, length: u64) -> Result<String, Error> {
@@ -180,18 +306,32 @@ impl<C: RootCalls> FileServer<C> {
         request: files::Request,
     ) -> Result<files::Answer, Error> {
         use files::{Answer, Request};
+        if let Request::LookUp { path }
+        | Request::List { path, .. }
+        | Request::Entries { path, .. }
+        | Request::SetFolder { path } = request
+            && client.get() == SHELL
+        {
+            let path = self.text(client, 0, path)?;
+            self.asked.push(path);
+        }
         Ok(match request {
-            Request::Open { path, how } => {
+            Request::Open { path, how, follow } => {
                 let written = self.text(client, 0, path)?;
+                if client.get() == SHELL {
+                    self.written.push(written.clone());
+                }
                 let ends_with_slash = written.ends_with('/');
-                let full = self.path(client, 0, path)?;
-                match self.kind(&full) {
-                    Some(EntryKind::Folder) => return Err(IS_A_FOLDER),
+                let full = self.path_or_link(client, 0, path, follow)?;
+                match self.thing(&full) {
+                    Some(Thing::Folder) => return Err(IS_A_FOLDER),
                     _ if ends_with_slash => return Err(NOT_A_FOLDER),
+                    Some(Thing::Link) => return Err(TOO_MANY_LINKS),
                     None if how == How::Read => return Err(Error::NotFound),
                     _ => {}
                 }
-                if how != How::Read && full.starts_with("bin/") {
+                let is_fixed = matches!(place(&full), Place::Bin | Place::Usr);
+                if how != How::Read && is_fixed {
                     return Err(Error::NotAllowed);
                 }
                 self.users.check_room(client)?;
@@ -201,20 +341,23 @@ impl<C: RootCalls> FileServer<C> {
                     file.clear();
                 }
                 let size = file.len() as u64;
+                let code = file.iter().skip(120).take(8).copied().collect();
+                self.codes.push(code);
                 self.last_stream += 1;
                 let stream = self.last_stream;
                 self.users.add(client, stream)?;
                 self.opened.push((full.clone(), how));
-                self.written.push(written);
                 let open = OpenFile {
+                    number: self.number(&full),
                     path: full,
+                    removed: None,
                     position: 0,
                     how,
                 };
                 self.open.insert(stream, open);
                 Answer::Open { stream, size }
             }
-            Request::List { path, after } => {
+            Request::Entries { path, after } => {
                 let folder = self.folder_at(client, 0, path)?;
                 let after = self.text(client, path, after)?;
                 let start = if folder.is_empty() {
@@ -223,20 +366,21 @@ impl<C: RootCalls> FileServer<C> {
                     folder + "/"
                 };
                 let (mut bytes, mut more) = (Vec::new(), false);
-                for (path, contents) in &self.tree {
+                let paths: BTreeSet<String> =
+                    self.tree.keys().chain(self.links.keys()).cloned().collect();
+                for path in paths {
                     let name = path.strip_prefix(&start);
                     let name = name.and_then(|name| check_name(name.as_bytes()));
                     let Some(name) = name.filter(|name| *name > after.as_str()) else {
                         continue;
                     };
-                    let entry = Entry {
+                    let details = self.details(&path)?;
+                    let entry = LongEntry {
                         name,
-                        kind: match contents {
-                            Some(_) => EntryKind::File,
-                            None => EntryKind::Folder,
-                        },
-                        size: contents.as_ref().map_or(0, Vec::len) as u64,
-                        time: 0,
+                        thing: details.thing,
+                        size: details.size,
+                        time: details.time,
+                        number: details.number,
                     };
                     let mut part = [0; 300];
                     let length = entry.write_to(&mut part).unwrap();
@@ -247,10 +391,43 @@ impl<C: RootCalls> FileServer<C> {
                     bytes.extend(&part[..length]);
                 }
                 self.clients.buffer(client)?.write(0, &bytes).unwrap();
-                Answer::List {
+                Answer::Entries {
                     bytes: bytes.len() as u64,
                     more,
                 }
+            }
+            Request::LookAt { what } => {
+                let details = match what {
+                    What::Stream(stream) => {
+                        self.clients.buffer(client)?;
+                        let stream = stream.get();
+                        let file = self.open.get(&stream);
+                        let file = file.filter(|_| self.users.uses(client, stream));
+                        let file = file.ok_or(Error::NotFound)?;
+                        let contents = file.removed.as_ref();
+                        let contents = contents.or_else(|| self.tree[&file.path].as_ref());
+                        let size = contents.map_or(0, Vec::len);
+                        details(Thing::File, size, file.number, &file.path)
+                    }
+                    What::Path { length, follow } => {
+                        let length = length.get();
+                        let written = self.text(client, 0, length)?;
+                        let full = self.path_or_link(client, 0, length, follow)?;
+                        if client.get() == SHELL {
+                            self.asked.push(written.clone());
+                        }
+                        let details = self.details(&full)?;
+                        if written.ends_with('/') && details.thing == Thing::File {
+                            return Err(NOT_A_FOLDER);
+                        }
+                        details
+                    }
+                };
+                self.clients
+                    .buffer(client)?
+                    .write(0, &details.to_bytes())
+                    .unwrap();
+                Answer::LookAt
             }
             Request::LookUp { path } => {
                 let ends_with_slash = self.text(client, 0, path)?.ends_with('/');
@@ -259,7 +436,6 @@ impl<C: RootCalls> FileServer<C> {
                 if ends_with_slash && kind == EntryKind::File {
                     return Err(NOT_A_FOLDER);
                 }
-                let place = self.tree.keys().position(|path| *path == full);
                 let size = self
                     .tree
                     .get(&full)
@@ -269,7 +445,7 @@ impl<C: RootCalls> FileServer<C> {
                     kind,
                     size: size as u64,
                     time: 0,
-                    number: NonZeroU64::new(place.map_or(1, |place| place as u64 + 2)).unwrap(),
+                    number: NonZeroU64::new(self.number(&full)).unwrap(),
                 }
             }
             Request::AdmitTo {
@@ -281,7 +457,7 @@ impl<C: RootCalls> FileServer<C> {
                 assert_eq!(self.path(client, 0, top)?, "", "the whole tree");
                 assert_eq!(rights, Rights::ReadWrite);
                 let folder = self.folder_at(client, top, current)?;
-                self.users.let_into(client, program, folder)?;
+                self.users.let_into(client, program, folder, |_| Ok(true))?;
                 Answer::AdmitTo
             }
             Request::SetFolder { path } => {
@@ -310,7 +486,9 @@ impl<C: RootCalls> FileServer<C> {
         request: streams::Request,
     ) -> Result<streams::Answer, Error> {
         use streams::{Answer, Request};
-        let Self { users, open, .. } = self;
+        let Self {
+            users, open, tree, ..
+        } = self;
         Ok(match request {
             Request::Buffer => {
                 let pages = Pages::new(files::BUFFER_PAGES).unwrap();
@@ -323,11 +501,15 @@ impl<C: RootCalls> FileServer<C> {
                 if !file.how.can_read() {
                     return Err(Error::NotAllowed);
                 }
-                let contents = self.tree[&file.path].as_ref().unwrap();
+                let contents = file.removed.as_ref();
+                let contents = contents.unwrap_or_else(|| tree[&file.path].as_ref().unwrap());
                 let rest = &contents[file.position.min(contents.len())..];
                 let count = rest.len().min(usize::try_from(most).unwrap());
                 buffer.write(0, &rest[..count]).unwrap();
                 file.position += count;
+                if client.get() == SHELL {
+                    self.bytes_read += count;
+                }
                 Answer::Read {
                     count: count as u64,
                 }
@@ -341,7 +523,10 @@ impl<C: RootCalls> FileServer<C> {
                 }
                 let mut bytes = vec![0; usize::try_from(count).unwrap()];
                 buffer.read(0, &mut bytes).unwrap();
-                let contents = self.tree.get_mut(&file.path).unwrap().as_mut().unwrap();
+                let contents = match &mut file.removed {
+                    Some(contents) => contents,
+                    None => tree.get_mut(&file.path).unwrap().as_mut().unwrap(),
+                };
                 if matches!(file.how, How::Write { append: true, .. }) {
                     file.position = contents.len();
                 }
@@ -356,7 +541,7 @@ impl<C: RootCalls> FileServer<C> {
                 Answer::Close
             }
             Request::Admit { stream, program } => {
-                users.let_in(client, program, stream)?;
+                users.let_in(client, program, stream, |_| Ok(true))?;
                 Answer::Admit
             }
             Request::TakeBack { program } => {
@@ -381,8 +566,21 @@ impl<C: RootCalls> Server for FileServer<C> {
         request: FilesRequest,
         call: &mut Call<'_, FilesRequest>,
     ) -> Result<Outcome<<FilesRequest as protocol::TypedRequest>::Answer>, Error> {
-        self.refusal.check(&request)?;
+        if let Err(error) = self.refusal.check(&request) {
+            self.refused = Some(request);
+            return Err(error);
+        }
         let client = call.client();
+        if client.get() == SHELL
+            && let Some(mut exchange) = self.exchange.take()
+        {
+            if let Some(after) = exchange.after.checked_sub(1) {
+                exchange.after = after;
+                self.exchange = Some(exchange);
+            } else {
+                self.put(exchange.path, exchange.content);
+            }
+        }
         let open = &mut self.open;
         let ended = |ended| drop(open.remove(&ended));
         if let Some(folder) = self.users.arrive(client, &mut self.clients, ended)? {
@@ -413,6 +611,30 @@ impl<C: RootCalls> Server for FileServer<C> {
     }
 }
 
+/// Returns the place of a path that has been followed.
+fn place(full: &str) -> Place {
+    match full.split('/').next() {
+        Some("bin") => Place::Bin,
+        Some("usr") => Place::Usr,
+        Some("tmp") => Place::Tmp,
+        Some("usb") => Place::Stick,
+        _ => Place::Main,
+    }
+}
+
+/// Returns all about something at this path.
+fn details(thing: Thing, size: usize, number: u64, full: &str) -> Details {
+    let place = place(full);
+    Details {
+        thing,
+        size: size as u64,
+        time: Moment::default(),
+        number,
+        place,
+        may_change: !matches!(place, Place::Bin | Place::Usr),
+    }
+}
+
 /// A terminal whose controller is the shell.
 pub struct TerminalServer<C: RootCalls> {
     clients: Clients<(), 16, C>,
@@ -425,9 +647,17 @@ pub struct TerminalServer<C: RootCalls> {
     pub way: Way,
     /// How somebody wants to stop the running program.
     pub stop: Option<Stop>,
+    /// What the shell has heard of that, in order.
+    pub stops: Vec<Stop>,
+    /// The mode, and the number that belongs to it.
+    pub mode: (Mode, u64),
+    /// The group in front.
+    pub front: Option<ProgramNumber>,
     /// Lines that somebody has typed for a program.
     pub lines: VecDeque<String>,
     pub refusal: Refusal,
+    /// The request that was refused last.
+    pub refused: Option<TerminalRequest>,
 }
 
 type TerminalRequest = Either<terminal::Request, streams::Request>;
@@ -473,7 +703,7 @@ impl<C: RootCalls> TerminalServer<C> {
                 Answer::Write { count }
             }
             Request::Admit { stream, program } => {
-                self.users.let_in(client, program, stream)?;
+                self.users.let_in(client, program, stream, |_| Ok(true))?;
                 Answer::Admit
             }
             Request::TakeBack { program } => {
@@ -494,7 +724,10 @@ impl<C: RootCalls> Server for TerminalServer<C> {
         call: &mut Call<'_, TerminalRequest>,
     ) -> Result<Outcome<<TerminalRequest as protocol::TypedRequest>::Answer>, Error> {
         use terminal::{Answer, Request};
-        self.refusal.check(&request)?;
+        if let Err(error) = self.refusal.check(&request) {
+            self.refused = Some(request);
+            return Err(error);
+        }
         let client = call.client();
         self.users.arrive(client, &mut self.clients, |_| {})?;
         let is_controller = client.get() == SHELL;
@@ -527,10 +760,34 @@ impl<C: RootCalls> Server for TerminalServer<C> {
             }
             Either::First(Request::NextStop) => {
                 assert!(is_controller);
-                Answer::NextStop {
-                    stop: self.stop.take(),
-                }
+                let stop = self.stop.take();
+                self.stops.extend(stop);
+                Answer::NextStop { stop }
             }
+            Either::First(
+                Request::SetMode { .. }
+                | Request::Mode
+                | Request::SetFront { .. }
+                | Request::Front
+                | Request::Forget,
+            ) if !(self.users.uses(client, terminal::INPUT)
+                || self.users.uses(client, terminal::OUTPUT)) =>
+            {
+                return Err(Error::NotAllowed);
+            }
+            Either::First(Request::SetMode { mode, number }) => {
+                self.mode = (mode, number);
+                Answer::SetMode
+            }
+            Either::First(Request::Mode) => {
+                let (mode, number) = self.mode;
+                Answer::Mode { mode, number }
+            }
+            Either::First(Request::SetFront { group }) => {
+                self.front = group;
+                Answer::SetFront
+            }
+            Either::First(Request::Front) => Answer::Front { group: self.front },
             Either::First(Request::Size) => Answer::Size(self.screen.size()),
             Either::First(request) => panic!("the shell does not need {request:?}"),
         };
@@ -539,7 +796,9 @@ impl<C: RootCalls> Server for TerminalServer<C> {
 
     fn signal(&mut self, _: u64, _: &mut runtime::server::Context<'_, TerminalRequest>) {
         let Self { clients, users, .. } = self;
-        clients.forget_ended(|client, ()| users.forget(client, |_| {}));
+        clients.forget_ended(|client, ()| {
+            users.forget(client, |_| {});
+        });
     }
 }
 
@@ -606,7 +865,16 @@ impl Reachable for Door {
                 });
             }
         }
-        self.server.call(client, request, target)
+        let received = self.server.call(client, request, target);
+        if let (SHELL, Some(world), Ok(terminal::Request::SetFront { group })) = (
+            client.get(),
+            self.world.get(),
+            terminal::Request::decode(&request),
+        ) {
+            let count = world.root.server().requests().len();
+            world.fronts.borrow_mut().push((count, group));
+        }
+        received
     }
 
     fn tell_of_ends(&self) {
@@ -641,8 +909,15 @@ pub struct World<'w, 'a> {
     /// The tools that run.
     tools: RefCell<Vec<Tool<'w, 'a>>>,
     pub schedule: RefCell<Schedule>,
-    /// After how many steps of tools somebody presses this key.
-    pub presses: Cell<Option<(usize, Stop)>>,
+    /// The keys that somebody presses, each after so many more steps of tools. If all tools wait,
+    /// the next one comes at once.
+    pub presses: RefCell<VecDeque<(usize, Stop)>>,
+    /// Whether a program has ended since the shell has waited for the last time. Then its
+    /// Notification has a signal, and the next `wait` returns at once.
+    has_ended: Cell<bool>,
+    /// Which groups the shell has put in front, and how many requests the root program had got
+    /// before.
+    pub fronts: RefCell<Vec<(usize, Option<ProgramNumber>)>>,
     /// How many requests to the root program have been looked at.
     seen: Cell<usize>,
 }
@@ -657,6 +932,17 @@ pub struct Ran {
     pub folder: String,
     /// Whether it had its mark when it began.
     pub is_untrusted: bool,
+    pub number: u64,
+    /// The first bytes of its code. See [`program_with`].
+    pub code: [u8; 8],
+    /// Whether it could look at others.
+    pub inspects: bool,
+    /// Whether it had the permission `copies`.
+    pub has_copies: bool,
+    /// Whether it was a user of the two streams of the terminal.
+    pub at_terminal: [bool; 2],
+    /// Its start page, if that has version 2.
+    pub unix: Option<UnixPage<'static>>,
 }
 
 /// The shell in a test.
@@ -668,7 +954,11 @@ pub struct Waiter<'w, 'a>(&'w World<'w, 'a>);
 impl Signals for Waiter<'_, '_> {
     fn wait(&mut self) -> Result<(), Failure> {
         let world = self.0;
-        if world.has_tools() {
+        let has_tools = world.has_tools();
+        if world.has_ended.take() {
+            return Ok(());
+        }
+        if has_tools {
             world.run_until_a_signal();
             return Ok(());
         }
@@ -715,6 +1005,12 @@ impl<'w, 'a> World<'w, 'a> {
     /// The same for characters.
     pub fn types_text(&self, text: &str) {
         self.types(text.chars().map(|one| Key::new(KeyCode::Character(one))));
+    }
+
+    /// Lets somebody press these keys, each one when all programs wait.
+    pub fn press(&self, stops: &[Stop]) {
+        let mut presses = self.presses.borrow_mut();
+        presses.extend(stops.iter().map(|stop| (usize::MAX, *stop)));
     }
 
     /// Returns what was printed since the last call.
@@ -764,14 +1060,21 @@ impl<'w, 'a> World<'w, 'a> {
                 _ => None,
             })
             .collect();
-        for (_, request) in requests {
+        for (client, request) in requests {
             if let Either::Second(programs::Request::Begin {
                 program, argument, ..
             }) = request
+                // A tool can begin others itself. They do nothing.
+                && client.get() == SHELL
                 // Otherwise it has not even begun, or was stopped before its first step.
                 && !stopped.contains(&program)
             {
-                self.begin(number(program), argument);
+                if self.runs(number(program)) {
+                    self.begin(number(program), argument);
+                } else {
+                    // See `RootStandIn::end_at_begin`.
+                    self.tell_of_end(program);
+                }
             }
         }
         for program in stopped {
@@ -780,7 +1083,30 @@ impl<'w, 'a> World<'w, 'a> {
             drop(tools);
             self.tell_of_end(program);
         }
+        self.forget_signalled();
         !self.tools.borrow().is_empty()
+    }
+
+    /// Forgets the tools that a signal has ended.
+    fn forget_signalled(&self) {
+        let mut ended = Vec::new();
+        self.tools.borrow_mut().retain(|tool| {
+            let runs = self.runs(number(tool.number()));
+            if !runs {
+                ended.push(tool.number());
+            }
+            runs
+        });
+        for program in ended {
+            self.has_ended.set(true);
+            self.tell_of_end(program);
+        }
+    }
+
+    /// Returns whether a program that the shell has started has not ended yet. The root program
+    /// frees the memory of those that have.
+    fn runs(&self, program: ProgramNumber) -> bool {
+        self.root.server().page(program, CODE).is_some()
     }
 
     /// Reads the start page of a program, and lets it run.
@@ -792,22 +1118,45 @@ impl<'w, 'a> World<'w, 'a> {
             at += 4096;
         }
         let used = StartPage::used_size(bytes.first_chunk().unwrap()).unwrap();
-        let page = StartPage::read(&bytes[..used]).unwrap();
+        // The rest of the last Page has to be full of zeros.
+        assert!(bytes[used..].iter().all(|byte| *byte == 0));
+        bytes.truncate(used);
+        let bytes: &'static [u8] = Vec::leak(bytes);
+        let page = StartPage::read(bytes).unwrap();
         let words: Vec<String> = page.words().map(String::from).collect();
-        let is_untrusted = self.root.server().is_untrusted(number);
+        let root = self.root.server();
+        let inspects = root.requests().iter().any(|(_, request)| {
+            matches!(request, Either::Second(programs::Request::AllowInspect { program })
+                if *program == number.get())
+        });
         let mut ran = Ran {
             words: words.clone(),
             streams: page.streams(),
-            services: self.root.server().names(number).to_vec(),
+            services: root.names(number).to_vec(),
             folder: String::new(),
-            is_untrusted,
+            is_untrusted: root.is_untrusted(number),
+            number: number.get(),
+            code: *root.page(number, CODE).unwrap().0.first_chunk().unwrap(),
+            inspects,
+            has_copies: root.has_copies(number),
+            at_terminal: [false; 2],
+            unix: UnixPage::read(bytes),
         };
+        drop(root);
         let command = Command::new(self.network.root(number.get()), page.streams());
         // `quiet` asks nobody for anything.
         if !words[0].ends_with("quiet") {
             let files = Files::new(command.link(name("files")).unwrap());
             // One of the requests can be refused in a test. A real program would complain.
             ran.folder = files.folder().unwrap_or_default();
+            // Any request lets it use what it was admitted to.
+            let _ = self
+                .terminal
+                .client(number.get())
+                .ask(terminal::Request::Size);
+            let terminal = self.terminal.server();
+            ran.at_terminal =
+                [terminal::INPUT, terminal::OUTPUT].map(|one| terminal.users.uses(number, one));
         }
         self.ran.borrow_mut().push(ran);
         let mut tools = self.tools.borrow_mut();
@@ -848,11 +1197,12 @@ impl<'w, 'a> World<'w, 'a> {
             break;
         }
         *self.tools.borrow_mut() = tools;
-        if let Some((steps, stop)) = self.presses.get() {
-            self.presses
-                .set(steps.checked_sub(1).map(|steps| (steps, stop)));
-            if steps == 0 {
+        let mut presses = self.presses.borrow_mut();
+        if let Some((steps, stop)) = presses.pop_front() {
+            if steps == 0 || result.is_none() {
                 self.terminal.server().stop = Some(stop);
+            } else {
+                presses.push_front((steps - 1, stop));
             }
         }
         result
@@ -869,6 +1219,7 @@ impl<'w, 'a> World<'w, 'a> {
             match result {
                 Some(true) => {
                     self.run_meanwhile();
+                    self.has_ended.set(false);
                     return;
                 }
                 Some(false) => {}
@@ -900,6 +1251,7 @@ impl<'w, 'a> World<'w, 'a> {
         client.begin(programs::Request::Exit { code });
         // Once more, because a test can have let this request fail. Otherwise nothing happens.
         client.begin(programs::Request::Exit { code });
+        self.has_ended.set(true);
         self.tell_of_end(program.get());
     }
 
@@ -928,6 +1280,20 @@ impl<'w, 'a> World<'w, 'a> {
         assert_eq!(server.open_files(), [""; 0], "a stream is left");
         drop(server);
         self.check_no_pipe_is_left();
+        self.check_terminal();
+    }
+
+    /// "After each line, the shell sets the usual mode of the terminal again, and puts no group in
+    /// front."
+    fn check_terminal(&self) {
+        use terminal::Request::{SetFront, SetMode};
+        let server = self.terminal.server();
+        // Then it cannot do that.
+        if let Some(Either::First(SetMode { .. } | SetFront { .. })) = server.refused {
+            return;
+        }
+        assert_eq!(server.mode, (Mode::default(), 0), "the mode is unusual");
+        assert_eq!(server.front, None, "a group is in front");
     }
 
     /// Checks that the server for pipes has no pipe. An admission counts as a user, so there is
@@ -952,6 +1318,23 @@ fn random(state: &mut u64, end: usize) -> usize {
     *state ^= *state >> 7;
     *state ^= *state << 17;
     (*state >> 32) as usize % end
+}
+
+/// Where the code of all programs is.
+const CODE: u64 = 0x40_0000;
+
+/// Makes a program whose code begins with this byte, to tell it from others.
+pub fn program_with(code: u8) -> Vec<u8> {
+    let mut file = program();
+    file[120] = code;
+    file
+}
+
+/// Makes the same as a Unix program, which has the number 72 in byte 7.
+pub fn unix_with(code: u8) -> Vec<u8> {
+    let mut file = program_with(code);
+    file[7] = 72;
+    file
 }
 
 /// Makes the smallest file that can be a program: one Page of code.
@@ -990,9 +1373,18 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
     }
     for name in [
         "cat", "print", "code", "hang", "race", "quiet", "ps", "free", "reboot", "shutdown", "log",
-        "test", "echo", "lines", "take", "many", "flood", "sleep",
+        "test", "echo", "lines", "take", "many", "flood", "sleep", "stay",
     ] {
         tree.insert(format!("bin/{name}"), Some(program()));
+    }
+    for folder in ["tmp", "usr", "usr/bin"] {
+        tree.insert(folder.into(), None);
+    }
+    for name in [
+        "u-cat", "u-code", "u-flood", "u-lines", "u-sleep", "u-take", "u-print", "u-quiet",
+        "u-wait", "u-catch", "u-family", "u-job", "u-gone", "u-front", "u-raw",
+    ] {
+        tree.insert(format!("usr/bin/{name}"), Some(unix_with(0)));
     }
     for (path, text) in [
         ("home/a.txt", "one\n"),
@@ -1006,11 +1398,19 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         users: Users::new(),
         folders: BTreeMap::from([(number(SHELL), "home".into())]),
         tree,
+        links: BTreeMap::new(),
+        numbers: BTreeMap::new(),
+        last_number: 0,
+        exchange: None,
         open: BTreeMap::new(),
         last_stream: 0,
         refusal: Refusal::default(),
+        refused: None,
         opened: Vec::new(),
+        codes: Vec::new(),
+        bytes_read: 0,
         written: Vec::new(),
+        asked: Vec::new(),
     }));
     let mut users = Users::new();
     users.add(number(SHELL), terminal::INPUT).unwrap();
@@ -1023,8 +1423,12 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         keys: VecDeque::new(),
         way: Way::Lines,
         stop: None,
+        stops: Vec::new(),
+        mode: (Mode::default(), 0),
+        front: None,
         lines: VecDeque::new(),
         refusal: Refusal::default(),
+        refused: None,
     }));
     let pipes = start_pipes(root, PIPES);
 
@@ -1049,7 +1453,9 @@ pub fn with_shell(test: impl FnOnce(&World<'_, '_>, &mut TestShell<'_, '_>)) {
         ran: RefCell::default(),
         tools: RefCell::default(),
         schedule: RefCell::new(Schedule::Order(Vec::new())),
-        presses: Cell::new(None),
+        presses: RefCell::default(),
+        has_ended: Cell::new(false),
+        fronts: RefCell::default(),
         seen: Cell::new(0),
     });
     for door in doors {

@@ -32,7 +32,7 @@ pub enum Event {
 /// The line and the history.
 #[derive(Debug, Default)]
 pub struct Editor {
-    /// The characters of the line. A terminal shows each of them.
+    /// The characters of the line. None of them is a control character.
     line: Vec<char>,
     /// Before which of them the cursor stands.
     cursor: usize,

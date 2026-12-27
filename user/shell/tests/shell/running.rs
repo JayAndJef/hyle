@@ -1,6 +1,6 @@
 //! Running lines, against the stand-ins.
 
-use protocol::files::{Create, How};
+use protocol::files::{self, Create, How};
 use protocol::keyboard::{Key, KeyCode, Special};
 use protocol::memory::{self, Limit};
 use protocol::programs::{self, Crash, Ending, Permission};
@@ -342,43 +342,67 @@ fn without_protection_an_untrusted_program_does_not_start() {
     });
 }
 
-/// Somebody can move a folder after the shell has compared the two files. Then the path of the
-/// command leads somewhere else, and only the one in `/bin` still leads to the trusted file.
+/// "It reads the program from the same stream, and never uses the path a second time."
 #[test]
-fn a_trusted_program_is_read_from_bin() {
+fn a_path_is_used_only_once() {
     with_shell(|world, shell| {
         add_copies(world);
-        for (command, read) in [
-            ("../bin/code", "/bin/code"),
-            ("/home/work/../../bin/ps", "/bin/ps"),
+        let mut files = world.files.server();
+        files.links.insert("home/link".into(), "/bin/code".into());
+        files.links.insert("home/folder".into(), "/bin".into());
+        drop(files);
+        for (command, path) in [
+            ("../bin/code", "../bin/code"),
+            ("/home/work/../../bin/ps", "/home/work/../../bin/ps"),
+            ("/bin/code", "/bin/code"),
             ("code", "/bin/code"),
             ("./code", "./code"),
+            ("./link", "./link"),
+            ("folder/code", "folder/code"),
+            ("u-code", "/usr/bin/u-code"),
         ] {
-            world.files.server().written.clear();
-            shell.run_line(&format!("{command} 0"));
-            assert_eq!(world.files.server().written, [read], "{command}");
+            let mut files = world.files.server();
+            files.written.clear();
+            files.asked.clear();
+            drop(files);
+            assert_eq!(run(world, shell, &format!("{command} 0")).1, 0, "{command}");
+            let files = world.files.server();
+            let count = |paths: &[String]| paths.iter().filter(|one| *one == path).count();
+            assert_eq!(count(&files.written), 1, "{command}: {:?}", files.written);
+            assert_eq!(count(&files.asked), 0, "{command}: {:?}", files.asked);
         }
     });
 }
 
-/// If the shell cannot find out whether a file is the one in `/bin`, the program is untrusted.
+/// "The place in the answer decides about trust." Without an answer, nobody knows what to do with
+/// the program, so it does not run. A mark is never missing, and never there without a reason.
 #[test]
-fn a_program_is_trusted_only_if_the_shell_is_sure() {
-    let mut marks = Vec::new();
-    for count in 0..12 {
-        with_shell(|world, shell| {
-            run(world, shell, "code 0");
-            world.files.server().refusal = Refusal::after(count, Error::LimitReached);
-            shell.run_line("../bin/code 0");
-            world.files.server().refusal = Refusal::default();
-            let ran = world.ran.borrow();
-            marks.extend(ran.get(1).map(|ran| ran.is_untrusted));
-        });
+fn a_program_runs_only_if_the_shell_knows_its_place() {
+    for (command, is_untrusted) in [("../bin/code", false), ("./code", true)] {
+        let (mut ran, mut unknown) = (0, 0);
+        for count in 0..20 {
+            with_shell(|world, shell| {
+                add_copies(world);
+                run(world, shell, "code 0");
+                world.files.server().refusal = Refusal::after(count, Error::LimitReached);
+                assert_eq!(shell.run_line(&format!("{command} 0")), None);
+                world.files.server().refusal = Refusal::default();
+                world.check_nothing_is_left();
+                let all = world.ran.borrow();
+                if let Some(program) = all.get(1) {
+                    assert_eq!(program.is_untrusted, is_untrusted, "{command}: {count}");
+                    ran += 1;
+                }
+                let refused = world.files.server().refused;
+                if let Some(Either::First(files::Request::LookAt { .. })) = refused {
+                    assert_eq!((all.len(), shell.last_result()), (1, 126), "{command}");
+                    unknown += 1;
+                }
+            });
+        }
+        assert!(ran > 0, "{command}");
+        assert_eq!(unknown, 1, "{command}");
     }
-    // Only one of these requests asks for the file in `/bin`.
-    let untrusted = marks.iter().filter(|mark| **mark).count();
-    assert_eq!(untrusted, 1, "{marks:?}");
-    assert!(marks.len() > 1, "{marks:?}");
 }
 
 #[test]
@@ -432,8 +456,9 @@ fn a_large_file_that_is_no_program_does_no_harm() {
         world.files.server().tree.insert("home/large".into(), large);
         let expected = "./large: the file is too large: there is not enough memory\n";
         assert_eq!(run(world, shell, "./large"), (expected.into(), 126));
-        // It was not even opened.
-        assert_eq!(world.files.server().opened, []);
+        // It was not even read.
+        assert_eq!(world.files.server().bytes_read, 0);
+        assert_eq!(world.files.server().opened.len(), 1);
     });
 }
 
@@ -531,7 +556,7 @@ fn after_every_error_no_untrusted_program_runs_without_its_mark() {
 
 /// Runs a line, which ends with `code 5`, again and again, and lets another request fail each
 /// time. `programs` is how many the line starts.
-fn fail_everywhere(line: &str, programs: usize) {
+pub fn fail_everywhere(line: &str, programs: usize) {
     let mut stopped = 0;
     // For each of the three servers, one request later in each round, until the line is over.
     for server in 0..3 {

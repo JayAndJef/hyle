@@ -5,11 +5,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use protocol::files::MAX_PATH;
+use protocol::terminal;
 
 use crate::language::{Piece, WordAtEnd, quote, word_at_end};
 use crate::names::{ALLOW, BUILT_IN, belongs_to_bash};
 use crate::replace::{Folders, Item};
-use crate::{HOME, PROGRAMS};
+use crate::{FOLDERS, HOME};
 
 /// What can stand in the place of a word.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,8 +28,8 @@ pub struct Completion {
 ///
 /// The first word of a command is the name of a command, unless it has a `/`. All others are
 /// paths. If only one name fits, a space follows it, or a `/` after a folder. Names that start
-/// with a `.` are left out if the word does not start so, and so are those with characters that
-/// a terminal does not show.
+/// with a `.` are left out if the word does not start so, and so are those with control
+/// characters.
 #[must_use]
 pub fn complete(line: &str, folders: &impl Folders) -> Option<Completion> {
     let WordAtEnd {
@@ -94,7 +95,8 @@ pub fn complete(line: &str, folders: &impl Folders) -> Option<Completion> {
 
 /// Returns all commands that can be called without a `/`.
 fn commands(folders: &impl Folders) -> Vec<Item> {
-    let mut items = folders.list(PROGRAMS).unwrap_or_default();
+    let listed = FOLDERS.into_iter().filter_map(|path| folders.list(path));
+    let mut items: Vec<Item> = listed.flatten().collect();
     items.retain(|item| !item.is_folder && !belongs_to_bash(&item.name));
     let built_in = BUILT_IN.into_iter().chain([ALLOW]);
     items.extend(built_in.map(|name| Item {
@@ -116,10 +118,11 @@ fn common_start<'a>(one: &'a str, other: &str) -> &'a str {
     one.get(..end).unwrap_or_default()
 }
 
-/// Returns the names in columns, as a list for the terminal.
+/// Returns the names in columns, as a list for a terminal with `width` columns.
 #[must_use]
 pub fn in_columns(names: &[String], width: usize) -> String {
-    let longest = names.iter().map(|name| name.chars().count()).max();
+    let width_of = |name: &String| name.chars().map(terminal::width).sum::<usize>();
+    let longest = names.iter().map(width_of).max();
     let column = longest.unwrap_or(0).saturating_add(2);
     // The last column of a row needs no spaces behind it.
     let columns = width.saturating_add(2).checked_div(column).unwrap_or(1);
@@ -130,7 +133,7 @@ pub fn in_columns(names: &[String], width: usize) -> String {
         for name in row {
             list.extend(core::iter::repeat_n(' ', missing));
             list.push_str(name);
-            missing = column.saturating_sub(name.chars().count());
+            missing = column.saturating_sub(width_of(name));
         }
         list.push('\n');
     }

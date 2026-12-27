@@ -448,7 +448,7 @@ fn a_key_stops_all_programs() {
             let mut results = Vec::new();
             for steps in 0..40 {
                 with_shell(|world, shell| {
-                    world.presses.set(Some((steps, stop)));
+                    world.presses.borrow_mut().push_back((steps, stop));
                     // Some of them would never end by themselves.
                     let line = format!("{line} | hang; echo $?");
                     let (printed, result) = run(world, shell, &line);

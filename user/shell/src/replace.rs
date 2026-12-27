@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use protocol::files::EntryKind;
+use protocol::files::{EntryKind, Thing};
 use protocol::start_page::{HEADER_SIZE, MAX_SIZE};
 use runtime::files::Files;
 use runtime::root::RootCalls;
@@ -21,7 +21,7 @@ const MAX_WORDS: usize = MAX_SIZE.saturating_sub(HEADER_SIZE);
 pub struct Item {
     /// Its name.
     pub name: String,
-    /// Whether it is a folder.
+    /// Whether it is a folder, or a link to one.
     pub is_folder: bool,
 }
 
@@ -37,16 +37,24 @@ pub trait Folders {
 /// For a `*`, an error is the same as a folder that does not exist, as in bash.
 impl<C: RootCalls> Folders for Files<'_, C> {
     fn list(&self, path: &str) -> Option<Vec<Item>> {
-        let listed = Self::list(self, path).ok()?;
-        let item = |listed: runtime::files::Listed| Item {
-            name: listed.name,
-            is_folder: listed.kind == EntryKind::Folder,
+        let members = self.entries(path).ok()?;
+        let item = |member: runtime::files::Member| Item {
+            is_folder: match member.thing {
+                Thing::Folder => true,
+                Thing::File => false,
+                Thing::Link => {
+                    let target = self.look_up(&format!("{path}/{}", member.name));
+                    target.is_ok_and(|found| found.kind == EntryKind::Folder)
+                }
+            },
+            name: member.name,
         };
-        Some(listed.into_iter().map(item).collect())
+        Some(members.into_iter().map(item).collect())
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.look_up(path).is_ok()
+        // A link to nothing counts too, but it is no folder.
+        self.look_at(path, path.ends_with('/')).is_ok()
     }
 }
 
