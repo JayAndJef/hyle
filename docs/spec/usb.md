@@ -158,13 +158,15 @@ A device is named by its port. `3.2` is port 2 of the hub at port 3. The two num
 | Another device | `usb/1: port 3: Hyle cannot use this device, 0781:5567, class 6` |
 | All attempts have failed | `WARN usb/1: port 3: the device does not work: ` and the reason |
 | No room | `WARN usb/1: port 3: there are 16 keyboards, hubs and sticks already` |
+| A hub is at a port of USB 3, and [its other half](#ports-of-usb-3) has not come within 1 second. Once for each hub | `WARN usb/1: port 3: a hub of USB 3, but its half for USB 2 does not come` |
+| 15 seconds after the start, a device or a port still keeps `usb` from calling [`looked`](usb-devices.md#looked). Once for each | `WARN usb/1: port 3: keeps Hyle from choosing a stick, because ` and the reason |
 | A keyboard, hub or stick is gone | `usb/1: port 3: gone` |
 | [The server has ended twice with this device](usb-devices.md#from-a-device-to-its-orders) | `WARN usb/1: port 3: ignored, the server for sticks has ended twice with it` |
 | It ends | `ERROR usb/1: ` and the reason |
 
 The class is that of the device, or that of its first interface if the device names none.
 
-**A device can come and go without end.** So `usb` writes at most 20 lines within a minute, apart from the last one of the table. Then it writes once that it leaves out the others.
+**A device can come and go without end.** So `usb` writes at most 20 lines within a minute. Then it writes once that it leaves out the others. Two lines of the table do not count and always come: the one about `looked`, because each device gets it at most once, and the last one.
 
 ## Example
 
