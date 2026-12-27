@@ -60,6 +60,7 @@ Numbers are decimal, or start with `0x`. Four checks look at several settings to
 
 - **All shares together can be at most 1.** If they are more, no share of the file counts.
 - **All numbers of Pages together must fit into what `init` can give away.** If they do not, no setting of the memory counts, and `init` writes that to the log without a line.
+- **A computer without a device keeps its memory:** what belongs to `random`, `net` and `virtio-net` is set aside only with a network card that Hyle uses, and what belongs to `usb` and `stick` only with such a USB controller. Otherwise it goes to those that get a share. `init` knows both before it starts `files`.
 - **All thousandths of the time together can be at most 920,** the ones of `terminal` and `shell` four times. If they are more, no amount of the file counts.
 - **A program must have a lower priority than each server that it uses,** see [the list](init.md#what-it-starts). A priority that breaks this order does not count.
 
